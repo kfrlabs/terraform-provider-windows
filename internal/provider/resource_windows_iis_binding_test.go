@@ -331,7 +331,11 @@ func TestIISBindingHostHeaderValidator(t *testing.T) {
 		v.ValidateString(context.Background(), req, resp)
 		return resp.Diagnostics
 	}
-	for _, good := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d"} {
+	// F06 decision: a backtick (U+0060) stays accepted at plan time — the
+	// delete script removes such bindings via the applicationHost.config
+	// fallback, so rejecting it here would strand already-stored bindings.
+	backtick := "back" + "`" + "tick.example.com"
+	for _, good := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d", backtick} {
 		if d := run(good); d.HasError() {
 			t.Errorf("host %q must pass, got %v", good, bindingDiagSummaries(d))
 		}

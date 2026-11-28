@@ -14,7 +14,9 @@
 // bindingInformation). Update removes and re-adds the binding with the new
 // certificate/SNI pair in one script (identity fields are ForceNew and are
 // never re-written). Delete removes the SSL certificate first and then the
-// binding; a missing binding is already absent.
+// binding (with an applicationHost.config fallback when the cmdlet's own
+// host-header match cannot find a resolved target); a missing binding is
+// already absent.
 //
 // Security invariants:
 //   - Site names, protocols and every other user-supplied string are
@@ -774,7 +776,10 @@ try {
 // Delete removes the SSL certificate binding first (when https) and then
 // the binding itself. A missing site or binding is already absent
 // (Emit-OK, nil error). Certificate removal is best-effort: the binding
-// removal is authoritative.
+// removal is authoritative. When Remove-WebBinding reports not-found while
+// the target was resolved via the parsed-tuple match (e.g. a backtick in
+// the host header, which the cmdlet cannot match internally), the binding
+// element is removed from applicationHost.config directly instead.
 func (b *IISBindingClient) Delete(ctx context.Context, site, protocol, bindingInformation string) error {
 	if err := ValidateIISSiteName(site); err != nil {
 		return NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
@@ -813,6 +818,53 @@ try {
   Emit-OK ([ordered]@{ deleted = $true })
 } catch {
   $removeErr = [string]$_.Exception.Message
+  # F06 fallback: Remove-WebBinding resolves its own -HostHeader match
+  # internally and cannot match a backtick (U+0060) in the host header, so
+  # it reports "Cannot find binding" even though $target was just resolved
+  # above via the parsed-tuple Test-BindingIdentity match (Refresh proves
+  # the binding exists). The native -BindingInformation form fails
+  # identically, so retrying the cmdlet cannot help: remove the <binding>
+  # element from applicationHost.config directly instead, matching the same
+  # parsed tuple literally. When nothing is removed the normal error path
+  # below still runs.
+  $fallbackRemoved = $false
+  if ($removeErr -match 'Cannot find binding|was not found|Cannot find path') {
+    try {
+      $cfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+      [xml]$cfgXml = Get-Content -Path $cfgPath -Raw -ErrorAction Stop
+      $siteNode = @($cfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+      if ($siteNode -and $siteNode.bindings -and $siteNode.bindings.binding) {
+        foreach ($be in @($siteNode.bindings.binding)) {
+          $beParts = Get-BindingParts ([string]$be.bindingInformation)
+          if ($null -eq $beParts) { continue }
+          if ([string]$be.protocol -ne $Protocol) { continue }
+          if ([string]$beParts.ip -ne [string]$wantedBI.ip) { continue }
+          if ([int]$beParts.port -ne [int]$wantedBI.port) { continue }
+          if ([string]$beParts.host_header -ne [string]$wantedBI.host_header) { continue }
+          [void]$siteNode.bindings.RemoveChild($be)
+          $fallbackRemoved = $true
+          break
+        }
+        if ($fallbackRemoved) { $cfgXml.Save($cfgPath) }
+      }
+    } catch {
+      $saveErr = [string]$_.Exception.Message
+      $fallbackRemoved = $false
+      Emit-Err (Classify-Binding $saveErr) $saveErr @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'delete' }
+      return
+    }
+    if ($fallbackRemoved) {
+      try {
+        $escVerify = Escape-BindingWildcard $Name
+        $wantedVerify = Get-BindingParts $BindingInfo
+        $stillAfter = @(Get-WebBinding -Name $escVerify -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedVerify } | Select-Object -First 1
+        if (-not $stillAfter) {
+          Emit-OK ([ordered]@{ deleted = $true })
+          return
+        }
+      } catch {}
+    }
+  }
   # A concurrent destroy (Remove-Website tearing the site down while this
   # binding is removed — e.g. no dependency edge when names are literals,
   # as in import-adopted configurations) can fail the removal even though

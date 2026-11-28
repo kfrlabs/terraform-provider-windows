@@ -180,7 +180,13 @@ func TestNormalizeIISBindingIPAddress(t *testing.T) {
 }
 
 func TestValidateIISBindingHostHeader(t *testing.T) {
-	for _, ok := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d"} {
+	// F06 decision: a backtick (U+0060) stays accepted on both validation
+	// layers — the cmdlet-internal match failure it triggers on delete is
+	// handled by the applicationHost.config fallback in the delete script,
+	// so rejecting it here would strand already-stored bindings instead
+	// of fixing them.
+	bt := "back" + "`" + "tick.example.com"
+	for _, ok := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d", bt} {
 		if err := ValidateIISBindingHostHeader(ok); err != nil {
 			t.Errorf("host %q should be valid, got %v", ok, err)
 		}

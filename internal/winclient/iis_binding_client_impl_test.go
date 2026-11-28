@@ -302,9 +302,54 @@ func TestIISBindingDelete_ScriptContent(t *testing.T) {
 		"$removeErr",
 		"$siteGone",
 		"$bindingGone",
+		// F06 fallback: when Remove-WebBinding reports not-found while
+		// $target was resolved (e.g. a backtick in the host header,
+		// which the cmdlet cannot match internally), the <binding>
+		// element is removed from applicationHost.config directly.
+		"$fallbackRemoved",
+		"Cannot find binding",
+		"applicationHost.config",
+		"Get-BindingParts ([string]$be.bindingInformation)",
+		"RemoveChild($be)",
+		"$cfgXml.Save($cfgPath)",
+		"$saveErr",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("delete script missing %q", want)
+		}
+	}
+}
+
+func TestIISBindingDelete_BacktickHostHeaderRoundTrip(t *testing.T) {
+	// F06: a backtick (U+0060) in the host header must travel to the host
+	// verbatim inside a single-quoted psQuote literal (literal -eq
+	// transport, same as create/read/plan) and the delete script must
+	// carry the applicationHost.config fallback, since the
+	// Remove-WebBinding cmdlet cannot match such a header internally.
+	// The backtick is written with string concatenation below because a
+	// Go raw string literal cannot contain one.
+	bt := "back" + "`" + "tick.example.com"
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, map[string]any{"deleted": true}), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if err := c.Delete(context.Background(), "web", "http", "*:18271:"+bt); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Canonical bindingInformation quoted verbatim, host carried literally
+	// to -HostHeader, plus the XML fallback for the cmdlet-internal miss.
+	for _, want := range []string{
+		"'*:18271:" + bt + "'",
+		"-HostHeader '" + bt + "'",
+		"$fallbackRemoved",
+		"applicationHost.config",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("backtick delete script missing %q", want)
 		}
 	}
 }
