@@ -201,6 +201,37 @@ func TestValidateIISBindingHostHeader(t *testing.T) {
 	}
 }
 
+func TestIsIISBindingHostileHeader(t *testing.T) {
+	// F12: the cmdlet-internal match failure family (Value-range /
+	// Input-format on Remove-WebBinding, the $fresh enumeration and the
+	// certificate getters) is triggered by these literal sequences; the
+	// provider layer forces replacement for in-place changes touching
+	// them. The validator stays permissive (F06/F11): detection narrows
+	// nothing, it only reroutes the update shape.
+	bt := "back" + "`" + "tick.example.com"
+	for _, hostile := range []string{
+		bt,
+		"tfacc-s$(whoami).example.com",
+		"tfacc-s${HOME}.example.com",
+		"brack[et].example.com",
+		"trail].example.com",
+	} {
+		if !IsIISBindingHostileHeader(hostile) {
+			t.Errorf("host %q must be classified hostile", hostile)
+		}
+	}
+	for _, plain := range []string{
+		"", "example.com", "EXAMPLE.com", "a-b.c_d",
+		"cafe.example.com", "semi;colon.example.com",
+		"amp&hash#.example.com", "dollar.example.com",
+		"lone-dollar$.example.com", "paren-only).example.com",
+	} {
+		if IsIISBindingHostileHeader(plain) {
+			t.Errorf("host %q must NOT be classified hostile", plain)
+		}
+	}
+}
+
 func TestNormalizeIISBindingThumbprint(t *testing.T) {
 	got, err := NormalizeIISBindingThumbprint("ab cd ef 0123456789abcdef0123456789abcdef01")
 	if err != nil {

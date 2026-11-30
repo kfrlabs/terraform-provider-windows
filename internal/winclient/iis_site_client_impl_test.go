@@ -14,8 +14,9 @@
 //   - Scripts: Ensure-IIS gate, literal Where-Object lookups (never
 //     Get-Website -Name), zero-binding New-Item -Bindings @(), pool/path
 //     pre-checks, id_conflict guard, import hint, partial-failure cleanup
-//   - Retry: file-has-changed-on-disk retried 3x; create flake then
-//     already_exists returns the original flake; other errors not retried
+//   - Retry: file-has-changed-on-disk and concurrent-writer NullReference
+//     flakes retried 3x; create flake then already_exists returns the
+//     original flake; other errors not retried
 //   - parseIISSiteState: null, happy path (incl. bindings view), bad JSON
 //   - CRUD happy paths + validation short-circuit
 package winclient
@@ -619,7 +620,7 @@ func TestIISSiteValidation_ShortCircuits(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Retry: only the file-has-changed-on-disk flake retries
+// Retry: file-has-changed-on-disk and concurrent-writer NullReference flakes
 // ---------------------------------------------------------------------------
 
 func TestIISSiteWrite_RetriesFlake(t *testing.T) {
@@ -725,6 +726,67 @@ func TestIISSiteWrite_OtherErrorsNotRetried(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Errorf("non-flake failures must not retry, got %d calls", calls)
+	}
+}
+
+func TestIISSiteCreate_RetryOnNullReferenceFlake(t *testing.T) {
+	oldBackoff := iisRetryBackoff
+	iisRetryBackoff = func(int) time.Duration { return 0 }
+	defer func() { iisRetryBackoff = oldBackoff }()
+
+	restore := iisSiteStubSequence([]frResponse{
+		{stdout: iisSiteErr(t, "unknown", "Object reference not set to an instance of an object."), stderr: "", err: nil},
+		{stdout: iisSiteOK(t, testIISSiteState()), stderr: "", err: nil},
+	})
+	defer restore()
+
+	c := iisSiteNewClient(t)
+	pool := "pool1"
+	if _, err := c.Create(context.Background(), IISSiteInput{
+		Name: "web", Settings: IISSiteSettings{ApplicationPool: &pool},
+	}); err != nil {
+		t.Fatalf("null-reference flake then success must succeed, got %v", err)
+	}
+}
+
+func TestIISSiteDelete_RetryOnNullReferenceFlake(t *testing.T) {
+	oldBackoff := iisRetryBackoff
+	iisRetryBackoff = func(int) time.Duration { return 0 }
+	defer func() { iisRetryBackoff = oldBackoff }()
+
+	calls := 0
+	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		calls++
+		if calls == 1 {
+			return iisSiteErr(t, "unknown", "Object reference not set to an instance of an object."), "", nil
+		}
+		return iisSiteOK(t, map[string]any{"deleted": true}), "", nil
+	})
+	defer restore()
+
+	c := iisSiteNewClient(t)
+	if err := c.Delete(context.Background(), "web"); err != nil {
+		t.Fatalf("null-reference flake then success must succeed, got %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("expected 2 calls (flake + success), got %d", calls)
+	}
+}
+
+func TestIISSiteWrite_NoRetryOnNamedNullReference(t *testing.T) {
+	calls := 0
+	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		calls++
+		return iisSiteErr(t, "already_exists", "Object reference not set to an instance of an object 'web'"), "", nil
+	})
+	defer restore()
+
+	c := iisSiteNewClient(t)
+	if err := c.Delete(context.Background(), "web"); !IsIISSiteError(err, IISSiteErrorAlreadyExists) {
+		t.Fatalf("expected already_exists, got %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("named already_exists carrying the null-reference phrase must not be retried, got %d calls", calls)
 	}
 }
 

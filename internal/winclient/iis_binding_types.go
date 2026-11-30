@@ -250,6 +250,25 @@ func ValidateIISBindingHostHeader(host string) error {
 	return nil
 }
 
+// IsIISBindingHostileHeader reports whether a validator-legal host header
+// carries a literal sequence the WebAdministration cmdlets cannot match
+// internally (F06/F11/F12 family): a backtick (U+0060), a '$()'
+// subexpression, a '${}' brace variable, or brackets. Transport (psQuote
+// single-quote literals) and the parsed-tuple Test-BindingIdentity match
+// round-trip these values verbatim, but the Remove-WebBinding /
+// New-WebBinding enumeration and the certificate property getters throw the
+// .NET Value-range/Input-format family on them. The provider layer forces
+// replacement (delete+create) for in-place changes touching such headers
+// instead of native in-place mutation; the winclient Delete/Update/Create
+// paths tolerate them via the applicationHost.config fallback.
+func IsIISBindingHostileHeader(host string) bool {
+	return strings.Contains(host, "`") ||
+		strings.Contains(host, "$(") ||
+		strings.Contains(host, "${") ||
+		strings.Contains(host, "[") ||
+		strings.Contains(host, "]")
+}
+
 // iisBindingThumbprintRe matches a normalised thumbprint: 40 hex digits.
 var iisBindingThumbprintRe = regexp.MustCompile(`^[0-9A-F]{40}$`)
 

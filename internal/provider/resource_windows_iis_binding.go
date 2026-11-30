@@ -10,7 +10,11 @@
 // site_name, protocol, ip_address, port and host_header are Required (or
 // defaulted) and ForceNew: they identify the listener. require_sni,
 // certificate_thumbprint and certificate_store_name are updated in place
-// (remove plus re-add in one script). An SSH-port lockout guard refuses to
+// (remove plus re-add in one script) — except on hostile host headers
+// (backtick, '$()', '${}', brackets), where ModifyPlan forces
+// delete+create replacement instead (F12): the native in-place mutation
+// cannot survive the cmdlets' internal match failure on such headers. An
+// SSH-port lockout guard refuses to
 // bind the management port (provider port plus probed ManagementPath
 // ServerPort) fail-closed with would_lock_out before anything is applied.
 //
@@ -55,6 +59,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsIISBindingResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsIISBindingResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsIISBindingResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsIISBindingResource)(nil)
 )
 
 // NewWindowsIISBindingResource is the constructor registered in provider.go.
@@ -405,12 +410,31 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 			fmt.Sprintf("require_sni requires protocol = \"https\"; got protocol %q.", protocol.ValueString()))
 		return
 	}
-	if hostHeader.IsNull() || hostHeader.IsUnknown() {
+	if hostHeader.IsUnknown() {
 		return
 	}
-	if strings.TrimSpace(hostHeader.ValueString()) == "" {
+	// An omitted host_header (Optional+Computed+Default) reads as null in
+	// Config, which is equivalent to the "" default for the SNI rule: SNI
+	// selects the certificate by server name, so there is no valid
+	// serverless spelling. Only unknown stays deferred (F19).
+	if hostHeader.IsNull() || strings.TrimSpace(hostHeader.ValueString()) == "" {
 		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "require_sni needs a host header",
 			"require_sni = true requires a non-empty host_header: SNI selects the certificate by server name.")
+		return
+	}
+	// A hostile SNI hostname cannot carry a certificate (F20, proven live):
+	// neither the WebAdministration AddSslCertificate call ('Value does not
+	// fall within the expected range') nor 'netsh http add sslcert
+	// hostnameport' (exit 1) can bind a certificate to an SNI hostname
+	// containing a backtick, '$()', '${}' or brackets (HTTP.sys/MWA
+	// limitation), while the bare binding creates fine. Fail closed at plan
+	// time instead of proposing a replacement whose create step would fail.
+	// Cert-less hostile SNI shapes stay legal, as do hostile bindings
+	// without SNI (ForceNew replacement path, F12). Unknown thumbprints
+	// defer to the apply-side check.
+	if thumbSet && winclient.IsIISBindingHostileHeader(hostHeader.ValueString()) {
+		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "hostile SNI host header cannot carry a certificate",
+			fmt.Sprintf("require_sni = true with host_header %q and certificate_thumbprint set cannot be bound: neither the WebAdministration AddSslCertificate call nor 'netsh http add sslcert hostnameport' accepts such an SNI hostname (backtick, '$()', '${}' or brackets) — HTTP.sys/MWA limitation. Use a plain hostname, drop the certificate, or set require_sni = false.", hostHeader.ValueString()))
 	}
 }
 
@@ -419,6 +443,50 @@ func (r *windowsIISBindingResource) ConfigValidators(_ context.Context) []resour
 	return []resource.ConfigValidator{
 		iisBindingConfigValidator{},
 	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — ForceNew on hostile headers (F12)
+// ---------------------------------------------------------------------------
+
+// ModifyPlan forces replacement for in-place changes touching a hostile
+// host header (F12, user-arbitrated 2026-11-29): the WebAdministration
+// cmdlets cannot match such headers internally, so the native remove plus
+// re-add in Update fails deterministically with 'Value does not fall
+// within the expected range' and semi-mutates the host (SNI bit flipped,
+// certificate lost). Replacement deletes then recreates the same identity
+// through the Delete/Create paths, which both tolerate hostile headers via
+// the applicationHost.config fallback (Delete: F06/F11; Create: F20).
+// Deletion runs first (the framework default): the identical listener
+// cannot be created twice, so create-before-destroy would always collide
+// with already_exists/conflict. Plain-header updates are untouched and
+// stay fully in place.
+func (r *windowsIISBindingResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, prior windowsIISBindingModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !iisBindingHostileReplacementNeeded(plan, prior) {
+		return
+	}
+	resp.RequiresReplace = append(resp.RequiresReplace,
+		path.Root("require_sni"),
+		path.Root("certificate_thumbprint"),
+		path.Root("certificate_store_name"),
+	)
+	hostile := prior.HostHeader.ValueString()
+	if h := plan.HostHeader.ValueString(); winclient.IsIISBindingHostileHeader(h) {
+		hostile = h
+	}
+	resp.Diagnostics.AddWarning(
+		"Hostile host header forces replacement",
+		fmt.Sprintf("The host header %q contains a sequence the WebAdministration cmdlets cannot match internally (backtick, '$()', '${}' or brackets), so the planned in-place change (require_sni/certificate) cannot be applied natively and would fail. Terraform will delete and recreate the binding with the same identity instead; both paths tolerate hostile headers via the applicationHost.config fallback. Deletion runs first because the identical listener cannot be created twice.", hostile),
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +605,27 @@ func iisBindingInPlaceChanged(plan, prior windowsIISBindingModel) bool {
 		return true
 	}
 	return false
+}
+
+// iisBindingHostileReplacementNeeded reports whether an update would
+// natively mutate a binding whose host header is hostile on either side
+// (F12): the planned in-place attributes (require_sni, certificate pair)
+// differ between plan and prior state while the plan or prior host header
+// carries a backtick, '$()', '${}' or brackets sequence. Host-header
+// renames are already ForceNew via the attribute modifier; this covers the
+// remaining shape — same hostile header, in-place fields flipping — which
+// the native remove plus re-add cannot survive. Unknown headers defer
+// (fail-open to the existing script-side fallback, which stays loud); plain
+// headers never trigger.
+func iisBindingHostileReplacementNeeded(plan, prior windowsIISBindingModel) bool {
+	if plan.HostHeader.IsUnknown() || prior.HostHeader.IsUnknown() {
+		return false
+	}
+	if !winclient.IsIISBindingHostileHeader(plan.HostHeader.ValueString()) &&
+		!winclient.IsIISBindingHostileHeader(prior.HostHeader.ValueString()) {
+		return false
+	}
+	return iisBindingInPlaceChanged(plan, prior)
 }
 
 // modelToIISBindingUpdateInput builds the Update input from plan and prior

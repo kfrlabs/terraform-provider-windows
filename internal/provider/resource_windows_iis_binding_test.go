@@ -956,3 +956,275 @@ func TestWindowsIISBindingResource_ImportState_Invalid(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// F19: require_sni with an omitted (null) host_header
+// ---------------------------------------------------------------------------
+
+func TestIISBindingConfigValidator_RequireSNIHostOmission(t *testing.T) {
+	// F19: an omitted host_header (Optional+Computed+Default, so the Config
+	// value is null at ValidateConfig time) is equivalent to the ""
+	// default and must trip the SNI rule exactly like the explicit-empty
+	// spelling; only unknown defers to the apply-side check.
+	v := iisBindingConfigValidator{}
+	run := func(sni bool, hostVal tftypes.Value) diag.Diagnostics {
+		over := map[string]tftypes.Value{
+			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
+			"host_header":            hostVal,
+			"certificate_thumbprint": bindingNullStr(),
+		}
+		req := resource.ValidateConfigRequest{Config: bindingConfig(t, over)}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		return resp.Diagnostics
+	}
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	if d := run(true, str("")); !d.HasError() {
+		t.Error("require_sni with explicit empty host_header must fail")
+	}
+	if d := run(true, bindingNullStr()); !d.HasError() {
+		t.Error("require_sni with omitted (null) host_header must fail like the explicit-empty spelling (F19)")
+	} else {
+		joined := strings.Join(bindingDiagSummaries(d), "\n")
+		if !strings.Contains(joined, "require_sni needs a host header") {
+			t.Errorf("null-host rejection must name the SNI rule, got:\n%s", joined)
+		}
+	}
+	if d := run(true, unknown); d.HasError() {
+		t.Errorf("require_sni with unknown host_header must defer to the apply-side check, got %v", bindingDiagSummaries(d))
+	}
+	if d := run(false, bindingNullStr()); d.HasError() {
+		t.Errorf("omitted host_header without require_sni must pass, got %v", bindingDiagSummaries(d))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F20: plan-time rejection of hostile SNI hostnames carrying a certificate
+// ---------------------------------------------------------------------------
+
+func TestIISBindingConfigValidator_HostileSNICertReject(t *testing.T) {
+	// F20: the combination (hostile host header AND require_sni AND a
+	// certificate) cannot be bound by either the MWA cmdlet or netsh
+	// (HTTP.sys/MWA limitation, proven live) — fail closed at plan time.
+	// Every other shape stays legal: hostile without SNI, hostile SNI
+	// without a certificate, plain SNI with a certificate. Unknown values
+	// defer to the apply-side check.
+	v := iisBindingConfigValidator{}
+	run := func(sni bool, hostVal, thumbVal tftypes.Value) diag.Diagnostics {
+		over := map[string]tftypes.Value{
+			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
+			"host_header":            hostVal,
+			"certificate_thumbprint": thumbVal,
+		}
+		req := resource.ValidateConfigRequest{Config: bindingConfig(t, over)}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		return resp.Diagnostics
+	}
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	thumb := tftypes.NewValue(tftypes.String, strings.Repeat("A", 40))
+
+	for _, hostile := range []string{
+		"qu`ote.example.com",
+		"s$(id).example.com",
+		"s${HOME}.example.com",
+		"br[acket].example.com",
+	} {
+		if d := run(true, str(hostile), thumb); !d.HasError() {
+			t.Errorf("hostile SNI hostname with a certificate %q must fail, got no error", hostile)
+		} else {
+			joined := strings.Join(bindingDiagSummaries(d), "\n")
+			if !strings.Contains(joined, "hostile SNI host header cannot carry a certificate") {
+				t.Errorf("hostile SNI rejection for %q must name the limitation, got:\n%s", hostile, joined)
+			}
+		}
+	}
+	if d := run(true, str("qu`ote.example.com"), bindingNullStr()); d.HasError() {
+		t.Errorf("hostile SNI hostname without a certificate must pass, got %v", bindingDiagSummaries(d))
+	}
+	if d := run(true, str("qu`ote.example.com"), unknown); d.HasError() {
+		t.Errorf("hostile SNI hostname with unknown thumbprint must defer, got %v", bindingDiagSummaries(d))
+	}
+	if d := run(true, unknown, thumb); d.HasError() {
+		t.Errorf("unknown host header with SNI and a certificate must defer, got %v", bindingDiagSummaries(d))
+	}
+	if d := run(false, str("qu`ote.example.com"), thumb); d.HasError() {
+		t.Errorf("hostile hostname with a certificate but without SNI must pass, got %v", bindingDiagSummaries(d))
+	}
+	if d := run(true, str("example.com"), thumb); d.HasError() {
+		t.Errorf("plain SNI hostname with a certificate must pass, got %v", bindingDiagSummaries(d))
+	}
+	httpOver := map[string]tftypes.Value{
+		"protocol":               tftypes.NewValue(tftypes.String, "http"),
+		"require_sni":            tftypes.NewValue(tftypes.Bool, false),
+		"host_header":            str("qu`ote.example.com"),
+		"certificate_thumbprint": bindingNullStr(),
+	}
+	httpReq := resource.ValidateConfigRequest{Config: bindingConfig(t, httpOver)}
+	httpResp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), httpReq, httpResp)
+	if httpResp.Diagnostics.HasError() {
+		t.Errorf("hostile http binding without SNI or certificate must pass, got %v", bindingDiagSummaries(httpResp.Diagnostics))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F12: ForceNew on hostile headers (ModifyPlan)
+// ---------------------------------------------------------------------------
+
+func TestIISBindingHostileReplacementNeeded(t *testing.T) {
+	bt := "back" + "`" + "tick.example.com"
+	sub := "tfacc-s$(whoami).example.com"
+	mk := func(host string, sni bool, thumb types.String) windowsIISBindingModel {
+		return windowsIISBindingModel{
+			HostHeader:            types.StringValue(host),
+			RequireSNI:            types.BoolValue(sni),
+			CertificateThumbprint: thumb,
+			CertificateStoreName:  types.StringValue("My"),
+		}
+	}
+	nullThumb := types.StringNull()
+	thumb := types.StringValue(strings.Repeat("C", 40))
+	otherThumb := types.StringValue(strings.Repeat("D", 40))
+	for _, tc := range []struct {
+		name  string
+		plan  windowsIISBindingModel
+		prior windowsIISBindingModel
+		want  bool
+	}{
+		{"plain SNI flip stays in place", mk("example.com", true, nullThumb), mk("example.com", false, nullThumb), false},
+		{"hostile SNI flip forces replacement", mk(bt, true, nullThumb), mk(bt, false, nullThumb), true},
+		{"hostile subexpression SNI flip forces replacement", mk(sub, true, nullThumb), mk(sub, false, nullThumb), true},
+		{"hostile headers without in-place change stay put", mk(bt, true, nullThumb), mk(bt, true, nullThumb), false},
+		{"hostile cert change forces replacement", mk(bt, false, thumb), mk(bt, false, otherThumb), true},
+		{"plain-to-hostile rename with in-place change forces replacement", mk(bt, true, nullThumb), mk("example.com", false, nullThumb), true},
+		{"empty headers never hostile", mk("", true, nullThumb), mk("", false, nullThumb), false},
+		{"hostile store-only drift without a certificate stays put", func() windowsIISBindingModel {
+			m := mk(bt, false, nullThumb)
+			m.CertificateStoreName = types.StringValue("WebHosting")
+			return m
+		}(), mk(bt, false, nullThumb), false},
+	} {
+		if got := iisBindingHostileReplacementNeeded(tc.plan, tc.prior); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// Unknown headers defer (fail-open to the script-side fallback).
+	unknown := mk(bt, true, nullThumb)
+	unknown.HostHeader = types.StringUnknown()
+	if iisBindingHostileReplacementNeeded(unknown, mk(bt, false, nullThumb)) {
+		t.Error("unknown plan header must defer (no forced replacement)")
+	}
+	if iisBindingHostileReplacementNeeded(mk(bt, true, nullThumb), unknown) {
+		t.Error("unknown prior header must defer (no forced replacement)")
+	}
+}
+
+// bindingModifyPlan runs ModifyPlan with the given plan/state raw values.
+func bindingModifyPlan(t *testing.T, planRaw, stateRaw tftypes.Value) *resource.ModifyPlanResponse {
+	t.Helper()
+	s := windowsIISBindingSchemaDefinition(context.Background())
+	r := &windowsIISBindingResource{}
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: planRaw}}
+	r.ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: s, Raw: planRaw},
+		State: tfsdk.State{Schema: s, Raw: stateRaw},
+	}, resp)
+	return resp
+}
+
+func TestWindowsIISBindingResource_ModifyPlan_HostileForcesReplacement(t *testing.T) {
+	// F12: an in-place change (here the SNI flip) on a backtick header must
+	// force replacement (delete+create) with a documenting warning instead
+	// of the native in-place mutation that semi-mutates the host.
+	bt := "back" + "`" + "tick.example.com"
+	base := func(host string, sni bool) map[string]tftypes.Value {
+		return map[string]tftypes.Value{
+			"id":                     tftypes.NewValue(tftypes.String, "web|https|*:18409:"+host),
+			"site_name":              tftypes.NewValue(tftypes.String, "web"),
+			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"ip_address":             tftypes.NewValue(tftypes.String, "*"),
+			"port":                   tftypes.NewValue(tftypes.Number, 18409),
+			"host_header":            tftypes.NewValue(tftypes.String, host),
+			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
+			"certificate_thumbprint": bindingNullStr(),
+			"certificate_store_name": tftypes.NewValue(tftypes.String, "My"),
+			"binding_information":    tftypes.NewValue(tftypes.String, "*:18409:"+host),
+			"timeouts":               bindingNullTimeouts(),
+		}
+	}
+	planRaw := tftypes.NewValue(bindingObjType(), base(bt, true))
+	stateRaw := tftypes.NewValue(bindingObjType(), base(bt, false))
+	resp := bindingModifyPlan(t, planRaw, stateRaw)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if len(resp.RequiresReplace) != 3 {
+		t.Fatalf("hostile in-place change must force replacement on the 3 in-place attributes, got %v", resp.RequiresReplace)
+	}
+	for _, want := range []string{"require_sni", "certificate_thumbprint", "certificate_store_name"} {
+		found := false
+		for _, p := range resp.RequiresReplace {
+			if p.Equal(path.Root(want)) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("RequiresReplace must include %q, got %v", want, resp.RequiresReplace)
+		}
+	}
+	if len(resp.Diagnostics.Warnings()) == 0 {
+		t.Error("forced hostile replacement must carry a documenting warning")
+	}
+}
+
+func TestWindowsIISBindingResource_ModifyPlan_PlainStaysInPlace(t *testing.T) {
+	// The 99% case is untouched: a plain-header SNI flip plans in place
+	// with no replacement and no warning.
+	base := func(host string, sni bool) map[string]tftypes.Value {
+		return map[string]tftypes.Value{
+			"id":                     tftypes.NewValue(tftypes.String, "web|https|*:18409:"+host),
+			"site_name":              tftypes.NewValue(tftypes.String, "web"),
+			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"ip_address":             tftypes.NewValue(tftypes.String, "*"),
+			"port":                   tftypes.NewValue(tftypes.Number, 18409),
+			"host_header":            tftypes.NewValue(tftypes.String, host),
+			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
+			"certificate_thumbprint": bindingNullStr(),
+			"certificate_store_name": tftypes.NewValue(tftypes.String, "My"),
+			"binding_information":    tftypes.NewValue(tftypes.String, "*:18409:"+host),
+			"timeouts":               bindingNullTimeouts(),
+		}
+	}
+	resp := bindingModifyPlan(t,
+		tftypes.NewValue(bindingObjType(), base("example.com", true)),
+		tftypes.NewValue(bindingObjType(), base("example.com", false)),
+	)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if len(resp.RequiresReplace) != 0 {
+		t.Errorf("plain in-place change must not force replacement, got %v", resp.RequiresReplace)
+	}
+	if len(resp.Diagnostics.Warnings()) != 0 {
+		t.Errorf("plain in-place change must not warn, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	// A hostile header with no in-place change plans in place too.
+	bt := "back" + "`" + "tick.example.com"
+	resp = bindingModifyPlan(t,
+		tftypes.NewValue(bindingObjType(), base(bt, true)),
+		tftypes.NewValue(bindingObjType(), base(bt, true)),
+	)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if len(resp.RequiresReplace) != 0 {
+		t.Errorf("hostile header without in-place change must not force replacement, got %v", resp.RequiresReplace)
+	}
+}
