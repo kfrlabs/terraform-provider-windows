@@ -1319,8 +1319,8 @@ func TestIISBindingCreate_HostilePostWriteTolerance(t *testing.T) {
 	// detection guards, comments, and deterministic throws that also carry
 	// the hostile-header marker (exempted from the F13 retry).
 	for _, line := range strings.Split(gotScript, "\n") {
-		if !(strings.Contains(line, "Value does not fall within the expected range") ||
-			strings.Contains(line, "Input string was not in a correct format")) {
+		if !strings.Contains(line, "Value does not fall within the expected range") &&
+			!strings.Contains(line, "Input string was not in a correct format") {
 			continue
 		}
 		trimmed := strings.TrimSpace(line)

@@ -96,7 +96,7 @@ const iisBindingWildcardEscape = "function Escape-BindingWildcard([string]$s) { 
 // certificateStoreName), so no IIS:\SslBindings property guessing is
 // needed on the read path. On an https binding whose host header makes the
 // WebAdministration property getters throw the hostile Value-range family
-// (F12: backtick U+0060), the getters are NOT defaulted to '': the read
+// (F12: backtick U+0060), the getters are NOT defaulted to ”: the read
 // throws a loud hostile-header limitation instead, so a refresh can never
 // project "SNI with no certificate" while the host still carries one (a
 // loud read error beats a lying state). http bindings keep the silent
@@ -1065,7 +1065,7 @@ try {
           $rolledBack = $true
         } catch {
           $removeErr = [string]$_.Exception.Message
-` + iisBindingXMLFallbackFragment("create") + `
+`+iisBindingXMLFallbackFragment("create")+`
           $rolledBack = $fallbackRemoved
         }
       } catch {
@@ -1318,7 +1318,7 @@ try {
     # below; otherwise the original error is rethrown and the old binding
     # is untouched (non-destructive).
     $removeErr = [string]$_.Exception.Message
-` + iisBindingXMLFallbackFragment("update") + `
+`+iisBindingXMLFallbackFragment("update")+`
     if (-not $fallbackRemoved) { throw }
     $hostilePath = $true
   }
@@ -1703,7 +1703,7 @@ try {
   # from applicationHost.config directly instead, matching the same parsed
   # tuple literally. When nothing is removed the normal error path below
   # still runs.
-` + iisBindingXMLFallbackFragment("delete") + `
+`+iisBindingXMLFallbackFragment("delete")+`
   if ($fallbackRemoved) {
     try {
       $escVerify = Escape-BindingWildcard $Name
