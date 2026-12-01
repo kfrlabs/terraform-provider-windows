@@ -286,13 +286,30 @@ func (a *IISSiteClient) runSiteEnvelope(ctx context.Context, op, name, script st
 	return resp, NewIISSiteError(mapIISSiteKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)
 }
 
+// isSiteWriteFlake reports whether err is a transient concurrent-writer
+// flake worth retrying (F16): the file-has-changed-on-disk signature (any
+// kind), or the WebAdministration NullReference which the shared
+// Classify-IIS leaves as unknown. The NullReference match additionally
+// requires the unknown kind so a site literally named like the phrase
+// (already_exists with the name interpolated into the message) is never
+// mis-retried. Only write paths consult this predicate, so a genuine
+// read-side null-ref keeps surfacing as unknown via Read.
+func isSiteWriteFlake(ae *IISSiteError) bool {
+	if IISConfigChangedOnDisk(ae.Message) {
+		return true
+	}
+	return ae.Kind == IISSiteErrorUnknown && IISConcurrentWriteNullReference(ae.Message)
+}
+
 // runSiteWrite executes a mutating script with the concurrent-writer
-// retry: only the file-has-changed-on-disk flake is retried (up to
-// iisWriteMaxAttempts attempts with backoff); transport errors and every
-// other remote failure surface immediately. When the flake persists past
-// retries it surfaces as config_locked... but sites have no config_locked
-// kind: like every other non-flake error it surfaces as unknown with the
-// original message preserved. The backoff sleep honours ctx cancellation
+// retry: the file-has-changed-on-disk flake and the transient
+// WebAdministration NullReference flake (concurrent writers racing on
+// applicationHost.config: "Object reference not set to an instance of an
+// object") are retried (up to iisWriteMaxAttempts attempts with backoff);
+// transport errors and every other remote failure surface immediately.
+// When a flake persists past retries it surfaces with its original message
+// (sites have no config_locked kind: like every other non-flake error it
+// surfaces as unknown). The backoff sleep honours ctx cancellation
 // so a timed-out operation never sleeps past its deadline.
 //
 // Create is not idempotent across retries: a first attempt may pass
@@ -314,7 +331,7 @@ func (a *IISSiteClient) runSiteWrite(
 		if !errors.As(err, &ae) {
 			return nil, err
 		}
-		if !IISConfigChangedOnDisk(ae.Message) {
+		if !isSiteWriteFlake(ae) {
 			if op == "create" && flakeErr != nil && ae.Kind == IISSiteErrorAlreadyExists {
 				return nil, flakeErr
 			}

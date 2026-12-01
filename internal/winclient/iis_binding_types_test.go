@@ -91,6 +91,35 @@ func TestParseIISBindingInformation_Canonical(t *testing.T) {
 	}
 }
 
+func TestParseIISBindingInformation_UnbracketedIPv6(t *testing.T) {
+	// IIS stores the host-native unbracketed form ("::1:443:example.com")
+	// while BuildIISBindingInformation renders the canonical bracketed
+	// form ("[::1]:443:example.com"): both must parse to the same tuple.
+	bracketedIP, bracketedPort, bracketedHost, err := ParseIISBindingInformation("[::1]:443:example.com")
+	if err != nil {
+		t.Fatalf("bracketed IPv6 unexpected error: %v", err)
+	}
+	rawIP, rawPort, rawHost, err := ParseIISBindingInformation("::1:443:example.com")
+	if err != nil {
+		t.Fatalf("unbracketed IPv6 unexpected error: %v", err)
+	}
+	if rawIP != bracketedIP || rawPort != bracketedPort || rawHost != bracketedHost {
+		t.Errorf("unbracketed got (%q, %d, %q), want (%q, %d, %q)",
+			rawIP, rawPort, rawHost, bracketedIP, bracketedPort, bracketedHost)
+	}
+	if rawIP != "::1" || rawPort != 443 || rawHost != "example.com" {
+		t.Errorf("unbracketed tuple = (%q, %d, %q), want (::1, 443, example.com)", rawIP, rawPort, rawHost)
+	}
+	// Longer unbracketed address with an empty host header.
+	ip, port, host, err := ParseIISBindingInformation("2001:db8::1:80:")
+	if err != nil {
+		t.Fatalf("unbracketed 2001:db8::1 unexpected error: %v", err)
+	}
+	if ip != "2001:db8::1" || port != 80 || host != "" {
+		t.Errorf("got (%q, %d, %q), want (2001:db8::1, 80, \"\")", ip, port, host)
+	}
+}
+
 func TestParseIISBindingInformation_Bad(t *testing.T) {
 	for _, bad := range []string{
 		"", "*:80", "*:notaport:x", "*:80abc:x", "*:0x50:x", "*: 80:x", "*:0:x", "*:65536:x",
@@ -151,7 +180,13 @@ func TestNormalizeIISBindingIPAddress(t *testing.T) {
 }
 
 func TestValidateIISBindingHostHeader(t *testing.T) {
-	for _, ok := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d"} {
+	// F06 decision: a backtick (U+0060) stays accepted on both validation
+	// layers — the cmdlet-internal match failure it triggers on delete is
+	// handled by the applicationHost.config fallback in the delete script,
+	// so rejecting it here would strand already-stored bindings instead
+	// of fixing them.
+	bt := "back" + "`" + "tick.example.com"
+	for _, ok := range []string{"", "example.com", "EXAMPLE.com", "a-b.c_d", bt} {
 		if err := ValidateIISBindingHostHeader(ok); err != nil {
 			t.Errorf("host %q should be valid, got %v", ok, err)
 		}
@@ -163,6 +198,37 @@ func TestValidateIISBindingHostHeader(t *testing.T) {
 	}
 	if got := NormalizeIISBindingHostHeader("  Example.COM "); got != "example.com" {
 		t.Errorf("host normalisation = %q, want example.com", got)
+	}
+}
+
+func TestIsIISBindingHostileHeader(t *testing.T) {
+	// F12: the cmdlet-internal match failure family (Value-range /
+	// Input-format on Remove-WebBinding, the $fresh enumeration and the
+	// certificate getters) is triggered by these literal sequences; the
+	// provider layer forces replacement for in-place changes touching
+	// them. The validator stays permissive (F06/F11): detection narrows
+	// nothing, it only reroutes the update shape.
+	bt := "back" + "`" + "tick.example.com"
+	for _, hostile := range []string{
+		bt,
+		"tfacc-s$(whoami).example.com",
+		"tfacc-s${HOME}.example.com",
+		"brack[et].example.com",
+		"trail].example.com",
+	} {
+		if !IsIISBindingHostileHeader(hostile) {
+			t.Errorf("host %q must be classified hostile", hostile)
+		}
+	}
+	for _, plain := range []string{
+		"", "example.com", "EXAMPLE.com", "a-b.c_d",
+		"cafe.example.com", "semi;colon.example.com",
+		"amp&hash#.example.com", "dollar.example.com",
+		"lone-dollar$.example.com", "paren-only).example.com",
+	} {
+		if IsIISBindingHostileHeader(plain) {
+			t.Errorf("host %q must NOT be classified hostile", plain)
+		}
 	}
 }
 

@@ -13,8 +13,13 @@
 // for it. Read matches the exact binding (site plus protocol plus
 // bindingInformation). Update removes and re-adds the binding with the new
 // certificate/SNI pair in one script (identity fields are ForceNew and are
-// never re-written). Delete removes the SSL certificate first and then the
-// binding; a missing binding is already absent.
+// never re-written; a detach clears the SSL certificate first so the
+// re-added binding cannot re-inherit it; same applicationHost.config
+// removal fallback as Delete). Delete removes the SSL certificate first
+// and then the binding (with a lock-tolerant applicationHost.config
+// fallback when the cmdlet's own host-header match cannot find a resolved
+// target) and verifies the removal by re-resolving the binding; a missing
+// binding is already absent.
 //
 // Security invariants:
 //   - Site names, protocols and every other user-supplied string are
@@ -48,6 +53,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -78,13 +84,23 @@ var iisBindingManagementPath = func(ctx context.Context, c *Client) (*Management
 // string literal.
 const iisBindingWildcardEscape = "function Escape-BindingWildcard([string]$s) { return ($s -replace '([*?\\[\\]])', '`$1') }\n"
 
-// iisBindingReadFragment defines Get-BindingData, which returns the exact
-// binding match (site plus protocol plus bindingInformation, all literal
-// -eq comparisons) as an ordered hashtable, or $null when absent. The
-// bindingInformation is split bracket-aware into ip/port/host; the
+// iisBindingReadFragment defines Get-BindingParts (bracket-aware
+// IP:port:host split), Test-BindingIdentity (parsed-tuple comparison of
+// protocol plus IP/port/host so a host-enumerated bindingInformation
+// spelling that differs textually from the canonical form — e.g. the
+// unbracketed "::1:port:host" IIS stores natively vs the canonical
+// "[::1]:port:host" — still matches) and Get-BindingData, which returns
+// the exact binding match (site plus protocol plus binding identity) as an
+// ordered hashtable, or $null when absent. The
 // certificate pair comes from the binding object itself (certificateHash /
 // certificateStoreName), so no IIS:\SslBindings property guessing is
-// needed on the read path.
+// needed on the read path. On an https binding whose host header makes the
+// WebAdministration property getters throw the hostile Value-range family
+// (F12: backtick U+0060), the getters are NOT defaulted to ”: the read
+// throws a loud hostile-header limitation instead, so a refresh can never
+// project "SNI with no certificate" while the host still carries one (a
+// loud read error beats a lying state). http bindings keep the silent
+// defaults (no certificate meaning; F06/F07/F11 paths unchanged).
 const iisBindingReadFragment = `
 function Get-BindingParts([string]$BI) {
   $ip = ''; $port = 0; $hostHeader = ''
@@ -97,10 +113,22 @@ function Get-BindingParts([string]$BI) {
     if (-not $rest.StartsWith(':')) { return $null }
     $rest = $rest.Substring(1)
   } else {
-    $first = $rest.Split(':', 3)
-    if ($first.Count -ne 3) { return $null }
-    $ip = $first[0]
-    $rest = ($first[1] + ':' + $first[2])
+    # Host-native unbracketed IPv6 (e.g. "::1:443:example.com") carries
+    # colons inside the IP, so a left Split(':',3) mis-splits (ip="",
+    # port/host garbage). Split from the right instead: the last ':'
+    # separates the host header, the one before it the port, and the
+    # remainder is the IP (IPv4, '*', '' or unbracketed IPv6 alike).
+    $hIdx = $rest.LastIndexOf(':')
+    if ($hIdx -lt 0) { return $null }
+    $hostHeader = $rest.Substring($hIdx + 1)
+    $head = $rest.Substring(0, $hIdx)
+    $pIdx = $head.LastIndexOf(':')
+    if ($pIdx -lt 0) { return $null }
+    $ip = $head.Substring(0, $pIdx)
+    $portText = $head.Substring($pIdx + 1)
+    $port = 0
+    if (-not [int]::TryParse($portText, [ref]$port)) { return $null }
+    return [ordered]@{ ip = $ip; port = $port; host_header = $hostHeader }
   }
   $tail = $rest.Split(':', 2)
   if ($tail.Count -ne 2) { return $null }
@@ -109,33 +137,63 @@ function Get-BindingParts([string]$BI) {
   return [ordered]@{ ip = $ip; port = $port; host_header = $hostHeader }
 }
 
+function Test-BindingIdentity([object]$b, [string]$Protocol, [object]$Wanted) {
+  if ([string]$b.protocol -ne $Protocol) { return $false }
+  $parts = Get-BindingParts ([string]$b.bindingInformation)
+  if ($null -eq $parts) { return $false }
+  if ([string]$parts.ip -ne [string]$Wanted.ip) { return $false }
+  if ([int]$parts.port -ne [int]$Wanted.port) { return $false }
+  if ([string]$parts.host_header -ne [string]$Wanted.host_header) { return $false }
+  return $true
+}
+
 function Get-BindingData([string]$SiteName, [string]$Protocol, [string]$BindingInfo) {
   $escSite = Escape-BindingWildcard $SiteName
+  $wanted = Get-BindingParts $BindingInfo
+  if ($null -eq $wanted) { return $null }
   $bs = @(Get-WebBinding -Name $escSite -ErrorAction Stop)
   foreach ($b in $bs) {
     if ($null -eq $b) { continue }
-    if ([string]$b.protocol -eq $Protocol -and [string]$b.bindingInformation -eq $BindingInfo) {
-      $parts = Get-BindingParts ([string]$b.bindingInformation)
-      if ($null -eq $parts) { continue }
-      $flags = 0
-      try { $flags = [int]$b.sslFlags } catch {}
-      $certHash = ''
-      try { $certHash = [string]$b.certificateHash } catch {}
-      $certStore = ''
-      try { $certStore = [string]$b.certificateStoreName } catch {}
-      $sni = $false
-      if (($flags -band 1) -ne 0) { $sni = $true }
-      return [ordered]@{
-        protocol               = [string]$b.protocol
-        binding_information    = [string]$b.bindingInformation
-        ip_address             = [string]$parts.ip
-        port                   = [int]$parts.port
-        host_header            = [string]$parts.host_header
-        ssl_flags              = $flags
-        require_sni            = $sni
-        certificate_thumbprint = $certHash
-        certificate_store_name = $certStore
-      }
+    if (-not (Test-BindingIdentity $b $Protocol $wanted)) { continue }
+    $parts = Get-BindingParts ([string]$b.bindingInformation)
+    if ($null -eq $parts) { continue }
+    $flags = 0
+    $flagsHostile = $false
+    try { $flags = [int]$b.sslFlags } catch {
+      if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $flagsHostile = $true }
+    }
+    $certHash = ''
+    $certHostile = $false
+    try { $certHash = [string]$b.certificateHash } catch {
+      if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $certHostile = $true }
+    }
+    $certStore = ''
+    try { $certStore = [string]$b.certificateStoreName } catch {}
+    # F12: never silently default hostile getters on https bindings. The
+    # WebAdministration property getters throw the same Value-range family
+    # as the enumeration on some literal host headers (backtick U+0060);
+    # projecting '' for the certificate then lies to the refresh (SNI true
+    # with no thumbprint while the host still carries the cert) and the next
+    # plan re-adds an already-bound certificate. A loud read error beats a
+    # lying state: the Update read-back below matches this signature and
+    # falls back to the XML-verified known-good values, while a plain Read
+    # surfaces it fail-closed. http bindings carry no certificate meaning,
+    # so their silent defaults stay (F06/F07/F11 paths unchanged).
+    if ($Protocol -eq 'https' -and ($flagsHostile -or $certHostile)) {
+      throw ('The certificate properties of IIS binding ''' + $BindingInfo + ''' on site ''' + $SiteName + ''' cannot be read through WebAdministration for this host header (hostile-header read limitation; Value does not fall within the expected range). The binding was found but its certificate state is unknown; inspect the site before retrying.')
+    }
+    $sni = $false
+    if (($flags -band 1) -ne 0) { $sni = $true }
+    return [ordered]@{
+      protocol               = [string]$b.protocol
+      binding_information    = [string]$b.bindingInformation
+      ip_address             = [string]$parts.ip
+      port                   = [int]$parts.port
+      host_header            = [string]$parts.host_header
+      ssl_flags              = $flags
+      require_sni            = $sni
+      certificate_thumbprint = $certHash
+      certificate_store_name = $certStore
     }
   }
   return $null
@@ -165,19 +223,46 @@ $siteNames = @(Get-ChildItem 'IIS:\Sites' -ErrorAction Stop | ForEach-Object { $
 $allBound = @()
 foreach ($sn in $siteNames) {
   $escSn = Escape-BindingWildcard $sn
-  foreach ($b in @(Get-WebBinding -Name $escSn -ErrorAction Stop)) {
+  # F13: concurrent backtick creates race this enumeration (Get-WebBinding
+  # throws Value-range via get-webconfigurationproperty on a partially
+  # written sibling). A per-site try/catch keeps one hostile site from
+  # killing the whole scan before any Emit: the site is skipped this pass
+  # and the Go writer retry re-runs the full scan after backoff. Skipping
+  # is fail-loud, never silent: a missed duplicate surfaces as
+  # already_exists/conflict from the write itself.
+  try {
+    $siteBs = @(Get-WebBinding -Name $escSn -ErrorAction Stop)
+  } catch {
+    $scanErr = [string]$_.Exception.Message
+    if ($scanErr -match 'Value does not fall within the expected range') {
+      continue
+    }
+    throw
+  }
+  foreach ($b in $siteBs) {
     if ($null -eq $b) { continue }
     $parts = Get-BindingParts ([string]$b.bindingInformation)
     if ($null -eq $parts) { continue }
     $flags = 0
     try { $flags = [int]$b.sslFlags } catch {}
+    # F12/F13: the certificate property getters can throw Value-range on
+    # hostile bindings (same .NET family as the enumeration throw); default
+    # to '' exactly like Get-BindingData so one hostile entry neither kills
+    # the scan nor forges a conflict verdict (a real clash still fails loud
+    # inside the write itself). Names are scan-scoped ($sc*): PowerShell
+    # variables are case-insensitive, so $store would clobber the script's
+    # $Store (the desired certificate store set by bindingScriptVars).
+    $scHash = ''
+    try { $scHash = [string]$b.certificateHash } catch {}
+    $scStore = ''
+    try { $scStore = [string]$b.certificateStoreName } catch {}
     $allBound += [ordered]@{
       site                = [string]$sn
       protocol            = [string]$b.protocol
       binding_information = [string]$b.bindingInformation
       ssl_flags           = $flags
-      cert_hash           = [string]$b.certificateHash
-      cert_store          = [string]$b.certificateStoreName
+      cert_hash           = $scHash
+      cert_store          = $scStore
       ip                  = [string]$parts.ip
       port                = [int]$parts.port
       host_header         = [string]$parts.host_header
@@ -201,7 +286,7 @@ if ($Thumb -ne '') {
     if ([string]$e.protocol -ne 'https') { continue }
     if ([int]$e.port -ne $Port) { continue }
     if ([string]$e.ip -ne $WantedIP) { continue }
-    if ($ExcludeSelf -and [string]$e.site -eq $Name -and [string]$e.binding_information -eq $BindingInfo) { continue }
+    if ($ExcludeSelf -and [string]$e.site -eq $Name -and [string]$e.protocol -eq $Protocol -and [string]$e.ip -eq $WantedIP -and [int]$e.port -eq $Port -and [string]$e.host_header -eq $WantedHost) { continue }
     $eSni = (([int]$e.ssl_flags -band 1) -ne 0)
     if ($sniWanted -and $eSni) {
       if ([string]$e.host_header -eq $WantedHost -and [string]$e.cert_hash -ne '' -and [string]$e.cert_hash -ne $Thumb) {
@@ -250,6 +335,79 @@ if ($Thumb -ne '') {
 }
 `
 
+// iisBindingXMLFallbackFragment renders the applicationHost.config
+// direct-edit fallback shared by the Delete and Update paths. Callers set
+// $removeErr to the Remove-WebBinding failure text before expanding it; it
+// sets $fallbackRemoved ($true only when an element was removed AND the
+// file saved). Remove-WebBinding resolves its own -HostHeader match
+// internally and cannot match some literal headers (F06: backtick U+0060
+// reports "Cannot find binding"; F11: '$()' subexpressions report "Value
+// does not fall within the expected range" and '${}' braces report "Input
+// string was not in a correct format"), even though the target was just
+// resolved via the parsed-tuple Test-BindingIdentity match — the native
+// -BindingInformation form fails identically, so the <binding> element is
+// removed from applicationHost.config directly instead, matching the same
+// parsed tuple literally. When nothing is removed the caller falls through
+// to its normal error path. The Save retries the transient file-lock
+// signature (F08: concurrent writers on applicationHost.config) with
+// backoff; a persistent lock throws into the caller's catch (loud, never
+// a silent success).
+func iisBindingXMLFallbackFragment(step string) string {
+	return fmt.Sprintf(`
+  $fallbackRemoved = $false
+  if ($removeErr -match 'Cannot find binding|was not found|Cannot find path|Value does not fall within the expected range|Input string was not in a correct format') {
+    try {
+      $cfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+      [xml]$cfgXml = Get-Content -Path $cfgPath -Raw -ErrorAction Stop
+      $siteNode = @($cfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+      if ($siteNode -and $siteNode.bindings -and $siteNode.bindings.binding) {
+        foreach ($be in @($siteNode.bindings.binding)) {
+          $beParts = Get-BindingParts ([string]$be.bindingInformation)
+          if ($null -eq $beParts) { continue }
+          if ([string]$be.protocol -ne $Protocol) { continue }
+          if ([string]$beParts.ip -ne [string]$wantedBI.ip) { continue }
+          if ([int]$beParts.port -ne [int]$wantedBI.port) { continue }
+          if ([string]$beParts.host_header -ne [string]$wantedBI.host_header) { continue }
+          [void]$siteNode.bindings.RemoveChild($be)
+          $fallbackRemoved = $true
+          break
+        }
+        if ($fallbackRemoved) {
+          $saveAttempts = 0
+          $saved = $false
+          while (-not $saved) {
+            $saveAttempts += 1
+            try {
+              $cfgXml.Save($cfgPath)
+              $saved = $true
+            } catch {
+              $saveAttemptErr = [string]$_.Exception.Message
+              # F08: transient file lock under parallel same-site deletes
+              # (concurrent WebAdministration writers + fallback XML Save
+              # racing on applicationHost.config). Bounded retries with
+              # linear backoff; a persistent lock throws into the caller's
+              # catch (loud, never a silent success). Serialised same-site
+              # deletes (Go per-site lock) shrink the window; the retries
+              # cover the residual race.
+              if ($saveAttemptErr -match 'being used by another process|process cannot access the file' -and $saveAttempts -lt 5) {
+                Start-Sleep -Milliseconds (500 * $saveAttempts)
+              } else {
+                throw
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      $saveErr = [string]$_.Exception.Message
+      $fallbackRemoved = $false
+      Emit-Err (Classify-Binding $saveErr) $saveErr @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = %s }
+      return
+    }
+  }
+`, psQuote(step))
+}
+
 // ---------------------------------------------------------------------------
 // Envelope runners
 // ---------------------------------------------------------------------------
@@ -294,14 +452,116 @@ func (b *IISBindingClient) runBindingEnvelope(ctx context.Context, op, site, scr
 	return resp, NewIISBindingError(mapIISBindingKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)
 }
 
+// isBindingScanEnumFlake reports whether msg is the transient
+// Get-WebBinding enumeration Value-range flake (F13): concurrent backtick
+// creates race the global Create/Update scan and the enumeration throws
+// "Value does not fall within the expected range" on a partially written
+// hostile sibling. Only this signature retries, and only on the create
+// path via runBindingWrite (unknown kind required, same guard as the
+// NullReference flake), so deterministic cmdlet-match failures (F06/F11/
+// F12, which carry the same text on the Remove/re-add path) are never
+// retried as flakes there -- Update/Delete keep failing fast and loud.
+// Deterministic post-write/read verification throws are excluded even
+// though they quote the same .NET phrase: they carry the hostile-header
+// limitation marker (Get-BindingData read limitation, Create $boundOkCreate
+// / Update detach/re-add verification), so they fail fast instead of
+// wasting one retry that would hit $mine->already_exists and surface the
+// original error anyway.
+func isBindingScanEnumFlake(msg string) bool {
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "value does not fall within the expected range") {
+		return false
+	}
+	return !strings.Contains(lower, "hostile-header")
+}
+
+// iisBindingSiteLocks serialises same-site binding deletes (F10/F08): the
+// cmdlet Remove-WebBinding and the XML fallback Save are read-modify-write
+// on one site's section of applicationHost.config, so parallel deletes on
+// the same site lost-update each other (F10 silent orphan) or collide on
+// the file lock (F08). One *sync.Mutex per normalised site name; the map
+// itself is a sync.Map so lock lookup needs no additional guard. No
+// codebase-wide precedent exists (app_pool/feature rely on writer retries
+// only); Create/Update share the same key space and can join later.
+var iisBindingSiteLocks sync.Map // normalised site name -> *sync.Mutex
+
+// iisBindingSiteMutex returns the canonical mutex for site (case-insensitive:
+// IIS site names compare case-insensitively host-side).
+func iisBindingSiteMutex(site string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(site))
+	m := &sync.Mutex{}
+	actual, _ := iisBindingSiteLocks.LoadOrStore(key, m)
+	if mu, ok := actual.(*sync.Mutex); ok {
+		return mu
+	}
+	return m
+}
+
+// iisBindingLockSite acquires the per-site delete mutex with bounded,
+// ctx-aware waiting: TryLock polling so a cancelled Terraform operation
+// never blocks past its deadline. The caller must call the returned unlock
+// func (defer unlock()).
+func iisBindingLockSite(ctx context.Context, site string) (func(), error) {
+	mu := iisBindingSiteMutex(site)
+	for {
+		if mu.TryLock() {
+			return mu.Unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, NewIISBindingError(IISBindingErrorUnknown,
+				`operation "delete" timed out or was cancelled while waiting for the site lock`,
+				ctx.Err(), map[string]string{"site_name": site})
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// isBindingWriteFlake reports whether err is a transient
+// concurrent-writer flake worth retrying: the file-has-changed-on-disk
+// signature (any kind), or the WebAdministration NullReference which the
+// shared Classify-IIS leaves as unknown. The NullReference match
+// additionally requires the unknown kind so a binding literally named like
+// the phrase (already_exists with the name interpolated into the message)
+// is never mis-retried.
+func isBindingWriteFlake(ae *IISBindingError) bool {
+	if IISConfigChangedOnDisk(ae.Message) {
+		return true
+	}
+	return ae.Kind == IISBindingErrorUnknown && IISConcurrentWriteNullReference(ae.Message)
+}
+
 // runBindingWrite executes a mutating script with the concurrent-writer
-// retry: only the file-has-changed-on-disk flake is retried (up to
-// iisWriteMaxAttempts attempts with backoff); transport errors and every
-// other remote failure surface immediately. The backoff sleep honours ctx
+// retry: the file-has-changed-on-disk flake and the transient
+// WebAdministration NullReference flake (concurrent one-shot 5.1 writers
+// racing on applicationHost.config: "Object reference not set to an
+// instance of an object") are retried (up to iisWriteMaxAttempts attempts
+// with backoff); transport errors and every other remote failure surface
+// immediately. The NullReference match additionally requires the unknown
+// kind (a binding literally named like the phrase surfaces as
+// already_exists with the name interpolated, never as unknown), and only
+// write paths go through this runner, so a genuine read-side null-ref
+// keeps surfacing as unknown via Read. The backoff sleep honours ctx
 // cancellation so a timed-out operation never sleeps past its deadline.
+//
+// On the create path only, the transient scan-enumeration Value-range flake
+// (F13: Get-WebBinding throwing "Value does not fall within the expected
+// range" while concurrent backtick siblings are mid-write) is also retried
+// under the same unknown-kind guard. Update/Delete keep failing fast on the
+// same text: there it marks the deterministic cmdlet-match failure
+// (F06/F11/F12) that the XML fallback already handles script-side, and a
+// Go-side retry would only replay Remove/re-add mutations.
+//
+// Create is not idempotent across retries: a first attempt may pass
+// New-WebBinding and then fail on the read-back with the flake, so the
+// retry hits the $mine guard and returns already_exists instead of the
+// flake. When op is "create" and already_exists follows an observed flake,
+// the original flake error is returned instead of the misleading
+// already_exists.
 func (b *IISBindingClient) runBindingWrite(
 	ctx context.Context, op, site, script string,
 ) (*psResponse, error) {
+	var flakeErr *IISBindingError
 	for attempt := 1; ; attempt++ {
 		resp, err := b.runBindingEnvelope(ctx, op, site, script)
 		if err == nil {
@@ -311,10 +571,66 @@ func (b *IISBindingClient) runBindingWrite(
 		if !errors.As(err, &ae) {
 			return nil, err
 		}
-		if !IISConfigChangedOnDisk(ae.Message) {
+		retryable := isBindingWriteFlake(ae)
+		if !retryable && op == "create" && ae.Kind == IISBindingErrorUnknown && isBindingScanEnumFlake(ae.Message) {
+			retryable = true
+		}
+		if !retryable {
+			if op == "create" && flakeErr != nil && ae.Kind == IISBindingErrorAlreadyExists {
+				return nil, flakeErr
+			}
 			return nil, err
 		}
+		if flakeErr == nil {
+			flakeCopy := *ae
+			flakeErr = &flakeCopy
+		}
 		if attempt >= iisWriteMaxAttempts {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(iisRetryBackoff(attempt)):
+		}
+	}
+}
+
+// iisReadMaxAttempts bounds the read retry loop (F15): one initial
+// attempt plus one retry on a transient read timeout.
+const iisReadMaxAttempts = 2
+
+// isBindingReadTimeout reports whether err is a read timeout with budget
+// left on ctx. Only the timeout stage retries: remote (Emit-Err) failures
+// are the host's answer and surface immediately, and an expired outer
+// context fails fast with the original error instead of pointlessly
+// reissuing the call.
+func isBindingReadTimeout(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// runBindingRead executes a read script with one bounded retry on
+// transient timeouts (F15: parallel-refresh reads stall past the read
+// deadline under post-apply IIS contention, then converge on retry with
+// the host state honest throughout). Reads are side-effect-free, so
+// retrying a timeout is safe — unlike writes, where the outcome of a
+// timed-out call is unknown (envelope.EnvelopeStageTimeout) and a retry
+// could double-apply. At most iisReadMaxAttempts attempts run, the backoff
+// sleep honours ctx cancellation, and every non-timeout failure (remote
+// kinds, transport, envelope parse) surfaces immediately on the first
+// attempt.
+func (b *IISBindingClient) runBindingRead(
+	ctx context.Context, op, site, script string,
+) (*psResponse, error) {
+	for attempt := 1; ; attempt++ {
+		resp, err := b.runBindingEnvelope(ctx, op, site, script)
+		if err == nil {
+			return resp, nil
+		}
+		if !isBindingReadTimeout(ctx, err) || attempt >= iisReadMaxAttempts {
 			return nil, err
 		}
 		select {
@@ -497,7 +813,26 @@ $ExcludeSelf = %s
 // import hint), on another site conflict (naming it), a missing site
 // yields site_not_found, and certificate problems yield
 // certificate_not_found / certificate_no_private_key /
-// ssl_binding_conflict.
+// ssl_binding_conflict. The post-write phase tolerates hostile headers
+// (F20): the $fresh lookup retries once; when no MWA object is obtainable
+// — or the MWA AddSslCertificate bind itself throws the hostile family
+// (SNI+backtick) — the certificate is bound via netsh and verified through
+// a netsh http show sslcert text scrape (no MWA enumeration), the read-back
+// falls back
+// to the XML-verified known-good values, and any failure rolls the
+// just-created binding back (cmdlet removal, else the XML fallback) — a
+// survivor is disclosed with its import hint, never stranded silently.
+//
+// Dimensioning note (F14/F15 family): every Go-side retry on this path is
+// bounded and ctx-aware (runBindingWrite attempts, XML Save retries, the
+// per-site delete mutex), so a single remote operation stalling under
+// parallel contention surfaces at the operation deadline fail-closed with
+// honest state — observed once as a ~10m create hang on an http backtick
+// binding while siblings succeeded (no error signature, hence no retry),
+// and once as a single read exceeding an explicit 2m read deadline during a
+// 10-way parallel refresh (reprobe green). Both are IIS-side slowness under
+// hostile parallel load, not a provider retry loop: keep scenario deadlines
+// explicit and do not mask it by inflating timeouts.
 func (b *IISBindingClient) Create(ctx context.Context, in IISBindingInput) (*IISBindingState, error) {
 	if err := ValidateIISBindingInput(in); err != nil {
 		return nil, err
@@ -514,43 +849,257 @@ if (-not ($siteNames -contains $Name)) {
   Emit-Err 'site_not_found' ('IIS site ''' + $Name + ''' was not found on this host (manage it with the windows_iis_site resource; it is never created implicitly).') @{ site_name = $Name }
   return
 }
-$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.binding_information -eq $BindingInfo }
+$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.ip -eq $WantedIP -and [int]$_.port -eq $Port -and $_.host_header -eq $WantedHost }
 if ($mine) {
   Emit-Err 'already_exists' ('IIS binding ''' + $BindingInfo + ''' (' + $Protocol + ') already exists on site ''' + $Name + ''' on this host (use ''terraform import'' to bring it under management instead of creating a duplicate).') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
   return
 }
-$other = $allBound | Where-Object { $_.site -ne $Name -and $_.protocol -eq $Protocol -and $_.binding_information -eq $BindingInfo } | Select-Object -First 1
+$other = $allBound | Where-Object { $_.site -ne $Name -and $_.protocol -eq $Protocol -and $_.ip -eq $WantedIP -and [int]$_.port -eq $Port -and $_.host_header -eq $WantedHost } | Select-Object -First 1
 if ($other) {
   Emit-Err 'conflict' ('IIS binding ''' + $BindingInfo + ''' (' + $Protocol + ') already exists on site ''' + [string]$other.site + ''' on this host: one listener cannot serve two sites. Use a different IP, port or host header.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; conflicting_site = [string]$other.site }
   return
 }
 ` + iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + fmt.Sprintf(`
+$wantedBI = Get-BindingParts $BindingInfo
+# F20: track whether New-WebBinding already mutated the host. Any failure
+# below rolls the just-created binding back (cmdlet removal, else the XML
+# fallback on the hostile trigger set) and discloses a surviving orphan
+# with its import hint — a partial create is never stranded silently
+# outside state.
+$createdBinding = $false
+$sslAdded = $false
+$sslHostPort = ''
+$sslIpPort = ''
+# F20 phase tag: the single post-write catch below covers three sub-steps
+# ($fresh lookup, certificate bind, read-back) that all throw the same
+# hostile Value-range family. The tag names the throwing phase in the
+# step string without changing any trigger, classification or retry: the
+# Go writer still keys on op plus the hostile-header marker, never on step.
+$createPhase = 'fresh'
 try {
   New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
+  $createdBinding = $true
   try {
     if ($Thumb -ne '') {
-      $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { $_.protocol -eq $Protocol -and $_.bindingInformation -eq $BindingInfo }
-      if (-not $fresh) { throw 'the new binding was not found after New-WebBinding' }
+      # Tolerant $fresh resolution (F20, mirror of the update hostile-path):
+      # the enumeration throws the hostile Value-range/Input-format family
+      # on some headers even though New-WebBinding just succeeded. One
+      # bounded settle retry; a persistently hostile enumeration binds the
+      # certificate without any MWA object method (netsh, verified via a
+      # netsh http show sslcert text scrape — no MWA enumeration).
+      $fresh = $null
+      $freshHostile = $false
       try {
-        $fresh.AddSslCertificate($Thumb, $Store)
+        $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
       } catch {
-        try { Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -ErrorAction SilentlyContinue } catch {}
-        throw
+        $freshErr = [string]$_.Exception.Message
+        if ($freshErr -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+          $freshHostile = $true
+          Start-Sleep -Milliseconds 500
+          try {
+            $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
+          } catch {
+            $freshErr2 = [string]$_.Exception.Message
+            if ($freshErr2 -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+              $fresh = $null
+              $freshHostile = $true
+            } else {
+              throw
+            }
+          }
+        } else {
+          throw
+        }
+      }
+      $createPhase = 'bind'
+      if ($fresh) {
+        try {
+          $fresh.AddSslCertificate($Thumb, $Store)
+        } catch {
+          $mwaBindErr = [string]$_.Exception.Message
+          if ($mwaBindErr -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+            # (a): the MWA AddSslCertificate call itself throws the hostile
+            # family on SNI+backtick even though $fresh resolved (the
+            # enumeration only touches protocol/bindingInformation while the
+            # SNI cert bind parses the hostname internally — same
+            # cmdlet-internal-match class as F06/F11/F12). Drop the unusable
+            # MWA object and take the MWA-object-free netsh bind below
+            # instead of failing the good create; any other error rethrows
+            # immediately, and anything unproven still throws loud into the
+            # rollback.
+            $fresh = $null
+            $freshHostile = $true
+          } else {
+            throw
+          }
+        }
+      }
+      if ($freshHostile) {
+        # No MWA object is obtainable for this header (or the MWA bind
+        # itself threw hostile), so bind the certificate through netsh
+        # (hostnameport for SNI, ipport otherwise; values travel via
+        # variables, never re-parsed, so hostile spellings stay verbatim)
+        # and verify through a netsh http show sslcert text scrape (no MWA
+        # enumeration: the IIS:\SslBindings drive walks the same
+        # WebAdministration objects — same IP/port/thumbprint/host rules as
+        # the update B1 gate). Anything unproven throws loud into the
+        # rollback below.
+        $sniWantedCreate = (([int]$SslFlags -band 1) -ne 0)
+        $sslIp = $WantedIP
+        if ($sslIp -eq '' -or $sslIp -eq '*') { $sslIp = '0.0.0.0' }
+        elseif ($sslIp.Contains(':')) { $sslIp = '[' + $sslIp + ']' }
+        if ($sniWantedCreate) { $sslHostPort = ($WantedHost + ':' + $Port) } else { $sslIpPort = ($sslIp + ':' + $Port) }
+        # Fixed provider application ID for the HTTP.sys mappings this
+        # resource owns (no application owns these bindings).
+        $sslAppId = '{a7b8c9d0-e1f2-4a5b-8c9d-0e1f2a3b4c5d}'
+        if ($sniWantedCreate) {
+          netsh http add sslcert hostnameport=$sslHostPort certhash=$Thumb appid=$sslAppId certstorename=$Store | Out-Null
+        } else {
+          netsh http add sslcert ipport=$sslIpPort certhash=$Thumb appid=$sslAppId certstorename=$Store | Out-Null
+        }
+        if ($LASTEXITCODE -ne 0) { throw ('netsh http add sslcert exited with code ' + $LASTEXITCODE + ' for binding ''' + $BindingInfo + '''') }
+        # Confirm the mapping through 'netsh http show sslcert' (plain-text
+        # scrape, no MWA enumeration): the IIS:\SslBindings drive walks the
+        # same WebAdministration objects whose getters throw the hostile
+        # family on these headers (F13 class), so it cannot confirm this
+        # entry. Labels are locale-dependent but the endpoint value
+        # (hostname:port or IP:port at end of line) and the thumbprint hex
+        # are not, so match those literally and case-insensitively within a
+        # single mapping block.
+        $boundOkCreate = $false
+        $verifyEp = $sslHostPort
+        if ($verifyEp -eq '') { $verifyEp = $sslIpPort }
+        $verifyEpRe = [regex]::Escape($verifyEp)
+        $showText = ''
+        try { $showText = (netsh http show sslcert | Out-String) } catch {}
+        foreach ($showBlock in ([string]$showText -split '\r?\n\s*\r?\n')) {
+          if ($showBlock -notmatch ('(?m):\s*' + $verifyEpRe + '\s*$')) { continue }
+          if (([string]$showBlock -replace '\s', '') -match $Thumb) { $boundOkCreate = $true; break }
+        }
+        if (-not $boundOkCreate) { throw ('the new binding ''' + $BindingInfo + ''' (' + $Protocol + ') was created but its certificate could not be confirmed through netsh http show sslcert for this host header (hostile-header limitation: the WebAdministration enumeration cannot resolve this header); the certificate state is unknown') }
+        $sslAdded = $true
+      } elseif (-not $fresh) {
+        throw 'the new binding was not found after New-WebBinding'
       }
     }
+    $createPhase = 'readback'
     try {
       $siteProps = Get-ItemProperty ('IIS:\Sites\' + $Name) -ErrorAction Stop
       if ($siteProps.serverAutoStart) { Start-Website -Name %s -ErrorAction Stop }
     } catch {
     }
-    Emit-OK (Get-BindingData $Name $Protocol $BindingInfo)
+    # Tolerant read-back (F20, mirror of the update hostile-path): the
+    # Get-BindingData getters throw the same hostile limitation on https
+    # bindings even though the write above succeeded. Fall back to the
+    # XML-verified known-good values instead of failing the good create.
+    $readBack = $null
+    try {
+      $readBack = Get-BindingData $Name $Protocol $BindingInfo
+    } catch {
+      $readErr = [string]$_.Exception.Message
+      if ($readErr -notmatch 'Value does not fall within the expected range|Input string was not in a correct format') { throw }
+      $readBack = $null
+    }
+    if ($null -eq $readBack) {
+      $vCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+      [xml]$vCfgXml = Get-Content -Path $vCfgPath -Raw -ErrorAction Stop
+      $vSite = @($vCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+      $vFound = $false
+      $vFlags = $SslFlags
+      if ($vSite -and $vSite.bindings -and $vSite.bindings.binding) {
+        foreach ($vBe in @($vSite.bindings.binding)) {
+          $vParts = Get-BindingParts ([string]$vBe.bindingInformation)
+          if ($null -eq $vParts) { continue }
+          if ([string]$vBe.protocol -eq $Protocol -and [string]$vParts.ip -eq [string]$wantedBI.ip -and [int]$vParts.port -eq [int]$wantedBI.port -and [string]$vParts.host_header -eq [string]$wantedBI.host_header) {
+            $vFound = $true
+            try { $vFlags = [int]$vBe.sslFlags } catch {}
+            break
+          }
+        }
+      }
+      if (-not $vFound) { throw 'the new binding was not found after New-WebBinding' }
+      $vSni = $false
+      if (($vFlags -band 1) -ne 0) { $vSni = $true }
+      $vThumbOut = ''
+      $vStoreOut = ''
+      if ($Thumb -ne '') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+      $readBack = [ordered]@{
+        protocol = $Protocol
+        binding_information = $BindingInfo
+        ip_address = [string]$wantedBI.ip
+        port = [int]$wantedBI.port
+        host_header = [string]$wantedBI.host_header
+        ssl_flags = $vFlags
+        require_sni = $vSni
+        certificate_thumbprint = $vThumbOut
+        certificate_store_name = $vStoreOut
+      }
+    }
+    Emit-OK ($readBack)
   } catch {
-    Emit-Err (Classify-Binding ([string]$_.Exception.Message)) ([string]$_.Exception.Message) @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'create' }
+    $createErr = [string]$_.Exception.Message
+    $createKind = Classify-Binding $createErr
+    # Roll the just-created binding back: the cmdlet removal cannot match
+    # hostile headers internally, so fall back to the XML removal on the
+    # hostile trigger set (same fragment as Delete/Update). Absence is
+    # verified through applicationHost.config (Get-BindingData itself
+    # throws on hostile headers): only a verifiably absent binding counts
+    # as rolled back, otherwise the survivor is disclosed with its import
+    # hint. The step string below carries the phase tag
+    # (create-fresh/create-bind/create-readback) so the next live failure
+    # names the throwing sub-step. NOTE: the appended notes must NOT quote
+    # the .NET Value-range/Input-format phrases: on the create path the Go
+    # writer retries unknown-kind errors carrying them as the transient F13
+    # scan flake, and a deterministic post-write failure must fail fast.
+    $rolledBack = $false
+    $discloseOrphan = $false
+    if ($createdBinding) {
+      try {
+        if ($sslAdded) {
+          try {
+            if ($sslHostPort -ne '') { netsh http delete sslcert hostnameport=$sslHostPort | Out-Null } else { netsh http delete sslcert ipport=$sslIpPort | Out-Null }
+          } catch {}
+        }
+        try {
+          Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -ErrorAction Stop | Out-Null
+          $rolledBack = $true
+        } catch {
+          $removeErr = [string]$_.Exception.Message
+`+iisBindingXMLFallbackFragment("create")+`
+          $rolledBack = $fallbackRemoved
+        }
+      } catch {
+        $rolledBack = $false
+      }
+      try {
+        $rbCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+        [xml]$rbCfgXml = Get-Content -Path $rbCfgPath -Raw -ErrorAction Stop
+        $rbSite = @($rbCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+        $rbFound = $false
+        if ($rbSite -and $rbSite.bindings -and $rbSite.bindings.binding) {
+          foreach ($rbBe in @($rbSite.bindings.binding)) {
+            $rbParts = Get-BindingParts ([string]$rbBe.bindingInformation)
+            if ($null -eq $rbParts) { continue }
+            if ([string]$rbBe.protocol -eq $Protocol -and [string]$rbParts.ip -eq [string]$wantedBI.ip -and [int]$rbParts.port -eq [int]$wantedBI.port -and [string]$rbParts.host_header -eq [string]$wantedBI.host_header) { $rbFound = $true; break }
+          }
+        }
+        $discloseOrphan = $rbFound
+      } catch {
+        $discloseOrphan = -not $rolledBack
+      }
+    }
+    if ($discloseOrphan) {
+      $createErr = $createErr + ' (the partially created binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could NOT be rolled back automatically and may still exist on the host outside Terraform state; adopt it with ''terraform import'' (ID ''' + $Name + '|' + $Protocol + '|' + $BindingInfo + ''') or remove it out-of-band before retrying)'
+    } elseif ($createdBinding) {
+      $createErr = $createErr + ' (the partially created binding was rolled back)'
+    }
+    Emit-Err $createKind $createErr @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = ('create-' + $createPhase) }
   }
 } catch {
   Emit-Err (Classify-Binding ([string]$_.Exception.Message)) ([string]$_.Exception.Message) @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'create' }
 }
 `,
+		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
@@ -570,7 +1119,9 @@ try {
 
 // Read returns the exact binding match (site plus protocol plus
 // bindingInformation), or (nil, nil) when the site or the binding does not
-// exist (drift detection).
+// exist (drift detection). Transient read timeouts under parallel-refresh
+// contention get one bounded retry (runBindingRead); every other failure
+// surfaces single-shot.
 func (b *IISBindingClient) Read(ctx context.Context, site, protocol, bindingInformation string) (*IISBindingState, error) {
 	if err := ValidateIISSiteName(site); err != nil {
 		return nil, NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
@@ -601,7 +1152,7 @@ try {
 }
 `, psQuote(site), psQuote(canonProto), psQuote(canonBI))
 
-	resp, err := b.runBindingEnvelope(ctx, "read", site, script)
+	resp, err := b.runBindingRead(ctx, "read", site, script)
 	if err != nil {
 		if IsIISBindingError(err, IISBindingErrorNotFound) {
 			return nil, nil
@@ -620,9 +1171,24 @@ try {
 // certificate in one script; identity fields (site, protocol, IP, port,
 // host) are ForceNew and are never changed here. A nil
 // CertificateThumbprint leaves the certificate untouched; a pointer to ""
-// removes it; a pointer to a thumbprint (re-)binds it. A missing site or
-// binding yields site_not_found/not_found. When the re-add fails the
-// previous binding is restored best-effort and the original error is
+// removes it; a pointer to a thumbprint (re-)binds it. A detach clears the
+// HTTP.sys SslBinding before the removal (Delete already does this
+// ordering): Remove-WebBinding alone leaves the entry behind, so the
+// re-added binding would otherwise silently re-inherit the old certificate.
+// A missing site or binding yields site_not_found/not_found. The removal
+// falls back to a direct applicationHost.config edit when the cmdlet cannot
+// match the header itself (same fallback as Delete, extended to the re-add
+// insert on the same trigger signatures; once a hostile signature is observed
+// in the script the final read-back skips the throwing WebAdministration
+// getters entirely and reports the XML-verified known-good values instead,
+// while a persistently unresolvable fresh object verifies the inherited
+// HTTP.sys SSL binding via the stable IIS:\SslBindings lookup (gated on
+// non-SNI or a hostname match) before skipping
+// the cmdlet bind — so a good re-add on a hostile header reports success
+// instead of a Value-range failure, and a read that cannot determine the
+// certificate state fails loud instead of projecting an empty thumbprint).
+// When the re-add fails
+// the previous binding is restored best-effort and the original error is
 // returned.
 func (b *IISBindingClient) Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error) {
 	if err := ValidateIISBindingInput(in); err != nil {
@@ -644,7 +1210,7 @@ if (-not ($siteNames -contains $Name)) {
   Emit-Err 'site_not_found' ('IIS site ''' + $Name + ''' was not found on this host.') @{ site_name = $Name }
   return
 }
-$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.binding_information -eq $BindingInfo }
+$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.ip -eq $WantedIP -and [int]$_.port -eq $Port -and $_.host_header -eq $WantedHost }
 if (-not $mine) {
   Emit-Err 'not_found' ('IIS binding ''' + $BindingInfo + ''' (' + $Protocol + ') was not found on site ''' + $Name + ''' on this host.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
   return
@@ -653,6 +1219,12 @@ $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
+# F20/F12 phase tag (update): the two catches below share one step shape
+# across detach-clear, remove and re-add. The tag names the throwing phase
+# in the step string without changing any trigger, classification or retry:
+# the Go writer still keys on op plus the hostile-header marker, never on
+# step. 'pre' covers the scan/pre-checks before the first phase assignment.
+$updatePhase = 'pre'
 `
 	// NOTE: $Thumb is always a string script-side ("" when the provider
 	// passes nil); the Go layer decides whether the certificate pair
@@ -660,33 +1232,357 @@ if ($OldStore -eq '') { $OldStore = 'My' }
 	// Update when it does. An empty $Thumb here therefore means "remove
 	// the certificate".
 	script += iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + fmt.Sprintf(`
+$wantedBI = Get-BindingParts $BindingInfo
+$escSite = Escape-BindingWildcard $Name
+$hostilePath = $false
 try {
-  Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -ErrorAction Stop
-  try {
-    New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
-    if ($Thumb -ne '') {
-      $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { $_.protocol -eq $Protocol -and $_.bindingInformation -eq $BindingInfo }
-      if (-not $fresh) { throw 'the re-added binding was not found after New-WebBinding' }
-      $fresh.AddSslCertificate($Thumb, $Store)
+  # F09: when the old binding carries a certificate, clear the HTTP.sys
+  # SslBinding first (Delete already does this ordering): Remove-WebBinding
+  # alone leaves the entry behind, so a detach ($Thumb empty) would let the
+  # re-added binding silently re-inherit the old certificate. Best-effort on
+  # the resolvable path: never fails the update itself. On a hostile
+  # enumeration (the binding object cannot be resolved, so the clear above
+  # never ran) the entry is removed directly via IIS:\SslBindings instead;
+  # SNI entries only match on hostname when the property is present, and an
+  # unproven clear throws loud into the restore path rather than reporting
+  # a detached '' that re-inherits (B2).
+  # F17 isolation note (no code change): the first detach on a plain host
+  # stalled once ~191s to the update timeout with zero provider output and
+  # provably no server-side effect, then converged on retry in 2s (cycle-7
+  # 32, phase timings 11s/191s/2s/8s/8s; same silent-detach shape in
+  # cycle-6 08). Unchanged host state proves a pre-mutation stall: not the
+  # Remove/re-add, not the read-back, and no Save runs on this plain path.
+  # Remaining candidates are the Get-WebBinding enumeration just below and
+  # the best-effort $certTarget.RemoveSslCertificate() call itself, whose
+  # catch{} also swallows any hang signal — indistinguishable from these
+  # timings without in-script progress markers. Deliberately no timeout
+  # wrapper or retry here: PS 5.1 has no timeout on MWA method calls and a
+  # job-based bound would change detach semantics on the normal path.
+  # Revisit only with a second isolated reproduction (32-step3 alone).
+  # F17 why no progress marker (no code change): on a hang the transport
+  # never returns an envelope — runEnvelope classifies the ctx timeout
+  # without inspecting stdout, so in-band markers streamed before the stall
+  # are discarded on exactly the path that needs them. Other streams are
+  # not part of the envelope channel, and a bound would change semantics
+  # (refused). The hang therefore stays black-box until host-side
+  # instrumentation (transcript or ETW around the two calls below) exists.
+  $updatePhase = 'detach'
+  if ($Protocol -eq 'https' -and $Thumb -eq '' -and $OldThumb -ne '') {
+    try {
+      $certTarget = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
+      if ($certTarget) { try { $certTarget.RemoveSslCertificate() } catch {} }
+    } catch {
+      $detachErr = [string]$_.Exception.Message
+      if ($detachErr -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+        $hostilePath = $true
+        $detachSni = (([int]$OldFlags -band 1) -ne 0) -or (([int]$SslFlags -band 1) -ne 0)
+        $detachCleared = $false
+        try {
+          foreach ($ds in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction Stop)) {
+            if ($null -eq $ds) { continue }
+            try { $dsPort = [int]$ds.Port } catch { continue }
+            if ($dsPort -ne $Port) { continue }
+            $dsIP = ''
+            try { $dsIP = [string]$ds.IPAddress } catch { continue }
+            $dsIpMatch = ($dsIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($dsIP -eq '*' -or $dsIP -eq '0.0.0.0'))
+            if (-not $dsIpMatch) { continue }
+            if ($detachSni) {
+              $dsHost = ''
+              try {
+                $dsPropNames = @($ds.PSObject.Properties | ForEach-Object { $_.Name })
+                foreach ($dsHn in @('Host','Hostname','HostName','hostname')) {
+                  if ($dsPropNames -contains $dsHn) { $dsHv = [string]$ds.$dsHn; if ($dsHv -ne '') { $dsHost = $dsHv; break } }
+                }
+              } catch {}
+              if ($dsHost -ne '' -and $dsHost -ne $WantedHost) { continue }
+              if ($dsHost -eq '') { throw ('the detached binding cannot be resolved through WebAdministration for this host header (hostile-header limitation; Value does not fall within the expected range) and its HTTP.sys SSL entry has no matchable hostname for ''' + $WantedHost + ''' on ' + $WantedIP + ':' + $Port) }
+            }
+            $ds | Remove-Item -Force -ErrorAction Stop
+            $detachCleared = $true
+            break
+          }
+        } catch {
+          throw
+        }
+        if (-not $detachCleared) { throw ('the detached binding cannot be resolved through WebAdministration for this host header (hostile-header limitation; Value does not fall within the expected range) and no matching HTTP.sys SSL binding was found for ' + $WantedIP + ':' + $Port) }
+      }
     }
-    Emit-OK (Get-BindingData $Name $Protocol $BindingInfo)
+  }
+  $updatePhase = 'remove'
+  try {
+    Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -ErrorAction Stop
+  } catch {
+    # F12: same XML fallback as Delete (F06/F11): the cmdlet cannot match
+    # some literal headers internally even though $mine was resolved via
+    # the parsed-tuple match. On success flow continues to the re-add
+    # below; otherwise the original error is rethrown and the old binding
+    # is untouched (non-destructive).
+    $removeErr = [string]$_.Exception.Message
+`+iisBindingXMLFallbackFragment("update")+`
+    if (-not $fallbackRemoved) { throw }
+    $hostilePath = $true
+  }
+  $updatePhase = 'readd'
+  try {
+    # F12 (re-add): the native New-WebBinding / $fresh enumeration /
+    # AddSslCertificate / Get-BindingData read-back cannot match some literal
+    # headers internally (same cmdlet-internal-match class as F06/F11 on the
+    # Remove path: backtick U+0060, '$()' and '${}' surface Value-range /
+    # Input-format errors) even though $mine was resolved via the
+    # parsed-tuple match. On those trigger signatures the binding is inserted
+    # via a direct applicationHost.config edit (same parsed tuple, same
+    # SslFlags); otherwise the original error is rethrown and the existing
+    # $OldFlags/$OldThumb restore below keeps the non-destructive guarantee
+    # (old binding intact if the re-add fails).
+    try {
+      New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
+    } catch {
+      $reAddErr = [string]$_.Exception.Message
+      if ($reAddErr -match 'Cannot find binding|was not found|Cannot find path|Value does not fall within the expected range|Input string was not in a correct format') {
+        $hostilePath = $true
+        try {
+          $reCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+          [xml]$reCfgXml = Get-Content -Path $reCfgPath -Raw -ErrorAction Stop
+          $reSite = @($reCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+          if (-not $reSite) { throw $reAddErr }
+          if (-not $reSite.bindings) { [void]$reSite.AppendChild($reCfgXml.CreateElement('bindings')) }
+          $reExists = $false
+          foreach ($reBe in @($reSite.bindings.binding)) {
+            $reParts = Get-BindingParts ([string]$reBe.bindingInformation)
+            if ($null -eq $reParts) { continue }
+            if ([string]$reBe.protocol -eq $Protocol -and [string]$reParts.ip -eq [string]$wantedBI.ip -and [int]$reParts.port -eq [int]$wantedBI.port -and [string]$reParts.host_header -eq [string]$wantedBI.host_header) { $reExists = $true; break }
+          }
+          if (-not $reExists) {
+            $newBe = $reCfgXml.CreateElement('binding')
+            $newBe.SetAttribute('protocol', $Protocol)
+            $newBe.SetAttribute('bindingInformation', $BindingInfo)
+            $newBe.SetAttribute('sslFlags', "$SslFlags")
+            [void]$reSite.bindings.AppendChild($newBe)
+            $reSaveAttempts = 0
+            $reSaved = $false
+            while (-not $reSaved) {
+              $reSaveAttempts += 1
+              try {
+                $reCfgXml.Save($reCfgPath)
+                $reSaved = $true
+              } catch {
+                $reSaveErr = [string]$_.Exception.Message
+                if ($reSaveErr -match 'being used by another process|process cannot access the file' -and $reSaveAttempts -lt 5) {
+                  Start-Sleep -Milliseconds (500 * $reSaveAttempts)
+                } else {
+                  throw
+                }
+              }
+            }
+          }
+        } catch {
+          # Surface the XML read/insert/save failure itself (e.g. a
+          # persistent file lock): it reaches the outer catch, which runs
+          # the existing $OldFlags/$OldThumb restore and reports loud.
+          throw
+        }
+      } else {
+        throw
+      }
+    }
+    $updatePhase = 'bind'
+    if ($Thumb -ne '') {
+      # Tolerant fresh resolution: the enumeration itself throws Value-range
+      # on hostile siblings (F12/F13 family). One bounded retry after a short
+      # settle keeps a transient enumeration from failing an otherwise good
+      # re-add. A persistently hostile enumeration (the binding object cannot
+      # be obtained at all, so AddSslCertificate has no target) falls back to
+      # the stable IIS:\SslBindings lookup before skipping the cmdlet bind:
+      # conclusive on non-SNI only (one HTTP.sys entry per IP:port). Two SNI
+      # bindings share *:443 with different hostnames, so an IP/port-only
+      # match could see a sibling's identical thumbprint and skip the bind
+      # while this host has no entry (B1): SNI requires a hostname match when
+      # the SslBindings entry exposes one, and anything unproven throws into
+      # the restore path below (loud, non-destructive).
+      $fresh = $null
+      $freshHostile = $false
+      try {
+        $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
+      } catch {
+        $freshErr = [string]$_.Exception.Message
+        if ($freshErr -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+          $hostilePath = $true
+          Start-Sleep -Milliseconds 500
+          try {
+            $fresh = Get-WebBinding -Name %s -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
+          } catch {
+            $freshErr2 = [string]$_.Exception.Message
+            if ($freshErr2 -match 'Value does not fall within the expected range|Input string was not in a correct format') {
+              $fresh = $null
+              $freshHostile = $true
+            } else {
+              throw
+            }
+          }
+        } else {
+          throw
+        }
+      }
+      if ($fresh) {
+        $fresh.AddSslCertificate($Thumb, $Store)
+      } elseif ($freshHostile) {
+        # B1: gate the skip on non-SNI, or on an SNI hostname match when the
+        # SslBindings entry exposes one; otherwise fail loud (see above).
+        $sniWantedUpdate = (([int]$SslFlags -band 1) -ne 0)
+        $boundOk = $false
+        foreach ($s in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
+          if ($null -eq $s) { continue }
+          try { $sPort = [int]$s.Port } catch { continue }
+          if ($sPort -ne $Port) { continue }
+          $sIP = [string]$s.IPAddress
+          $ipMatch = ($sIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($sIP -eq '*' -or $sIP -eq '0.0.0.0'))
+          if (-not $ipMatch) { continue }
+          $sThumb = ''
+          try { $sThumb = [string]$s.Thumbprint } catch { continue }
+          if ($sThumb -eq '' -or $sThumb -ne $Thumb) { continue }
+          if (-not $sniWantedUpdate) { $boundOk = $true; break }
+          $sHost = ''
+          try {
+            $sPropNames = @($s.PSObject.Properties | ForEach-Object { $_.Name })
+            foreach ($sHn in @('Host','Hostname','HostName','hostname')) {
+              if ($sPropNames -contains $sHn) { $sHv = [string]$s.$sHn; if ($sHv -ne '') { $sHost = $sHv; break } }
+            }
+          } catch {}
+          if ($sHost -ne '' -and $sHost -eq $WantedHost) { $boundOk = $true; break }
+        }
+        if (-not $boundOk) { throw ('the re-added binding cannot be resolved through WebAdministration for this host header (hostile-header limitation; Value does not fall within the expected range) and no matching HTTP.sys SSL binding was found for ' + $WantedIP + ':' + $Port) }
+      } else {
+        throw 'the re-added binding was not found after New-WebBinding'
+      }
+    }
+    $updatePhase = 'readback'
+    # Tolerant read-back (F12): the final Get-BindingData enumeration throws
+    # the same Value-range on backtick bindings even though the re-add above
+    # succeeded (live: SNI bit flipped, cert still bound). On the hostile
+    # path (a hostile signature already observed in this update) the throwing
+    # getter is avoided entirely: the result is built from the just-written
+    # values verified against applicationHost.config. Otherwise the live
+    # object is read first and the same XML-verified fallback applies on the
+    # hostile signatures. A binding verifiably absent still throws into the
+    # restore path.
+    $readBack = $null
+    if (-not $hostilePath) {
+      try {
+        $readBack = Get-BindingData $Name $Protocol $BindingInfo
+      } catch {
+        $readErr = [string]$_.Exception.Message
+        if ($readErr -notmatch 'Value does not fall within the expected range|Input string was not in a correct format') { throw }
+        $readBack = $null
+      }
+    }
+    if ($null -eq $readBack) {
+      $vCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+      [xml]$vCfgXml = Get-Content -Path $vCfgPath -Raw -ErrorAction Stop
+      $vSite = @($vCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+      $vFound = $false
+      $vFlags = $SslFlags
+      if ($vSite -and $vSite.bindings -and $vSite.bindings.binding) {
+        foreach ($vBe in @($vSite.bindings.binding)) {
+          $vParts = Get-BindingParts ([string]$vBe.bindingInformation)
+          if ($null -eq $vParts) { continue }
+          if ([string]$vBe.protocol -eq $Protocol -and [string]$vParts.ip -eq [string]$wantedBI.ip -and [int]$vParts.port -eq [int]$wantedBI.port -and [string]$vParts.host_header -eq [string]$wantedBI.host_header) {
+            $vFound = $true
+            try { $vFlags = [int]$vBe.sslFlags } catch {}
+            break
+          }
+        }
+      }
+      if (-not $vFound) { throw 'the re-added binding was not found after New-WebBinding' }
+      $vSni = $false
+      if (($vFlags -band 1) -ne 0) { $vSni = $true }
+      $vThumbOut = ''
+      $vStoreOut = ''
+      if ($Thumb -ne '') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+      $readBack = [ordered]@{
+        protocol = $Protocol
+        binding_information = $BindingInfo
+        ip_address = [string]$wantedBI.ip
+        port = [int]$wantedBI.port
+        host_header = [string]$wantedBI.host_header
+        ssl_flags = $vFlags
+        require_sni = $vSni
+        certificate_thumbprint = $vThumbOut
+        certificate_store_name = $vStoreOut
+      }
+    }
+    Emit-OK ($readBack)
   } catch {
     $addErr = [string]$_.Exception.Message
     $addKind = Classify-Binding $addErr
+    $restoreFailed = $false
     try {
       New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $OldFlags -ErrorAction SilentlyContinue | Out-Null
       if ($OldThumb -ne '') {
-        $restored = Get-WebBinding -Name %s -ErrorAction SilentlyContinue | Where-Object { $_.protocol -eq $Protocol -and $_.bindingInformation -eq $BindingInfo }
-        if ($restored) { $restored.AddSslCertificate($OldThumb, $OldStore) }
+        $restored = Get-WebBinding -Name %s -ErrorAction SilentlyContinue | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
+        if ($restored) { try { $restored.AddSslCertificate($OldThumb, $OldStore) } catch {} }
+      }
+      # M1: the cmdlet restore above cannot match hostile headers internally
+      # (same F06/F11 class as the Remove/Re-add fallbacks) and its failure
+      # is swallowed by SilentlyContinue, so verify the parsed tuple in
+      # applicationHost.config and insert the old binding when absent (same
+      # tuple check + insert + tolerant Save shape as the re-add fallback
+      # above). Any persistent failure marks the restore as failed so the
+      # error below states it loud instead of suggesting a safe retry.
+      try {
+        $rsCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+        [xml]$rsCfgXml = Get-Content -Path $rsCfgPath -Raw -ErrorAction Stop
+        $rsSite = @($rsCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+        if (-not $rsSite) { throw 'the site was not found in applicationHost.config while restoring the old binding' }
+        $rsExists = $false
+        if ($rsSite.bindings -and $rsSite.bindings.binding) {
+          foreach ($rsBe in @($rsSite.bindings.binding)) {
+            $rsParts = Get-BindingParts ([string]$rsBe.bindingInformation)
+            if ($null -eq $rsParts) { continue }
+            if ([string]$rsBe.protocol -eq $Protocol -and [string]$rsParts.ip -eq [string]$wantedBI.ip -and [int]$rsParts.port -eq [int]$wantedBI.port -and [string]$rsParts.host_header -eq [string]$wantedBI.host_header) { $rsExists = $true; break }
+          }
+        }
+        if (-not $rsExists) {
+          if (-not $rsSite.bindings) { [void]$rsSite.AppendChild($rsCfgXml.CreateElement('bindings')) }
+          $rsNewBe = $rsCfgXml.CreateElement('binding')
+          $rsNewBe.SetAttribute('protocol', $Protocol)
+          $rsNewBe.SetAttribute('bindingInformation', $BindingInfo)
+          $rsNewBe.SetAttribute('sslFlags', "$OldFlags")
+          [void]$rsSite.bindings.AppendChild($rsNewBe)
+          $rsSaveAttempts = 0
+          $rsSaved = $false
+          while (-not $rsSaved) {
+            $rsSaveAttempts += 1
+            try {
+              $rsCfgXml.Save($rsCfgPath)
+              $rsSaved = $true
+            } catch {
+              $rsSaveErr = [string]$_.Exception.Message
+              if ($rsSaveErr -match 'being used by another process|process cannot access the file' -and $rsSaveAttempts -lt 5) {
+                Start-Sleep -Milliseconds (500 * $rsSaveAttempts)
+              } else {
+                throw
+              }
+            }
+          }
+          if ($OldThumb -ne '') {
+            $rsRestored = Get-WebBinding -Name $escSite -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
+            if ($rsRestored) { $rsRestored.AddSslCertificate($OldThumb, $OldStore) } else { throw 'the restored binding was not found for certificate re-bind' }
+          }
+        }
+      } catch {
+        $restoreFailed = $true
       }
     } catch {
+      $restoreFailed = $true
     }
-    Emit-Err $addKind $addErr @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update' }
+    if ($restoreFailed) { $addErr = $addErr + ' (the original binding may NOT have been restored; restore was attempted but did not verify — inspect the site before retrying)' }
+    Emit-Err $addKind $addErr @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = ('update-' + $updatePhase) }
   }
 } catch {
-  Emit-Err (Classify-Binding ([string]$_.Exception.Message)) ([string]$_.Exception.Message) @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update' }
+  Emit-Err (Classify-Binding ([string]$_.Exception.Message)) ([string]$_.Exception.Message) @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = ('update-' + $updatePhase) }
 }
 `,
+		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
 		psQuote(psEscapeWildcard(in.SiteName)),
@@ -709,7 +1605,18 @@ try {
 // Delete removes the SSL certificate binding first (when https) and then
 // the binding itself. A missing site or binding is already absent
 // (Emit-OK, nil error). Certificate removal is best-effort: the binding
-// removal is authoritative.
+// removal is authoritative. When Remove-WebBinding reports not-found while
+// the target was resolved via the parsed-tuple match (e.g. a backtick in
+// the host header, or '$()'/'${}' sequences that surface raw .NET format
+// errors — all cases where the cmdlet cannot match the header internally),
+// the binding element is removed from applicationHost.config directly
+// instead (lock-tolerant Save). Same-site deletes are serialised Go-side
+// (F10: per-site mutex, ctx-aware) so concurrent writers cannot lost-update
+// each other into a silent orphan; the script-side verify-after-delete
+// stays as the point-in-time check inside the critical section. A
+// successful removal is verified by re-resolving the binding with bounded
+// retries: a concurrent-writer lost update that kept the binding fails loud
+// instead of orphaning silently.
 func (b *IISBindingClient) Delete(ctx context.Context, site, protocol, bindingInformation string) error {
 	if err := ValidateIISSiteName(site); err != nil {
 		return NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
@@ -722,6 +1629,18 @@ func (b *IISBindingClient) Delete(ctx context.Context, site, protocol, bindingIn
 	if err != nil {
 		return NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
 	}
+	// F10: serialise same-site deletes. Parallel destroys on one site raced
+	// read-modify-write on applicationHost.config: a sibling Save after our
+	// verify re-created our binding (lost update, state said destroyed).
+	// The mutex is per normalised site name, held for the whole script, and
+	// acquired with ctx-aware bounded waiting (never blocks past deadline).
+	// This also shrinks the F08 file-lock window; residual races keep the
+	// lock-tolerant Save retries script-side.
+	unlock, lockErr := iisBindingLockSite(ctx, site)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer unlock()
 	canonBI := BuildIISBindingInformation(ip, port, host)
 	script := fmt.Sprintf(`
 $Name = %s
@@ -735,7 +1654,8 @@ if (-not $found) {
 }
 try {
   $escSite = Escape-BindingWildcard $Name
-  $target = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { $_.protocol -eq $Protocol -and $_.bindingInformation -eq $BindingInfo } | Select-Object -First 1
+  $wantedBI = Get-BindingParts $BindingInfo
+  $target = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
   if (-not $target) {
     Emit-OK ([ordered]@{ deleted = $true; note = 'already_absent' })
     return
@@ -744,9 +1664,57 @@ try {
     try { $target.RemoveSslCertificate() } catch {}
   }
   Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress %s -Port %d -HostHeader %s -ErrorAction Stop
+  # F10 verify-after-delete: a concurrent writer can overwrite this removal
+  # (lost update) after the cmdlet succeeds, which previously reported
+  # success while the host kept the binding. Re-resolve bounded times and
+  # retry the removal while the binding is still present; a binding that
+  # survives fails loud instead of reporting a silent success.
+  $removeErr = ''
+  $delAttempts = 0
+  $stillDel = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
+  while ($stillDel -and $delAttempts -lt 3) {
+    $delAttempts += 1
+    Start-Sleep -Milliseconds (200 * $delAttempts)
+    try {
+      if ($Protocol -eq 'https') {
+        $retryTarget = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
+        if ($retryTarget) { try { $retryTarget.RemoveSslCertificate() } catch {} }
+      }
+      Remove-WebBinding -Name $escSite -Protocol $Protocol -IPAddress ([string]$wantedBI.ip) -Port ([int]$wantedBI.port) -HostHeader ([string]$wantedBI.host_header) -ErrorAction Stop
+    } catch {
+      $removeErr = [string]$_.Exception.Message
+      break
+    }
+    $stillDel = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
+  }
+  if ($stillDel) {
+    if ($removeErr -eq '') { $removeErr = 'the IIS binding is still present after removal: concurrent writers on applicationHost.config overwrote the delete, retry the destroy' }
+    throw $removeErr
+  }
   Emit-OK ([ordered]@{ deleted = $true })
 } catch {
   $removeErr = [string]$_.Exception.Message
+  # F06/F11 XML fallback: Remove-WebBinding resolves its own -HostHeader
+  # match internally and cannot match some literal headers even though
+  # $target was just resolved via the parsed-tuple Test-BindingIdentity
+  # match (Refresh proves the binding exists). The native
+  # -BindingInformation form fails identically, so retrying the cmdlet
+  # cannot help: the shared fragment below removes the <binding> element
+  # from applicationHost.config directly instead, matching the same parsed
+  # tuple literally. When nothing is removed the normal error path below
+  # still runs.
+`+iisBindingXMLFallbackFragment("delete")+`
+  if ($fallbackRemoved) {
+    try {
+      $escVerify = Escape-BindingWildcard $Name
+      $wantedVerify = Get-BindingParts $BindingInfo
+      $stillAfter = @(Get-WebBinding -Name $escVerify -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedVerify } | Select-Object -First 1
+      if (-not $stillAfter) {
+        Emit-OK ([ordered]@{ deleted = $true })
+        return
+      }
+    } catch {}
+  }
   # A concurrent destroy (Remove-Website tearing the site down while this
   # binding is removed — e.g. no dependency edge when names are literals,
   # as in import-adopted configurations) can fail the removal even though
@@ -758,7 +1726,7 @@ try {
     $siteGone = -not (Get-ChildItem 'IIS:\Sites' -ErrorAction Stop | Where-Object { $_.Name -eq $Name })
     $bindingGone = $true
     if (-not $siteGone) {
-      $still = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { $_.protocol -eq $Protocol -and $_.bindingInformation -eq $BindingInfo } | Select-Object -First 1
+      $still = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
       if ($still) { $bindingGone = $false }
     }
     if ($siteGone -or $bindingGone) {

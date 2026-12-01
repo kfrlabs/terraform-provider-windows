@@ -250,6 +250,25 @@ func ValidateIISBindingHostHeader(host string) error {
 	return nil
 }
 
+// IsIISBindingHostileHeader reports whether a validator-legal host header
+// carries a literal sequence the WebAdministration cmdlets cannot match
+// internally (F06/F11/F12 family): a backtick (U+0060), a '$()'
+// subexpression, a '${}' brace variable, or brackets. Transport (psQuote
+// single-quote literals) and the parsed-tuple Test-BindingIdentity match
+// round-trip these values verbatim, but the Remove-WebBinding /
+// New-WebBinding enumeration and the certificate property getters throw the
+// .NET Value-range/Input-format family on them. The provider layer forces
+// replacement (delete+create) for in-place changes touching such headers
+// instead of native in-place mutation; the winclient Delete/Update/Create
+// paths tolerate them via the applicationHost.config fallback.
+func IsIISBindingHostileHeader(host string) bool {
+	return strings.Contains(host, "`") ||
+		strings.Contains(host, "$(") ||
+		strings.Contains(host, "${") ||
+		strings.Contains(host, "[") ||
+		strings.Contains(host, "]")
+}
+
 // iisBindingThumbprintRe matches a normalised thumbprint: 40 hex digits.
 var iisBindingThumbprintRe = regexp.MustCompile(`^[0-9A-F]{40}$`)
 
@@ -302,12 +321,23 @@ func ParseIISBindingInformation(bindingInformation string) (ip string, port int6
 		}
 		rest = rest[1:]
 	} else {
-		parts := strings.SplitN(s, ":", 3)
-		if len(parts) != 3 {
+		// Host-native unbracketed IPv6 (e.g. "::1:443:example.com")
+		// carries colons inside the IP, so a left SplitN(':',3)
+		// mis-splits. Split from the right: the last ':' separates
+		// the host header, the one before it the port, and the
+		// remainder is the IP.
+		hIdx := strings.LastIndex(s, ":")
+		if hIdx < 0 {
 			return "", 0, "", fmt.Errorf("invalid IIS binding information %q: want \"IP:port:hostheader\"", bindingInformation)
 		}
-		ip = parts[0]
-		rest = parts[1] + ":" + parts[2]
+		hostPart := s[hIdx+1:]
+		head := s[:hIdx]
+		pIdx := strings.LastIndex(head, ":")
+		if pIdx < 0 {
+			return "", 0, "", fmt.Errorf("invalid IIS binding information %q: want \"IP:port:hostheader\"", bindingInformation)
+		}
+		ip = head[:pIdx]
+		rest = head[pIdx+1:] + ":" + hostPart
 	}
 	tail := strings.SplitN(rest, ":", 2)
 	if len(tail) != 2 {

@@ -1,0 +1,86 @@
+# Matrice de maturité acceptance — ressources `windows_*`
+
+Date : 2026-11-30. Source : PR mergées (campagnes `/terraform/acc-cycles`,
+salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
+lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir).
+
+## Échelle
+
+| Niveau | Signification |
+|---|---|
+| **Mûre** | Campagne live multi-cycles (ou salvo intensif multi-bugs) : bugs reproduits au minimal, corrigés, **re-vérifiés live**, régressions verrouillées (`test/acc/<r>/` ou tests unitaires). |
+| **Partielle** | Au moins 1 bug trouvé et corrigé en live Terraform CLI (LAB 201 → LAB 203), mais pas de campagne multi-cycles dédiée. |
+| **Standard CI** | Tests `*_acc_test.go` + lanes `testacc-windows.yml` (gate blocking, matrice `password`/`publickey`), jamais exercée en campagne live dédiée. |
+
+`docs/` est généré (`make docs`, drift gate blocking) : cette matrice vit ici, pas dans `docs/`.
+
+## Vue d'ensemble (34 ressources)
+
+Mûres : 8 · Partielles : 12 · Standard CI : 14.
+
+### Mûres (8)
+
+| Ressource | Preuve | Détails |
+|---|---|---|
+| `firewall_rule` | PR #436, 7+ cycles, 8 findings, 9 `regress-*` | F01–F04 (cycle 2), F08 (cycle 4), F10/F11 (cycle 6), F14/F15 ; régressions F01,F02,F03,F04,F08,F10,F11,F14,F15. Campagne la plus poussée. |
+| `iis_app_pool` | PR #438, cycles 3–5, 7 findings, 4 `regress-*` | F01/F02 validateurs (periodic 432000, schedule HH:MM:00), F05/F06/F07 lecture `periodicRestart` via `Get-WebConfiguration`, F08 retry écriture concurrente. Réserve : cycle 1 `blocked` (lab-runner sans capacité d'exécution), base lifecycle non rejouée. |
+| `iis_site` | PR #433 + salvos #423/#424, F01–F03, 3 `regress-*` | F01 `site_id` max ignoré → NRE destroy, F02 apostrophe casse XPath MWA, F03 conflit `site_id`. Cycle 1 : 8/8 pass. |
+| `file_acl` | PR #434, cycles 1–2, F01+F02, 2 `regress-*` | F01 plan import non vide (identité SID + preserve + computed), F02 validateur droits insensible à la casse. Cycle 1 : 7/7 après 3 tentatives. |
+| `directory` | PR #435, cycles 1–2, F01, 1 `regress-*` | F01 ordre canonique `attributes` + validateurs. Cycle 1 : 7/7 sans bug (clean-streak 1/2). |
+| `scheduled_task` | PR #432 + salvo #425, F01, 1 `regress-*` | F01 import `logon_type` ; cycle 1 : 5/5, cycle 2 : 15/15. Salvo #425 : `StopExisting` rejeté au plan (OneOf réduit). |
+| `legacy_package` | Salvos #426/#427/#428/#430, 6+ bugs live | Checksum uppercase, import defaults (`display_name_match`, `keep_log`), range `valid_exit_codes`, phantom hive vide (high), résidu EXE silencieux (high), collision downloads parallèles, args non quotés (high). |
+| `winget_package` | Salvos #423/#426–#429, 4+ bugs live | Upgrade silencieux no-op → `upgrade_not_converged` (state mensonger soigné), import trim, DS `not_found` honnête, pin/upgrade/downgrade vérifiés E2E. |
+
+### Partielles (12) — 1+ bug live corrigé, pas de campagne dédiée
+
+| Ressource | Preuve |
+|---|---|
+| `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Reste « Partielle » (findings ouverts). |
+| `service` | #425 : échec changement statut masquant le retry (high, state resté `Stopped`) ; #391 findings service. |
+| `certificate` | #422 : import rewrap DER-identique forçait un replace (modifier `certificatePEMRequiresReplace`). |
+| `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan. |
+| `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
+| `registry_value` | #422 + #392 : `REG_SZ` vide, secrets via stdin JSON (#408). |
+| `local_group` | #422 : cap description 48 (pas 256) + `invalid_parameter`. |
+| `local_user` | #422 : classifieur `invalid_parameter` ; fixture acc (#65). Touchette seulement. |
+| `firewall_profile` | #384 (create config partielle) + #385 (GpoBoolean quotés). |
+| `net_ip_address` | #423 : `-SkipAsSource $true` obligatoire au create. |
+| `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
+| `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM). |
+
+### Standard CI (14) — acc tests + lanes, aucune campagne live
+
+| Ressource | Note |
+|---|---|
+| `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
+| `dns_client` | Tests scindés (#265), jamais de salvo. Ne jamais viser l'interface MGMT en live. |
+| `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
+| `environment_variable` | Lane `scheduling`, rien en live. |
+| `eventlog` | Singleton (`restore_on_destroy`), rien en live. |
+| `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
+| `local_group_member` | Lane `identity-net`, rien en live. |
+| `net_route` | Fixtures réparées (#275) ; interface TEST uniquement en live. |
+| `ntp` | Singleton, import ajouté (#374). |
+| `power_plan` | Singleton, rien en live. |
+| `registry_key` | Rien en live (cf. `registry_value` partielle). |
+| `smb_share` | Fix 32-bit (#252), rien en live. |
+| `timezone` | Singleton, import ajouté (#374). |
+| `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
+
+Data sources de collection (`os_info`, `installed_software`, `local_users`, `local_groups`,
+`network_adapters`, `domain_membership` DS) : Standard CI uniquement.
+
+## Lacunes à combler en priorité
+
+1. `service` : le plus proche de « mûre », il ne manque qu'une campagne `/terraform/acc-cycles` (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
+2. Singletons (`ntp`, `timezone`, `power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine).
+3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
+4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
+
+## Comment faire passer une ressource à « mûre »
+
+```
+/terraform/acc-resource RESOURCE=windows_<nom>
+```
+puis cycles (`CYCLES=10`, `STOP_WHEN_CLEAN=2`) jusqu'à 2 cycles consécutifs sans
+nouveau `provider_bug`, avec `test/acc/<r>/regress-Fxx/` commis par finding.
