@@ -42,7 +42,10 @@ Orchestrator: `commands/terraform/acc-cycles.md`. It runs `/terraform/acc-resour
 several times in a row on the same resource and branch (`test/acc-cycles-<r>-<ts>`), with
 different `SCENARIOS`/`FOCUS` per cycle (driven mode: `BRANCH=…`, `COMMIT=cycle`). Each
 cycle that validates fixes produces one commit, pushed right away; the PR is opened at the
-end with `work/acc/<r>/cycles-<ts>/SUMMARY.md` as body.
+end with `work/acc/<r>/cycles-<ts>/SUMMARY.md` as body. Without `RESOURCE`, it
+auto-selects one resource from `test/acc/MATURITY.md` (lacunes first, never
+`risk: forbidden`, never already mature) and updates that matrix in a final
+`docs(acc)` commit.
 
 Subagents never touch git. Orchestrators decide branches, commits and PRs but delegate
 them to the global agents: `git-inspector` (read-only checks), `git-operator` (branch,
