@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Manages the Windows Time service (W32Time) time source of a remote Windows machine over SSH/PowerShell.
   The time source is a singleton: the host always has exactly one, so creating this resource never provisions anything new — it only writes the W32Time registry values in place (HKLM\SYSTEM\CurrentControlSet\Services\W32Time), runs w32tm /config /update (and, by default, a warning-only w32tm /resync /rediscover), and deleting it makes no remote change unless restore_on_destroy is set. No w32tm query output is ever parsed (its text is localised): the registry is the source of truth.
-  type selects the sync type (NTP, NT5DS, AllSync, NoSync). servers carries the NTP peers (NtpServer, addr,flags space-separated, order preserved) — required for NTP/AllSync, forbidden for NT5DS/NoSync. Peer flags default to 0x9 (SpecialInterval + Client) and are normalised to lower-case.
+  type selects the sync type (NTP, NT5DS, AllSync, NoSync). servers carries the NTP peers (NtpServer, addr,flags space-separated, order preserved) — required for NTP/AllSync, forbidden for NT5DS/NoSync. Peer flags default to 0x9 (SpecialInterval + Client).
   By default the W32Time service is set to Automatic start and started (manage_service); set it to false when a windows_service resource owns W32Time. The Terraform resource ID is anchored on id (HKLM MachineGuid), not on the time source, so it survives configuration changes.
   Destroy is a no-op by default: a Windows machine cannot exist without a time source; terraform destroy only removes the resource from state unless restore_on_destroy re-applies the pre-existing values.
   Import format: any non-empty ID (its value is ignored; the live time source is adopted, e.g. current).
@@ -17,7 +17,7 @@ Manages the Windows Time service (W32Time) time source of a remote Windows machi
 
 The time source is a **singleton**: the host always has exactly one, so creating this resource never provisions anything new — it only writes the W32Time registry values in place (`HKLM\SYSTEM\CurrentControlSet\Services\W32Time`), runs `w32tm /config /update` (and, by default, a warning-only `w32tm /resync /rediscover`), and deleting it makes no remote change unless `restore_on_destroy` is set. No `w32tm` query output is ever parsed (its text is localised): the registry is the source of truth.
 
-`type` selects the sync type (`NTP`, `NT5DS`, `AllSync`, `NoSync`). `servers` carries the NTP peers (`NtpServer`, `addr,flags` space-separated, order preserved) — required for `NTP`/`AllSync`, forbidden for `NT5DS`/`NoSync`. Peer flags default to `0x9` (SpecialInterval + Client) and are normalised to lower-case.
+`type` selects the sync type (`NTP`, `NT5DS`, `AllSync`, `NoSync`). `servers` carries the NTP peers (`NtpServer`, `addr,flags` space-separated, order preserved) — required for `NTP`/`AllSync`, forbidden for `NT5DS`/`NoSync`. Peer flags default to `0x9` (SpecialInterval + Client).
 
 By default the `W32Time` service is set to `Automatic` start and started (`manage_service`); set it to `false` when a `windows_service` resource owns W32Time. The Terraform resource ID is anchored on `id` (HKLM `MachineGuid`), not on the time source, so it survives configuration changes.
 
@@ -120,7 +120,7 @@ Required:
 
 Optional:
 
-- `flags` (String) Per-peer flags. Hex `0x1`-`0xF`, normalised to lower-case. Default: `0x9` (SpecialInterval + Client).
+- `flags` (String) Per-peer flags. Hex `0x1`-`0xF`. Default: `0x9` (SpecialInterval + Client).
 
 
 <a id="nestedatt--timeouts"></a>
