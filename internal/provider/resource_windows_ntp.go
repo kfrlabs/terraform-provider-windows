@@ -117,29 +117,6 @@ func ntpServerElementObjectType() attr.Type {
 	return types.ObjectType{AttrTypes: ntpServerElementAttrTypes()}
 }
 
-// ntpLowercaseFlagsModifier is a plan modifier normalising peer flags to
-// lower-case (the canonical "0xN" spelling the host stores). Without it a
-// configured "0X9" would plan a perpetual diff against the observed "0x9".
-type ntpLowercaseFlagsModifier struct{}
-
-// Description returns a human-readable description for plan output.
-func (ntpLowercaseFlagsModifier) Description(_ context.Context) string {
-	return "Normalises NTP peer flags to lower-case."
-}
-
-// MarkdownDescription returns the Markdown variant of Description.
-func (m ntpLowercaseFlagsModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-// PlanModifyString lower-cases a known, non-null flags value.
-func (ntpLowercaseFlagsModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
-		return
-	}
-	resp.PlanValue = types.StringValue(strings.ToLower(req.PlanValue.ValueString()))
-}
-
 // Metadata sets the resource type name ("windows_ntp").
 func (r *windowsNTPResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_ntp"
@@ -161,7 +138,7 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 			"`restore_on_destroy` is set. No `w32tm` query output is ever parsed (its text is localised): the registry is the source of truth.\n\n" +
 			"`type` selects the sync type (`NTP`, `NT5DS`, `AllSync`, `NoSync`). `servers` carries the NTP peers (`NtpServer`, " +
 			"`addr,flags` space-separated, order preserved) — required for `NTP`/`AllSync`, forbidden for `NT5DS`/`NoSync`. " +
-			"Peer flags default to `0x9` (SpecialInterval + Client) and are normalised to lower-case.\n\n" +
+			"Peer flags default to `0x9` (SpecialInterval + Client).\n\n" +
 			"By default the `W32Time` service is set to `Automatic` start and started (`manage_service`); set it to `false` when a " +
 			"`windows_service` resource owns W32Time. The Terraform resource ID is anchored on `id` (HKLM `MachineGuid`), not on the time source, " +
 			"so it survives configuration changes.\n\n" +
@@ -205,13 +182,10 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 							Optional:            true,
 							Computed:            true,
 							Default:             stringdefault.StaticString(winclient.DefaultNTPPeerFlags),
-							Description:         "Per-peer flags. Hex 0x1-0xF, normalised to lower-case. Default: 0x9 (SpecialInterval + Client).",
-							MarkdownDescription: "Per-peer flags. Hex `0x1`-`0xF`, normalised to lower-case. Default: `0x9` (SpecialInterval + Client).",
+							Description:         "Per-peer flags. Hex 0x1-0xF. Default: 0x9 (SpecialInterval + Client).",
+							MarkdownDescription: "Per-peer flags. Hex `0x1`-`0xF`. Default: `0x9` (SpecialInterval + Client).",
 							Validators: []validator.String{
 								stringvalidator.RegexMatches(ntpServerFlagsRegex, ntpServerFlagsRegexDesc),
-							},
-							PlanModifiers: []planmodifier.String{
-								ntpLowercaseFlagsModifier{},
 							},
 						},
 					},
@@ -307,7 +281,7 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 var (
 	ntpServerAddressRegex     = regexp.MustCompile(`^[^\s,]+$`)
 	ntpServerAddressRegexDesc = "must not contain whitespace or commas"
-	ntpServerFlagsRegex       = regexp.MustCompile(`(?i)^0x[1-9a-f]$`)
+	ntpServerFlagsRegex       = regexp.MustCompile(`^0x[1-9a-f]$`)
 	ntpServerFlagsRegexDesc   = "must be hex 0x1-0xF (e.g. 0x9)"
 )
 

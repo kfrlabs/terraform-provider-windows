@@ -1,8 +1,10 @@
 # Matrice de maturité acceptance — ressources `windows_*`
 
-Date : 2026-11-30. Source : PR mergées (campagnes `/terraform/acc-cycles`,
+Date : 2026-12-02. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
-lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir).
+lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
+campagne `test/acc-cycles-service-2612012136` (4 cycles, PR #442 mergée),
+campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir).
 
 ## Échelle
 
@@ -16,7 +18,7 @@ lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-26112
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 8 · Partielles : 12 · Standard CI : 14.
+Mûres : 9 · Partielles : 12 · Standard CI : 13.
 
 ### Mûres (8)
 
@@ -30,6 +32,7 @@ Mûres : 8 · Partielles : 12 · Standard CI : 14.
 | `scheduled_task` | PR #432 + salvo #425, F01, 1 `regress-*` | F01 import `logon_type` ; cycle 1 : 5/5, cycle 2 : 15/15. Salvo #425 : `StopExisting` rejeté au plan (OneOf réduit). |
 | `legacy_package` | Salvos #426/#427/#428/#430, 6+ bugs live | Checksum uppercase, import defaults (`display_name_match`, `keep_log`), range `valid_exit_codes`, phantom hive vide (high), résidu EXE silencieux (high), collision downloads parallèles, args non quotés (high). |
 | `winget_package` | Salvos #423/#426–#429, 4+ bugs live | Upgrade silencieux no-op → `upgrade_not_converged` (state mensonger soigné), import trim, DS `not_found` honnête, pin/upgrade/downgrade vérifiés E2E. |
+| `ntp` | Campagne `test/acc-cycles-ntp-2612021418` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) flags `0X1` acceptés puis invalid-plan → validateur strict `^0x[1-9a-f]$` (refus plan-time propre), re-vérifié live (regress-F01 + rechecks cycles 3–4, 0 crash). Cycle 1 : 4/4, cycle 2 : 9/10, cycle 3 : 8/8, cycle 4 : 6/6. 02/03 cycle 4 = scenario_error outputs-staleness documentés (pas provider). |
 
 ### Partielles (12) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -60,7 +63,6 @@ Mûres : 8 · Partielles : 12 · Standard CI : 14.
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
 | `local_group_member` | Lane `identity-net`, rien en live. |
 | `net_route` | Fixtures réparées (#275) ; interface TEST uniquement en live. |
-| `ntp` | Singleton, import ajouté (#374). |
 | `power_plan` | Singleton, rien en live. |
 | `registry_key` | Rien en live (cf. `registry_value` partielle). |
 | `smb_share` | Fix 32-bit (#252), rien en live. |
@@ -73,7 +75,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 ## Lacunes à combler en priorité
 
 1. `service` : campagne `test/acc-cycles-service-2612012136` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2`, PR #442) — reste « Partielle » (F01/F05 ouverts, fixes F02/F03/F04 stashed à splitter) ; terminer F01/F05 après split. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
-2. Singletons (`ntp`, `timezone`, `power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine).
+2. Singletons (`timezone`, `power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 
