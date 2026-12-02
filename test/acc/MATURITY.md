@@ -4,7 +4,8 @@ Date : 2026-12-02. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
 lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
 campagne `test/acc-cycles-service-2612012136` (4 cycles, PR #442 mergée),
-campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir).
+campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
+campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR à venir).
 
 ## Échelle
 
@@ -18,9 +19,9 @@ campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir).
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 9 · Partielles : 12 · Standard CI : 13.
+Mûres : 10 · Partielles : 12 · Standard CI : 12.
 
-### Mûres (8)
+### Mûres (10)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -33,6 +34,7 @@ Mûres : 9 · Partielles : 12 · Standard CI : 13.
 | `legacy_package` | Salvos #426/#427/#428/#430, 6+ bugs live | Checksum uppercase, import defaults (`display_name_match`, `keep_log`), range `valid_exit_codes`, phantom hive vide (high), résidu EXE silencieux (high), collision downloads parallèles, args non quotés (high). |
 | `winget_package` | Salvos #423/#426–#429, 4+ bugs live | Upgrade silencieux no-op → `upgrade_not_converged` (state mensonger soigné), import trim, DS `not_found` honnête, pin/upgrade/downgrade vérifiés E2E. |
 | `ntp` | Campagne `test/acc-cycles-ntp-2612021418` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) flags `0X1` acceptés puis invalid-plan → validateur strict `^0x[1-9a-f]$` (refus plan-time propre), re-vérifié live (regress-F01 + rechecks cycles 3–4, 0 crash). Cycle 1 : 4/4, cycle 2 : 9/10, cycle 3 : 8/8, cycle 4 : 6/6. 02/03 cycle 4 = scenario_error outputs-staleness documentés (pas provider). |
+| `timezone` | Campagne `test/acc-cycles-timezone-2612021827` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) casse `utc` vs live `UTC` → `inconsistent result after apply` (tainted) → `modelFromTimezoneState` préserve l'orthographe planifiée si `timezoneIDsEqual`, re-vérifié live (regress-F01 + rechecks cycles 3–4, plans vides). Cycle 1 : 4/4, cycle 2 : 7/9 initial puis 4/4 rerun, cycle 3 : 8/8, cycle 4 : 5/5. 0 ouvert. |
 
 ### Partielles (12) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -51,7 +53,7 @@ Mûres : 9 · Partielles : 12 · Standard CI : 13.
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM). |
 
-### Standard CI (14) — acc tests + lanes, aucune campagne live
+### Standard CI (12) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
@@ -66,7 +68,6 @@ Mûres : 9 · Partielles : 12 · Standard CI : 13.
 | `power_plan` | Singleton, rien en live. |
 | `registry_key` | Rien en live (cf. `registry_value` partielle). |
 | `smb_share` | Fix 32-bit (#252), rien en live. |
-| `timezone` | Singleton, import ajouté (#374). |
 | `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
 
 Data sources de collection (`os_info`, `installed_software`, `local_users`, `local_groups`,
@@ -75,7 +76,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 ## Lacunes à combler en priorité
 
 1. `service` : campagne `test/acc-cycles-service-2612012136` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2`, PR #442) — reste « Partielle » (F01/F05 ouverts, fixes F02/F03/F04 stashed à splitter) ; terminer F01/F05 après split. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
-2. Singletons (`timezone`, `power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
+2. Singletons (`power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 
