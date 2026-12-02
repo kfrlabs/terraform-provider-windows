@@ -9,11 +9,11 @@
 //	Metadata              — returns "windows_ntp"
 //	Schema                — type Required + OneOf, servers Optional+Computed
 //	                        (address Required + no-space/comma validator,
-//	                        flags default 0x9 + hex validator + lower-case
-//	                        modifier), poll 16-86400, phase corrections >= 0,
+//	                        flags default 0x9 + strict lower-case hex
+//	                        validator, no plan modifier), poll 16-86400, phase corrections >= 0,
 //	                        manage_service/resync defaults true,
 //	                        restore_on_destroy default false, timeouts 5m
-//	Flags modifier        — "0X9" normalises to "0x9", null/unknown skipped
+//	Flags case            — "0X9"/"0X1" rejected (strict lower-case), "0x1"/"0xf" accepted
 //	Config matrix         — peers required for NTP/AllSync, forbidden for
 //	                        NT5DS/NoSync; poll-without-0x1 warns
 //	Create (happy)        — snapshot captured when restore_on_destroy,
@@ -42,7 +42,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -260,8 +259,8 @@ func TestWindowsNTPResource_Schema(t *testing.T) {
 	if len(flagsAttr.Validators) == 0 {
 		t.Error("servers[].flags must carry the hex validator")
 	}
-	if len(flagsAttr.PlanModifiers) == 0 {
-		t.Error("servers[].flags must carry the lower-case plan modifier")
+	if len(flagsAttr.PlanModifiers) != 0 {
+		t.Error("servers[].flags must not carry a plan modifier: the validator rejects anything it would rewrite")
 	}
 	for _, n := range []string{"manage_service", "resync_on_apply", "restore_on_destroy"} {
 		a, ok := s.Attributes[n].(schema.BoolAttribute)
@@ -363,7 +362,12 @@ func TestNTPServerElementValidators(t *testing.T) {
 	}{
 		{types.StringValue("0x9"), false},
 		{types.StringValue("0x1"), false},
-		{types.StringValue("0Xf"), false},
+		{types.StringValue("0xf"), false},
+		{types.StringValue("0xa"), false},
+		{types.StringValue("0X1"), true},
+		{types.StringValue("0X9"), true},
+		{types.StringValue("0Xf"), true},
+		{types.StringValue("0xF"), true},
 		{types.StringValue("0x0"), true},
 		{types.StringValue("0x10"), true},
 		{types.StringValue("9"), true},
@@ -385,20 +389,45 @@ func TestNTPServerElementValidators(t *testing.T) {
 	}
 }
 
-func TestNTPLowercaseFlagsModifier(t *testing.T) {
-	m := ntpLowercaseFlagsModifier{}
-	if m.Description(context.Background()) == "" || m.MarkdownDescription(context.Background()) == "" {
-		t.Error("modifier descriptions must not be empty")
+func TestNTPFlagsRejectUppercaseFailClosed(t *testing.T) {
+	// Regression for F01: the flags validator is strict lower-case
+	// (^0x[1-9a-f]$) and no plan modifier rewrites the value, so an
+	// uppercase config such as "0X1" is rejected at validation time
+	// instead of reaching the core as a plan/config mismatch
+	// ("planned cty.StringVal(0x1) does not match config cty.StringVal(0X1)").
+	s := windowsNTPSchemaDefinition(context.Background())
+	serversAttr, ok := s.Attributes["servers"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("expected schema.ListNestedAttribute, got %T", s.Attributes["servers"])
 	}
-	resp := &planmodifier.StringResponse{PlanValue: types.StringValue("0X9")}
-	m.PlanModifyString(context.Background(), planmodifier.StringRequest{PlanValue: types.StringValue("0X9")}, resp)
-	if resp.PlanValue.ValueString() != "0x9" {
-		t.Errorf("flags should normalise to lower-case, got %q", resp.PlanValue.ValueString())
+	flagsAttr, ok := serversAttr.NestedObject.Attributes["flags"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", serversAttr.NestedObject.Attributes["flags"])
 	}
-	nullResp := &planmodifier.StringResponse{PlanValue: types.StringNull()}
-	m.PlanModifyString(context.Background(), planmodifier.StringRequest{PlanValue: types.StringNull()}, nullResp)
-	if !nullResp.PlanValue.IsNull() {
-		t.Error("null flags must stay null")
+	if len(flagsAttr.PlanModifiers) != 0 {
+		t.Fatal("flags must not carry a plan modifier: nothing may rewrite the configured value")
+	}
+	for _, tc := range []struct {
+		val     types.String
+		wantErr bool
+	}{
+		{types.StringValue("0x1"), false},
+		{types.StringValue("0xf"), false},
+		{types.StringValue("0X1"), true},
+		{types.StringValue("0X9"), true},
+	} {
+		resp := &validator.StringResponse{}
+		for _, v := range flagsAttr.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				Path: path.Root("flags"), ConfigValue: tc.val,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				break
+			}
+		}
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("flags %v: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
+		}
 	}
 }
 
