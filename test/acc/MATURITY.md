@@ -36,7 +36,7 @@ Mûres : 8 · Partielles : 12 · Standard CI : 14.
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Reste « Partielle » (findings ouverts). |
-| `service` | #425 : échec changement statut masquant le retry (high, state resté `Stopped`) ; #391 findings service. |
+| `service` | Campagne `test/acc-cycles-service-2612012136` cycles 1–4 (arrêt infra `blocked` : lab `172.18.122.0/24` injoignable), 5 findings F01–F05, 5 `regress-*` (PR à venir) : F02 (description removal), F03 (description-less Update), F04 (wo_version fail-closed) fixés re-vérifiés live (fixes stashed `acc-service-cycle2-unvalidated`, à splitter) ; ouverts : F01 (strip-at-plan impasse), F05 (WO invisible au Config). Cycles 3 adversarial/drift : 0 nouveau bug (F06 rattaché, F07/F08 wontfix). |
 | `certificate` | #422 : import rewrap DER-identique forçait un replace (modifier `certificatePEMRequiresReplace`). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan. |
 | `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
@@ -72,7 +72,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 
 ## Lacunes à combler en priorité
 
-1. `service` : le plus proche de « mûre », il ne manque qu'une campagne `/terraform/acc-cycles` (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
+1. `service` : campagne `test/acc-cycles-service-2612012136` partielle (cycles 1–3 exécutés, cycle 4 `blocked` infra, PR à venir) — reste « Partielle » (F01/F05 ouverts, fixes F02/F03/F04 stashed à splitter) ; terminer après rétablissement du lab (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
 2. Singletons (`ntp`, `timezone`, `power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
