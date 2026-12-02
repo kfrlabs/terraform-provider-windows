@@ -508,7 +508,20 @@ func modelFromTimezoneState(state *winclient.TimezoneState, prior windowsTimezon
 	// drift surfaces on refresh (unlike ForceNew identity attributes, the
 	// zone is enforced in place). Import works the same way: there is no
 	// prior plan, so the live zone is adopted.
+	//
+	// Case-only exception (acc F01): Windows zone IDs are case-insensitive
+	// and Set may short-circuit without normalizing the spelling. Persisting
+	// the live canonical spelling unconditionally makes Terraform core reject
+	// the apply with "inconsistent result after apply" whenever the config
+	// uses a different case (e.g. "utc" vs live "UTC"). When the live ID
+	// matches the prior (planned) spelling case-insensitively, keep the
+	// prior spelling so the state honors the plan; genuine zone changes
+	// (different IDs) still surface the live spelling.
 	timezoneID := types.StringValue(state.TimezoneID)
+	if !prior.TimezoneID.IsNull() && !prior.TimezoneID.IsUnknown() &&
+		timezoneIDsEqual(state.TimezoneID, prior.TimezoneID.ValueString()) {
+		timezoneID = prior.TimezoneID
+	}
 	daylight := types.BoolValue(state.DaylightSavingDisabled)
 	restore := prior.RestoreOnDestroy
 	if restore.IsNull() || restore.IsUnknown() {
