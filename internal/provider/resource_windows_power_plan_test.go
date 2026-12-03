@@ -1450,6 +1450,89 @@ func TestWindowsPowerPlanResource_Update_ExtendsSnapshot(t *testing.T) {
 	}
 }
 
+func TestWindowsPowerPlanResource_Delete_RestoreWarningsSurface(t *testing.T) {
+	// F01: values that survive the best-effort unset are warned
+	// explicitly at destroy instead of exiting silently.
+	restored := okPowerPlanState()
+	restored.PlanGUID = winclient.PowerPlanBalancedGUID
+	restored.RestoreWarnings = []string{"power setting 29f6c1db-86da-48c5-9fdb-f2b67b1f44da still carries a host value"}
+	fc := &fakePowerPlanClient{restoreOut: restored, readOut: restored}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	state := ppState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.DeleteRequest{State: state}
+	seedPowerPlanSnapshot(t, &req, winclient.PowerPlanSnapshot{
+		PlanGUID: winclient.PowerPlanBalancedGUID,
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("restore warnings must not error: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	foundWarn := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning && strings.Contains(d.Detail(), "still carries a host value") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Errorf("host unset failures must warn explicitly, got: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+}
+
+func TestWindowsPowerPlanResource_Update_ExtendsSnapshotAttributesPlan(t *testing.T) {
+	// F02: entries merged at Update keep their capture plan so Restore
+	// replays them on that plan instead of the snapshot plan.
+	otherPlan := "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+	videoGUID := "7516b95f-f776-4464-8c53-06167f40cc99"
+	pre := okPowerPlanState()
+	pre.PlanGUID = otherPlan
+	pre.Settings = []winclient.PowerPlanSettingState{
+		{SubgroupGUID: "7516b95f-f776-4464-8c53-06167f40cc99", SettingGUID: videoGUID, ACValue: ppInt64(300)},
+	}
+	fc := &fakePowerPlanClient{readOut: pre, applyOut: okPowerPlanState()}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	plan := ppPlan(t, map[string]tftypes.Value{
+		"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+			ppSettingVal("SUB_VIDEO", "VIDEOIDLE", 300, nil),
+		}),
+	})
+	req := resource.UpdateRequest{Plan: plan, State: ppState(t, nil)}
+	allocPowerPlanPrivate(t, &req)
+	priorSnap := winclient.PowerPlanSnapshot{PlanGUID: winclient.PowerPlanBalancedGUID}
+	rawSeed, err := json.Marshal(priorSnap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, rawSeed); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	raw, diags := resp.Private.GetKey(context.Background(), powerPlanPrivateKey)
+	if diags.HasError() || len(raw) == 0 {
+		t.Fatalf("expected extended snapshot: %v", diags)
+	}
+	var snap winclient.PowerPlanSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("snapshot JSON: %v", err)
+	}
+	if len(snap.Settings) != 1 {
+		t.Fatalf("expected 1 merged entry, got %+v", snap.Settings)
+	}
+	if snap.Settings[0].PlanGUID != otherPlan {
+		t.Errorf("merged entry must keep its capture plan %q, got %q", otherPlan, snap.Settings[0].PlanGUID)
+	}
+}
+
 func TestWindowsPowerPlanResource_Configure(t *testing.T) {
 	r := &windowsPowerPlanResource{}
 	resp := &resource.ConfigureResponse{}

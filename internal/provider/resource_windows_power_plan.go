@@ -561,11 +561,21 @@ func (r *windowsPowerPlanResource) Delete(ctx context.Context, req resource.Dele
 				"restore_on_destroy is set, but the pre-existing snapshot of the power plan could not be read "+
 					"(it may be corrupt, from an incompatible version, or was never captured). Leaving the host untouched.",
 			)
-		} else if _, err := r.pp.Restore(ctx, *snap); err != nil {
+		} else if st, err := r.pp.Restore(ctx, *snap); err != nil {
 			addPowerPlanDiag(&resp.Diagnostics, "Error restoring Windows power plan", err)
 			// Continue to owned-plan cleanup below so a failed restore
 			// does not leak a duplicated plan; both diagnostics are
 			// collected.
+		} else {
+			// Values whose snapshot baseline was absent are removed
+			// best-effort (powercfg offers no unset); every value that
+			// survived removal is reported explicitly instead of failing.
+			for _, w := range st.RestoreWarnings {
+				resp.Diagnostics.AddWarning(
+					"Power plan restore left a host value in place",
+					w+" Leaving the host value in place and removing the resource from state.",
+				)
+			}
 		}
 	}
 
@@ -989,6 +999,11 @@ func updatePowerPlanOwnedPlan(ctx context.Context, client winclient.WindowsPower
 // from the restore snapshot. Create captures the configured keys; Update
 // may introduce new ones, and without this merge a later
 // restore_on_destroy would leave those settings at their updated values.
+// Each merged entry keeps the plan it was captured on (the active plan at
+// pre-Update read time) so Restore replays it on that plan instead of the
+// snapshot plan. Entries whose baseline is absent (nil values) are merged
+// as-is: Restore removes them best-effort (powercfg offers no unset) and
+// warns for values that survive removal.
 // Best-effort: failures warn and the Update proceeds with the existing
 // snapshot. The merged (or copied) snapshot is always written to setKey so
 // a later owned-plan update preserves it.
@@ -1028,6 +1043,12 @@ func extendPowerPlanSnapshot(ctx context.Context, client winclient.WindowsPowerP
 	merged := snap
 	for _, s := range pre.Settings {
 		if _, covered := known[strings.ToLower(s.SettingGUID)]; !covered {
+			// Attribute the entry to its capture plan so Restore replays
+			// it there; a blank plan (legacy read) falls back to the
+			// snapshot plan at Restore time.
+			if strings.TrimSpace(s.PlanGUID) == "" {
+				s.PlanGUID = strings.ToLower(strings.TrimSpace(pre.PlanGUID))
+			}
 			merged.Settings = append(merged.Settings, s)
 			known[strings.ToLower(s.SettingGUID)] = struct{}{}
 		}

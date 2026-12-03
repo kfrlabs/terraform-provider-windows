@@ -275,7 +275,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "buildPowerPlanApplyScript", Render: func(seed string) (string, error) {
 			return buildPowerPlanApplyScript(
 				"8c5e7fda-e8bf-4a96-9a85-a6e23a55df66", "381b4222-f694-41f0-9685-ff5bb260df2e", true,
-				[]PowerPlanSettingInput{{Subgroup: seed, Setting: seed, ACValue: psParseI64Ptr(120)}}), nil
+				[]PowerPlanSettingInput{{Subgroup: seed, Setting: seed, ACValue: psParseI64Ptr(120)}}, false), nil
 		}},
 		{Name: "buildNetIPAddressResolveScript", Render: func(s string) (string, error) { return buildNetIPAddressResolveScript(s, false), nil }},
 		{Name: "buildNetIPAddressReadScript", Render: func(s string) (string, error) { return buildNetIPAddressReadScript(s, s, false), nil }},
@@ -583,6 +583,7 @@ func psParseRegistry() []psParseBuilder {
 				"@@PLANGUID@@", psQuote(s),
 				"@@TEMPLATEGUID@@", psQuote(s),
 				"@@CREATEIFMISSING@@", "$true",
+				"@@RESTORE@@", "$true",
 				"@@SETTINGS@@", buildPowerPlanWriteSettingsArray(in),
 			).Replace(ppApplyBody), nil
 		}},

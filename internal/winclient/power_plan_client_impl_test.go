@@ -831,7 +831,11 @@ func TestPowerPlanRestore_ReappliesSnapshot(t *testing.T) {
 	}
 }
 
-func TestPowerPlanRestore_SkipsNullValuedSettings(t *testing.T) {
+func TestPowerPlanRestore_RemovesNullValuedSettings(t *testing.T) {
+	// F01: snapshot-absent (nil) axes are no longer skipped. They render
+	// as $null entries in restore mode ($Restore = $true) so the host
+	// removes the registry value (powercfg offers no unset) instead of
+	// leaving the applied value orphaned after destroy.
 	var got string
 	restore := stubPpRun(nil, func(script string) (string, string, error) {
 		got = script
@@ -849,8 +853,102 @@ func TestPowerPlanRestore_SkipsNullValuedSettings(t *testing.T) {
 	if _, err := NewPowerPlanClient(newPpTestClient(t)).Restore(context.Background(), snap); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	if !strings.Contains(got, "$Settings = @()") {
-		t.Errorf("all-null snapshot settings must render an empty settings array, got:\n%s", got)
+	for _, want := range []string{
+		"$Restore = $true",
+		"@{ Sub = '238c9fa8-0aad-41ed-83f4-97be242c8f20'; Setting = '29f6c1db-86da-48c5-9fdb-f2b67b1f44da'; AC = $null; DC = $null }",
+		"Remove-PowerSettingValue $effective",
+		"restore_warnings",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("restore script missing %q", want)
+		}
+	}
+	if strings.Contains(got, "$Settings = @()") {
+		t.Error("nil snapshot settings must be replayed as $null entries for removal, not dropped into an empty settings array")
+	}
+}
+
+func TestPowerPlanRestore_GroupsEntriesByPlan(t *testing.T) {
+	// F02: entries captured on another plan replay on that plan instead
+	// of the snapshot plan; the snapshot plan is applied last so it
+	// stays active.
+	var scripts []string
+	restore := stubPpRun(nil, func(script string) (string, string, error) {
+		scripts = append(scripts, script)
+		return ppOK(t, ppStatePayload(map[string]any{"plan_guid": PowerPlanBalancedGUID})), "", nil
+	})
+	defer restore()
+
+	other := "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+	snap := PowerPlanSnapshot{
+		PlanGUID: PowerPlanBalancedGUID,
+		Settings: []PowerPlanSettingState{{
+			SubgroupGUID: "238c9fa8-0aad-41ed-83f4-97be242c8f20",
+			SettingGUID:  "29f6c1db-86da-48c5-9fdb-f2b67b1f44da",
+			ACValue:      ppInt(84600),
+			PlanGUID:     other,
+		}},
+	}
+	st, err := NewPowerPlanClient(newPpTestClient(t)).Restore(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(scripts) != 2 {
+		t.Fatalf("cross-plan snapshot must replay on both plans, got %d scripts", len(scripts))
+	}
+	if !strings.Contains(scripts[0], "'"+other+"'") {
+		t.Errorf("first replay must target the entry plan %q", other)
+	}
+	if !strings.Contains(scripts[1], "'"+PowerPlanBalancedGUID+"'") {
+		t.Errorf("final replay must target the snapshot plan %q", PowerPlanBalancedGUID)
+	}
+	if st.PlanGUID != PowerPlanBalancedGUID {
+		t.Errorf("restored PlanGUID = %q, want snapshot plan", st.PlanGUID)
+	}
+}
+
+func TestPowerPlanRestore_SurfacesHostWarnings(t *testing.T) {
+	// F01: values that survive the best-effort removal are reported in
+	// the state so the provider can warn explicitly instead of exiting
+	// 0 silently.
+	restore := stubPpRun(nil, func(_ string) (string, string, error) {
+		return ppOK(t, ppStatePayload(map[string]any{
+			"plan_guid":        PowerPlanBalancedGUID,
+			"restore_warnings": []any{"power setting 29f6c1db-86da-48c5-9fdb-f2b67b1f44da still carries a host value"},
+		})), "", nil
+	})
+	defer restore()
+
+	st, err := NewPowerPlanClient(newPpTestClient(t)).Restore(context.Background(), PowerPlanSnapshot{
+		PlanGUID: PowerPlanBalancedGUID,
+	})
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(st.RestoreWarnings) != 1 || !strings.Contains(st.RestoreWarnings[0], "still carries a host value") {
+		t.Errorf("RestoreWarnings not surfaced: %+v", st.RestoreWarnings)
+	}
+}
+
+func TestPowerPlanApply_RestoreModeOff(t *testing.T) {
+	// Apply must keep $Restore = $false: a $null axis stays untouched
+	// (single-source overrides), only Restore removes host values.
+	var got string
+	restore := stubPpRun(nil, func(script string) (string, string, error) {
+		got = script
+		return ppOK(t, ppStatePayload(nil)), "", nil
+	})
+	defer restore()
+
+	in := PowerPlanInput{
+		Plan:     "balanced",
+		Settings: []PowerPlanSettingInput{{Subgroup: "SUB_SLEEP", Setting: "STANDBYIDLE", DCValue: ppInt(0)}},
+	}
+	if _, err := NewPowerPlanClient(newPpTestClient(t)).Apply(context.Background(), in); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !strings.Contains(got, "$Restore = $false") {
+		t.Error("apply script must render $Restore = $false")
 	}
 }
 

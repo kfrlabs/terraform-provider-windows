@@ -258,12 +258,16 @@ func ValidatePowerPlanInput(in PowerPlanInput) error {
 // PowerPlanSettingState is the observed value of one managed setting.
 // SubgroupGUID and SettingGUID are the resolved canonical lower-case
 // GUIDs. ACValue / DCValue are nil when the host carries no value for
-// that power source.
+// that power source. PlanGUID is the lower-case GUID of the plan the
+// value was observed on: snapshot entries replay on their own plan at
+// Restore time (see Restore). Empty PlanGUID is a legacy snapshot entry
+// and means the snapshot plan.
 type PowerPlanSettingState struct {
 	SubgroupGUID string
 	SettingGUID  string
 	ACValue      *int64
 	DCValue      *int64
+	PlanGUID     string `json:"plan_guid,omitempty"`
 }
 
 // PowerPlanState is the observed power plan state of the remote Windows
@@ -277,12 +281,18 @@ type PowerPlanSettingState struct {
 // the managed settings in input order. DuplicatedPlanGUID is populated
 // by Apply only: the GUID of a plan duplicated via /duplicatescheme,
 // "" otherwise (the provider owns its cleanup on destroy).
+// RestoreWarnings carries best-effort unset notes from the last
+// Restore: values whose snapshot baseline was absent (nil) are removed
+// from the registry because powercfg offers no unset, and every value
+// that is still present afterwards is reported here instead of failing
+// the restore. Empty on Read/Apply and on clean restores.
 type PowerPlanState struct {
 	MachineID          string
 	PlanGUID           string
 	PlanName           string
 	Settings           []PowerPlanSettingState
 	DuplicatedPlanGUID string
+	RestoreWarnings    []string `json:"restore_warnings,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -365,7 +375,13 @@ type WindowsPowerPlanClient interface {
 	List(ctx context.Context) (*PowerPlanListState, error)
 
 	// Restore re-activates the snapshot plan and re-applies its
-	// captured setting values verbatim.
+	// captured setting values verbatim. Each snapshot entry replays on
+	// its own plan (entries without a plan fall back to the snapshot
+	// plan); the snapshot plan is applied last so it stays active.
+	// Entries whose baseline was absent (nil AC/DC) are removed from
+	// the registry because powercfg offers no unset; values that
+	// survive removal are reported in PowerPlanState.RestoreWarnings
+	// instead of failing the restore.
 	Restore(ctx context.Context, snapshot PowerPlanSnapshot) (*PowerPlanState, error)
 
 	// DeletePlan removes the named plan (powercfg /delete). Missing
