@@ -215,7 +215,7 @@ function Read-ServiceState([string]$Name) {
     if ($inDeps) {
       # subsequent DEPENDENCIES entries are indented; a new key resets
       if ($line -match '^\s*[A-Z_]+\s*:') { $inDeps = $false; continue }
-      $v = $line.Trim()
+      $v = $line.Trim() -replace '^:\s*',''
       if ($v) { $deps.Add($v) | Out-Null }
     }
   }

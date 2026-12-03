@@ -850,3 +850,21 @@ func TestReadStateBody_DescriptionFromCIM(t *testing.T) {
 		t.Error("read-state script must reference the CIM Description property")
 	}
 }
+
+// TestReadStateBody_MultiDepContinuationStripsColon is the F11 regression
+// guard (run 2612030528): sc.exe qc renders second+ dependencies on
+// continuation lines ("                             : EventLog") which must
+// not keep the ": " prefix in the parsed dependency name. Single-dep sets
+// stay on the DEPENDENCIES key line ($Matches[1]) and are unaffected.
+func TestReadStateBody_MultiDepContinuationStripsColon(t *testing.T) {
+	if !strings.Contains(psReadStateBody, "$v = $line.Trim() -replace '^:\\s*',''") {
+		t.Errorf("read-state $inDeps branch must strip the sc.exe continuation marker (\"^:\\\\s*\"): %s",
+			firstContainingLine(psReadStateBody, "$v = $line.Trim()"))
+	}
+	if !strings.Contains(psReadStateBody, "if ($line -match '^\\s*[A-Z_]+\\s*:')") {
+		t.Error("read-state $inDeps new-key guard must stay as-is")
+	}
+	if !strings.Contains(psReadStateBody, "$rest = $Matches[1].Trim()") {
+		t.Error("read-state single-dep path ($Matches[1] on DEPENDENCIES key line) must stay as-is")
+	}
+}
