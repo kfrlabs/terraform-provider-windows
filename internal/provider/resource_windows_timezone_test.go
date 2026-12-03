@@ -341,6 +341,39 @@ func TestWindowsTimezoneResource_CreateHappy(t *testing.T) {
 	}
 }
 
+// Acc F01: Create with a different-case spelling of the live zone must not
+// fail with "inconsistent result after apply". The live canonical spelling
+// (e.g. UTC) matches the plan (e.g. utc) case-insensitively, so the state
+// preserves the planned spelling and honors the plan.
+func TestWindowsTimezoneResource_CreatePreservesPlannedCase(t *testing.T) {
+	live := okTimezoneState()
+	live.TimezoneID = "UTC"
+	fc := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: live}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.CreateRequest{Plan: tzPlan(t, map[string]tftypes.Value{
+		"timezone_id": tftypes.NewValue(tftypes.String, "utc"),
+	})}
+	resp := &resource.CreateResponse{
+		State: tzState(t, nil),
+	}
+	allocPrivate(t, resp)
+
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsTimezoneModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.TimezoneID.ValueString() != "utc" {
+		t.Errorf("timezone_id = %q, want planned spelling %q", m.TimezoneID.ValueString(), "utc")
+	}
+}
+
 func TestWindowsTimezoneResource_CreateNoRestoreSkipsSnapshot(t *testing.T) {
 	live := okTimezoneState()
 	fc := &fakeTimezoneClient{readOut: live, setOut: live}
@@ -450,6 +483,36 @@ func TestWindowsTimezoneResource_ReadHappy(t *testing.T) {
 	}
 	if !m.DaylightSavingDisabled.ValueBool() {
 		t.Error("daylight_saving_disabled must reflect the live value")
+	}
+}
+
+// Acc F01 (read side): a case-only difference between the live spelling and
+// the state must not surface as drift. The state's spelling is preserved so
+// refresh stays stable and the next plan is empty.
+func TestWindowsTimezoneResource_ReadPreservesStateCase(t *testing.T) {
+	live := okTimezoneState()
+	live.TimezoneID = "UTC"
+	fc := &fakeTimezoneClient{readOut: live}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.ReadRequest{State: tzState(t, map[string]tftypes.Value{
+		"timezone_id": tftypes.NewValue(tftypes.String, "utc"),
+	})}
+	resp := &resource.ReadResponse{
+		State: tzState(t, nil),
+	}
+	r.Read(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsTimezoneModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.TimezoneID.ValueString() != "utc" {
+		t.Errorf("timezone_id = %q, want state spelling %q", m.TimezoneID.ValueString(), "utc")
 	}
 }
 
