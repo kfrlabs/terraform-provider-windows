@@ -73,6 +73,14 @@ restauré au contenu commité.
 5. `terraform destroy -auto-approve` → attendu exit 0, 203 propre
    (`sc.exe query '<prefix>-desc'` → 1060).
 
+## Bilan run 2612030432 attempt 2 — FIXED
+
+Binaire avec garde `if ($desc)` + `description` Optional+Computed +
+`UseStateForUnknown` : step2 (description retirée) `apply` exit 0, 203
+préserve `initial description`, plan de suivi exit 0 (`No changes`),
+`destroy` exit 0, 203 propre (1060). Le résiduel schéma est résorbé :
+retirer `description` converge vers la valeur SCM préservée.
+
 ## Notes
 
 - Service jetable `Manual`, jamais démarré ; aucun secret, aucun state

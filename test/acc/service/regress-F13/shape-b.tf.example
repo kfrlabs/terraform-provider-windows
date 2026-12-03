@@ -1,0 +1,17 @@
+# regress-F13 shape B (true positive, must stay red): wo_version with NO
+# password on a custom account fails CLOSED AT PLAN. No secret involved.
+# Rename to shape-b.tf (and move main.tf aside) then plan: expect exit 1
+# with "service_password_wo_version is set but no password supplied".
+# Nothing is ever created on 203.
+variable "name_prefix" {
+  type    = string
+  default = "tfacc-f13"
+}
+
+resource "windows_service" "wo" {
+  name                        = "${var.name_prefix}-wo"
+  binary_path                 = "C:\\Windows\\System32\\cmd.exe"
+  start_type                  = "Manual"
+  service_account             = "TESTLAB\\svc-dummy"
+  service_password_wo_version = 7
+}

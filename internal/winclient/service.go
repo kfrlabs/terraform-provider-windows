@@ -215,7 +215,7 @@ function Read-ServiceState([string]$Name) {
     if ($inDeps) {
       # subsequent DEPENDENCIES entries are indented; a new key resets
       if ($line -match '^\s*[A-Z_]+\s*:') { $inDeps = $false; continue }
-      $v = $line.Trim()
+      $v = $line.Trim() -replace '^:\s*',''
       if ($v) { $deps.Add($v) | Out-Null }
     }
   }
@@ -298,6 +298,23 @@ func normaliseState(d *stateData) *ServiceState {
 	}
 }
 
+// trimDependencyNames trims leading/trailing whitespace from each dependency
+// name (F12): SCM stores dependency names trimmed and Read-ServiceState
+// parses them trimmed, so forwarding a padded spelling verbatim produces an
+// "inconsistent result after apply" diagnostic plus a perpetual diff.
+// Nil (preserve on Update) and empty (clear) are returned unchanged: trimming
+// never adds or removes entries.
+func trimDependencyNames(deps []string) []string {
+	if deps == nil {
+		return nil
+	}
+	out := make([]string, len(deps))
+	for i, d := range deps {
+		out[i] = strings.TrimSpace(d)
+	}
+	return out
+}
+
 // -----------------------------------------------------------------------------
 // Create
 // -----------------------------------------------------------------------------
@@ -340,7 +357,7 @@ try {
   # service_password is read from stdin (never embedded in the script body, see ADR-LU-3 pattern).
   $password = [Console]::In.ReadLine()
   if ($null -eq $password) { $password = '' }
-  $deps     = ` + psQuoteList(input.Dependencies) + `
+  $deps     = ` + psQuoteList(trimDependencyNames(input.Dependencies)) + `
 
   # EC-1 pre-existence check
   $existing = Get-Service -Name $name -ErrorAction SilentlyContinue
@@ -488,7 +505,7 @@ func (s *ServiceClient) Update(ctx context.Context, name string, input ServiceIn
 			depArg = "/"
 		} else {
 			depsMode = "set"
-			depArg = strings.Join(input.Dependencies, "/")
+			depArg = strings.Join(trimDependencyNames(input.Dependencies), "/")
 		}
 	}
 
@@ -512,7 +529,7 @@ try {
   # Set-Service handles display_name, description, and start_type only.
   $setArgs = @{ Name = $name; StartupType = $stype }
   if ($display) { $setArgs['DisplayName'] = $display }
-  if ($desc -ne $null) { $setArgs['Description'] = $desc }
+  if ($desc) { $setArgs['Description'] = $desc }
   Set-Service @setArgs
 
   # Win32_Service.Change updates the service account without putting the

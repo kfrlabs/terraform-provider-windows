@@ -1,11 +1,12 @@
 # Matrice de maturité acceptance — ressources `windows_*`
 
-Date : 2026-12-02. Source : PR mergées (campagnes `/terraform/acc-cycles`,
+Date : 2026-12-03. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
 lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
 campagne `test/acc-cycles-service-2612012136` (4 cycles, PR #442 mergée),
+campagne `test/acc-cycles-service-2612030431` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
-campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR à venir).
+campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée).
 
 ## Échelle
 
@@ -19,9 +20,9 @@ campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR à venir).
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 10 · Partielles : 12 · Standard CI : 12.
+Mûres : 11 · Partielles : 11 · Standard CI : 12.
 
-### Mûres (10)
+### Mûres (11)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -34,14 +35,14 @@ Mûres : 10 · Partielles : 12 · Standard CI : 12.
 | `legacy_package` | Salvos #426/#427/#428/#430, 6+ bugs live | Checksum uppercase, import defaults (`display_name_match`, `keep_log`), range `valid_exit_codes`, phantom hive vide (high), résidu EXE silencieux (high), collision downloads parallèles, args non quotés (high). |
 | `winget_package` | Salvos #423/#426–#429, 4+ bugs live | Upgrade silencieux no-op → `upgrade_not_converged` (state mensonger soigné), import trim, DS `not_found` honnête, pin/upgrade/downgrade vérifiés E2E. |
 | `ntp` | Campagne `test/acc-cycles-ntp-2612021418` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) flags `0X1` acceptés puis invalid-plan → validateur strict `^0x[1-9a-f]$` (refus plan-time propre), re-vérifié live (regress-F01 + rechecks cycles 3–4, 0 crash). Cycle 1 : 4/4, cycle 2 : 9/10, cycle 3 : 8/8, cycle 4 : 6/6. 02/03 cycle 4 = scenario_error outputs-staleness documentés (pas provider). |
-| `timezone` | Campagne `test/acc-cycles-timezone-2612021827` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) casse `utc` vs live `UTC` → `inconsistent result after apply` (tainted) → `modelFromTimezoneState` préserve l'orthographe planifiée si `timezoneIDsEqual`, re-vérifié live (regress-F01 + rechecks cycles 3–4, plans vides). Cycle 1 : 4/4, cycle 2 : 7/9 initial puis 4/4 rerun, cycle 3 : 8/8, cycle 4 : 5/5. 0 ouvert. |
+| `timezone` | Campagne `test/acc-cycles-timezone-2612021827` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR #444 mergée), 1 finding (F01), 1 `regress-*` | F01 (high) casse `utc` vs live `UTC` → `inconsistent result after apply` (tainted) → `modelFromTimezoneState` préserve l'orthographe planifiée si `timezoneIDsEqual`, re-vérifié live (regress-F01 + rechecks cycles 3–4, plans vides). Cycle 1 : 4/4, cycle 2 : 7/9 initial puis 4/4 rerun, cycle 3 : 8/8, cycle 4 : 5/5. 0 ouvert. |
+| `service` | Campagne `test/acc-cycles-service-2612030431` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 7 findings (F06–F09,F11–F13), 8 `regress-*` | F06 (high) EC-14 outer-quotes → validateur plan-reject ; F07/F08 (high) `if ($desc)` + `Optional+Computed` ; F09 (medium) F04 fail-closed WO-safe ; F11 (high) `": "` strip ; F12 (high) whitespace validator ; F13 (high) unknown-WO skip. Re-vérifiés live (reruns verts + rechecks cycles 4–5). Cycle 1 : 6/10 puis 9/11, cycle 2 : 8/9 puis 4/4, cycle 3 : 4/6 puis 4/4, cycle 4 : 4/4 + 2 scenario_error, cycle 5 : 6/6. 0 ouvert (F10 expected_limitation/wontfix, F14/F15 scenario_error). |
 
-### Partielles (12) — 1+ bug live corrigé, pas de campagne dédiée
+### Partielles (11) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Reste « Partielle » (findings ouverts). |
-| `service` | Campagne `test/acc-cycles-service-2612012136` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR #442), 9 findings (F01–F09), 5 `regress-*` : F02 (description removal), F03 (description-less Update), F04 (wo_version fail-closed) fixés re-vérifiés live (fixes stashed `acc-service-cycle2-unvalidated`, à splitter) ; cycle 3 adversarial/drift 0 nouveau bug (F06 rattaché, F07/F08 wontfix) ; cycle 4 datasource/idempotence 9/10 (F09 wontfix: DS sans depends_on) ; ouverts : F01 (strip-at-plan impasse), F05 (WO invisible au Config). |
 | `certificate` | #422 : import rewrap DER-identique forçait un replace (modifier `certificatePEMRequiresReplace`). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan. |
 | `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
@@ -75,7 +76,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 
 ## Lacunes à combler en priorité
 
-1. `service` : campagne `test/acc-cycles-service-2612012136` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2`, PR #442) — reste « Partielle » (F01/F05 ouverts, fixes F02/F03/F04 stashed à splitter) ; terminer F01/F05 après split. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
+1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
 2. Singletons (`power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
