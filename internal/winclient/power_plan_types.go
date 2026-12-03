@@ -366,6 +366,15 @@ type WindowsPowerPlanClient interface {
 	// ErrPowerPlanAccessDenied when the reads are refused.
 	Read(ctx context.Context, settings []PowerPlanSettingKey) (*PowerPlanState, error)
 
+	// ReadPlan returns the values of the listed settings observed on
+	// the named plan (GUID or alias), whether or not it is active.
+	// Used to capture pre-existing values on the managed (target) plan
+	// when it differs from the active plan, so Restore replays them on
+	// that plan instead of leaving the managed values orphaned. An
+	// absent plan is a plan_not_found error; callers record nil
+	// baselines for create_if_missing targets from the requested keys.
+	ReadPlan(ctx context.Context, plan string, settings []PowerPlanSettingKey) (*PowerPlanState, error)
+
 	// Apply resolves the desired plan (duplicating the template when
 	// CreateIfMissing and the plan is absent), writes the configured
 	// AC/DC values, activates the plan and verifies by re-reading.

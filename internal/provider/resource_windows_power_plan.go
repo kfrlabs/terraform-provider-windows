@@ -369,10 +369,20 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if err := setPowerPlanSnapshot(ctx, resp.Private.SetKey, &winclient.PowerPlanSnapshot{
+		snap := &winclient.PowerPlanSnapshot{
 			PlanGUID: pre.PlanGUID,
 			Settings: pre.Settings,
-		}); err != nil {
+		}
+		// The managed (target) plan may differ from the active plan
+		// (e.g. origin HP, target Balanced): Read above only observes
+		// the active plan, so merge the target plan pre-values as well
+		// — otherwise Restore never touches the managed plan and the
+		// applied values stay orphaned after destroy (F03).
+		capturePowerPlanTargetSnapshot(ctx, r.pp, &resp.Diagnostics, plan, pre, snap)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if err := setPowerPlanSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 			addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
 			return
 		}
@@ -995,15 +1005,107 @@ func updatePowerPlanOwnedPlan(ctx context.Context, client winclient.WindowsPower
 	return setPowerPlanSnapshot(ctx, setKey, snap)
 }
 
+// powerPlanSnapshotEntryKey identifies one snapshot entry by its
+// (plan, setting) pair (both lower-cased; a blank entry plan falls back
+// to fallbackPlan). Entries for the same setting on different plans are
+// distinct: keying on SettingGUID alone would silently drop the
+// target-plan baseline (F03).
+func powerPlanSnapshotEntryKey(planGUID, settingGUID, fallbackPlan string) string {
+	plan := strings.ToLower(strings.TrimSpace(planGUID))
+	if plan == "" {
+		plan = strings.ToLower(strings.TrimSpace(fallbackPlan))
+	}
+	return plan + "\x00" + strings.ToLower(strings.TrimSpace(settingGUID))
+}
+
+// mergePowerPlanSnapshotSettings appends entries from extra that the
+// snapshot does not already cover (by (plan, setting) pair). Entries
+// with a blank plan are attributed to the snapshot plan so Restore
+// replays them there.
+func mergePowerPlanSnapshotSettings(snap *winclient.PowerPlanSnapshot, extra []winclient.PowerPlanSettingState) {
+	known := make(map[string]struct{}, len(snap.Settings))
+	for _, s := range snap.Settings {
+		known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)] = struct{}{}
+	}
+	for _, s := range extra {
+		if strings.TrimSpace(s.PlanGUID) == "" {
+			s.PlanGUID = strings.ToLower(strings.TrimSpace(snap.PlanGUID))
+		}
+		if _, covered := known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)]; !covered {
+			snap.Settings = append(snap.Settings, s)
+			known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)] = struct{}{}
+		}
+	}
+}
+
+// nilPowerPlanBaseline synthesises snapshot-absent (nil) entries for the
+// managed keys on a target plan that does not exist yet
+// (create_if_missing): Restore unsets them best-effort (powercfg offers
+// no unset) and warns for values that survive removal (F01 path). Refs
+// are kept verbatim (alias or GUID): Restore resolves them on the host.
+func nilPowerPlanBaseline(target string, keys []winclient.PowerPlanSettingKey) []winclient.PowerPlanSettingState {
+	out := make([]winclient.PowerPlanSettingState, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, winclient.PowerPlanSettingState{
+			SubgroupGUID: k.Subgroup,
+			SettingGUID:  k.Setting,
+			PlanGUID:     target,
+		})
+	}
+	return out
+}
+
+// capturePowerPlanTargetSnapshot merges the pre-existing values of the
+// managed keys observed on the target plan into snap. It is a no-op when
+// the target plan is the active plan (already covered) or cannot be
+// resolved (Apply fails closed on the reference). A target plan absent
+// from the host yields nil baselines when create_if_missing is set, so a
+// later Restore unsets the applied values instead of orphaning them;
+// otherwise the missing target is left for Apply to reject. Other read
+// failures warn and keep the active-plan snapshot (best-effort).
+func capturePowerPlanTargetSnapshot(ctx context.Context, client winclient.WindowsPowerPlanClient, diags *diag.Diagnostics, plan windowsPowerPlanModel, pre *winclient.PowerPlanState, snap *winclient.PowerPlanSnapshot) {
+	target, err := winclient.ResolvePowerPlanReference(plan.Plan.ValueString())
+	if err != nil {
+		return
+	}
+	if strings.EqualFold(target, strings.TrimSpace(pre.PlanGUID)) {
+		return
+	}
+	keys := powerPlanKeysFromModel(ctx, diags, plan)
+	if diags.HasError() || len(keys) == 0 {
+		return
+	}
+	targeted, err := client.ReadPlan(ctx, target, keys)
+	if err != nil {
+		if winclient.IsPowerPlanError(err, winclient.PowerPlanErrorPlanNotFound) {
+			if plan.CreateIfMissing.ValueBool() {
+				mergePowerPlanSnapshotSettings(snap, nilPowerPlanBaseline(target, keys))
+			}
+			return
+		}
+		diags.AddWarning(
+			"Power plan snapshot incomplete",
+			fmt.Sprintf("Could not read pre-existing values on the target power plan (%s): %v. The restore snapshot keeps its active-plan values; destroy may leave managed values in place.", target, err),
+		)
+		return
+	}
+	if targeted == nil {
+		return
+	}
+	mergePowerPlanSnapshotSettings(snap, targeted.Settings)
+}
+
 // extendPowerPlanSnapshot merges pre-Update setting values for keys absent
 // from the restore snapshot. Create captures the configured keys; Update
 // may introduce new ones, and without this merge a later
 // restore_on_destroy would leave those settings at their updated values.
-// Each merged entry keeps the plan it was captured on (the active plan at
-// pre-Update read time) so Restore replays it on that plan instead of the
-// snapshot plan. Entries whose baseline is absent (nil values) are merged
-// as-is: Restore removes them best-effort (powercfg offers no unset) and
-// warns for values that survive removal.
+// Pre-values are read on the managed (target) plan — the values Apply
+// overwrites — not on the active plan (subject to drift). Each merged
+// entry keeps the plan it was captured on (a blank plan falls back to
+// the snapshot plan at Restore time) and dedupes on (plan, setting), so
+// per-plan baselines never collide. Entries whose baseline is absent
+// (nil values) are merged as-is: Restore removes them best-effort
+// (powercfg offers no unset) and warns for values that survive removal.
 // Best-effort: failures warn and the Update proceeds with the existing
 // snapshot. The merged (or copied) snapshot is always written to setKey so
 // a later owned-plan update preserves it.
@@ -1023,13 +1125,29 @@ func extendPowerPlanSnapshot(ctx context.Context, client winclient.WindowsPowerP
 	}
 	known := make(map[string]struct{}, len(snap.Settings))
 	for _, s := range snap.Settings {
-		known[strings.ToLower(s.SettingGUID)] = struct{}{}
+		known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)] = struct{}{}
 	}
 	// Fast path: if every snapshot setting is already covered there is
 	// still a copy-forward to do (owned-plan bookkeeping reads the
 	// response store), so fall through to the write below when no merge
 	// is needed.
-	pre, err := client.Read(ctx, keys)
+	// Pre-values are read on the managed (target) plan — the values
+	// Apply overwrites — not on the active plan (subject to drift).
+	target, resolveErr := winclient.ResolvePowerPlanReference(plan.Plan.ValueString())
+	var pre *winclient.PowerPlanState
+	var err error
+	if resolveErr == nil && target != "" {
+		pre, err = client.ReadPlan(ctx, target, keys)
+		if err != nil && winclient.IsPowerPlanError(err, winclient.PowerPlanErrorPlanNotFound) && plan.CreateIfMissing.ValueBool() {
+			mergePowerPlanSnapshotSettings(snap, nilPowerPlanBaseline(target, keys))
+			if serr := setPowerPlanSnapshot(ctx, setKey, snap); serr != nil {
+				diags.AddWarning("Power plan snapshot not extended", fmt.Sprintf("Could not merge pre-update setting values: %v.", serr))
+			}
+			return
+		}
+	} else {
+		pre, err = client.Read(ctx, keys)
+	}
 	if err != nil {
 		diags.AddWarning(
 			"Power plan snapshot not extended",
@@ -1040,17 +1158,24 @@ func extendPowerPlanSnapshot(ctx context.Context, client winclient.WindowsPowerP
 		}
 		return
 	}
+	if pre == nil {
+		if serr := setPowerPlanSnapshot(ctx, setKey, snap); serr != nil {
+			diags.AddWarning("Power plan snapshot not extended", fmt.Sprintf("Could not carry the restore snapshot forward: %v.", serr))
+		}
+		return
+	}
 	merged := snap
 	for _, s := range pre.Settings {
-		if _, covered := known[strings.ToLower(s.SettingGUID)]; !covered {
-			// Attribute the entry to its capture plan so Restore replays
-			// it there; a blank plan (legacy read) falls back to the
-			// snapshot plan at Restore time.
-			if strings.TrimSpace(s.PlanGUID) == "" {
+		if strings.TrimSpace(s.PlanGUID) == "" {
+			if resolveErr == nil && target != "" {
+				s.PlanGUID = strings.ToLower(strings.TrimSpace(target))
+			} else {
 				s.PlanGUID = strings.ToLower(strings.TrimSpace(pre.PlanGUID))
 			}
+		}
+		if _, covered := known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)]; !covered {
 			merged.Settings = append(merged.Settings, s)
-			known[strings.ToLower(s.SettingGUID)] = struct{}{}
+			known[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)] = struct{}{}
 		}
 	}
 	if err := setPowerPlanSnapshot(ctx, setKey, merged); err != nil {

@@ -225,6 +225,46 @@ $Settings = @@SETTINGS@@
 }
 `
 
+// ppReadPlanBody reads the values of the listed settings on one named
+// plan (not necessarily the active plan). Placeholder @@PLANGUID@@ is the
+// Go-rendered target plan GUID (psQuote'd); @@SETTINGS@@ is the
+// Go-rendered array of @{ Sub; Setting } entries (GUID or alias, resolved
+// on the host). A plan absent from the host is a plan_not_found error so
+// callers can record nil baselines (create_if_missing) instead of leaving
+// the target plan out of the restore snapshot.
+const ppReadPlanBody = `
+$PowerCfg = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+$PlanGuid = @@PLANGUID@@
+$Settings = @@SETTINGS@@
+
+& {
+  try {
+    if (-not (Test-Path -LiteralPath $PowerCfg -ErrorAction Stop)) { Emit-Err 'unsupported' ('powercfg.exe is not available on the target host: ' + $PowerCfg) @{ step = 'preflight' }; return }
+    $machineId = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid
+    $all = @(Get-PowerPlans)
+    $match = @($all | Where-Object { $_.guid -eq $PlanGuid.ToLowerInvariant() })
+    if ($match.Count -eq 0) { Emit-Err 'plan_not_found' ('power plan ' + $PlanGuid + ' was not found on the target host') @{ step = 'preflight'; plan = $PlanGuid }; return }
+    $planGuid = [string]$match[0].guid
+    $aliasTable = Get-PowerAliasTable $PowerCfg
+    $vals = @()
+    foreach ($s in $Settings) {
+      try {
+        $subGuid = Resolve-PowerGuid $aliasTable ([string]$s.Sub) 'subgroup'
+        $setGuid = Resolve-PowerGuid $aliasTable ([string]$s.Setting) 'setting'
+      } catch { Emit-Err 'setting_not_found' $_.Exception.Message @{ step = 'resolve'; subgroup = [string]$s.Sub; setting = [string]$s.Setting }; return }
+      $def = @(Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerSetting -ErrorAction Stop | Where-Object { $_.InstanceID -eq ('Microsoft:PowerSetting\{' + $setGuid + '}') })
+      if ($def.Count -eq 0) { Emit-Err 'setting_not_found' ('power setting ' + [string]$s.Setting + ' is unknown to the target host') @{ step = 'resolve'; setting = [string]$s.Setting }; return }
+      try {
+        $ac = Read-PowerSettingValue $planGuid $subGuid 'AC' $setGuid
+        $dc = Read-PowerSettingValue $planGuid $subGuid 'DC' $setGuid
+      } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read_values'; setting = $setGuid }; return }
+      $vals += [ordered]@{ subgroup_guid = $subGuid; setting_guid = $setGuid; ac_value = $ac; dc_value = $dc; plan_guid = $planGuid }
+    }
+    Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $planGuid; plan_name = [string]$match[0].name; duplicated_plan_guid = ''; settings = $vals })
+  } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read' } }
+}
+`
+
 // ppApplyBody resolves the desired plan (duplicating the template when
 // requested and absent), writes the configured AC/DC values, activates the
 // plan and verifies by re-reading. Placeholders, all rendered by Go:
@@ -410,6 +450,16 @@ func buildPowerPlanWriteSettingsArray(settings []PowerPlanSettingInput) string {
 	return "@(\n  " + strings.Join(parts, ",\n  ") + "\n)"
 }
 
+// buildPowerPlanReadPlanScript renders ppReadPlanBody for the given
+// target plan GUID and setting keys. User-supplied values are
+// interpolated only through psQuote.
+func buildPowerPlanReadPlanScript(planGUID string, keys []PowerPlanSettingKey) string {
+	return strings.NewReplacer(
+		"@@PLANGUID@@", psQuote(planGUID),
+		"@@SETTINGS@@", buildPowerPlanReadSettingsArray(keys),
+	).Replace(ppReadPlanBody)
+}
+
 // buildPowerPlanApplyScript renders ppApplyBody for the given resolved
 // plan GUID, duplicatescheme template, create flag, settings and mode:
 // restore renders $Restore = $true so snapshot-absent (nil) axes are
@@ -540,6 +590,25 @@ func (p *PowerPlanClient) Read(ctx context.Context, settings []PowerPlanSettingK
 		"@@SETTINGS@@", buildPowerPlanReadSettingsArray(settings),
 	).Replace(ppReadBody)
 	resp, err := p.runPowerPlanEnvelope(ctx, "read", script, nil)
+	if err != nil {
+		return nil, err
+	}
+	return parsePowerPlanState(resp, p.c.cfg.Host)
+}
+
+// ReadPlan returns the values of the listed settings observed on the
+// named plan (GUID or alias), whether or not it is active. It is the
+// targeted counterpart of Read: the restore snapshot uses it to capture
+// pre-existing values on the managed (target) plan when it differs from
+// the active plan, so a later Restore replays them on that plan instead
+// of leaving the managed values orphaned.
+func (p *PowerPlanClient) ReadPlan(ctx context.Context, plan string, settings []PowerPlanSettingKey) (*PowerPlanState, error) {
+	guid, err := ResolvePowerPlanReference(plan)
+	if err != nil {
+		return nil, err
+	}
+	script := buildPowerPlanReadPlanScript(guid, settings)
+	resp, err := p.runPowerPlanEnvelope(ctx, "read-plan", script, map[string]string{"plan": guid})
 	if err != nil {
 		return nil, err
 	}
