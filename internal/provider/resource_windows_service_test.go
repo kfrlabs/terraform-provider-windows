@@ -144,8 +144,16 @@ func TestSchema_OptionalComputedPlanModifiers(t *testing.T) {
 	if !depsAttr.Optional || !depsAttr.Computed {
 		t.Error("dependencies must be Optional+Computed")
 	}
+	// F12: UseStateForUnknown only — plan-time TrimSpace rewriting is dead
+	// (core rejects planned != configured for known values); padded entries
+	// are rejected fail-closed by the dependencies element validator
+	// (serviceDependencyNameValidator) instead, mirroring the F06/EC-14
+	// binary_path precedent.
 	if len(depsAttr.PlanModifiers) != 1 || !reflect.DeepEqual(depsAttr.PlanModifiers[0], listplanmodifier.UseStateForUnknown()) {
 		t.Errorf("dependencies must carry exactly UseStateForUnknown, got %v", depsAttr.PlanModifiers)
+	}
+	if len(depsAttr.Validators) != 1 {
+		t.Errorf("dependencies must carry exactly the fail-closed whitespace validator, got %v", depsAttr.Validators)
 	}
 }
 
@@ -1794,6 +1802,166 @@ func TestValidator_WOVersionWithWOPassword_OK(t *testing.T) {
 	v.ValidateResource(context.Background(), req, resp)
 	if resp.Diagnostics.HasError() {
 		t.Errorf("legitimate wo rotation config must not fail plan: %v", resp.Diagnostics)
+	}
+}
+
+// TestValidator_WOVersionWithUnknownWOPassword_NoFailClosed (F13): a WO
+// password sourced from a variable (TF_VAR_*, the only sane secrets pattern)
+// is unknown at ValidateConfig time, and credentialAttrSet treats unknown as
+// unset. The F04 fail-closed branch must stay silent — the decision is not
+// plan-time knowable. Null/empty still fails closed (F04/regress-F04).
+func TestValidator_WOVersionWithUnknownWOPassword_NoFailClosed(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	cfg := tfsdk.Config{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":                        tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\x.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `TESTLAB\svc-dummy`),
+			"service_password_wo":         tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 7),
+		}),
+	}
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("unknown (variable-sourced) WO password must not trip fail-closed (F13): %v", resp.Diagnostics)
+	}
+}
+
+// TestValidator_WOVersionWithUnknownLegacyPassword_NoFailClosed (F13):
+// same unknown-at-plan skip for the legacy service_password attribute.
+func TestValidator_WOVersionWithUnknownLegacyPassword_NoFailClosed(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	cfg := tfsdk.Config{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":                        tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\x.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `TESTLAB\svc-dummy`),
+			"service_password":            tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 7),
+		}),
+	}
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("unknown (variable-sourced) legacy password must not trip fail-closed (F13): %v", resp.Diagnostics)
+	}
+}
+
+// TestServiceDependencyNameValidator (F12, EC-14 fail-closed precedent
+// F06/binaryPathNoOuterQuotesValidator): padded entries, whitespace-only
+// entries and empty names are rejected at plan time; valid, null and
+// unknown values pass so variable-sourced / computed names never error.
+func TestServiceDependencyNameValidator(t *testing.T) {
+	v := serviceDependencyNameValidator{}
+	cases := []struct {
+		name    string
+		value   types.String
+		wantErr bool
+	}{
+		{"valid name", types.StringValue("EventLog"), false},
+		{"leading space", types.StringValue("  EventLog"), true},
+		{"trailing space", types.StringValue("EventLog  "), true},
+		{"both padded", types.StringValue("  EventLog  "), true},
+		{"tab padded", types.StringValue("\tRpcSs"), true},
+		{"whitespace only rejected", types.StringValue("   "), true},
+		{"empty rejected", types.StringValue(""), true},
+		{"inner space untouched", types.StringValue("a b"), false},
+		{"null skipped", types.StringNull(), false},
+		{"unknown skipped", types.StringUnknown(), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := validator.StringRequest{
+				Path:        path.Root("dependencies"),
+				ConfigValue: c.value,
+			}
+			resp := &validator.StringResponse{}
+			v.ValidateString(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() != c.wantErr {
+				t.Errorf("ValidateString(%q) HasError = %v, want %v (diags: %v)",
+					c.value, resp.Diagnostics.HasError(), c.wantErr, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// TestSchema_DependenciesRejectPadding (F12): the schema-wired list
+// validator rejects a padded entry fail-closed at plan (exit 1, nothing
+// created), while valid, null and unknown lists pass; nil (preserve) vs []
+// (clear) semantics are preserved because the validator only inspects
+// configured elements.
+func TestSchema_DependenciesRejectPadding(t *testing.T) {
+	ctx := context.Background()
+	s := windowsServiceSchemaDefinition(ctx)
+	depsAttr, ok := s.Attributes["dependencies"].(schema.ListAttribute)
+	if !ok {
+		t.Fatalf("dependencies: expected schema.ListAttribute, got %T", s.Attributes["dependencies"])
+	}
+	if len(depsAttr.Validators) != 1 {
+		t.Fatalf("dependencies must carry exactly one list validator, got %v", depsAttr.Validators)
+	}
+	validate := func(v types.List) diag.Diagnostics {
+		req := validator.ListRequest{
+			Path:        path.Root("dependencies"),
+			ConfigValue: v,
+		}
+		resp := &validator.ListResponse{}
+		depsAttr.Validators[0].ValidateList(ctx, req, resp)
+		return resp.Diagnostics
+	}
+
+	padded, d := types.ListValueFrom(ctx, types.StringType, []string{"  EventLog  "})
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	if diags := validate(padded); !diags.HasError() {
+		t.Error("padded dependency entry must fail plan validation")
+	}
+
+	wsOnly, d := types.ListValueFrom(ctx, types.StringType, []string{"   "})
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	if diags := validate(wsOnly); !diags.HasError() {
+		t.Error("whitespace-only dependency entry must fail plan validation")
+	}
+
+	empty, d := types.ListValueFrom(ctx, types.StringType, []string{""})
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	if diags := validate(empty); !diags.HasError() {
+		t.Error("empty dependency entry must fail plan validation (must never reach sc.exe)")
+	}
+
+	valid, d := types.ListValueFrom(ctx, types.StringType, []string{"EventLog", "RpcSs"})
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	if diags := validate(valid); diags.HasError() {
+		t.Errorf("valid dependencies must pass plan validation: %v", diags)
+	}
+
+	cleared, d := types.ListValueFrom(ctx, types.StringType, []string{})
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	if diags := validate(cleared); diags.HasError() {
+		t.Errorf("empty list (clear) must pass plan validation: %v", diags)
+	}
+
+	if diags := validate(types.ListNull(types.StringType)); diags.HasError() {
+		t.Errorf("null list (preserve) must pass plan validation: %v", diags)
+	}
+	if diags := validate(types.ListUnknown(types.StringType)); diags.HasError() {
+		t.Errorf("unknown list must pass plan validation: %v", diags)
 	}
 }
 

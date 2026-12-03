@@ -653,6 +653,62 @@ func TestUpdate_ClearsDependencies(t *testing.T) {
 	}
 }
 
+// TestCreate_TrimsPaddedDependencies (F12): whitespace-padded dependency
+// names must reach sc.exe trimmed — matching the trimmed Read — instead of
+// producing "inconsistent result after apply" plus a perpetual diff.
+func TestCreate_TrimsPaddedDependencies(t *testing.T) {
+	var captured string
+	restore := stubBothPS(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		return okEnvelope(t, fakeState()), "", nil
+	})
+	defer restore()
+
+	s := NewServiceClient(newTestClient(t))
+	_, err := s.Create(context.Background(), ServiceInput{
+		Name: "svc", BinaryPath: `C:\svc.exe`,
+		Dependencies: []string{"  EventLog  ", "RpcSs"},
+	})
+	if err != nil {
+		t.Fatalf("Create err: %v", err)
+	}
+	if strings.Contains(captured, "  EventLog  ") {
+		t.Errorf("padded dependency must not reach sc.exe untrimmed, fragment=%s",
+			firstContainingLine(captured, "deps"))
+	}
+	if !strings.Contains(captured, "'EventLog'") {
+		t.Errorf("expected trimmed 'EventLog' in $deps array, fragment=%s",
+			firstContainingLine(captured, "deps"))
+	}
+}
+
+// TestUpdate_TrimsPaddedDependencies (F12): same trimmed-join guarantee for
+// the Update depArg path (strings.Join(input.Dependencies, "/")).
+func TestUpdate_TrimsPaddedDependencies(t *testing.T) {
+	var captured string
+	restore := stubBothPS(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		return okEnvelope(t, fakeState()), "", nil
+	})
+	defer restore()
+
+	s := NewServiceClient(newTestClient(t))
+	_, err := s.Update(context.Background(), "svc", ServiceInput{
+		Dependencies: []string{"  EventLog  "},
+	})
+	if err != nil {
+		t.Fatalf("Update err: %v", err)
+	}
+	if strings.Contains(captured, "  EventLog  ") {
+		t.Errorf("padded dependency must not reach sc.exe untrimmed, fragment=%s",
+			firstContainingLine(captured, "depArg"))
+	}
+	if !strings.Contains(captured, "'EventLog'") {
+		t.Errorf("expected trimmed 'EventLog' depArg, fragment=%s",
+			firstContainingLine(captured, "depArg"))
+	}
+}
+
 func TestUpdate_NotFound(t *testing.T) {
 	restore := stubBothPS(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		return errEnvelope(t, "not_found", "no such"), "", nil

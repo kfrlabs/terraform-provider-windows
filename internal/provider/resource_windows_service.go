@@ -18,6 +18,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -274,6 +275,20 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				Computed:    true,
 				PlanModifiers: []planmodifier.List{
 					listplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.List{
+					// F12: SCM stores dependency names trimmed and
+					// Read-ServiceState parses them trimmed, so a
+					// padded spelling forwarded verbatim produces
+					// "inconsistent result after apply" plus a
+					// perpetual diff. Rewriting at plan time is not
+					// an option (core rejects planned != configured
+					// for known values), so the fail-closed answer
+					// is an explicit rejection (F06/EC-14 precedent:
+					// binaryPathNoOuterQuotesValidator).
+					listvalidator.ValueStringsAre(
+						serviceDependencyNameValidator{},
+					),
 				},
 				Description: "Ordered list of short service names this service depends on.",
 			},
@@ -765,6 +780,14 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 		if data.ServicePasswordWOVersion.IsNull() || data.ServicePasswordWOVersion.IsUnknown() {
 			return
 		}
+		// F13: a variable-sourced password is unknown at ValidateConfig
+		// time and credentialAttrSet treats unknown as unset, so an
+		// unknown on either password attribute means the decision is
+		// not plan-time knowable — skip the fail-closed branch. Null /
+		// empty still fails closed (F04/regress-F04 true positive).
+		if data.ServicePasswordWO.IsUnknown() || data.ServicePassword.IsUnknown() {
+			return
+		}
 		acct := data.ServiceAccount
 		if acct.IsNull() || acct.IsUnknown() || acct.ValueString() == "" || builtinAccountRe.MatchString(acct.ValueString()) {
 			return
@@ -811,6 +834,64 @@ func credentialAttrSet(m windowsServiceModel) (string, bool) {
 		return "service_password", true
 	}
 	return "", false
+}
+
+// serviceDependencyNameValidator rejects dependency entries with
+// leading/trailing whitespace or empty names at plan time (F12, EC-14
+// fail-closed precedent: binaryPathNoOuterQuotesValidator, F06).
+//
+// SCM stores dependency names trimmed and Read-ServiceState parses them
+// trimmed, so a padded spelling forwarded verbatim produces "inconsistent
+// result after apply" plus a perpetual diff. Stripping at plan time is
+// not an option (core rejects planned != configured for known values),
+// so padded entries are rejected with an actionable diagnostic instead.
+// Null and unknown values are skipped (variable-sourced / computed names
+// cannot be decided at plan). Null/unknown lists never reach this
+// validator with elements, so nil (preserve) vs [] (clear via depend= /)
+// semantics are unchanged.
+type serviceDependencyNameValidator struct{}
+
+// Description returns a plain-text description.
+func (serviceDependencyNameValidator) Description(_ context.Context) string {
+	return "must not contain leading or trailing whitespace"
+}
+
+// MarkdownDescription returns a Markdown description.
+func (v serviceDependencyNameValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+// ValidateString rejects dependency names with leading/trailing whitespace
+// (including whitespace-only entries, whose trimmed form is empty) and
+// empty names, which would otherwise reach sc.exe as empty depend=
+// elements. Null and unknown values are skipped.
+func (serviceDependencyNameValidator) ValidateString(
+	_ context.Context,
+	req validator.StringRequest,
+	resp *validator.StringResponse,
+) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	v := req.ConfigValue.ValueString()
+	if v == "" {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"dependencies must not contain empty names",
+			"Remove the empty entry: an empty dependency name has no meaning "+
+				"to SCM and would be forwarded to sc.exe as an empty depend= element.",
+		)
+		return
+	}
+	if v != strings.TrimSpace(v) {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"dependencies must not contain leading or trailing whitespace",
+			"Remove the surrounding whitespace: SCM stores dependency names trimmed, "+
+				"so a padded entry would produce \"inconsistent result after apply\" and a "+
+				"perpetual diff. Use the trimmed name instead.",
+		)
+	}
 }
 
 // binaryPathNoOuterQuotesValidator rejects symmetrically outer-quoted
