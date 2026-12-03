@@ -158,7 +158,11 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Human-readable display name shown in services.msc. Defaults to name if omitted.",
 			},
 			"description": schema.StringAttribute{
-				Optional:    true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description: "Textual description of the service.",
 			},
 			"binary_path": schema.StringAttribute{
@@ -169,6 +173,14 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 32767),
+					// EC-14 (F06): symmetrically outer-quoted spellings are
+					// rejected at plan time. normaliseState strips one pair
+					// of outer double-quotes from the observed value while
+					// the plan keeps the quoted spelling, producing
+					// "inconsistent result after apply" plus an SCM entry
+					// with literal quotes. Quote arguments inside the value
+					// instead of wrapping the whole value.
+					binaryPathNoOuterQuotesValidator{},
 				},
 			},
 			"start_type": schema.StringAttribute{
@@ -706,18 +718,21 @@ func addServiceDiag(diags *diag.Diagnostics, summary string, err error) {
 //   - EC-4: service_password requires a non-null, non-empty service_account.
 //   - EC-11: service_password must not be paired with a built-in account
 //     (LocalSystem, NT AUTHORITY\*).
+//   - F04: service_password_wo_version set without any password
+//     (neither service_password_wo nor service_password) on a non-built-in
+//     account fails closed at plan time, mirroring the Create guard.
 type serviceAccountPasswordValidator struct{}
 
 var _ resource.ConfigValidator = serviceAccountPasswordValidator{}
 
 // Description returns a plain-text description.
 func (v serviceAccountPasswordValidator) Description(_ context.Context) string {
-	return "service_password requires a non-empty, non-built-in service_account (EC-4, EC-11)."
+	return "service_password requires a non-empty, non-built-in service_account (EC-4, EC-11); service_password_wo_version without any password fails closed (F04)."
 }
 
 // MarkdownDescription returns a Markdown description.
 func (v serviceAccountPasswordValidator) MarkdownDescription(_ context.Context) string {
-	return "`service_password` requires a non-empty, non-built-in `service_account` (EC-4, EC-11)."
+	return "`service_password` requires a non-empty, non-built-in `service_account` (EC-4, EC-11); `service_password_wo_version` without any password fails closed (F04)."
 }
 
 // ValidateResource applies the rules at plan time.
@@ -737,6 +752,30 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 
 	pwAttr, set := credentialAttrSet(data)
 	if !set {
+		// Fail-closed at plan time (F04/regress-F04): a set
+		// service_password_wo_version with no password supplied must not
+		// pass plan. Mirrors the Create guard ("service_password_wo_version
+		// is set but no password supplied") so `terraform plan` fails
+		// instead of apply. Built-in, empty or unknown service_account
+		// values skip this branch so EC-4/EC-11 stays the single
+		// diagnostic source for those cases (Create guard precedent).
+		// Unknown or null versions never count: erroring on unknown
+		// would false-positive legitimate configurations whose version
+		// comes from another resource (scenario 10 shape A guard).
+		if data.ServicePasswordWOVersion.IsNull() || data.ServicePasswordWOVersion.IsUnknown() {
+			return
+		}
+		acct := data.ServiceAccount
+		if acct.IsNull() || acct.IsUnknown() || acct.ValueString() == "" || builtinAccountRe.MatchString(acct.ValueString()) {
+			return
+		}
+		resp.Diagnostics.AddAttributeError(
+			path.Root("service_password_wo_version"),
+			"service_password_wo_version is set but no password supplied",
+			"`service_password_wo_version` is set but neither `service_password_wo` nor "+
+				"`service_password` is set. Provide a non-empty value on one of them "+
+				"(fail-closed: the service is not created with a blank credential).",
+		)
 		return
 	}
 
@@ -772,6 +811,60 @@ func credentialAttrSet(m windowsServiceModel) (string, bool) {
 		return "service_password", true
 	}
 	return "", false
+}
+
+// binaryPathNoOuterQuotesValidator rejects symmetrically outer-quoted
+// binary_path spellings at plan time (EC-14, F06).
+//
+// normaliseState strips one pair of symmetric outer double-quotes from the
+// observed BINARY_PATH_NAME while the plan keeps the configured quoted
+// spelling, so a quoted value produces "inconsistent result after apply"
+// and leaves an orphan whose SCM entry carries literal quotes. Stripping
+// at plan time is not an option (core rejects planned != configured for
+// known values) and Optional+Computed dead-ends the same way, so the
+// fail-closed answer is an explicit rejection telling the operator to drop
+// the surrounding quotes.
+type binaryPathNoOuterQuotesValidator struct{}
+
+// Description returns a plain-text description.
+func (binaryPathNoOuterQuotesValidator) Description(_ context.Context) string {
+	return "must not be wrapped in surrounding quotes (EC-14)"
+}
+
+// MarkdownDescription returns a Markdown description.
+func (v binaryPathNoOuterQuotesValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+// ValidateString rejects values wrapped in a symmetric pair of outer
+// single- or double-quotes. Null and unknown values are skipped. Values
+// that merely contain quotes around an inner argument (e.g.
+// `"C:\Program Files\app.exe" --flag`) are accepted: only a wrapping
+// pair spanning the whole value is rejected.
+func (binaryPathNoOuterQuotesValidator) ValidateString(
+	_ context.Context,
+	req validator.StringRequest,
+	resp *validator.StringResponse,
+) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	v := req.ConfigValue.ValueString()
+	if len(v) < 2 {
+		return
+	}
+	quoted := (strings.HasPrefix(v, `"`) && strings.HasSuffix(v, `"`)) ||
+		(strings.HasPrefix(v, `'`) && strings.HasSuffix(v, `'`))
+	if !quoted {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(
+		req.Path,
+		"binary_path must not be wrapped in quotes (EC-14)",
+		"Remove the surrounding quotes: binary_path is passed to New-Service verbatim and "+
+			"SCM stores the quotes literally in BINARY_PATH_NAME. Quote arguments inside the "+
+			"value instead of wrapping the whole value.",
+	)
 }
 
 // servicePasswordVersionChanged reports whether service_password_wo_version

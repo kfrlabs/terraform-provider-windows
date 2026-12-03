@@ -27,11 +27,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -1690,5 +1692,237 @@ func TestUpdate_NilStateOnError_DoesNotOverwriteState(t *testing.T) {
 	}
 	if m.ID.ValueString() != "svc" {
 		t.Errorf("nil-state error must not overwrite state, got id=%q", m.ID.ValueString())
+	}
+}
+
+// -----------------------------------------------------------------------------
+// F04 plan-time fail-closed + F06 outer-quote rejection + description
+// Optional+Computed (acceptance rechecks, run 2612030432)
+// -----------------------------------------------------------------------------
+
+// buildValidatorConfigFull materialises a tfsdk.Config covering the
+// credential/version cross-field surface: legacy service_password,
+// WriteOnly service_password_wo and its version counter.
+func buildValidatorConfigFull(t *testing.T, account, legacyPW, woPW *string, version *int64) tfsdk.Config {
+	t.Helper()
+	s := windowsServiceSchemaDefinition(context.Background())
+
+	strVal := func(p *string) tftypes.Value {
+		if p == nil {
+			return tftypes.NewValue(tftypes.String, nil)
+		}
+		return tftypes.NewValue(tftypes.String, *p)
+	}
+	verVal := tftypes.NewValue(tftypes.Number, nil)
+	if version != nil {
+		verVal = tftypes.NewValue(tftypes.Number, *version)
+	}
+
+	obj := tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"id":                          tftypes.String,
+		"name":                        tftypes.String,
+		"display_name":                tftypes.String,
+		"description":                 tftypes.String,
+		"binary_path":                 tftypes.String,
+		"start_type":                  tftypes.String,
+		"status":                      tftypes.String,
+		"current_status":              tftypes.String,
+		"service_account":             tftypes.String,
+		"service_password":            tftypes.String,
+		"service_password_wo":         tftypes.String,
+		"service_password_wo_version": tftypes.Number,
+		"dependencies":                tftypes.List{ElementType: tftypes.String},
+		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+			"create": tftypes.String,
+			"read":   tftypes.String,
+			"update": tftypes.String,
+			"delete": tftypes.String,
+		}},
+	}}, map[string]tftypes.Value{
+		"id":                          tftypes.NewValue(tftypes.String, nil),
+		"name":                        tftypes.NewValue(tftypes.String, "svc"),
+		"display_name":                tftypes.NewValue(tftypes.String, nil),
+		"description":                 tftypes.NewValue(tftypes.String, nil),
+		"binary_path":                 tftypes.NewValue(tftypes.String, `C:\x.exe`),
+		"start_type":                  tftypes.NewValue(tftypes.String, nil),
+		"status":                      tftypes.NewValue(tftypes.String, nil),
+		"current_status":              tftypes.NewValue(tftypes.String, nil),
+		"service_account":             strVal(account),
+		"service_password":            strVal(legacyPW),
+		"service_password_wo":         strVal(woPW),
+		"service_password_wo_version": verVal,
+		"dependencies":                tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+		"timeouts":                    svcNullTimeoutsValue(),
+	})
+
+	return tfsdk.Config{
+		Raw:    obj,
+		Schema: s,
+	}
+}
+
+// TestValidator_WOVersionWithoutPassword_FailClosed (F04/regress-F04): a set
+// wo_version with no password on a custom account must fail at plan time
+// with the same "no password supplied" diagnostic the Create guard raises.
+func TestValidator_WOVersionWithoutPassword_FailClosed(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	acct := `TESTLAB\svc-dummy`
+	ver := int64(1)
+	cfg := buildValidatorConfigFull(t, &acct, nil, nil, &ver)
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected plan-time fail-closed error for wo_version without any password")
+	}
+	if !strings.Contains(diagSummary(resp.Diagnostics), "no password supplied") {
+		t.Errorf("error should mention 'no password supplied': %s", diagSummary(resp.Diagnostics))
+	}
+}
+
+// TestValidator_WOVersionWithWOPassword_OK (scenario 10 shape A): wo +
+// version on a custom account is a legitimate rotation config and must not
+// trip the fail-closed branch.
+func TestValidator_WOVersionWithWOPassword_OK(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	acct := `TESTLAB\svc-dummy`
+	wo := "s3cret"
+	ver := int64(1)
+	cfg := buildValidatorConfigFull(t, &acct, nil, &wo, &ver)
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("legitimate wo rotation config must not fail plan: %v", resp.Diagnostics)
+	}
+}
+
+// TestValidator_WOVersionBothPasswords_NoFailClosed (scenario 10 shape B):
+// with both password attributes set the Conflicting validator owns the
+// diagnostic; the fail-closed branch must stay silent.
+func TestValidator_WOVersionBothPasswords_NoFailClosed(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	acct := `TESTLAB\svc-dummy`
+	legacy, wo := "legacy-secret", "wo-secret"
+	ver := int64(1)
+	cfg := buildValidatorConfigFull(t, &acct, &legacy, &wo, &ver)
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	for _, d := range resp.Diagnostics {
+		if strings.Contains(d.Summary(), "no password supplied") {
+			t.Errorf("fail-closed branch must stay silent when passwords are set (Conflicting owns shape B): %s", d.Summary())
+		}
+	}
+}
+
+// TestValidator_WOVersionBuiltinAccount_NoFailClosed: wo_version without a
+// password on a built-in account defers to EC-4/EC-11 (Create guard
+// precedent) and must not raise "no password supplied".
+func TestValidator_WOVersionBuiltinAccount_NoFailClosed(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	for _, acct := range []string{"LocalSystem", "NT AUTHORITY\\NetworkService"} {
+		ver := int64(1)
+		cfg := buildValidatorConfigFull(t, &acct, nil, nil, &ver)
+		req := resource.ValidateConfigRequest{Config: cfg}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		for _, d := range resp.Diagnostics {
+			if strings.Contains(d.Summary(), "no password supplied") {
+				t.Errorf("account %q: fail-closed branch must defer to EC-4/EC-11, got: %s", acct, d.Summary())
+			}
+		}
+	}
+}
+
+// TestValidator_WOVersionUnknown_NoError: an unknown version (e.g. computed
+// from another resource) never counts as a set version.
+func TestValidator_WOVersionUnknown_NoError(t *testing.T) {
+	v := serviceAccountPasswordValidator{}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	cfg := tfsdk.Config{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":                        tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\x.exe`),
+			"service_password_wo_version": tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+		}),
+	}
+	req := resource.ValidateConfigRequest{Config: cfg}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("unknown wo_version must not fail plan: %v", resp.Diagnostics)
+	}
+}
+
+// TestBinaryPathNoOuterQuotesValidator (F06/EC-14): symmetric outer quotes
+// are rejected; inner argument quoting and plain paths pass; null/unknown
+// are skipped.
+func TestBinaryPathNoOuterQuotesValidator(t *testing.T) {
+	v := binaryPathNoOuterQuotesValidator{}
+	cases := []struct {
+		name    string
+		value   types.String
+		wantErr bool
+	}{
+		{"plain path", types.StringValue(`C:\svc.exe`), false},
+		{"inner quoted exe with args", types.StringValue(`"C:\Program Files\app.exe" --flag`), false},
+		{"symmetric double quotes", types.StringValue(`"C:\svc.exe"`), true},
+		{"symmetric single quotes", types.StringValue(`'C:\svc.exe'`), true},
+		{"single char", types.StringValue(`"`), false},
+		{"null skipped", types.StringNull(), false},
+		{"unknown skipped", types.StringUnknown(), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := validator.StringRequest{
+				Path:        path.Root("binary_path"),
+				ConfigValue: c.value,
+			}
+			resp := &validator.StringResponse{}
+			v.ValidateString(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() != c.wantErr {
+				t.Errorf("ValidateString(%q) HasError = %v, want %v (diags: %v)",
+					c.value, resp.Diagnostics.HasError(), c.wantErr, resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// TestSchema_BinaryPathRejectsOuterQuotes wires the EC-14 validator on the
+// binary_path attribute (F06 fail-closed is plan-time, not just unit).
+func TestSchema_BinaryPathRejectsOuterQuotes(t *testing.T) {
+	s := windowsServiceSchemaDefinition(context.Background())
+	a, ok := s.Attributes["binary_path"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("binary_path: expected schema.StringAttribute, got %T", s.Attributes["binary_path"])
+	}
+	found := false
+	for _, val := range a.Validators {
+		if _, ok := val.(binaryPathNoOuterQuotesValidator); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("binary_path must wire binaryPathNoOuterQuotesValidator (F06/EC-14 fail-closed)")
+	}
+}
+
+// TestSchema_DescriptionOptionalComputed (F07/F08): description is
+// Optional+Computed with UseStateForUnknown so removing it from config
+// converges to the SCM-preserved value instead of sending
+// Set-Service -Description ” (which SCM rejects).
+func TestSchema_DescriptionOptionalComputed(t *testing.T) {
+	s := windowsServiceSchemaDefinition(context.Background())
+	descAttr, ok := s.Attributes["description"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("description: expected schema.StringAttribute, got %T", s.Attributes["description"])
+	}
+	if !descAttr.Optional || !descAttr.Computed {
+		t.Error("description must be Optional+Computed")
+	}
+	if len(descAttr.PlanModifiers) != 1 || !reflect.DeepEqual(descAttr.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
+		t.Errorf("description must carry exactly UseStateForUnknown, got %v", descAttr.PlanModifiers)
 	}
 }

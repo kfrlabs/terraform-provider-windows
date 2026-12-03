@@ -1,5 +1,6 @@
-# regress-F01: symmetric outer quotes on binary_path must be normalised
-# at plan so that apply succeeds and the post-apply plan is empty.
+# regress-F01: symmetric outer quotes on binary_path are rejected fail-closed
+# at plan/validate (EC-14). Apply must exit 1 with the EC-14 diagnostic and
+# create nothing (no inconsistent-result-after-apply, no quoted orphan).
 variable "name_prefix" {
   type    = string
   default = "tfacc-f01"

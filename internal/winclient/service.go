@@ -512,7 +512,7 @@ try {
   # Set-Service handles display_name, description, and start_type only.
   $setArgs = @{ Name = $name; StartupType = $stype }
   if ($display) { $setArgs['DisplayName'] = $display }
-  if ($desc -ne $null) { $setArgs['Description'] = $desc }
+  if ($desc) { $setArgs['Description'] = $desc }
   Set-Service @setArgs
 
   # Win32_Service.Change updates the service account without putting the

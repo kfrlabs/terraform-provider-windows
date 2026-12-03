@@ -54,6 +54,14 @@ gardes `Create`/`Update` existantes en filet de sécurité apply-time
 3. Vérifier l'absence de résidu : `sc.exe query '<prefix>-fc'` → 1060.
 4. Ne jamais `apply` ce scénario (il doit échouer au plan).
 
+## Bilan run 2612030432 attempt 2 — FIXED (confirmé)
+
+Binaire avec branche plan-time fail-closed du `serviceAccountPasswordValidator` :
+`plan` sort exit 1 avec `service_password_wo_version is set but no password
+supplied`, 203 intact (1060), rien créé. La garde fires dès `validate`.
+F05 (faux positif WO) non reproduit ce cycle : run 2612030432 attempt 1,
+scénario 10 shapes A/B vertes, aucun `no password supplied` abusif.
+
 ## Notes
 
 - Plan-only par construction ; aucun secret (aucun `TF_VAR_*` requis),

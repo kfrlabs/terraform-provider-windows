@@ -44,6 +44,13 @@ deux transitions opérateur distinctes (retrait vs absence initiale).
    (clear explicite via `sc.exe depend= /`), puis `destroy` → exit 0,
    203 propre (`sc.exe query '<prefix>-acct'` → 1060).
 
+## Bilan run 2612030432 attempt 2 — FIXED (confirmé)
+
+Binaire avec garde `if ($desc)` (même fix partagé F02/F03) : step2
+(account+deps) et step3 (deps `[]` via `sc.exe depend= /`) `apply` exit 0
+sur service sans description, plans de suivi exit 0 (`No changes`),
+`destroy` exit 0, 203 propre (1060). Aucune action restante.
+
 ## Notes
 
 - Service jetable, jamais démarré ; compte built-in `NetworkService`
