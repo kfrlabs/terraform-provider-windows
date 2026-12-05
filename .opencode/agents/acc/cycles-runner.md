@@ -8,31 +8,76 @@ permissions:
     effect: allow
   - action: shell
     resource: "*"
+    effect: allow
+  - action: shell
+    resource: "git push *"
     effect: deny
   - action: shell
-    resource: "mkdir *"
-    effect: allow
+    resource: "git add *"
+    effect: deny
   - action: shell
-    resource: "date *"
-    effect: allow
+    resource: "git commit *"
+    effect: deny
   - action: shell
-    resource: "command *"
-    effect: allow
+    resource: "git switch *"
+    effect: deny
   - action: shell
-    resource: "git status *"
-    effect: allow
+    resource: "git checkout *"
+    effect: deny
   - action: shell
-    resource: "git rev-parse *"
-    effect: allow
+    resource: "git branch -c *"
+    effect: deny
   - action: shell
-    resource: "git log *"
-    effect: allow
+    resource: "git branch -m *"
+    effect: deny
   - action: shell
-    resource: "git diff *"
-    effect: allow
+    resource: "git branch -d *"
+    effect: deny
   - action: shell
-    resource: "git show *"
-    effect: allow
+    resource: "git branch -D *"
+    effect: deny
+  - action: shell
+    resource: "git branch --delete *"
+    effect: deny
+  - action: shell
+    resource: "git merge *"
+    effect: deny
+  - action: shell
+    resource: "git pull *"
+    effect: deny
+  - action: shell
+    resource: "git fetch *"
+    effect: deny
+  - action: shell
+    resource: "git reset *"
+    effect: deny
+  - action: shell
+    resource: "git clean *"
+    effect: deny
+  - action: shell
+    resource: "git rebase *"
+    effect: deny
+  - action: shell
+    resource: "git stash *"
+    effect: deny
+  - action: shell
+    resource: "git worktree remove *"
+    effect: deny
+  - action: shell
+    resource: "gh pr create *"
+    effect: deny
+  - action: shell
+    resource: "gh pr edit *"
+    effect: deny
+  - action: shell
+    resource: "gh pr close *"
+    effect: deny
+  - action: shell
+    resource: "gh pr review *"
+    effect: deny
+  - action: shell
+    resource: "gh pr merge *"
+    effect: deny
   - action: subagent
     resource: "acc/*"
     effect: allow
