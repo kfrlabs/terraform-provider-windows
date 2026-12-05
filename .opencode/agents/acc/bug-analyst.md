@@ -8,10 +8,16 @@ permissions:
     effect: allow
   - action: shell
     resource: "*"
+    effect: deny
+  - action: shell
+    resource: "ssh *"
     effect: allow
   - action: shell
-    resource: "git *"
-    effect: deny
+    resource: "scp *"
+    effect: allow
+  - action: shell
+    resource: "mkdir *"
+    effect: allow
   - action: shell
     resource: "git status *"
     effect: allow

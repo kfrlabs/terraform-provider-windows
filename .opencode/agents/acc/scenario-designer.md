@@ -8,10 +8,10 @@ permissions:
     effect: allow
   - action: shell
     resource: "*"
-    effect: allow
-  - action: shell
-    resource: "git *"
     effect: deny
+  - action: shell
+    resource: "ssh *"
+    effect: allow
   - action: shell
     resource: "git status *"
     effect: allow
@@ -20,6 +20,12 @@ permissions:
     effect: allow
   - action: shell
     resource: "git diff *"
+    effect: allow
+  - action: shell
+    resource: "git show *"
+    effect: allow
+  - action: shell
+    resource: "git rev-parse *"
     effect: allow
 ---
 

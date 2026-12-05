@@ -8,10 +8,16 @@ permissions:
     effect: allow
   - action: shell
     resource: "*"
+    effect: deny
+  - action: shell
+    resource: "mkdir *"
     effect: allow
   - action: shell
-    resource: "git *"
-    effect: deny
+    resource: "date *"
+    effect: allow
+  - action: shell
+    resource: "command *"
+    effect: allow
   - action: shell
     resource: "git status *"
     effect: allow
@@ -26,6 +32,24 @@ permissions:
     effect: allow
   - action: shell
     resource: "git show *"
+    effect: allow
+  - action: subagent
+    resource: "acc/*"
+    effect: allow
+  - action: subagent
+    resource: "provider-coder"
+    effect: allow
+  - action: subagent
+    resource: "reviewer"
+    effect: allow
+  - action: subagent
+    resource: "git-inspector"
+    effect: allow
+  - action: subagent
+    resource: "git-operator"
+    effect: allow
+  - action: subagent
+    resource: "pr-manager"
     effect: allow
 ---
 
