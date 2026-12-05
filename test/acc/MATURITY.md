@@ -3,6 +3,7 @@
 Date : 2026-12-05. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
 lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
+rejou `test/acc-cycles-iis_binding-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, sans commit),
 campagne `test/acc-cycles-service-2612012136` (4 cycles, PR #442 mergée),
 campagne `test/acc-cycles-service-2612030431` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
@@ -44,7 +45,7 @@ Mûres : 12 · Partielles : 11 · Standard CI : 11.
 
 | Ressource | Preuve |
 |---|---|
-| `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Reste « Partielle » (findings ouverts). |
+| `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Reste « Partielle » (findings ouverts). |
 | `certificate` | #422 : import rewrap DER-identique forçait un replace (modifier `certificatePEMRequiresReplace`). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan. |
 | `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
@@ -77,7 +78,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 
 ## Lacunes à combler en priorité
 
-1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
+1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30 + rejou 2 cycles 2026-12-05 (`STOP_WHEN_CLEAN=2`, 0 nouveau bug), reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
 2. Singletons (`eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
