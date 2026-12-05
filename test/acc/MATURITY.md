@@ -1,12 +1,13 @@
 # Matrice de maturité acceptance — ressources `windows_*`
 
-Date : 2026-12-03. Source : PR mergées (campagnes `/terraform/acc-cycles`,
+Date : 2026-12-05. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
 lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
 campagne `test/acc-cycles-service-2612012136` (4 cycles, PR #442 mergée),
 campagne `test/acc-cycles-service-2612030431` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
-campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée).
+campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée),
+campagne `test/acc-cycles-power_plan-2612030724` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir).
 
 ## Échelle
 
@@ -20,9 +21,9 @@ campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée).
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 11 · Partielles : 11 · Standard CI : 12.
+Mûres : 12 · Partielles : 11 · Standard CI : 11.
 
-### Mûres (11)
+### Mûres (12)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -37,6 +38,7 @@ Mûres : 11 · Partielles : 11 · Standard CI : 12.
 | `ntp` | Campagne `test/acc-cycles-ntp-2612021418` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) flags `0X1` acceptés puis invalid-plan → validateur strict `^0x[1-9a-f]$` (refus plan-time propre), re-vérifié live (regress-F01 + rechecks cycles 3–4, 0 crash). Cycle 1 : 4/4, cycle 2 : 9/10, cycle 3 : 8/8, cycle 4 : 6/6. 02/03 cycle 4 = scenario_error outputs-staleness documentés (pas provider). |
 | `timezone` | Campagne `test/acc-cycles-timezone-2612021827` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR #444 mergée), 1 finding (F01), 1 `regress-*` | F01 (high) casse `utc` vs live `UTC` → `inconsistent result after apply` (tainted) → `modelFromTimezoneState` préserve l'orthographe planifiée si `timezoneIDsEqual`, re-vérifié live (regress-F01 + rechecks cycles 3–4, plans vides). Cycle 1 : 4/4, cycle 2 : 7/9 initial puis 4/4 rerun, cycle 3 : 8/8, cycle 4 : 5/5. 0 ouvert. |
 | `service` | Campagne `test/acc-cycles-service-2612030431` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 7 findings (F06–F09,F11–F13), 8 `regress-*` | F06 (high) EC-14 outer-quotes → validateur plan-reject ; F07/F08 (high) `if ($desc)` + `Optional+Computed` ; F09 (medium) F04 fail-closed WO-safe ; F11 (high) `": "` strip ; F12 (high) whitespace validator ; F13 (high) unknown-WO skip. Re-vérifiés live (reruns verts + rechecks cycles 4–5). Cycle 1 : 6/10 puis 9/11, cycle 2 : 8/9 puis 4/4, cycle 3 : 4/6 puis 4/4, cycle 4 : 4/4 + 2 scenario_error, cycle 5 : 6/6. 0 ouvert (F10 expected_limitation/wontfix, F14/F15 scenario_error). |
+| `power_plan` | Campagne `test/acc-cycles-power_plan-2612030724` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 3 findings (F01–F03), 3 `regress-*` | F01 (high) baseline DC absente skippée → `Remove-ItemProperty` + `restore_warnings` ; F02 (high) `PlanGUID` par entrée + replay per-plan ; F03 (high) snapshot cible via `ReadPlan`. Re-vérifiés live (reruns verts + rechecks cycles 4–5). Cycle 1 : 4/4, cycle 2 : 9/11 puis 4/4, cycle 3 : 4/9 puis 7/7, cycle 4 : 6/6, cycle 5 : 2/5 (F06 limitation ACL/wontfix, F07/F08 scenario_error). 0 bug provider ouvert. |
 
 ### Partielles (11) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -54,7 +56,7 @@ Mûres : 11 · Partielles : 11 · Standard CI : 12.
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM). |
 
-### Standard CI (12) — acc tests + lanes, aucune campagne live
+### Standard CI (11) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
@@ -66,7 +68,6 @@ Mûres : 11 · Partielles : 11 · Standard CI : 12.
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
 | `local_group_member` | Lane `identity-net`, rien en live. |
 | `net_route` | Fixtures réparées (#275) ; interface TEST uniquement en live. |
-| `power_plan` | Singleton, rien en live. |
 | `registry_key` | Rien en live (cf. `registry_value` partielle). |
 | `smb_share` | Fix 32-bit (#252), rien en live. |
 | `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
@@ -77,7 +78,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 ## Lacunes à combler en priorité
 
 1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30, reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
-2. Singletons (`power_plan`, `eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
+2. Singletons (`eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 

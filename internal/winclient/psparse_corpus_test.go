@@ -275,7 +275,12 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "buildPowerPlanApplyScript", Render: func(seed string) (string, error) {
 			return buildPowerPlanApplyScript(
 				"8c5e7fda-e8bf-4a96-9a85-a6e23a55df66", "381b4222-f694-41f0-9685-ff5bb260df2e", true,
-				[]PowerPlanSettingInput{{Subgroup: seed, Setting: seed, ACValue: psParseI64Ptr(120)}}), nil
+				[]PowerPlanSettingInput{{Subgroup: seed, Setting: seed, ACValue: psParseI64Ptr(120)}}, false), nil
+		}},
+		{Name: "buildPowerPlanReadPlanScript", Render: func(seed string) (string, error) {
+			return buildPowerPlanReadPlanScript(
+				PowerPlanBalancedGUID,
+				[]PowerPlanSettingKey{{Subgroup: seed, Setting: seed}}), nil
 		}},
 		{Name: "buildNetIPAddressResolveScript", Render: func(s string) (string, error) { return buildNetIPAddressResolveScript(s, false), nil }},
 		{Name: "buildNetIPAddressReadScript", Render: func(s string) (string, error) { return buildNetIPAddressReadScript(s, s, false), nil }},
@@ -577,12 +582,19 @@ func psParseRegistry() []psParseBuilder {
 				"@@SETTINGS@@", buildPowerPlanReadSettingsArray([]PowerPlanSettingKey{{Subgroup: s, Setting: s}}),
 			).Replace(ppReadBody), nil
 		}},
+		{Name: "ppReadPlanBody", Render: func(s string) (string, error) {
+			return psPowerPlanHeader + "\n" + strings.NewReplacer(
+				"@@PLANGUID@@", psQuote(s),
+				"@@SETTINGS@@", buildPowerPlanReadSettingsArray([]PowerPlanSettingKey{{Subgroup: s, Setting: s}}),
+			).Replace(ppReadPlanBody), nil
+		}},
 		{Name: "ppApplyBody", Render: func(s string) (string, error) {
 			in := []PowerPlanSettingInput{{Subgroup: s, Setting: s, ACValue: psParseI64Ptr(120)}}
 			return psPowerPlanHeader + "\n" + strings.NewReplacer(
 				"@@PLANGUID@@", psQuote(s),
 				"@@TEMPLATEGUID@@", psQuote(s),
 				"@@CREATEIFMISSING@@", "$true",
+				"@@RESTORE@@", "$true",
 				"@@SETTINGS@@", buildPowerPlanWriteSettingsArray(in),
 			).Replace(ppApplyBody), nil
 		}},

@@ -62,21 +62,27 @@ var runPowerPlanPowerShell = func(ctx context.Context, c *Client, script string)
 type powerPlanPSResponse = Envelope
 
 // powerPlanSettingPayload is one element of the settings array emitted by
-// the Read/state projections.
+// the Read/state projections. PlanGUID is the plan the value was
+// observed on (empty only for payloads that predate per-plan snapshots).
 type powerPlanSettingPayload struct {
 	SubgroupGUID string `json:"subgroup_guid"`
 	SettingGUID  string `json:"setting_guid"`
 	ACValue      *int64 `json:"ac_value"`
 	DCValue      *int64 `json:"dc_value"`
+	PlanGUID     string `json:"plan_guid,omitempty"`
 }
 
 // powerPlanStatePayload is the data shape emitted by the state projections.
+// RestoreWarnings is populated by restore-mode applies only: one entry
+// per snapshot-absent (nil) value that is still present on the host
+// after the best-effort registry removal.
 type powerPlanStatePayload struct {
 	MachineID          string                    `json:"machine_id"`
 	PlanGUID           string                    `json:"plan_guid"`
 	PlanName           string                    `json:"plan_name"`
 	DuplicatedPlanGUID string                    `json:"duplicated_plan_guid"`
 	Settings           []powerPlanSettingPayload `json:"settings"`
+	RestoreWarnings    []string                  `json:"restore_warnings,omitempty"`
 }
 
 // powerPlanInfoPayload is one element of the plans array emitted by List.
@@ -159,6 +165,18 @@ function Read-PowerSettingValue([string]$PlanGuid, [string]$SubgroupGuid, [strin
   } catch { return $null }
 }
 
+function Remove-PowerSettingValue([string]$PlanGuid, [string]$SubgroupGuid, [string]$AcDc, [string]$SettingGuid) {
+  # Best-effort removal of one AC/DC registry value powercfg wrote
+  # (powercfg offers no unset). Deleting the ACSettingIndex/DCSettingIndex
+  # value returns the setting to "never configured" ($null on read).
+  # A missing key or value is a no-op; a removal refused by the host
+  # (ACL) stays silent here and surfaces as a restore warning at verify
+  # time, when the value is still present.
+  $prop = if ($AcDc -eq 'AC') { 'ACSettingIndex' } else { 'DCSettingIndex' }
+  $key = ('HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\{0}\{1}\{2}' -f $PlanGuid, $SubgroupGuid, $SettingGuid)
+  try { Remove-ItemProperty -LiteralPath $key -Name $prop -ErrorAction SilentlyContinue } catch { }
+}
+
 function Get-PowerPlans {
   $plans = @(Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerPlan -ErrorAction Stop)
   $list = @()
@@ -200,9 +218,49 @@ $Settings = @@SETTINGS@@
         $ac = Read-PowerSettingValue $planGuid $subGuid 'AC' $setGuid
         $dc = Read-PowerSettingValue $planGuid $subGuid 'DC' $setGuid
       } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read_values'; setting = $setGuid }; return }
-      $vals += [ordered]@{ subgroup_guid = $subGuid; setting_guid = $setGuid; ac_value = $ac; dc_value = $dc }
+      $vals += [ordered]@{ subgroup_guid = $subGuid; setting_guid = $setGuid; ac_value = $ac; dc_value = $dc; plan_guid = $planGuid }
     }
     Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $planGuid; plan_name = [string]$live[0].name; duplicated_plan_guid = ''; settings = $vals })
+  } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read' } }
+}
+`
+
+// ppReadPlanBody reads the values of the listed settings on one named
+// plan (not necessarily the active plan). Placeholder @@PLANGUID@@ is the
+// Go-rendered target plan GUID (psQuote'd); @@SETTINGS@@ is the
+// Go-rendered array of @{ Sub; Setting } entries (GUID or alias, resolved
+// on the host). A plan absent from the host is a plan_not_found error so
+// callers can record nil baselines (create_if_missing) instead of leaving
+// the target plan out of the restore snapshot.
+const ppReadPlanBody = `
+$PowerCfg = Join-Path $env:SystemRoot 'System32\powercfg.exe'
+$PlanGuid = @@PLANGUID@@
+$Settings = @@SETTINGS@@
+
+& {
+  try {
+    if (-not (Test-Path -LiteralPath $PowerCfg -ErrorAction Stop)) { Emit-Err 'unsupported' ('powercfg.exe is not available on the target host: ' + $PowerCfg) @{ step = 'preflight' }; return }
+    $machineId = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid
+    $all = @(Get-PowerPlans)
+    $match = @($all | Where-Object { $_.guid -eq $PlanGuid.ToLowerInvariant() })
+    if ($match.Count -eq 0) { Emit-Err 'plan_not_found' ('power plan ' + $PlanGuid + ' was not found on the target host') @{ step = 'preflight'; plan = $PlanGuid }; return }
+    $planGuid = [string]$match[0].guid
+    $aliasTable = Get-PowerAliasTable $PowerCfg
+    $vals = @()
+    foreach ($s in $Settings) {
+      try {
+        $subGuid = Resolve-PowerGuid $aliasTable ([string]$s.Sub) 'subgroup'
+        $setGuid = Resolve-PowerGuid $aliasTable ([string]$s.Setting) 'setting'
+      } catch { Emit-Err 'setting_not_found' $_.Exception.Message @{ step = 'resolve'; subgroup = [string]$s.Sub; setting = [string]$s.Setting }; return }
+      $def = @(Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerSetting -ErrorAction Stop | Where-Object { $_.InstanceID -eq ('Microsoft:PowerSetting\{' + $setGuid + '}') })
+      if ($def.Count -eq 0) { Emit-Err 'setting_not_found' ('power setting ' + [string]$s.Setting + ' is unknown to the target host') @{ step = 'resolve'; setting = [string]$s.Setting }; return }
+      try {
+        $ac = Read-PowerSettingValue $planGuid $subGuid 'AC' $setGuid
+        $dc = Read-PowerSettingValue $planGuid $subGuid 'DC' $setGuid
+      } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read_values'; setting = $setGuid }; return }
+      $vals += [ordered]@{ subgroup_guid = $subGuid; setting_guid = $setGuid; ac_value = $ac; dc_value = $dc; plan_guid = $planGuid }
+    }
+    Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $planGuid; plan_name = [string]$match[0].name; duplicated_plan_guid = ''; settings = $vals })
   } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'read' } }
 }
 `
@@ -211,17 +269,24 @@ $Settings = @@SETTINGS@@
 // requested and absent), writes the configured AC/DC values, activates the
 // plan and verifies by re-reading. Placeholders, all rendered by Go:
 // @@PLANGUID@@ (psQuote'd canonical GUID), @@TEMPLATEGUID@@ (psQuote'd,
-// used only for /duplicatescheme), @@CREATEIFMISSING@@ ($true/$false) and
-// @@SETTINGS@@ (Go-rendered @{ Sub; Setting; AC; DC } entries).
+// used only for /duplicatescheme), @@CREATEIFMISSING@@ ($true/$false),
+// @@RESTORE@@ ($true/$false: restore mode removes snapshot-absent (nil)
+// values from the registry because powercfg offers no unset, and reports
+// values that survive removal as restore_warnings instead of failing)
+// and @@SETTINGS@@ (Go-rendered @{ Sub; Setting; AC; DC } entries).
 //
 // DC values are always stored, even on hosts without a battery: Windows
 // keeps them and applies them if a battery ever appears.
+//
+// In apply mode a $null axis is left untouched; in restore mode it is
+// removed (see Remove-PowerSettingValue).
 const ppApplyBody = `
 $PowerCfg = Join-Path $env:SystemRoot 'System32\powercfg.exe'
 $PlanGuid = @@PLANGUID@@
 $TemplateGuid = @@TEMPLATEGUID@@
 $CreateIfMissing = @@CREATEIFMISSING@@
 $Settings = @@SETTINGS@@
+$Restore = @@RESTORE@@
 
 & {
   try {
@@ -258,10 +323,14 @@ $Settings = @@SETTINGS@@
       if ($null -ne $r.ac) {
         $w = & $PowerCfg /setacvalueindex $effective $r.subgroup $r.setting ([int64]$r.ac) 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting }; return }
+      } elseif ($Restore) {
+        Remove-PowerSettingValue $effective $r.subgroup 'AC' $r.setting
       }
       if ($null -ne $r.dc) {
         $w = & $PowerCfg /setdcvalueindex $effective $r.subgroup $r.setting ([int64]$r.dc) 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting }; return }
+      } elseif ($Restore) {
+        Remove-PowerSettingValue $effective $r.subgroup 'DC' $r.setting
       }
     }
     $a = & $PowerCfg /setactive $effective 2>&1 | Out-String
@@ -270,20 +339,24 @@ $Settings = @@SETTINGS@@
     $live = @($back | Where-Object { $_.is_active })
     if ($live.Count -eq 0 -or ([string]$live[0].guid -ne $effective)) { Emit-Err 'unknown' ('power plan change did not take effect: active plan is not ' + $effective) @{ step = 'verify'; plan = $effective }; return }
     $vals = @()
+    $restoreWarnings = @()
     foreach ($r in $resolved) {
       $ac = $null
       $dc = $null
       try {
-        if ($null -ne $r.ac) { $ac = Read-PowerSettingValue $effective $r.subgroup 'AC' $r.setting }
-        if ($null -ne $r.dc) { $dc = Read-PowerSettingValue $effective $r.subgroup 'DC' $r.setting }
+        if ($Restore -or ($null -ne $r.ac)) { $ac = Read-PowerSettingValue $effective $r.subgroup 'AC' $r.setting }
+        if ($Restore -or ($null -ne $r.dc)) { $dc = Read-PowerSettingValue $effective $r.subgroup 'DC' $r.setting }
       } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'verify'; setting = $r.setting }; return }
       if (($null -ne $r.ac -and $ac -ne [int64]$r.ac) -or ($null -ne $r.dc -and $dc -ne [int64]$r.dc)) {
         Emit-Err 'unknown' ('power setting change did not take effect for ' + $r.setting) @{ step = 'verify'; setting = $r.setting }
         return
       }
+      if ($Restore -and (($null -eq $r.ac -and $null -ne $ac) -or ($null -eq $r.dc -and $null -ne $dc))) {
+        $restoreWarnings += ('power setting {0} still carries a host value for a snapshot-absent axis that could not be removed (plan {1}); inspect ACSettingIndex/DCSettingIndex under the plan key' -f $r.setting, $effective)
+      }
       $vals += [ordered]@{ subgroup_guid = $r.subgroup; setting_guid = $r.setting; ac_value = $ac; dc_value = $dc }
     }
-    Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $effective; plan_name = [string]$live[0].name; duplicated_plan_guid = $duplicated; settings = $vals })
+    Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $effective; plan_name = [string]$live[0].name; duplicated_plan_guid = $duplicated; settings = $vals; restore_warnings = $restoreWarnings })
   } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'apply' } }
 }
 `
@@ -356,7 +429,8 @@ func buildPowerPlanReadSettingsArray(keys []PowerPlanSettingKey) string {
 
 // buildPowerPlanWriteSettingsArray renders the $Settings array for the
 // apply/restore path: @{ Sub; Setting; AC; DC } entries. Unset values
-// render as $null so the host value is left untouched.
+// render as $null: the apply path leaves that axis untouched, while the
+// restore path removes the host value (powercfg offers no unset).
 func buildPowerPlanWriteSettingsArray(settings []PowerPlanSettingInput) string {
 	if len(settings) == 0 {
 		return "@()"
@@ -376,17 +450,34 @@ func buildPowerPlanWriteSettingsArray(settings []PowerPlanSettingInput) string {
 	return "@(\n  " + strings.Join(parts, ",\n  ") + "\n)"
 }
 
+// buildPowerPlanReadPlanScript renders ppReadPlanBody for the given
+// target plan GUID and setting keys. User-supplied values are
+// interpolated only through psQuote.
+func buildPowerPlanReadPlanScript(planGUID string, keys []PowerPlanSettingKey) string {
+	return strings.NewReplacer(
+		"@@PLANGUID@@", psQuote(planGUID),
+		"@@SETTINGS@@", buildPowerPlanReadSettingsArray(keys),
+	).Replace(ppReadPlanBody)
+}
+
 // buildPowerPlanApplyScript renders ppApplyBody for the given resolved
-// plan GUID, duplicatescheme template, create flag and settings.
-func buildPowerPlanApplyScript(planGUID, templateGUID string, createIfMissing bool, settings []PowerPlanSettingInput) string {
+// plan GUID, duplicatescheme template, create flag, settings and mode:
+// restore renders $Restore = $true so snapshot-absent (nil) axes are
+// removed from the registry instead of left untouched.
+func buildPowerPlanApplyScript(planGUID, templateGUID string, createIfMissing bool, settings []PowerPlanSettingInput, restore bool) string {
 	createFlag := "$false"
 	if createIfMissing {
 		createFlag = "$true"
+	}
+	restoreFlag := "$false"
+	if restore {
+		restoreFlag = "$true"
 	}
 	return strings.NewReplacer(
 		"@@PLANGUID@@", psQuote(planGUID),
 		"@@TEMPLATEGUID@@", psQuote(templateGUID),
 		"@@CREATEIFMISSING@@", createFlag,
+		"@@RESTORE@@", restoreFlag,
 		"@@SETTINGS@@", buildPowerPlanWriteSettingsArray(settings),
 	).Replace(ppApplyBody)
 }
@@ -448,15 +539,22 @@ func (p *PowerPlanClient) runPowerPlanEnvelope(ctx context.Context, op, script s
 // powerPlanPayloadToState projects a powerPlanStatePayload onto the public
 // PowerPlanState. GUIDs are normalised to lower-case on the way out so a
 // host reporting upper-case spellings compares equal to the canonical
-// lower-case references.
+// lower-case references. Each setting keeps the plan it was observed on
+// (legacy payloads without a plan fall back to the active plan here and
+// to the snapshot plan at Restore time).
 func powerPlanPayloadToState(p powerPlanStatePayload) *PowerPlanState {
 	settings := make([]PowerPlanSettingState, 0, len(p.Settings))
 	for _, s := range p.Settings {
+		plan := strings.ToLower(s.PlanGUID)
+		if plan == "" {
+			plan = strings.ToLower(p.PlanGUID)
+		}
 		settings = append(settings, PowerPlanSettingState{
 			SubgroupGUID: strings.ToLower(s.SubgroupGUID),
 			SettingGUID:  strings.ToLower(s.SettingGUID),
 			ACValue:      s.ACValue,
 			DCValue:      s.DCValue,
+			PlanGUID:     plan,
 		})
 	}
 	return &PowerPlanState{
@@ -465,6 +563,7 @@ func powerPlanPayloadToState(p powerPlanStatePayload) *PowerPlanState {
 		PlanName:           p.PlanName,
 		Settings:           settings,
 		DuplicatedPlanGUID: strings.ToLower(p.DuplicatedPlanGUID),
+		RestoreWarnings:    p.RestoreWarnings,
 	}
 }
 
@@ -497,15 +596,35 @@ func (p *PowerPlanClient) Read(ctx context.Context, settings []PowerPlanSettingK
 	return parsePowerPlanState(resp, p.c.cfg.Host)
 }
 
+// ReadPlan returns the values of the listed settings observed on the
+// named plan (GUID or alias), whether or not it is active. It is the
+// targeted counterpart of Read: the restore snapshot uses it to capture
+// pre-existing values on the managed (target) plan when it differs from
+// the active plan, so a later Restore replays them on that plan instead
+// of leaving the managed values orphaned.
+func (p *PowerPlanClient) ReadPlan(ctx context.Context, plan string, settings []PowerPlanSettingKey) (*PowerPlanState, error) {
+	guid, err := ResolvePowerPlanReference(plan)
+	if err != nil {
+		return nil, err
+	}
+	script := buildPowerPlanReadPlanScript(guid, settings)
+	resp, err := p.runPowerPlanEnvelope(ctx, "read-plan", script, map[string]string{"plan": guid})
+	if err != nil {
+		return nil, err
+	}
+	return parsePowerPlanState(resp, p.c.cfg.Host)
+}
+
 // ---------------------------------------------------------------------------
 // Apply (Create and Update share it: the active plan is a singleton)
 // ---------------------------------------------------------------------------
 
 // applyPowerPlan runs the rendered apply script and parses the state. The
 // input must already be validated (Apply validates; Restore builds its
-// input from host-observed snapshot values).
-func (p *PowerPlanClient) applyPowerPlan(ctx context.Context, op string, planGUID, templateGUID string, createIfMissing bool, settings []PowerPlanSettingInput) (*PowerPlanState, error) {
-	script := buildPowerPlanApplyScript(planGUID, templateGUID, createIfMissing, settings)
+// input from host-observed snapshot values, where nil axes are removed
+// instead of validated). restore selects the $Restore script mode.
+func (p *PowerPlanClient) applyPowerPlan(ctx context.Context, op string, planGUID, templateGUID string, createIfMissing bool, settings []PowerPlanSettingInput, restore bool) (*PowerPlanState, error) {
+	script := buildPowerPlanApplyScript(planGUID, templateGUID, createIfMissing, settings, restore)
 	resp, err := p.runPowerPlanEnvelope(ctx, op, script, map[string]string{"plan": planGUID})
 	if err != nil {
 		return nil, err
@@ -531,7 +650,7 @@ func (p *PowerPlanClient) Apply(ctx context.Context, input PowerPlanInput) (*Pow
 	// plan GUIDs cannot be duplicated — they have no template source — so
 	// create_if_missing is only meaningful for the well-known templates
 	// (plan-time guidance lives on the resource schema).
-	return p.applyPowerPlan(ctx, "apply", planGUID, planGUID, input.CreateIfMissing, input.Settings)
+	return p.applyPowerPlan(ctx, "apply", planGUID, planGUID, input.CreateIfMissing, input.Settings, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,28 +690,55 @@ func (p *PowerPlanClient) List(ctx context.Context) (*PowerPlanListState, error)
 // ---------------------------------------------------------------------------
 
 // Restore re-activates the snapshot plan and re-applies its captured
-// setting values verbatim. The plan must exist; Restore never duplicates
-// a template (a missing snapshot plan is a plan_not_found error).
+// setting values. Each snapshot entry replays on its own plan (entries
+// without a plan fall back to the snapshot plan), so values captured on
+// another plan are never written to the snapshot plan. The snapshot plan
+// is applied last so it stays active. The plan must exist; Restore never
+// duplicates a template (a missing snapshot plan is a plan_not_found
+// error). Snapshot-absent (nil) axes are removed from the registry
+// because powercfg offers no unset; values that survive removal are
+// reported in PowerPlanState.RestoreWarnings instead of failing.
 func (p *PowerPlanClient) Restore(ctx context.Context, snapshot PowerPlanSnapshot) (*PowerPlanState, error) {
 	planGUID, err := ResolvePowerPlanReference(snapshot.PlanGUID)
 	if err != nil {
 		return nil, err
 	}
-	settings := make([]PowerPlanSettingInput, 0, len(snapshot.Settings))
+	groups := make(map[string][]PowerPlanSettingInput)
+	var order []string
 	for _, s := range snapshot.Settings {
-		// Settings whose host values were both null carry nothing to
-		// restore; skipping them also keeps the apply verify exact.
-		if s.ACValue == nil && s.DCValue == nil {
-			continue
+		target := planGUID
+		if candidate := strings.ToLower(strings.TrimSpace(s.PlanGUID)); IsPowerPlanGUID(candidate) && !strings.EqualFold(candidate, planGUID) {
+			target = candidate
 		}
-		settings = append(settings, PowerPlanSettingInput{
+		if _, seen := groups[target]; !seen {
+			order = append(order, target)
+		}
+		groups[target] = append(groups[target], PowerPlanSettingInput{
 			Subgroup: s.SubgroupGUID,
 			Setting:  s.SettingGUID,
 			ACValue:  s.ACValue,
 			DCValue:  s.DCValue,
 		})
 	}
-	return p.applyPowerPlan(ctx, "restore", planGUID, planGUID, false, settings)
+	var warnings []string
+	// Replay every foreign plan first; the snapshot plan goes last so it
+	// stays active.
+	for _, target := range order {
+		if strings.EqualFold(target, planGUID) {
+			continue
+		}
+		st, err := p.applyPowerPlan(ctx, "restore", target, target, false, groups[target], true)
+		if err != nil {
+			return nil, err
+		}
+		warnings = append(warnings, st.RestoreWarnings...)
+	}
+	final, err := p.applyPowerPlan(ctx, "restore", planGUID, planGUID, false, groups[planGUID], true)
+	if err != nil {
+		return nil, err
+	}
+	final.RestoreWarnings = append(warnings, final.RestoreWarnings...)
+	return final, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -27,6 +27,12 @@ func (f *fakePowerPlanDataClient) Read(_ context.Context, _ []winclient.PowerPla
 	return nil, nil
 }
 
+// ReadPlan keeps the fake satisfying WindowsPowerPlanClient (unused by
+// the data source, which only consumes List).
+func (f *fakePowerPlanDataClient) ReadPlan(_ context.Context, _ string, _ []winclient.PowerPlanSettingKey) (*winclient.PowerPlanState, error) {
+	return nil, nil
+}
+
 func (f *fakePowerPlanDataClient) Apply(_ context.Context, _ winclient.PowerPlanInput) (*winclient.PowerPlanState, error) {
 	return nil, nil
 }
