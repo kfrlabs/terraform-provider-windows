@@ -11,11 +11,12 @@ Référence partagée par `/terraform/acc-resource` et les subagents `acc/*`. Li
 
 LAB 201 est exclusivement le contrôleur, LAB 203 exclusivement la cible. Ne jamais inverser les rôles.
 
-Accès depuis OpenChamber (compte `adminlocalecritel`, authentification par clé déjà en place) :
+Accès depuis OpenChamber (compte `adminlocalecritel`, authentification par clé déjà en place).
+Pattern durci obligatoire (voir § Garde-fous temporels) — `timeout` + vivacité, jamais de `ssh`/`scp` nu :
 
 ```bash
-ssh -o BatchMode=yes adminlocalecritel@172.18.122.201 'powershell -NoProfile -Command "..."'
-ssh -o BatchMode=yes adminlocalecritel@172.18.122.203 'powershell -NoProfile -Command "..."'
+timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.201 'powershell -NoProfile -Command "..."'
+timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.203 'powershell -NoProfile -Command "..."'
 ```
 
 Ne jamais demander de mot de passe ni de clé privée en chat, ne jamais désactiver la vérification de host key.
@@ -94,3 +95,13 @@ Utilise `plan -detailed-exitcode` pour l'idempotence (0 = aucun changement, 2 = 
 - Pas de modification destructive de domaine, firewall, réseau, routage ou service critique.
 - Horloge de 203 décalée d'environ +7 h (cosmétique, ex. `install_date`). Les téléchargements `http://` non TLS échouent depuis 203.
 - Ne jamais déclarer un test réussi sans exécution réelle ; `terraform validate` seul ne prouve rien.
+
+## Garde-fous temporels (non négociables)
+
+Constat (matrice 2612052105, cycle 10 `certificate`) : un script distant terminé (`##DONE` reçu) mais la session `ssh` jamais refermée — processus enfant fantôme sur 201 gardant le pipe ouvert, `powershell.exe` orphelins vieux d'un mois, `ssh` de campagne survivant 3 jours. Aucune commande vers le lab ne doit pouvoir attendre indéfiniment.
+
+- **Tout `ssh`/`scp` vers 201/203 passe par `timeout -s KILL`** (GNU coreutils, présent dans OpenChamber) avec les flags de vivacité du pattern ci-dessus. Plafonds : sondes et smoke ≤ 120 s ; commande unitaire ≤ 600 s ; script de scénario entier ≤ 1800 s. Un `timeout` qui tue = `infra_error` (pas un bug provider), documenté avec la commande et le plafond, puis suite du run (retry ≤ 2 fois à l'identique, ensuite escalade — jamais de retry aveugle infini).
+- **Deadline par scénario : 30 min** (voir `acc/lab-runner`) : à l'expiration, scénario marqué `timeout`, destroy + cleanup quand même exécutés, logs partiels rapatriés, scénario suivant.
+- **Deadline par cycle : 120 min** (voir `acc/cycles-runner`) : à l'expiration, cleanup, rapport, cycle suivant (ou arrêt `blocked` si le lab est coincé, 2 cycles coincés de suite → fin de campagne).
+- **Reaper en preflight** (voir `acc/lab-preflight`) : le lab est strictement séquentiel, donc tout `powershell.exe`/`terraform.exe` sur 201 et tout `ssh` local vers 201/203 antérieurs au `RUN_ID` courant sont stale par construction (plafond 1800 s ⇒ un `ssh` lab vieux de plus de 3600 s est forcément fantôme) : les tuer et consigner.
+- **Règle d'or** : aucun `shell` vers le lab sans borne temporelle explicite, côté OpenChamber (`timeout`) comme côté distant (étapes non interactives, `-input=false`, `TF_IN_AUTOMATION=1`, jamais d'attente sur stdin).

@@ -87,7 +87,13 @@ Pour chaque scénario retenu de `WORK_DIR/scenarios.yaml`, dans l'ordre :
 5. Fin de scénario : `destroy` (même après un échec, sauf si le scénario attend explicitement l'objet), puis `cleanup_ps` si des objets `tfacc-<run_id>` subsistent. Note tout résidu.
 6. Rapatrie les logs du scénario dans `WORK_DIR/logs/<id>/`.
 
-Un écart entre attendu et observé est un `fail` : note la commande exacte, l'exit code, l'extrait de sortie (500 caractères max, secrets masqués) et l'état observé sur 203. Une erreur d'infrastructure (SSH coupé, 203 injoignable, verrou de state) est `infra_error`, pas un bug provider. Un scénario contradictoire est `scenario_error`.
+Un écart entre attendu et observé est un `fail` : note la commande exacte, l'exit code, l'extrait de sortie (500 caractères max, secrets masqués) et l'état observé sur 203. Une erreur d'infrastructure (SSH coupé, 203 injoignable, verrou de state) est `infra_error`, pas un bug provider. Un scénario contradictoire est `scenario_error`. Un `timeout` garde-fou qui tue une commande est `infra_error` (avec commande + plafond), jamais un bug provider.
+
+# Garde-fous temporels (plafonds de `acc-lab.md`, non négociables)
+- Chaque `ssh`/`scp` vers 201/203 : `timeout -s KILL <plafond> ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 ...` (`<plafond>` : 120 s sondes/smoke, 600 s commande unitaire, 1800 s script de scénario entier max). Aucun appel réseau sans `timeout`.
+- Deadline par scénario : 30 min horloge murale par scénario, tous steps inclus. À l'expiration : marque le scénario `timeout` (compté `infra_error` dans `summary`), exécute quand même destroy + cleanup du scénario (plafond 600 s), rapatrie les logs partiels, passe au scénario suivant.
+- Retry : un `timeout` ne se rejoue qu'au plus 2 fois à l'identique ; au 3ᵉ timeout sur la même commande, déclare le lab `blocked` (commande + plafonds + preuves) au lieu de réessayer.
+- Watchdog de cycle : 120 min max par cycle complet (`run` + `cleanup`, `rerun` inclus). À l'expiration : cleanup (plafond 600 s), rapport avec `timeout`, fin du cycle.
 
 # Mode `cleanup`
 1. `terraform destroy -auto-approve -input=false` dans chaque `LAB_DIR\<id>\` qui a un state non vide.
@@ -124,6 +130,7 @@ pass: <N>
 fail: <N>
 infra_error: <N>
 failed_ids: [<ids>]
+timeouts: [<ids de scénarios tués par les garde-fous>]
 leftovers: [<objets restant sur 203>]
 ```
 `blocked` = le lab est inutilisable (infra) : arrête-toi et explique.

@@ -98,7 +98,7 @@ Ne garde que celles de `SCENARIOS` (sauf `all`) et celles applicables à la reso
 - `negative` : combinaisons invalides devant échouer proprement (au plan si possible), sans objet orphelin.
 - `datasource` (si `HAS_DATASOURCE`) : lookup d'un objet créé par la resource, cohérence des attributs avec la resource, not found, clés invalides.
 
-Classe chaque scénario `risk: safe | guarded | forbidden` selon les règles du lab. `forbidden` = documenté, jamais exécuté.
+Classe chaque scénario `risk: safe | guarded | forbidden` selon les règles du lab. `forbidden` = documenté, jamais exécuté. Étapes strictement non interactives (`-input=false`, `TF_IN_AUTOMATION=1`, aucun prompt stdin — un step qui attend une entrée bloque le pipe `ssh` pour toujours) ; aucun step sans borne — le plafond est appliqué par `acc/lab-runner` (30 min/scénario, `timeout` → `scenario_error`/`infra_error`, jamais `fail`).
 
 # Livrables
 ## `WORK_DIR/scenarios.yaml`
@@ -115,6 +115,7 @@ scenarios:
     category: <lifecycle|idempotence|import|drift|inputs|adversarial|negative|datasource>
     targets: [resource|datasource]
     risk: <safe|guarded|forbidden>
+    timeout_minutes: 30             # défaut 30, max 30 (plafond lab-runner ; dépassement = timeout, pas fail)
     description: <...>
     steps:                       # exécutés dans l'ordre par acc/lab-runner
       - {action: apply, file_set: <sous-dossier ou fichier .tf actif>, expect: {exit: 0}}

@@ -84,6 +84,7 @@ Tu n'écris AUCUN fichier suivi par git et tu ne fais AUCUNE opération git modi
 2. SSH 201 : `hostname`, `terraform version`, présence de `C:\Users\adminlocalecritel\.ssh\id_lab203_rsa`, `Test-NetConnection 172.18.122.203 -Port 22 -InformationLevel Quiet` depuis 201.
 3. SSH 203 : `hostname`, `$PSVersionTable.PSVersion`, droits admin (`([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')`).
 4. Résidus : liste (sans rien supprimer) les objets `tfacc-*` d'anciens runs visibles pour la resource testée sur 203 et signale-les.
+4bis. Reaper (processus fantômes uniquement — ne supprime aucun objet, cf. étape 4) : le lab est strictement séquentiel, donc tout `powershell.exe` / `terraform.exe` sur 201 démarré avant le `RUN_ID` courant est stale par construction (constat : orphelins vieux d'un mois, `ssh` bloqués 3 jours) : tue-les. En local, tue les `ssh`/`scp` vers 201/203 vieux de plus de 3600 s (plafond 1800 s ⇒ forcément fantômes). Ne tue jamais un processus du `RUN_ID` courant. Consigne les PID tués (`reaped`).
 5. Enchaîne sur les étapes communes ci-dessous.
 
 # Étapes communes (initial et rebuild)
@@ -104,5 +105,6 @@ lab_dir: <LAB_DIR>
 terraform_version: <x.y.z>
 smoke: <pass|fail>
 leftovers_on_203: [<objets tfacc-* trouvés>]
+reaped: [<processus fantômes tués (201 + ssh locaux)>]
 reason: <si failed : commande + sortie>
 ```
