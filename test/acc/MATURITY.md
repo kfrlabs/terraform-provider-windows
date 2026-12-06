@@ -10,7 +10,8 @@ campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
 campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée),
 campagne `test/acc-cycles-power_plan-2612030724` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-certificate-2612052105` (10 cycles, PR à venir),
-campagne `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint, PR à venir).
+campagne `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint, PR à venir),
+campagne `test/acc-cycles-dsc_resource-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir).
 
 ## Échelle
 
@@ -24,9 +25,9 @@ campagne `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` attein
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 12 · Partielles : 11 · Standard CI : 11.
+Mûres : 13 · Partielles : 10 · Standard CI : 11.
 
-### Mûres (12)
+### Mûres (13)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -42,15 +43,15 @@ Mûres : 12 · Partielles : 11 · Standard CI : 11.
 | `timezone` | Campagne `test/acc-cycles-timezone-2612021827` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint, PR #444 mergée), 1 finding (F01), 1 `regress-*` | F01 (high) casse `utc` vs live `UTC` → `inconsistent result after apply` (tainted) → `modelFromTimezoneState` préserve l'orthographe planifiée si `timezoneIDsEqual`, re-vérifié live (regress-F01 + rechecks cycles 3–4, plans vides). Cycle 1 : 4/4, cycle 2 : 7/9 initial puis 4/4 rerun, cycle 3 : 8/8, cycle 4 : 5/5. 0 ouvert. |
 | `service` | Campagne `test/acc-cycles-service-2612030431` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 7 findings (F06–F09,F11–F13), 8 `regress-*` | F06 (high) EC-14 outer-quotes → validateur plan-reject ; F07/F08 (high) `if ($desc)` + `Optional+Computed` ; F09 (medium) F04 fail-closed WO-safe ; F11 (high) `": "` strip ; F12 (high) whitespace validator ; F13 (high) unknown-WO skip. Re-vérifiés live (reruns verts + rechecks cycles 4–5). Cycle 1 : 6/10 puis 9/11, cycle 2 : 8/9 puis 4/4, cycle 3 : 4/6 puis 4/4, cycle 4 : 4/4 + 2 scenario_error, cycle 5 : 6/6. 0 ouvert (F10 expected_limitation/wontfix, F14/F15 scenario_error). |
 | `power_plan` | Campagne `test/acc-cycles-power_plan-2612030724` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 3 findings (F01–F03), 3 `regress-*` | F01 (high) baseline DC absente skippée → `Remove-ItemProperty` + `restore_warnings` ; F02 (high) `PlanGUID` par entrée + replay per-plan ; F03 (high) snapshot cible via `ReadPlan`. Re-vérifiés live (reruns verts + rechecks cycles 4–5). Cycle 1 : 4/4, cycle 2 : 9/11 puis 4/4, cycle 3 : 4/9 puis 7/7, cycle 4 : 6/6, cycle 5 : 2/5 (F06 limitation ACL/wontfix, F07/F08 scenario_error). 0 bug provider ouvert. |
+| `dsc_resource` | Campagne `test/acc-cycles-dsc_resource-2612052105` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 3 findings (F01–F03), 3 `regress-*` | F01 (high) mojibake Unicode stdin cp850 → pin `[Console]::InputEncoding` UTF-8 sans BOM + two-statement `StreamReader` ; F02 (high) collision `Invoke-DscResource` en parallèle → mutex per-host + retry `engine_busy` (2s/5s/10s) ; F03 (high) `inconsistent result after apply` sur drift externe → `current_state_json` unknown-on-update. Re-vérifiés live (reruns verts + rechecks cycles 4–5 : Unicode strict `-ceq`, N=4 parallèle, drift + plans vides). Cycle 1 : 6/6, cycle 2 : 22/23 puis 24/24, cycle 3 : 7 pass + 6/6 rerun, cycle 4 : 12/15 (F04 limitation moteur/wontfix, F05/F06 scenario_error), cycle 5 : 5/11 joués (6 scenario_error harness). 0 bug provider ouvert. Contexte antérieur : #425 (exemple `Target` invalide + doc hôte moteur DSC), #391 findings. |
 
-### Partielles (11) — 1+ bug live corrigé, pas de campagne dédiée
+### Partielles (10) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Reste « Partielle » (findings ouverts). |
 | `certificate` | #422 (import rewrap DER-identique forçait un replace, modifier `certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105`, 10 cycles, 7 findings, 7 `regress-*` (PR à venir) : F08 (create/import PEM re-wrappé → `inconsistent result`, orthographe planifiée préservée), F12 (exportable+PEM non rejeté au plan stores omis, defaults substitués), F13 (DER tronqué classé `store_not_found`, InnerException 0x80092009 → `corrupt_certificate`), F14 (destroy CurrentUser+PFX orphelin silencieux → kind `key_delete_failed` fail-closed), F16 (BOM UTF-8 rejeté, strip dans `ParseCertificatePEM`), F18 (import `store_name` non canonisé → `CanonicalCertificateStoreName`) fixés re-vérifiés live ; ouvert : F15 (destroy après suppression externe de clé, tentatives épuisées, fix dans le stash `acc-certificate-cycle7-unvalidated`) ; F17/F19/F20 scenario_error/wontfix. Reste « Partielle » (F15 ouvert). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 12/14 (F01 scenario_error open `reproduced: false` — check `-Force` manquant + miss transitoire Hidden, 4/4 replays verts ; F02 scenario_error wontfix — écho terraform-core). |
-| `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
 | `registry_value` | #422 + #392 : `REG_SZ` vide, secrets via stdin JSON (#408). |
 | `local_group` | #422 : cap description 48 (pas 256) + `invalid_parameter`. |
 | `local_user` | #422 : classifieur `invalid_parameter` ; fixture acc (#65). Touchette seulement. |
