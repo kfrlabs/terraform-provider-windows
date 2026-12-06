@@ -1050,24 +1050,69 @@ func TestRegistryValueSet_HappyPath_DefaultValue(t *testing.T) {
 	}
 }
 
-func TestRegistryValueSet_ExpandTrue_ScriptContainsTrueFlag(t *testing.T) {
+// F03: Set post-write read-back must stay raw (unexpanded) even when
+// expand_environment_variables=true, so Create/Update state matches the
+// plan. Read honours the flag; Set must not.
+func TestRegistryValueSet_ExpandTrue_ReadBackIsRaw(t *testing.T) {
+	raw := `%SystemRoot%\tfacc-f03`
+	var capturedScript string
 	defer stubRVRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
-		if !strings.Contains(script, "$true") {
-			t.Errorf("expand=true should produce '$true' in script")
-		}
-		return rvOKEnvelope(t, rvFoundData("REG_EXPAND_SZ", "%PATH%")), "", nil
+		capturedScript = script
+		return rvOKEnvelope(t, rvFoundData("REG_EXPAND_SZ", raw)), "", nil
 	})()
 	rv := newRVTestClient(t)
-	_, err := rv.Set(context.Background(), RegistryValueInput{
+	state, err := rv.Set(context.Background(), RegistryValueInput{
 		Hive:                       "HKLM",
 		Path:                       `SOFTWARE\Test`,
 		Name:                       "Env",
 		Kind:                       RegistryValueKindExpandString,
-		ValueString:                rvPtr("%PATH%"),
+		ValueString:                rvPtr(raw),
 		ExpandEnvironmentVariables: true,
 	})
 	if err != nil {
 		t.Fatalf("Set with expand=true: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected non-nil state")
+	}
+	if state.ValueString == nil || *state.ValueString != raw {
+		t.Errorf("Set must return raw value_string %q, got %v", raw, state.ValueString)
+	}
+	if !strings.Contains(capturedScript, "DoNotExpandEnvironmentNames") {
+		t.Error("Set post-write read-back must use DoNotExpandEnvironmentNames (raw)")
+	}
+	if strings.Contains(capturedScript, "RegistryValueOptions::None") {
+		t.Error("Set post-write read-back must not use RegistryValueOptions::None (expanded)")
+	}
+}
+
+func TestRegistryValueSet_ExpandFalse_ReadBackIsRaw(t *testing.T) {
+	raw := `%SystemRoot%\tfacc-f03`
+	var capturedScript string
+	defer stubRVRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		capturedScript = script
+		return rvOKEnvelope(t, rvFoundData("REG_EXPAND_SZ", raw)), "", nil
+	})()
+	rv := newRVTestClient(t)
+	state, err := rv.Set(context.Background(), RegistryValueInput{
+		Hive:        "HKLM",
+		Path:        `SOFTWARE\Test`,
+		Name:        "Env",
+		Kind:        RegistryValueKindExpandString,
+		ValueString: rvPtr(raw),
+		// ExpandEnvironmentVariables: false
+	})
+	if err != nil {
+		t.Fatalf("Set with expand=false: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected non-nil state")
+	}
+	if state.ValueString == nil || *state.ValueString != raw {
+		t.Errorf("Set must return raw value_string %q, got %v", raw, state.ValueString)
+	}
+	if strings.Contains(capturedScript, "RegistryValueOptions::None") {
+		t.Error("Set post-write read-back must not use RegistryValueOptions::None (expanded)")
 	}
 }
 

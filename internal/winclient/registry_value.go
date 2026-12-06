@@ -124,9 +124,13 @@ function Build-DataResult([string]$KindStr, [object]$RawVal) {
 // payload arrives as JSON on stdin ($rvInput, decoded with
 // ReadToEnd+ConvertFrom-Json) and is materialised into the .NET-typed
 // $valData here; only hive/path/name/kind travel in the script body.
-// Placeholders @@HIVE@@, @@PATH@@, @@NAME@@, @@KIND@@, @@EXPAND@@ are
+// Placeholders @@HIVE@@, @@PATH@@, @@NAME@@, @@KIND@@ are
 // replaced by strings.NewReplacer. A stdin JSON parse failure is
 // invalid_input and never echoes the payload.
+// The post-write read-back always uses
+// RegistryValueOptions::DoNotExpandEnvironmentNames (raw) so Create/Update
+// state matches the plan when expand_environment_variables=true (F03);
+// flag-dependent expansion applies to Read only.
 const psRegistryValueSetBody = `
 & {
   $_rvKey = $null
@@ -216,8 +220,10 @@ const psRegistryValueSetBody = `
     }
     $_rvKey.SetValue(@@NAME@@, $valData, $rvk)
     $postKindStr = RVK-To-Kind ([int]$_rvKey.GetValueKind(@@NAME@@))
-    $opts = if (@@EXPAND@@) { [Microsoft.Win32.RegistryValueOptions]::None } else { [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames }
-    $postRaw = $_rvKey.GetValue(@@NAME@@, $null, $opts)
+    # F03: always read back the raw (unexpanded) value so Create/Update
+    # state matches the plan when expand_environment_variables=true.
+    # Expansion honours the flag in Read only.
+    $postRaw = $_rvKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     Emit-OK (Build-DataResult $postKindStr $postRaw)
   } catch [System.UnauthorizedAccessException] {
     Emit-Err 'permission_denied' $_.Exception.Message @{}
@@ -519,7 +525,10 @@ func (r *RegistryValueClientImpl) parseDataPayload(raw json.RawMessage, hive, re
 //
 // Creates missing parent keys (EC-1), enforces type-conflict guard (EC-3),
 // writes the value, and returns the post-write state. The secret value
-// payload travels as JSON on stdin, never in the script body.
+// payload travels as JSON on stdin, never in the script body. The
+// post-write read-back is always raw (DoNotExpandEnvironmentNames) so
+// expand_environment_variables=true does not leak the expanded value into
+// Terraform state (F03); Read honours the expand flag.
 func (r *RegistryValueClientImpl) Set(ctx context.Context, input RegistryValueInput) (*RegistryValueState, error) {
 	stdin, err := buildRVSetStdin(input)
 	if err != nil {
@@ -531,7 +540,6 @@ func (r *RegistryValueClientImpl) Set(ctx context.Context, input RegistryValueIn
 		"@@PATH@@", psQuote(input.Path),
 		"@@NAME@@", psQuote(input.Name),
 		"@@KIND@@", psQuote(string(input.Kind)),
-		"@@EXPAND@@", "$"+psBool(input.ExpandEnvironmentVariables),
 	)
 
 	script := psRegistryValueHeader + "\n" + repl.Replace(psRegistryValueSetBody)
