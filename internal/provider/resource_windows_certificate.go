@@ -1132,6 +1132,13 @@ func (r *windowsCertificateResource) ImportState(ctx context.Context, req resour
 		return
 	}
 	location = canonicalLocation
+	canonicalStore, serr := winclient.CanonicalCertificateStoreName(store)
+	if serr != nil {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID store name must be a valid store name (no '/' or '\\'); got %q.", store))
+		return
+	}
+	store = canonicalStore
 
 	tflog.Debug(ctx, "Importing Windows certificate", map[string]any{
 		"store_location": location,

@@ -60,6 +60,13 @@ var runCertificatePowerShell = func(ctx context.Context, c *Client, script, stdi
 // CERTIFICATE block, and malformed base64 inside the block.
 func ParseCertificatePEM(pemText string) ([]byte, error) {
 	trimmed := strings.TrimSpace(pemText)
+	// A leading UTF-8 BOM (EF BB BF, the Notepad default) is not
+	// whitespace for TrimSpace and breaks pem.Decode's
+	// "-----BEGIN " prefix match: strip it (repeatedly, then re-trim)
+	// so a BOM-prefixed PEM parses like its clean spelling.
+	for strings.HasPrefix(trimmed, "\uFEFF") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "\uFEFF"))
+	}
 	if trimmed == "" {
 		return nil, NewCertificateError(CertificateErrorCorruptCertificate,
 			"certificate_pem must contain a PEM-encoded certificate (missing CERTIFICATE block)", nil, nil)
@@ -141,9 +148,53 @@ func CanonicalCertificateStoreLocation(raw string) (string, error) {
 	}
 }
 
+// knownCertificateStoreNames holds the canonical spellings of the
+// well-known Windows store names (physical Cert:\ names, case-insensitive
+// on the host). Unknown values are custom stores and pass through verbatim.
+var knownCertificateStoreNames = []string{
+	"My",
+	"Root",
+	"CA",
+	"Trust",
+	"AuthRoot",
+	"Disallowed",
+	"TrustedPeople",
+	"TrustedPublisher",
+	"AddressBook",
+}
+
+// CanonicalCertificateStoreName validates the store name: non-empty and
+// free of "/" (the resource ID separator). Backslashes are rejected too:
+// they never occur in real store names and would corrupt Cert: paths.
+// Well-known store names canonicalise case-insensitively to their canonical
+// spelling (e.g. "my" -> "My"); unknown (custom) names pass through verbatim
+// after trimming surrounding whitespace.
+func CanonicalCertificateStoreName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", NewCertificateError(CertificateErrorStoreNotFound,
+			"store name must not be empty", nil, nil)
+	}
+	if strings.ContainsAny(trimmed, "/\\") {
+		return "", NewCertificateError(CertificateErrorStoreNotFound,
+			fmt.Sprintf("store name %q must not contain '/' or '\\'", raw), nil,
+			map[string]string{"store_name": raw})
+	}
+	for _, known := range knownCertificateStoreNames {
+		if strings.EqualFold(trimmed, known) {
+			return known, nil
+		}
+	}
+	return trimmed, nil
+}
+
 // canonicalCertificateStoreName validates the store name: non-empty and
 // free of "/" (the resource ID separator). Backslashes are rejected too:
 // they never occur in real store names and would corrupt Cert: paths.
+// The spelling is preserved verbatim (after trimming): case canonicalisation
+// of well-known names happens only at import time via
+// CanonicalCertificateStoreName, so a configured lowercase spelling
+// never diverges from state on the create/read path.
 func canonicalCertificateStoreName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
