@@ -57,7 +57,7 @@ output "registry_values_summary" {
 
 ### Required
 
-- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive, normalised to uppercase).
+- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. "HKCU").
 - `path` (String) Subkey path under the hive (backslash-separated, no leading/trailing backslash).
 
 ### Optional

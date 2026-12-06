@@ -123,25 +123,16 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 			"hive": schema.StringAttribute{
 				Required: true,
-				// Note: `Computed` was previously set alongside `Required` here, which
-				// is invalid at the framework level (`Required` means the user MUST
-				// supply the value; `Computed` means the provider MAY set it; they
-				// are mutually exclusive). Terraform itself rejected the schema with
-				// "cannot set both Computed and Required", which had been masked
-				// because the schema was never round-tripped through `terraform
-				// providers schema -json` — tfplugindocs (Tier 2) is what surfaced
-				// the bug.
-				//
-				// The plan modifier `hiveNormalizePlanModifier` does not need
-				// `Computed`: plan modifiers operate on the *planned* value
-				// (whether user-supplied or computed) and can rewrite it. The
-				// uppercase-normalisation contract is preserved end-to-end.
+				// Contract B+: no normalising plan modifier. Terraform core
+				// rejects a plan that rewrites a known Required-only config
+				// value, so lowercase input cannot be normalised at plan time.
+				// The hive must be supplied uppercase; the validator rejects
+				// anything else with an explicit diagnostic.
 				PlanModifiers: []planmodifier.String{
-					hiveNormalizePlanModifier{},
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators:  []validator.String{hiveEnumValidator{}},
-				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive, normalised to uppercase). ForceNew.",
+				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. \"HKCU\"). ForceNew.",
 			},
 			"path": schema.StringAttribute{
 				Required: true,
@@ -220,40 +211,25 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 // Validators (from work/schema.go)
 // ---------------------------------------------------------------------------
 
-// hiveEnumValidator validates the hive attribute (case-insensitive).
+// hiveEnumValidator validates the hive attribute (case-sensitive: uppercase
+// abbreviations only; lowercase input is rejected with an explicit diagnostic
+// telling the user to use uppercase).
 type hiveEnumValidator struct{}
 
 func (hiveEnumValidator) Description(_ context.Context) string {
-	return "must be one of HKLM, HKCU, HKCR, HKU, HKCC (case-insensitive)"
+	return "must be one of HKLM, HKCU, HKCR, HKU, HKCC (case-sensitive, uppercase only)"
 }
 func (v hiveEnumValidator) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
 func (hiveEnumValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	switch strings.ToUpper(req.ConfigValue.ValueString()) {
+	switch req.ConfigValue.ValueString() {
 	case "HKLM", "HKCU", "HKCR", "HKU", "HKCC":
 	default:
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid registry hive",
-			fmt.Sprintf("hive must be one of HKLM, HKCU, HKCR, HKU, HKCC (case-insensitive); got %q (EC-6a).", req.ConfigValue.ValueString()))
+			fmt.Sprintf("hive must be uppercase, e.g. \"HKCU\"; got %q. Must be one of HKLM, HKCU, HKCR, HKU, HKCC (EC-6a).", req.ConfigValue.ValueString()))
 	}
-}
-
-// hiveNormalizePlanModifier normalises the hive to uppercase in the plan (ADR-RV-6).
-// Must be ordered BEFORE RequiresReplace.
-type hiveNormalizePlanModifier struct{}
-
-func (hiveNormalizePlanModifier) Description(_ context.Context) string {
-	return "Normalises registry hive to uppercase (HKLM, HKCU, HKCR, HKU, HKCC)."
-}
-func (m hiveNormalizePlanModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-func (hiveNormalizePlanModifier) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
-	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
-		return
-	}
-	resp.PlanValue = types.StringValue(strings.ToUpper(req.ConfigValue.ValueString()))
 }
 
 // registryPathValidator validates path format and detects hive prefix (EC-6).

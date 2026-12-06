@@ -9,6 +9,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
@@ -81,9 +82,9 @@ func (d *windowsRegistryValueDataSource) Schema(ctx context.Context, _ datasourc
 			"hive": schema.StringAttribute{
 				Required: true,
 				Validators: []validator.String{
-					stringvalidator.LengthAtLeast(1),
+					hiveEnumValidator{},
 				},
-				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive).",
+				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. \"HKCU\").",
 			},
 			"path": schema.StringAttribute{
 				Required: true,
@@ -155,7 +156,7 @@ func (d *windowsRegistryValueDataSource) Read(ctx context.Context, req datasourc
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	hive := config.Hive.ValueString()
+	hive := strings.ToUpper(config.Hive.ValueString())
 	regPath := config.Path.ValueString()
 	name := config.Name.ValueString()
 	expand := config.ExpandEnvironmentVariables.ValueBool()

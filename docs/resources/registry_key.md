@@ -100,7 +100,7 @@ resource "windows_registry_key" "ephemeral" {
 
 ### Required
 
-- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive, normalised to uppercase). ForceNew. Warning: keys under a path containing a Policies segment (e.g. SOFTWARE\Policies or SOFTWARE\Microsoft\Windows\CurrentVersion\Policies) are typically enforced by Group Policy: purged values may be recreated and a deleted key may reappear after the next policy refresh.
+- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. "HKCU"). ForceNew. Warning: keys under a path containing a Policies segment (e.g. SOFTWARE\Policies or SOFTWARE\Microsoft\Windows\CurrentVersion\Policies) are typically enforced by Group Policy: purged values may be recreated and a deleted key may reappear after the next policy refresh.
 - `path` (String) Subkey path under the hive (backslash-separated, no leading/trailing backslash). ForceNew. Warning: keys under a path containing a Policies segment (e.g. SOFTWARE\Policies or SOFTWARE\Microsoft\Windows\CurrentVersion\Policies) are typically enforced by Group Policy: purged values may be recreated and a deleted key may reappear after the next policy refresh.
 
 ### Optional
