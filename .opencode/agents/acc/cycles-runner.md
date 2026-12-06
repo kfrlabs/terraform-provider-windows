@@ -115,6 +115,7 @@ Tu n'écris que dans `work/acc/<r>/`, `internal/**` (fixes) et `test/acc/<r>/**`
    Toutes ses règles s'appliquent (auto-sélection désactivée par `RESOURCE` explicite, délégation git, nettoyage du lab toujours exécuté, aucune affirmation sans preuve, `work/` jamais commité).
 2. Ne traite jamais une autre resource, même si `test/acc/MATURITY.md` en suggère une : une invocation = une resource.
 3. Ne lance rien en parallèle : le lab 201 → 203 est partagé, la séquentialité est garantie par la méta-commande.
+4. Watchdog de cycle : 120 min horloge murale max par cycle (tous modes `lab-runner` inclus, `rerun` compris). À l'expiration : cleanup (plafond 600 s), clôture du cycle avec les preuves partielles, cycle suivant. 2 cycles `blocked` de suite (lab coincé : timeouts à répétition malgré les garde-fous) → arrête la campagne (Étape 3 d'`acc-cycles`) au lieu d'enchaîner.
 
 # Retour (OBLIGATOIRE, contexte minimal)
 Termine **toujours** par ce bloc, sans y joindre de logs. La méta-commande ne lit que lui (plus la section bilan de ton `SUMMARY.md`) :
