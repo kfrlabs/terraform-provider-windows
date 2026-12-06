@@ -583,11 +583,20 @@ func (v certificateConfigValidator) ValidateResource(ctx context.Context, req re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if location.IsNull() || location.IsUnknown() || storeName.IsNull() || storeName.IsUnknown() {
+	// store_location/store_name carry schema defaults (LocalMachine/My)
+	// applied at plan time, so a null Config value means "default", not
+	// "absent": only unknown values short-circuit validation.
+	if location.IsUnknown() || storeName.IsUnknown() {
 		return
 	}
-	loc := location.ValueString()
-	store := storeName.ValueString()
+	loc := winclient.CertificateStoreLocalMachine
+	if !location.IsNull() {
+		loc = location.ValueString()
+	}
+	store := "My"
+	if !storeName.IsNull() {
+		store = storeName.ValueString()
+	}
 	// Trust anchors are machine-wide: managing CurrentUser Root/AuthRoot
 	// from Terraform would silently split the trust view per user.
 	if strings.EqualFold(loc, winclient.CertificateStoreCurrentUser) &&
@@ -788,9 +797,20 @@ func certificateStateToModel(ctx context.Context, plan windowsCertificateModel, 
 	m.PFXWOVersion = plan.PFXWOVersion
 	if plan.CertificatePEM.IsNull() {
 		m.CertificatePEM = certificatePEMNull()
-	} else if info.NormalizedPEM != "" {
+	} else if plan.CertificatePEM.IsUnknown() {
+		if info.NormalizedPEM != "" {
+			m.CertificatePEM = certificatePEMValueOf(info.NormalizedPEM)
+		} else {
+			m.CertificatePEM = plan.CertificatePEM
+		}
+	} else if info.NormalizedPEM != "" && !certificatePEMsEquivalent(plan.CertificatePEM.ValueString(), info.NormalizedPEM) {
 		m.CertificatePEM = certificatePEMValueOf(info.NormalizedPEM)
 	} else {
+		// DER-identical (including the Create path with no prior state):
+		// keep the planned spelling so core's plan-vs-state string
+		// comparison stays consistent; Equal/StringSemanticEquals still
+		// treat cosmetic respellings (rewrap, CRLF, surrounding text)
+		// as equal on later plans.
 		m.CertificatePEM = plan.CertificatePEM
 	}
 	return m, diags
@@ -1112,6 +1132,13 @@ func (r *windowsCertificateResource) ImportState(ctx context.Context, req resour
 		return
 	}
 	location = canonicalLocation
+	canonicalStore, serr := winclient.CanonicalCertificateStoreName(store)
+	if serr != nil {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID store name must be a valid store name (no '/' or '\\'); got %q.", store))
+		return
+	}
+	store = canonicalStore
 
 	tflog.Debug(ctx, "Importing Windows certificate", map[string]any{
 		"store_location": location,

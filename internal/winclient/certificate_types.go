@@ -50,6 +50,15 @@ const (
 	// requested thumbprint (or subject) is present.
 	CertificateErrorNotFound = "not_found"
 
+	// CertificateErrorKeyDeleteFailed is returned when the private-key
+	// container cannot be opened or deleted at step delete_key (e.g. an
+	// unopenable CurrentUser PFX key: "Keyset does not exist" under
+	// PowerShell 7, "Invalid provider type specified" under Windows
+	// PowerShell 5.1). It is never mapped to a successful no-op: the
+	// certificate entry still exists, so Delete surfaces it as an error
+	// instead of orphaning the certificate and its key.
+	CertificateErrorKeyDeleteFailed = "key_delete_failed"
+
 	// CertificateErrorInteractiveUIRequired is returned when the host
 	// demands user interaction (smart-card prompt, consent UI) to complete
 	// a PFX import. Nothing is applied.
@@ -92,6 +101,7 @@ var (
 	ErrCertificateAccessDenied       = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorAccessDenied}
 	ErrCertificateAlreadyExists      = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorAlreadyExists}
 	ErrCertificateNotFound           = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorNotFound}
+	ErrCertificateKeyDeleteFailed    = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorKeyDeleteFailed}
 	ErrCertificateInteractiveUI      = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorInteractiveUIRequired}
 	ErrCertificateUnknown            = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorUnknown}
 )
@@ -236,6 +246,7 @@ type CertificateClient interface {
 	// is true the private key is deleted from the key store before the
 	// certificate entry is removed, so a key-deletion failure leaves the
 	// certificate behind instead of orphaning the key. A missing
-	// certificate or store is a successful no-op (nil).
+	// certificate or store is a successful no-op (nil); a private-key
+	// deletion failure (key_delete_failed) is always an error.
 	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error
 }

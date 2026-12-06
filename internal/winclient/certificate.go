@@ -60,6 +60,13 @@ var runCertificatePowerShell = func(ctx context.Context, c *Client, script, stdi
 // CERTIFICATE block, and malformed base64 inside the block.
 func ParseCertificatePEM(pemText string) ([]byte, error) {
 	trimmed := strings.TrimSpace(pemText)
+	// A leading UTF-8 BOM (EF BB BF, the Notepad default) is not
+	// whitespace for TrimSpace and breaks pem.Decode's
+	// "-----BEGIN " prefix match: strip it (repeatedly, then re-trim)
+	// so a BOM-prefixed PEM parses like its clean spelling.
+	for strings.HasPrefix(trimmed, "\uFEFF") {
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "\uFEFF"))
+	}
 	if trimmed == "" {
 		return nil, NewCertificateError(CertificateErrorCorruptCertificate,
 			"certificate_pem must contain a PEM-encoded certificate (missing CERTIFICATE block)", nil, nil)
@@ -141,9 +148,53 @@ func CanonicalCertificateStoreLocation(raw string) (string, error) {
 	}
 }
 
+// knownCertificateStoreNames holds the canonical spellings of the
+// well-known Windows store names (physical Cert:\ names, case-insensitive
+// on the host). Unknown values are custom stores and pass through verbatim.
+var knownCertificateStoreNames = []string{
+	"My",
+	"Root",
+	"CA",
+	"Trust",
+	"AuthRoot",
+	"Disallowed",
+	"TrustedPeople",
+	"TrustedPublisher",
+	"AddressBook",
+}
+
+// CanonicalCertificateStoreName validates the store name: non-empty and
+// free of "/" (the resource ID separator). Backslashes are rejected too:
+// they never occur in real store names and would corrupt Cert: paths.
+// Well-known store names canonicalise case-insensitively to their canonical
+// spelling (e.g. "my" -> "My"); unknown (custom) names pass through verbatim
+// after trimming surrounding whitespace.
+func CanonicalCertificateStoreName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", NewCertificateError(CertificateErrorStoreNotFound,
+			"store name must not be empty", nil, nil)
+	}
+	if strings.ContainsAny(trimmed, "/\\") {
+		return "", NewCertificateError(CertificateErrorStoreNotFound,
+			fmt.Sprintf("store name %q must not contain '/' or '\\'", raw), nil,
+			map[string]string{"store_name": raw})
+	}
+	for _, known := range knownCertificateStoreNames {
+		if strings.EqualFold(trimmed, known) {
+			return known, nil
+		}
+	}
+	return trimmed, nil
+}
+
 // canonicalCertificateStoreName validates the store name: non-empty and
 // free of "/" (the resource ID separator). Backslashes are rejected too:
 // they never occur in real store names and would corrupt Cert: paths.
+// The spelling is preserved verbatim (after trimming): case canonicalisation
+// of well-known names happens only at import time via
+// CanonicalCertificateStoreName, so a configured lowercase spelling
+// never diverges from state on the create/read path.
 func canonicalCertificateStoreName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -221,19 +272,35 @@ const psCertificateHeader = psEnvelopePrelude + psCertificateHeaderRemainder
 // psCertificateHeaderRemainder Classify + ConvertTo-CertificateJson stay here; envelope emitters come from the prelude. Emit depth 10->8: payloads are flat dicts and string lists.
 const psCertificateHeaderRemainder = `
 function Classify-Certificate([object]$Rec) {
+  $ex = $Rec.Exception
+  while ($null -ne $ex -and $ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) {
+    $ex = $ex.InnerException
+  }
   $msg = ''
-  try { $msg = [string]$Rec.Exception.Message } catch { $msg = [string]$Rec }
+  try { $msg = [string]$ex.Message } catch { $msg = [string]$Rec }
   $code = ''
-  try { $code = ('0x{0:X8}' -f [int]$Rec.Exception.HResult) } catch { }
+  try { $code = ('0x{0:X8}' -f [int]$ex.HResult) } catch { }
   $full = ''
   try { $full = $Rec.Exception.ToString() } catch { $full = $msg }
   $text = "$code $msg $full"
-  if ($code -eq '0x80070005' -or $msg -match 'Access is denied' -or $msg -match 'PermissionDenied' -or $msg -match 'UnauthorizedAccess') { return 'access_denied' }
-  if ($code -eq '0x80070056' -or $msg -match 'network password is not correct' -or $msg -match 'The specified network password') { return 'invalid_password' }
-  if ($msg -match 'ASN1' -or $msg -match 'input data cannot be' -or $msg -match 'Cannot decode' -or $msg -match 'is not a valid Base-64' -or $msg -match 'Invalid length for a Base-64' -or $msg -match 'padding is invalid') { return 'corrupt_certificate' }
-  if ($msg -match 'requires user interaction' -or $msg -match 'user interaction' -or $msg -match 'A smart card' -or $msg -match 'SmartCard') { return 'interactive_ui_required' }
-  if ($code -eq '0x8009200D' -or $msg -match 'Cannot find the requested object' -or $msg -match 'Cannot find path' -or $msg -match 'Cannot find drive' -or $msg -match 'does not exist') { return 'store_not_found' }
-  if ($code -eq '0x80070490' -or $code -eq '0x80041002' -or $msg -match 'Cannot find the certificate') { return 'not_found' }
+  if ($code -eq '0x80070005' -or $text -match 'Access is denied' -or $text -match 'PermissionDenied' -or $text -match 'UnauthorizedAccess') { return 'access_denied' }
+  if ($code -eq '0x80070056' -or $text -match 'network password is not correct' -or $text -match 'The specified network password') { return 'invalid_password' }
+  # CRYPT_E_ASN1_EOD (0x80092009, e.g. truncated DER) shares the outer
+  # 'Cannot find the requested object' text with CRYPT_E_NOT_FOUND
+  # (0x8009200D): match the inner HResult first so a truncated payload
+  # never falls through to store_not_found.
+  if ($code -eq '0x80092009' -or $text -match 'ASN1' -or $text -match 'input data cannot be' -or $text -match 'Cannot decode' -or $text -match 'is not a valid Base-64' -or $text -match 'Invalid length for a Base-64' -or $text -match 'padding is invalid') { return 'corrupt_certificate' }
+  if ($text -match 'requires user interaction' -or $text -match 'user interaction' -or $text -match 'A smart card' -or $text -match 'SmartCard') { return 'interactive_ui_required' }
+  # Key-container failures at step delete_key (e.g. a CurrentUser PFX key
+  # that GetRSAPrivateKey cannot open: 'Keyset does not exist' under
+  # PowerShell 7, 'Invalid provider type specified' under Windows
+  # PowerShell 5.1) must never fall through to store_not_found: the store
+  # opened fine and the certificate entry still exists. Matched before
+  # store_not_found so the shared "does not exist" wording cannot swallow
+  # them into a silent delete no-op (F14).
+  if ($text -match 'Keyset does not exist' -or $text -match 'Invalid provider type specified' -or $text -match 'key container') { return 'key_delete_failed' }
+  if ($code -eq '0x8009200D' -or $text -match 'Cannot find the requested object' -or $text -match 'Cannot find path' -or $text -match 'Cannot find drive') { return 'store_not_found' }
+  if ($code -eq '0x80070490' -or $code -eq '0x80041002' -or $text -match 'Cannot find the certificate') { return 'not_found' }
   return 'unknown'
 }
 
@@ -334,8 +401,12 @@ $friendlyName = %s
   }
   $flags = %s
   $coll = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+  # Decode happens before the store is opened: any Import failure here is
+  # payload-side by construction (e.g. truncated DER surfaces as
+  # CRYPT_E_ASN1_EOD 0x80092009 with a 'Cannot find the requested object'
+  # text), so emit corrupt_certificate directly instead of classifying.
   try { $coll.Import($der) } catch {
-    Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'decode' }
+    Emit-Err 'corrupt_certificate' ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'decode' }
     return
   }
   if ($coll.Count -eq 0) {
@@ -668,7 +739,8 @@ func mapCertificateKind(k string) CertificateErrorKind {
 		CertificateErrorAccessDenied,
 		CertificateErrorAlreadyExists,
 		CertificateErrorNotFound,
-		CertificateErrorInteractiveUIRequired:
+		CertificateErrorInteractiveUIRequired,
+		CertificateErrorKeyDeleteFailed:
 		return CertificateErrorKind(k)
 	default:
 		return CertificateErrorUnknown
@@ -827,7 +899,11 @@ func (n *CertificateClientImpl) UpdateFriendlyName(ctx context.Context, storeLoc
 // ---------------------------------------------------------------------------
 
 // Delete removes the certificate from the store. A missing certificate or
-// store is a successful no-op (nil).
+// store is a successful no-op (nil). A private-key deletion failure
+// (key_delete_failed, e.g. an unopenable key container at step delete_key)
+// is always an error: the certificate entry still exists, so returning nil
+// would report a successful destroy while orphaning the certificate and
+// its key (F14).
 func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error {
 	location, err := CanonicalCertificateStoreLocation(storeLocation)
 	if err != nil {
