@@ -445,7 +445,11 @@ try {
 // The PowerShell script performs a single round-trip that:
 //  1. Reads the current state to check if a rename is needed.
 //  2. Calls Rename-LocalGroup if the desired name differs (case-insensitive).
-//  3. Always calls Set-LocalGroup to apply the desired description.
+//  3. Applies the desired description: Set-LocalGroup for a non-empty
+//     description, or an ADSI clear when the desired description is empty
+//     (F01: Set-LocalGroup rejects an empty string at parameter binding
+//     time with ParameterArgumentValidationErrorEmptyStringNotAllowed,
+//     while the schema promises an empty string clears the description).
 //  4. Returns the refreshed state via Get-LocalGroup.
 //
 // Both rename and set use -SID to remain immune to concurrent renames
@@ -453,7 +457,26 @@ try {
 func (lc *LocalGroupClient) Update(ctx context.Context, sid string, input GroupInput) (*GroupState, error) {
 	qSID := psQuote(sid)
 	qName := psQuote(input.Name)
-	qDesc := psQuote(input.Description)
+
+	// F01: build the description step Go-side so an empty desired
+	// description never reaches Set-LocalGroup -Description (rejected at
+	// binding time). ADSI (WinNT provider) accepts an empty Description
+	// where the cmdlet does not. The clear path binds by (post-rename) name
+	// read back from the host: group names forbid ',' and '/' (schema
+	// validator), so the 'WinNT://./<name>,group' path is unambiguous, and
+	// the runtime concatenation keeps $ and backticks in names literal.
+	var descStep string
+	if input.Description == "" {
+		descStep = fmt.Sprintf(`
+    # Clear description via ADSI (Set-LocalGroup rejects '').
+    $clearName = (Get-LocalGroup -SID %s -ErrorAction Stop).Name
+    $adsiGroup = [ADSI]('WinNT://./' + $clearName + ',group')
+    $adsiGroup.Description = ''
+    $adsiGroup.SetInfo()`, qSID)
+	} else {
+		descStep = fmt.Sprintf(`
+    Set-LocalGroup -SID %s -Description %s -ErrorAction Stop`, qSID, psQuote(input.Description))
+	}
 
 	script := fmt.Sprintf(`
 try {
@@ -465,9 +488,7 @@ try {
     if ($current.Name -ne %s) {
         Rename-LocalGroup -SID %s -NewName %s -ErrorAction Stop
     }
-
-    # Always apply description (idempotent)
-    Set-LocalGroup -SID %s -Description %s -ErrorAction Stop
+%s
 
     # Return refreshed state
     $final = Get-LocalGroup -SID %s -ErrorAction Stop
@@ -476,7 +497,7 @@ try {
     $kind = Classify-LG $_.Exception.Message $_.FullyQualifiedErrorId
     Emit-Err $kind $_.Exception.Message @{ sid = %s; new_name = %s; step = 'update' }
 }
-`, qSID, qName, qSID, qName, qSID, qDesc, qSID, qSID, qName)
+`, qSID, qName, qSID, qName, descStep, qSID, qSID, qName)
 
 	resp, err := lc.runLGEnvelope(ctx, "update", sid, script)
 	if err != nil {
