@@ -221,19 +221,27 @@ const psCertificateHeader = psEnvelopePrelude + psCertificateHeaderRemainder
 // psCertificateHeaderRemainder Classify + ConvertTo-CertificateJson stay here; envelope emitters come from the prelude. Emit depth 10->8: payloads are flat dicts and string lists.
 const psCertificateHeaderRemainder = `
 function Classify-Certificate([object]$Rec) {
+  $ex = $Rec.Exception
+  while ($null -ne $ex -and $ex -is [System.Management.Automation.MethodInvocationException] -and $null -ne $ex.InnerException) {
+    $ex = $ex.InnerException
+  }
   $msg = ''
-  try { $msg = [string]$Rec.Exception.Message } catch { $msg = [string]$Rec }
+  try { $msg = [string]$ex.Message } catch { $msg = [string]$Rec }
   $code = ''
-  try { $code = ('0x{0:X8}' -f [int]$Rec.Exception.HResult) } catch { }
+  try { $code = ('0x{0:X8}' -f [int]$ex.HResult) } catch { }
   $full = ''
   try { $full = $Rec.Exception.ToString() } catch { $full = $msg }
   $text = "$code $msg $full"
-  if ($code -eq '0x80070005' -or $msg -match 'Access is denied' -or $msg -match 'PermissionDenied' -or $msg -match 'UnauthorizedAccess') { return 'access_denied' }
-  if ($code -eq '0x80070056' -or $msg -match 'network password is not correct' -or $msg -match 'The specified network password') { return 'invalid_password' }
-  if ($msg -match 'ASN1' -or $msg -match 'input data cannot be' -or $msg -match 'Cannot decode' -or $msg -match 'is not a valid Base-64' -or $msg -match 'Invalid length for a Base-64' -or $msg -match 'padding is invalid') { return 'corrupt_certificate' }
-  if ($msg -match 'requires user interaction' -or $msg -match 'user interaction' -or $msg -match 'A smart card' -or $msg -match 'SmartCard') { return 'interactive_ui_required' }
-  if ($code -eq '0x8009200D' -or $msg -match 'Cannot find the requested object' -or $msg -match 'Cannot find path' -or $msg -match 'Cannot find drive' -or $msg -match 'does not exist') { return 'store_not_found' }
-  if ($code -eq '0x80070490' -or $code -eq '0x80041002' -or $msg -match 'Cannot find the certificate') { return 'not_found' }
+  if ($code -eq '0x80070005' -or $text -match 'Access is denied' -or $text -match 'PermissionDenied' -or $text -match 'UnauthorizedAccess') { return 'access_denied' }
+  if ($code -eq '0x80070056' -or $text -match 'network password is not correct' -or $text -match 'The specified network password') { return 'invalid_password' }
+  # CRYPT_E_ASN1_EOD (0x80092009, e.g. truncated DER) shares the outer
+  # 'Cannot find the requested object' text with CRYPT_E_NOT_FOUND
+  # (0x8009200D): match the inner HResult first so a truncated payload
+  # never falls through to store_not_found.
+  if ($code -eq '0x80092009' -or $text -match 'ASN1' -or $text -match 'input data cannot be' -or $text -match 'Cannot decode' -or $text -match 'is not a valid Base-64' -or $text -match 'Invalid length for a Base-64' -or $text -match 'padding is invalid') { return 'corrupt_certificate' }
+  if ($text -match 'requires user interaction' -or $text -match 'user interaction' -or $text -match 'A smart card' -or $text -match 'SmartCard') { return 'interactive_ui_required' }
+  if ($code -eq '0x8009200D' -or $text -match 'Cannot find the requested object' -or $text -match 'Cannot find path' -or $text -match 'Cannot find drive' -or $text -match 'does not exist') { return 'store_not_found' }
+  if ($code -eq '0x80070490' -or $code -eq '0x80041002' -or $text -match 'Cannot find the certificate') { return 'not_found' }
   return 'unknown'
 }
 
@@ -334,8 +342,12 @@ $friendlyName = %s
   }
   $flags = %s
   $coll = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+  # Decode happens before the store is opened: any Import failure here is
+  # payload-side by construction (e.g. truncated DER surfaces as
+  # CRYPT_E_ASN1_EOD 0x80092009 with a 'Cannot find the requested object'
+  # text), so emit corrupt_certificate directly instead of classifying.
   try { $coll.Import($der) } catch {
-    Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'decode' }
+    Emit-Err 'corrupt_certificate' ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'decode' }
     return
   }
   if ($coll.Count -eq 0) {

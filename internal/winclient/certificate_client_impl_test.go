@@ -488,6 +488,50 @@ func TestCertificateScripts_ClassifyPins(t *testing.T) {
 	}
 }
 
+func TestCertificateScripts_TruncatedDERKind(t *testing.T) {
+	// F13: truncated DER throws CryptographicException CRYPT_E_ASN1_EOD
+	// (0x80092009, 'Cannot find the requested object') wrapped in a
+	// MethodInvocationException (outer HResult 0x80131501). The old
+	// classifier only inspected the outer message/HResult, so the shared
+	// text fell through to store_not_found at step=decode — before the
+	// store is even opened.
+	if !strings.Contains(psCertificateHeaderRemainder, "InnerException") {
+		t.Error("classifier must unwrap MethodInvocationException.InnerException")
+	}
+	if !strings.Contains(psCertificateHeaderRemainder, "0x80092009") {
+		t.Error("classifier must pin CRYPT_E_ASN1_EOD 0x80092009 to corrupt_certificate")
+	}
+	corruptIdx := strings.Index(psCertificateHeaderRemainder, "0x80092009")
+	storeIdx := strings.Index(psCertificateHeaderRemainder, "store_not_found")
+	if corruptIdx < 0 || storeIdx < 0 || corruptIdx > storeIdx {
+		t.Error("corrupt_certificate branch (0x80092009) must precede store_not_found")
+	}
+	// PEM decode happens before X509Store.Open: the $coll.Import($der)
+	// failure is payload-side by construction and must emit
+	// corrupt_certificate directly, never via Classify-Certificate.
+	pem := buildCertificateCreatePEM("LocalMachine", "My", "")
+	importIdx := strings.Index(pem, "$coll.Import($der)")
+	if importIdx < 0 {
+		t.Fatal("PEM create must import via $coll.Import($der)")
+	}
+	decodeIdx := strings.Index(pem[importIdx:], "step = 'decode'")
+	if decodeIdx < 0 {
+		t.Fatal("PEM create must tag the Import failure with step decode")
+	}
+	decodeBlock := pem[importIdx : importIdx+decodeIdx]
+	if strings.Contains(decodeBlock, "Classify-Certificate") {
+		t.Error("PEM decode Import failure must not go through Classify-Certificate")
+	}
+	if !strings.Contains(decodeBlock, "Emit-Err 'corrupt_certificate'") {
+		t.Error("PEM decode Import failure must emit corrupt_certificate directly")
+	}
+	// True store_not_found (missing store, step=open) must keep going
+	// through the classifier.
+	if !strings.Contains(pem, "Classify-Certificate $_") || !strings.Contains(pem, "step = 'open'") {
+		t.Error("PEM create must still classify step=open failures (true store_not_found)")
+	}
+}
+
 func TestCertificateScripts_KeyFlagsAndStoreOps(t *testing.T) {
 	pemText, _ := certMintSelfSigned(t)
 	_ = pemText
