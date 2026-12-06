@@ -128,6 +128,62 @@ func TestBootstrapsForceUTF8OutputEncoding(t *testing.T) {
 	}
 }
 
+// TestOneShotBootstrapForcesUTF8InputEncoding is the regression guard for
+// the F01 acceptance bug (campaign test/acc-cycles-dsc_resource): the
+// one-shot powershell.exe 5.1 bootstrap decoded its stdin remainder with the
+// OEM code page (ibm850), so every multi-byte UTF-8 sequence in the DSC
+// properties/credentials JSON arrived as mojibake (U+00E8 -> U+251C U+00BF)
+// while the pure-ASCII JSON framing survived, and Invoke-DscResource silently
+// wrote the corrupted value.
+//
+// Go writes the stdin payload as raw UTF-8 bytes (composeOneShotStdin), so
+// the remote side must decode it as UTF-8: [Console]::InputEncoding is pinned
+// to the BOM-less encoder before the first [Console]::In read, mirroring the
+// #102 OutputEncoding fix. The script line is base64 (pure ASCII), so UTF-8
+// decoding is identity for it.
+//
+// The corruption happens inside Windows, on the remote host, so no pure-Go
+// test can reproduce it (see TestBootstrapsForceUTF8OutputEncoding):
+// asserting on the bootstrap source is the strongest guard this side offers.
+func TestOneShotBootstrapForcesUTF8InputEncoding(t *testing.T) {
+	line, _, ok := assignmentLine(oneShotBootstrap, "[Console]::InputEncoding")
+	if !ok {
+		t.Fatal("oneShotBootstrap never assigns [Console]::InputEncoding: non-ASCII stdin is decoded with the OEM code page (F01)")
+	}
+	if !strings.Contains(line, "$__wcUtf8NoBom") {
+		t.Errorf("oneShotBootstrap assigns [Console]::InputEncoding to %q, want the BOM-less $__wcUtf8NoBom encoder", line)
+	}
+	if strings.Contains(line, "[Text.Encoding]::UTF8") {
+		t.Errorf("oneShotBootstrap assigns [Console]::InputEncoding via BOM-emitting [Text.Encoding]::UTF8: %q", line)
+	}
+	if !strings.HasPrefix(line, "try {") || !strings.Contains(line, "} catch {") {
+		t.Errorf("oneShotBootstrap assigns [Console]::InputEncoding outside a try/catch guard: %q", line)
+	}
+	// The pin must precede the first stdin read: [Console]::In decodes with
+	// the encoding in force when it is first touched.
+	firstRead := strings.Index(oneShotBootstrap, "[Console]::In.ReadLine()")
+	if firstRead < 0 {
+		t.Fatal("oneShotBootstrap no longer reads its script via [Console]::In.ReadLine()")
+	}
+	if strings.Index(oneShotBootstrap, "[Console]::InputEncoding") > firstRead {
+		t.Error("oneShotBootstrap pins [Console]::InputEncoding after the first stdin read, so the first read keeps the OEM code page")
+	}
+	// The rebound secret stream must decode explicitly as UTF-8 as well,
+	// rather than relying on the StreamReader default. PowerShell 5.1
+	// throws deterministically when the MemoryStream construction is
+	// nested inside the two-argument StreamReader call, so the bootstrap
+	// creates the stream first and rebinds it in a separate statement.
+	if strings.Contains(oneShotBootstrap, "New-Object IO.StreamReader(New-Object IO.MemoryStream") {
+		t.Error("oneShotBootstrap nests the MemoryStream construction inside the two-argument StreamReader call, which throws on PowerShell 5.1")
+	}
+	if !strings.Contains(oneShotBootstrap, "New-Object IO.MemoryStream(,$__wcSecretBytes)") {
+		t.Error("oneShotBootstrap no longer buffers the secret remainder in a separate MemoryStream statement")
+	}
+	if !strings.Contains(oneShotBootstrap, "New-Object IO.StreamReader($__wcSecretStream,$__wcUtf8NoBom)") {
+		t.Error("oneShotBootstrap rebinds the secret stream without the explicit UTF-8 decoder in a separate StreamReader statement")
+	}
+}
+
 // TestExtractLastJSONLinePreservesNonASCII pins the Go half of the #102 fix:
 // once the remote host emits UTF-8, the envelope must reach encoding/json
 // byte-for-byte. extractLastJSONLine only picks and trims lines, it never

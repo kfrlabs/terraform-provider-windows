@@ -20,7 +20,7 @@
 //
 // File layout:
 //
-//	DSCResourceErrorKind  — string enum of typed error categories (11 kinds)
+//	DSCResourceErrorKind  — string enum of typed error categories (12 kinds)
 //	DSCResourceError      — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors       — pre-constructed *DSCResourceError values for errors.Is
 //	DSCPropertySchema     — one Get-DscResource property entry
@@ -85,6 +85,14 @@ const (
 	// Set throws an error that no more specific kind explains.
 	DSCResourceErrorSetFailed = "set_failed"
 
+	// DSCResourceErrorEngineBusy is returned when Invoke-DscResource refuses
+	// to run because another Invoke-DscResource call is already in progress
+	// in the DSC engine ("The Invoke-DscResource cmdlet is in progress").
+	// The engine single-flights Invoke-DscResource across processes, so
+	// concurrent sibling operations (or out-of-band DSC activity) can hit
+	// this transiently. It is retried with bounded backoff in dscInvoke.
+	DSCResourceErrorEngineBusy = "engine_busy"
+
 	// DSCResourceErrorAccessDenied is returned when the SSH user lacks the
 	// privilege to invoke the DSC resource.
 	DSCResourceErrorAccessDenied = "access_denied"
@@ -142,6 +150,7 @@ var (
 	ErrDSCResourceLCMConflict      = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorLCMConflict}
 	ErrDSCResourceNotConverged     = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorNotConverged}
 	ErrDSCResourceSetFailed        = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorSetFailed}
+	ErrDSCResourceEngineBusy       = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorEngineBusy}
 	ErrDSCResourceAccessDenied     = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorAccessDenied}
 	ErrDSCResourceUnsupported      = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorUnsupported}
 	ErrDSCResourceUnknown          = &DSCResourceError{Resource: "windows_dsc_resource", Kind: DSCResourceErrorUnknown}

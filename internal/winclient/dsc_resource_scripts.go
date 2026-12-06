@@ -57,6 +57,10 @@ function Classify-DscResource([object]$Rec, [string]$Method) {
       $msg -match 'is currently running') {
     return 'lcm_conflict'
   }
+  if ($msg -match 'Invoke-DscResource.*is in progress' -or
+      $msg -match 'cmdlet is in progress') {
+    return 'engine_busy'
+  }
   if ($msg -match 'Could not find the module' -or
       $msg -match 'Cannot find module' -or
       $msg -match 'No modules found' -or

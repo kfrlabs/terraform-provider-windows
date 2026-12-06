@@ -24,12 +24,16 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -454,3 +458,233 @@ func TestDSCConfigure(t *testing.T) {
 // Compile-time references so unused-import mistakes surface here rather than
 // in the resource file: path is used by the resource for diagnostics.
 var _ = path.Root
+
+// -----------------------------------------------------------------------------
+// F03: current_state_json unknown-on-update plan modifier
+// -----------------------------------------------------------------------------
+
+// dscNullTimeouts returns an all-null timeouts block value so models encode
+// through tfsdk Plan/State Set (scheduled_task precedent).
+func dscNullTimeouts(t *testing.T) timeouts.Value {
+	t.Helper()
+	obj, diags := types.ObjectValue(
+		map[string]attr.Type{
+			"create": types.StringType,
+			"read":   types.StringType,
+			"update": types.StringType,
+			"delete": types.StringType,
+		},
+		map[string]attr.Value{
+			"create": types.StringNull(),
+			"read":   types.StringNull(),
+			"update": types.StringNull(),
+			"delete": types.StringNull(),
+		},
+	)
+	if diags.HasError() {
+		t.Fatalf("ObjectValue: %v", diags)
+	}
+	return timeouts.Value{Object: obj}
+}
+
+// dscBaseModels returns a state/plan pair with identical converge inputs and
+// a clean (in desired state) observed outcome.
+func dscBaseModels(t *testing.T) (windowsDSCResourceModel, windowsDSCResourceModel) {
+	props := dscTestObjectForPlan(map[string]attr.Value{"Name": types.StringValue("X")})
+	m := windowsDSCResourceModel{
+		ModuleName:                types.StringValue("M"),
+		ModuleVersion:             types.StringNull(),
+		ResourceName:              types.StringValue("R"),
+		Properties:                props,
+		CredentialPropertiesWO:    types.MapNull(dscCredentialObjectType()),
+		DestroyProperties:         types.DynamicNull(),
+		CredentialPropertiesWOVer: types.Int64Null(),
+		InDesiredState:            types.BoolValue(true),
+		CurrentStateJSON:          types.StringValue(`{"Name":"X"}`),
+		Timeouts:                  dscNullTimeouts(t),
+	}
+	return m, m
+}
+
+func TestDSCCurrentStateNeedsUnknown(t *testing.T) {
+	t.Run("drifted state forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		state.InDesiredState = types.BoolValue(false)
+		state.CurrentStateJSON = types.StringValue(`{"Name":"hacked"}`)
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on drifted state, want true")
+		}
+	})
+	t.Run("clean state preserves", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		if dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = true on a clean no-op plan, want false")
+		}
+	})
+	t.Run("unknown in_desired_state preserves", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		state.InDesiredState = types.BoolUnknown()
+		if dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = true on unknown in_desired_state, want false")
+		}
+	})
+	t.Run("properties change forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		plan.Properties = dscTestObjectForPlan(map[string]attr.Value{"Name": types.StringValue("Y")})
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on properties change, want true")
+		}
+	})
+	t.Run("module version change forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		plan.ModuleVersion = types.StringValue("2.0")
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on module_version change, want true")
+		}
+	})
+	t.Run("resource name change forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		plan.ResourceName = types.StringValue("Other")
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on resource_name change, want true")
+		}
+	})
+	t.Run("destroy properties change forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		plan.DestroyProperties = dscTestObjectForPlan(map[string]attr.Value{"Ensure": types.StringValue("Absent")})
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on destroy_properties change, want true")
+		}
+	})
+	t.Run("credential version bump forces unknown", func(t *testing.T) {
+		state, plan := dscBaseModels(t)
+		plan.CredentialPropertiesWOVer = types.Int64Value(2)
+		if !dscCurrentStateNeedsUnknown(state, plan) {
+			t.Error("dscCurrentStateNeedsUnknown() = false on credential version bump, want true")
+		}
+	})
+}
+
+// dscPlanStateRaw encodes a model into Plan/State raw values through the
+// schema, so the modifier tests exercise the real tfsdk decode path instead
+// of hand-written tftypes (file_acl ModifyPlan precedent).
+func dscPlanStateRaw(t *testing.T, sch schema.Schema, m windowsDSCResourceModel, forPlan bool) tftypes.Value {
+	t.Helper()
+	ctx := context.Background()
+	typ := sch.Type().TerraformType(ctx)
+	objTyp, ok := typ.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", typ)
+	}
+	nullRaw := tftypes.NewValue(objTyp, nil)
+	if forPlan {
+		store := tfsdk.Plan{Schema: sch, Raw: nullRaw}
+		if d := store.Set(ctx, &m); d.HasError() {
+			t.Fatalf("Plan.Set: %v", d)
+		}
+		return store.Raw
+	}
+	store := tfsdk.State{Schema: sch, Raw: nullRaw}
+	if d := store.Set(ctx, &m); d.HasError() {
+		t.Fatalf("State.Set: %v", d)
+	}
+	return store.Raw
+}
+
+func TestDSCCurrentStateModifier_CreateKeepsUnknown(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+	nullRaw := tftypes.NewValue(sch.Type().TerraformType(ctx), nil)
+	m := dscCurrentStateUnknownOnUpdateModifier{}
+	req := planmodifier.StringRequest{
+		Plan:       tfsdk.Plan{Schema: sch, Raw: nullRaw},
+		State:      tfsdk.State{Schema: sch, Raw: nullRaw},
+		PlanValue:  types.StringUnknown(),
+		StateValue: types.StringNull(),
+	}
+	resp := &planmodifier.StringResponse{}
+	m.PlanModifyString(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("PlanModifyString: %v", resp.Diagnostics)
+	}
+	// No opinion on create: the response stays null so the framework keeps
+	// the proposed unknown.
+	if !resp.PlanValue.IsNull() {
+		t.Errorf("PlanValue = %v on create, want null (no opinion)", resp.PlanValue)
+	}
+}
+
+func TestDSCCurrentStateModifier_DriftPlansUnknown(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+	state, plan := dscBaseModels(t)
+	// Refresh observed drift: Test outcome false, Get output hacked.
+	state.InDesiredState = types.BoolValue(false)
+	state.CurrentStateJSON = types.StringValue(`{"Name":"hacked"}`)
+	// The plan still carries the drifted refresh (in_desired_state is
+	// pre-modifier unknown here; the decision keys off state + inputs).
+	plan.InDesiredState = types.BoolUnknown()
+	plan.CurrentStateJSON = types.StringValue(`{"Name":"hacked"}`)
+	m := dscCurrentStateUnknownOnUpdateModifier{}
+	req := planmodifier.StringRequest{
+		Plan:       tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, plan, true)},
+		State:      tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, state, false)},
+		PlanValue:  types.StringValue(`{"Name":"hacked"}`),
+		StateValue: types.StringValue(`{"Name":"hacked"}`),
+	}
+	resp := &planmodifier.StringResponse{}
+	m.PlanModifyString(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("PlanModifyString: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Errorf("PlanValue = %v on drift, want unknown", resp.PlanValue)
+	}
+}
+
+func TestDSCCurrentStateModifier_CleanPreservesState(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+	state, plan := dscBaseModels(t)
+	converged := types.StringValue(`{"Name":"X"}`)
+	state.CurrentStateJSON = converged
+	plan.CurrentStateJSON = converged
+	m := dscCurrentStateUnknownOnUpdateModifier{}
+	req := planmodifier.StringRequest{
+		Plan:       tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, plan, true)},
+		State:      tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, state, false)},
+		PlanValue:  types.StringUnknown(),
+		StateValue: converged,
+	}
+	resp := &planmodifier.StringResponse{}
+	m.PlanModifyString(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("PlanModifyString: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.Equal(converged) {
+		t.Errorf("PlanValue = %v on a clean plan, want the preserved state", resp.PlanValue)
+	}
+}
+
+// TestDSCCurrentStateModifier_WiredInSchema asserts the modifier is attached
+// to current_state_json (a missing attachment silently reintroduces F03).
+func TestDSCCurrentStateModifier_WiredInSchema(t *testing.T) {
+	s := windowsDSCResourceSchemaDefinition(context.Background())
+	rawAttr, ok := s.Attributes["current_state_json"]
+	if !ok {
+		t.Fatal("schema missing current_state_json")
+	}
+	strAttr, ok := rawAttr.(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("current_state_json is %T, want schema.StringAttribute", rawAttr)
+	}
+	found := false
+	for _, pm := range strAttr.PlanModifiers {
+		if _, ok := pm.(dscCurrentStateUnknownOnUpdateModifier); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("current_state_json lacks dscCurrentStateUnknownOnUpdateModifier")
+	}
+}

@@ -453,22 +453,35 @@ func (c *Client) inOneShot() bool {
 // mirroring the persistent session's secret stream (session.go) — so the
 // script's own [Console]::In.ReadLine() / ReadToEnd() calls observe the full
 // input even on PowerShell 5.1, where a second read from the live pipe does
-// not reliably observe the remainder (#101). The rebind preserves the
-// decoded string; byte fidelity still depends on Console.InputEncoding.
+// not reliably observe the remainder (#101).
+//
+// The rebind carries the decoded string re-encoded as UTF-8 bytes behind an
+// explicitly UTF-8 StreamReader, and — the F01 fix — [Console]::InputEncoding
+// is pinned to BOM-less UTF-8 before the first stdin read. Go writes the
+// stdin payload as raw UTF-8 bytes (composeOneShotStdin), but with a
+// redirected stdin [Console]::In decodes with the OEM code page (ibm850 on
+// the campaign target), so every multi-byte UTF-8 sequence was decoded
+// byte-by-byte in cp850 (U+00E8 -> U+251C U+00BF) before JSON ever saw it.
+// The JSON framing itself is pure ASCII, so no error was raised and the
+// mojibake was silently written through. The script line is base64 (pure
+// ASCII), so UTF-8 decoding is identity for it — pinning is ASCII-safe.
 // Scripts work unmodified under both transports. A fresh process performs a bounded stdin read sequence,
 // which is why this path is immune to the Win32-OpenSSH multi-write stdin
 // stall that affects reused powershell.exe (5.1) sessions (see ADR-0010).
 //
-// The first statement after $ErrorActionPreference forces the console
-// encoding to UTF-8 (#102). Every response byte reaches Go through
+// The first statements after $ErrorActionPreference force the console
+// encoding to UTF-8 (#102, F01). Every response byte reaches Go through
 // [Console]::Out.WriteLine (see the Emit-OK emitters), and with a redirected
 // stdout [Console]::OutputEncoding is the OEM/ANSI code page on powershell.exe
 // 5.1, not UTF-8 — so non-ASCII text (a windows_service or
 // windows_local_group description, for instance) was destroyed on that hop
-// before encoding/json ever saw it. Both knobs are set:
+// before encoding/json ever saw it. All three knobs are set on the
+// one-shot bootstrap (OutputEncoding, $OutputEncoding, InputEncoding):
 // [Console]::OutputEncoding for what PowerShell writes to the console
 // (and the decoding of native exes' stdout),
-// $OutputEncoding for the outbound pipe. New-Object Text.UTF8Encoding $false is the BOM-less encoder — NOT
+// $OutputEncoding for the outbound pipe, plus [Console]::InputEncoding so
+// the stdin bytes Go writes as UTF-8 are decoded as UTF-8 instead of the
+// OEM code page (F01). New-Object Text.UTF8Encoding $false is the BOM-less encoder — NOT
 // the [Text.Encoding]::UTF8 static property, which emits a BOM on redirected
 // stdout that would prefix the JSON line. The assignments run before [Console]::In is
 // touched and before anything is written, since [Console]::Out builds its
@@ -479,12 +492,14 @@ const oneShotBootstrap = `$ErrorActionPreference='Stop'
 $__wcUtf8NoBom = New-Object Text.UTF8Encoding $false
 try { [Console]::OutputEncoding = $__wcUtf8NoBom } catch { }
 try { $OutputEncoding = $__wcUtf8NoBom } catch { }
+try { [Console]::InputEncoding = $__wcUtf8NoBom } catch { }
 $b64=[Console]::In.ReadLine()
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 $__wcSecret=[Console]::In.ReadToEnd()
 if ($null -eq $__wcSecret) { $__wcSecret='' }
 $__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)
-$__wcSecretReader=New-Object IO.StreamReader(New-Object IO.MemoryStream(,$__wcSecretBytes))
+$__wcSecretStream=New-Object IO.MemoryStream(,$__wcSecretBytes)
+$__wcSecretReader=New-Object IO.StreamReader($__wcSecretStream,$__wcUtf8NoBom)
 $__wcPrevIn=[Console]::In
 [Console]::SetIn($__wcSecretReader)
 try { & ([ScriptBlock]::Create($code)) } finally { [Console]::SetIn($__wcPrevIn) }`
