@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -52,6 +53,7 @@ func TestDSCErrorKinds_MatchByKind(t *testing.T) {
 		{DSCResourceErrorLCMConflict, ErrDSCResourceLCMConflict},
 		{DSCResourceErrorNotConverged, ErrDSCResourceNotConverged},
 		{DSCResourceErrorSetFailed, ErrDSCResourceSetFailed},
+		{DSCResourceErrorEngineBusy, ErrDSCResourceEngineBusy},
 		{DSCResourceErrorAccessDenied, ErrDSCResourceAccessDenied},
 		{DSCResourceErrorUnsupported, ErrDSCResourceUnsupported},
 		{DSCResourceErrorUnknown, ErrDSCResourceUnknown},
@@ -76,6 +78,9 @@ func TestMapDSCKind(t *testing.T) {
 	}
 	if got := mapDSCKind("set_failed"); got != DSCResourceErrorSetFailed {
 		t.Errorf("mapDSCKind(set_failed) = %q", got)
+	}
+	if got := mapDSCKind("engine_busy"); got != DSCResourceErrorEngineBusy {
+		t.Errorf("mapDSCKind(engine_busy) = %q, want engine_busy", got)
 	}
 	if got := mapDSCKind("bogus"); got != DSCResourceErrorUnknown {
 		t.Errorf("mapDSCKind(bogus) = %q, want unknown", got)
@@ -752,5 +757,172 @@ func TestDSCStdin_ReachesHostIntact(t *testing.T) {
 	// property value as a quoted literal.
 	if strings.Contains(gotStdin, "'") {
 		t.Errorf("stdin should carry raw JSON, got quoting: %q", gotStdin)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F02: engine-busy serialisation and retry
+// ---------------------------------------------------------------------------
+
+// dscEngineBusyEnvelope is the Emit-Err payload for the DSC engine
+// single-flight refusal observed live (F02).
+const dscEngineBusyEnvelope = `{"ok":false,"kind":"engine_busy","message":"Cannot invoke the Invoke-DscResource cmdlet. The Invoke-DscResource cmdlet is in progress and must return before Invoke-DscResource can be invoked."}` + "\n"
+
+func TestDSCClassifyEngineBusy_PatternPresent(t *testing.T) {
+	// The PowerShell classifier must label the engine single-flight
+	// refusal as engine_busy (previously it fell through to set_failed on
+	// Set / unknown elsewhere, Kind: unknown in the F02 logs).
+	if !strings.Contains(dscPsHeaderRemainder, "return 'engine_busy'") {
+		t.Error("Classify-DscResource must return 'engine_busy'")
+	}
+	for _, want := range []string{"Invoke-DscResource.*is in progress", "cmdlet is in progress"} {
+		if !strings.Contains(dscPsHeaderRemainder, want) {
+			t.Errorf("Classify-DscResource lacks the engine-busy pattern %q", want)
+		}
+	}
+}
+
+func TestIsDSCEngineBusyMessage(t *testing.T) {
+	busy := "Cannot invoke the Invoke-DscResource cmdlet. The Invoke-DscResource cmdlet is in progress and must return before Invoke-DscResource can be invoked."
+	if !isDSCEngineBusyMessage(busy) {
+		t.Errorf("isDSCEngineBusyMessage(%q) = false, want true", busy)
+	}
+	// Case-insensitive: the mechanism matters, not the capitalisation.
+	if !isDSCEngineBusyMessage(strings.ToUpper(busy)) {
+		t.Error("isDSCEngineBusyMessage must match case-insensitively")
+	}
+	for _, msg := range []string{
+		"The DSC Local Configuration Manager reports LCMState 'Busy'.",
+		"Another configuration is in progress.",
+		"Invoke-DscResource -Method Set failed: access is denied.",
+		"",
+	} {
+		if isDSCEngineBusyMessage(msg) {
+			t.Errorf("isDSCEngineBusyMessage(%q) = true, want false", msg)
+		}
+	}
+}
+
+// withDSCBusyDelays shrinks the engine-busy backoff for the calling test.
+func withDSCBusyDelays(t *testing.T) {
+	t.Helper()
+	old := dscEngineBusyDelays
+	dscEngineBusyDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { dscEngineBusyDelays = old })
+}
+
+func TestDSCInvoke_RetriesEngineBusy(t *testing.T) {
+	withDSCBusyDelays(t)
+	calls := 0
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		calls++
+		if calls <= 2 {
+			return dscEngineBusyEnvelope, "", nil
+		}
+		return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+	})
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	desired, _, err := c.dscTest(context.Background(), "M", "1.1", "R", "{}\n{}\n")
+	if err != nil {
+		t.Fatalf("dscTest() = %v, want success after engine-busy retries", err)
+	}
+	if !desired {
+		t.Error("dscTest() = false, want true")
+	}
+	if calls != 3 {
+		t.Errorf("host calls = %d, want 3 (2 busy + 1 success)", calls)
+	}
+}
+
+func TestDSCInvoke_EngineBusyExhaustsRetries(t *testing.T) {
+	withDSCBusyDelays(t)
+	calls := 0
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		calls++
+		return dscEngineBusyEnvelope, "", nil
+	})
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	_, _, err := c.dscTest(context.Background(), "M", "1.1", "R", "{}\n{}\n")
+	if !IsDSCResourceError(err, DSCResourceErrorEngineBusy) {
+		t.Fatalf("dscTest() = %v, want engine_busy after exhausted retries", err)
+	}
+	if want := 1 + len(dscEngineBusyDelays); calls != want {
+		t.Errorf("host calls = %d, want %d (initial + bounded retries)", calls, want)
+	}
+}
+
+func TestDSCInvoke_NonBusyErrorFailsFast(t *testing.T) {
+	withDSCBusyDelays(t)
+	calls := 0
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		calls++
+		return "{\"ok\":false,\"kind\":\"set_failed\",\"message\":\"boom\"}\n", "", nil
+	})
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	_, _, err := c.dscTest(context.Background(), "M", "1.1", "R", "{}\n{}\n")
+	if !IsDSCResourceError(err, DSCResourceErrorSetFailed) {
+		t.Fatalf("dscTest() = %v, want set_failed", err)
+	}
+	if calls != 1 {
+		t.Errorf("host calls = %d, want 1 (no retry for non-busy errors)", calls)
+	}
+}
+
+func TestDSCInvoke_SerializesConcurrentCalls(t *testing.T) {
+	// Concurrent sibling operations (default Terraform parallelism) must
+	// never overlap inside the single-flight DSC engine: the per-host
+	// mutex serialises Invoke-DscResource executions (F02).
+	var current, peak int64
+	var mu sync.Mutex
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		mu.Lock()
+		current++
+		if current > peak {
+			peak = current
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		current--
+		mu.Unlock()
+		return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+	})
+	const callers = 8
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := NewDSCResourceClient(newDSCTestClient(t))
+			_, _, errs[i] = c.dscTest(context.Background(), "M", "1.1", "R", "{}\n{}\n")
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("caller %d: dscTest() = %v, want nil", i, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if peak != 1 {
+		t.Errorf("peak concurrent Invoke-DscResource executions = %d, want 1", peak)
+	}
+}
+
+func TestDSCInvokeLock_CancelledContextFailsFast(t *testing.T) {
+	// A Terraform operation cancelled while queued behind a sibling's
+	// Invoke-DscResource must surface promptly instead of blocking past
+	// its deadline (TryLock polling, iisBindingLockSite precedent).
+	mu := dscInvokeMutex("localhost")
+	mu.Lock()
+	defer mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	_, _, err := c.dscTest(ctx, "M", "1.1", "R", "{}\n{}\n")
+	if err == nil || !strings.Contains(err.Error(), "waiting for the Invoke-DscResource lock") {
+		t.Fatalf("dscTest() with cancelled ctx = %v, want the lock-wait error", err)
 	}
 }

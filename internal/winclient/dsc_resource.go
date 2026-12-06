@@ -30,6 +30,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Compile-time assertion: DSCResourceClient satisfies
@@ -58,6 +60,64 @@ var runDSCPowerShell = func(ctx context.Context, c *Client, script, stdin string
 	return c.RunPowerShell5WithInput(ctx, script, stdin)
 }
 
+// dscInvokeLocks serialises Invoke-DscResource executions per target host
+// (F02): the DSC engine single-flights Invoke-DscResource even across
+// separate powershell.exe processes, so concurrent sibling Terraform
+// operations (default parallelism) collide with "The Invoke-DscResource
+// cmdlet is in progress". One *sync.Mutex per normalised host (the
+// iisBindingSiteLocks precedent); the map itself is a sync.Map so lock
+// lookup needs no additional guard. The preflight path (Get-DscResource /
+// LCM read) never calls Invoke-DscResource and stays unlocked.
+var dscInvokeLocks sync.Map // normalised host -> *sync.Mutex
+
+// dscInvokeMutex returns the canonical mutex for host (case-insensitive:
+// host names compare case-insensitively).
+func dscInvokeMutex(host string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(host))
+	m := &sync.Mutex{}
+	actual, _ := dscInvokeLocks.LoadOrStore(key, m)
+	if mu, ok := actual.(*sync.Mutex); ok {
+		return mu
+	}
+	return m
+}
+
+// dscInvokeLock acquires the per-host Invoke-DscResource mutex with bounded,
+// ctx-aware waiting: TryLock polling so a cancelled Terraform operation
+// never blocks past its deadline. The caller must call the returned unlock
+// func (defer unlock()). It never nests: dscInvoke is the only holder.
+func dscInvokeLock(ctx context.Context, host string) (func(), error) {
+	mu := dscInvokeMutex(host)
+	for {
+		if mu.TryLock() {
+			return mu.Unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, NewDSCResourceError(DSCResourceErrorUnknown,
+				`operation timed out or was cancelled while waiting for the Invoke-DscResource lock`,
+				ctx.Err(), map[string]string{"host": host})
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// dscEngineBusyDelays is the bounded backoff between engine_busy retries in
+// dscInvoke. A package var (like runDSCPowerShell) so unit tests can shrink
+// it; production uses the multi-second default.
+var dscEngineBusyDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+// isDSCEngineBusyMessage reports whether msg carries the DSC engine
+// single-flight refusal ("Cannot invoke the Invoke-DscResource cmdlet. The
+// Invoke-DscResource cmdlet is in progress ..."). Go-side defence in depth
+// for error paths that bypass Classify-DscResource; the match is
+// case-insensitive and ASCII-only. msg carries no secrets (module/resource
+// names at most; Get output is never embedded in error messages).
+func isDSCEngineBusyMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "invoke-dscresource") && strings.Contains(lower, "in progress")
+}
+
 // mapDSCKind converts a script-emitted kind string to DSCResourceErrorKind.
 func mapDSCKind(k string) DSCResourceErrorKind {
 	switch DSCResourceErrorKind(k) {
@@ -69,6 +129,7 @@ func mapDSCKind(k string) DSCResourceErrorKind {
 		DSCResourceErrorLCMConflict,
 		DSCResourceErrorNotConverged,
 		DSCResourceErrorSetFailed,
+		DSCResourceErrorEngineBusy,
 		DSCResourceErrorAccessDenied,
 		DSCResourceErrorUnsupported:
 		return DSCResourceErrorKind(k)
@@ -113,7 +174,14 @@ func (d *DSCResourceClient) runDSCEnvelope(ctx context.Context, op, script, stdi
 			ctxMap,
 		)
 	}
-	return resp, NewDSCResourceError(mapDSCKind(eerr.RemoteKind), eerr.Message, nil, ctxMap)
+	kind := mapDSCKind(eerr.RemoteKind)
+	if kind == DSCResourceErrorUnknown && isDSCEngineBusyMessage(eerr.Message) {
+		// Defence in depth: the refusal reached us without the
+		// Classify-DscResource engine_busy label (older script text on the
+		// wire, wrapped rethrow). The message match is secret-free.
+		kind = DSCResourceErrorEngineBusy
+	}
+	return resp, NewDSCResourceError(kind, eerr.Message, nil, ctxMap)
 }
 
 // gateDSCLCM fails closed with lcm_conflict when refreshMode is Pull or
@@ -216,14 +284,42 @@ type dscGetData struct {
 // dscInvoke runs one Invoke-DscResource method with the given coerced
 // properties and credentials documents. scrubContext scrubs envelope
 // error context (Get output may be credential-bearing).
+//
+// Every invocation holds the per-host Invoke-DscResource mutex (F02): the
+// DSC engine single-flights Invoke-DscResource across processes. A busy
+// refusal that still slips through (out-of-band DSC activity racing us) is
+// retried with bounded ctx-aware backoff instead of surfacing immediately.
 func (d *DSCResourceClient) dscInvoke(ctx context.Context, method, module, version, resource, stdin string, scrubContext bool) (*psResponse, error) {
+	unlock, lerr := dscInvokeLock(ctx, d.c.cfg.Host)
+	if lerr != nil {
+		return nil, lerr
+	}
+	defer unlock()
 	script := strings.NewReplacer(
 		"@@MODULENAME@@", psQuote(module),
 		"@@MODULEVERSION@@", psQuote(version),
 		"@@RESOURCENAME@@", psQuote(resource),
 		"@@METHOD@@", psQuote(method),
 	).Replace(dscInvokeBody)
-	return d.runDSCEnvelope(ctx, "Invoke-DscResource "+method, script, stdin, module, resource, scrubContext)
+	for attempt := 0; ; attempt++ {
+		resp, err := d.runDSCEnvelope(ctx, "Invoke-DscResource "+method, script, stdin, module, resource, scrubContext)
+		if err == nil {
+			return resp, nil
+		}
+		if !IsDSCResourceError(err, DSCResourceErrorEngineBusy) || attempt >= len(dscEngineBusyDelays) {
+			return nil, err
+		}
+		delay := dscEngineBusyDelays[attempt]
+		select {
+		case <-ctx.Done():
+			return nil, NewDSCResourceError(DSCResourceErrorUnknown,
+				fmt.Sprintf("operation %q on DSC resource %q (module %q) cancelled while waiting to retry (engine busy)",
+					method, resource, module),
+				ctx.Err(),
+				map[string]string{"module": module, "resource": resource, "host": d.c.cfg.Host})
+		case <-time.After(delay):
+		}
+	}
 }
 
 // dscTest runs Method Test and decodes the outcome.

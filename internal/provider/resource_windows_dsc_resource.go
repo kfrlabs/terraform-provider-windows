@@ -261,6 +261,9 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Redacted `Invoke-DscResource -Method Get` output as canonical JSON " +
 					"(credential values dropped, nulls omitted, schema-declared properties only). " +
 					"Informational only: never produces drift.",
+				PlanModifiers: []planmodifier.String{
+					dscCurrentStateUnknownOnUpdateModifier{},
+				},
 			},
 			"reboot_required": schema.BoolAttribute{
 				Computed: true,
@@ -876,4 +879,82 @@ func (m dscInDesiredStateModifier) MarkdownDescription(_ context.Context) string
 // PlanModifyBool always plans true.
 func (m dscInDesiredStateModifier) PlanModifyBool(_ context.Context, _ planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
 	resp.PlanValue = types.BoolValue(true)
+}
+
+// -----------------------------------------------------------------------------
+// dscCurrentStateUnknownOnUpdateModifier — unknown when converging
+// ---------------------------------------------------------------------------
+
+// dscCurrentStateUnknownOnUpdateModifier plans current_state_json as unknown
+// whenever the resource will be updated, and preserves state otherwise
+// (UseStateForUnknown equivalent when no update is pending).
+//
+// Without it, a drifted refresh pins the drifted Get output in the plan
+// while Update re-converges and persists the fresh post-Set Get output, so
+// Terraform core aborts with "Provider produced inconsistent result after
+// apply" (F03): the plan and the final state can never agree by
+// construction. Planning unknown when an update is pending lets the
+// post-converge value land without a mismatch; the next refresh then shows
+// the converged value with no diff.
+type dscCurrentStateUnknownOnUpdateModifier struct{}
+
+var _ planmodifier.String = dscCurrentStateUnknownOnUpdateModifier{}
+
+// Description returns a plain-text description.
+func (m dscCurrentStateUnknownOnUpdateModifier) Description(_ context.Context) string {
+	return "Plans current_state_json as unknown when the resource will be updated, preserving state otherwise."
+}
+
+// MarkdownDescription returns a Markdown description.
+func (m dscCurrentStateUnknownOnUpdateModifier) MarkdownDescription(_ context.Context) string {
+	return "Plans `current_state_json` as unknown when the resource will be updated " +
+		"(drift or configuration change), preserving state otherwise, so the post-converge " +
+		"`Get` output never mismatches the plan."
+}
+
+// PlanModifyString plans unknown when an update is pending (drift or config
+// change) and preserves state otherwise. On create (no prior state) it has
+// no opinion and keeps the framework-proposed unknown.
+func (m dscCurrentStateUnknownOnUpdateModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() {
+		return // create (or no prior observation): keep the framework-proposed unknown
+	}
+	var plan, state windowsDSCResourceModel
+	if diags := req.Plan.Get(ctx, &plan); diags.HasError() {
+		return // undecodable plan: no opinion, keep the proposed value
+	}
+	if diags := req.State.Get(ctx, &state); diags.HasError() {
+		return
+	}
+	if dscCurrentStateNeedsUnknown(state, plan) {
+		resp.PlanValue = types.StringUnknown()
+		return
+	}
+	if req.PlanValue.IsUnknown() {
+		resp.PlanValue = req.StateValue
+	}
+}
+
+// dscCurrentStateNeedsUnknown reports whether the planned resource will run
+// an update converge (Test/Set/Get) whose observed Get output may
+// legitimately differ from the refreshed state: drift (state
+// in_desired_state=false, which the always-true modifier turns into an
+// update plan) or any change to a converge input.
+func dscCurrentStateNeedsUnknown(state, plan windowsDSCResourceModel) bool {
+	if !state.InDesiredState.IsNull() && !state.InDesiredState.IsUnknown() && !state.InDesiredState.ValueBool() {
+		return true
+	}
+	for _, same := range []bool{
+		plan.ModuleName.Equal(state.ModuleName),
+		plan.ModuleVersion.Equal(state.ModuleVersion),
+		plan.ResourceName.Equal(state.ResourceName),
+		plan.Properties.Equal(state.Properties),
+		plan.DestroyProperties.Equal(state.DestroyProperties),
+		plan.CredentialPropertiesWOVer.Equal(state.CredentialPropertiesWOVer),
+	} {
+		if !same {
+			return true
+		}
+	}
+	return false
 }
