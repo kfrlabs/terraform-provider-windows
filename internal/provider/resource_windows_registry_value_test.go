@@ -16,10 +16,11 @@
 //	EC-4  Read: value not found → RemoveResource
 //	EC-12 Delete: idempotent (transparent to provider)
 //	EC-13 ImportState: malformed ID → diagnostic error
-//	hiveEnumValidator: valid/invalid/null/unknown hive
+//	hiveEnumValidator: uppercase-only valid hive / lowercase rejected (contract B+)
 //	registryPathValidator: valid path / hive prefix / regex fail
 //	hexEvenLengthValidator: odd/even lengths
-//	hiveNormalizePlanModifier: lowercase → uppercase normalisation
+//	(no normalising plan modifier on hive: Terraform core rejects plan-time
+//	rewrite of a known Required-only config value)
 //	addRVDiag: type_conflict / permission / invalid_input / unknown / plain error
 //	rvID: composite ID format
 //	rvModelToInput: model → input conversion for all types
@@ -38,7 +39,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -241,7 +241,7 @@ func TestRegistryValueConfigValidators_NotEmpty(t *testing.T) {
 
 func TestHiveEnumValidator_ValidHives(t *testing.T) {
 	v := hiveEnumValidator{}
-	for _, hive := range []string{"HKLM", "hklm", "HKCU", "hkcu", "HKCR", "hkcr", "HKU", "hku", "HKCC", "hkcc"} {
+	for _, hive := range []string{"HKLM", "HKCU", "HKCR", "HKU", "HKCC"} {
 		req := validator.StringRequest{
 			Path:        path.Root("hive"),
 			ConfigValue: types.StringValue(hive),
@@ -256,7 +256,7 @@ func TestHiveEnumValidator_ValidHives(t *testing.T) {
 
 func TestHiveEnumValidator_InvalidHive(t *testing.T) {
 	v := hiveEnumValidator{}
-	for _, hive := range []string{"HKEY_LOCAL_MACHINE", "invalid", "", "HKXX"} {
+	for _, hive := range []string{"HKEY_LOCAL_MACHINE", "invalid", "", "HKXX", "hklm", "hkcu", "hkcr", "hku", "hkcc", "Hklm"} {
 		req := validator.StringRequest{
 			Path:        path.Root("hive"),
 			ConfigValue: types.StringValue(hive),
@@ -266,6 +266,22 @@ func TestHiveEnumValidator_InvalidHive(t *testing.T) {
 		if !resp.Diagnostics.HasError() {
 			t.Errorf("hive %q should be invalid", hive)
 		}
+	}
+}
+
+func TestHiveEnumValidator_LowercaseDiagnosticMentionsUppercase(t *testing.T) {
+	v := hiveEnumValidator{}
+	req := validator.StringRequest{
+		Path:        path.Root("hive"),
+		ConfigValue: types.StringValue("hkcu"),
+	}
+	resp := &validator.StringResponse{}
+	v.ValidateString(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("lowercase hive should be invalid")
+	}
+	if !strings.Contains(resp.Diagnostics[0].Detail(), "uppercase") {
+		t.Errorf("diagnostic should tell the user to use uppercase, got: %v", resp.Diagnostics)
 	}
 }
 
@@ -417,48 +433,34 @@ func TestHexEvenLengthValidator_Descriptions(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// hiveNormalizePlanModifier
+// hive schema: no normalising plan modifier (contract B+)
 // ---------------------------------------------------------------------------
 
-func TestHiveNormalizePlanModifier_LowercaseToUpper(t *testing.T) {
-	m := hiveNormalizePlanModifier{}
-	req := planmodifier.StringRequest{ConfigValue: types.StringValue("hklm")}
-	resp := &planmodifier.StringResponse{PlanValue: req.ConfigValue}
-	m.PlanModifyString(context.Background(), req, resp)
-	if resp.PlanValue.ValueString() != "HKLM" {
-		t.Errorf("PlanValue = %q, want HKLM", resp.PlanValue.ValueString())
+func TestHiveSchema_NoNormalizeModifier(t *testing.T) {
+	s := windowsRegistryValueSchemaDefinition(context.Background())
+	hiveAttr, ok := s.Attributes["hive"]
+	if !ok {
+		t.Fatal("schema missing hive attribute")
+	}
+	type describer interface{ GetDescription() string }
+	d, ok := hiveAttr.(describer)
+	if !ok {
+		t.Fatal("hive attribute does not expose a description")
+	}
+	if strings.Contains(d.GetDescription(), "case-insensitive") {
+		t.Errorf("hive description must not promise case-insensitive normalisation, got: %q", d.GetDescription())
+	}
+	if !strings.Contains(d.GetDescription(), "uppercase") {
+		t.Errorf("hive description must document the uppercase-only contract, got: %q", d.GetDescription())
 	}
 }
 
-func TestHiveNormalizePlanModifier_AlreadyUpper(t *testing.T) {
-	m := hiveNormalizePlanModifier{}
-	req := planmodifier.StringRequest{ConfigValue: types.StringValue("HKCU")}
-	resp := &planmodifier.StringResponse{PlanValue: req.ConfigValue}
-	m.PlanModifyString(context.Background(), req, resp)
-	if resp.PlanValue.ValueString() != "HKCU" {
-		t.Errorf("PlanValue = %q, want HKCU", resp.PlanValue.ValueString())
-	}
-}
+// (Contract B+: lowercase hive is rejected by hiveEnumValidator with an
+// explicit "must be uppercase" diagnostic; see
+// TestHiveEnumValidator_LowercaseDiagnosticMentionsUppercase.)
 
-func TestHiveNormalizePlanModifier_NullNotModified(t *testing.T) {
-	m := hiveNormalizePlanModifier{}
-	req := planmodifier.StringRequest{ConfigValue: types.StringNull()}
-	resp := &planmodifier.StringResponse{PlanValue: req.ConfigValue}
-	m.PlanModifyString(context.Background(), req, resp)
-	if !resp.PlanValue.IsNull() {
-		t.Error("null config value should not be modified")
-	}
-}
-
-func TestHiveNormalizePlanModifier_Descriptions(t *testing.T) {
-	m := hiveNormalizePlanModifier{}
-	if m.Description(context.Background()) == "" {
-		t.Error("Description is empty")
-	}
-	if m.MarkdownDescription(context.Background()) == "" {
-		t.Error("MarkdownDescription is empty")
-	}
-}
+// (Contract B+: no plan-time normalisation; null/unknown pass through
+// validation untouched — see TestHiveEnumValidator_NullUnknown.)
 
 // ---------------------------------------------------------------------------
 // ConfigValidators — CV-1..CV-7

@@ -121,11 +121,10 @@ func windowsRegistryKeySchemaDefinition(ctx context.Context) schema.Schema {
 			"hive": schema.StringAttribute{
 				Required: true,
 				PlanModifiers: []planmodifier.String{
-					hiveNormalizePlanModifier{},
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators:  []validator.String{hiveEnumValidator{}},
-				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive, normalised to uppercase). ForceNew." + registryKeyGPODescription,
+				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. \"HKCU\"). ForceNew." + registryKeyGPODescription,
 			},
 			"path": schema.StringAttribute{
 				Required: true,

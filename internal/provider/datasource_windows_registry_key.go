@@ -91,7 +91,7 @@ func (d *windowsRegistryKeyDataSource) Schema(ctx context.Context, _ datasource.
 			"hive": schema.StringAttribute{
 				Required:    true,
 				Validators:  []validator.String{hiveEnumValidator{}},
-				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive, normalised to uppercase).",
+				Description: "Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. \"HKCU\").",
 			},
 			"path": schema.StringAttribute{
 				Required:    true,

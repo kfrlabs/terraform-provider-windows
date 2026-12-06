@@ -63,7 +63,7 @@ output "windir_expanded" {
 
 ### Required
 
-- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-insensitive).
+- `hive` (String) Registry hive: HKLM, HKCU, HKCR, HKU, or HKCC (case-sensitive, uppercase only, e.g. "HKCU").
 - `name` (String) Value name. Use "" (empty string) to read the Default (unnamed) value.
 - `path` (String) Subkey path under the hive (backslash-separated, no leading/trailing backslash).
 
