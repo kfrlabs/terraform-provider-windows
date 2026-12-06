@@ -60,3 +60,18 @@ aucun objet n'est cree (echec attendu au plan).
 
 Nettoyage : aucun (zero ecriture par construction) ; pas de `destroy`
 (config invalide par construction, aucun objet).
+
+## Recheck cycle 8 (run `2612060250`, scenario `10-import-guards` step5)
+
+Meme symptome re-observe une fois (stores omis : `validate` exit 0,
+`plan` exit 2, `apply` echoue au `Creating` avec `[corrupt_certificate]`,
+zero ecriture), puis REFUTE : la config minimale rejouee sur 201
+(`work/acc/certificate/2612060250/repro/F12/`, `omitted/` vs `explicit/`,
+sans `apply`) est rejetee 6x de suite (`validate` exit 1
+`Conflicting attributes`, `plan` exit 1) avec le meme binaire (MD5
+verifie, build preflight sur HEAD incluant le fix) et la meme config.
+Le fix tient ; l'echeance est un transitoire d'environnement
+(`classification: flaky`, finding F12 du run `2612060250`, sans fix).
+Le cas unitaire location/store omis (`nulls`) reste a ajouter a
+`TestCertificateConfigValidator` pour verrouiller la branche
+defaults-substitution.
