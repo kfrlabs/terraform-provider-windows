@@ -9,7 +9,8 @@ campagne `test/acc-cycles-service-2612030431` (5 cycles, `STOP_WHEN_CLEAN=2` att
 campagne `test/acc-cycles-ntp-2612021418` (4 cycles, PR à venir),
 campagne `test/acc-cycles-timezone-2612021827` (4 cycles, PR #444 mergée),
 campagne `test/acc-cycles-power_plan-2612030724` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
-campagne `test/acc-cycles-certificate-2612052105` (10 cycles, PR à venir).
+campagne `test/acc-cycles-certificate-2612052105` (10 cycles, PR à venir),
+campagne `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint, PR à venir).
 
 ## Échelle
 
@@ -48,7 +49,7 @@ Mûres : 12 · Partielles : 11 · Standard CI : 11.
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Reste « Partielle » (findings ouverts). |
 | `certificate` | #422 (import rewrap DER-identique forçait un replace, modifier `certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105`, 10 cycles, 7 findings, 7 `regress-*` (PR à venir) : F08 (create/import PEM re-wrappé → `inconsistent result`, orthographe planifiée préservée), F12 (exportable+PEM non rejeté au plan stores omis, defaults substitués), F13 (DER tronqué classé `store_not_found`, InnerException 0x80092009 → `corrupt_certificate`), F14 (destroy CurrentUser+PFX orphelin silencieux → kind `key_delete_failed` fail-closed), F16 (BOM UTF-8 rejeté, strip dans `ParseCertificatePEM`), F18 (import `store_name` non canonisé → `CanonicalCertificateStoreName`) fixés re-vérifiés live ; ouvert : F15 (destroy après suppression externe de clé, tentatives épuisées, fix dans le stash `acc-certificate-cycle7-unvalidated`) ; F17/F19/F20 scenario_error/wontfix. Reste « Partielle » (F15 ouvert). |
-| `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan. |
+| `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 12/14 (F01 scenario_error open `reproduced: false` — check `-Force` manquant + miss transitoire Hidden, 4/4 replays verts ; F02 scenario_error wontfix — écho terraform-core). |
 | `dsc_resource` | #425 : exemple `Target` invalide + doc hôte moteur DSC ; #391 findings. |
 | `registry_value` | #422 + #392 : `REG_SZ` vide, secrets via stdin JSON (#408). |
 | `local_group` | #422 : cap description 48 (pas 256) + `invalid_parameter`. |
