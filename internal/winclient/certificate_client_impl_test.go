@@ -170,6 +170,7 @@ func TestCertificateError(t *testing.T) {
 		{ErrCertificateAccessDenied, CertificateErrorAccessDenied},
 		{ErrCertificateAlreadyExists, CertificateErrorAlreadyExists},
 		{ErrCertificateNotFound, CertificateErrorNotFound},
+		{ErrCertificateKeyDeleteFailed, CertificateErrorKeyDeleteFailed},
 		{ErrCertificateInteractiveUI, CertificateErrorInteractiveUIRequired},
 		{ErrCertificateUnknown, CertificateErrorUnknown},
 	} {
@@ -195,6 +196,7 @@ func TestMapCertificateKind(t *testing.T) {
 		CertificateErrorAlreadyExists,
 		CertificateErrorNotFound,
 		CertificateErrorInteractiveUIRequired,
+		CertificateErrorKeyDeleteFailed,
 	} {
 		if got := mapCertificateKind(string(k)); got != k {
 			t.Errorf("mapCertificateKind(%q) = %q", k, got)
@@ -479,6 +481,9 @@ func TestCertificateScripts_ClassifyPins(t *testing.T) {
 		"0x80070056", "invalid_password",
 		"corrupt_certificate",
 		"interactive_ui_required",
+		"key_delete_failed",
+		"Keyset does not exist",
+		"Invalid provider type specified",
 		"store_not_found",
 		"already_exists",
 	} {
@@ -636,6 +641,7 @@ func TestCertificateEnvelopeMapping(t *testing.T) {
 		"already_exists":          CertificateErrorAlreadyExists,
 		"not_found":               CertificateErrorNotFound,
 		"interactive_ui_required": CertificateErrorInteractiveUIRequired,
+		"key_delete_failed":       CertificateErrorKeyDeleteFailed,
 		"weird_kind":              CertificateErrorUnknown,
 	} {
 		err := run([]frResponse{{stdout: certErr(t, kind, "m")}})
@@ -838,5 +844,38 @@ func TestCertificateDelete(t *testing.T) {
 	defer certStubRun([]frResponse{{stdout: certErr(t, "access_denied", "nope")}}, &calls)()
 	if err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true); !IsCertificateError(err, CertificateErrorAccessDenied) {
 		t.Errorf("want access_denied, got %v", err)
+	}
+}
+
+// TestCertificateDelete_KeyDeleteFailed is the F14 regression guard: a
+// private-key container failure at step delete_key ("Keyset does not
+// exist" under PowerShell 7, "Invalid provider type specified" under
+// Windows PowerShell 5.1) must surface as a loud key_delete_failed error,
+// never as a store_not_found nil that reports a successful destroy while
+// orphaning the certificate and its key.
+func TestCertificateDelete_KeyDeleteFailed(t *testing.T) {
+	// The key-container branch must precede store_not_found so the shared
+	// wording cannot be swallowed, and the bare 'does not exist' pattern
+	// must be gone from the store_not_found branch.
+	keyIdx := strings.Index(psCertificateHeaderRemainder, "return 'key_delete_failed'")
+	storeIdx := strings.Index(psCertificateHeaderRemainder, "return 'store_not_found'")
+	if keyIdx < 0 || storeIdx < 0 || keyIdx > storeIdx {
+		t.Fatal("key_delete_failed branch must precede store_not_found")
+	}
+	for _, msg := range []string{"Keyset does not exist", "Invalid provider type specified"} {
+		if !strings.Contains(psCertificateHeaderRemainder, msg) {
+			t.Errorf("classifier must pin key-container message %q", msg)
+		}
+	}
+	if strings.Contains(psCertificateHeaderRemainder, "'does not exist'") {
+		t.Error("classifier must not match the bare 'does not exist' text (it swallows key-container errors)")
+	}
+
+	impl := certNewClient(t)
+	var calls []certStubCall
+	restore := certStubRun([]frResponse{{stdout: certErr(t, "key_delete_failed", "Keyset does not exist")}}, &calls)
+	defer restore()
+	if err := impl.Delete(context.Background(), "CurrentUser", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true); !IsCertificateError(err, CertificateErrorKeyDeleteFailed) {
+		t.Errorf("key-container failure: want key_delete_failed error, got %v", err)
 	}
 }

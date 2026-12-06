@@ -240,7 +240,15 @@ function Classify-Certificate([object]$Rec) {
   # never falls through to store_not_found.
   if ($code -eq '0x80092009' -or $text -match 'ASN1' -or $text -match 'input data cannot be' -or $text -match 'Cannot decode' -or $text -match 'is not a valid Base-64' -or $text -match 'Invalid length for a Base-64' -or $text -match 'padding is invalid') { return 'corrupt_certificate' }
   if ($text -match 'requires user interaction' -or $text -match 'user interaction' -or $text -match 'A smart card' -or $text -match 'SmartCard') { return 'interactive_ui_required' }
-  if ($code -eq '0x8009200D' -or $text -match 'Cannot find the requested object' -or $text -match 'Cannot find path' -or $text -match 'Cannot find drive' -or $text -match 'does not exist') { return 'store_not_found' }
+  # Key-container failures at step delete_key (e.g. a CurrentUser PFX key
+  # that GetRSAPrivateKey cannot open: 'Keyset does not exist' under
+  # PowerShell 7, 'Invalid provider type specified' under Windows
+  # PowerShell 5.1) must never fall through to store_not_found: the store
+  # opened fine and the certificate entry still exists. Matched before
+  # store_not_found so the shared "does not exist" wording cannot swallow
+  # them into a silent delete no-op (F14).
+  if ($text -match 'Keyset does not exist' -or $text -match 'Invalid provider type specified' -or $text -match 'key container') { return 'key_delete_failed' }
+  if ($code -eq '0x8009200D' -or $text -match 'Cannot find the requested object' -or $text -match 'Cannot find path' -or $text -match 'Cannot find drive') { return 'store_not_found' }
   if ($code -eq '0x80070490' -or $code -eq '0x80041002' -or $text -match 'Cannot find the certificate') { return 'not_found' }
   return 'unknown'
 }
@@ -680,7 +688,8 @@ func mapCertificateKind(k string) CertificateErrorKind {
 		CertificateErrorAccessDenied,
 		CertificateErrorAlreadyExists,
 		CertificateErrorNotFound,
-		CertificateErrorInteractiveUIRequired:
+		CertificateErrorInteractiveUIRequired,
+		CertificateErrorKeyDeleteFailed:
 		return CertificateErrorKind(k)
 	default:
 		return CertificateErrorUnknown
@@ -839,7 +848,11 @@ func (n *CertificateClientImpl) UpdateFriendlyName(ctx context.Context, storeLoc
 // ---------------------------------------------------------------------------
 
 // Delete removes the certificate from the store. A missing certificate or
-// store is a successful no-op (nil).
+// store is a successful no-op (nil). A private-key deletion failure
+// (key_delete_failed, e.g. an unopenable key container at step delete_key)
+// is always an error: the certificate entry still exists, so returning nil
+// would report a successful destroy while orphaning the certificate and
+// its key (F14).
 func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error {
 	location, err := CanonicalCertificateStoreLocation(storeLocation)
 	if err != nil {
