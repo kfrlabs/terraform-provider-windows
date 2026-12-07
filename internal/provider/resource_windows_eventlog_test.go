@@ -12,6 +12,8 @@
 //	                           default, timeouts block, computed-only counters
 //	Name validator           — LengthAtLeast(1); no OneOf (modern channels)
 //	Size validator           — 1 MiB floor, 64 KiB multiple, null/unknown skip
+//	Size rounding modifier   — already-converged host rounding only (F01),
+//	                           adjacent valid steps still plan a change
 //	Retention validator      — OneOf overwrite/archive/retain at plan time
 //	Retain-on-Security       — warns, never errors; non-Security clean
 //	Settings projection      — only configured attrs sent, unknown defers
@@ -19,7 +21,11 @@
 //	Create (happy)           — snapshot captured when restore_on_destroy,
 //	                           skipped otherwise; warnings (shrink, 4 GiB
 //	                           classic, GPO) surface
+//	Create (host rounding)    — host-rounded read-back persists the plan
+//	                           with a dedicated warning (F01)
 //	Create (not_found)       — diagnostic error
+//	Delete (restore rounded)   — host-rounded snapshot warns about
+//	                           normalization to the nearest valid multiple
 //	Create (unsupported)     — diagnostic error (classic disable)
 //	Read (happy)             — state refreshed, intent preserved
 //	Read (missing)           — RemoveResource (nil and not_found)
@@ -43,6 +49,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -370,6 +377,67 @@ func TestEventLogSizeValidator(t *testing.T) {
 		if resp.Diagnostics.HasError() != tc.wantErr {
 			t.Errorf("size %v: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
 		}
+	}
+}
+
+func TestEventLogSizeRoundingModifier(t *testing.T) {
+	ctx := context.Background()
+	// The schema must carry the rounding modifier: without it a host-rounded
+	// state (F01: 1052672 for a configured 1048576) would diff forever.
+	s := windowsEventLogSchemaDefinition(ctx)
+	sizeAttr, ok := s.Attributes["maximum_size_bytes"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("expected schema.Int64Attribute, got %T", s.Attributes["maximum_size_bytes"])
+	}
+	found := false
+	for _, pm := range sizeAttr.PlanModifiers {
+		if _, ok := pm.(eventLogSizeRoundingModifier); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("maximum_size_bytes must carry eventLogSizeRoundingModifier")
+	}
+
+	var m eventLogSizeRoundingModifier
+	if got := m.Description(ctx); got == "" {
+		t.Error("modifier Description must not be empty")
+	}
+	for _, tc := range []struct {
+		name   string
+		config types.Int64
+		state  types.Int64
+		keep   bool // expect the plan to keep the observed state value
+	}{
+		{"F01 rounded state kept", types.Int64Value(1048576), types.Int64Value(1052672), true},
+		{"adjacent valid step plans change", types.Int64Value(1114112), types.Int64Value(1052672), false},
+		{"exact state kept", types.Int64Value(20971520), types.Int64Value(20971520), true},
+		{"full step away plans change", types.Int64Value(1048576), types.Int64Value(1114112), false},
+		{"null config no-op", types.Int64Null(), types.Int64Value(1052672), false},
+		{"unknown config no-op", types.Int64Unknown(), types.Int64Value(1052672), false},
+		{"null state no-op", types.Int64Value(1048576), types.Int64Null(), false},
+		{"unknown state no-op", types.Int64Value(1048576), types.Int64Unknown(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := planmodifier.Int64Request{
+				Path:        path.Root("maximum_size_bytes"),
+				ConfigValue: tc.config,
+				PlanValue:   tc.config,
+				StateValue:  tc.state,
+			}
+			resp := &planmodifier.Int64Response{PlanValue: req.PlanValue}
+			m.PlanModifyInt64(ctx, req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+			}
+			want := req.PlanValue
+			if tc.keep {
+				want = tc.state
+			}
+			if !resp.PlanValue.Equal(want) {
+				t.Errorf("PlanValue = %v, want %v", resp.PlanValue, want)
+			}
+		})
 	}
 }
 
@@ -725,6 +793,33 @@ func TestWindowsEventLogResource_Create_Warnings(t *testing.T) {
 	}
 }
 
+func TestWindowsEventLogResource_Create_HostRoundingPersistsPlan(t *testing.T) {
+	// F01: plan 1048576 reads back host-rounded as 1052672. The host
+	// converged within its own granularity, so the state keeps the planned
+	// value (core consistency check passes) with a dedicated warning.
+	observed := okEventLogState("Application")
+	observed.MaximumSizeBytes = 1052672
+	observed.FileSizeBytes = 69632 // below the plan: no shrink warning to confuse the assertion
+	fc := &fakeEventLogClient{applyOut: observed}
+	r := &windowsEventLogResource{el: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: elPlan(t, map[string]tftypes.Value{
+		"maximum_size_bytes": tftypes.NewValue(tftypes.Number, 1048576),
+	})}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsEventLogModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.MaximumSizeBytes.ValueInt64() != 1048576 {
+		t.Errorf("state maximum_size_bytes = %d, want planned 1048576", model.MaximumSizeBytes.ValueInt64())
+	}
+	joined := strings.Join(elDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "Host rounded maximum_size_bytes") {
+		t.Errorf("rounding must warn with the dedicated message, got:\n%s", joined)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
@@ -799,6 +894,148 @@ func TestWindowsEventLogResource_Read_OtherErrorIsDiagnostic(t *testing.T) {
 
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("access_denied must surface a diagnostic, not RemoveResource")
+	}
+}
+
+func TestWindowsEventLogResource_Read_HostRoundingKeepsPrior(t *testing.T) {
+	// F01 residual R01: prior 1048576 (conforming), host reads back 1052672
+	// (rounded). Refresh must keep the prior value with an informative
+	// warning so the plan stays empty instead of flipping to the raw value.
+	observed := okEventLogState("Application")
+	observed.MaximumSizeBytes = 1052672
+	fc := &fakeEventLogClient{readOut: observed}
+	r := &windowsEventLogResource{el: fc}
+
+	prior := elState(t, map[string]tftypes.Value{
+		"maximum_size_bytes": tftypes.NewValue(tftypes.Number, 1048576),
+	})
+	resp := &resource.ReadResponse{State: elState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsEventLogModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.MaximumSizeBytes.ValueInt64() != 1048576 {
+		t.Errorf("state maximum_size_bytes = %d, want prior 1048576", model.MaximumSizeBytes.ValueInt64())
+	}
+	joined := strings.Join(elDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "normalized to prior state") {
+		t.Errorf("rounding must warn with the prior-state message, got:\n%s", joined)
+	}
+}
+
+func TestWindowsEventLogResource_Read_HostRoundingNoPriorNormalizesToNearest(t *testing.T) {
+	// No prior anchor (unmanaged/null): a rounded read-back still maps to
+	// the nearest valid multiple so the state never holds a non-conforming
+	// size that Update would reject with invalid_size.
+	observed := okEventLogState("Application")
+	observed.MaximumSizeBytes = 1052672
+	fc := &fakeEventLogClient{readOut: observed}
+	r := &windowsEventLogResource{el: fc}
+
+	resp := &resource.ReadResponse{State: elState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: elState(t, nil)}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsEventLogModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.MaximumSizeBytes.ValueInt64() != 1048576 {
+		t.Errorf("state maximum_size_bytes = %d, want nearest 1048576", model.MaximumSizeBytes.ValueInt64())
+	}
+	joined := strings.Join(elDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "nearest valid multiple") {
+		t.Errorf("normalization must warn, got:\n%s", joined)
+	}
+}
+
+func TestWindowsEventLogResource_Read_StalePoisonedStateSelfHeals(t *testing.T) {
+	// A stale state already holding the raw rounded value (1052672, from
+	// before the fix) self-heals on the next refresh: the prior is
+	// non-conforming, so the fallback maps to the nearest multiple.
+	observed := okEventLogState("Application")
+	observed.MaximumSizeBytes = 1052672
+	fc := &fakeEventLogClient{readOut: observed}
+	r := &windowsEventLogResource{el: fc}
+
+	prior := elState(t, map[string]tftypes.Value{
+		"maximum_size_bytes": tftypes.NewValue(tftypes.Number, 1052672),
+	})
+	resp := &resource.ReadResponse{State: elState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsEventLogModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.MaximumSizeBytes.ValueInt64() != 1048576 {
+		t.Errorf("stale rounded state must heal to 1048576, got %d", model.MaximumSizeBytes.ValueInt64())
+	}
+}
+
+func TestWindowsEventLogResource_Read_NonConformingFarFromPriorNormalizes(t *testing.T) {
+	// A rounded read-back far from the prior (not within host granularity)
+	// is a genuine host value, not the converged request: it still maps to
+	// the nearest valid multiple rather than propagating the raw value.
+	observed := okEventLogState("Application")
+	observed.MaximumSizeBytes = 20971520 - 4096 // 20967424, non-conforming
+	fc := &fakeEventLogClient{readOut: observed}
+	r := &windowsEventLogResource{el: fc}
+
+	prior := elState(t, map[string]tftypes.Value{
+		"maximum_size_bytes": tftypes.NewValue(tftypes.Number, 1048576),
+	})
+	resp := &resource.ReadResponse{State: elState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsEventLogModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.MaximumSizeBytes.ValueInt64() != 20971520 {
+		t.Errorf("state maximum_size_bytes = %d, want nearest 20971520", model.MaximumSizeBytes.ValueInt64())
+	}
+}
+
+func TestWindowsEventLogResource_Read_ConformingAndBelowFloorUntouched(t *testing.T) {
+	// Exact and below-floor read-backs pass through with no normalization
+	// warning: only host-rounded (>= floor, non-conforming) values map.
+	for _, tc := range []struct {
+		name     string
+		observed int64
+	}{
+		{"exact", 20971520},
+		{"below floor", 512},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := okEventLogState("Application")
+			observed.MaximumSizeBytes = tc.observed
+			fc := &fakeEventLogClient{readOut: observed}
+			r := &windowsEventLogResource{el: fc}
+
+			resp := &resource.ReadResponse{State: elState(t, nil)}
+			r.Read(context.Background(), resource.ReadRequest{State: elState(t, nil)}, resp)
+
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+			}
+			var model windowsEventLogModel
+			resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+			if model.MaximumSizeBytes.ValueInt64() != tc.observed {
+				t.Errorf("state maximum_size_bytes = %d, want untouched %d",
+					model.MaximumSizeBytes.ValueInt64(), tc.observed)
+			}
+			for _, d := range resp.Diagnostics {
+				if d.Severity() == diag.SeverityWarning && strings.Contains(d.Detail(), "normalized") {
+					t.Errorf("untouched read-back must not warn about normalization, got: %s", d.Detail())
+				}
+			}
+		})
 	}
 }
 
@@ -883,6 +1120,41 @@ func TestWindowsEventLogResource_Delete_Restore(t *testing.T) {
 	}
 	if fc.restoreIn.Name != "Application" || fc.restoreIn.MaximumSizeBytes != 1073741824 || fc.restoreIn.LogMode != "Retain" {
 		t.Errorf("restore must re-apply the captured snapshot verbatim, got %+v", fc.restoreIn)
+	}
+}
+
+func TestWindowsEventLogResource_Delete_RestoreRoundedSnapshotWarns(t *testing.T) {
+	// F01: a host-rounded snapshot (1052672) is replayed normalized to the
+	// nearest valid multiple with a dedicated warning; the provider keeps
+	// passing the captured snapshot through (normalization happens in the
+	// client).
+	fc := &fakeEventLogClient{restoreOut: okEventLogState("Application")}
+	r := &windowsEventLogResource{el: fc}
+
+	want := okEventLogState("Application")
+	want.MaximumSizeBytes = 1052672
+	snap, _ := json.Marshal(want)
+
+	state := elState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.DeleteRequest{State: state}
+	allocEventLogPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), eventLogPrivateKey, snap); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	if fc.restoreIn.MaximumSizeBytes != 1052672 {
+		t.Errorf("provider must pass the captured snapshot through, got %+v", fc.restoreIn)
+	}
+	joined := strings.Join(elDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "rounded to nearest valid multiple") {
+		t.Errorf("rounded snapshot must warn, got:\n%s", joined)
 	}
 }
 

@@ -7,13 +7,15 @@
 //	EventLogError: Error(), Unwrap(), Is(), sentinels, IsEventLogError
 //	mapEventLogKind: all known kinds + unknown fallback
 //	ValidateEventLogSize: 1 MiB floor, 64 KiB multiple, invalid_size kind
+//	EventLogNearestSizeMultiple / EventLogSizeWithinHostGranularity /
+//	EventLogNormalizeRestoreSize: host-rounding convergence window (F01)
 //	EventLogRetentionToLogMode / EventLogLogModeToRetention: mapping + fallbacks
 //	EventLogSettings.EventLogConfigured
 //	buildEventLogSetBlock: only-configured-attrs emission, psQuote, fail-closed
 //	buildEventLogGuard: disable-guard only when Enabled=false
 //	buildEventLogRestoreBlock: verbatim incl. raw LogMode
 //	parseEventLogState: null, valid, bad JSON, Analytic normalisation
-//	verifyEventLogState: per-field mismatch detection
+//	verifyEventLogState: per-field mismatch detection + host-rounding size window
 //	runEventLogEnvelope: timeout/transport/no-envelope/bad-JSON/Emit-Err mapping
 //	Read/Apply/Restore: happy paths, literal-match fragment, no-op Apply,
 //	not_found, unsupported, invalid_size
@@ -111,6 +113,71 @@ func TestValidateEventLogSize(t *testing.T) {
 		if !IsEventLogError(err, EventLogErrorInvalidSize) {
 			t.Errorf("size %d should yield invalid_size, got %v", size, err)
 		}
+	}
+}
+
+func TestEventLogNearestSizeMultiple(t *testing.T) {
+	// Nearest 64 KiB multiple, round half up: a +32 KiB remainder rounds
+	// upward, anything below rounds down.
+	for _, tc := range []struct {
+		name     string
+		observed int64
+		want     int64
+	}{
+		{"exact floor", 1048576, 1048576},
+		{"exact multiple", 20971520, 20971520},
+		{"F01 host rounding +4KiB", 1052672, 1048576},
+		{"just below halfway rounds down", 1048576 + 32767, 1048576},
+		{"halfway +32KiB rounds up", 1048576 + 32768, 1114112},
+		{"just above halfway rounds up", 1048576 + 32769, 1114112},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EventLogNearestSizeMultiple(tc.observed); got != tc.want {
+				t.Errorf("EventLogNearestSizeMultiple(%d) = %d, want %d", tc.observed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEventLogSizeWithinHostGranularity(t *testing.T) {
+	// Only the observed host rounding converges: an exact match, or a
+	// conforming request whose non-conforming read-back rounds back to it.
+	// A conforming read-back that differs, or a conforming request one
+	// valid step away from a rounded read-back, is a genuine mismatch.
+	for _, tc := range []struct {
+		name string
+		want int64
+		got  int64
+		ok   bool
+	}{
+		{"exact", 1048576, 1048576, true},
+		{"F01 host rounding +4KiB", 1048576, 1052672, true},
+		{"round down within step", 20971520, 20971520 - 4096, true},
+		{"adjacent valid step is a real change", 1114112, 1052672, false},
+		{"one full step away", 1048576, 1048576 + 65536, false},
+		{"one full step down", 20971520, 20971520 - 65536, false},
+		{"genuine mismatch", 1073741824, 20971520, false},
+		{"identical values match exactly", 1052672, 1052672, true},
+		{"non-conforming request with different read-back mismatches", 1052672, 1056768, false},
+		{"zero read-back", 1048576, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EventLogSizeWithinHostGranularity(tc.want, tc.got); got != tc.ok {
+				t.Errorf("EventLogSizeWithinHostGranularity(%d, %d) = %v, want %v", tc.want, tc.got, got, tc.ok)
+			}
+		})
+	}
+}
+
+func TestEventLogNormalizeRestoreSize(t *testing.T) {
+	if got, rounded, err := EventLogNormalizeRestoreSize(20971520); err != nil || rounded || got != 20971520 {
+		t.Errorf("conforming size must pass through, got (%d, %v, %v)", got, rounded, err)
+	}
+	if got, rounded, err := EventLogNormalizeRestoreSize(1052672); err != nil || !rounded || got != 1048576 {
+		t.Errorf("F01 rounded snapshot must normalize to 1048576, got (%d, %v, %v)", got, rounded, err)
+	}
+	if _, _, err := EventLogNormalizeRestoreSize(512); !IsEventLogError(err, EventLogErrorInvalidSize) {
+		t.Errorf("below-floor snapshot must fail closed, got %v", err)
 	}
 }
 
@@ -454,6 +521,29 @@ func TestVerifyEventLogState_PathEquivalence(t *testing.T) {
 		if err := verifyEventLogState(want, got); !IsEventLogError(err, EventLogErrorUnknown) {
 			t.Errorf("path %q must mismatch, got %v", different, err)
 		}
+	}
+}
+
+func TestVerifyEventLogState_SizeRounding(t *testing.T) {
+	// F01: requesting the 1 MiB floor (1048576) reads back host-rounded as
+	// 1052672 (+4 KiB). The apply converged — verify must accept it.
+	size := int64(1048576)
+	got := &EventLogState{Name: "Application", MaximumSizeBytes: 1052672}
+	if err := verifyEventLogState(EventLogSettings{MaximumSizeBytes: &size}, got); err != nil {
+		t.Errorf("host-rounded size must verify, got %v", err)
+	}
+	// A conforming request one valid step away from the rounded read-back
+	// (1114112 vs 1052672, diff 61440) is a genuine evolution, not the
+	// converged value: it must still mismatch instead of falsely
+	// verifying against the stale rounded value.
+	adjacent := int64(1114112)
+	if err := verifyEventLogState(EventLogSettings{MaximumSizeBytes: &adjacent}, got); !IsEventLogError(err, EventLogErrorUnknown) {
+		t.Errorf("adjacent-step size must mismatch, got %v", err)
+	}
+	// A full granularity step away is a different valid multiple.
+	full := &EventLogState{Name: "Application", MaximumSizeBytes: 1048576 + 65536}
+	if err := verifyEventLogState(EventLogSettings{MaximumSizeBytes: &size}, full); !IsEventLogError(err, EventLogErrorUnknown) {
+		t.Errorf("size a full step away must mismatch, got %v", err)
 	}
 }
 
@@ -834,6 +924,36 @@ func TestEventLogRestore_HappyPath(t *testing.T) {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("restore script missing %q, got:\n%s", want, gotScript)
 		}
+	}
+}
+
+func TestEventLogRestore_RoundedSnapshotNormalized(t *testing.T) {
+	// F01: a host-rounded snapshot (1052672, not a 64 KiB multiple) must
+	// reach the host normalized to the nearest valid multiple (1048576),
+	// never verbatim — verbatim replay would fail host-side validation and
+	// orphan the state entry.
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(elTestStatePayload())
+		return okEnvelope(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := NewEventLogClient(newTestClient(t))
+	snap := EventLogState{
+		Name: "Application", LogType: "Administrative", IsClassic: true, IsEnabled: true,
+		LogMode: "Circular", MaximumSizeBytes: 1052672,
+		LogFilePath: `%SystemRoot%\System32\Winevt\Logs\Application.evtx`,
+	}
+	if _, err := c.Restore(context.Background(), snap); err != nil {
+		t.Fatalf("rounded snapshot must normalize and reach the host, got %v", err)
+	}
+	if !strings.Contains(gotScript, "$c.MaximumSizeInBytes = 1048576") {
+		t.Errorf("restore script must write the normalized size 1048576, got:\n%s", gotScript)
+	}
+	if strings.Contains(gotScript, "$c.MaximumSizeInBytes = 1052672") {
+		t.Errorf("restore script must not replay the rounded size verbatim, got:\n%s", gotScript)
 	}
 }
 

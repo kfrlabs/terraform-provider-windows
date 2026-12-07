@@ -1,6 +1,6 @@
 # Matrice de maturité acceptance — ressources `windows_*`
 
-Date : 2026-12-06. Source : PR mergées (campagnes `/terraform/acc-cycles`,
+Date : 2026-12-07. Source : PR mergées (campagnes `/terraform/acc-cycles`,
 salvos CLI agressifs LAB 201 → LAB 203, fixes unitaires), scénarios `test/acc/`,
 lanes `.github/testacc-groups.json`, campagne `test/acc-cycles-iis_binding-2611281403` (10 cycles, PR à venir),
 rejou `test/acc-cycles-iis_binding-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, sans commit),
@@ -18,7 +18,8 @@ campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLE
 campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
-campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit).
+campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
+campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
 
 ## Échelle
 
@@ -32,7 +33,7 @@ campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 20 · Partielles : 5 · Standard CI : 9.
+Mûres : 21 · Partielles : 5 · Standard CI : 8.
 
 ### Mûres (20)
 
@@ -58,6 +59,7 @@ Mûres : 20 · Partielles : 5 · Standard CI : 9.
 | `net_ip_address` | Campagne `test/acc-cycles-net_ip_address-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) `ip_address` non canonique (`"  192.0.2.51  "`) acceptée au plan (validateur `TrimSpace`) puis état canonique écrit → `inconsistent result after apply` → durcissement validateur (rejet plan-time `canonical form` nommant la forme attendue, sans planmodifier invalide sur core v1.16.5). Re-vérifié live (rerun vert 6/6 + rechecks cycles 3–4 : Create/Update/Import paddés rejetés, import tolérant, DS cohérente, plans vides). Cycle 1 : 6/6 (recheck #423 `-SkipAsSource` OK), cycle 2 : 10/11 puis 6/6 rerun, cycle 3 : 8/9 (43 scenario_error regex import hostile), cycle 4 : 7/7 (72 scenario_error `depends_on` designer). 0 bug provider ouvert. Contexte antérieur : #423 (`-SkipAsSource $true` obligatoire au create). Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
 | `dns_client` | Campagne `test/acc-cycles-dns_client-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) écriture mixte v4+v6 (`Set-DnsClientServerAddress -ServerAddresses` unique) → `NameServer` REG_SZ bourrées de NULs, relecture `unparsable` → state jamais sauvé + destroy bloqué → écriture mono-famille + split NUL PS et strip NUL Go (sans drop silencieux) ; F02 (high) plan modifier canonicalisant une config connue → `Provider produced invalid plan` (core v1.16.5) → suppression du modifier + validateur `canonical form` `got/want` (style `net_ip_address` F01). Re-vérifiés live (reruns verts + rechecks cycles 3–4 : adversarial/drift 9/9, DS/idempotence/import 5/5). Cycle 1 : 5/9 puis 4/4, cycle 2 : 12/14 puis 2/2 (+16 reclassifié nouveau-contrat), cycle 3 : 9/9, cycle 4 : 5/5 + 3 scenario_error (outputs-staleness harness, pas provider). 0 bug provider ouvert. Contexte antérieur : tests scindés (#265), jamais de salvo. Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
 | `environment_variable` | Campagne `test/acc-cycles-environment_variable-2612052105` cycles 1–2 (`STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit) | Cycle 1 `lifecycle,idempotence,import` 5/5 (CRUD REG_SZ/REG_EXPAND_SZ in-place, ForceNew name+scope, import OK + 4 IDs invalides rejetés) ; cycle 2 `inputs,negative` 8/8 (valeur vide, littéraux hostiles PS, Unicode, bornes 255/1024/4096, transitions expand, espaces verbatim, 10 combos invalides rejetés au plan). 0 finding ouvert. |
+| `eventlog` | Campagne `test/acc-cycles-eventlog-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) plancher 1 MiB accepté au plan mais hôte arrondit à 1052672 (+4 KiB) → verify strict `did not take effect` + destroy `invalid_size` sur snapshot arrondi ; fix : verify asymétrique, Restore normalisé, état=plan + warnings, normalisation au Read, plan modifier déjà-convergé — re-vérifié live (rerun 2/2 : apply/plan vide/re-apply no-op/destroy + rechecks cycle 4 DS/idempotence/import 7/7). Cycle 1 : 5/5 + 1 scenario_error, cycle 2 : 8/10 puis fix non validé (stashé), cycle 3 : 7 pass + fix validé, cycle 4 : 7/7. 0 ouvert (F02/F03 scenario_error, F04 infra_error : wontfix). Singleton (`restore_on_destroy`, baseline vérifiée après chaque destroy). |
 
 ### Partielles (5) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -75,7 +77,6 @@ Mûres : 20 · Partielles : 5 · Standard CI : 9.
 |---|---|
 | `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
-| `eventlog` | Singleton (`restore_on_destroy`), rien en live. |
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
 | `local_group_member` | Lane `identity-net`, rien en live. |
 | `net_route` | Fixtures réparées (#275) ; interface TEST uniquement en live. |
@@ -89,7 +90,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 ## Lacunes à combler en priorité
 
 1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30 + rejou 2 cycles 2026-12-05 (`STOP_WHEN_CLEAN=2`, 0 nouveau bug), reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
-2. Singleton `eventlog` : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`firewall_profile` : campagne 5 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `net_ip_address` : campagne 4 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
+2. `eventlog` : campagne `test/acc-cycles-eventlog-2612052105` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir) — promue « Mûre » (F01 fixé re-vérifié live, 0 ouvert ; F02/F03 scenario_error, F04 infra_error : wontfix). (`firewall_profile` : campagne 5 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `net_ip_address` : campagne 4 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 

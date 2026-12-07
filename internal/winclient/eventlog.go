@@ -228,8 +228,10 @@ $logName = @@NAME@@
 // Restore body (Delete with restore_on_destroy)
 // ---------------------------------------------------------------------------
 
-// elRestoreBody re-applies a captured snapshot verbatim (preflight plus
-// SaveChanges plus readback). Placeholders: @@NAME@@, @@SETBLOCK@@ (Go-built
+// elRestoreBody re-applies a captured snapshot (preflight plus
+// SaveChanges plus readback). The snapshot size reaching this script was
+// already normalized Go-side (see Restore): a host-rounded value arrives as
+// the nearest valid multiple. Placeholders: @@NAME@@, @@SETBLOCK@@ (Go-built
 // assignment lines covering every managed snapshot field).
 const elRestoreBody = `
 $logName = @@NAME@@
@@ -348,10 +350,11 @@ func buildEventLogSetBlock(settings EventLogSettings) (string, error) {
 }
 
 // buildEventLogRestoreBlock renders the assignment lines that re-apply a
-// captured snapshot verbatim. The stored LogMode is already the host
+// captured snapshot. The stored LogMode is already the host
 // spelling (Circular, AutoBackup, Retain). Like the set block, every write
 // is guarded by a live-value comparison so redundant writes (which some
-// hosts reject in SaveChanges) are skipped.
+// hosts reject in SaveChanges) are skipped. Callers pass the snapshot with
+// its size already normalized (see EventLogNormalizeRestoreSize).
 func buildEventLogRestoreBlock(snap EventLogState) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "    if ([int64]$c.MaximumSizeInBytes -ne %d) { $c.MaximumSizeInBytes = %d }\n", snap.MaximumSizeBytes, snap.MaximumSizeBytes)
@@ -460,8 +463,12 @@ func parseEventLogState(resp *psResponse, name string) (*EventLogState, error) {
 }
 
 // verifyEventLogState checks that every configured setting took effect in
-// the re-read state. A mismatch is an unknown error: SaveChanges reported
-// success but the host does not reflect the request (for example a Group
+// the re-read state. Size comparison tolerates host-side rounding via
+// EventLogSizeWithinHostGranularity: the host may apply a request rounded
+// to its own allocation granularity (F01: requesting the 1 MiB floor
+// 1048576 reads back as 1052672), and only that converged case counts as
+// taking effect — any wider gap is an unknown error (SaveChanges reported
+// success but the host does not reflect the request, for example a Group
 // Policy refresh raced the apply, in which case the message names the
 // policy_override flag to check).
 // normalizeEventLogPath unifies path separators so host and Terraform
@@ -512,7 +519,7 @@ func eventLogPathsEqual(want, got string) bool {
 }
 
 func verifyEventLogState(want EventLogSettings, got *EventLogState) error {
-	if want.MaximumSizeBytes != nil && got.MaximumSizeBytes != *want.MaximumSizeBytes {
+	if want.MaximumSizeBytes != nil && !EventLogSizeWithinHostGranularity(*want.MaximumSizeBytes, got.MaximumSizeBytes) {
 		return NewEventLogError(
 			EventLogErrorUnknown,
 			fmt.Sprintf("event log change did not take effect: requested maximum_size_bytes %d, host reports %d", *want.MaximumSizeBytes, got.MaximumSizeBytes),
@@ -625,12 +632,21 @@ func (c *EventLogClient) Apply(ctx context.Context, name string, settings EventL
 // Restore
 // ---------------------------------------------------------------------------
 
-// Restore re-applies a previously captured snapshot verbatim (Delete with
-// restore_on_destroy), then returns the read-back state.
+// Restore re-applies a previously captured snapshot (Delete with
+// restore_on_destroy), then returns the read-back state. The snapshot is a
+// host observation, not operator input: a host-rounded size is normalized to
+// the nearest valid multiple via EventLogNormalizeRestoreSize (the host
+// already accepted the converged value, and is never asked to write outside
+// its own granularity) instead of being sent verbatim — verbatim replay of
+// a rounded size would fail host-side validation and orphan the state
+// entry. Only a below-floor snapshot size fails closed without reaching the
+// host.
 func (c *EventLogClient) Restore(ctx context.Context, snapshot EventLogState) (*EventLogState, error) {
-	if err := ValidateEventLogSize(snapshot.MaximumSizeBytes); err != nil {
+	normalized, _, err := EventLogNormalizeRestoreSize(snapshot.MaximumSizeBytes)
+	if err != nil {
 		return nil, err
 	}
+	snapshot.MaximumSizeBytes = normalized
 	setBlock := buildEventLogRestoreBlock(snapshot)
 	script := strings.NewReplacer(
 		"@@NAME@@", psQuote(snapshot.Name),

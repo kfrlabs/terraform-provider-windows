@@ -170,6 +170,9 @@ func windowsEventLogSchemaDefinition(ctx context.Context) schema.Schema {
 				Validators: []validator.Int64{
 					eventLogSizeValidator{},
 				},
+				PlanModifiers: []planmodifier.Int64{
+					eventLogSizeRoundingModifier{},
+				},
 			},
 
 			"retention": schema.StringAttribute{
@@ -327,6 +330,62 @@ func (v eventLogSizeValidator) ValidateInt64(_ context.Context, req validator.In
 	}
 }
 
+// eventLogSizeRoundingModifier suppresses the perpetual diff from host-side
+// size rounding, but only for the already-converged case. The host may apply
+// a request rounded to its own granularity (F01: requesting the 1 MiB floor
+// 1048576 reads back as 1052672, +4 KiB): when the observed state value is
+// itself non-conforming (state % 64 KiB != 0) and the config is the nearest
+// valid 64 KiB multiple of that observed value, the host already converged
+// within its own granularity and re-applying would only round again instead
+// of converging, so the plan keeps the state value.
+//
+// Both conditions are required: a conforming state value (multiple of
+// 64 KiB) always diffs normally, and a config one valid step away from the
+// observed value (config 1114112 vs rounded state 1052672) is a genuine
+// change that must reach Update instead of being swallowed. Null or unknown
+// config/state values are left untouched so partial management (unmanaged
+// stays null) and first-plan unknowns behave exactly as before. Create has
+// no prior state (StateValue null -> no-op), so the Create/Update handlers
+// persist the planned value with a host-rounding warning (see below) to
+// satisfy the core consistency check; this modifier only reconciles the
+// subsequent refresh drift.
+type eventLogSizeRoundingModifier struct{}
+
+func (m eventLogSizeRoundingModifier) Description(_ context.Context) string {
+	return "Keeps the observed size when it is within host rounding granularity of the configured size."
+}
+
+func (m eventLogSizeRoundingModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m eventLogSizeRoundingModifier) PlanModifyInt64(_ context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() {
+		return
+	}
+	config := req.ConfigValue.ValueInt64()
+	observed := req.StateValue.ValueInt64()
+	if config == observed {
+		resp.PlanValue = req.StateValue
+		return
+	}
+	// Only a host-rounded (non-conforming) state value can be converged.
+	if observed%winclient.EventLogSizeMultipleBytes == 0 {
+		return
+	}
+	// Only the nearest valid multiple converges to this observed value; an
+	// adjacent valid step away (1114112 vs 1052672) is a real change.
+	if config != winclient.EventLogNearestSizeMultiple(observed) {
+		return
+	}
+	if winclient.EventLogSizeWithinHostGranularity(config, observed) {
+		resp.PlanValue = req.StateValue
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -399,6 +458,14 @@ func (r *windowsEventLogResource) Create(ctx context.Context, req resource.Creat
 	addEventLogStateWarnings(&resp.Diagnostics, plan, state)
 
 	m := eventLogStateToModel(state)
+	// F01: the host may report the size rounded to its own granularity
+	// (plan 1048576 reads back as 1052672). When the read-back is within
+	// host granularity of the plan, the host converged: persist the PLANNED
+	// value with a dedicated warning so the core consistency check
+	// (plan == state after apply) passes. The next refresh observes the
+	// rounded host value again and the rounding modifier above reconciles
+	// the drift without a diff.
+	applyEventLogHostRoundingNormalization(&resp.Diagnostics, plan, state, &m)
 	// Preserve the user-configured per-operation timeouts and the
 	// restore_on_destroy intent: the projection covers only host-observed
 	// fields, and Set overwrites the full state.
@@ -452,6 +519,16 @@ func (r *windowsEventLogResource) Read(ctx context.Context, req resource.ReadReq
 		resp.State.RemoveResource(ctx)
 		return
 	}
+
+	// F01 residual R01: the host may report the size rounded to its own
+	// allocation granularity (plan 1048576 reads back as 1052672). Storing
+	// the raw value flips the state on every refresh, the rounding plan
+	// modifier then carries the non-conforming value into the plan
+	// (before=after=1052672) and any re-apply fails closed with
+	// invalid_size before reaching the host. Normalize the read-back to a
+	// conforming multiple so refresh no longer flips and the plan stays
+	// empty; Update never receives a non-conforming planned size.
+	applyEventLogReadNormalization(&resp.Diagnostics, state, elState)
 
 	m := eventLogStateToModel(elState)
 	m.Timeouts = state.Timeouts
@@ -507,6 +584,11 @@ func (r *windowsEventLogResource) Update(ctx context.Context, req resource.Updat
 	addEventLogStateWarnings(&resp.Diagnostics, plan, elState)
 
 	m := eventLogStateToModel(elState)
+	// Same F01 converged-host rule as Create: persist the planned size with
+	// a dedicated warning when the read-back is within host granularity, so
+	// the state matches the plan and the core does not report "inconsistent
+	// result after apply".
+	applyEventLogHostRoundingNormalization(&resp.Diagnostics, plan, elState, &m)
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
 	m.Name = plan.Name
@@ -567,7 +649,21 @@ func (r *windowsEventLogResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	if restored, err := r.el.Restore(ctx, *snap); err != nil {
+	if restored, err := func() (*winclient.EventLogState, error) {
+		// A host-rounded snapshot size is normalized to the nearest valid
+		// multiple before writing (see EventLogNormalizeRestoreSize): warn
+		// so the operator knows the replayed value differs from the raw
+		// snapshot.
+		if normalized, rounded, rerr := winclient.EventLogNormalizeRestoreSize(snap.MaximumSizeBytes); rerr == nil && rounded {
+			resp.Diagnostics.AddWarning(
+				"Host-rounded snapshot size rounded to nearest valid multiple",
+				fmt.Sprintf("The pre-existing snapshot of log %q holds maximum_size_bytes %d (host allocation granularity, "+
+					"not a multiple of %d). Restore re-applies %d instead; the host is never asked to write outside its own granularity.",
+					name, snap.MaximumSizeBytes, winclient.EventLogSizeMultipleBytes, normalized),
+			)
+		}
+		return r.el.Restore(ctx, *snap)
+	}(); err != nil {
 		addEventLogDiag(&resp.Diagnostics, "Error restoring Windows event log", err)
 	} else if restored != nil {
 		addEventLogStateWarnings(&resp.Diagnostics, windowsEventLogModel{}, restored)
@@ -770,6 +866,95 @@ func addEventLogStateWarnings(d *diag.Diagnostics, plan windowsEventLogModel, ob
 				"which can undo the Terraform-managed settings.", observed.Name, observed.Name),
 		)
 	}
+}
+
+// applyEventLogHostRoundingNormalization persists the planned size with a
+// dedicated warning when the host converged within its own allocation
+// granularity (F01: plan 1048576 reads back as 1052672). The state keeps the
+// planned value so the core consistency check (plan == state after apply)
+// passes even though the host reports the rounded value; the next refresh
+// observes the rounded value again and eventLogSizeRoundingModifier
+// reconciles it without a diff. Exact matches and wider gaps are left
+// untouched (no warning, state keeps the observed value).
+func applyEventLogHostRoundingNormalization(d *diag.Diagnostics, plan windowsEventLogModel, observed *winclient.EventLogState, m *windowsEventLogModel) {
+	if plan.MaximumSizeBytes.IsNull() || plan.MaximumSizeBytes.IsUnknown() {
+		return
+	}
+	want := plan.MaximumSizeBytes.ValueInt64()
+	if want == observed.MaximumSizeBytes {
+		return
+	}
+	if !winclient.EventLogSizeWithinHostGranularity(want, observed.MaximumSizeBytes) {
+		return
+	}
+	m.MaximumSizeBytes = plan.MaximumSizeBytes
+	d.AddWarning(
+		"Host rounded maximum_size_bytes; state normalized to plan",
+		fmt.Sprintf("Requested maximum_size_bytes %d, but the host reports %d (host allocation granularity). "+
+			"The host converged within its own rounding, so the state keeps the planned value %d; "+
+			"a later refresh observes the rounded host value again without proposing a diff.",
+			want, observed.MaximumSizeBytes, want),
+	)
+}
+
+// applyEventLogReadNormalization normalizes a host-rounded read-back so a
+// refresh never flips a converged state back to the raw rounded value
+// (F01 residual R01: 1048576 reads back as 1052672). When the observed size
+// is non-conforming (not a 64 KiB multiple) at or above the 1 MiB floor, the
+// state carries a conforming multiple instead of the raw value:
+//
+//   - when the prior state holds a conforming value within host granularity
+//     of the read-back (EventLogSizeWithinHostGranularity), the prior value
+//     is kept — the host converged there, so the plan stays empty;
+//   - otherwise the read-back maps to the nearest valid multiple (half up,
+//     clamped to the floor), so the state never holds a non-conforming size
+//     that the plan modifier would propagate into the plan and Update would
+//     reject with invalid_size before any host call.
+//
+// Conforming and below-floor read-backs pass through untouched (a
+// below-floor value is not host rounding and must stay visible). A stale
+// poisoned state holding the raw rounded value self-heals the same way:
+// the prior is non-conforming, so the fallback maps to the nearest
+// multiple. Each normalization warns so the operator sees why the state
+// differs from the raw host report.
+func applyEventLogReadNormalization(d *diag.Diagnostics, prior windowsEventLogModel, observed *winclient.EventLogState) {
+	if observed == nil {
+		return
+	}
+	raw := observed.MaximumSizeBytes
+	if raw < winclient.EventLogMinSizeBytes || raw%winclient.EventLogSizeMultipleBytes == 0 {
+		return
+	}
+	normalized := winclient.EventLogNearestSizeMultiple(raw)
+	if normalized < winclient.EventLogMinSizeBytes {
+		normalized = winclient.EventLogMinSizeBytes
+	}
+	if !prior.MaximumSizeBytes.IsNull() && !prior.MaximumSizeBytes.IsUnknown() {
+		want := prior.MaximumSizeBytes.ValueInt64()
+		// Explicit conformance guard: EventLogSizeWithinHostGranularity
+		// returns true on exact equality even for a non-conforming value,
+		// so a stale poisoned state (prior 1052672) must not keep itself —
+		// it falls through to the nearest-multiple fallback and self-heals.
+		if want%winclient.EventLogSizeMultipleBytes == 0 && winclient.EventLogSizeWithinHostGranularity(want, raw) {
+			observed.MaximumSizeBytes = want
+			d.AddWarning(
+				"Host-reported maximum_size_bytes normalized to prior state",
+				fmt.Sprintf("The host reports maximum_size_bytes %d for log %q (host allocation granularity, "+
+					"not a multiple of %d). It is within host granularity of the prior state value %d, "+
+					"so the state keeps %d and the plan stays empty.",
+					raw, observed.Name, winclient.EventLogSizeMultipleBytes, want, want),
+			)
+			return
+		}
+	}
+	observed.MaximumSizeBytes = normalized
+	d.AddWarning(
+		"Host-reported maximum_size_bytes normalized to nearest valid multiple",
+		fmt.Sprintf("The host reports maximum_size_bytes %d for log %q (host allocation granularity, "+
+			"not a multiple of %d). The state carries the nearest valid multiple %d instead, "+
+			"so a non-conforming host value never reaches the plan.",
+			raw, observed.Name, winclient.EventLogSizeMultipleBytes, normalized),
+	)
 }
 
 // ---------------------------------------------------------------------------
