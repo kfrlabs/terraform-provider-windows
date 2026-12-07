@@ -328,7 +328,10 @@ func TestBuildDNSClientScripts_QuotingAndMatching(t *testing.T) {
 	if !strings.Contains(apply, "-ResetServerAddresses") {
 		t.Error("apply script must use -ResetServerAddresses for an empty merge")
 	}
-	if !strings.Contains(apply, "$merged += @($curV4)") || !strings.Contains(apply, "$merged += @($curV6)") {
+	if !strings.Contains(apply, "$finalV4 = @($wantV4)") || !strings.Contains(apply, "$finalV6 = @($wantV6)") {
+		t.Error("apply script must merge managed wants into final family lists")
+	}
+	if !strings.Contains(apply, "$finalV4 = @($curV4)") || !strings.Contains(apply, "$finalV6 = @($curV6)") {
 		t.Error("apply script must merge unmanaged families from observed state")
 	}
 }
@@ -343,11 +346,56 @@ func TestBuildDNSClientApplyScript_SingleFamilyResetReAddsPreserved(t *testing.T
 	for _, want := range []string{
 		"$singleFamilyReset",
 		"-ResetServerAddresses",
-		"-ServerAddresses $merged",
+		"-ServerAddresses $finalV4",
+		"-ServerAddresses $finalV6",
+		"-ServerAddresses @($wantV4)",
+		"-ServerAddresses @($wantV6)",
 	} {
 		if !strings.Contains(apply, want) {
 			t.Errorf("single-family reset script must contain %q", want)
 		}
+	}
+	if strings.Contains(apply, "-ServerAddresses $merged") || strings.Contains(apply, "$merged ") || strings.Contains(apply, "$merged.") {
+		t.Error("single-family reset script must never use a merged mixed-family Set (F01 NUL-pad)")
+	}
+}
+
+func TestBuildDNSClientApplyScript_MixedFamiliesNeverMerged(t *testing.T) {
+	// F01 write path: managed v4+v6 must be written one family at a time,
+	// never in a single mixed -ServerAddresses call (Windows NUL-pads each
+	// family's NameServer REG_SZ to the merged-string length).
+	apply := buildDNSClientApplyScript("Ethernet 2", DNSClientSettings{
+		IPv4Set: true, IPv4Addresses: []string{"192.0.2.10", "198.51.100.10"},
+		IPv6Set: true, IPv6Addresses: []string{"2001:db8::53"},
+	})
+	for _, want := range []string{
+		"-ServerAddresses @($wantV4)",
+		"-ServerAddresses @($wantV6)",
+		"$finalV4 = @($wantV4)",
+		"$finalV6 = @($wantV6)",
+		"$finalV4 = @($curV4)",
+		"$finalV6 = @($curV6)",
+	} {
+		if !strings.Contains(apply, want) {
+			t.Errorf("mixed-family apply script must contain %q", want)
+		}
+	}
+	for _, banned := range []string{"-ServerAddresses $merged", "$merged += ", "$merged.Count"} {
+		if strings.Contains(apply, banned) {
+			t.Errorf("mixed-family apply script must not contain %q (F01 NUL-pad)", banned)
+		}
+	}
+}
+
+func TestBuildDNSClientReadScript_SplitsNulPadding(t *testing.T) {
+	// F01 read hardening: Get-StaticDnsServers must split registry NameServer
+	// values on NUL as well as commas/whitespace.
+	read := buildDNSClientReadScript("Ethernet 2")
+	if !strings.Contains(read, `[,\s\x00]+`) {
+		t.Error("read script must split NameServer on NUL ([,\\s\\x00]+)")
+	}
+	if strings.Contains(read, `-split '[,\s]+'`) {
+		t.Error("read script must not keep the NUL-blind split '[,\\s]+'")
 	}
 }
 
@@ -657,5 +705,59 @@ func TestParseDNSClientState_BadAddressFails(t *testing.T) {
 	}
 	if _, err := parseDNSClientState(raw, "h"); !IsDNSClientError(err, DNSClientErrorUnknown) {
 		t.Errorf("mixed good/bad host list: want unknown, got %v", err)
+	}
+}
+
+func TestCanonicaliseAll_StripsNulPadding(t *testing.T) {
+	// F01: a mixed-family writer leaves trailing NUL padding on the last
+	// element of each family (Tcpip '198.51.100.10'+13 NULs, Tcpip6
+	// '2001:db8::53'+25 NULs). Padding must parse, not fail.
+	paddedV4 := "198.51.100.10" + strings.Repeat("\x00", 13)
+	got, err := canonicaliseAll([]string{"192.0.2.10", paddedV4}, false, "h")
+	if err != nil {
+		t.Fatalf("NUL-padded IPv4 list rejected: %v", err)
+	}
+	if len(got) != 2 || got[0] != "192.0.2.10" || got[1] != "198.51.100.10" {
+		t.Errorf("unexpected canonicalised IPv4: %q", got)
+	}
+	paddedV6 := "2001:db8::53" + strings.Repeat("\x00", 25)
+	got6, err := canonicaliseAll([]string{paddedV6}, true, "h")
+	if err != nil {
+		t.Fatalf("NUL-padded IPv6 list rejected: %v", err)
+	}
+	if len(got6) != 1 || got6[0] != "2001:db8::53" {
+		t.Errorf("unexpected canonicalised IPv6: %q", got6)
+	}
+	// A genuinely unparsable host value must still be a typed unknown
+	// error, never a silent drop.
+	if _, err := canonicaliseAll([]string{"192.0.2.53", "not-an-ip"}, false, "h"); !IsDNSClientError(err, DNSClientErrorUnknown) {
+		t.Errorf("bad host value: want unknown, got %v", err)
+	}
+	// Wrong family must still fail even with padding stripped.
+	if _, err := canonicaliseAll([]string{"2001:db8::53"}, false, "h"); !IsDNSClientError(err, DNSClientErrorUnknown) {
+		t.Errorf("v6 in v4 list: want unknown, got %v", err)
+	}
+}
+
+func TestParseDNSClientState_NulPaddedStaticLists(t *testing.T) {
+	// F01 end-to-end read: the JSON envelope carries NUL padding (as
+	// \\u0000 after JSON round-trip); the state must parse to clean
+	// addresses so apply/create no longer reject their own write.
+	state := testDNSClientState()
+	state["static_ipv4"] = []any{"192.0.2.10", "198.51.100.10" + strings.Repeat("\x00", 13)}
+	state["static_ipv6"] = []any{"2001:db8::53" + strings.Repeat("\x00", 25)}
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got, err := parseDNSClientState(raw, "h")
+	if err != nil {
+		t.Fatalf("NUL-padded static lists rejected: %v", err)
+	}
+	if len(got.StaticIPv4) != 2 || got.StaticIPv4[1] != "198.51.100.10" {
+		t.Errorf("unexpected StaticIPv4: %q", got.StaticIPv4)
+	}
+	if len(got.StaticIPv6) != 1 || got.StaticIPv6[0] != "2001:db8::53" {
+		t.Errorf("unexpected StaticIPv6: %q", got.StaticIPv6)
 	}
 }

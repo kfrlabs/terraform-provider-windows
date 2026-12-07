@@ -16,7 +16,8 @@ campagne `test/acc-cycles-registry_value-2612052105` (4 cycles, `STOP_WHEN_CLEAN
 campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
-campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit).
+campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
+campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
 
 ## Échelle
 
@@ -30,7 +31,7 @@ campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` att
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 18 · Partielles : 5 · Standard CI : 11.
+Mûres : 19 · Partielles : 5 · Standard CI : 10.
 
 ### Mûres (18)
 
@@ -54,6 +55,7 @@ Mûres : 18 · Partielles : 5 · Standard CI : 11.
 | `local_user` | Campagne `test/acc-cycles-local_user-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (medium) `description` `LengthBetween(0,48)` comptait des octets Go → rejet plan d'une description 39 runes / 49 octets UTF-8 → `UTF8LengthBetween(0,48)` (limite Windows en caractères, ADR-LU-9/EC-8) ; F02 (high) transition `account_expires` renseignée → omise (`never_expires=true`) : plan conservait la date via `UseStateForUnknown` alors que l'apply effaçait l'expiry → `inconsistent result after apply` → réconciliation `ModifyPlan` (plan nullé quand config omet `expires` et `never_expires` effectif vrai). Re-vérifiés live (rerun vert 4/4 + rechecks cycles 3–4 : injection 42r/51o littérale, expiry-unset, reflet DS jumelle/collection, plans vides). Cycle 1 : 4/4, cycle 2 : 4/8 puis 4/4 rerun (F03/F04 scenario_error — regex scénario, EC-13 apply-time par design), cycle 3 : 7/7, cycle 4 : 8/8. 0 bug provider ouvert. Contexte antérieur : #422 (`invalid_parameter`) + fixture acc (#65). |
 | `firewall_profile` | Campagne `test/acc-cycles-firewall_profile-2612052105` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) doublons d'aliases ne différant que par casse/espaces → `inconsistent result after apply` (plan non normalisé vs envoi dédupliqué) → projection state-only (état == déclaré si équivalence canonique `Upper(TrimSpace)`, plan == config toujours ; 2 tentatives plan-side `ModifyPlan`/planmodifier rejetées par Terraform core, stashées) ; F02 (medium) `log_file_name` avec slashes (`C:/`, `%systemroot%/`) accepté au plan puis refus host (`The parameter is incorrect`) → durcissement validateur (rejet plan-time). Re-vérifiés live (reruns verts + rechecks cycles 4–5 : DS jumelle, lifecycle, inputs, drift, imports + plans vides). Cycle 1 : 7/7, cycle 2 : 9/10 puis 2/4 + 2/4 (F01), cycle 3 : 6/8 puis 4/4 (F02 fixée), cycle 4 : 8/8, cycle 5 : 8/10 puis 4/4 (F01 fixée). 0 ouvert (07 scenario_error destroy-config-invalide). Contexte antérieur : #384 (create config partielle) + #385 (GpoBoolean quotés). |
 | `net_ip_address` | Campagne `test/acc-cycles-net_ip_address-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) `ip_address` non canonique (`"  192.0.2.51  "`) acceptée au plan (validateur `TrimSpace`) puis état canonique écrit → `inconsistent result after apply` → durcissement validateur (rejet plan-time `canonical form` nommant la forme attendue, sans planmodifier invalide sur core v1.16.5). Re-vérifié live (rerun vert 6/6 + rechecks cycles 3–4 : Create/Update/Import paddés rejetés, import tolérant, DS cohérente, plans vides). Cycle 1 : 6/6 (recheck #423 `-SkipAsSource` OK), cycle 2 : 10/11 puis 6/6 rerun, cycle 3 : 8/9 (43 scenario_error regex import hostile), cycle 4 : 7/7 (72 scenario_error `depends_on` designer). 0 bug provider ouvert. Contexte antérieur : #423 (`-SkipAsSource $true` obligatoire au create). Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
+| `dns_client` | Campagne `test/acc-cycles-dns_client-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) écriture mixte v4+v6 (`Set-DnsClientServerAddress -ServerAddresses` unique) → `NameServer` REG_SZ bourrées de NULs, relecture `unparsable` → state jamais sauvé + destroy bloqué → écriture mono-famille + split NUL PS et strip NUL Go (sans drop silencieux) ; F02 (high) plan modifier canonicalisant une config connue → `Provider produced invalid plan` (core v1.16.5) → suppression du modifier + validateur `canonical form` `got/want` (style `net_ip_address` F01). Re-vérifiés live (reruns verts + rechecks cycles 3–4 : adversarial/drift 9/9, DS/idempotence/import 5/5). Cycle 1 : 5/9 puis 4/4, cycle 2 : 12/14 puis 2/2 (+16 reclassifié nouveau-contrat), cycle 3 : 9/9, cycle 4 : 5/5 + 3 scenario_error (outputs-staleness harness, pas provider). 0 bug provider ouvert. Contexte antérieur : tests scindés (#265), jamais de salvo. Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
 
 ### Partielles (5) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -70,7 +72,6 @@ Mûres : 18 · Partielles : 5 · Standard CI : 11.
 | Ressource | Note |
 |---|---|
 | `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
-| `dns_client` | Tests scindés (#265), jamais de salvo. Ne jamais viser l'interface MGMT en live. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
 | `environment_variable` | Lane `scheduling`, rien en live. |
 | `eventlog` | Singleton (`restore_on_destroy`), rien en live. |

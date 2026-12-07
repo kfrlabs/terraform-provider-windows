@@ -94,7 +94,7 @@ function Get-StaticDnsServers([string]$Guid, [string]$Stack) {
     throw
   }
   if ([string]::IsNullOrWhiteSpace([string]$v)) { return @() }
-  return @(([string]$v -split '[,\s]+' | Where-Object { $_ -ne '' }))
+  return @(([string]$v -split '[,\s\x00]+' | Where-Object { $_ -ne '' }))
 }
 
 function ConvertTo-DnsClientJson([object]$Client, [int]$IfIndex, [string]$Guid) {
@@ -201,15 +201,21 @@ $alias = %s
 
 // buildDNSClientApplyScript renders the idempotent write: resolve, read the
 // current static lists, merge unmanaged families from observed state, write
-// server addresses (Set-DnsClientServerAddress, -ResetServerAddresses when
-// the merged list is empty), write suffix/flags (Set-DnsClient) only for the
-// managed attributes, then read back.
+// server addresses one family at a time (Set-DnsClientServerAddress per
+// managed family, -ResetServerAddresses when the merged result is empty),
+// write suffix/flags (Set-DnsClient) only for the managed attributes, then
+// read back.
 //
-// Because Set-DnsClientServerAddress replaces the server list across
-// families, unmanaged families keep their observed static addresses via a
-// cross-family read-modify-write. Resetting one family while keeping the
-// other resets all addresses first and then re-adds the preserved family,
-// so the reset family cannot linger when only the other family is written.
+// Because Set-DnsClientServerAddress with a mixed v4+v6 list makes Windows
+// store each family's NameServer REG_SZ NUL-padded to the full merged-string
+// length (F01), each managed family is written with its own
+// Set-DnsClientServerAddress call carrying only that family's addresses (or
+// -ResetServerAddresses via the full-reset path when the merged result is
+// empty). Unmanaged families keep their observed static addresses via a
+// cross-family read-modify-write: on hosts where a single-family Set
+// preserves the other family they are simply left untouched, and after any
+// full reset the preserved family is re-added, so the reset family cannot
+// linger when only the other family is written.
 func buildDNSClientApplyScript(alias string, s DNSClientSettings) string {
 	return psDNSClientHeader + fmt.Sprintf(`
 $alias = %s
@@ -237,22 +243,38 @@ $use = %s
     }
   }
   if ($wantV4Set -or $wantV6Set) {
-    $merged = @()
-    if ($wantV4Set) { $merged += @($wantV4) } else { $merged += @($curV4) }
-    if ($wantV6Set) { $merged += @($wantV6) } else { $merged += @($curV6) }
+    $finalV4 = @()
+    $finalV6 = @()
+    if ($wantV4Set) { $finalV4 = @($wantV4) } else { $finalV4 = @($curV4) }
+    if ($wantV6Set) { $finalV6 = @($wantV6) } else { $finalV6 = @($curV6) }
+    $mergedCount = $finalV4.Count + $finalV6.Count
     $resetV4 = ($wantV4Set -and $wantV4.Count -eq 0)
     $resetV6 = ($wantV6Set -and $wantV6.Count -eq 0)
-    $singleFamilyReset = ((($resetV4 -and -not $resetV6) -or ($resetV6 -and -not $resetV4)) -and ($merged.Count -gt 0))
+    $singleFamilyReset = ((($resetV4 -and -not $resetV6) -or ($resetV6 -and -not $resetV4)) -and ($mergedCount -gt 0))
     try {
-      if ($merged.Count -eq 0) {
+      if ($mergedCount -eq 0) {
         $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
-      } else {
-        if ($singleFamilyReset) {
-          # Single-family reset: reset all addresses first, then re-add the
-          # preserved family, so the reset family cannot linger.
-          $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
+      } elseif ($singleFamilyReset) {
+        # Single-family reset: reset all addresses first, then re-add the
+        # preserved family (or families) one family at a time, so the
+        # reset family cannot linger. Never a mixed v4+v6 call (F01).
+        $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
+        if ($finalV4.Count -gt 0) {
+          $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $finalV4 -ErrorAction Stop
         }
-        $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $merged -ErrorAction Stop
+        if ($finalV6.Count -gt 0) {
+          $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $finalV6 -ErrorAction Stop
+        }
+      } else {
+        # One family at a time: a mixed v4+v6 Set makes Windows NUL-pad
+        # each family's NameServer REG_SZ (F01). Unmanaged families are
+        # left untouched (a single-family Set preserves the other family).
+        if ($wantV4Set -and $wantV4.Count -gt 0) {
+          $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($wantV4) -ErrorAction Stop
+        }
+        if ($wantV6Set -and $wantV6.Count -gt 0) {
+          $null = Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($wantV6) -ErrorAction Stop
+        }
       }
     } catch {
       Emit-Err (Classify-DnsClient $_) ([string]$_.Exception.Message) @{ interface_alias = [string]$alias; step = 'set_server_addresses' }
@@ -607,13 +629,16 @@ func parseDNSClientState(raw json.RawMessage, host string) (*DNSClientState, err
 }
 
 // canonicaliseAll canonicalises each address via netip (order preserved,
-// empty normalised to an empty non-nil slice). An unparsable host value is
-// a typed unknown error: the host returned something the client cannot
-// represent.
+// empty normalised to an empty non-nil slice). A host value that cannot
+// parse or lands in the wrong family fails the operation with a typed
+// unknown error instead of being silently dropped. NUL padding left by a
+// mixed-family writer (REG_SZ NameServer padded to the merged-string
+// length) is stripped before parsing so a padded value still parses.
 func canonicaliseAll(in []string, wantV6 bool, host string) ([]string, error) {
 	out := make([]string, 0, len(in))
 	for _, raw := range in {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		cleaned := strings.TrimSpace(strings.ReplaceAll(raw, "\x00", ""))
+		addr, err := netip.ParseAddr(cleaned)
 		if err != nil {
 			return nil, NewDNSClientError(DNSClientErrorUnknown,
 				fmt.Sprintf("host returned an unparsable DNS server address %q", raw), nil,

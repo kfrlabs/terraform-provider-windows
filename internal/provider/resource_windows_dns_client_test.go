@@ -14,7 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -280,84 +280,118 @@ func TestDNSClientServerAddressesValidator(t *testing.T) {
 		t.Error("IPv4 address in the IPv6 list must fail validation")
 	}
 	resp2 := &validator.ListResponse{}
-	vals2, _ := types.ListValueFrom(ctx, types.StringType, []string{"2001:DB8::53"})
+	vals2, _ := types.ListValueFrom(ctx, types.StringType, []string{"2001:db8::53"})
 	v6.ValidateList(ctx, validator.ListRequest{Path: path.Root("ipv6_server_addresses"), ConfigValue: vals2}, resp2)
 	if resp2.Diagnostics.HasError() {
 		t.Errorf("canonical IPv6 must pass: %v", resp2.Diagnostics)
 	}
+	// Upper-case spelling is valid IP but not canonical: plan-time rejection.
+	resp3 := &validator.ListResponse{}
+	vals3, _ := types.ListValueFrom(ctx, types.StringType, []string{"2001:DB8::53"})
+	v6.ValidateList(ctx, validator.ListRequest{Path: path.Root("ipv6_server_addresses"), ConfigValue: vals3}, resp3)
+	if !resp3.Diagnostics.HasError() {
+		t.Error("upper-case IPv6 must fail validation (non-canonical form)")
+	}
 }
 
-func TestDNSClientServerAddressesNormalizeModifier(t *testing.T) {
+func TestDNSClientServerAddressesValidator_RequiresCanonicalForm(t *testing.T) {
 	ctx := context.Background()
-	// Upper-case IPv6 with padding whitespace plans as the canonical form
-	// the state carries, so no perpetual diff is proposed.
-	v6 := dnsClientServerAddressesNormalizeModifier{wantV6: true}
-	plan, d := types.ListValueFrom(ctx, types.StringType, []string{"2001:DB8::53", " 2001:db8::1 "})
-	if d.HasError() {
-		t.Fatalf("ListValueFrom: %v", d)
+	newReq := func(p path.Path, vals []string) validator.ListRequest {
+		v, d := types.ListValueFrom(ctx, types.StringType, vals)
+		if d.HasError() {
+			t.Fatalf("ListValueFrom: %v", d)
+		}
+		return validator.ListRequest{Path: p, ConfigValue: v}
 	}
-	resp := &planmodifier.ListResponse{}
-	v6.PlanModifyList(ctx, planmodifier.ListRequest{
-		Path:      path.Root("ipv6_server_addresses"),
-		PlanValue: plan,
-	}, resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	// Non-canonical spellings (whitespace, IPv4-mapped, upper-case) must be
+	// rejected at plan time with a got/want diagnostic naming the canonical
+	// form — never silently rewritten (F02: plan-side rewrite is rejected by
+	// Terraform core as "Provider produced invalid plan").
+	v4 := dnsClientServerAddressesValidator{wantV6: false}
+	for _, tc := range []struct {
+		name string
+		vals []string
+		want string
+	}{
+		{"whitespace", []string{" 192.0.2.53 "}, `"192.0.2.53"`},
+		{"mapped", []string{"::ffff:192.0.2.53"}, `"192.0.2.53"`},
+	} {
+		t.Run("v4/"+tc.name, func(t *testing.T) {
+			resp := &validator.ListResponse{}
+			v4.ValidateList(ctx, newReq(path.Root("ipv4_server_addresses"), tc.vals), resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("non-canonical %v must fail validation", tc.vals)
+			}
+			detail := resp.Diagnostics.Errors()[0].Detail()
+			if !strings.Contains(detail, "canonical form") || !strings.Contains(detail, "got ") || !strings.Contains(detail, "want ") || !strings.Contains(detail, tc.want) {
+				t.Errorf("diagnostic must name the canonical form (got/want %s), got: %s", tc.want, detail)
+			}
+		})
 	}
-	var got []string
-	resp.Diagnostics.Append(resp.PlanValue.ElementsAs(ctx, &got, false)...)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	v6 := dnsClientServerAddressesValidator{wantV6: true}
+	for _, tc := range []struct {
+		name string
+		vals []string
+		want string
+	}{
+		{"uppercase", []string{"2001:DB8::77"}, `"2001:db8::77"`},
+		{"whitespace", []string{" 2001:db8::77 "}, `"2001:db8::77"`},
+	} {
+		t.Run("v6/"+tc.name, func(t *testing.T) {
+			resp := &validator.ListResponse{}
+			v6.ValidateList(ctx, newReq(path.Root("ipv6_server_addresses"), tc.vals), resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("non-canonical %v must fail validation", tc.vals)
+			}
+			detail := resp.Diagnostics.Errors()[0].Detail()
+			if !strings.Contains(detail, "canonical form") || !strings.Contains(detail, "got ") || !strings.Contains(detail, "want ") || !strings.Contains(detail, tc.want) {
+				t.Errorf("diagnostic must name the canonical form (got/want %s), got: %s", tc.want, detail)
+			}
+		})
 	}
-	if len(got) != 2 || got[0] != "2001:db8::53" || got[1] != "2001:db8::1" {
-		t.Errorf("IPv6 not canonicalised at plan time: %v", got)
+	// Already-canonical values stay accepted, including the cycle 1 and
+	// regress-F01 baselines.
+	for _, tc := range []struct {
+		name string
+		v    dnsClientServerAddressesValidator
+		p    path.Path
+		vals []string
+	}{
+		{"v4 cycle1", v4, path.Root("ipv4_server_addresses"), []string{"192.0.2.53", "198.51.100.53"}},
+		{"v4 regress-F01", v4, path.Root("ipv4_server_addresses"), []string{"192.0.2.11", "198.51.100.11"}},
+		{"v4 repro canonical", v4, path.Root("ipv4_server_addresses"), []string{"192.0.2.77", "192.0.2.78"}},
+		{"v6 regress-F01", v6, path.Root("ipv6_server_addresses"), []string{"2001:db8::54"}},
+		{"v6 repro canonical", v6, path.Root("ipv6_server_addresses"), []string{"2001:db8::77"}},
+		{"v6 loopback", v6, path.Root("ipv6_server_addresses"), []string{"::1"}},
+	} {
+		t.Run("canonical/"+tc.name, func(t *testing.T) {
+			resp := &validator.ListResponse{}
+			tc.v.ValidateList(ctx, newReq(tc.p, tc.vals), resp)
+			if resp.Diagnostics.HasError() {
+				t.Errorf("canonical %v must pass: %v", tc.vals, resp.Diagnostics)
+			}
+		})
 	}
+}
 
-	// IPv4-mapped IPv6 unmaps to the IPv4 form.
-	v4 := dnsClientServerAddressesNormalizeModifier{wantV6: false}
-	plan, d = types.ListValueFrom(ctx, types.StringType, []string{"::ffff:192.0.2.53"})
-	if d.HasError() {
-		t.Fatalf("ListValueFrom: %v", d)
-	}
-	resp = &planmodifier.ListResponse{}
-	v4.PlanModifyList(ctx, planmodifier.ListRequest{
-		Path:      path.Root("ipv4_server_addresses"),
-		PlanValue: plan,
-	}, resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
-	}
-	got = nil
-	resp.Diagnostics.Append(resp.PlanValue.ElementsAs(ctx, &got, false)...)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
-	}
-	if len(got) != 1 || got[0] != "192.0.2.53" {
-		t.Errorf("IPv4-mapped address not unmapped at plan time: %v", got)
-	}
-
-	// Null and unknown plans pass through untouched.
-	resp = &planmodifier.ListResponse{}
-	v4.PlanModifyList(ctx, planmodifier.ListRequest{
-		Path:      path.Root("ipv4_server_addresses"),
-		PlanValue: types.ListNull(types.StringType),
-	}, resp)
-	if resp.Diagnostics.HasError() {
-		t.Errorf("null plan must pass through without diags: %v", resp.Diagnostics)
-	}
-
-	// Invalid input is left for the attribute validator to report.
-	bad, d := types.ListValueFrom(ctx, types.StringType, []string{"nope"})
-	if d.HasError() {
-		t.Fatalf("ListValueFrom: %v", d)
-	}
-	resp = &planmodifier.ListResponse{}
-	v4.PlanModifyList(ctx, planmodifier.ListRequest{
-		Path:      path.Root("ipv4_server_addresses"),
-		PlanValue: bad,
-	}, resp)
-	if resp.Diagnostics.HasError() {
-		t.Errorf("invalid input must not error in the modifier: %v", resp.Diagnostics)
+func TestDNSClientSchema_ServerAddressesHaveNoPlanModifiers(t *testing.T) {
+	// F02: a plan modifier rewriting a known config value is rejected by
+	// Terraform core ("Provider produced invalid plan"). The server address
+	// lists must carry no plan modifiers; canonical form is enforced by the
+	// attribute validator instead.
+	s := windowsDNSClientSchemaDefinition(context.Background())
+	for _, name := range []string{"ipv4_server_addresses", "ipv6_server_addresses"} {
+		a, ok := s.Attributes[name]
+		if !ok {
+			t.Fatalf("schema missing attribute %q", name)
+		}
+		listAttr, ok := a.(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("attribute %q is not a ListAttribute", name)
+		}
+		if len(listAttr.PlanModifiers) != 0 {
+			t.Errorf("attribute %q must have no plan modifiers, got %d", name, len(listAttr.PlanModifiers))
+		}
 	}
 }
 
