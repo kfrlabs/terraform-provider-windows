@@ -286,10 +286,18 @@ func (v netRouteAliasValidator) ValidateString(_ context.Context, req validator.
 // netRoutePrefixValidator validates the destination prefix at plan time:
 // parseable CIDR, canonical masked form (host bits set names the canonical
 // form).
+//
+// The value must already be spelled in canonical form (netip masked string:
+// no surrounding whitespace, lower-case, compressed IPv6). Create/Update
+// store the canonical form in state, so accepting a non-canonical spelling
+// at plan time would end in "inconsistent result after apply". Non-canonical
+// spellings are therefore rejected at plan time with a diagnostic naming the
+// expected form. No planmodifier rewrites the planned value (rejected as an
+// invalid plan on Terraform core v1.16.5).
 type netRoutePrefixValidator struct{}
 
 func (v netRoutePrefixValidator) Description(_ context.Context) string {
-	return "Destination prefix must be a canonical masked CIDR prefix."
+	return "Destination prefix must be a canonical masked CIDR prefix, spelled in canonical form."
 }
 
 func (v netRoutePrefixValidator) MarkdownDescription(ctx context.Context) string {
@@ -316,6 +324,15 @@ func (v netRoutePrefixValidator) ValidateString(_ context.Context, req validator
 			"Destination prefix has host bits set",
 			fmt.Sprintf("destination_prefix %q is not in canonical masked form; use %q.", raw, p.Masked().String()),
 		)
+		return
+	}
+	canonical := p.Masked().String()
+	if raw != canonical {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid destination prefix",
+			fmt.Sprintf("destination_prefix must be in canonical form; got %q, want %q.", raw, canonical),
+		)
 	}
 }
 
@@ -323,10 +340,18 @@ func (v netRoutePrefixValidator) ValidateString(_ context.Context, req validator
 // via netip, no zone IDs; unspecified (on-link) is allowed here, multicast,
 // loopback and IPv4 broadcast are rejected. Family agreement with the
 // prefix is checked by netRouteConfigValidator.
+//
+// The value must already be spelled in canonical form (netip: no surrounding
+// whitespace, lower-case, compressed IPv6, IPv4-mapped IPv6 unmapped).
+// Create/Update store the canonical form in state, so accepting a
+// non-canonical spelling at plan time would end in "inconsistent result
+// after apply". Non-canonical spellings are therefore rejected at plan time
+// with a diagnostic naming the expected form. No planmodifier rewrites the
+// planned value (rejected as an invalid plan on Terraform core v1.16.5).
 type netRouteNextHopValidator struct{}
 
 func (v netRouteNextHopValidator) Description(_ context.Context) string {
-	return "Next hop must be a valid unicast address without a zone ID, or the unspecified address for on-link routes."
+	return "Next hop must be a valid unicast address without a zone ID, spelled in canonical form, or the unspecified address for on-link routes."
 }
 
 func (v netRouteNextHopValidator) MarkdownDescription(ctx context.Context) string {
@@ -356,6 +381,15 @@ func (v netRouteNextHopValidator) ValidateString(_ context.Context, req validato
 		return
 	}
 	addr = addr.Unmap()
+	canonical := addr.String()
+	if raw != canonical {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid next hop",
+			fmt.Sprintf("next_hop must be in canonical form; got %q, want %q.", raw, canonical),
+		)
+		return
+	}
 	switch {
 	case addr.IsUnspecified():
 		// On-link spelling: allowed.
@@ -741,18 +775,51 @@ func (r *windowsNetRouteResource) ImportState(ctx context.Context, req resource.
 			fmt.Sprintf("Import ID must have the form <interface_alias>|<destination_prefix>|<next_hop>; got %q.", req.ID))
 		return
 	}
-	prefix, perr := canonicalNetRoutePrefix(rawPrefix)
+	parsedPrefix, perr := netip.ParsePrefix(strings.TrimSpace(rawPrefix))
 	if perr != nil {
 		resp.Diagnostics.AddError("Invalid import ID",
 			fmt.Sprintf("Import ID prefix part must be a valid CIDR prefix; got %q.", rawPrefix))
 		return
 	}
-	nextHop, nerr := canonicalNetRouteNextHop(rawNextHop)
-	if nerr != nil {
+	// Reject host bits and any other non-canonical spelling instead of
+	// silently normalising via Masked(): the plan validator rejects them, so
+	// an import must fail with Invalid import ID rather than surfacing a
+	// misleading "Persistent route not found".
+	canonicalPrefix := parsedPrefix.Masked().String()
+	if parsedPrefix.Masked() != parsedPrefix {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID prefix part %q has host bits set; use canonical form %q.", rawPrefix, canonicalPrefix))
+		return
+	}
+	if rawPrefix != canonicalPrefix {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID prefix part must be in canonical form; got %q, want %q.", rawPrefix, canonicalPrefix))
+		return
+	}
+	prefix := canonicalPrefix
+	parsedAddr, aerr := netip.ParseAddr(strings.TrimSpace(rawNextHop))
+	if aerr != nil {
 		resp.Diagnostics.AddError("Invalid import ID",
 			fmt.Sprintf("Import ID next hop part must be a valid IPv4 or IPv6 address; got %q.", rawNextHop))
 		return
 	}
+	// The zone check must run before any canonicalisation helper: helpers
+	// such as canonicalNetRouteNextHop already reject zoned addresses, which
+	// would otherwise make the zone-specific diagnostic below unreachable.
+	if zone := parsedAddr.Zone(); zone != "" {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID next hop part must not carry a zone ID (%q); got %q.", zone, rawNextHop))
+		return
+	}
+	// Reject any other non-canonical spelling instead of
+	// silently normalising via Unmap(): symmetric with the plan-time
+	// canonical-form rejection.
+	if canonical := parsedAddr.Unmap().String(); rawNextHop != canonical {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("Import ID next hop part must be in canonical form; got %q, want %q.", rawNextHop, canonical))
+		return
+	}
+	nextHop := parsedAddr.Unmap().String()
 
 	tflog.Debug(ctx, "Importing Windows persistent route", map[string]any{
 		"interface_alias": alias,

@@ -350,6 +350,23 @@ func TestNetRoutePrefixValidator(t *testing.T) {
 	if !d.HasError() || !strings.Contains(strings.Join(nrDiagSummaries(d), "\n"), "2001:db8::/32") {
 		t.Errorf("ipv6 host-bits error must name 2001:db8::/32, got:\n%s", strings.Join(nrDiagSummaries(d), "\n"))
 	}
+	// Non-canonical spellings are rejected at plan time with a diagnostic
+	// naming the expected form (F01: accepting them then canonicalising in
+	// Create/Update ends in "inconsistent result after apply").
+	for raw, want := range map[string]string{
+		"  198.51.100.0/24  ": "198.51.100.0/24",
+		"2001:DB8::/32":       "2001:db8::/32",
+	} {
+		d := run(raw)
+		if !d.HasError() {
+			t.Errorf("non-canonical prefix %q must fail", raw)
+			continue
+		}
+		joined := strings.Join(nrDiagSummaries(d), "\n")
+		if !strings.Contains(joined, "canonical form") || !strings.Contains(joined, `"`+want+`"`) {
+			t.Errorf("non-canonical prefix %q diagnostic must name canonical form %q, got:\n%s", raw, want, joined)
+		}
+	}
 }
 
 func TestNetRouteNextHopValidator(t *testing.T) {
@@ -364,7 +381,7 @@ func TestNetRouteNextHopValidator(t *testing.T) {
 		return resp.Diagnostics
 	}
 	// Unspecified (on-link) spellings are allowed.
-	for _, good := range []string{"192.0.2.1", "0.0.0.0", "::", "fe80::1", "::ffff:192.0.2.1"} {
+	for _, good := range []string{"192.0.2.1", "0.0.0.0", "::", "fe80::1"} {
 		if d := run(good); d.HasError() {
 			t.Errorf("next hop %q must pass, got %v", good, nrDiagSummaries(d))
 		}
@@ -372,6 +389,25 @@ func TestNetRouteNextHopValidator(t *testing.T) {
 	for _, bad := range []string{"999.1.1.1", "224.0.0.1", "ff02::1", "127.0.0.1", "::1", "255.255.255.255", "fe80::1%12", "not-an-ip"} {
 		if d := run(bad); !d.HasError() {
 			t.Errorf("next hop %q must fail", bad)
+		}
+	}
+	// Non-canonical spellings are rejected at plan time with a diagnostic
+	// naming the expected form (F01: accepting them then canonicalising in
+	// Create/Update ends in "inconsistent result after apply").
+	for raw, want := range map[string]string{
+		"  192.0.2.1  ":    "192.0.2.1",
+		"FE80::1":          "fe80::1",
+		"::ffff:192.0.2.1": "192.0.2.1",
+		"::FFFF:192.0.2.1": "192.0.2.1",
+	} {
+		d := run(raw)
+		if !d.HasError() {
+			t.Errorf("non-canonical next hop %q must fail", raw)
+			continue
+		}
+		joined := strings.Join(nrDiagSummaries(d), "\n")
+		if !strings.Contains(joined, "canonical form") || !strings.Contains(joined, `"`+want+`"`) {
+			t.Errorf("non-canonical next hop %q diagnostic must name canonical form %q, got:\n%s", raw, want, joined)
 		}
 	}
 }
@@ -487,6 +523,9 @@ func TestWindowsNetRouteResource_Create_HappyPath(t *testing.T) {
 }
 
 func TestWindowsNetRouteResource_Create_Canonicalises(t *testing.T) {
+	// Defense-in-depth outside the plan: plan-time validators now reject
+	// non-canonical spellings, so Create canonicalisation is unreachable via
+	// the plan and only guards direct client use.
 	out := okNetRouteInfo()
 	out.DestinationPrefix = "2001:db8::/32"
 	out.NextHop = "fe80::1"
@@ -734,11 +773,30 @@ func TestWindowsNetRouteResource_ImportState_Refusals(t *testing.T) {
 	}
 
 	// Bad IDs refused.
-	for _, bad := range []string{"no-separator", "a|b", "Ethernet 2|nope|192.0.2.1", "Ethernet 2|198.51.100.0/24|nope"} {
+	for _, tc := range []struct {
+		id    string
+		wants []string
+	}{
+		{id: "no-separator", wants: []string{"Invalid import ID"}},
+		{id: "a|b", wants: []string{"Invalid import ID"}},
+		{id: "Ethernet 2|nope|192.0.2.1", wants: []string{"Invalid import ID"}},
+		{id: "Ethernet 2|198.51.100.0/24|nope", wants: []string{"Invalid import ID"}},
+		{id: "Ethernet 2|198.51.100.7/24|192.0.2.1", wants: []string{"Invalid import ID", "198.51.100.0/24"}},
+		{id: "Ethernet 2|2001:DB8::/32|fe80::1", wants: []string{"Invalid import ID", "2001:db8::/32"}},
+		{id: "Ethernet 2|198.51.100.0/24|::ffff:192.0.2.1", wants: []string{"Invalid import ID", "192.0.2.1"}},
+		{id: "Ethernet 2|2001:db8::/32|fe80::1%eth0", wants: []string{"Invalid import ID", "zone", "eth0"}},
+	} {
 		resp3 := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsNetRouteSchemaDefinition(context.Background())}}
-		r2.ImportState(context.Background(), resource.ImportStateRequest{ID: bad}, resp3)
+		r2.ImportState(context.Background(), resource.ImportStateRequest{ID: tc.id}, resp3)
 		if !resp3.Diagnostics.HasError() {
-			t.Errorf("import ID %q must fail", bad)
+			t.Errorf("import ID %q must fail", tc.id)
+			continue
+		}
+		joined := strings.Join(nrDiagSummaries(resp3.Diagnostics), "\n")
+		for _, want := range tc.wants {
+			if !strings.Contains(joined, want) {
+				t.Errorf("import ID %q diagnostic must contain %q, got:\n%s", tc.id, want, joined)
+			}
 		}
 	}
 }
