@@ -554,6 +554,60 @@ func TestLocalGroupUpdate_DescriptionOnly(t *testing.T) {
 	}
 }
 
+func TestLocalGroupUpdate_EmptyDescription_ClearsViaAdsi_F01(t *testing.T) {
+	// F01: Set-LocalGroup rejects '' at parameter binding time, so an empty
+	// desired description must never reach Set-LocalGroup -Description. It
+	// is cleared via ADSI instead, then the refreshed state is returned.
+	var script string
+	restore := stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		script = s
+		return lgOK(t, fakeGroupData("AppAdmins", "", "S-1-5-21-111-222-333-1001")), "", nil
+	})
+	defer restore()
+
+	lc := NewLocalGroupClient(newLGTestClient(t))
+	gs, err := lc.Update(context.Background(), "S-1-5-21-111-222-333-1001",
+		GroupInput{Name: "AppAdmins", Description: ""})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gs.Description != "" {
+		t.Errorf("Description = %q, want empty (cleared)", gs.Description)
+	}
+	if strings.Contains(script, "Set-LocalGroup -SID") {
+		t.Errorf("update with empty description must not emit Set-LocalGroup:\n%s", script)
+	}
+	if !strings.Contains(script, "[ADSI]") || !strings.Contains(script, "SetInfo()") {
+		t.Errorf("update with empty description must clear via ADSI:\n%s", script)
+	}
+}
+
+func TestLocalGroupUpdate_NonEmptyDescription_UsesSetLocalGroup(t *testing.T) {
+	// Non-empty descriptions keep going through Set-LocalGroup verbatim.
+	var script string
+	restore := stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		script = s
+		return lgOK(t, fakeGroupData("AppAdmins", "Some desc", "S-1-5-21-111-222-333-1001")), "", nil
+	})
+	defer restore()
+
+	lc := NewLocalGroupClient(newLGTestClient(t))
+	gs, err := lc.Update(context.Background(), "S-1-5-21-111-222-333-1001",
+		GroupInput{Name: "AppAdmins", Description: "Some desc"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gs.Description != "Some desc" {
+		t.Errorf("Description = %q, want 'Some desc'", gs.Description)
+	}
+	if !strings.Contains(script, "Set-LocalGroup -SID 'S-1-5-21-111-222-333-1001' -Description 'Some desc'") {
+		t.Errorf("update must pass the description verbatim via psQuote:\n%s", script)
+	}
+	if strings.Contains(script, "[ADSI]") {
+		t.Errorf("update with non-empty description must not touch ADSI:\n%s", script)
+	}
+}
+
 func TestLocalGroupUpdate_NameConflict_EC5(t *testing.T) {
 	// EC-5: new name already taken by another group.
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
