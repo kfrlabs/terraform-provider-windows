@@ -518,15 +518,85 @@ func TestSmbShareCreate_NormalisesTrailingBackslash(t *testing.T) {
 }
 
 func TestSmbShareCreate_AlreadyExists(t *testing.T) {
+	calls := 0
 	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
 		return smbErr(t, "already_exists", "SMB share Finance already exists"), "", nil
 	})
 	defer restore()
 
 	s := NewSmbShareClient(newSmbTestClient(t))
-	_, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	st, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
 	if !IsSmbShareError(err, SmbShareErrorAlreadyExists) {
 		t.Errorf("expected already_exists, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("already_exists pre-flight must not persist partial state, got %+v", st)
+	}
+	if calls != 1 {
+		t.Errorf("already_exists pre-flight must not trigger a follow-up Read, got %d host calls", calls)
+	}
+}
+
+// TestSmbShareCreate_PartialFailureReturnsState pins F09: when the grant
+// phase fails after New-SmbShare succeeded, Create must return (st, err) so
+// the provider ADR-0012 branch persists the half-created share (tainted)
+// instead of dropping it.
+func TestSmbShareCreate_PartialFailureReturnsState(t *testing.T) {
+	calls := 0
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
+		if calls == 1 {
+			return smbErr(t, "principal_not_found", "unknown trustee cannot resolve identity"), "", nil
+		}
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			ReadAccess:   []string{"NOSUCHUSER"},
+			ManageAccess: true,
+		},
+	})
+	if !IsSmbShareError(err, SmbShareErrorPrincipalNotFound) {
+		t.Fatalf("expected principal_not_found, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unknown trustee") {
+		t.Errorf("original error message must be preserved, got %q", err.Error())
+	}
+	if st == nil {
+		t.Fatalf("expected partial state alongside the error, got nil")
+	}
+	if st.Name != "Finance" || st.Path != `D:\Shares\Finance` {
+		t.Errorf("unexpected partial state: %+v", st)
+	}
+	if calls != 2 {
+		t.Errorf("expected create + follow-up Read, got %d host calls", calls)
+	}
+}
+
+// TestSmbShareCreate_FailureWithoutShareReturnsNil: when the follow-up Read
+// finds no share (failure before New-SmbShare), Create stays (nil, err).
+func TestSmbShareCreate_FailureWithoutShareReturnsNil(t *testing.T) {
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		if strings.Contains(script, "Get-SmbShareData") && !strings.Contains(script, "New-SmbShare") {
+			return smbOK(t, map[string]any{"found": false}), "", nil
+		}
+		return smbErr(t, "path_not_found", "share path does not exist"), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	if !IsSmbShareError(err, SmbShareErrorPathNotFound) {
+		t.Fatalf("expected path_not_found, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("no share on host must stay (nil, err), got %+v", st)
 	}
 }
 
@@ -649,6 +719,34 @@ func TestSmbShareUpdate_NotFound(t *testing.T) {
 	_, err := s.Update(context.Background(), SmbShareUpdateInput{Name: "Finance"})
 	if !IsSmbShareError(err, SmbShareErrorNotFound) {
 		t.Errorf("expected not_found, got %v", err)
+	}
+}
+
+// TestSmbShareUpdate_PartialFailureReturnsState pins the Update half of F09:
+// when Set/Sync fails after part of the change was applied, Update must
+// return (st, err) so the provider ADR-0012 branch persists the partial
+// state; a missing share stays (nil, err).
+func TestSmbShareUpdate_PartialFailureReturnsState(t *testing.T) {
+	calls := 0
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
+		if calls == 1 {
+			return smbErr(t, "principal_not_found", "unknown trustee cannot resolve identity"), "", nil
+		}
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Update(context.Background(), SmbShareUpdateInput{Name: "Finance"})
+	if !IsSmbShareError(err, SmbShareErrorPrincipalNotFound) {
+		t.Fatalf("expected principal_not_found, got %v", err)
+	}
+	if st == nil || st.Name != "Finance" {
+		t.Fatalf("expected partial state alongside the error, got %+v", st)
+	}
+	if calls != 2 {
+		t.Errorf("expected update + follow-up Read, got %d host calls", calls)
 	}
 }
 

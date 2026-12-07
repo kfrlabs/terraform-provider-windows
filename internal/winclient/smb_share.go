@@ -439,6 +439,13 @@ func buildSmbShareScript(body, name, path string, s SmbShareSettings) string {
 // Idempotency is explicit rather than adoptive: a pre-existing share is
 // rejected with SmbShareErrorAlreadyExists carrying an import hint, unlike
 // windows_directory which adopts a pre-existing directory.
+//
+// Partial failure (ADR-0012): when the envelope reports an error after
+// New-SmbShare succeeded (e.g. principal_not_found from Sync-SmbShareAccess),
+// the half-created share is re-read and returned alongside the error so the
+// provider layer can persist it (tainted) instead of dropping it. The
+// already_exists pre-flight returns (nil, err): the share predates this call
+// and carries the import flow, not a tainted state.
 func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*SmbShareInfo, error) {
 	if err := ValidateSmbShareName(input.Name); err != nil {
 		return nil, err
@@ -454,7 +461,7 @@ func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*
 	script := buildSmbShareScript(psSmbShareCreateBody, input.Name, input.Path, input.SmbShareSettings)
 	resp, runErr := s.runSmbShareEnvelope(ctx, "create", input.Name, script)
 	if runErr != nil {
-		return nil, runErr
+		return s.smbSharePartialState(ctx, input.Name, runErr)
 	}
 	st, perr := parseSmbSharePayload(resp.Data, input.Name)
 	if perr != nil {
@@ -486,6 +493,11 @@ func (s *SmbShareClientImpl) Read(ctx context.Context, name string) (*SmbShareIn
 // Applies the mutable share properties with Set-SmbShare -Force and
 // converges the access list when it is managed. Returns
 // SmbShareErrorNotFound when the share does not exist.
+//
+// Partial failure (ADR-0012): same re-read contract as Create — when the
+// envelope reports an error after part of the change was applied, the
+// observed share is returned alongside the error so the provider layer can
+// persist it. A missing share (nil Read) stays (nil, err).
 func (s *SmbShareClientImpl) Update(ctx context.Context, input SmbShareUpdateInput) (*SmbShareInfo, error) {
 	if err := ValidateSmbShareName(input.Name); err != nil {
 		return nil, err
@@ -496,7 +508,7 @@ func (s *SmbShareClientImpl) Update(ctx context.Context, input SmbShareUpdateInp
 	script := buildSmbShareScript(psSmbShareUpdateBody, input.Name, "", input.SmbShareSettings)
 	resp, runErr := s.runSmbShareEnvelope(ctx, "update", input.Name, script)
 	if runErr != nil {
-		return nil, runErr
+		return s.smbSharePartialState(ctx, input.Name, runErr)
 	}
 	st, perr := parseSmbSharePayload(resp.Data, input.Name)
 	if perr != nil {
@@ -518,6 +530,24 @@ func (s *SmbShareClientImpl) Delete(ctx context.Context, name string) error {
 	script := strings.NewReplacer("@@NAME@@", psQuote(name)).Replace(psSmbShareDeleteBody)
 	_, err := s.runSmbShareEnvelope(ctx, "delete", name, script)
 	return err
+}
+
+// smbSharePartialState re-reads the share after a failed Create/Update and
+// returns (st, runErr) when the share exists, so the provider ADR-0012
+// branch can persist the partial state (tainted). It returns (nil, runErr)
+// when there is nothing to persist: the already_exists pre-flight (the share
+// predates this call and carries the import flow), a missing share, or a
+// failed follow-up Read. runErr is always preserved untouched (kind, message,
+// hints); a Read failure never masks it.
+func (s *SmbShareClientImpl) smbSharePartialState(ctx context.Context, name string, runErr error) (*SmbShareInfo, error) {
+	if IsSmbShareError(runErr, SmbShareErrorAlreadyExists) {
+		return nil, runErr
+	}
+	st, readErr := s.Read(ctx, name)
+	if readErr != nil || st == nil {
+		return nil, runErr
+	}
+	return st, runErr
 }
 
 // parseSmbSharePayload converts the JSON data blob into a *SmbShareInfo.
