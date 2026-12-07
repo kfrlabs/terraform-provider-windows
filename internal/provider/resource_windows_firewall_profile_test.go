@@ -467,7 +467,6 @@ func TestFirewallProfileLogPathValidator(t *testing.T) {
 	v := firewallProfileLogPathValidator{}
 	valid := []string{
 		`C:\Logs\pfirewall.log`,
-		`D:/Logs/pfirewall.log`,
 		`\\server\share\pfirewall.log`,
 		`%systemroot%\system32\LogFiles\Firewall\pfirewall.log`,
 		`%SystemRoot%\system32\LogFiles\Firewall\pfirewall.log`,
@@ -488,6 +487,15 @@ func TestFirewallProfileLogPathValidator(t *testing.T) {
 		`/var/log/fw.log`,
 		`%windir%\a.log`,
 		``,
+		// F02: Set-NetFirewallProfile requires backslashes — any forward
+		// slash is rejected at plan time, whatever the prefix.
+		`D:/Logs/pfirewall.log`,
+		`C:/Logs/pfirewall.log`,
+		`C://Logs/pfirewall.log`,
+		`C:\Logs/pfirewall.log`,
+		`%systemroot%/system32/LogFiles/Firewall/pfirewall.log`,
+		`%SYSTEMROOT%/a.log`,
+		`\\server/share/pfirewall.log`,
 	}
 	for _, p := range invalid {
 		resp := &validator.StringResponse{}
@@ -742,6 +750,182 @@ func TestFirewallProfileStateToModel_TriStates(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Errorf("declared aliases must reconcile observed drift, got %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F01: canonical alias equivalence projects the declared value verbatim
+// (state-side projection only — no plan-side normalization; the plan always
+// stays == config). The send path dedupes case/whitespace-only duplicates
+// (dedupeFirewallAliases), so when the observed list is canonically
+// equivalent to the declared value the declared spelling is kept: every
+// planned element then correlates with the state and Terraform core no
+// longer reports "inconsistent result after apply". Genuine drift (different
+// canonical keys) still surfaces the observed list verbatim.
+// ---------------------------------------------------------------------------
+
+func TestFirewallAliasKeysEqual(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared []string
+		observed []string
+		want     bool
+	}{
+		{"exact", []string{"TEST"}, []string{"TEST"}, true},
+		{"cycle2 variant", []string{"TEST", "test", " TEST "}, []string{"TEST"}, true},
+		{"cycle5 variant", []string{"TEST ", "TeSt", " test"}, []string{"TEST"}, true},
+		{"empty both", []string{}, []string{}, true},
+		{"nil both", nil, nil, true},
+		{"added alias", []string{"Ethernet0"}, []string{"Ethernet0", "Wi-Fi"}, false},
+		{"removed alias", []string{"Ethernet0", "Wi-Fi"}, []string{"Ethernet0"}, false},
+		{"cleared list", []string{"TEST"}, []string{}, false},
+		{"other interface", []string{"TEST"}, []string{"OTHER"}, false},
+		{"different case count", []string{"A", "B"}, []string{"A"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := firewallAliasKeysEqual(tc.declared, tc.observed); got != tc.want {
+				t.Errorf("firewallAliasKeysEqual(%q, %q) = %v, want %v", tc.declared, tc.observed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirewallProfileStateToModel_CanonicalAliasEquivalence(t *testing.T) {
+	ctx := context.Background()
+	// Cycle-2 and cycle-5 repro variants: duplicates differing only by
+	// case/whitespace. The send path collapses them to ["TEST"], so the
+	// observed list is canonically equivalent and the state must keep the
+	// declared spelling verbatim — every planned element correlates.
+	for _, tc := range []struct {
+		name     string
+		declared []string
+	}{
+		{"cycle2", []string{"TEST", "test", " TEST "}},
+		{"cycle5", []string{"TEST ", "TeSt", " test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			declared, d := types.SetValueFrom(ctx, types.StringType, tc.declared)
+			if d.HasError() {
+				t.Fatalf("SetValueFrom: %v", d)
+			}
+			// A Terraform set collapses exact duplicates (as the framework
+			// does for the real plan), so the cycle-5 vector uses distinct
+			// spellings only — still a different Upper(TrimSpace) variant
+			// from cycle 2 (trailing vs leading spaces, different order).
+			st := okFirewallProfileState("Public")
+			st.DisabledInterfaceAliases = []string{"TEST"}
+			m, diags := firewallProfileStateToModel(ctx, declared, st)
+			if diags.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(diags))
+			}
+			if !m.DisabledInterfaceAliases.Equal(declared) {
+				t.Errorf("canonically equivalent aliases must project declared verbatim, got %v want %v",
+					m.DisabledInterfaceAliases, declared)
+			}
+		})
+	}
+}
+
+func TestFirewallProfileStateToModel_AliasDriftSurfaces(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		declared []string
+		observed []string
+	}{
+		{"added alias", []string{"Ethernet0"}, []string{"Ethernet0", "Wi-Fi"}},
+		{"removed alias", []string{"Ethernet0", "Wi-Fi"}, []string{"Ethernet0"}},
+		{"cleared list", []string{"TEST"}, []string{}},
+		{"other interface", []string{"TEST"}, []string{"OTHER"}},
+		{"unmanaged-takeover", []string{}, []string{"Wi-Fi"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			declared, d := types.SetValueFrom(ctx, types.StringType, tc.declared)
+			if d.HasError() {
+				t.Fatalf("SetValueFrom declared: %v", d)
+			}
+			st := okFirewallProfileState("Public")
+			st.DisabledInterfaceAliases = tc.observed
+			m, diags := firewallProfileStateToModel(ctx, declared, st)
+			if diags.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(diags))
+			}
+			want, d := types.SetValueFrom(ctx, types.StringType, tc.observed)
+			if d.HasError() {
+				t.Fatalf("SetValueFrom observed: %v", d)
+			}
+			if !m.DisabledInterfaceAliases.Equal(want) {
+				t.Errorf("genuine drift must surface observed verbatim, got %v want %v",
+					m.DisabledInterfaceAliases, want)
+			}
+		})
+	}
+}
+
+func TestFirewallProfileStateToModel_AliasNullUnknownPassthrough(t *testing.T) {
+	ctx := context.Background()
+	st := okFirewallProfileState("Public")
+	st.DisabledInterfaceAliases = []string{"TEST"}
+	for _, tc := range []struct {
+		name     string
+		declared types.Set
+	}{
+		{"null stays null", types.SetNull(types.StringType)},
+		{"unknown stays null", types.SetUnknown(types.StringType)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, diags := firewallProfileStateToModel(ctx, tc.declared, st)
+			if diags.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(diags))
+			}
+			if !m.DisabledInterfaceAliases.IsNull() {
+				t.Errorf("unmanaged (null/unknown) aliases must stay null, got %v", m.DisabledInterfaceAliases)
+			}
+		})
+	}
+}
+
+// TestFirewallProfileAliases_EndToEnd_PlanToState replays the F01 apply path
+// without SSH: plan variants -> send-path dedup -> observed state -> state
+// projection. The projected state must equal the plan so the apply is
+// consistent and the next plan is empty.
+func TestFirewallProfileAliases_EndToEnd_PlanToState(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		plan []string
+	}{
+		{"cycle2", []string{"TEST", "test", " TEST "}},
+		{"cycle5", []string{"TEST ", "TeSt", " test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			declared, d := types.SetValueFrom(ctx, types.StringType, tc.plan)
+			if d.HasError() {
+				t.Fatalf("SetValueFrom: %v", d)
+			}
+			m := windowsFirewallProfileModel{DisabledInterfaceAliases: declared}
+			settings, diags := modelToFirewallProfileSettings(ctx, m)
+			if diags.HasError() {
+				t.Fatalf("settings: %v", fpDiagSummaries(diags))
+			}
+			if !settings.DisabledInterfaceAliasesSet {
+				t.Fatal("alias set must be marked authoritative")
+			}
+			if len(settings.DisabledInterfaceAliases) != 1 || settings.DisabledInterfaceAliases[0] != "TEST" {
+				t.Fatalf("send path must dedupe to [TEST], got %q", settings.DisabledInterfaceAliases)
+			}
+			// The host now reports exactly what was sent.
+			st := okFirewallProfileState("Public")
+			st.DisabledInterfaceAliases = settings.DisabledInterfaceAliases
+			projected, diags := firewallProfileStateToModel(ctx, declared, st)
+			if diags.HasError() {
+				t.Fatalf("projection: %v", fpDiagSummaries(diags))
+			}
+			if !projected.DisabledInterfaceAliases.Equal(declared) {
+				t.Errorf("projected state %v must equal plan %v (no inconsistent result, empty next plan)",
+					projected.DisabledInterfaceAliases, declared)
+			}
+		})
 	}
 }
 

@@ -13,7 +13,8 @@ campagne `test/acc-cycles-certificate-2612052105` (10 cycles, PR à venir),
 campagne `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint, PR à venir),
 campagne `test/acc-cycles-dsc_resource-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-registry_value-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
-campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
+campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
+campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir).
 
 ## Échelle
 
@@ -27,9 +28,9 @@ campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2`
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 16 · Partielles : 7 · Standard CI : 11.
+Mûres : 17 · Partielles : 6 · Standard CI : 11.
 
-### Mûres (16)
+### Mûres (17)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -49,15 +50,15 @@ Mûres : 16 · Partielles : 7 · Standard CI : 11.
 | `registry_value` | Campagne `test/acc-cycles-registry_value-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 3 findings (F01–F03), 3 `regress-*` | F01 (high) hive minuscule → `Provider produced invalid plan` (plan modifier sur attribut Required-only) → validateur case-sensitive uppercase-only + diagnostic explicite ; F02 (high) même motif latent sur `registry_key` (fixé ensemble, régression relocalisée `test/acc/registry_value/regress-F02`) ; F03 (high) `inconsistent result after apply` expand → `Set` read-back raw `DoNotExpandEnvironmentNames`. Re-vérifiés live (reruns verts + rechecks cycles 3–4 : bad-hive plan-reject, injection round-trip, drift converge, DS cohérente, imports + plans vides). Cycle 1 : 6/7 puis 7/7, cycle 2 : 10/11 puis 11/12 (F04 limitation/wontfix — diff plan post-expand documentée), cycle 3 : 9/9, cycle 4 : 10/10. 0 bug provider ouvert. Contexte antérieur : #422 + #392 (`REG_SZ` vide), secrets via stdin JSON (#408). |
 | `local_group` | Campagne `test/acc-cycles-local_group-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) clearing `description=""` à l'update rejeté au binding (`Set-LocalGroup -Description ''` → `ParameterArgumentValidationErrorEmptyStringNotAllowed`, kind `invalid_parameter`) alors que le schéma promet `""` valide qui efface (asymétrie : `New-LocalGroup -Description ''` au create passe) → branche Go-side : clear via ADSI (`WinNT://./<nom>,group` + `SetInfo()`) quand vide, `Set-LocalGroup` sinon. Re-vérifié live (rerun vert 5/5 + rechecks cycles 3–4 : rename+clear combiné, reflet DS, plans vides). Cycle 1 : 7/7, cycle 2 : 6/9 puis 5/5 rerun (F02/F03 scenario_error — sonde 64 chars > cap 48, HCL invalide), cycle 3 : 9/9, cycle 4 : 7/7. 0 bug provider ouvert. Contexte antérieur : #422 (cap description 48 + `invalid_parameter`). |
 | `local_user` | Campagne `test/acc-cycles-local_user-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (medium) `description` `LengthBetween(0,48)` comptait des octets Go → rejet plan d'une description 39 runes / 49 octets UTF-8 → `UTF8LengthBetween(0,48)` (limite Windows en caractères, ADR-LU-9/EC-8) ; F02 (high) transition `account_expires` renseignée → omise (`never_expires=true`) : plan conservait la date via `UseStateForUnknown` alors que l'apply effaçait l'expiry → `inconsistent result after apply` → réconciliation `ModifyPlan` (plan nullé quand config omet `expires` et `never_expires` effectif vrai). Re-vérifiés live (rerun vert 4/4 + rechecks cycles 3–4 : injection 42r/51o littérale, expiry-unset, reflet DS jumelle/collection, plans vides). Cycle 1 : 4/4, cycle 2 : 4/8 puis 4/4 rerun (F03/F04 scenario_error — regex scénario, EC-13 apply-time par design), cycle 3 : 7/7, cycle 4 : 8/8. 0 bug provider ouvert. Contexte antérieur : #422 (`invalid_parameter`) + fixture acc (#65). |
+| `firewall_profile` | Campagne `test/acc-cycles-firewall_profile-2612052105` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) doublons d'aliases ne différant que par casse/espaces → `inconsistent result after apply` (plan non normalisé vs envoi dédupliqué) → projection state-only (état == déclaré si équivalence canonique `Upper(TrimSpace)`, plan == config toujours ; 2 tentatives plan-side `ModifyPlan`/planmodifier rejetées par Terraform core, stashées) ; F02 (medium) `log_file_name` avec slashes (`C:/`, `%systemroot%/`) accepté au plan puis refus host (`The parameter is incorrect`) → durcissement validateur (rejet plan-time). Re-vérifiés live (reruns verts + rechecks cycles 4–5 : DS jumelle, lifecycle, inputs, drift, imports + plans vides). Cycle 1 : 7/7, cycle 2 : 9/10 puis 2/4 + 2/4 (F01), cycle 3 : 6/8 puis 4/4 (F02 fixée), cycle 4 : 8/8, cycle 5 : 8/10 puis 4/4 (F01 fixée). 0 ouvert (07 scenario_error destroy-config-invalide). Contexte antérieur : #384 (create config partielle) + #385 (GpoBoolean quotés). |
 
-### Partielles (7) — 1+ bug live corrigé, pas de campagne dédiée
+### Partielles (6) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Reste « Partielle » (findings ouverts). |
 | `certificate` | #422 (import rewrap DER-identique forçait un replace, modifier `certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105`, 10 cycles, 7 findings, 7 `regress-*` (PR à venir) : F08 (create/import PEM re-wrappé → `inconsistent result`, orthographe planifiée préservée), F12 (exportable+PEM non rejeté au plan stores omis, defaults substitués), F13 (DER tronqué classé `store_not_found`, InnerException 0x80092009 → `corrupt_certificate`), F14 (destroy CurrentUser+PFX orphelin silencieux → kind `key_delete_failed` fail-closed), F16 (BOM UTF-8 rejeté, strip dans `ParseCertificatePEM`), F18 (import `store_name` non canonisé → `CanonicalCertificateStoreName`) fixés re-vérifiés live ; ouvert : F15 (destroy après suppression externe de clé, tentatives épuisées, fix dans le stash `acc-certificate-cycle7-unvalidated`) ; F17/F19/F20 scenario_error/wontfix. Reste « Partielle » (F15 ouvert). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 12/14 (F01 scenario_error open `reproduced: false` — check `-Force` manquant + miss transitoire Hidden, 4/4 replays verts ; F02 scenario_error wontfix — écho terraform-core). |
-| `firewall_profile` | #384 (create config partielle) + #385 (GpoBoolean quotés). |
 | `net_ip_address` | #423 : `-SkipAsSource $true` obligatoire au create. |
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM). |
@@ -84,7 +85,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 ## Lacunes à combler en priorité
 
 1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30 + rejou 2 cycles 2026-12-05 (`STOP_WHEN_CLEAN=2`, 0 nouveau bug), reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
-2. Singletons (`eventlog`, `firewall_profile`) : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
+2. Singleton `eventlog` : aucun live ; campagne à faible risque (`restore_on_destroy`, vérification état d'origine). (`firewall_profile` : campagne 5 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
 3. `domain_membership`, `hostname`, `disk`, `partition`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise.
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 

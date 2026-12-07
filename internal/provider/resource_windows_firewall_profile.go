@@ -374,7 +374,10 @@ func (v firewallProfileEnabledValidator) ValidateResource(ctx context.Context, r
 
 // firewallProfileLogPathValidator accepts an absolute Windows path or a
 // %systemroot%-prefixed one (the host default is
-// %systemroot%\system32\LogFiles\Firewall\pfirewall.log).
+// %systemroot%\system32\LogFiles\Firewall\pfirewall.log). Forward slashes
+// are always rejected: Set-NetFirewallProfile requires backslashes and
+// fails with "The parameter is incorrect" on values such as C:/Logs/...,
+// so slash inputs must fail at plan time rather than at apply time.
 type firewallProfileLogPathValidator struct{}
 
 func (v firewallProfileLogPathValidator) Description(_ context.Context) string {
@@ -390,12 +393,27 @@ func (v firewallProfileLogPathValidator) ValidateString(_ context.Context, req v
 		return
 	}
 	val := req.ConfigValue.ValueString()
+	// Set-NetFirewallProfile requires backslashes: any forward slash in
+	// the value fails on the host with "The parameter is incorrect", so
+	// reject it here at plan time (drive-letter, UNC and %systemroot%
+	// forms alike). This check runs first so that e.g. C:/Logs/... and
+	// %systemroot%/... are rejected even though their prefix looks valid.
+	if strings.Contains(val, "/") {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid log file path",
+			fmt.Sprintf("log_file_name must use backslashes (e.g. C:\\Logs\\pfirewall.log or \\\\server\\share\\pfirewall.log); forward slashes are rejected because Set-NetFirewallProfile fails with \"The parameter is incorrect\" on them; got %q.", val),
+		)
+		return
+	}
 	upper := strings.ToUpper(val)
 	if strings.HasPrefix(upper, "%SYSTEMROOT%") {
 		return
 	}
 	// Absolute Windows path: drive-letter (C:\...) or UNC (\\server\share).
-	if len(val) >= 3 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) && val[1] == ':' && (val[2] == '\\' || val[2] == '/') {
+	// Only a backslash may follow the drive-letter colon: C:/... is
+	// rejected by the slash gate above.
+	if len(val) >= 3 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) && val[1] == ':' && val[2] == '\\' {
 		return
 	}
 	if strings.HasPrefix(val, `\\`) {
@@ -875,11 +893,45 @@ func triActionToString(v string) types.String {
 	return types.StringValue(v)
 }
 
+// firewallAliasKeysEqual reports whether two alias lists are canonically
+// equivalent: the same set of Upper(TrimSpace) keys after dedup. This mirrors
+// the send-path canonicalization in dedupeFirewallAliases (TrimSpace + ToUpper
+// key): spellings differing only by case or surrounding whitespace collapse to
+// one key, so ["TEST", "test", " TEST "] and ["TEST"] are equivalent while
+// ["Ethernet0"] and ["Ethernet0", "Wi-Fi"] are not.
+func firewallAliasKeysEqual(declared, observed []string) bool {
+	keys := func(in []string) map[string]bool {
+		m := map[string]bool{}
+		for _, a := range in {
+			m[strings.ToUpper(strings.TrimSpace(a))] = true
+		}
+		return m
+	}
+	dk, ok := keys(declared), keys(observed)
+	if len(dk) != len(ok) {
+		return false
+	}
+	for k := range dk {
+		if !ok[k] {
+			return false
+		}
+	}
+	return true
+}
+
 // firewallProfileStateToModel projects an observed FirewallProfileState into
 // a Terraform model. declaredAliases is the prior (plan on write paths,
 // state on read paths) disabled_interface_aliases value: a null declared set
 // means unmanaged and stays null, otherwise the observed list is returned
-// verbatim so the plan shows drift.
+// verbatim so the plan shows drift — with one exception: when the observed
+// list is canonically equivalent to the declared value (same Upper(TrimSpace)
+// key set, mirroring the send-path dedup in dedupeFirewallAliases), the
+// declared value is projected verbatim. The send path collapses
+// case/whitespace-only duplicates before writing, so projecting the observed
+// spelling unconditionally would make Terraform core reject the apply with
+// "inconsistent result after apply" (each planned element must correlate
+// with a state element). Genuine drift (another interface, an added/removed
+// alias, a cleared list) keeps different keys and still surfaces verbatim.
 func firewallProfileStateToModel(ctx context.Context, declaredAliases types.Set, s *winclient.FirewallProfileState) (windowsFirewallProfileModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -887,16 +939,30 @@ func firewallProfileStateToModel(ctx context.Context, declaredAliases types.Set,
 	if declaredAliases.IsNull() || declaredAliases.IsUnknown() {
 		aliases = types.SetNull(types.StringType)
 	} else {
+		var declared []string
+		diags.Append(declaredAliases.ElementsAs(ctx, &declared, false)...)
+		if diags.HasError() {
+			return windowsFirewallProfileModel{}, diags
+		}
 		observed := s.DisabledInterfaceAliases
 		if observed == nil {
 			observed = []string{}
 		}
-		set, d := types.SetValueFrom(ctx, types.StringType, observed)
-		diags.Append(d...)
-		if d.HasError() {
-			return windowsFirewallProfileModel{}, diags
+		if declared == nil {
+			declared = []string{}
 		}
-		aliases = set
+		if firewallAliasKeysEqual(declared, observed) {
+			// Canonically equivalent: keep the declared spelling verbatim
+			// so every planned element correlates with the state.
+			aliases = declaredAliases
+		} else {
+			set, d := types.SetValueFrom(ctx, types.StringType, observed)
+			diags.Append(d...)
+			if d.HasError() {
+				return windowsFirewallProfileModel{}, diags
+			}
+			aliases = set
+		}
 	}
 
 	return windowsFirewallProfileModel{
