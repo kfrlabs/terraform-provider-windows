@@ -17,7 +17,8 @@ campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2`
 campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
-campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
+campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
+campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit).
 
 ## Échelle
 
@@ -31,9 +32,9 @@ campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` 
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 19 · Partielles : 5 · Standard CI : 10.
+Mûres : 20 · Partielles : 5 · Standard CI : 9.
 
-### Mûres (18)
+### Mûres (20)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -56,6 +57,7 @@ Mûres : 19 · Partielles : 5 · Standard CI : 10.
 | `firewall_profile` | Campagne `test/acc-cycles-firewall_profile-2612052105` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) doublons d'aliases ne différant que par casse/espaces → `inconsistent result after apply` (plan non normalisé vs envoi dédupliqué) → projection state-only (état == déclaré si équivalence canonique `Upper(TrimSpace)`, plan == config toujours ; 2 tentatives plan-side `ModifyPlan`/planmodifier rejetées par Terraform core, stashées) ; F02 (medium) `log_file_name` avec slashes (`C:/`, `%systemroot%/`) accepté au plan puis refus host (`The parameter is incorrect`) → durcissement validateur (rejet plan-time). Re-vérifiés live (reruns verts + rechecks cycles 4–5 : DS jumelle, lifecycle, inputs, drift, imports + plans vides). Cycle 1 : 7/7, cycle 2 : 9/10 puis 2/4 + 2/4 (F01), cycle 3 : 6/8 puis 4/4 (F02 fixée), cycle 4 : 8/8, cycle 5 : 8/10 puis 4/4 (F01 fixée). 0 ouvert (07 scenario_error destroy-config-invalide). Contexte antérieur : #384 (create config partielle) + #385 (GpoBoolean quotés). |
 | `net_ip_address` | Campagne `test/acc-cycles-net_ip_address-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) `ip_address` non canonique (`"  192.0.2.51  "`) acceptée au plan (validateur `TrimSpace`) puis état canonique écrit → `inconsistent result after apply` → durcissement validateur (rejet plan-time `canonical form` nommant la forme attendue, sans planmodifier invalide sur core v1.16.5). Re-vérifié live (rerun vert 6/6 + rechecks cycles 3–4 : Create/Update/Import paddés rejetés, import tolérant, DS cohérente, plans vides). Cycle 1 : 6/6 (recheck #423 `-SkipAsSource` OK), cycle 2 : 10/11 puis 6/6 rerun, cycle 3 : 8/9 (43 scenario_error regex import hostile), cycle 4 : 7/7 (72 scenario_error `depends_on` designer). 0 bug provider ouvert. Contexte antérieur : #423 (`-SkipAsSource $true` obligatoire au create). Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
 | `dns_client` | Campagne `test/acc-cycles-dns_client-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) écriture mixte v4+v6 (`Set-DnsClientServerAddress -ServerAddresses` unique) → `NameServer` REG_SZ bourrées de NULs, relecture `unparsable` → state jamais sauvé + destroy bloqué → écriture mono-famille + split NUL PS et strip NUL Go (sans drop silencieux) ; F02 (high) plan modifier canonicalisant une config connue → `Provider produced invalid plan` (core v1.16.5) → suppression du modifier + validateur `canonical form` `got/want` (style `net_ip_address` F01). Re-vérifiés live (reruns verts + rechecks cycles 3–4 : adversarial/drift 9/9, DS/idempotence/import 5/5). Cycle 1 : 5/9 puis 4/4, cycle 2 : 12/14 puis 2/2 (+16 reclassifié nouveau-contrat), cycle 3 : 9/9, cycle 4 : 5/5 + 3 scenario_error (outputs-staleness harness, pas provider). 0 bug provider ouvert. Contexte antérieur : tests scindés (#265), jamais de salvo. Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
+| `environment_variable` | Campagne `test/acc-cycles-environment_variable-2612052105` cycles 1–2 (`STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit) | Cycle 1 `lifecycle,idempotence,import` 5/5 (CRUD REG_SZ/REG_EXPAND_SZ in-place, ForceNew name+scope, import OK + 4 IDs invalides rejetés) ; cycle 2 `inputs,negative` 8/8 (valeur vide, littéraux hostiles PS, Unicode, bornes 255/1024/4096, transitions expand, espaces verbatim, 10 combos invalides rejetés au plan). 0 finding ouvert. |
 
 ### Partielles (5) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -67,13 +69,12 @@ Mûres : 19 · Partielles : 5 · Standard CI : 10.
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
-### Standard CI (11) — acc tests + lanes, aucune campagne live
+### Standard CI (9) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
 | `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
-| `environment_variable` | Lane `scheduling`, rien en live. |
 | `eventlog` | Singleton (`restore_on_destroy`), rien en live. |
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
 | `local_group_member` | Lane `identity-net`, rien en live. |
