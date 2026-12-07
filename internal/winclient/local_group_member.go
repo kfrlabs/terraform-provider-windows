@@ -374,7 +374,7 @@ const maxSIDIdentifierAuthority = 281474976710655
 func validateMemberSIDSyntax(sid string) error {
 	parts := strings.Split(sid, "-")
 	if len(parts) < 4 {
-		return fmt.Errorf("SID must have the form S-<revision>-<identifierAuthority>-<subAuthority>...")
+		return fmt.Errorf("SID must have at least 4 dash-separated parts (S-<revision>-<identifierAuthority>-<subAuthority...>")
 	}
 	if !strings.EqualFold(parts[0], "S") {
 		return fmt.Errorf("SID must start with \"S-\"")
@@ -394,7 +394,7 @@ func validateMemberSIDSyntax(sid string) error {
 			return fmt.Errorf("SID identifier authority %q is not valid hex (0x + 1..12 digits)", parts[2])
 		}
 		for _, r := range hex {
-			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 				return fmt.Errorf("SID identifier authority %q is not valid hex (0x + 1..12 digits)", parts[2])
 			}
 		}
