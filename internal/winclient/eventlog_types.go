@@ -108,7 +108,10 @@ const (
 
 // ValidateEventLogSize rejects sizes below 1 MiB or not a multiple of 64
 // KiB (invalid_size). It is the defence-in-depth check behind the plan
-// validator: Apply and Restore fail closed without reaching the host.
+// validator: Apply fails closed without reaching the host. Restore uses
+// EventLogNormalizeRestoreSize instead (a snapshot is a host observation,
+// not operator input: host-rounded sizes are normalized, only below-floor
+// sizes fail closed).
 func ValidateEventLogSize(size int64) error {
 	if size < EventLogMinSizeBytes {
 		return NewEventLogError(
@@ -127,6 +130,60 @@ func ValidateEventLogSize(size int64) error {
 		)
 	}
 	return nil
+}
+
+// EventLogNearestSizeMultiple returns the 64 KiB multiple closest to the
+// observed host size (round half up: a +32 KiB remainder rounds upward).
+// It identifies the plan-time value the host was converging towards when it
+// reports a size rounded to its own allocation granularity (F01:
+// requesting the 1 MiB floor 1048576 reads back as 1052672).
+func EventLogNearestSizeMultiple(observed int64) int64 {
+	return ((observed + EventLogSizeMultipleBytes/2) / EventLogSizeMultipleBytes) * EventLogSizeMultipleBytes
+}
+
+// EventLogSizeWithinHostGranularity reports whether a host-reported size
+// counts as the requested size having taken effect. Exact equality always
+// counts. Otherwise BOTH conditions must hold: the request is a conforming
+// plan-time value (a multiple of 64 KiB) and the read-back is a
+// non-conforming host-rounded value whose nearest valid multiple is the
+// request. A conforming read-back that differs from the request is a genuine
+// change (a full 64 KiB step away is a different valid multiple), and a
+// conforming request one valid step away from a rounded read-back
+// (want 1114112 vs got 1052672, diff 61440) is a genuine mismatch —
+// otherwise a real evolution re-reading the stale rounded value would
+// falsely verify as "took effect".
+func EventLogSizeWithinHostGranularity(want, got int64) bool {
+	if want == got {
+		return true
+	}
+	if want%EventLogSizeMultipleBytes != 0 {
+		return false
+	}
+	if got%EventLogSizeMultipleBytes == 0 {
+		return false
+	}
+	return EventLogNearestSizeMultiple(got) == want
+}
+
+// EventLogNormalizeRestoreSize maps a captured snapshot size to the value
+// Restore actually writes. Conforming sizes pass through unchanged
+// (rounded=false). A non-conforming size at or above the floor is host
+// rounding: it maps to the nearest valid multiple (half up, clamped to the
+// floor), rounded=true — the host is never asked to write a value outside
+// its own granularity. A size below the floor is not host rounding and
+// fails closed with invalid_size (the snapshot never came from the host).
+func EventLogNormalizeRestoreSize(size int64) (int64, bool, error) {
+	if size < EventLogMinSizeBytes {
+		return 0, false, ValidateEventLogSize(size)
+	}
+	if size%EventLogSizeMultipleBytes == 0 {
+		return size, false, nil
+	}
+	normalized := EventLogNearestSizeMultiple(size)
+	if normalized < EventLogMinSizeBytes {
+		normalized = EventLogMinSizeBytes
+	}
+	return normalized, true, nil
 }
 
 // EventLogRetentionToLogMode maps the Terraform retention spelling to the
@@ -238,7 +295,9 @@ type EventLogState struct {
 //     SaveChanges it re-reads the log and verifies every configured
 //     property took effect; a mismatch is an unknown error.
 //   - Restore re-applies a snapshot captured by an earlier Read (used by
-//     Delete with restore_on_destroy).
+//     Delete with restore_on_destroy). Host-rounded snapshot sizes are
+//     normalized to the nearest valid multiple before writing; only
+//     below-floor sizes fail closed.
 //
 // Log names containing "/" (modern channels such as
 // Microsoft-Windows-PowerShell/Operational) are valid: the name is never
@@ -253,6 +312,8 @@ type WindowsEventLogClient interface {
 	// (EventLogConfiguration.SaveChanges), then re-reads and verifies.
 	Apply(ctx context.Context, name string, settings EventLogSettings) (*EventLogState, error)
 
-	// Restore re-applies a previously captured snapshot verbatim.
+	// Restore re-applies a previously captured snapshot. A host-rounded
+	// snapshot size is normalized to the nearest valid multiple before
+	// writing; only a below-floor size fails closed.
 	Restore(ctx context.Context, snapshot EventLogState) (*EventLogState, error)
 }

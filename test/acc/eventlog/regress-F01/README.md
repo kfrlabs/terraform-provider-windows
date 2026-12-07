@@ -57,19 +57,36 @@ l'octet près » :
    tout appel distant, rendant `destroy` inutilisable et laissant l'hôte
    modifié (snapshot empoisonné).
 
-## Étapes (post-fix)
+## Étapes (comportement fixé — cible du correctif complet)
 
 1. `terraform init -input=false`
 2. `terraform apply -input=false -no-color -auto-approve` → attendu exit 0
-   (arrondi hôte toléré, état = taille effective relue).
+   (arrondi hôte toléré : état = valeur planifiée 1048576 + warning
+   `Host rounded maximum_size_bytes; state normalized to plan`).
 3. `terraform plan -detailed-exitcode -input=false` → attendu exit 0
-   (pas de diff : la taille effective est stable).
+   (pas de diff : le refresh ne rebascule plus vers la valeur arrondie).
 4. `terraform destroy -input=false -no-color -auto-approve` → attendu
    exit 0, 203 restauré aux valeurs d'origine.
 5. Vérifier sur 203 : `Get-WinEvent -ListLog Application` (taille/mode
    d'origine) et aucun log `*2612071252*` (`wevtutil el`).
 6. Avant fix : apply exit 1 `did not take effect ... host reports 1052672`
    (puis destroy exit 1 `invalid_size` après un second apply réussi).
+
+## Résiduel R01 (cycle 3, run 2612071327 — encore ouvert)
+
+Avec le fix rebuildé (binaire MD5 `b8910261`, `c4a6aab+fixF01-dirty`),
+l'apply-once (étape 2) et le destroy (étape 4) sont FIXÉS
+(`logs/regress-F01/regress-F01-apply.log` exit 0,
+`regress-F01-destroy2.log` exit 0, 203 `AutoBackup/1073741824`), mais
+l'étape 3 échoue encore : `Read` stocke la valeur brute relue (1052672),
+le modifier reconduit cette valeur arrondie dans le plan
+(`before.max=after.max=1052672`, `actions=[update]` —
+`regress-F01-plan.log` / `regress-F01-diag-plan.log` /
+`regress-F01-plan2.log`, exit 2 x3), et tout re-apply échoue
+`[invalid_size]` (`regress-F01-apply2.log` exit 1). Direction : normaliser
+la valeur arrondie dès le `Read` (état = multiple valide le plus proche)
+pour que le refresh ne bascule plus. Tailles exactes non affectées
+(09-replay 31457280 : plan exit 0).
 
 ## Notes
 
