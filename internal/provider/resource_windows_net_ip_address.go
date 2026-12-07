@@ -281,10 +281,18 @@ func (v netIPAddressAliasValidator) ValidateString(_ context.Context, req valida
 // netIPAddressStringValidator validates the address at plan time: parseable
 // via netip, no unspecified/loopback/multicast/broadcast/zone IDs; a warning
 // (not an error) on link-local addresses.
+//
+// The address must already be spelled in canonical form (netip: no
+// surrounding whitespace, lower-case, compressed IPv6, IPv4-mapped IPv6
+// unmapped). Create/Update store the canonical form in state, so accepting a
+// non-canonical spelling at plan time would end in "inconsistent result
+// after apply". Non-canonical spellings are therefore rejected at plan time
+// with a diagnostic naming the expected form. No planmodifier rewrites the
+// planned value (rejected as an invalid plan on Terraform core v1.16.5).
 type netIPAddressStringValidator struct{}
 
 func (v netIPAddressStringValidator) Description(_ context.Context) string {
-	return "IP address must be a valid, assignable unicast address without a zone ID."
+	return "IP address must be a valid, assignable unicast address without a zone ID, spelled in canonical form."
 }
 
 func (v netIPAddressStringValidator) MarkdownDescription(ctx context.Context) string {
@@ -314,6 +322,15 @@ func (v netIPAddressStringValidator) ValidateString(_ context.Context, req valid
 		return
 	}
 	addr = addr.Unmap()
+	canonical := addr.String()
+	if raw != canonical {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid IP address",
+			fmt.Sprintf("ip_address must be in canonical form; got %q, want %q.", raw, canonical),
+		)
+		return
+	}
 	switch {
 	case addr.IsUnspecified():
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid IP address",

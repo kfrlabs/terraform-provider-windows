@@ -358,7 +358,7 @@ func TestNetIPAddressStringValidator(t *testing.T) {
 		v.ValidateString(context.Background(), req, resp)
 		return resp.Diagnostics
 	}
-	for _, good := range []string{"192.0.2.10", "2001:db8::10", "::ffff:192.0.2.10"} {
+	for _, good := range []string{"192.0.2.10", "2001:db8::10"} {
 		if d := run(good); d.HasError() {
 			t.Errorf("address %q must pass, got %v", good, niDiagSummaries(d))
 		}
@@ -375,6 +375,30 @@ func TestNetIPAddressStringValidator(t *testing.T) {
 	}
 	if len(d) == 0 {
 		t.Error("link-local must warn")
+	}
+	// Non-canonical spellings are rejected at plan time with a diagnostic
+	// naming the expected form (F01: accepting them then canonicalising in
+	// Create/Update ends in "inconsistent result after apply").
+	for raw, want := range map[string]string{
+		"  192.0.2.10  ":    "192.0.2.10",
+		"2001:DB8::0010":    "2001:db8::10",
+		"::ffff:192.0.2.10": "192.0.2.10",
+	} {
+		d := run(raw)
+		if !d.HasError() {
+			t.Errorf("non-canonical address %q must fail", raw)
+			continue
+		}
+		found := false
+		for _, dg := range d {
+			if strings.Contains(dg.Detail(), "canonical form") && strings.Contains(dg.Detail(), `"`+want+`"`) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("non-canonical address %q diagnostic must name canonical form %q, got %v", raw, want, niDiagSummaries(d))
+		}
 	}
 }
 
