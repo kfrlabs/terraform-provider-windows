@@ -609,7 +609,7 @@ func (r *windowsLocalUserResource) ModifyPlan(
 	// both the legacy `password` and WriteOnly `password_wo` paths, while
 	// the value comparisons cover the legacy path (post-import recovery).
 	if localUserPasswordVersionChanged(plan, prior) ||
-		!(plan.Password.IsNull() || plan.Password.Equal(prior.Password)) {
+		(!plan.Password.IsNull() && !plan.Password.Equal(prior.Password)) {
 		plan.PasswordLastSet = types.StringUnknown()
 		planModified = true
 	}
