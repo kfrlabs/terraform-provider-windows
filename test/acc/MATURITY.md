@@ -15,7 +15,8 @@ campagne `test/acc-cycles-dsc_resource-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2
 campagne `test/acc-cycles-registry_value-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
-campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
+campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
+campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit).
 
 ## Échelle
 
@@ -62,7 +63,7 @@ Mûres : 18 · Partielles : 5 · Standard CI : 11.
 | `certificate` | #422 (import rewrap DER-identique forçait un replace, modifier `certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105`, 10 cycles, 7 findings, 7 `regress-*` (PR à venir) : F08 (create/import PEM re-wrappé → `inconsistent result`, orthographe planifiée préservée), F12 (exportable+PEM non rejeté au plan stores omis, defaults substitués), F13 (DER tronqué classé `store_not_found`, InnerException 0x80092009 → `corrupt_certificate`), F14 (destroy CurrentUser+PFX orphelin silencieux → kind `key_delete_failed` fail-closed), F16 (BOM UTF-8 rejeté, strip dans `ParseCertificatePEM`), F18 (import `store_name` non canonisé → `CanonicalCertificateStoreName`) fixés re-vérifiés live ; ouvert : F15 (destroy après suppression externe de clé, tentatives épuisées, fix dans le stash `acc-certificate-cycle7-unvalidated`) ; F17/F19/F20 scenario_error/wontfix. Reste « Partielle » (F15 ouvert). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 12/14 (F01 scenario_error open `reproduced: false` — check `-Force` manquant + miss transitoire Hidden, 4/4 replays verts ; F02 scenario_error wontfix — écho terraform-core). |
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
-| `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM). |
+| `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
 ### Standard CI (11) — acc tests + lanes, aucune campagne live
 
