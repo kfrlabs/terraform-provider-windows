@@ -322,6 +322,7 @@ func TestRegistryPathValidator_ValidPaths(t *testing.T) {
 	for _, p := range []string{
 		`SOFTWARE\MyApp`,
 		`SOFTWARE\Microsoft\Windows\CurrentVersion\Run`,
+		`SOFTWARE\My App`,
 		`MyKey`,
 		`A\B\C`,
 	} {
@@ -353,8 +354,9 @@ func TestRegistryPathValidator_HivePrefix(t *testing.T) {
 
 func TestRegistryPathValidator_InvalidPaths(t *testing.T) {
 	v := registryPathValidator{}
-	// Leading backslash, trailing backslash, empty, double backslash
-	for _, p := range []string{`\SOFTWARE`, `SOFTWARE\`, ``, `SOFTWARE\\MyApp`} {
+	// Leading backslash, trailing backslash, empty, double backslash,
+	// whitespace-only path, whitespace-only segment, dot segment (padded)
+	for _, p := range []string{`\SOFTWARE`, `SOFTWARE\`, ``, `SOFTWARE\\MyApp`, `   `, `SOFTWARE\   \Foo`, ` . `, `SOFTWARE\ . \Foo`} {
 		req := validator.StringRequest{Path: path.Root("path"), ConfigValue: types.StringValue(p)}
 		resp := &validator.StringResponse{}
 		v.ValidateString(context.Background(), req, resp)
