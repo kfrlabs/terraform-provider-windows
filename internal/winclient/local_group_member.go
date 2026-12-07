@@ -357,10 +357,10 @@ func (mc *LocalGroupMemberClient) Get(ctx context.Context, groupSID string, memb
 // the SID instead of rejecting the Add, which persists a membership under a
 // different SID than the operator supplied (F01). Such input must therefore
 // be rejected before Add.
-const maxSIDSubAuthority = 4294967295
+const maxSIDSubAuthority uint64 = 4294967295
 
 // maxSIDIdentifierAuthority is the maximum SID identifier authority (2^48-1).
-const maxSIDIdentifierAuthority = 281474976710655
+const maxSIDIdentifierAuthority uint64 = 281474976710655
 
 // validateMemberSIDSyntax reports whether sid is a structurally valid SID
 // string: S-<revision>-<identifierAuthority>-<subAuthority>... with each
