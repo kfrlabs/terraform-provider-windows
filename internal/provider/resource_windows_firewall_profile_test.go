@@ -467,7 +467,6 @@ func TestFirewallProfileLogPathValidator(t *testing.T) {
 	v := firewallProfileLogPathValidator{}
 	valid := []string{
 		`C:\Logs\pfirewall.log`,
-		`D:/Logs/pfirewall.log`,
 		`\\server\share\pfirewall.log`,
 		`%systemroot%\system32\LogFiles\Firewall\pfirewall.log`,
 		`%SystemRoot%\system32\LogFiles\Firewall\pfirewall.log`,
@@ -488,6 +487,15 @@ func TestFirewallProfileLogPathValidator(t *testing.T) {
 		`/var/log/fw.log`,
 		`%windir%\a.log`,
 		``,
+		// F02: Set-NetFirewallProfile requires backslashes — any forward
+		// slash is rejected at plan time, whatever the prefix.
+		`D:/Logs/pfirewall.log`,
+		`C:/Logs/pfirewall.log`,
+		`C://Logs/pfirewall.log`,
+		`C:\Logs/pfirewall.log`,
+		`%systemroot%/system32/LogFiles/Firewall/pfirewall.log`,
+		`%SYSTEMROOT%/a.log`,
+		`\\server/share/pfirewall.log`,
 	}
 	for _, p := range invalid {
 		resp := &validator.StringResponse{}

@@ -374,7 +374,10 @@ func (v firewallProfileEnabledValidator) ValidateResource(ctx context.Context, r
 
 // firewallProfileLogPathValidator accepts an absolute Windows path or a
 // %systemroot%-prefixed one (the host default is
-// %systemroot%\system32\LogFiles\Firewall\pfirewall.log).
+// %systemroot%\system32\LogFiles\Firewall\pfirewall.log). Forward slashes
+// are always rejected: Set-NetFirewallProfile requires backslashes and
+// fails with "The parameter is incorrect" on values such as C:/Logs/...,
+// so slash inputs must fail at plan time rather than at apply time.
 type firewallProfileLogPathValidator struct{}
 
 func (v firewallProfileLogPathValidator) Description(_ context.Context) string {
@@ -390,12 +393,27 @@ func (v firewallProfileLogPathValidator) ValidateString(_ context.Context, req v
 		return
 	}
 	val := req.ConfigValue.ValueString()
+	// Set-NetFirewallProfile requires backslashes: any forward slash in
+	// the value fails on the host with "The parameter is incorrect", so
+	// reject it here at plan time (drive-letter, UNC and %systemroot%
+	// forms alike). This check runs first so that e.g. C:/Logs/... and
+	// %systemroot%/... are rejected even though their prefix looks valid.
+	if strings.Contains(val, "/") {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid log file path",
+			fmt.Sprintf("log_file_name must use backslashes (e.g. C:\\Logs\\pfirewall.log or \\\\server\\share\\pfirewall.log); forward slashes are rejected because Set-NetFirewallProfile fails with \"The parameter is incorrect\" on them; got %q.", val),
+		)
+		return
+	}
 	upper := strings.ToUpper(val)
 	if strings.HasPrefix(upper, "%SYSTEMROOT%") {
 		return
 	}
 	// Absolute Windows path: drive-letter (C:\...) or UNC (\\server\share).
-	if len(val) >= 3 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) && val[1] == ':' && (val[2] == '\\' || val[2] == '/') {
+	// Only a backslash may follow the drive-letter colon: C:/... is
+	// rejected by the slash gate above.
+	if len(val) >= 3 && ((val[0] >= 'A' && val[0] <= 'Z') || (val[0] >= 'a' && val[0] <= 'z')) && val[1] == ':' && val[2] == '\\' {
 		return
 	}
 	if strings.HasPrefix(val, `\\`) {
