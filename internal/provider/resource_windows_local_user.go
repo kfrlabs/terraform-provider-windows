@@ -360,7 +360,7 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 					"**48 characters** (EC-8, ADR-LU-9). This is different from `windows_local_group` " +
 					"which allows 256 characters. The schema enforces this limit at plan time.",
 				Validators: []validator.String{
-					stringvalidator.LengthBetween(0, 48),
+					stringvalidator.UTF8LengthBetween(0, 48),
 				},
 			},
 
@@ -548,6 +548,13 @@ func (r *windowsLocalUserResource) Configure(
 // PasswordLastSet timestamp read back from Windows, and Terraform aborts
 // with "Provider produced inconsistent result after apply" on every
 // rotation (password_wo_version bump or legacy password value change).
+//
+// It also reconciles account_expires when the config drops the expiry while
+// account_never_expires is effectively true (F02): account_expires is
+// Optional+Computed with UseStateForUnknown, so without this the plan carries
+// the prior-state date while Update applies -AccountNeverExpires, Windows
+// clears the expiry, and Read returns null — Terraform aborts with
+// "Provider produced inconsistent result after apply".
 func (r *windowsLocalUserResource) ModifyPlan(
 	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 ) {
@@ -562,15 +569,55 @@ func (r *windowsLocalUserResource) ModifyPlan(
 		return
 	}
 
+	planModified := false
+
+	// F02: config omitted account_expires (null) with an effective
+	// account_never_expires=true means Windows will hold no expiry after
+	// apply (Update sends -AccountNeverExpires and Read maps empty expiry to
+	// null). Force the plan to null instead of the UseStateForUnknown
+	// carry-over of the prior-state date.
+	//
+	// The effective flag prefers the configured value when known (explicit
+	// true/false) and falls back to the plan value (covers Default: true
+	// when the attribute is omitted from config). Unknown values never
+	// trigger — the final value is not decidable at plan time.
+	// Mirror case (never_expires=false, expires omitted) is intentionally
+	// left to UseStateForUnknown: carrying the prior date forward matches
+	// what Windows keeps.
+	if !req.Config.Raw.IsNull() {
+		var config windowsLocalUserModel
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if config.AccountExpires.IsNull() && !plan.AccountExpires.IsNull() {
+			effectiveNeverExpires := false
+			switch {
+			case !config.AccountNeverExpires.IsNull() && !config.AccountNeverExpires.IsUnknown():
+				effectiveNeverExpires = config.AccountNeverExpires.ValueBool()
+			case !plan.AccountNeverExpires.IsNull() && !plan.AccountNeverExpires.IsUnknown():
+				effectiveNeverExpires = plan.AccountNeverExpires.ValueBool()
+			}
+			if effectiveNeverExpires {
+				plan.AccountExpires = types.StringNull()
+				planModified = true
+			}
+		}
+	}
+
 	// Same rotation signals as Update step 3 (EC-6): version bump covers
 	// both the legacy `password` and WriteOnly `password_wo` paths, while
 	// the value comparisons cover the legacy path (post-import recovery).
-	if !localUserPasswordVersionChanged(plan, prior) &&
-		(plan.Password.IsNull() || plan.Password.Equal(prior.Password)) {
+	if localUserPasswordVersionChanged(plan, prior) ||
+		!(plan.Password.IsNull() || plan.Password.Equal(prior.Password)) {
+		plan.PasswordLastSet = types.StringUnknown()
+		planModified = true
+	}
+
+	if !planModified {
 		return
 	}
 
-	plan.PasswordLastSet = types.StringUnknown()
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
