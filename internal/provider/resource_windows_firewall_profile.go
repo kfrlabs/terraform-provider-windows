@@ -893,11 +893,45 @@ func triActionToString(v string) types.String {
 	return types.StringValue(v)
 }
 
+// firewallAliasKeysEqual reports whether two alias lists are canonically
+// equivalent: the same set of Upper(TrimSpace) keys after dedup. This mirrors
+// the send-path canonicalization in dedupeFirewallAliases (TrimSpace + ToUpper
+// key): spellings differing only by case or surrounding whitespace collapse to
+// one key, so ["TEST", "test", " TEST "] and ["TEST"] are equivalent while
+// ["Ethernet0"] and ["Ethernet0", "Wi-Fi"] are not.
+func firewallAliasKeysEqual(declared, observed []string) bool {
+	keys := func(in []string) map[string]bool {
+		m := map[string]bool{}
+		for _, a := range in {
+			m[strings.ToUpper(strings.TrimSpace(a))] = true
+		}
+		return m
+	}
+	dk, ok := keys(declared), keys(observed)
+	if len(dk) != len(ok) {
+		return false
+	}
+	for k := range dk {
+		if !ok[k] {
+			return false
+		}
+	}
+	return true
+}
+
 // firewallProfileStateToModel projects an observed FirewallProfileState into
 // a Terraform model. declaredAliases is the prior (plan on write paths,
 // state on read paths) disabled_interface_aliases value: a null declared set
 // means unmanaged and stays null, otherwise the observed list is returned
-// verbatim so the plan shows drift.
+// verbatim so the plan shows drift — with one exception: when the observed
+// list is canonically equivalent to the declared value (same Upper(TrimSpace)
+// key set, mirroring the send-path dedup in dedupeFirewallAliases), the
+// declared value is projected verbatim. The send path collapses
+// case/whitespace-only duplicates before writing, so projecting the observed
+// spelling unconditionally would make Terraform core reject the apply with
+// "inconsistent result after apply" (each planned element must correlate
+// with a state element). Genuine drift (another interface, an added/removed
+// alias, a cleared list) keeps different keys and still surfaces verbatim.
 func firewallProfileStateToModel(ctx context.Context, declaredAliases types.Set, s *winclient.FirewallProfileState) (windowsFirewallProfileModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 
@@ -905,16 +939,30 @@ func firewallProfileStateToModel(ctx context.Context, declaredAliases types.Set,
 	if declaredAliases.IsNull() || declaredAliases.IsUnknown() {
 		aliases = types.SetNull(types.StringType)
 	} else {
+		var declared []string
+		diags.Append(declaredAliases.ElementsAs(ctx, &declared, false)...)
+		if diags.HasError() {
+			return windowsFirewallProfileModel{}, diags
+		}
 		observed := s.DisabledInterfaceAliases
 		if observed == nil {
 			observed = []string{}
 		}
-		set, d := types.SetValueFrom(ctx, types.StringType, observed)
-		diags.Append(d...)
-		if d.HasError() {
-			return windowsFirewallProfileModel{}, diags
+		if declared == nil {
+			declared = []string{}
 		}
-		aliases = set
+		if firewallAliasKeysEqual(declared, observed) {
+			// Canonically equivalent: keep the declared spelling verbatim
+			// so every planned element correlates with the state.
+			aliases = declaredAliases
+		} else {
+			set, d := types.SetValueFrom(ctx, types.StringType, observed)
+			diags.Append(d...)
+			if d.HasError() {
+				return windowsFirewallProfileModel{}, diags
+			}
+			aliases = set
+		}
 	}
 
 	return windowsFirewallProfileModel{
