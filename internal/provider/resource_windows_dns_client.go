@@ -177,9 +177,6 @@ func windowsDNSClientSchemaDefinition(ctx context.Context) schema.Schema {
 				Validators: []validator.List{
 					dnsClientServerAddressesValidator{wantV6: false},
 				},
-				PlanModifiers: []planmodifier.List{
-					dnsClientServerAddressesNormalizeModifier{wantV6: false},
-				},
 			},
 
 			"ipv6_server_addresses": schema.ListAttribute{
@@ -193,9 +190,6 @@ func windowsDNSClientSchemaDefinition(ctx context.Context) schema.Schema {
 					"and zone-ID addresses are rejected, as are duplicates and IPv4 addresses.",
 				Validators: []validator.List{
 					dnsClientServerAddressesValidator{wantV6: true},
-				},
-				PlanModifiers: []planmodifier.List{
-					dnsClientServerAddressesNormalizeModifier{wantV6: true},
 				},
 			},
 
@@ -306,9 +300,9 @@ type dnsClientServerAddressesValidator struct {
 
 func (v dnsClientServerAddressesValidator) Description(_ context.Context) string {
 	if v.wantV6 {
-		return "IPv6 DNS server addresses must be valid, unique unicast addresses without a zone ID."
+		return "IPv6 DNS server addresses must be valid, unique unicast addresses without a zone ID, spelled in canonical form."
 	}
-	return "IPv4 DNS server addresses must be valid, unique unicast addresses without a zone ID."
+	return "IPv4 DNS server addresses must be valid, unique unicast addresses without a zone ID, spelled in canonical form."
 }
 
 func (v dnsClientServerAddressesValidator) MarkdownDescription(ctx context.Context) string {
@@ -324,53 +318,34 @@ func (v dnsClientServerAddressesValidator) ValidateList(ctx context.Context, req
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if _, err := winclient.ValidateDNSClientServerAddresses(raw, v.wantV6); err != nil {
+	canonical, err := winclient.ValidateDNSClientServerAddresses(raw, v.wantV6)
+	if err != nil {
 		var de *winclient.DNSClientError
 		if errors.As(err, &de) {
 			resp.Diagnostics.AddAttributeError(req.Path, "Invalid DNS server address", de.Message)
 			return
 		}
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid DNS server address", err.Error())
-	}
-}
-
-// dnsClientServerAddressesNormalizeModifier canonicalises each planned
-// server address at plan time (trimmed, IPv4-mapped addresses unmapped,
-// lower-case compressed form) so a cosmetic spelling such as "2001:DB8::53"
-// plans as the canonical "2001:db8::53" the state carries, instead of
-// showing a perpetual diff. Invalid input is left untouched for the
-// attribute validator to report.
-type dnsClientServerAddressesNormalizeModifier struct {
-	wantV6 bool
-}
-
-func (m dnsClientServerAddressesNormalizeModifier) Description(_ context.Context) string {
-	return "Normalises DNS server addresses to their canonical form."
-}
-
-func (m dnsClientServerAddressesNormalizeModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (m dnsClientServerAddressesNormalizeModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
-	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
 		return
 	}
-	var raw []string
-	resp.Diagnostics.Append(req.PlanValue.ElementsAs(ctx, &raw, false)...)
-	if resp.Diagnostics.HasError() {
-		return
+	// The address must already be spelled in canonical form (netip: no
+	// surrounding whitespace, lower-case, compressed IPv6, IPv4-mapped IPv6
+	// unmapped). Create/Update store the canonical form in state, so accepting
+	// a non-canonical spelling at plan time would end in "Provider produced
+	// invalid plan" (a plan modifier rewriting a known config value is
+	// rejected by Terraform core). Non-canonical spellings are therefore
+	// rejected at plan time with a diagnostic naming the expected form. No
+	// plan modifier rewrites the planned value.
+	for i := range raw {
+		if raw[i] != canonical[i] {
+			resp.Diagnostics.AddAttributeError(
+				req.Path.AtListIndex(i),
+				"Invalid DNS server address",
+				fmt.Sprintf("DNS server address must be in canonical form (no surrounding whitespace, lower-case, compressed IPv6, IPv4-mapped IPv6 unmapped to IPv4); got %q, want %q.", raw[i], canonical[i]),
+			)
+			return
+		}
 	}
-	canonical, err := winclient.ValidateDNSClientServerAddresses(raw, m.wantV6)
-	if err != nil {
-		return // the attribute validator reports invalid input
-	}
-	v, d := types.ListValueFrom(ctx, types.StringType, canonical)
-	resp.Diagnostics.Append(d...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.PlanValue = v
 }
 
 // dnsClientSuffixValidator validates the connection-specific suffix at plan
