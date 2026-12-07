@@ -84,7 +84,7 @@ func fakeSmbData() map[string]any {
 		"special":                 false,
 		"full_access":             []any{map[string]any{"name": `BUILTIN\Administrators`, "sid": "S-1-5-32-544"}},
 		"change_access":           []any{},
-		"read_access":             []any{map[string]any{"name": "Everyone", "sid": "S-1-1-1"}},
+		"read_access":             []any{map[string]any{"name": "Everyone", "sid": "S-1-1-0"}},
 		"no_access":               []any{},
 	}
 }
@@ -221,9 +221,9 @@ func TestValidateSmbShareSettings_DuplicateAcrossSets(t *testing.T) {
 		t.Errorf("case-insensitive duplicate should yield invalid_name, got %v", err)
 	}
 	// SID-aware: Everyone and its canonical SID are the same trustee.
-	s = SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-1"}}
+	s = SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-0"}}
 	if err := ValidateSmbShareSettings(&s); !IsSmbShareError(err, SmbShareErrorInvalidName) {
-		t.Errorf("Everyone/S-1-1-1 duplicate should yield invalid_name, got %v", err)
+		t.Errorf("Everyone/S-1-1-0 duplicate should yield invalid_name, got %v", err)
 	}
 	// Same principal twice within one set is fine (sets cannot hold it twice).
 	s = SmbShareSettings{FullAccess: []string{"Everyone"}}
@@ -255,15 +255,44 @@ func TestValidateSmbShareSettings_EnumsAndLimit(t *testing.T) {
 }
 
 func TestSmbShareBroadPrincipal(t *testing.T) {
-	for _, p := range []string{"Everyone", "everyone", "S-1-1-1", "Authenticated Users", "S-1-5-11"} {
+	for _, p := range []string{"Everyone", "everyone", "S-1-1-0", "Authenticated Users", "S-1-5-11"} {
 		if !SmbShareBroadPrincipal(p) {
 			t.Errorf("%q should be a broad principal", p)
 		}
 	}
-	for _, p := range []string{`BUILTIN\Administrators`, "S-1-5-32-544", "DOMAIN\\user", ""} {
+	for _, p := range []string{`BUILTIN\Administrators`, "S-1-5-32-544", "DOMAIN\\user", "", "S-1-1-1"} {
 		if SmbShareBroadPrincipal(p) {
 			t.Errorf("%q should not be a broad principal", p)
 		}
+	}
+}
+
+// TestValidateSmbShareSettings_UnknownSIDIsDistinct pins the F04 mirror
+// case: S-1-1-1 is not Everyone's SID (that is S-1-1-0) and resolves to
+// nothing on the host, so Everyone + S-1-1-1 must NOT be flagged as a
+// cross-set duplicate at plan time. The host rejects the unknown SID at
+// apply time with principal_not_found instead.
+func TestValidateSmbShareSettings_UnknownSIDIsDistinct(t *testing.T) {
+	s := SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-1"}}
+	if err := ValidateSmbShareSettings(&s); err != nil {
+		t.Errorf("Everyone/S-1-1-1 are distinct trustees and must not duplicate, got %v", err)
+	}
+}
+
+// TestValidateSmbShareSettings_DescriptionCountsRunes pins F01 on the
+// winclient side: the limit is SmbShareMaxDescriptionLength runes, so a
+// 256-rune / 318-byte description is valid while 257 runes are not.
+func TestValidateSmbShareSettings_DescriptionCountsRunes(t *testing.T) {
+	s := SmbShareSettings{Description: strings.Repeat("A", 200) + strings.Repeat("é", 50) + "日本語日本語"}
+	if got := len(s.Description); got != 318 {
+		t.Fatalf("fixture must be 318 UTF-8 bytes, got %d", got)
+	}
+	if err := ValidateSmbShareSettings(&s); err != nil {
+		t.Errorf("256-rune description must be valid, got %v", err)
+	}
+	s = SmbShareSettings{Description: strings.Repeat("é", 257)}
+	if err := ValidateSmbShareSettings(&s); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("257-rune description should yield invalid_name, got %v", err)
 	}
 }
 
@@ -558,7 +587,7 @@ func TestSmbShareRead_HappyPath(t *testing.T) {
 // one-element access list arrives as a bare object, not an array.
 func TestSmbShareRead_SingleElementObject(t *testing.T) {
 	data := fakeSmbData()
-	data["read_access"] = map[string]any{"name": "Everyone", "sid": "S-1-1-1"}
+	data["read_access"] = map[string]any{"name": "Everyone", "sid": "S-1-1-0"}
 	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		return smbOK(t, data), "", nil
 	})
@@ -569,7 +598,7 @@ func TestSmbShareRead_SingleElementObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(st.ReadAccess) != 1 || st.ReadAccess[0].SID != "S-1-1-1" {
+	if len(st.ReadAccess) != 1 || st.ReadAccess[0].SID != "S-1-1-0" {
 		t.Errorf("single-element object not parsed: %+v", st.ReadAccess)
 	}
 }
@@ -660,5 +689,58 @@ func TestSmbShareDelete_EmptyName(t *testing.T) {
 	s := NewSmbShareClient(newSmbTestClient(t))
 	if err := s.Delete(context.Background(), ""); !IsSmbShareError(err, SmbShareErrorInvalidName) {
 		t.Errorf("expected invalid_name, got %v", err)
+	}
+}
+
+// TestSyncSmbShareAccess_ResolvesSIDToDisplayName pins F04: Grant/Block
+// -SmbShareAccess reject raw SID spellings ("No mapping between account
+// names and security IDs"), so Sync-SmbShareAccess must translate every
+// desired SID to its NTAccount display name (S-1-1-0 -> Everyone,
+// S-1-5-32-544 -> BUILTIN\Administrators) before granting or blocking. An
+// untranslatable (orphaned) SID falls back to the configured spelling so it
+// still reaches the cmdlet verbatim and surfaces principal_not_found.
+func TestSyncSmbShareAccess_ResolvesSIDToDisplayName(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			FullAccess:   []string{"S-1-5-32-544"},
+			ReadAccess:   []string{"S-1-1-0"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"function Resolve-SmbShareDisplayName",
+		"Translate([System.Security.Principal.NTAccount])",
+		"(Resolve-SmbShareDisplayName $sid $p)",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must resolve SIDs to display names, missing %q", want)
+		}
+	}
+	// No desired entry may keep the raw configured spelling for Grant/Block.
+	for _, raw := range []string{
+		"@{ level = 'Full'; name = $p }",
+		"@{ level = 'Change'; name = $p }",
+		"@{ level = 'Read'; name = $p }",
+		"@{ level = 'No'; name = $p }",
+	} {
+		if strings.Contains(gotScript, raw) {
+			t.Errorf("sync script must not pass the raw spelling to Grant/Block, found %q", raw)
+		}
+	}
+	// Revoke paths already use observed host names and must be untouched.
+	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name") {
+		t.Errorf("revoke paths must keep using observed host names, got:\n%s", gotScript)
 	}
 }

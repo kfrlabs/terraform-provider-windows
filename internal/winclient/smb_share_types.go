@@ -261,7 +261,7 @@ func NormalizeSmbSharePath(path string) (string, error) {
 // the identities operators write most often. Full NTAccount resolution only
 // happens on the host at apply time.
 var smbShareWellKnownSIDs = map[string]string{
-	"everyone":                      "S-1-1-1",
+	"everyone":                      "S-1-1-0",
 	"authenticated users":           "S-1-5-11",
 	"builtin\\administrators":       "S-1-5-32-544",
 	"builtin\\users":                "S-1-5-32-545",
@@ -294,7 +294,7 @@ func canonicalSmbSharePrincipalKey(p string) string {
 // and well-known names resolve through smbShareWellKnownSIDs.
 func SmbShareBroadPrincipal(p string) bool {
 	switch canonicalSmbSharePrincipalKey(p) {
-	case "SID:S-1-1-1", "SID:S-1-5-11":
+	case "SID:S-1-1-0", "SID:S-1-5-11":
 		return true
 	default:
 		return false

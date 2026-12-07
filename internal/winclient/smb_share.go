@@ -123,6 +123,21 @@ function Resolve-SmbShareSID([string]$Id) {
   }
 }
 
+# Resolve-SmbShareDisplayName translates a canonical SID to the host's NTAccount
+# display name (e.g. S-1-1-0 -> Everyone, S-1-5-32-544 ->
+# BUILTIN\Administrators) for Grant/Block-SmbShareAccess, which reject raw
+# SID spellings with "No mapping between account names and security IDs"
+# (F04). Failures fall back to the configured spelling so genuinely unknown
+# trustees (orphaned SIDs such as S-1-1-1) still reach the cmdlet verbatim
+# and surface principal_not_found at apply time.
+function Resolve-SmbShareDisplayName([string]$Sid, [string]$Fallback) {
+  try {
+    return ([string]((New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value))
+  } catch {
+    return $Fallback
+  }
+}
+
 # Get-SmbShareData renders one share plus its access list as the JSON
 # payload. Every trustee carries the display name and a best-effort SID
 # (empty when the account cannot be resolved on the host); SID comparison is
@@ -182,22 +197,22 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
   foreach ($p in @($Full)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Full'; name = $p }
+    $desired[$sid] = @{ level = 'Full'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($Change)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Change'; name = $p }
+    $desired[$sid] = @{ level = 'Change'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($Read)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Read'; name = $p }
+    $desired[$sid] = @{ level = 'Read'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($No)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'No'; name = $p }
+    $desired[$sid] = @{ level = 'No'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
 
   $observed = @{}

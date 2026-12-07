@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -37,6 +38,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
@@ -167,7 +169,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 			"description": schema.StringAttribute{
 				Optional: true,
 				Validators: []validator.String{
-					stringvalidator.LengthAtMost(256),
+					smbShareDescriptionValidator{},
 				},
 				Description: "Free-form description of the share (≤256 characters).",
 			},
@@ -194,6 +196,9 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional: true,
 				Computed: true,
 				Default:  int64default.StaticInt64(0),
+				PlanModifiers: []planmodifier.Int64{
+					smbShareConcurrentUserLimitModifier{},
+				},
 				Validators: []validator.Int64{
 					int64validator.AtLeast(0),
 					int64validator.AtMost(winclient.SmbShareMaxConcurrentUserLimit),
@@ -248,6 +253,12 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 
 			"special": schema.BoolAttribute{
 				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					// A normalised concurrent_user_limit plan must not flip
+					// `special` unknown and loop forever: keep the prior state
+					// while the value is undecided (F03).
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				MarkdownDescription: "Whether the share is administrative (`ADMIN$`, `C$`, `IPC$`). Special shares " +
 					"are owned by Windows and cannot be imported; they are reported here for visibility.",
 			},
@@ -299,6 +310,75 @@ func (v smbShareNameValidator) ValidateString(_ context.Context, req validator.S
 		resp.Diagnostics.AddAttributeError(req.Path, "Invalid share name",
 			fmt.Sprintf("share name %q is a reserved administrative share name (IPC$, ADMIN$, <drive-letter>$)", p))
 	}
+}
+
+// smbShareDescriptionValidator caps the description at
+// winclient.SmbShareMaxDescriptionLength characters counted in runes
+// (utf8.RuneCountInString), matching the winclient check. The generic
+// stringvalidator.LengthAtMost counts bytes (Go len), so a valid 256-rune
+// multi-byte description (e.g. 256 runes / 318 UTF-8 bytes) would be
+// wrongly rejected at plan time (F01).
+type smbShareDescriptionValidator struct{}
+
+func (v smbShareDescriptionValidator) Description(_ context.Context) string {
+	return fmt.Sprintf("description must be at most %d characters", winclient.SmbShareMaxDescriptionLength)
+}
+func (v smbShareDescriptionValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+func (v smbShareDescriptionValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	n := utf8.RuneCountInString(req.ConfigValue.ValueString())
+	if n > winclient.SmbShareMaxDescriptionLength {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid description length",
+			fmt.Sprintf("description must be at most %d characters, got %d.", winclient.SmbShareMaxDescriptionLength, n))
+	}
+}
+
+// smbShareConcurrentUserLimitModifier normalises the documented upper bound
+// winclient.SmbShareMaxConcurrentUserLimit (4294967295, the Windows UInt32
+// max meaning unlimited) to 0: the host stores unlimited as 0, so keeping
+// 4294967295 in the plan would end in "inconsistent result after apply"
+// plus a perpetual diff (F03). The normalisation only fires when the prior
+// state is known and already 0: then plan==prior keeps the plan valid under
+// Terraform core's rule (planned value must match config OR prior). On
+// create (null prior) or when prior differs from 0, the plan keeps the
+// configured max so plan and destroy stay valid; the handler still sends 0
+// to the host (defence-in-depth in smbShareSettingsFromModel) and Read
+// preserves the configured max when the host reports 0 (semantic equality
+// unlimited==unlimited, mirroring the F02 path echo). A warning records the
+// normalisation for the operator.
+type smbShareConcurrentUserLimitModifier struct{}
+
+func (m smbShareConcurrentUserLimitModifier) Description(_ context.Context) string {
+	return "Normalises the unlimited upper bound (4294967295) to 0, the value the host stores for unlimited."
+}
+func (m smbShareConcurrentUserLimitModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+func (m smbShareConcurrentUserLimitModifier) PlanModifyInt64(_ context.Context, req planmodifier.Int64Request, resp *planmodifier.Int64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if req.ConfigValue.ValueInt64() != winclient.SmbShareMaxConcurrentUserLimit {
+		return
+	}
+	// Guarded rewrite (F03): only normalise when prior state is known and
+	// already 0. Any other prior (null on create, or a foreign value on
+	// update) keeps the configured max so the plan is not rejected as
+	// invalid; convergence to the host's 0 happens via Read's echo below.
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() {
+		return
+	}
+	if req.StateValue.ValueInt64() != 0 {
+		return
+	}
+	resp.PlanValue = types.Int64Value(0)
+	resp.Diagnostics.AddAttributeWarning(req.Path, "Unlimited concurrent user limit normalised",
+		fmt.Sprintf("concurrent_user_limit %d means unlimited; the host stores unlimited as 0, so the plan is normalised to 0.",
+			winclient.SmbShareMaxConcurrentUserLimit))
 }
 
 // smbShareConfigValidator runs the winclient cross-set validation at plan
@@ -511,11 +591,20 @@ func smbShareSettingsFromModel(ctx context.Context, m *windowsSmbShareModel, dia
 	if m.CachingMode.IsNull() || m.CachingMode.IsUnknown() {
 		caching = ""
 	}
+	// Defence in depth for F03: the plan modifier already normalises the
+	// unlimited upper bound to 0, but a value reaching the handler without
+	// the modifier (or a stale plan) must still hit the host as 0, the
+	// value the host stores for unlimited.
+	limit := m.ConcurrentUserLimit.ValueInt64()
+	if !m.ConcurrentUserLimit.IsNull() && !m.ConcurrentUserLimit.IsUnknown() &&
+		limit == winclient.SmbShareMaxConcurrentUserLimit {
+		limit = 0
+	}
 	return winclient.SmbShareSettings{
 		Description:           m.Description.ValueString(),
 		FolderEnumerationMode: folderMode,
 		CachingMode:           caching,
-		ConcurrentUserLimit:   m.ConcurrentUserLimit.ValueInt64(),
+		ConcurrentUserLimit:   limit,
 		EncryptData:           m.EncryptData.ValueBool(),
 		FullAccess:            full,
 		ChangeAccess:          change,
@@ -691,8 +780,22 @@ func applySmbShareInfo(ctx context.Context, m *windowsSmbShareModel, st *winclie
 	m.Name = types.StringValue(name)
 
 	sharePath := st.Path
-	if m.Path.ValueString() != "" && strings.EqualFold(m.Path.ValueString(), st.Path) {
-		sharePath = m.Path.ValueString()
+	if planned := m.Path.ValueString(); planned != "" {
+		// The configured spelling is preserved in state while it denotes
+		// the observed directory: a trailing backslash normalises away on
+		// the host (NormalizeSmbSharePath), but path is Required (not
+		// Computed), so a plan-time rewrite would be rejected as an
+		// invalid plan on core v1.16.5 (same reason the net_ip_address /
+		// net_route fixes reject instead of rewriting, and the iis_binding
+		// fix preserves the configured spelling). Preserving the spelling
+		// keeps plan and state concordant (F02: no "inconsistent result
+		// after apply"); a genuinely different directory surfaces the
+		// observed value so the next plan reconciles it.
+		if norm, err := winclient.NormalizeSmbSharePath(planned); err == nil && strings.EqualFold(norm, st.Path) {
+			sharePath = planned
+		} else if strings.EqualFold(planned, st.Path) {
+			sharePath = planned
+		}
 	}
 	m.Path = types.StringValue(sharePath)
 
@@ -703,7 +806,18 @@ func applySmbShareInfo(ctx context.Context, m *windowsSmbShareModel, st *winclie
 	}
 	m.FolderEnumerationMode = types.StringValue(st.FolderEnumerationMode)
 	m.CachingMode = types.StringValue(st.CachingMode)
-	m.ConcurrentUserLimit = types.Int64Value(st.ConcurrentUserLimit)
+	// The host stores unlimited as 0 while the configuration may spell it
+	// as 4294967295: when the model already holds the max spelling (plan on
+	// create/update-from-nonzero, or prior on Read) and the host reports 0,
+	// the configured spelling is preserved in state so plan and state agree
+	// (F03, same state-echoes-config pattern as the F02 path preservation).
+	// A genuinely different host limit surfaces the observed value.
+	if limit := m.ConcurrentUserLimit; !limit.IsNull() && !limit.IsUnknown() &&
+		limit.ValueInt64() == winclient.SmbShareMaxConcurrentUserLimit && st.ConcurrentUserLimit == 0 {
+		m.ConcurrentUserLimit = types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit)
+	} else {
+		m.ConcurrentUserLimit = types.Int64Value(st.ConcurrentUserLimit)
+	}
 	m.EncryptData = types.BoolValue(st.EncryptData)
 	m.Special = types.BoolValue(st.Special)
 
