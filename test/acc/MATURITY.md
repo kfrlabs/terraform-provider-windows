@@ -19,7 +19,8 @@ campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN
 campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
-campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
+campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
+campagne `test/acc-cycles-local_group_member-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
 
 ## Échelle
 
@@ -33,9 +34,9 @@ campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` at
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 21 · Partielles : 5 · Standard CI : 8.
+Mûres : 22 · Partielles : 5 · Standard CI : 7.
 
-### Mûres (20)
+### Mûres (22)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -60,6 +61,7 @@ Mûres : 21 · Partielles : 5 · Standard CI : 8.
 | `dns_client` | Campagne `test/acc-cycles-dns_client-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) écriture mixte v4+v6 (`Set-DnsClientServerAddress -ServerAddresses` unique) → `NameServer` REG_SZ bourrées de NULs, relecture `unparsable` → state jamais sauvé + destroy bloqué → écriture mono-famille + split NUL PS et strip NUL Go (sans drop silencieux) ; F02 (high) plan modifier canonicalisant une config connue → `Provider produced invalid plan` (core v1.16.5) → suppression du modifier + validateur `canonical form` `got/want` (style `net_ip_address` F01). Re-vérifiés live (reruns verts + rechecks cycles 3–4 : adversarial/drift 9/9, DS/idempotence/import 5/5). Cycle 1 : 5/9 puis 4/4, cycle 2 : 12/14 puis 2/2 (+16 reclassifié nouveau-contrat), cycle 3 : 9/9, cycle 4 : 5/5 + 3 scenario_error (outputs-staleness harness, pas provider). 0 bug provider ouvert. Contexte antérieur : tests scindés (#265), jamais de salvo. Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). |
 | `environment_variable` | Campagne `test/acc-cycles-environment_variable-2612052105` cycles 1–2 (`STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit) | Cycle 1 `lifecycle,idempotence,import` 5/5 (CRUD REG_SZ/REG_EXPAND_SZ in-place, ForceNew name+scope, import OK + 4 IDs invalides rejetés) ; cycle 2 `inputs,negative` 8/8 (valeur vide, littéraux hostiles PS, Unicode, bornes 255/1024/4096, transitions expand, espaces verbatim, 10 combos invalides rejetés au plan). 0 finding ouvert. |
 | `eventlog` | Campagne `test/acc-cycles-eventlog-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) plancher 1 MiB accepté au plan mais hôte arrondit à 1052672 (+4 KiB) → verify strict `did not take effect` + destroy `invalid_size` sur snapshot arrondi ; fix : verify asymétrique, Restore normalisé, état=plan + warnings, normalisation au Read, plan modifier déjà-convergé — re-vérifié live (rerun 2/2 : apply/plan vide/re-apply no-op/destroy + rechecks cycle 4 DS/idempotence/import 7/7). Cycle 1 : 5/5 + 1 scenario_error, cycle 2 : 8/10 puis fix non validé (stashé), cycle 3 : 7 pass + fix validé, cycle 4 : 7/7. 0 ouvert (F02/F03 scenario_error, F04 infra_error : wontfix). Singleton (`restore_on_destroy`, baseline vérifiée après chaque destroy). |
+| `local_group_member` | Campagne `test/acc-cycles-local_group_member-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) SID bien formé mais inexistant accepté au Create → `Apply complete` puis état fantôme évaporé au refresh (Windows clampe les subauthorities > DWORD max et stocke un SID différent) → `validateMemberSIDSyntax` Go-side + sonde d'existence `Translate([NTAccount])` (rejet EC-3 pré-Add) + `Get`-après-`Add` nil en erreur dure. Re-vérifié live (rerun vert 6/6 + rechecks cycles 3–4 : recheck F01, imports mixtes/qualifiés, DS cohérente, plans vides). Cycle 1 : 6/7 (1 scenario_error depends_on), cycle 2 : 9 pass + F01 puis rerun 6/6, cycle 3 : 5/8 (3 scenario_error SAM), cycle 4 : 7/7. 0 bug provider ouvert (F02 scenario_error/wontfix — destroy sur data source toujours en échec, comportement Terraform standard). Contexte antérieur : lane `identity-net`, jamais exercée en live. |
 
 ### Partielles (5) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -71,14 +73,13 @@ Mûres : 21 · Partielles : 5 · Standard CI : 8.
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
-### Standard CI (9) — acc tests + lanes, aucune campagne live
+### Standard CI (7) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
 | `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
-| `local_group_member` | Lane `identity-net`, rien en live. |
 | `net_route` | Fixtures réparées (#275) ; interface TEST uniquement en live. |
 | `registry_key` | Rien en live (cf. `registry_value` partielle). |
 | `smb_share` | Fix 32-bit (#252), rien en live. |

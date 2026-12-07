@@ -27,6 +27,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -351,18 +352,146 @@ func (mc *LocalGroupMemberClient) Get(ctx context.Context, groupSID string, memb
 // resolveMemberSID — translate identity string to SID via NTAccount (EC-3)
 // ---------------------------------------------------------------------------
 
+// maxSIDSubAuthority is the maximum value of a SID subauthority (DWORD max,
+// 2^32-1). Windows clamps larger subauthorities to this value when storing
+// the SID instead of rejecting the Add, which persists a membership under a
+// different SID than the operator supplied (F01). Such input must therefore
+// be rejected before Add.
+const maxSIDSubAuthority uint64 = 4294967295
+
+// maxSIDIdentifierAuthority is the maximum SID identifier authority (2^48-1).
+const maxSIDIdentifierAuthority uint64 = 281474976710655
+
+// validateMemberSIDSyntax reports whether sid is a structurally valid SID
+// string: S-<revision>-<identifierAuthority>-<subAuthority>... with each
+// subauthority in [0, 4294967295].
+//
+// It rejects malformed structure (bad prefix, non-numeric fields, wrong
+// subauthority count) and any subauthority above DWORD max, which Windows
+// would otherwise silently clamp and store (F01). Pure Go-side check, no
+// remote call; resolvability against the account database is probed
+// separately by resolveMemberSID via a SecurityIdentifier round-trip.
+func validateMemberSIDSyntax(sid string) error {
+	parts := strings.Split(sid, "-")
+	if len(parts) < 4 {
+		return fmt.Errorf("SID must have at least 4 dash-separated parts (S-<revision>-<identifierAuthority>-<subAuthority...>")
+	}
+	if !strings.EqualFold(parts[0], "S") {
+		return fmt.Errorf("SID must start with \"S-\"")
+	}
+	if parts[1] == "" {
+		return fmt.Errorf("SID revision is empty")
+	}
+	if _, err := strconv.ParseUint(parts[1], 10, 8); err != nil {
+		return fmt.Errorf("SID revision %q is not a number in [0, 255]", parts[1])
+	}
+	if parts[2] == "" {
+		return fmt.Errorf("SID identifier authority is empty")
+	}
+	if strings.HasPrefix(parts[2], "0x") || strings.HasPrefix(parts[2], "0X") {
+		hex := parts[2][2:]
+		if len(hex) == 0 || len(hex) > 12 {
+			return fmt.Errorf("SID identifier authority %q is not valid hex (0x + 1..12 digits)", parts[2])
+		}
+		for _, r := range hex {
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+				return fmt.Errorf("SID identifier authority %q is not valid hex (0x + 1..12 digits)", parts[2])
+			}
+		}
+		auth, perr := strconv.ParseUint(hex, 16, 64)
+		if perr != nil || auth > maxSIDIdentifierAuthority {
+			return fmt.Errorf("SID identifier authority %q exceeds maximum %d", parts[2], maxSIDIdentifierAuthority)
+		}
+	} else {
+		auth, perr := strconv.ParseUint(parts[2], 10, 64)
+		if perr != nil || auth > maxSIDIdentifierAuthority {
+			return fmt.Errorf("SID identifier authority %q is not a number in [0, %d]", parts[2], maxSIDIdentifierAuthority)
+		}
+	}
+	subs := parts[3:]
+	if len(subs) < 1 || len(subs) > 15 {
+		return fmt.Errorf("SID must carry 1..15 subauthorities, got %d", len(subs))
+	}
+	for _, s := range subs {
+		if s == "" {
+			return fmt.Errorf("SID contains an empty subauthority")
+		}
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				return fmt.Errorf("SID subauthority %q is not a decimal number", s)
+			}
+		}
+		val, perr := strconv.ParseUint(s, 10, 64)
+		if perr != nil || val > maxSIDSubAuthority {
+			return fmt.Errorf("SID subauthority %q exceeds DWORD max (%d); Windows would clamp and store a different SID", s, maxSIDSubAuthority)
+		}
+	}
+	return nil
+}
+
 // resolveMemberSID resolves a member identity string (DOMAIN\user, UPN,
 // bare username) to a Windows SID string via NTAccount.Translate on the
 // remote host.
 //
-// If member already starts with "S-", it is returned as-is without a PS call
-// (skip SID pre-resolution per spec §operations.create Step 1).
+// A member that is already a SID string (case-insensitive "S-" prefix) is
+// validated Go-side for structure and DWORD range and then probed for
+// existence on the target (SecurityIdentifier round-trip to NTAccount):
+// a well-formed but unresolvable SID is rejected with
+// ErrLocalGroupMemberUnresolvable (EC-3, F01) instead of being passed to
+// Add, where Windows would clamp out-of-range subauthorities and store a
+// different SID than the one supplied.
 //
 // On failure, returns ErrLocalGroupMemberUnresolvable with sub_type "local"
 // or "domain" (EC-3, EC-10).
 func (mc *LocalGroupMemberClient) resolveMemberSID(ctx context.Context, member string) (string, error) {
-	if strings.HasPrefix(member, "S-") {
-		return member, nil
+	if len(member) >= 2 && strings.EqualFold(member[:2], "S-") {
+		if verr := validateMemberSIDSyntax(member); verr != nil {
+			return "", NewLocalGroupMemberError(
+				LocalGroupMemberErrorUnresolvable,
+				fmt.Sprintf("member SID %q is not a valid SID: %s", member, verr.Error()),
+				nil,
+				map[string]string{"member": member, "sub_type": "local", "host": mc.c.cfg.Host},
+			)
+		}
+
+		// Syntactically valid — probe existence on the target. An orphaned
+		// or never-existent SID fails the SecurityIdentifier → NTAccount
+		// translation with IdentityNotMappedException and is rejected here
+		// (EC-3) instead of producing a phantom membership via Add (F01).
+		qMember := psQuote(member)
+		script := fmt.Sprintf(`
+try {
+    $sidStr = %s
+    $sidObj = New-Object System.Security.Principal.SecurityIdentifier($sidStr)
+    $null   = $sidObj.Translate([System.Security.Principal.NTAccount])
+    Emit-OK @{ sid = $sidObj.Value }
+} catch {
+    $msg = $_.Exception.Message
+    $sub = if ($msg -match '1355' -or $msg -match 'trusted' -or $msg -match 'domain') {
+               'domain'
+           } else {
+               'local'
+           }
+    Emit-Err 'member_unresolvable' $msg @{ member = %s; sub_type = $sub }
+}
+`, qMember, qMember)
+
+		resp, err := mc.runLGMEnvelope(ctx, "resolve_member_sid", member, script)
+		if err != nil {
+			return "", err
+		}
+
+		// Parse data: {"sid": "S-1-5-..."}
+		var data struct {
+			SID string `json:"sid"`
+		}
+		if jerr := json.Unmarshal(resp.Data, &data); jerr != nil || data.SID == "" {
+			return "", NewLocalGroupMemberError(LocalGroupMemberErrorUnknown,
+				"resolve_member_sid: unexpected response shape",
+				jerr,
+				map[string]string{"member": member, "host": mc.c.cfg.Host})
+		}
+		return data.SID, nil
 	}
 
 	qMember := psQuote(member)
@@ -448,16 +577,21 @@ try {
 // Add adds a single member to the group identified by input.GroupSID.
 //
 // Pre-conditions (in order, per spec §operations.create):
-//  1. SID pre-resolution: if input.Member does not start with "S-", resolve
-//     it via NTAccount.Translate.  On failure → ErrLocalGroupMemberUnresolvable.
+//  1. SID resolution: non-SID identities are resolved via NTAccount.Translate;
+//     SID strings are syntax/range-validated Go-side and probed for existence
+//     on the target.  On failure → ErrLocalGroupMemberUnresolvable.
 //  2. Pre-flight duplicate check via List.  Duplicate → ErrLocalGroupMemberAlreadyExists
 //     with an import hint (EC-1, ADR-LGM-3).
 //
 // After Add-LocalGroupMember succeeds, calls Get to populate the computed
 // attributes (MemberSID, MemberName, PrincipalSource) and returns the
-// resulting *LocalGroupMemberState.
+// resulting *LocalGroupMemberState. A Get that comes back empty after a
+// successful Add is treated as a hard ErrLocalGroupMemberUnresolvable (F01:
+// Create must never persist an unverified membership) instead of falling
+// back to a minimal state.
 func (mc *LocalGroupMemberClient) Add(ctx context.Context, input LocalGroupMemberInput) (*LocalGroupMemberState, error) {
-	// Step 1 — Resolve member SID for pre-flight (skip if already a SID).
+	// Step 1 — Resolve member SID for pre-flight (SID input: syntax/range
+	// validation + existence probe; names: NTAccount translation).
 	resolvedSID, err := mc.resolveMemberSID(ctx, input.Member)
 	if err != nil {
 		// Attach member + host context for EC-3 diagnostic.
@@ -503,19 +637,31 @@ func (mc *LocalGroupMemberClient) Add(ctx context.Context, input LocalGroupMembe
 	}
 
 	// Step 4 — Read back the full state via Get to populate computed attrs.
+	// A nil Get after a successful Add means the membership is not
+	// observable under the resolved SID (F01: Windows clamped and stored a
+	// different SID, or the Add did not persist). Failing closed here keeps
+	// Create from persisting a phantom membership that evaporates at the
+	// next refresh.
 	state, getErr := mc.Get(ctx, input.GroupSID, resolvedSID)
 	if getErr != nil {
 		return nil, getErr
 	}
 	if state == nil {
-		// Unlikely — the member was just added; return a minimal state.
-		return &LocalGroupMemberState{
-			GroupSID:        input.GroupSID,
-			MemberSID:       resolvedSID,
-			MemberName:      resolvedSID,
-			PrincipalSource: "Unknown",
-			ObjectClass:     "Unknown",
-		}, nil
+		return nil, NewLocalGroupMemberError(
+			LocalGroupMemberErrorUnresolvable,
+			fmt.Sprintf(
+				"add: member %q (SID: %s) was not found in group %s on host %s after Add-LocalGroupMember succeeded; refusing to persist an unverified membership",
+				input.Member, resolvedSID, input.GroupSID, mc.c.cfg.Host,
+			),
+			nil,
+			map[string]string{
+				"group_sid":  input.GroupSID,
+				"member_sid": resolvedSID,
+				"member":     input.Member,
+				"sub_type":   "local",
+				"host":       mc.c.cfg.Host,
+			},
+		)
 	}
 	return state, nil
 }

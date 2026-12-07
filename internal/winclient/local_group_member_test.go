@@ -16,7 +16,8 @@
 //	EC-6  All fallbacks fail → empty slice, no error
 //	EC-7  SID case-insensitive match in Get
 //	EC-8  Permission denied on Add
-//	      resolveMemberSID: 5 input formats (DOMAIN\u, MACHINE\u, u, u@d, S-1-5-…)
+//	      resolveMemberSID: 5 input formats (DOMAIN\u, MACHINE\u, u, u@d, S-1-5-… SID validation + existence probe, F01)
+//	      nil Get after Add → hard member_unresolvable error, never a minimal-state fallback (F01)
 //	      Remove: success, idempotent (member/group not found), permission denied
 //	      normalizePrincipalSource: all enum values including integer forms
 //	      mapLGMKind: all known + unknown strings
@@ -543,8 +544,10 @@ func TestLGMGet_SIDCaseInsensitive_EC7(t *testing.T) {
 // resolveMemberSID — 5 identity formats + shortcut for S- prefix
 // ---------------------------------------------------------------------------
 
-func TestResolveMemberSID_SkipIfSIDPrefix(t *testing.T) {
-	// If member starts with "S-", no PS call — returned as-is.
+func TestResolveMemberSID_SIDInputValidated_F01(t *testing.T) {
+	// F01: an S-prefixed member is syntax/range-validated Go-side, then its
+	// existence is probed on the target via a SecurityIdentifier
+	// round-trip — one PS call returning the canonical SID.
 	callCount := 0
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		callCount++
@@ -560,8 +563,128 @@ func TestResolveMemberSID_SkipIfSIDPrefix(t *testing.T) {
 	if sid != "S-1-5-21-100-200-300-500" {
 		t.Errorf("SID = %q, want S-1-5-21-100-200-300-500", sid)
 	}
+	if callCount != 1 {
+		t.Errorf("SID input must be probed with exactly 1 PS call, got %d", callCount)
+	}
+}
+
+func TestResolveMemberSID_SIDSubAuthorityOverflow_F01(t *testing.T) {
+	// F01 repro SID: each 9999999999 subauthority exceeds DWORD max, which
+	// Windows would clamp to 4294967295 and store. Must be rejected Go-side
+	// with EC-3 and zero PS calls.
+	callCount := 0
+	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		callCount++
+		return lgOK(t, lgmSIDRespData("S-1-5-21-100-200-300-500")), "", nil
+	})
+	defer restore()
+
+	mc := lgmNewClient(t)
+	_, err := mc.resolveMemberSID(context.Background(), "S-1-5-21-9999999999-9999999999-9999999999-9999")
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+		t.Fatalf("F01: expected member_unresolvable, got %v", err)
+	}
 	if callCount != 0 {
-		t.Errorf("S- prefix should bypass PS call, but runPowerShell was called %d times", callCount)
+		t.Errorf("overflow SID must be rejected without any PS call, got %d calls", callCount)
+	}
+	var lgme *LocalGroupMemberError
+	if errors.As(err, &lgme) {
+		if lgme.Context["sub_type"] != "local" {
+			t.Errorf("sub_type = %q, want local", lgme.Context["sub_type"])
+		}
+		if lgme.Context["member"] == "" || lgme.Context["host"] == "" {
+			t.Errorf("context must carry member + host, got %+v", lgme.Context)
+		}
+	}
+}
+
+func TestResolveMemberSID_SIDMalformed_F01(t *testing.T) {
+	// Structurally malformed SIDs are rejected Go-side with EC-3, no PS call.
+	cases := []string{
+		"S-1-5-xyz",                   // non-numeric subauthority
+		"S-1-5-21-",                   // empty trailing subauthority
+		"S-1-5",                       // no subauthority at all
+		"S-999-5-21-500",              // revision out of range
+		"S-1-5-21--500",               // empty middle subauthority
+		"s-1-5-21-9999999999-1-2-500", // lowercase prefix still validated (overflow)
+	}
+	for _, in := range cases {
+		callCount := 0
+		restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			callCount++
+			return lgOK(t, lgmSIDRespData("S-1-5-21-100-200-300-500")), "", nil
+		})
+		mc := lgmNewClient(t)
+		_, err := mc.resolveMemberSID(context.Background(), in)
+		restore()
+		if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+			t.Errorf("F01: input %q: expected member_unresolvable, got %v", in, err)
+		}
+		if callCount != 0 {
+			t.Errorf("F01: input %q: malformed SID must not reach the target, got %d PS calls", in, callCount)
+		}
+	}
+}
+
+func TestResolveMemberSID_SIDWellFormedButUnresolvable_F01(t *testing.T) {
+	// Syntactically valid SID that the target cannot translate to an
+	// account (IdentityNotMapped) → EC-3 member_unresolvable from the probe.
+	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		b, _ := json.Marshal(map[string]any{
+			"ok":      false,
+			"kind":    "member_unresolvable",
+			"message": "Some or all identity references could not be translated.",
+			"context": map[string]string{"member": "S-1-5-21-1-2-3-9999", "sub_type": "local"},
+		})
+		return string(b) + "\n", "", nil
+	})
+	defer restore()
+
+	mc := lgmNewClient(t)
+	_, err := mc.resolveMemberSID(context.Background(), "S-1-5-21-1-2-3-9999")
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+		t.Errorf("F01: expected member_unresolvable for nonexistent SID, got %v", err)
+	}
+}
+
+func TestValidateMemberSIDSyntax_F01(t *testing.T) {
+	valid := []string{
+		"S-1-5-32-544",
+		"S-1-5-21-100-200-300-500",
+		"S-1-1-0",
+		"S-1-5-18",
+		"S-1-0x0-0",
+	}
+	for _, sid := range valid {
+		if err := validateMemberSIDSyntax(sid); err != nil {
+			t.Errorf("validateMemberSIDSyntax(%q) = %v, want nil", sid, err)
+		}
+	}
+	invalid := []string{
+		"S-1-5-21-9999999999-1-2-500", // F01 overflow
+		"S-1-5-21-4294967296-1-2-500", // DWORD max + 1
+		"S-1-5-xyz",
+		"S-1-5-",
+		"S-1-5",
+		"X-1-5-32-544",   // bad prefix
+		"S-256-5-32-544", // revision > 255
+		"S-1-5-21--500",  // empty subauthority
+		"S-1-5-21-500-",  // trailing dash
+		"NOT-A-SID",
+	}
+	for _, sid := range invalid {
+		if err := validateMemberSIDSyntax(sid); err == nil {
+			t.Errorf("validateMemberSIDSyntax(%q) = nil, want error", sid)
+		}
+	}
+	// 16 subauthorities exceed the 15 maximum.
+	many := "S-1-5" + strings.Repeat("-1", 16)
+	if err := validateMemberSIDSyntax(many); err == nil {
+		t.Errorf("validateMemberSIDSyntax(16 subauthorities) = nil, want error")
+	}
+	// DWORD max itself is accepted.
+	if err := validateMemberSIDSyntax("S-1-5-21-4294967295-4294967295-4294967295-9999"); err != nil {
+		t.Errorf("DWORD-max subauthorities must be valid, got %v", err)
 	}
 }
 
@@ -775,8 +898,9 @@ func TestLGMRemove_PermissionDenied_EC8(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // Add — success, EC-1 (duplicate), EC-2 (group not found during List),
-//       EC-3 (unresolvable), EC-8 (permission), member-as-SID bypass,
-//       nil-Get fallback, principal source normalisation
+//       EC-3 (unresolvable), EC-8 (permission), member-as-SID validation +
+//       existence probe (F01), nil-Get hard error (F01),
+//       principal source normalisation
 // ---------------------------------------------------------------------------
 
 // lgmAddSuccessSeq returns stub triples for a successful Add with a non-SID member:
@@ -825,11 +949,12 @@ func TestLGMAdd_HappyPath_DomainUser(t *testing.T) {
 	}
 }
 
-func TestLGMAdd_HappyPath_SIDInputBypass(t *testing.T) {
-	// When member starts with "S-", resolveMemberSID skips PS → only 3 PS calls.
+func TestLGMAdd_HappyPath_SIDInput(t *testing.T) {
+	// SID member input: resolveMemberSID validates + probes existence (1 PS
+	// call), then List (pre-flight), addMember, Get — 4 PS calls total.
 	const memberSID = "S-1-5-21-100-200-300-500"
 	seq := [][3]any{
-		// No resolveMemberSID call (SID bypass).
+		{lgOK(t, lgmSIDRespData(memberSID)), "", nil}, // existence probe
 		{lgOK(t, lgmListRespData("primary", nil)), "", nil},
 		{lgOK(t, lgmAddedRespData()), "", nil},
 		{lgOK(t, lgmListRespData("primary", []map[string]any{lgmMemberEntry(memberSID, "WIN01\\Administrator", "Local")})), "", nil},
@@ -847,6 +972,30 @@ func TestLGMAdd_HappyPath_SIDInputBypass(t *testing.T) {
 	}
 	if state.MemberSID != memberSID {
 		t.Errorf("MemberSID = %q", state.MemberSID)
+	}
+}
+
+func TestLGMAdd_SIDOverflowRejected_F01(t *testing.T) {
+	// F01: overflow SID member is rejected at pre-resolution with EC-3 —
+	// Add-LocalGroupMember is never reached (single PS call would be the
+	// probe, but validation fails Go-side with zero calls).
+	callCount := 0
+	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		callCount++
+		return lgOK(t, lgmAddedRespData()), "", nil
+	})
+	defer restore()
+
+	mc := lgmNewClient(t)
+	_, err := mc.Add(context.Background(), LocalGroupMemberInput{
+		GroupSID: "S-1-5-32-544",
+		Member:   "S-1-5-21-9999999999-9999999999-9999999999-9999",
+	})
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+		t.Fatalf("F01: expected member_unresolvable, got %v", err)
+	}
+	if callCount != 0 {
+		t.Errorf("F01: overflow SID must be rejected with zero PS calls, got %d", callCount)
 	}
 }
 
@@ -1001,8 +1150,10 @@ func TestLGMAdd_PermissionDenied_EC8(t *testing.T) {
 	}
 }
 
-func TestLGMAdd_GetReturnsNil_FallbackMinimalState(t *testing.T) {
-	// Edge case: Get returns nil after successful Add → minimal state returned.
+func TestLGMAdd_GetReturnsNil_HardError_F01(t *testing.T) {
+	// F01: Get returns nil after a successful Add (stored SID differs from
+	// the resolved SID, e.g. Windows clamped it) → hard
+	// member_unresolvable error, never a minimal-state fallback.
 	const memberSID = "S-1-5-21-100-200-300-500"
 	seq := [][3]any{
 		{lgOK(t, lgmSIDRespData(memberSID)), "", nil},
@@ -1018,18 +1169,20 @@ func TestLGMAdd_GetReturnsNil_FallbackMinimalState(t *testing.T) {
 		GroupSID: "S-1-5-32-544",
 		Member:   "DOMAIN\\alice",
 	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+		t.Fatalf("F01: expected member_unresolvable hard error, got state=%+v err=%v", state, err)
 	}
-	// Fallback minimal state must have correct SIDs.
-	if state.GroupSID != "S-1-5-32-544" {
-		t.Errorf("GroupSID = %q", state.GroupSID)
+	if state != nil {
+		t.Errorf("F01: state must be nil on post-Add verification failure, got %+v", state)
 	}
-	if state.MemberSID != memberSID {
-		t.Errorf("MemberSID = %q", state.MemberSID)
-	}
-	if state.PrincipalSource != "Unknown" {
-		t.Errorf("PrincipalSource = %q, want Unknown", state.PrincipalSource)
+	var lgme *LocalGroupMemberError
+	if errors.As(err, &lgme) {
+		if lgme.Context["member_sid"] != memberSID {
+			t.Errorf("context[member_sid] = %q, want %q", lgme.Context["member_sid"], memberSID)
+		}
+		if lgme.Context["group_sid"] != "S-1-5-32-544" {
+			t.Errorf("context[group_sid] = %q", lgme.Context["group_sid"])
+		}
 	}
 }
 
