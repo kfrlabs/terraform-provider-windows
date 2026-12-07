@@ -21,7 +21,8 @@ campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` 
 campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-local_group_member-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
-campagne `test/acc-cycles-net_route-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
+campagne `test/acc-cycles-net_route-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
+campagne `test/acc-cycles-registry_key-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir).
 
 ## Échelle
 
@@ -35,9 +36,9 @@ campagne `test/acc-cycles-net_route-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` a
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 23 · Partielles : 5 · Standard CI : 6.
+Mûres : 24 · Partielles : 5 · Standard CI : 5.
 
-### Mûres (23)
+### Mûres (24)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -64,6 +65,7 @@ Mûres : 23 · Partielles : 5 · Standard CI : 6.
 | `eventlog` | Campagne `test/acc-cycles-eventlog-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) plancher 1 MiB accepté au plan mais hôte arrondit à 1052672 (+4 KiB) → verify strict `did not take effect` + destroy `invalid_size` sur snapshot arrondi ; fix : verify asymétrique, Restore normalisé, état=plan + warnings, normalisation au Read, plan modifier déjà-convergé — re-vérifié live (rerun 2/2 : apply/plan vide/re-apply no-op/destroy + rechecks cycle 4 DS/idempotence/import 7/7). Cycle 1 : 5/5 + 1 scenario_error, cycle 2 : 8/10 puis fix non validé (stashé), cycle 3 : 7 pass + fix validé, cycle 4 : 7/7. 0 ouvert (F02/F03 scenario_error, F04 infra_error : wontfix). Singleton (`restore_on_destroy`, baseline vérifiée après chaque destroy). |
 | `local_group_member` | Campagne `test/acc-cycles-local_group_member-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (high) SID bien formé mais inexistant accepté au Create → `Apply complete` puis état fantôme évaporé au refresh (Windows clampe les subauthorities > DWORD max et stocke un SID différent) → `validateMemberSIDSyntax` Go-side + sonde d'existence `Translate([NTAccount])` (rejet EC-3 pré-Add) + `Get`-après-`Add` nil en erreur dure. Re-vérifié live (rerun vert 6/6 + rechecks cycles 3–4 : recheck F01, imports mixtes/qualifiés, DS cohérente, plans vides). Cycle 1 : 6/7 (1 scenario_error depends_on), cycle 2 : 9 pass + F01 puis rerun 6/6, cycle 3 : 5/8 (3 scenario_error SAM), cycle 4 : 7/7. 0 bug provider ouvert (F02 scenario_error/wontfix — destroy sur data source toujours en échec, comportement Terraform standard). Contexte antérieur : lane `identity-net`, jamais exercée en live. |
 | `net_route` | Campagne `test/acc-cycles-net_route-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 2 findings (F01–F02), 2 `regress-*` | F01 (high) `destination_prefix` paddée acceptée au plan (validateur trimmé) puis état canonique écrit → `inconsistent result after apply` → durcissement validateur (rejet plan-time `canonical form` got/want, sans planmodifier invalide sur core v1.16.5, style `net_ip_address` F01) ; F02 (medium) import host-bits normalisé silencieusement via `Masked()` → `not found` au lieu de `Invalid import ID` → rejet host-bits/non-canonique/zone nommant la forme canonique. Re-vérifiés live (reruns verts + rechecks cycles 3–4 : injection, drift, owned_by_other_protocol, already_exists, DS/idempotence/import + plans vides). Cycle 1 : 3/3, cycle 2 : 9/11 puis 4/4, cycle 3 : 8/9 (07 scenario_error/wontfix — Windows accepte les passerelles off-link), cycle 4 : 3/6 (3 scenario_error design — data sans `depends_on`). 0 bug provider ouvert. Interface TEST uniquement, MGMT `risk: forbidden` (scénarios documentés jamais exécutés). Contexte antérieur : fixtures réparées (#275), jamais exercée en live. |
+| `registry_key` | Campagne `test/acc-cycles-registry_key-2612052105` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 1 finding (F01), 1 `regress-*` | F01 (medium) `path` whitespace-only (`"   "`) accepté au plan (exit 0 « 1 to add », parasite à la racine HKCU à l'apply) → rejet plan-time `TrimSpace` (path + segments) dans `validateRegistryPathString` (partagée avec `registry_value`, miroir de la défense serveur `validateRegistryKeyPath`) + cas unitaires (`"   "`, `"SOFTWARE\   \Foo"`, `" . "` invalides ; `"SOFTWARE\My App"` valide). Re-vérifié live (rerun 4/4 : 17, regress-F01, rechecks 09 EC-6a, 16). Cycle 1 : 8/8, cycle 2 : 9 pass + F01 puis 4/4 rerun, cycle 3 : 7 pass + F03 scenario_error (harness smart-quotes/wontfix), cycle 4 : 7 pass + F04 scenario_error (outputs-staleness sans apply/wontfix). 0 bug provider ouvert (F02 scenario_error/wontfix — verify trop strict, contrat destroy conforme). Contexte : jamais exercée en live avant ; `registry_value` déjà Mûre (validateurs EC-6 partagés, F01–F03). |
 
 ### Partielles (5) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -75,14 +77,13 @@ Mûres : 23 · Partielles : 5 · Standard CI : 6.
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
-### Standard CI (7) — acc tests + lanes, aucune campagne live
+### Standard CI (5) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
 | `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
-| `registry_key` | Rien en live (cf. `registry_value` partielle). |
 | `smb_share` | Fix 32-bit (#252), rien en live. |
 | `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
 
