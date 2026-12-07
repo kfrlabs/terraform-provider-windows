@@ -202,12 +202,15 @@ type ClientLocalGroupMember interface {
 	// Add adds a single member to the group identified by input.GroupSID.
 	//
 	// Pre-conditions (in order):
-	//  1. SID pre-resolution: if input.Member does not start with "S-",
-	//     resolve it via NTAccount.Translate. Failure → ErrLocalGroupMemberUnresolvable.
+	//  1. SID resolution: non-SID identities are resolved via
+	//     NTAccount.Translate; SID strings are syntax/range-validated and
+	//     probed for existence on the target (F01). Failure → ErrLocalGroupMemberUnresolvable.
 	//  2. Pre-flight duplicate check via List. Duplicate → ErrLocalGroupMemberAlreadyExists.
 	//
 	// After success: calls Get to populate computed attributes and returns
-	// the resulting *LocalGroupMemberState.
+	// the resulting *LocalGroupMemberState. An empty Get after a successful
+	// Add is a hard ErrLocalGroupMemberUnresolvable (F01), never a
+	// minimal-state fallback.
 	Add(ctx context.Context, input LocalGroupMemberInput) (*LocalGroupMemberState, error)
 
 	// Remove removes the member identified by memberSID from the group.
