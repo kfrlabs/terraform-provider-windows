@@ -30,7 +30,7 @@ campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLE
 
 Mûres : 17 · Partielles : 6 · Standard CI : 11.
 
-### Mûres (16)
+### Mûres (17)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
