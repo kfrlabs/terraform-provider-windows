@@ -246,7 +246,15 @@ func (v registryPathValidator) MarkdownDescription(ctx context.Context) string {
 // traversal-segment rejection. It is used by registryPathValidator (both
 // registry resources) and by the key resource ImportState handler so config
 // validation and import accept the same paths.
+//
+// A whitespace-only path (or segment) is rejected plan-time, mirroring the
+// server-side validateRegistryKeyPath defence (winclient/registry_key.go)
+// which TrimSpaces before its own empty check: without this, `path = "   "`
+// passes the EC-6c/d regex and the segment loop but is refused at apply.
 func validateRegistryPathString(val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("path %q is invalid: must not be empty or whitespace-only (EC-6c/d/e)", val)
+	}
 	upper := strings.ToUpper(val)
 	for _, hive := range knownHiveAbbreviations {
 		if upper == hive || strings.HasPrefix(upper, hive+"\\") {
@@ -257,8 +265,8 @@ func validateRegistryPathString(val string) error {
 		return fmt.Errorf("path %q is invalid: must be non-empty, no leading/trailing backslash, no NUL bytes (EC-6c/d/e)", val)
 	}
 	for _, seg := range strings.Split(val, "\\") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("path %q is invalid: path segments must not be empty, %q, or %q (path traversal)", val, ".", "..")
+		if t := strings.TrimSpace(seg); t == "" || t == "." || t == ".." {
+			return fmt.Errorf("path %q is invalid: path segments must not be empty, whitespace-only, %q, or %q (path traversal)", val, ".", "..")
 		}
 	}
 	return nil
