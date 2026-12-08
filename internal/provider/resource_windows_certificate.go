@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -323,12 +324,15 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 // Validators
 // ---------------------------------------------------------------------------
 
-// certificateStoreNameValidator rejects '/' (the import-ID separator) and
-// '\' (never valid in a store name and fatal to Cert: paths) in store_name.
+// certificateStoreNameValidator rejects '/' (the import-ID separator), '\'
+// (never valid in a store name and fatal to Cert: paths), leading/trailing
+// whitespace (the host trims it, which would otherwise surface as an
+// inconsistent result after apply) and control characters (including CR/LF,
+// which would create a fragile multi-line store name and import ID).
 type certificateStoreNameValidator struct{}
 
 func (v certificateStoreNameValidator) Description(_ context.Context) string {
-	return "Store name must not contain '/' or '\\'."
+	return "Store name must not contain '/' or '\\', leading or trailing whitespace, or control characters."
 }
 
 func (v certificateStoreNameValidator) MarkdownDescription(ctx context.Context) string {
@@ -339,12 +343,30 @@ func (v certificateStoreNameValidator) ValidateString(_ context.Context, req val
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	if strings.ContainsAny(req.ConfigValue.ValueString(), "/\\") {
+	val := req.ConfigValue.ValueString()
+	if strings.ContainsAny(val, "/\\") {
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
 			"Invalid store name",
-			fmt.Sprintf("store_name must not contain '/' or '\\' ('/' separates the parts of the import ID); got %q.", req.ConfigValue.ValueString()),
+			fmt.Sprintf("store_name must not contain '/' or '\\' ('/' separates the parts of the import ID); got %q.", val),
 		)
+	}
+	if val != strings.TrimSpace(val) {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid store name",
+			fmt.Sprintf("store_name must not have leading or trailing whitespace (the host trims it, so %q would not match the planned value); got %q. Use trimspace() if the value comes from file().", val, val),
+		)
+	}
+	for _, r := range val {
+		if unicode.IsControl(r) {
+			resp.Diagnostics.AddAttributeError(
+				req.Path,
+				"Invalid store name",
+				fmt.Sprintf("store_name must not contain control characters (including carriage return or line feed); got %q.", val),
+			)
+			break
+		}
 	}
 }
 

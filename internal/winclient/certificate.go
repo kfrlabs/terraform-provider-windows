@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Compile-time assertion: CertificateClientImpl satisfies CertificateClient.
@@ -166,9 +167,12 @@ var knownCertificateStoreNames = []string{
 // CanonicalCertificateStoreName validates the store name: non-empty and
 // free of "/" (the resource ID separator). Backslashes are rejected too:
 // they never occur in real store names and would corrupt Cert: paths.
-// Well-known store names canonicalise case-insensitively to their canonical
-// spelling (e.g. "my" -> "My"); unknown (custom) names pass through verbatim
-// after trimming surrounding whitespace.
+// Control characters (including CR/LF, which would create a fragile
+// multi-line store name and import ID) are rejected as well: the provider
+// schema validates first, this is defence in depth. Well-known store names
+// canonicalise case-insensitively to their canonical spelling (e.g. "my" ->
+// "My"); unknown (custom) names pass through verbatim after trimming
+// surrounding whitespace.
 func CanonicalCertificateStoreName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -179,6 +183,13 @@ func CanonicalCertificateStoreName(raw string) (string, error) {
 		return "", NewCertificateError(CertificateErrorStoreNotFound,
 			fmt.Sprintf("store name %q must not contain '/' or '\\'", raw), nil,
 			map[string]string{"store_name": raw})
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", NewCertificateError(CertificateErrorStoreNotFound,
+				fmt.Sprintf("store name %q must not contain control characters (including carriage return or line feed)", raw), nil,
+				map[string]string{"store_name": raw})
+		}
 	}
 	for _, known := range knownCertificateStoreNames {
 		if strings.EqualFold(trimmed, known) {
@@ -191,10 +202,14 @@ func CanonicalCertificateStoreName(raw string) (string, error) {
 // canonicalCertificateStoreName validates the store name: non-empty and
 // free of "/" (the resource ID separator). Backslashes are rejected too:
 // they never occur in real store names and would corrupt Cert: paths.
-// The spelling is preserved verbatim (after trimming): case canonicalisation
-// of well-known names happens only at import time via
-// CanonicalCertificateStoreName, so a configured lowercase spelling
-// never diverges from state on the create/read path.
+// Control characters (including CR/LF) are rejected as well (defence in
+// depth alongside the plan-time validator). The spelling is preserved
+// verbatim (after trimming): case canonicalisation of well-known names
+// happens only at import time via CanonicalCertificateStoreName, so a
+// configured lowercase spelling never diverges from state on the
+// create/read path. Leading/trailing whitespace is trimmed here (the
+// plan-time validator rejects it so it never reaches apply); interior
+// control characters are rejected.
 func canonicalCertificateStoreName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -205,6 +220,13 @@ func canonicalCertificateStoreName(raw string) (string, error) {
 		return "", NewCertificateError(CertificateErrorStoreNotFound,
 			fmt.Sprintf("store name %q must not contain '/' or '\\'", raw), nil,
 			map[string]string{"store_name": raw})
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", NewCertificateError(CertificateErrorStoreNotFound,
+				fmt.Sprintf("store name %q must not contain control characters (including carriage return or line feed)", raw), nil,
+				map[string]string{"store_name": raw})
+		}
 	}
 	return trimmed, nil
 }

@@ -328,9 +328,14 @@ func TestCanonicalCertificateStoreName(t *testing.T) {
 	if got, err := canonicalCertificateStoreName("  My  "); err != nil || got != "My" {
 		t.Errorf("padded store = %q, %v", got, err)
 	}
-	for _, bad := range []string{"", "   ", "My/Store", `My\Store`} {
+	for _, bad := range []string{"", "   ", "My/Store", `My\Store`, "My\nStore", "My\rStore", "My\x00Store", "My\tStore"} {
 		if _, err := canonicalCertificateStoreName(bad); err == nil {
 			t.Errorf("store %q must fail", bad)
+		}
+	}
+	for _, bad := range []string{"My\nStore", "My\rStore", "My\x00Store"} {
+		if _, err := CanonicalCertificateStoreName(bad); err == nil {
+			t.Errorf("canonical store %q must fail", bad)
 		}
 	}
 }
