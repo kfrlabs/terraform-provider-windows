@@ -182,14 +182,43 @@ type SmbShareClient interface {
 	Delete(ctx context.Context, name string) error
 }
 
-// ValidateSmbShareName performs the Go-side checks for a share name: length
-// 1-80, no characters Windows forbids in a share name (backslash, slash,
-// brackets, colon, pipe, angle brackets, plus, equals, semicolon, comma,
-// asterisk, question mark, double quote, or control characters), and no
-// reserved administrative share name (IPC$, ADMIN$, <drive-letter>$).
-// The provider schema enforces the same rules at plan time; this is the
-// defence-in-depth check shared by Create/Read/Update/Delete.
+// ValidateSmbShareName performs the Go-side checks for a share name on the
+// managed (create-time) path: length 1-80, no characters Windows forbids in
+// a share name (backslash, slash, brackets, colon, pipe, angle brackets,
+// plus, equals, semicolon, comma, asterisk, question mark, double quote, or
+// control characters), and no reserved administrative share name (IPC$,
+// ADMIN$, <drive-letter>$). The provider schema enforces the same rules at
+// plan time; this is the defence-in-depth check shared by
+// Create/Update/Delete (and resource ImportState). Read uses
+// ValidateSmbShareReadName instead so the data source can observe the
+// special shares Windows owns.
 func ValidateSmbShareName(name string) error {
+	if err := ValidateSmbShareReadName(name); err != nil {
+		return err
+	}
+	upper := strings.ToUpper(name)
+	if upper == "IPC$" || upper == "ADMIN$" {
+		return &SmbShareError{Resource: "windows_smb_share",
+			Kind:    SmbShareErrorInvalidName,
+			Message: fmt.Sprintf("share name %q is a reserved administrative share name", name),
+		}
+	}
+	if len(name) == 2 && upper[1] == '$' && upper[0] >= 'A' && upper[0] <= 'Z' {
+		return &SmbShareError{Resource: "windows_smb_share",
+			Kind:    SmbShareErrorInvalidName,
+			Message: fmt.Sprintf("share name %q is a reserved administrative drive share name (<letter>$)", name),
+		}
+	}
+	return nil
+}
+
+// ValidateSmbShareReadName performs the Go-side checks for a share name on
+// the read path: length 1-80 plus the forbidden-character rule. It
+// deliberately omits the reserved administrative share name rejection
+// (IPC$, ADMIN$, <drive-letter>$): the data source must be able to read the
+// special shares Windows owns (e.g. C$), while Create/Update/Delete and
+// resource ImportState keep the full create-time rejection.
+func ValidateSmbShareReadName(name string) error {
 	if len(name) == 0 || len(name) > 80 {
 		return &SmbShareError{Resource: "windows_smb_share",
 			Kind:    SmbShareErrorInvalidName,
@@ -203,19 +232,6 @@ func ValidateSmbShareName(name string) error {
 				Kind:    SmbShareErrorInvalidName,
 				Message: fmt.Sprintf("share name %q contains a forbidden character (\\ / [ ] : | < > + = ; , * ? \" or a control character)", name),
 			}
-		}
-	}
-	upper := strings.ToUpper(name)
-	if upper == "IPC$" || upper == "ADMIN$" {
-		return &SmbShareError{Resource: "windows_smb_share",
-			Kind:    SmbShareErrorInvalidName,
-			Message: fmt.Sprintf("share name %q is a reserved administrative share name", name),
-		}
-	}
-	if len(name) == 2 && upper[1] == '$' && upper[0] >= 'A' && upper[0] <= 'Z' {
-		return &SmbShareError{Resource: "windows_smb_share",
-			Kind:    SmbShareErrorInvalidName,
-			Message: fmt.Sprintf("share name %q is a reserved administrative drive share name (<letter>$)", name),
 		}
 	}
 	return nil

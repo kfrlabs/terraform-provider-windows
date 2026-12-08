@@ -790,6 +790,173 @@ func TestSmbShareDelete_EmptyName(t *testing.T) {
 	}
 }
 
+// TestValidateSmbShareReadName_SpecialSharesReadable pins F10: the read
+// path accepts the reserved administrative share names (C$, ADMIN$, IPC$)
+// so the data source can observe the special shares Windows owns, while
+// still rejecting empty, overlong and forbidden-character names.
+func TestValidateSmbShareReadName_SpecialSharesReadable(t *testing.T) {
+	for _, n := range []string{"C$", "ADMIN$", "IPC$", "admin$", "c$", "Finance"} {
+		if err := ValidateSmbShareReadName(n); err != nil {
+			t.Errorf("read name %q should be valid, got %v", n, err)
+		}
+	}
+	for _, n := range []string{"", strings.Repeat("a", 81), "a/b", "a:b", "a\x00b"} {
+		if err := ValidateSmbShareReadName(n); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+			t.Errorf("read name %q should yield invalid_name, got %v", n, err)
+		}
+	}
+}
+
+// TestSmbShareRead_SpecialSharesReachHost pins F10 end to end: Read of a
+// special share reaches runSmbSharePowerShell instead of failing Go-side
+// with invalid_name.
+func TestSmbShareRead_SpecialSharesReachHost(t *testing.T) {
+	for _, name := range []string{"C$", "ADMIN$", "IPC$"} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			data := fakeSmbData()
+			data["name"] = name
+			data["special"] = true
+			restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				called = true
+				return smbOK(t, data), "", nil
+			})
+			defer restore()
+
+			s := NewSmbShareClient(newSmbTestClient(t))
+			st, err := s.Read(context.Background(), name)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !called {
+				t.Fatal("Read of a special share must reach the host")
+			}
+			if st == nil || st.Name != name || !st.Special {
+				t.Errorf("unexpected state: %+v", st)
+			}
+		})
+	}
+}
+
+// TestSmbShareWritePaths_StillRejectReservedNames pins the F10 boundary:
+// Create/Update/Delete keep the full create-time reserved-name rejection
+// and never reach the host for them.
+func TestSmbShareWritePaths_StillRejectReservedNames(t *testing.T) {
+	s := NewSmbShareClient(newSmbTestClient(t))
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		t.Error("reserved names must not reach the host on write paths")
+		return "", "", nil
+	})
+	defer restore()
+
+	if _, err := s.Create(context.Background(), SmbShareInput{Name: "C$", Path: `D:\x`}); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Create C$ should yield invalid_name, got %v", err)
+	}
+	if _, err := s.Update(context.Background(), SmbShareUpdateInput{Name: "C$"}); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Update C$ should yield invalid_name, got %v", err)
+	}
+	if err := s.Delete(context.Background(), "C$"); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Delete C$ should yield invalid_name, got %v", err)
+	}
+}
+
+// TestClassifySmbShare_ServiceInstallErrorIsNotNotFound pins F11: the
+// BranchCache host error "The specified service does not exist as an
+// installed service." arrives with CategoryInfo.Category ObjectNotFound
+// (CimException from New-SmbShare -CachingMode BranchCache on a host
+// without BranchCache), so a message-only guard placed after the
+// category/FQID returns is never reached (attempt 2). The guard must test
+// the combined fields ahead of every ObjectNotFound/NotFound return.
+// PowerShell cannot run in unit tests, so this pins the shipped classifier
+// text — the combined-fields guard resolving to unknown and its position
+// ahead of the category, FQID and message not_found returns.
+func TestClassifySmbShare_ServiceInstallErrorIsNotNotFound(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, map[string]any{"found": false}), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if st, err := s.Read(context.Background(), "Finance"); err != nil || st != nil {
+		t.Fatalf("expected (nil, nil) for a missing share, got (%+v, %v)", st, err)
+	}
+	guard := "does not exist as an installed service"
+	catchAll := "cannot find|was not found|no such share|does not exist"
+	guardIdx := strings.Index(gotScript, guard)
+	catchIdx := strings.Index(gotScript, catchAll)
+	if guardIdx < 0 {
+		t.Fatalf("Classify-SmbShare must guard service-installation errors, script missing %q", guard)
+	}
+	if catchIdx < 0 {
+		t.Fatalf("Classify-SmbShare must keep the not_found catch-all, script missing %q", catchAll)
+	}
+	if guardIdx > catchIdx {
+		t.Error("service-installation guard must precede the not_found catch-all or the BranchCache error still classifies as not_found")
+	}
+	// Attempt 2 regression: the live BranchCache record carries
+	// Category ObjectNotFound (and may carry a NotFound FQID), so the
+	// guard must also precede those returns — not just the message
+	// catch-all.
+	for _, probe := range []string{
+		"$cat -match 'ObjectNotFound'",
+		"$fid -match 'NotFound'",
+		"No MSFT_SMBShare objects found",
+	} {
+		idx := strings.Index(gotScript, probe)
+		if idx < 0 {
+			t.Fatalf("Classify-SmbShare must keep the real not_found detection, script missing %q", probe)
+		}
+		if guardIdx > idx {
+			t.Errorf("service-installation guard must precede %q or Category=ObjectNotFound preempts it (F11)", probe)
+		}
+	}
+	// The guard must test the combined error fields (exception, category,
+	// FQID, message), not the message alone: the BranchCache text can sit
+	// in the inner-exception message while $msg alone differs.
+	guardLineStart := strings.LastIndex(gotScript[:guardIdx], "\n")
+	guardLine := gotScript[guardLineStart+1:]
+	if end := strings.Index(guardLine, "\n"); end >= 0 {
+		guardLine = guardLine[:end]
+	}
+	for _, field := range []string{"$cmsg", "$cat", "$fid", "$msg"} {
+		if !strings.Contains(guardLine, field) {
+			t.Errorf("service-installation guard must test combined fields, guard line missing %q, got: %s", field, guardLine)
+		}
+	}
+	lineStart := guardLineStart
+	line := gotScript[lineStart+1:]
+	if end := strings.Index(line, "\n"); end >= 0 {
+		line = line[:end]
+	}
+	if !strings.Contains(line, "return 'unknown'") {
+		t.Errorf("service-installation guard must resolve to unknown, got line: %s", line)
+	}
+}
+
+// TestSmbShareBranchCacheError_IsUnknownNotNotFound: the envelope kind the
+// guarded classifier emits for the BranchCache host failure surfaces as
+// unknown (an honest host error), never not_found (no out-of-band hint).
+func TestSmbShareBranchCacheError_IsUnknownNotNotFound(t *testing.T) {
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return smbErr(t, "unknown", "The specified service does not exist as an installed service."), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	_, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	if err == nil {
+		t.Fatal("expected an error for the missing BranchCache feature")
+	}
+	if IsSmbShareError(err, SmbShareErrorNotFound) {
+		t.Errorf("service-installation failure must not classify as not_found, got %v", err)
+	}
+	if !IsSmbShareError(err, SmbShareErrorUnknown) {
+		t.Errorf("service-installation failure should surface as unknown, got %v", err)
+	}
+}
+
 // TestSyncSmbShareAccess_ResolvesSIDToDisplayName pins F04: Grant/Block
 // -SmbShareAccess reject raw SID spellings ("No mapping between account
 // names and security IDs"), so Sync-SmbShareAccess must translate every

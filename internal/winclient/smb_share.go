@@ -83,16 +83,25 @@ function Classify-SmbShare($Rec) {
     }
   }
   $cmsg = [string]$ex.Message
-  if ($cmsg -match 'LanmanServer') { return 'server_service_unavailable' }
   $cat = [string]$Rec.CategoryInfo.Category
+  $fid = [string]$Rec.FullyQualifiedErrorId
+  $msg = [string]$Rec.Exception.Message
+  # Service-installation errors (e.g. "The specified service does not exist
+  # as an installed service" when BranchCache/PeerDistSvc is not installed)
+  # contain "does not exist" but describe a missing Windows feature, not a
+  # missing share: keep them out of not_found (F11) so the provider does not
+  # claim the share was removed out-of-band. New-SmbShare -CachingMode
+  # BranchCache raises CimException with CategoryInfo.Category ObjectNotFound,
+  # so this guard must precede every category/FQID not_found return and test
+  # the combined fields — a message-only guard after them is never reached.
+  if (($cmsg + ' ' + $cat + ' ' + $fid + ' ' + $msg) -match 'does not exist as an installed service') { return 'unknown' }
+  if ($cmsg -match 'LanmanServer') { return 'server_service_unavailable' }
   if ($cat -match 'ObjectNotFound')     { return 'not_found' }
   if ($cat -match 'ResourceExists')     { return 'already_exists' }
   if ($cat -match 'PermissionDenied|UnauthorizedAccess') { return 'permission_denied' }
   if ($cat -match 'InvalidArgument|InvalidData') { return 'invalid_name' }
-  $fid = [string]$Rec.FullyQualifiedErrorId
   if ($fid -match 'AlreadyExists|ResourceExists') { return 'already_exists' }
   if ($fid -match 'NotFound') { return 'not_found' }
-  $msg = [string]$Rec.Exception.Message
   if ($msg -match 'LanmanServer') { return 'server_service_unavailable' }
   if ($msg -match 'already exists') { return 'already_exists' }
   if ($msg -match 'No MSFT_SMBShare objects found') { return 'not_found' }
@@ -475,9 +484,12 @@ func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*
 
 // Read implements SmbShareClient.Read.
 //
-// Returns (nil, nil) when the share does not exist.
+// Returns (nil, nil) when the share does not exist. Read applies only the
+// read-safe name check (length + forbidden characters): special
+// (administrative) shares such as C$, ADMIN$ and IPC$ are readable — only
+// the resource plan validator and ImportState refuse to manage them.
 func (s *SmbShareClientImpl) Read(ctx context.Context, name string) (*SmbShareInfo, error) {
-	if err := ValidateSmbShareName(name); err != nil {
+	if err := ValidateSmbShareReadName(name); err != nil {
 		return nil, err
 	}
 	script := strings.NewReplacer("@@NAME@@", psQuote(name)).Replace(psSmbShareReadBody)
