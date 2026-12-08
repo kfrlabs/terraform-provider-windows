@@ -84,7 +84,7 @@ func fakeSmbData() map[string]any {
 		"special":                 false,
 		"full_access":             []any{map[string]any{"name": `BUILTIN\Administrators`, "sid": "S-1-5-32-544"}},
 		"change_access":           []any{},
-		"read_access":             []any{map[string]any{"name": "Everyone", "sid": "S-1-1-1"}},
+		"read_access":             []any{map[string]any{"name": "Everyone", "sid": "S-1-1-0"}},
 		"no_access":               []any{},
 	}
 }
@@ -221,9 +221,9 @@ func TestValidateSmbShareSettings_DuplicateAcrossSets(t *testing.T) {
 		t.Errorf("case-insensitive duplicate should yield invalid_name, got %v", err)
 	}
 	// SID-aware: Everyone and its canonical SID are the same trustee.
-	s = SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-1"}}
+	s = SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-0"}}
 	if err := ValidateSmbShareSettings(&s); !IsSmbShareError(err, SmbShareErrorInvalidName) {
-		t.Errorf("Everyone/S-1-1-1 duplicate should yield invalid_name, got %v", err)
+		t.Errorf("Everyone/S-1-1-0 duplicate should yield invalid_name, got %v", err)
 	}
 	// Same principal twice within one set is fine (sets cannot hold it twice).
 	s = SmbShareSettings{FullAccess: []string{"Everyone"}}
@@ -255,15 +255,44 @@ func TestValidateSmbShareSettings_EnumsAndLimit(t *testing.T) {
 }
 
 func TestSmbShareBroadPrincipal(t *testing.T) {
-	for _, p := range []string{"Everyone", "everyone", "S-1-1-1", "Authenticated Users", "S-1-5-11"} {
+	for _, p := range []string{"Everyone", "everyone", "S-1-1-0", "Authenticated Users", "S-1-5-11"} {
 		if !SmbShareBroadPrincipal(p) {
 			t.Errorf("%q should be a broad principal", p)
 		}
 	}
-	for _, p := range []string{`BUILTIN\Administrators`, "S-1-5-32-544", "DOMAIN\\user", ""} {
+	for _, p := range []string{`BUILTIN\Administrators`, "S-1-5-32-544", "DOMAIN\\user", "", "S-1-1-1"} {
 		if SmbShareBroadPrincipal(p) {
 			t.Errorf("%q should not be a broad principal", p)
 		}
+	}
+}
+
+// TestValidateSmbShareSettings_UnknownSIDIsDistinct pins the F04 mirror
+// case: S-1-1-1 is not Everyone's SID (that is S-1-1-0) and resolves to
+// nothing on the host, so Everyone + S-1-1-1 must NOT be flagged as a
+// cross-set duplicate at plan time. The host rejects the unknown SID at
+// apply time with principal_not_found instead.
+func TestValidateSmbShareSettings_UnknownSIDIsDistinct(t *testing.T) {
+	s := SmbShareSettings{FullAccess: []string{"Everyone"}, ReadAccess: []string{"S-1-1-1"}}
+	if err := ValidateSmbShareSettings(&s); err != nil {
+		t.Errorf("Everyone/S-1-1-1 are distinct trustees and must not duplicate, got %v", err)
+	}
+}
+
+// TestValidateSmbShareSettings_DescriptionCountsRunes pins F01 on the
+// winclient side: the limit is SmbShareMaxDescriptionLength runes, so a
+// 256-rune / 318-byte description is valid while 257 runes are not.
+func TestValidateSmbShareSettings_DescriptionCountsRunes(t *testing.T) {
+	s := SmbShareSettings{Description: strings.Repeat("A", 200) + strings.Repeat("é", 50) + "日本語日本語"}
+	if got := len(s.Description); got != 318 {
+		t.Fatalf("fixture must be 318 UTF-8 bytes, got %d", got)
+	}
+	if err := ValidateSmbShareSettings(&s); err != nil {
+		t.Errorf("256-rune description must be valid, got %v", err)
+	}
+	s = SmbShareSettings{Description: strings.Repeat("é", 257)}
+	if err := ValidateSmbShareSettings(&s); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("257-rune description should yield invalid_name, got %v", err)
 	}
 }
 
@@ -489,15 +518,85 @@ func TestSmbShareCreate_NormalisesTrailingBackslash(t *testing.T) {
 }
 
 func TestSmbShareCreate_AlreadyExists(t *testing.T) {
+	calls := 0
 	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
 		return smbErr(t, "already_exists", "SMB share Finance already exists"), "", nil
 	})
 	defer restore()
 
 	s := NewSmbShareClient(newSmbTestClient(t))
-	_, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	st, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
 	if !IsSmbShareError(err, SmbShareErrorAlreadyExists) {
 		t.Errorf("expected already_exists, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("already_exists pre-flight must not persist partial state, got %+v", st)
+	}
+	if calls != 1 {
+		t.Errorf("already_exists pre-flight must not trigger a follow-up Read, got %d host calls", calls)
+	}
+}
+
+// TestSmbShareCreate_PartialFailureReturnsState pins F09: when the grant
+// phase fails after New-SmbShare succeeded, Create must return (st, err) so
+// the provider ADR-0012 branch persists the half-created share (tainted)
+// instead of dropping it.
+func TestSmbShareCreate_PartialFailureReturnsState(t *testing.T) {
+	calls := 0
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
+		if calls == 1 {
+			return smbErr(t, "principal_not_found", "unknown trustee cannot resolve identity"), "", nil
+		}
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			ReadAccess:   []string{"NOSUCHUSER"},
+			ManageAccess: true,
+		},
+	})
+	if !IsSmbShareError(err, SmbShareErrorPrincipalNotFound) {
+		t.Fatalf("expected principal_not_found, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unknown trustee") {
+		t.Errorf("original error message must be preserved, got %q", err.Error())
+	}
+	if st == nil {
+		t.Fatalf("expected partial state alongside the error, got nil")
+	}
+	if st.Name != "Finance" || st.Path != `D:\Shares\Finance` {
+		t.Errorf("unexpected partial state: %+v", st)
+	}
+	if calls != 2 {
+		t.Errorf("expected create + follow-up Read, got %d host calls", calls)
+	}
+}
+
+// TestSmbShareCreate_FailureWithoutShareReturnsNil: when the follow-up Read
+// finds no share (failure before New-SmbShare), Create stays (nil, err).
+func TestSmbShareCreate_FailureWithoutShareReturnsNil(t *testing.T) {
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		if strings.Contains(script, "Get-SmbShareData") && !strings.Contains(script, "New-SmbShare") {
+			return smbOK(t, map[string]any{"found": false}), "", nil
+		}
+		return smbErr(t, "path_not_found", "share path does not exist"), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	if !IsSmbShareError(err, SmbShareErrorPathNotFound) {
+		t.Fatalf("expected path_not_found, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("no share on host must stay (nil, err), got %+v", st)
 	}
 }
 
@@ -558,7 +657,7 @@ func TestSmbShareRead_HappyPath(t *testing.T) {
 // one-element access list arrives as a bare object, not an array.
 func TestSmbShareRead_SingleElementObject(t *testing.T) {
 	data := fakeSmbData()
-	data["read_access"] = map[string]any{"name": "Everyone", "sid": "S-1-1-1"}
+	data["read_access"] = map[string]any{"name": "Everyone", "sid": "S-1-1-0"}
 	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		return smbOK(t, data), "", nil
 	})
@@ -569,7 +668,7 @@ func TestSmbShareRead_SingleElementObject(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if len(st.ReadAccess) != 1 || st.ReadAccess[0].SID != "S-1-1-1" {
+	if len(st.ReadAccess) != 1 || st.ReadAccess[0].SID != "S-1-1-0" {
 		t.Errorf("single-element object not parsed: %+v", st.ReadAccess)
 	}
 }
@@ -623,6 +722,34 @@ func TestSmbShareUpdate_NotFound(t *testing.T) {
 	}
 }
 
+// TestSmbShareUpdate_PartialFailureReturnsState pins the Update half of F09:
+// when Set/Sync fails after part of the change was applied, Update must
+// return (st, err) so the provider ADR-0012 branch persists the partial
+// state; a missing share stays (nil, err).
+func TestSmbShareUpdate_PartialFailureReturnsState(t *testing.T) {
+	calls := 0
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		calls++
+		if calls == 1 {
+			return smbErr(t, "principal_not_found", "unknown trustee cannot resolve identity"), "", nil
+		}
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	st, err := s.Update(context.Background(), SmbShareUpdateInput{Name: "Finance"})
+	if !IsSmbShareError(err, SmbShareErrorPrincipalNotFound) {
+		t.Fatalf("expected principal_not_found, got %v", err)
+	}
+	if st == nil || st.Name != "Finance" {
+		t.Fatalf("expected partial state alongside the error, got %+v", st)
+	}
+	if calls != 2 {
+		t.Errorf("expected update + follow-up Read, got %d host calls", calls)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Delete
 // -----------------------------------------------------------------------------
@@ -660,5 +787,308 @@ func TestSmbShareDelete_EmptyName(t *testing.T) {
 	s := NewSmbShareClient(newSmbTestClient(t))
 	if err := s.Delete(context.Background(), ""); !IsSmbShareError(err, SmbShareErrorInvalidName) {
 		t.Errorf("expected invalid_name, got %v", err)
+	}
+}
+
+// TestValidateSmbShareReadName_SpecialSharesReadable pins F10: the read
+// path accepts the reserved administrative share names (C$, ADMIN$, IPC$)
+// so the data source can observe the special shares Windows owns, while
+// still rejecting empty, overlong and forbidden-character names.
+func TestValidateSmbShareReadName_SpecialSharesReadable(t *testing.T) {
+	for _, n := range []string{"C$", "ADMIN$", "IPC$", "admin$", "c$", "Finance"} {
+		if err := ValidateSmbShareReadName(n); err != nil {
+			t.Errorf("read name %q should be valid, got %v", n, err)
+		}
+	}
+	for _, n := range []string{"", strings.Repeat("a", 81), "a/b", "a:b", "a\x00b"} {
+		if err := ValidateSmbShareReadName(n); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+			t.Errorf("read name %q should yield invalid_name, got %v", n, err)
+		}
+	}
+}
+
+// TestSmbShareRead_SpecialSharesReachHost pins F10 end to end: Read of a
+// special share reaches runSmbSharePowerShell instead of failing Go-side
+// with invalid_name.
+func TestSmbShareRead_SpecialSharesReachHost(t *testing.T) {
+	for _, name := range []string{"C$", "ADMIN$", "IPC$"} {
+		t.Run(name, func(t *testing.T) {
+			called := false
+			data := fakeSmbData()
+			data["name"] = name
+			data["special"] = true
+			restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				called = true
+				return smbOK(t, data), "", nil
+			})
+			defer restore()
+
+			s := NewSmbShareClient(newSmbTestClient(t))
+			st, err := s.Read(context.Background(), name)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !called {
+				t.Fatal("Read of a special share must reach the host")
+			}
+			if st == nil || st.Name != name || !st.Special {
+				t.Errorf("unexpected state: %+v", st)
+			}
+		})
+	}
+}
+
+// TestSmbShareWritePaths_StillRejectReservedNames pins the F10 boundary:
+// Create/Update/Delete keep the full create-time reserved-name rejection
+// and never reach the host for them.
+func TestSmbShareWritePaths_StillRejectReservedNames(t *testing.T) {
+	s := NewSmbShareClient(newSmbTestClient(t))
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		t.Error("reserved names must not reach the host on write paths")
+		return "", "", nil
+	})
+	defer restore()
+
+	if _, err := s.Create(context.Background(), SmbShareInput{Name: "C$", Path: `D:\x`}); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Create C$ should yield invalid_name, got %v", err)
+	}
+	if _, err := s.Update(context.Background(), SmbShareUpdateInput{Name: "C$"}); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Update C$ should yield invalid_name, got %v", err)
+	}
+	if err := s.Delete(context.Background(), "C$"); !IsSmbShareError(err, SmbShareErrorInvalidName) {
+		t.Errorf("Delete C$ should yield invalid_name, got %v", err)
+	}
+}
+
+// TestClassifySmbShare_ServiceInstallErrorIsNotNotFound pins F11: the
+// BranchCache host error "The specified service does not exist as an
+// installed service." arrives with CategoryInfo.Category ObjectNotFound
+// (CimException from New-SmbShare -CachingMode BranchCache on a host
+// without BranchCache), so a message-only guard placed after the
+// category/FQID returns is never reached (attempt 2). The guard must test
+// the combined fields ahead of every ObjectNotFound/NotFound return.
+// PowerShell cannot run in unit tests, so this pins the shipped classifier
+// text — the combined-fields guard resolving to unknown and its position
+// ahead of the category, FQID and message not_found returns.
+func TestClassifySmbShare_ServiceInstallErrorIsNotNotFound(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, map[string]any{"found": false}), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if st, err := s.Read(context.Background(), "Finance"); err != nil || st != nil {
+		t.Fatalf("expected (nil, nil) for a missing share, got (%+v, %v)", st, err)
+	}
+	guard := "does not exist as an installed service"
+	catchAll := "cannot find|was not found|no such share|does not exist"
+	guardIdx := strings.Index(gotScript, guard)
+	catchIdx := strings.Index(gotScript, catchAll)
+	if guardIdx < 0 {
+		t.Fatalf("Classify-SmbShare must guard service-installation errors, script missing %q", guard)
+	}
+	if catchIdx < 0 {
+		t.Fatalf("Classify-SmbShare must keep the not_found catch-all, script missing %q", catchAll)
+	}
+	if guardIdx > catchIdx {
+		t.Error("service-installation guard must precede the not_found catch-all or the BranchCache error still classifies as not_found")
+	}
+	// Attempt 2 regression: the live BranchCache record carries
+	// Category ObjectNotFound (and may carry a NotFound FQID), so the
+	// guard must also precede those returns — not just the message
+	// catch-all.
+	for _, probe := range []string{
+		"$cat -match 'ObjectNotFound'",
+		"$fid -match 'NotFound'",
+		"No MSFT_SMBShare objects found",
+	} {
+		idx := strings.Index(gotScript, probe)
+		if idx < 0 {
+			t.Fatalf("Classify-SmbShare must keep the real not_found detection, script missing %q", probe)
+		}
+		if guardIdx > idx {
+			t.Errorf("service-installation guard must precede %q or Category=ObjectNotFound preempts it (F11)", probe)
+		}
+	}
+	// The guard must test the combined error fields (exception, category,
+	// FQID, message), not the message alone: the BranchCache text can sit
+	// in the inner-exception message while $msg alone differs.
+	guardLineStart := strings.LastIndex(gotScript[:guardIdx], "\n")
+	guardLine := gotScript[guardLineStart+1:]
+	if end := strings.Index(guardLine, "\n"); end >= 0 {
+		guardLine = guardLine[:end]
+	}
+	for _, field := range []string{"$cmsg", "$cat", "$fid", "$msg"} {
+		if !strings.Contains(guardLine, field) {
+			t.Errorf("service-installation guard must test combined fields, guard line missing %q, got: %s", field, guardLine)
+		}
+	}
+	lineStart := guardLineStart
+	line := gotScript[lineStart+1:]
+	if end := strings.Index(line, "\n"); end >= 0 {
+		line = line[:end]
+	}
+	if !strings.Contains(line, "return 'unknown'") {
+		t.Errorf("service-installation guard must resolve to unknown, got line: %s", line)
+	}
+}
+
+// TestSmbShareBranchCacheError_IsUnknownNotNotFound: the envelope kind the
+// guarded classifier emits for the BranchCache host failure surfaces as
+// unknown (an honest host error), never not_found (no out-of-band hint).
+func TestSmbShareBranchCacheError_IsUnknownNotNotFound(t *testing.T) {
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return smbErr(t, "unknown", "The specified service does not exist as an installed service."), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	_, err := s.Create(context.Background(), SmbShareInput{Name: "Finance", Path: `D:\Shares\Finance`})
+	if err == nil {
+		t.Fatal("expected an error for the missing BranchCache feature")
+	}
+	if IsSmbShareError(err, SmbShareErrorNotFound) {
+		t.Errorf("service-installation failure must not classify as not_found, got %v", err)
+	}
+	if !IsSmbShareError(err, SmbShareErrorUnknown) {
+		t.Errorf("service-installation failure should surface as unknown, got %v", err)
+	}
+}
+
+// TestClassifySmbShare_OrphanedSidNoMappingIsPrincipalNotFound pins F13: an
+// orphaned well-formed SID passes Resolve-SmbShareSID (format-valid, no
+// IdentityNotMappedException) and reaches Grant-SmbShareAccess verbatim via
+// the F04 raw-spelling fallback, where the host raises CimException "No
+// mapping between account names and security IDs was done." The classifier
+// must map that message to principal_not_found (not unknown) so the provider
+// renders "unknown trustee". PowerShell cannot run in unit tests, so this
+// pins the shipped classifier text — the token on the principal_not_found
+// -match line, and nowhere on a not_found line (narrowness: the token shares
+// no substring with the not_found catch-all, so real missing-share records
+// keep classifying as not_found).
+func TestClassifySmbShare_OrphanedSidNoMappingIsPrincipalNotFound(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, map[string]any{"found": false}), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if st, err := s.Read(context.Background(), "Finance"); err != nil || st != nil {
+		t.Fatalf("expected (nil, nil) for a missing share, got (%+v, %v)", st, err)
+	}
+	var classifierLine string
+	for _, line := range strings.Split(gotScript, "\n") {
+		if strings.Contains(line, "No mapping between") && strings.Contains(line, "-match") {
+			classifierLine = line
+		}
+		if strings.Contains(line, "No mapping between") && strings.Contains(line, "return 'not_found'") {
+			t.Errorf("orphaned-SID token must not appear on a not_found line or real missing shares misclassify, got: %s", line)
+		}
+	}
+	if classifierLine == "" {
+		t.Fatal("Classify-SmbShare must match the orphaned-SID host message, script missing 'No mapping between' on a -match line")
+	}
+	if !strings.Contains(classifierLine, "return 'principal_not_found'") {
+		t.Errorf("orphaned-SID token must resolve to principal_not_found, got: %s", classifierLine)
+	}
+}
+
+// TestSyncSmbShareAccess_ResolvesSIDToDisplayName pins F04: Grant/Block
+// -SmbShareAccess reject raw SID spellings ("No mapping between account
+// names and security IDs"), so Sync-SmbShareAccess must translate every
+// desired SID to its NTAccount display name (S-1-1-0 -> Everyone,
+// S-1-5-32-544 -> BUILTIN\Administrators) before granting or blocking. An
+// untranslatable (orphaned) SID falls back to the configured spelling so it
+// still reaches the cmdlet verbatim and surfaces principal_not_found.
+func TestSyncSmbShareAccess_ResolvesSIDToDisplayName(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			FullAccess:   []string{"S-1-5-32-544"},
+			ReadAccess:   []string{"S-1-1-0"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"function Resolve-SmbShareDisplayName",
+		"Translate([System.Security.Principal.NTAccount])",
+		"(Resolve-SmbShareDisplayName $sid $p)",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must resolve SIDs to display names, missing %q", want)
+		}
+	}
+	// No desired entry may keep the raw configured spelling for Grant/Block.
+	for _, raw := range []string{
+		"@{ level = 'Full'; name = $p }",
+		"@{ level = 'Change'; name = $p }",
+		"@{ level = 'Read'; name = $p }",
+		"@{ level = 'No'; name = $p }",
+	} {
+		if strings.Contains(gotScript, raw) {
+			t.Errorf("sync script must not pass the raw spelling to Grant/Block, found %q", raw)
+		}
+	}
+	// Revoke paths already use observed host names and must be untouched.
+	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name") {
+		t.Errorf("revoke paths must keep using observed host names, got:\n%s", gotScript)
+	}
+}
+
+// TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock pins F12: stale
+// Deny/No entries must be removed with Unblock-SmbShareAccess, because
+// Revoke-SmbShareAccess silently ignores Deny ACEs (proved live: Revoke on
+// BUILTIN\Guests leaves the Block-created Deny in place, Unblock removes
+// it). Both the Phase 1 level-change revoke and the Phase 2 revoke-stale
+// must branch on the OBSERVED level, and both revoke paths must keep using
+// the observed host names.
+func TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			FullAccess:   []string{"S-1-5-32-544"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Both revoke paths must use the observed host names.
+	for _, want := range []string{
+		"Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+		"Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must revoke via observed host names, missing %q", want)
+		}
+	}
+	// Both phases (level-change revoke and revoke-stale) must branch on the
+	// observed level so Deny/No entries take Unblock and Allow entries keep
+	// Revoke.
+	if got := strings.Count(gotScript, "if ($observed[$sid].level -eq 'No')"); got != 2 {
+		t.Errorf("both sync phases must branch revoke on the observed level, got %d Unblock guards", got)
 	}
 }

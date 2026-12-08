@@ -10,7 +10,7 @@
 //	Schema                   — required/ForceNew/computed attributes, access sets
 //	Name validator           — reserved administrative names rejected
 //	ConfigValidators         — duplicate principal across sets (plan error),
-//	                           SID-aware (Everyone vs S-1-1-1),
+//	                           SID-aware (Everyone vs S-1-1-0),
 //	                           Everyone/Authenticated Users in full/change (warning)
 //	AccessManaged            — all-null sets unmanaged vs configured authoritative
 //	IdentityMatches          — SID-first, bare-name tolerant
@@ -30,6 +30,8 @@ package provider
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +41,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -189,7 +193,7 @@ func okSmbState(name string) *winclient.SmbShareInfo {
 		CachingMode:           "None",
 		EncryptData:           true,
 		FullAccess:            []winclient.SmbShareTrustee{{Name: `BUILTIN\Administrators`, SID: "S-1-5-32-544"}},
-		ReadAccess:            []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-1"}},
+		ReadAccess:            []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}},
 	}
 }
 
@@ -364,11 +368,21 @@ func TestSmbShareConfigValidator_DuplicateAcrossSets(t *testing.T) {
 	// SID-aware duplicate: Everyone vs its canonical SID.
 	diags = smbValidatorDiags(t, map[string]tftypes.Value{
 		"full_access": smbStrSet("Everyone"),
-		"read_access": smbStrSet("S-1-1-1"),
+		"read_access": smbStrSet("S-1-1-0"),
 	})
 	if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 1 {
-		t.Errorf("expected 1 duplicate error (Everyone/S-1-1-1), got errors=%d warnings=%d: %v",
+		t.Errorf("expected 1 duplicate error (Everyone/S-1-1-0), got errors=%d warnings=%d: %v",
 			gotErr, gotWarn, smbDiagSummaries(diags))
+	}
+	// F04 mirror: S-1-1-1 is NOT Everyone's SID, so Everyone + S-1-1-1
+	// must not duplicate (the host rejects S-1-1-1 at apply time with
+	// principal_not_found instead).
+	diags = smbValidatorDiags(t, map[string]tftypes.Value{
+		"full_access": smbStrSet("Everyone"),
+		"read_access": smbStrSet("S-1-1-1"),
+	})
+	if gotErr, _ := smbDiagCounts(diags); gotErr != 0 {
+		t.Errorf("Everyone/S-1-1-1 are distinct and must not duplicate, got %v", smbDiagSummaries(diags))
 	}
 }
 
@@ -670,7 +684,7 @@ func TestWindowsSmbShareResource_Read_ManagedPartialNull_ShowsDrift(t *testing.T
 	// Everyone:Read entry — the New-SmbShare default — must surface as drift
 	// instead of staying invisible, so the next plan revokes it.
 	observed := okSmbState("Finance")
-	observed.ReadAccess = []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-1"}}
+	observed.ReadAccess = []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}}
 	fc := &fakeSmbShareClient{readOut: observed}
 	r := &windowsSmbShareResource{client: fc}
 
@@ -814,7 +828,7 @@ func TestReconcileSmbShareSet_UnknownElementPassthrough(t *testing.T) {
 	}
 	var diags diag.Diagnostics
 	got := reconcileSmbShareSet(ctx, declared,
-		[]winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-1"}}, true, &diags)
+		[]winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}}, true, &diags)
 	if diags.HasError() {
 		t.Errorf("unknown elements must pass through without error, got %v", smbDiagSummaries(diags))
 	}
@@ -1115,6 +1129,271 @@ func TestWindowsSmbShareResource_Create_StalledTransportIsBounded(t *testing.T) 
 	}
 	if elapsed > 30*time.Second {
 		t.Errorf("Create blocked for %v with a 200ms timeout", elapsed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F01: description counts runes, not bytes
+// ---------------------------------------------------------------------------
+
+func TestSmbShareDescriptionValidator_RunesNotBytes(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		val     types.String
+		wantErr bool
+	}{
+		{"256 ascii passes", types.StringValue(strings.Repeat("A", 256)), false},
+		{"256 multi-byte runes pass", types.StringValue(strings.Repeat("é", 256)), false},
+		// F01: 200 ASCII + 50 e-acute + 6 CJK = 256 runes / 318 UTF-8 bytes.
+		{"F01 256 runes 318 bytes passes", types.StringValue(
+			strings.Repeat("A", 200) + strings.Repeat("é", 50) + "日本語日本語"), false},
+		{"257 ascii fails", types.StringValue(strings.Repeat("A", 257)), true},
+		{"257 multi-byte runes fail", types.StringValue(strings.Repeat("é", 257)), true},
+		{"null skips", types.StringNull(), false},
+		{"unknown skips", types.StringUnknown(), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &validator.StringResponse{}
+			smbShareDescriptionValidator{}.ValidateString(ctx, validator.StringRequest{
+				Path: path.Root("description"), ConfigValue: tc.val,
+			}, resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Errorf("wantErr=%v, got %v", tc.wantErr, resp.Diagnostics)
+			}
+		})
+	}
+	var descValidator smbShareDescriptionValidator
+	if got := descValidator.Description(ctx); got == "" {
+		t.Error("validator Description must not be empty")
+	}
+}
+
+// The schema must carry the rune-counting validator (not LengthAtMost).
+func TestWindowsSmbShareSchema_DescriptionValidatorIsRuneCounting(t *testing.T) {
+	s := windowsSmbShareSchemaDefinition(context.Background())
+	a, ok := s.Attributes["description"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", s.Attributes["description"])
+	}
+	found := false
+	for _, v := range a.Validators {
+		if _, ok := v.(smbShareDescriptionValidator); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("description must carry smbShareDescriptionValidator (rune counting, F01)")
+	}
+	// A 256-rune / 318-byte description must survive schema validation.
+	resp := &validator.StringResponse{}
+	for _, v := range a.Validators {
+		v.ValidateString(context.Background(), validator.StringRequest{
+			Path:        path.Root("description"),
+			ConfigValue: types.StringValue(strings.Repeat("A", 200) + strings.Repeat("é", 50) + "日本語日本語"),
+		}, resp)
+	}
+	if resp.Diagnostics.HasError() {
+		t.Errorf("F01 description must pass schema validation, got %v", resp.Diagnostics)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F02: trailing-backslash path preserves the planned spelling in state
+// ---------------------------------------------------------------------------
+
+func TestApplySmbShareInfo_PreservesPlannedPathSpelling(t *testing.T) {
+	ctx := context.Background()
+	var diags diag.Diagnostics
+	// Planned with trailing backslash, host stores the normalised form:
+	// state keeps the planned spelling so plan and state agree (F02).
+	m := &windowsSmbShareModel{Path: types.StringValue(`D:\Shares\Trail\`)}
+	st := okSmbState("Finance")
+	st.Path = `D:\Shares\Trail`
+	applySmbShareInfo(ctx, m, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got := m.Path.ValueString(); got != `D:\Shares\Trail\` {
+		t.Errorf("planned path spelling must be preserved, got %q", got)
+	}
+	// A genuinely different directory surfaces the observed value.
+	m2 := &windowsSmbShareModel{Path: types.StringValue(`D:\Shares\Other`)}
+	applySmbShareInfo(ctx, m2, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got := m2.Path.ValueString(); got != `D:\Shares\Trail` {
+		t.Errorf("out-of-band path must surface the observed value, got %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F03: `special` keeps prior state while unknown (no perpetual diff)
+// ---------------------------------------------------------------------------
+
+func TestSmbShareSpecialUsesStateForUnknown(t *testing.T) {
+	s := windowsSmbShareSchemaDefinition(context.Background())
+	a, ok := s.Attributes["special"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("expected schema.BoolAttribute, got %T", s.Attributes["special"])
+	}
+	if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], boolplanmodifier.UseStateForUnknown()) {
+		t.Errorf("special must carry boolplanmodifier.UseStateForUnknown() (F03), got %#v", a.PlanModifiers)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F03: Read echoes the configured max spelling when the host reports 0
+// ---------------------------------------------------------------------------
+
+func TestApplySmbShareInfo_PreservesConfiguredUnlimitedLimit(t *testing.T) {
+	ctx := context.Background()
+	var diags diag.Diagnostics
+	// Configured max (plan on create / update-from-nonzero, or prior on
+	// Read) with the host reporting 0: state keeps the max spelling so plan
+	// and state agree (F03, same echo pattern as the F02 path preservation).
+	m := &windowsSmbShareModel{ConcurrentUserLimit: types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit)}
+	st := okSmbState("Finance")
+	st.ConcurrentUserLimit = 0
+	applySmbShareInfo(ctx, m, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got := m.ConcurrentUserLimit.ValueInt64(); got != winclient.SmbShareMaxConcurrentUserLimit {
+		t.Errorf("configured max must be preserved when the host reports 0, got %d", got)
+	}
+	// A genuinely different host limit surfaces the observed value.
+	m2 := &windowsSmbShareModel{ConcurrentUserLimit: types.Int64Value(10)}
+	st2 := okSmbState("Finance")
+	st2.ConcurrentUserLimit = 20
+	applySmbShareInfo(ctx, m2, st2, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got := m2.ConcurrentUserLimit.ValueInt64(); got != 20 {
+		t.Errorf("out-of-band limit must surface the observed value, got %d", got)
+	}
+	// Prior 0 with host 0 stays 0.
+	m3 := &windowsSmbShareModel{ConcurrentUserLimit: types.Int64Value(0)}
+	st3 := okSmbState("Finance")
+	st3.ConcurrentUserLimit = 0
+	applySmbShareInfo(ctx, m3, st3, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if got := m3.ConcurrentUserLimit.ValueInt64(); got != 0 {
+		t.Errorf("zero limit must stay 0, got %d", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F03: concurrent_user_limit 4294967295 normalises to 0 at plan time
+// ---------------------------------------------------------------------------
+
+func TestSmbShareConcurrentUserLimitModifier(t *testing.T) {
+	ctx := context.Background()
+	s := windowsSmbShareSchemaDefinition(ctx)
+	a, ok := s.Attributes["concurrent_user_limit"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("expected schema.Int64Attribute, got %T", s.Attributes["concurrent_user_limit"])
+	}
+	found := false
+	for _, pm := range a.PlanModifiers {
+		if _, ok := pm.(smbShareConcurrentUserLimitModifier); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("concurrent_user_limit must carry smbShareConcurrentUserLimitModifier (F03)")
+	}
+	var mod smbShareConcurrentUserLimitModifier
+	if got := mod.Description(ctx); got == "" {
+		t.Error("modifier Description must not be empty")
+	}
+	// The unlimited upper bound normalises to 0 with a warning, but ONLY
+	// when prior state is known and already 0 (plan==prior keeps the plan
+	// valid under core's config-OR-prior rule, F03 attempt 3).
+	req := planmodifier.Int64Request{
+		Path:        path.Root("concurrent_user_limit"),
+		ConfigValue: types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit),
+		PlanValue:   types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit),
+		StateValue:  types.Int64Value(0),
+	}
+	resp := &planmodifier.Int64Response{PlanValue: req.PlanValue}
+	mod.PlanModifyInt64(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diagnostics: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.Equal(types.Int64Value(0)) {
+		t.Errorf("PlanValue = %v, want 0 (unlimited normalised, prior 0, F03)", resp.PlanValue)
+	}
+	warned := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Error("normalisation must warn so the operator sees why the state reads 0")
+	}
+	// Any other prior (null on create, foreign value on update) keeps the
+	// configured max so plan and destroy stay valid; convergence to the
+	// host's 0 happens via the handler (send 0) and Read's echo.
+	for _, tc := range []struct {
+		name   string
+		config types.Int64
+		state  types.Int64
+	}{
+		{"zero stays", types.Int64Value(0), types.Int64Value(0)},
+		{"ordinary value stays", types.Int64Value(10), types.Int64Value(10)},
+		{"null no-op", types.Int64Null(), types.Int64Null()},
+		{"unknown no-op", types.Int64Unknown(), types.Int64Null()},
+		{"max on create (null prior) keeps config", types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit), types.Int64Null()},
+		{"max on update from nonzero keeps config", types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit), types.Int64Value(10)},
+		{"max on prior max keeps config", types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit), types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := planmodifier.Int64Request{
+				Path: path.Root("concurrent_user_limit"), ConfigValue: tc.config,
+				PlanValue: tc.config, StateValue: tc.state,
+			}
+			rs := &planmodifier.Int64Response{PlanValue: r.PlanValue}
+			mod.PlanModifyInt64(ctx, r, rs)
+			if rs.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", rs.Diagnostics)
+			}
+			if !rs.PlanValue.Equal(tc.config) {
+				t.Errorf("PlanValue = %v, want untouched %v", rs.PlanValue, tc.config)
+			}
+		})
+	}
+}
+
+func TestSmbShareSettingsFromModel_NormalisesUnlimitedLimit(t *testing.T) {
+	ctx := context.Background()
+	m := &windowsSmbShareModel{
+		Description:           types.StringNull(),
+		FolderEnumerationMode: types.StringValue(winclient.SmbShareFolderEnumerationUnrestricted),
+		CachingMode:           types.StringValue(winclient.SmbShareCachingManual),
+		ConcurrentUserLimit:   types.Int64Value(winclient.SmbShareMaxConcurrentUserLimit),
+		EncryptData:           types.BoolValue(false),
+		FullAccess:            types.SetNull(types.StringType),
+		ChangeAccess:          types.SetNull(types.StringType),
+		ReadAccess:            types.SetNull(types.StringType),
+		NoAccess:              types.SetNull(types.StringType),
+	}
+	var diags diag.Diagnostics
+	settings, ok := smbShareSettingsFromModel(ctx, m, &diags)
+	if !ok {
+		t.Fatalf("settings must decode, got %v", diags)
+	}
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", diags)
+	}
+	if settings.ConcurrentUserLimit != 0 {
+		t.Errorf("ConcurrentUserLimit = %d, want 0 (unlimited normalised for the host, F03)", settings.ConcurrentUserLimit)
 	}
 }
 

@@ -109,7 +109,7 @@ func smbShareDSState() *winclient.SmbShareInfo {
 		EncryptData:           true,
 		Special:               false,
 		FullAccess:            []winclient.SmbShareTrustee{{Name: `BUILTIN\Administrators`, SID: "S-1-5-32-544"}},
-		ReadAccess:            []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-1"}},
+		ReadAccess:            []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}},
 	}
 }
 

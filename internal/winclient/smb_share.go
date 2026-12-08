@@ -83,21 +83,30 @@ function Classify-SmbShare($Rec) {
     }
   }
   $cmsg = [string]$ex.Message
-  if ($cmsg -match 'LanmanServer') { return 'server_service_unavailable' }
   $cat = [string]$Rec.CategoryInfo.Category
+  $fid = [string]$Rec.FullyQualifiedErrorId
+  $msg = [string]$Rec.Exception.Message
+  # Service-installation errors (e.g. "The specified service does not exist
+  # as an installed service" when BranchCache/PeerDistSvc is not installed)
+  # contain "does not exist" but describe a missing Windows feature, not a
+  # missing share: keep them out of not_found (F11) so the provider does not
+  # claim the share was removed out-of-band. New-SmbShare -CachingMode
+  # BranchCache raises CimException with CategoryInfo.Category ObjectNotFound,
+  # so this guard must precede every category/FQID not_found return and test
+  # the combined fields — a message-only guard after them is never reached.
+  if (($cmsg + ' ' + $cat + ' ' + $fid + ' ' + $msg) -match 'does not exist as an installed service') { return 'unknown' }
+  if ($cmsg -match 'LanmanServer') { return 'server_service_unavailable' }
   if ($cat -match 'ObjectNotFound')     { return 'not_found' }
   if ($cat -match 'ResourceExists')     { return 'already_exists' }
   if ($cat -match 'PermissionDenied|UnauthorizedAccess') { return 'permission_denied' }
   if ($cat -match 'InvalidArgument|InvalidData') { return 'invalid_name' }
-  $fid = [string]$Rec.FullyQualifiedErrorId
   if ($fid -match 'AlreadyExists|ResourceExists') { return 'already_exists' }
   if ($fid -match 'NotFound') { return 'not_found' }
-  $msg = [string]$Rec.Exception.Message
   if ($msg -match 'LanmanServer') { return 'server_service_unavailable' }
   if ($msg -match 'already exists') { return 'already_exists' }
   if ($msg -match 'No MSFT_SMBShare objects found') { return 'not_found' }
   if ($msg -match 'cannot find|was not found|no such share|does not exist') { return 'not_found' }
-  if ($msg -match 'cannot resolve|IdentityNotMapped|not a valid (trustee|SID)') { return 'principal_not_found' }
+  if ($msg -match 'cannot resolve|IdentityNotMapped|not a valid (trustee|SID)|No mapping between') { return 'principal_not_found' }
   if ($msg -match 'Access is denied') { return 'permission_denied' }
   return 'unknown'
 }
@@ -120,6 +129,21 @@ function Resolve-SmbShareSID([string]$Id) {
     return ([string]($acct.Translate([System.Security.Principal.SecurityIdentifier])).Value)
   } catch {
     throw (New-Object System.Security.Principal.IdentityNotMappedException(('cannot resolve identity: ' + $Id)))
+  }
+}
+
+# Resolve-SmbShareDisplayName translates a canonical SID to the host's NTAccount
+# display name (e.g. S-1-1-0 -> Everyone, S-1-5-32-544 ->
+# BUILTIN\Administrators) for Grant/Block-SmbShareAccess, which reject raw
+# SID spellings with "No mapping between account names and security IDs"
+# (F04). Failures fall back to the configured spelling so genuinely unknown
+# trustees (orphaned SIDs such as S-1-1-1) still reach the cmdlet verbatim
+# and surface principal_not_found at apply time.
+function Resolve-SmbShareDisplayName([string]$Sid, [string]$Fallback) {
+  try {
+    return ([string]((New-Object System.Security.Principal.SecurityIdentifier($Sid)).Translate([System.Security.Principal.NTAccount]).Value))
+  } catch {
+    return $Fallback
   }
 }
 
@@ -173,8 +197,10 @@ function Get-SmbShareData([string]$Name) {
 # Sync-SmbShareAccess converges the share access list on exactly the desired
 # trustees. Ordering is load-bearing:
 #   Phase 1 grants every desired trustee first (a level change is
-#   revoke-then-grant, because Revoke-SmbShareAccess strips every ACE of the
-#   account), so the share never passes through a state with no access.
+#   revoke-then-grant, because Revoke-SmbShareAccess strips every Allow ACE
+#   of the account while Unblock-SmbShareAccess removes Deny ACEs, which
+#   Revoke silently ignores (F12); the revoke follows the observed level),
+#   so the share never passes through a state with no access.
 #   Phase 2 revokes every observed trustee that is not desired, including the
 #   Everyone:Read entry New-SmbShare creates by default.
 function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, [string[]]$Read, [string[]]$No) {
@@ -182,22 +208,22 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
   foreach ($p in @($Full)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Full'; name = $p }
+    $desired[$sid] = @{ level = 'Full'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($Change)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Change'; name = $p }
+    $desired[$sid] = @{ level = 'Change'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($Read)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'Read'; name = $p }
+    $desired[$sid] = @{ level = 'Read'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
   foreach ($p in @($No)) {
     $sid = Resolve-SmbShareSID $p
     if ($desired.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
-    $desired[$sid] = @{ level = 'No'; name = $p }
+    $desired[$sid] = @{ level = 'No'; name = (Resolve-SmbShareDisplayName $sid $p) }
   }
 
   $observed = @{}
@@ -217,7 +243,15 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     $want = $desired[$sid]
     if ($observed.ContainsKey($sid) -and $observed[$sid].level -eq $want.level) { continue }
     if ($observed.ContainsKey($sid)) {
-      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      # Revoke follows the OBSERVED level, not the desired one: a level
+      # change is revoke-then-grant, and Revoke-SmbShareAccess silently
+      # ignores Deny ACEs (F12), so an observed Deny/No entry needs
+      # Unblock-SmbShareAccess while Allow entries keep Revoke.
+      if ($observed[$sid].level -eq 'No') {
+        Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      } else {
+        Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      }
     }
     if ($want.level -eq 'No') {
       Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
@@ -226,10 +260,15 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     }
   }
 
-  # Phase 2: revoke-stale.
+  # Phase 2: revoke-stale. Revoke follows the observed level for the
+  # same reason as Phase 1 (F12): stale Deny/No entries need Unblock.
   foreach ($sid in @($observed.Keys)) {
     if ($desired.ContainsKey($sid)) { continue }
-    Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    if ($observed[$sid].level -eq 'No') {
+      Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    } else {
+      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    }
   }
 }
 `
@@ -424,6 +463,13 @@ func buildSmbShareScript(body, name, path string, s SmbShareSettings) string {
 // Idempotency is explicit rather than adoptive: a pre-existing share is
 // rejected with SmbShareErrorAlreadyExists carrying an import hint, unlike
 // windows_directory which adopts a pre-existing directory.
+//
+// Partial failure (ADR-0012): when the envelope reports an error after
+// New-SmbShare succeeded (e.g. principal_not_found from Sync-SmbShareAccess),
+// the half-created share is re-read and returned alongside the error so the
+// provider layer can persist it (tainted) instead of dropping it. The
+// already_exists pre-flight returns (nil, err): the share predates this call
+// and carries the import flow, not a tainted state.
 func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*SmbShareInfo, error) {
 	if err := ValidateSmbShareName(input.Name); err != nil {
 		return nil, err
@@ -439,7 +485,7 @@ func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*
 	script := buildSmbShareScript(psSmbShareCreateBody, input.Name, input.Path, input.SmbShareSettings)
 	resp, runErr := s.runSmbShareEnvelope(ctx, "create", input.Name, script)
 	if runErr != nil {
-		return nil, runErr
+		return s.smbSharePartialState(ctx, input.Name, runErr)
 	}
 	st, perr := parseSmbSharePayload(resp.Data, input.Name)
 	if perr != nil {
@@ -453,9 +499,12 @@ func (s *SmbShareClientImpl) Create(ctx context.Context, input SmbShareInput) (*
 
 // Read implements SmbShareClient.Read.
 //
-// Returns (nil, nil) when the share does not exist.
+// Returns (nil, nil) when the share does not exist. Read applies only the
+// read-safe name check (length + forbidden characters): special
+// (administrative) shares such as C$, ADMIN$ and IPC$ are readable — only
+// the resource plan validator and ImportState refuse to manage them.
 func (s *SmbShareClientImpl) Read(ctx context.Context, name string) (*SmbShareInfo, error) {
-	if err := ValidateSmbShareName(name); err != nil {
+	if err := ValidateSmbShareReadName(name); err != nil {
 		return nil, err
 	}
 	script := strings.NewReplacer("@@NAME@@", psQuote(name)).Replace(psSmbShareReadBody)
@@ -471,6 +520,11 @@ func (s *SmbShareClientImpl) Read(ctx context.Context, name string) (*SmbShareIn
 // Applies the mutable share properties with Set-SmbShare -Force and
 // converges the access list when it is managed. Returns
 // SmbShareErrorNotFound when the share does not exist.
+//
+// Partial failure (ADR-0012): same re-read contract as Create — when the
+// envelope reports an error after part of the change was applied, the
+// observed share is returned alongside the error so the provider layer can
+// persist it. A missing share (nil Read) stays (nil, err).
 func (s *SmbShareClientImpl) Update(ctx context.Context, input SmbShareUpdateInput) (*SmbShareInfo, error) {
 	if err := ValidateSmbShareName(input.Name); err != nil {
 		return nil, err
@@ -481,7 +535,7 @@ func (s *SmbShareClientImpl) Update(ctx context.Context, input SmbShareUpdateInp
 	script := buildSmbShareScript(psSmbShareUpdateBody, input.Name, "", input.SmbShareSettings)
 	resp, runErr := s.runSmbShareEnvelope(ctx, "update", input.Name, script)
 	if runErr != nil {
-		return nil, runErr
+		return s.smbSharePartialState(ctx, input.Name, runErr)
 	}
 	st, perr := parseSmbSharePayload(resp.Data, input.Name)
 	if perr != nil {
@@ -503,6 +557,24 @@ func (s *SmbShareClientImpl) Delete(ctx context.Context, name string) error {
 	script := strings.NewReplacer("@@NAME@@", psQuote(name)).Replace(psSmbShareDeleteBody)
 	_, err := s.runSmbShareEnvelope(ctx, "delete", name, script)
 	return err
+}
+
+// smbSharePartialState re-reads the share after a failed Create/Update and
+// returns (st, runErr) when the share exists, so the provider ADR-0012
+// branch can persist the partial state (tainted). It returns (nil, runErr)
+// when there is nothing to persist: the already_exists pre-flight (the share
+// predates this call and carries the import flow), a missing share, or a
+// failed follow-up Read. runErr is always preserved untouched (kind, message,
+// hints); a Read failure never masks it.
+func (s *SmbShareClientImpl) smbSharePartialState(ctx context.Context, name string, runErr error) (*SmbShareInfo, error) {
+	if IsSmbShareError(runErr, SmbShareErrorAlreadyExists) {
+		return nil, runErr
+	}
+	st, readErr := s.Read(ctx, name)
+	if readErr != nil || st == nil {
+		return nil, runErr
+	}
+	return st, runErr
 }
 
 // parseSmbSharePayload converts the JSON data blob into a *SmbShareInfo.
