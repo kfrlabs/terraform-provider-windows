@@ -106,7 +106,7 @@ function Classify-SmbShare($Rec) {
   if ($msg -match 'already exists') { return 'already_exists' }
   if ($msg -match 'No MSFT_SMBShare objects found') { return 'not_found' }
   if ($msg -match 'cannot find|was not found|no such share|does not exist') { return 'not_found' }
-  if ($msg -match 'cannot resolve|IdentityNotMapped|not a valid (trustee|SID)') { return 'principal_not_found' }
+  if ($msg -match 'cannot resolve|IdentityNotMapped|not a valid (trustee|SID)|No mapping between') { return 'principal_not_found' }
   if ($msg -match 'Access is denied') { return 'permission_denied' }
   return 'unknown'
 }

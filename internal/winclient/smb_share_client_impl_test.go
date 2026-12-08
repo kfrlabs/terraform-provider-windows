@@ -957,6 +957,46 @@ func TestSmbShareBranchCacheError_IsUnknownNotNotFound(t *testing.T) {
 	}
 }
 
+// TestClassifySmbShare_OrphanedSidNoMappingIsPrincipalNotFound pins F13: an
+// orphaned well-formed SID passes Resolve-SmbShareSID (format-valid, no
+// IdentityNotMappedException) and reaches Grant-SmbShareAccess verbatim via
+// the F04 raw-spelling fallback, where the host raises CimException "No
+// mapping between account names and security IDs was done." The classifier
+// must map that message to principal_not_found (not unknown) so the provider
+// renders "unknown trustee". PowerShell cannot run in unit tests, so this
+// pins the shipped classifier text — the token on the principal_not_found
+// -match line, and nowhere on a not_found line (narrowness: the token shares
+// no substring with the not_found catch-all, so real missing-share records
+// keep classifying as not_found).
+func TestClassifySmbShare_OrphanedSidNoMappingIsPrincipalNotFound(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, map[string]any{"found": false}), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if st, err := s.Read(context.Background(), "Finance"); err != nil || st != nil {
+		t.Fatalf("expected (nil, nil) for a missing share, got (%+v, %v)", st, err)
+	}
+	var classifierLine string
+	for _, line := range strings.Split(gotScript, "\n") {
+		if strings.Contains(line, "No mapping between") && strings.Contains(line, "-match") {
+			classifierLine = line
+		}
+		if strings.Contains(line, "No mapping between") && strings.Contains(line, "return 'not_found'") {
+			t.Errorf("orphaned-SID token must not appear on a not_found line or real missing shares misclassify, got: %s", line)
+		}
+	}
+	if classifierLine == "" {
+		t.Fatal("Classify-SmbShare must match the orphaned-SID host message, script missing 'No mapping between' on a -match line")
+	}
+	if !strings.Contains(classifierLine, "return 'principal_not_found'") {
+		t.Errorf("orphaned-SID token must resolve to principal_not_found, got: %s", classifierLine)
+	}
+}
+
 // TestSyncSmbShareAccess_ResolvesSIDToDisplayName pins F04: Grant/Block
 // -SmbShareAccess reject raw SID spellings ("No mapping between account
 // names and security IDs"), so Sync-SmbShareAccess must translate every
