@@ -403,6 +403,294 @@ func certificateKeyFlags(location string, exportable bool) string {
 	return base + ")"
 }
 
+// psCertificateKeyAbsent defines Confirm-CertificateKeyAbsent, the F15
+// proof that a private key is really gone (deleted out-of-band) before
+// the remove script skips key deletion. It compares the certificate
+// public RSA modulus against every CAPI container of the four standard
+// RSA providers plus every CNG key of the Software KSP (required) and
+// the Platform KSP (optional, documented skip on hosts without TPM).
+// Any doubt returns Absent = $false (fail-closed): a present-but
+// unopenable key stays a loud key_delete_failed (F14 guard) and non-RSA
+// keys are never proven absent. BCRYPT_RSAKEYBLOB layout: cbPublicExp
+// at offset 8, modulus (big endian, like .NET Modulus) at 24 + cbExp.
+// CAPI PUBLICKEYBLOB layout: bit length at offset 12, modulus (little
+// endian) at offset 20, reversed before compare. Any enumeration error
+// (even on the optional KSP) is fail-closed, never a silent skip.
+const psCertificateKeyAbsent = `
+function Format-KeyAbsentReason([string]$Step, [string]$Hr, [int]$capiSeen, [int]$capiSkipped, [int]$cngSeen, [int]$cngSkipped, [int]$nonRsaSkipped, [bool]$skippedPlatform, [string]$Match) {
+  return ('step=' + $Step + ';hresult=' + $Hr + ';capiSeen=' + $capiSeen + ';capiSkipped=' + $capiSkipped + ';cngSeen=' + $cngSeen + ';cngSkipped=' + $cngSkipped + ';nonRsaSkipped=' + $nonRsaSkipped + ';skippedPlatform=' + $skippedPlatform + ';match=' + $Match)
+}
+
+function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
+  $capiSeen = 0
+  $capiSkipped = 0
+  $cngSeen = 0
+  $cngSkipped = 0
+  $nonRsaSkipped = 0
+  $skippedPlatform = $false
+  $rsaPub = $null
+  try { $rsaPub = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert) } catch { $rsaPub = $null }
+  if ($null -eq $rsaPub) {
+    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'non-rsa' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+  }
+  $pubB64 = ''
+  try { $pubB64 = [Convert]::ToBase64String($rsaPub.ExportParameters($false).Modulus) } catch { $pubB64 = '' }
+  if ($pubB64 -eq '') {
+    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'pubkey' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+  }
+  try {
+    $known = ([System.Management.Automation.PSTypeName]'WinCertKeyAbsentNative').Type
+    if ($null -eq $known) {
+      $nativeSrc = @"
+using System;
+using System.Runtime.InteropServices;
+public class WinCertKeyAbsentKeyName {
+  [MarshalAs(UnmanagedType.LPWStr)]
+  public string Name;
+  [MarshalAs(UnmanagedType.LPWStr)]
+  public string Algo;
+  public uint LegacyKeySpec;
+  public uint Flags;
+}
+public static class WinCertKeyAbsentNative {
+  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+  public static extern bool CryptAcquireContext(out IntPtr phProv, string pszContainer, string pszProvider, uint dwProvType, uint dwFlags);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  public static extern bool CryptGetProvParam(IntPtr hProv, uint dwParam, byte[] pbData, ref uint dwDataLen, uint dwFlags);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  public static extern bool CryptGetUserKey(IntPtr hProv, uint dwKeySpec, out IntPtr phUserKey);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  public static extern bool CryptExportKey(IntPtr hKey, IntPtr hExpKey, uint dwBlobType, uint dwFlags, byte[] pbData, ref uint dwDataLen);
+  [DllImport("advapi32.dll")]
+  public static extern bool CryptDestroyKey(IntPtr hKey);
+  [DllImport("advapi32.dll")]
+  public static extern bool CryptReleaseContext(IntPtr hProv, uint dwFlags);
+  [DllImport("kernel32.dll")]
+  public static extern uint GetLastError();
+  [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
+  public static extern int NCryptOpenStorageProvider(out IntPtr phProvider, string pszProviderName, uint dwFlags);
+  [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
+  public static extern int NCryptEnumKeys(IntPtr hProvider, string pszScope, out IntPtr ppKeyName, ref IntPtr ppEnumState, int dwFlags);
+  [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
+  public static extern int NCryptOpenKey(IntPtr hProvider, out IntPtr phKey, string pszKeyName, uint dwLegacyKeySpec, uint dwFlags);
+  [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
+  public static extern int NCryptExportKey(IntPtr hKey, IntPtr hExportKey, string pszBlobType, IntPtr pParameterList, byte[] pbOutput, int cbOutput, out int pcbResult, int dwFlags);
+  [DllImport("ncrypt.dll", CharSet = CharSet.Unicode)]
+  public static extern int NCryptGetProperty(IntPtr hObject, string pszProperty, byte[] pbOutput, int cbOutput, out int pcbResult, int dwFlags);
+  [DllImport("ncrypt.dll")]
+  public static extern int NCryptFreeObject(IntPtr hObject);
+  [DllImport("ncrypt.dll")]
+  public static extern int NCryptFreeBuffer(IntPtr pvInput);
+}
+"@
+      Add-Type -TypeDefinition $nativeSrc -Language CSharp
+    }
+  } catch {
+    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'native-load' '0xFFFFFFFF' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+  }
+  $PROV_RSA_FULL = 1
+  $CRYPT_VERIFYCONTEXT = 0xF0000000
+  $CRYPT_MACHINE_KEYSET = 0x20
+  $PP_ENUMCONTAINERS = 2
+  $CRYPT_FIRST = 1
+  $CRYPT_NEXT = 2
+  $AT_KEYEXCHANGE = 1
+  $AT_SIGNATURE = 2
+  $PUBLICKEYBLOB = 6
+  $NTE_NO_MORE_ITEMS = [uint32]0x8009002B
+  $NTE_BAD_KEYSET = 0x80090016
+  $NTE_BAD_KEY = 0x80090003
+  $ERROR_NO_MORE_ITEMS = 259
+  $capiProviders = @(
+    'Microsoft Base Cryptographic Provider v1.0',
+    'Microsoft Enhanced Cryptographic Provider v1.0',
+    'Microsoft Strong Cryptographic Provider',
+    'Microsoft Enhanced RSA and AES Cryptographic Provider'
+  )
+  $openFlags = 0
+  if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET }
+  foreach ($prov in $capiProviders) {
+    $hEnum = [IntPtr]::Zero
+    if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hEnum, $null, $prov, $PROV_RSA_FULL, ($openFlags -bor $CRYPT_VERIFYCONTEXT))) {
+      $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
+      return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-enum-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+    }
+    try {
+      $iter = $CRYPT_FIRST
+      while ($true) {
+        $buf = New-Object byte[] 4096
+        $len = [uint32]4096
+        if (-not [WinCertKeyAbsentNative]::CryptGetProvParam($hEnum, $PP_ENUMCONTAINERS, $buf, [ref]$len, $iter)) {
+          $le = [WinCertKeyAbsentNative]::GetLastError()
+          if (($le -eq $NTE_NO_MORE_ITEMS) -or ($le -eq $ERROR_NO_MORE_ITEMS)) { break }
+          $hr = ('0x{0:X8}' -f $le)
+          return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-enum' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+        }
+        $cname = [Text.Encoding]::ASCII.GetString($buf, 0, [int]$len).Trim([char]0)
+        $iter = $CRYPT_NEXT
+        # Per-container open uses $openFlags (the store keyset) WITHOUT
+        # CRYPT_VERIFYCONTEXT so the handle keeps key access rights.
+        $hProv = [IntPtr]::Zero
+        if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hProv, $cname, $prov, $PROV_RSA_FULL, $openFlags)) {
+          $le = [WinCertKeyAbsentNative]::GetLastError()
+          if ($le -eq $NTE_BAD_KEYSET) { $capiSkipped++; continue }
+          $hr = ('0x{0:X8}' -f $le)
+          return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+        }
+        $capiSeen++
+        try {
+          foreach ($spec in @($AT_KEYEXCHANGE, $AT_SIGNATURE)) {
+            $hKey = [IntPtr]::Zero
+            if (-not [WinCertKeyAbsentNative]::CryptGetUserKey($hProv, $spec, [ref]$hKey)) {
+              $le = [WinCertKeyAbsentNative]::GetLastError()
+              if ($le -eq $NTE_BAD_KEY) { continue }
+              $hr = ('0x{0:X8}' -f $le)
+              return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-key' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+            }
+            try {
+              $need = [uint32]0
+              $qok = [WinCertKeyAbsentNative]::CryptExportKey($hKey, [IntPtr]::Zero, $PUBLICKEYBLOB, 0, $null, [ref]$need)
+              if ((-not $qok) -or ($need -lt 21)) {
+                $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $blob = New-Object byte[] $need
+              if (-not [WinCertKeyAbsentNative]::CryptExportKey($hKey, [IntPtr]::Zero, $PUBLICKEYBLOB, 0, $blob, [ref]$need)) {
+                $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              # PUBLICKEYBLOB: BLOBHEADER(8) + RSAPUBKEY(12, bit length at
+              # offset 12) + modulus (little endian) at offset 20.
+              $bitlen = [BitConverter]::ToUInt32($blob, 12)
+              $modlen = [int]($bitlen / 8)
+              if (($modlen -le 0) -or ($blob.Length -lt (20 + $modlen))) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $modLE = [byte[]]($blob[20..(20 + $modlen - 1)])
+              [Array]::Reverse($modLE)
+              if ([Convert]::ToBase64String($modLE) -eq $pubB64) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($prov + '/' + $cname)) }
+              }
+            } finally {
+              [WinCertKeyAbsentNative]::CryptDestroyKey($hKey) | Out-Null
+            }
+          }
+        } finally {
+          [WinCertKeyAbsentNative]::CryptReleaseContext($hProv, 0) | Out-Null
+        }
+      }
+    } finally {
+      [WinCertKeyAbsentNative]::CryptReleaseContext($hEnum, 0) | Out-Null
+    }
+  }
+  # H1: the optional Platform KSP may be missing (no TPM) so its open
+  # failure is a documented skip; the required Software KSP open failure
+  # is fail-closed; ANY enumeration error (even on the optional KSP)
+  # is fail-closed, never a silent skip.
+  $kspRequired = 'Microsoft Software Key Storage Provider'
+  $kspOptional = 'Microsoft Platform Crypto Provider'
+  $ksps = @(
+    @{ Name = $kspRequired; Required = $true }
+    @{ Name = $kspOptional; Required = $false }
+  )
+  foreach ($ksp in $ksps) {
+    $hKsp = [IntPtr]::Zero
+    $st = [WinCertKeyAbsentNative]::NCryptOpenStorageProvider([ref]$hKsp, $ksp.Name, 0)
+    if ($st -ne 0) {
+      $hr = ('0x{0:X8}' -f $st)
+      if ($ksp.Required) {
+        return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+      }
+      $skippedPlatform = $true
+      $cngSkipped++
+      continue
+    }
+    try {
+      $enumState = [IntPtr]::Zero
+      try {
+        while ($true) {
+          $ppName = [IntPtr]::Zero
+          $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, 0)
+          if ([uint32]($st -band 0xFFFFFFFF) -eq $NTE_NO_MORE_ITEMS) { break }
+          if ($st -ne 0) {
+            $hr = ('0x{0:X8}' -f $st)
+            return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-enum' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+          }
+          $cngSeen++
+          try {
+            $kn = [Runtime.InteropServices.Marshal]::PtrToStructure($ppName, [WinCertKeyAbsentKeyName])
+            $hKey = [IntPtr]::Zero
+            $st = [WinCertKeyAbsentNative]::NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, 0)
+            if ($st -ne 0) {
+              $hr = ('0x{0:X8}' -f $st)
+              return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-open-key' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+            }
+            try {
+              $asz = [int]0
+              $st = [WinCertKeyAbsentNative]::NCryptGetProperty($hKey, 'Algorithm Group', $null, 0, [ref]$asz, 0)
+              if (($st -ne 0) -or ($asz -le 0)) {
+                $hr = ('0x{0:X8}' -f $st)
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-alg' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $abuf = New-Object byte[] $asz
+              $st = [WinCertKeyAbsentNative]::NCryptGetProperty($hKey, 'Algorithm Group', $abuf, $asz, [ref]$asz, 0)
+              if ($st -ne 0) {
+                $hr = ('0x{0:X8}' -f $st)
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-alg' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $algo = [Text.Encoding]::Unicode.GetString($abuf, 0, $asz).Trim([char]0)
+              if ($algo -ne 'RSA') {
+                $nonRsaSkipped++
+                continue
+              }
+              $need = [int]0
+              $st = [WinCertKeyAbsentNative]::NCryptExportKey($hKey, [IntPtr]::Zero, 'RSAPUBLICBLOB', [IntPtr]::Zero, $null, 0, [ref]$need, 0)
+              if (($st -ne 0) -or ($need -lt 25)) {
+                $hr = ('0x{0:X8}' -f $st)
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $blob = New-Object byte[] $need
+              $st = [WinCertKeyAbsentNative]::NCryptExportKey($hKey, [IntPtr]::Zero, 'RSAPUBLICBLOB', [IntPtr]::Zero, $blob, $need, [ref]$need, 0)
+              if ($st -ne 0) {
+                $hr = ('0x{0:X8}' -f $st)
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              if ($blob.Length -lt 24) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              # BCRYPT_RSAKEYBLOB: cbPublicExp at offset 8, modulus (big
+              # endian) at 24 + cbExp.
+              $cbExp = [BitConverter]::ToUInt32($blob, 8)
+              $cbMod = [BitConverter]::ToUInt32($blob, 12)
+              if (($cbExp -gt 65536) -or ($cbMod -gt 65536) -or ($cbMod -eq 0)) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $modOff = 24 + $cbExp
+              if ($blob.Length -lt ($modOff + $cbMod)) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              }
+              $mod = [byte[]]($blob[[int]$modOff..([int]($modOff + $cbMod) - 1)])
+              if ([Convert]::ToBase64String($mod) -eq $pubB64) {
+                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($ksp.Name + '/' + $kn.Name)) }
+              }
+            } finally {
+              [WinCertKeyAbsentNative]::NCryptFreeObject($hKey) | Out-Null
+            }
+          } finally {
+            if ($ppName -ne [IntPtr]::Zero) { [WinCertKeyAbsentNative]::NCryptFreeBuffer($ppName) | Out-Null }
+          }
+        }
+      } finally {
+        if ($enumState -ne [IntPtr]::Zero) { [WinCertKeyAbsentNative]::NCryptFreeBuffer($enumState) | Out-Null }
+      }
+    } finally {
+      [WinCertKeyAbsentNative]::NCryptFreeObject($hKsp) | Out-Null
+    }
+  }
+  return @{ Absent = $true; Reason = (Format-KeyAbsentReason 'full-enumeration' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+}
+`
+
 // ---------------------------------------------------------------------------
 // Script builders (every user value via psQuote; payloads via stdin only)
 // ---------------------------------------------------------------------------
@@ -607,13 +895,18 @@ $friendlyName = %s
 // buildCertificateRemoveScript renders the guarded delete. A missing
 // certificate emits Emit-OK null (idempotent delete). The private key is
 // deleted before the store entry is removed, so a key-deletion failure
-// leaves the certificate behind instead of orphaning the key.
+// leaves the certificate behind instead of orphaning the key. When the
+// key deletion throws, Confirm-CertificateKeyAbsent proves whether the
+// key is really gone (deleted out-of-band, F15): a proven absence warns
+// and continues with the store removal, any doubt keeps the loud
+// key_delete_failed error with the machine-readable proof reason in the
+// delete_key context (F14 guard).
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
 	deleteToken := "$false"
 	if deleteKey {
 		deleteToken = "$true"
 	}
-	return psCertificateHeader + fmt.Sprintf(`
+	return psCertificateHeader + psCertificateKeyAbsent + fmt.Sprintf(`
 $storeLocation = %s
 $storeName = %s
 $thumbprint = %s
@@ -632,8 +925,17 @@ $deleteKey = %s
     }
     if ($deleteKey -and $cert[0].HasPrivateKey) {
       try { Remove-CertificatePrivateKey $cert[0] } catch {
-        Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'delete_key' }
-        return
+        $keyErr = $_
+        $absent = $null
+        try { $absent = Confirm-CertificateKeyAbsent $cert[0] $storeLocation } catch { $absent = $null }
+        if (($null -ne $absent) -and ($absent.Absent -eq $true)) {
+          Write-Warning ('The private key for certificate ' + $thumbprint + ' is already absent from every key store (proof: ' + [string]$absent.Reason + '). Continuing with certificate removal.')
+        } else {
+          $proof = 'step=confirm-failed;hresult=0xFFFFFFFF;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match='
+          if (($null -ne $absent) -and ($null -ne $absent.Reason)) { $proof = [string]$absent.Reason }
+          Emit-Err (Classify-Certificate $keyErr) ([string]$keyErr.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'delete_key'; key_absent_reason = $proof }
+          return
+        }
       }
     }
     try { $store.Remove($cert[0]) } catch {

@@ -884,3 +884,49 @@ func TestCertificateDelete_KeyDeleteFailed(t *testing.T) {
 		t.Errorf("key-container failure: want key_delete_failed error, got %v", err)
 	}
 }
+
+// TestCertificateRemoveScript_KeyAbsentProof is the F15 procedural guard:
+// the remove script must keep the Confirm-CertificateKeyAbsent proof
+// (public-modulus comparison over CAPI + CNG) and stay syntactically
+// balanced. Attempt 7 broke the create path with a missing "}"
+// invisible to tests; this pins brace balance on the complete remove
+// script plus the proof markers.
+func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
+	for _, deleteKey := range []bool{true, false} {
+		s := buildCertificateRemoveScript("LocalMachine", "My", "AB", deleteKey)
+		if opens, closes := strings.Count(s, "{"), strings.Count(s, "}"); opens != closes {
+			t.Errorf("deleteKey=%v: unbalanced braces: %d '{' vs %d '}'", deleteKey, opens, closes)
+		}
+	}
+	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+	for _, want := range []string{
+		"Confirm-CertificateKeyAbsent",
+		"Confirm-CertificateKeyAbsent $cert[0]",
+		"Format-KeyAbsentReason",
+		"Microsoft Software Key Storage Provider",
+		"Microsoft Platform Crypto Provider",
+		"CryptAcquireContext",
+		"CryptGetProvParam",
+		"NCryptEnumKeys",
+		"NCryptExportKey",
+		"RSAPUBLICBLOB",
+		"24 + $cbExp",
+		"0x8009002B",
+		"0x80090016",
+		"key_absent_reason",
+		"already absent",
+		"Write-Warning",
+		"skippedPlatform",
+		"nonRsaSkipped",
+		"step = 'delete_key'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("remove script must contain %q", want)
+		}
+	}
+	// F14 guard intact: after a failed proof the original key error is
+	// still classified (key_delete_failed), never swallowed.
+	if !strings.Contains(s, "Emit-Err (Classify-Certificate $keyErr)") {
+		t.Error("remove script must classify the original key error after a failed proof")
+	}
+}
