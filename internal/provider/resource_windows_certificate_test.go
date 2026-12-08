@@ -448,7 +448,7 @@ func TestCertificateStoreNameValidator(t *testing.T) {
 			t.Errorf("store %q must pass, got %v", good, certDiagSummaries(d))
 		}
 	}
-	for _, bad := range []string{"My/Store", `My\Store`} {
+	for _, bad := range []string{"My/Store", `My\Store`, "My ", " My", "  ", "My\nStore", "My\rStore", "My\x00Store", "My\tStore"} {
 		if d := run(bad); !d.HasError() {
 			t.Errorf("store %q must fail", bad)
 		}
