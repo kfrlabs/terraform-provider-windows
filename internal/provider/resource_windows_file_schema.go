@@ -29,6 +29,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -195,6 +196,12 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				ElementType: types.StringType,
+				PlanModifiers: []planmodifier.Set{
+					// F03: a null config keeps the refreshed host attributes
+					// instead of planning unknown, so a write never resets
+					// adopted attributes to Normal unannounced.
+					setplanmodifier.UseStateForUnknown(),
+				},
 				Description: "File attributes to enforce: hidden, readonly, archive, system, temporary.",
 				Validators: []validator.Set{
 					// Attribute-level enum (#324): duplicates the cross-field

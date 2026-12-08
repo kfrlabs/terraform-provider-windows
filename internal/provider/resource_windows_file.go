@@ -153,19 +153,39 @@ func (r *windowsFileResource) ModifyPlan(ctx context.Context, req resource.Modif
 	// Whenever the content actually changes, size_bytes and last_write_time
 	// will differ after the write, so they have to be unknown in the plan or
 	// the apply fails with "Provider produced inconsistent result after apply".
+	// An attributes-only change invalidates them too: Set always rewrites
+	// content and attributes together.
 	if !req.State.Raw.IsNull() {
 		var state windowsFileModel
 		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if state.ContentSHA256.ValueString() != sha {
+		if state.ContentSHA256.ValueString() != sha || !plan.Attributes.Equal(state.Attributes) {
 			plan.SizeBytes = types.Int64Unknown()
 			plan.LastWriteTime = types.StringUnknown()
 		}
 	}
 
 	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+}
+
+// fileUpdateIsNoop reports whether an Update can skip the Set rewrite: the
+// desired bytes hash to the observed SHA-256 and the enforced attributes
+// already match the state. Unknown hashes or attributes are never a no-op:
+// the write must still run so Terraform can validate the result.
+func fileUpdateIsNoop(plan, state windowsFileModel) bool {
+	if plan.ContentSHA256.IsNull() || plan.ContentSHA256.IsUnknown() ||
+		state.ContentSHA256.IsNull() || state.ContentSHA256.IsUnknown() {
+		return false
+	}
+	if plan.ContentSHA256.ValueString() != state.ContentSHA256.ValueString() {
+		return false
+	}
+	if plan.Attributes.IsUnknown() || state.Attributes.IsUnknown() {
+		return false
+	}
+	return plan.Attributes.Equal(state.Attributes)
 }
 
 // markFileObservedUnknown flags every attribute that a write necessarily
@@ -337,6 +357,37 @@ func (r *windowsFileResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// F03: identical bytes with identical attributes need no rewrite. This
+	// happens when only the content representation changed (e.g. an adopted
+	// UTF-8 file moving from `content` to `content_base64` with the same
+	// SHA-256): rewriting would bump last_write_time and, worse, reset host
+	// attributes the config leaves unmanaged. Refresh the observed state
+	// instead, exactly like the iis_binding / iis_app_pool no-op paths.
+	// The refresh Read below reuses the bounded update context resolved
+	// above, like the normal path and iis_site.go.
+	if fileUpdateIsNoop(plan, state) {
+		tflog.Debug(ctx, "windows_file Update: identical content and attributes, refreshing instead of rewriting",
+			map[string]interface{}{"path": plan.Path.ValueString()})
+		plan.Overwrite = types.BoolValue(true)
+		fs, err := r.client.Read(ctx, plan.Path.ValueString())
+		if err != nil {
+			addFileDiag(&resp.Diagnostics, "Update", fmt.Errorf("failed to refresh file state: %w", err))
+			return
+		}
+		if fs == nil {
+			resp.Diagnostics.AddError("File Update failed: file not found",
+				fmt.Sprintf("cannot update %q: the file does not exist on the target host", plan.Path.ValueString()))
+			return
+		}
+		applyFileState(ctx, &plan, fs, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		nullifyWriteOnly(&plan)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
 
 	tflog.Debug(ctx, "windows_file Update", map[string]interface{}{"path": plan.Path.ValueString()})
 

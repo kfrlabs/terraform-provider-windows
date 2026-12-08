@@ -16,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 
@@ -860,5 +861,407 @@ func TestWindowsFileSetSemantics_ReorderIsClean(t *testing.T) {
 	}
 	if !a.Equal(b) {
 		t.Error("attribute sets with the same elements in a different order must be equal")
+	}
+}
+
+// TestWindowsFileAttributesUseStateForUnknown (F03): a null `attributes`
+// config must plan the refreshed host attributes instead of unknown, so an
+// adopted file's attributes (e.g. the archive bit Windows sets on write)
+// are never reset to Normal by an unannounced first write.
+//
+// The plan modifier is asserted behaviorally: an unknown plan with a null
+// config keeps the prior state, while a configured value is left alone.
+func TestWindowsFileAttributesUseStateForUnknown(t *testing.T) {
+	ctx := context.Background()
+	s := fileSchema(t)
+	a, ok := s.Attributes["attributes"].(schema.SetAttribute)
+	if !ok {
+		t.Fatalf("attributes: expected schema.SetAttribute, got %T", s.Attributes["attributes"])
+	}
+	if len(a.PlanModifiers) != 1 {
+		t.Fatalf("attributes must carry exactly one plan modifier, got %v", a.PlanModifiers)
+	}
+	mod := a.PlanModifiers[0]
+
+	state, d := types.SetValueFrom(ctx, types.StringType, []string{"archive"})
+	if d.HasError() {
+		t.Fatalf("SetValueFrom: %v", d)
+	}
+
+	t.Run("unknown plan with null config keeps state", func(t *testing.T) {
+		stateRaw := tftypes.NewValue(fileUpdateObjType(), fileUpdateObjBase(sha256Hex([]byte("regress-f03-adopt"))))
+		req := planmodifier.SetRequest{
+			Path:        path.Root("attributes"),
+			PlanValue:   types.SetUnknown(types.StringType),
+			ConfigValue: types.SetNull(types.StringType),
+			State:       tfsdk.State{Schema: s, Raw: stateRaw},
+			StateValue:  state,
+		}
+		resp := &planmodifier.SetResponse{PlanValue: req.PlanValue}
+		mod.PlanModifySet(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+		}
+		if !resp.PlanValue.Equal(state) {
+			t.Errorf("plan = %v, want prior state %v", resp.PlanValue, state)
+		}
+	})
+
+	t.Run("configured value is left alone", func(t *testing.T) {
+		configured, d := types.SetValueFrom(ctx, types.StringType, []string{"hidden"})
+		if d.HasError() {
+			t.Fatalf("SetValueFrom: %v", d)
+		}
+		req := planmodifier.SetRequest{
+			Path:        path.Root("attributes"),
+			PlanValue:   configured,
+			ConfigValue: configured,
+			StateValue:  state,
+		}
+		resp := &planmodifier.SetResponse{PlanValue: req.PlanValue}
+		mod.PlanModifySet(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+		}
+		if !resp.PlanValue.Equal(configured) {
+			t.Errorf("plan = %v, want configured value %v", resp.PlanValue, configured)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// F03: Update short-circuit on identical bytes + identical attributes
+// ---------------------------------------------------------------------------
+
+// fakeFileResourceClient records Set/Read calls so the F03 Update tests can
+// prove that an identical-bytes update refreshes via Read instead of
+// rewriting through Set.
+type fakeFileResourceClient struct {
+	setCalls  int
+	readCalls int
+	readPath  string
+	setOut    *winclient.FileState
+	setErr    error
+	readOut   *winclient.FileState
+	readErr   error
+}
+
+func (f *fakeFileResourceClient) Set(_ context.Context, _ winclient.FileInput) (*winclient.FileState, error) {
+	f.setCalls++
+	return f.setOut, f.setErr
+}
+
+func (f *fakeFileResourceClient) Read(_ context.Context, path string) (*winclient.FileState, error) {
+	f.readCalls++
+	f.readPath = path
+	return f.readOut, f.readErr
+}
+
+func (f *fakeFileResourceClient) ReadContent(_ context.Context, _ string, _ int64) (*winclient.FileContent, error) {
+	panic("ReadContent not used in Update")
+}
+
+func (f *fakeFileResourceClient) Delete(_ context.Context, _ string) error { return nil }
+
+// fileUpdateObjType mirrors the windows_file resource schema for the F03
+// Update tests.
+func fileUpdateObjType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"id":                              tftypes.String,
+		"path":                            tftypes.String,
+		"content":                         tftypes.String,
+		"content_base64":                  tftypes.String,
+		"content_wo":                      tftypes.String,
+		"content_base64_wo":               tftypes.String,
+		"content_wo_version":              tftypes.String,
+		"source":                          tftypes.String,
+		"source_url":                      tftypes.String,
+		"source_url_sha256":               tftypes.String,
+		"source_url_headers":              tftypes.Map{ElementType: tftypes.String},
+		"source_url_insecure_skip_verify": tftypes.Bool,
+		"download_on":                     tftypes.String,
+		"encoding":                        tftypes.String,
+		"overwrite":                       tftypes.Bool,
+		"create_parents":                  tftypes.Bool,
+		"attributes":                      tftypes.Set{ElementType: tftypes.String},
+		"content_sha256":                  tftypes.String,
+		"size_bytes":                      tftypes.Number,
+		"last_write_time":                 tftypes.String,
+		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+			"create": tftypes.String,
+			"read":   tftypes.String,
+			"update": tftypes.String,
+			"delete": tftypes.String,
+		}},
+	}}
+}
+
+// fileUpdateObjBase is the shared base of the F03 plan/state fixtures: 17
+// ASCII bytes ("regress-f03-adopt") carrying the archive bit, as Windows
+// leaves an adopted file.
+func fileUpdateObjBase(sha string) map[string]tftypes.Value {
+	nullStr := tftypes.NewValue(tftypes.String, nil)
+	nullTimeouts := tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"create": tftypes.String,
+		"read":   tftypes.String,
+		"update": tftypes.String,
+		"delete": tftypes.String,
+	}}, nil)
+	attrs := tftypes.NewValue(tftypes.Set{ElementType: tftypes.String},
+		[]tftypes.Value{tftypes.NewValue(tftypes.String, "archive")})
+	return map[string]tftypes.Value{
+		"id":                              tftypes.NewValue(tftypes.String, `C:\acc\adopt.txt`),
+		"path":                            tftypes.NewValue(tftypes.String, `C:\acc\adopt.txt`),
+		"content":                         nullStr,
+		"content_base64":                  nullStr,
+		"content_wo":                      nullStr,
+		"content_base64_wo":               nullStr,
+		"content_wo_version":              nullStr,
+		"source":                          nullStr,
+		"source_url":                      nullStr,
+		"source_url_sha256":               nullStr,
+		"source_url_headers":              tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
+		"source_url_insecure_skip_verify": tftypes.NewValue(tftypes.Bool, false),
+		"download_on":                     tftypes.NewValue(tftypes.String, fileDownloadOnTerraform),
+		"encoding":                        tftypes.NewValue(tftypes.String, fileEncodingUTF8),
+		"overwrite":                       tftypes.NewValue(tftypes.Bool, true),
+		"create_parents":                  tftypes.NewValue(tftypes.Bool, true),
+		"attributes":                      attrs,
+		"content_sha256":                  tftypes.NewValue(tftypes.String, sha),
+		"size_bytes":                      tftypes.NewValue(tftypes.Number, 17),
+		"last_write_time":                 tftypes.NewValue(tftypes.String, "2026-08-10T00:00:00Z"),
+		"timeouts":                        nullTimeouts,
+	}
+}
+
+// fileUpdateReq builds the Update request for the F03 fixtures. The plan
+// carries the content_base64 representation while the state carries the
+// content representation of the same bytes — the F03 import-adoption shape.
+func fileUpdateReq(t *testing.T, planSHA, stateSHA string, planAttrs map[string]tftypes.Value) (resource.UpdateRequest, *resource.UpdateResponse) {
+	t.Helper()
+	return fileUpdateReqVals(t,
+		tftypes.NewValue(tftypes.String, planSHA),
+		tftypes.NewValue(tftypes.String, stateSHA),
+		planAttrs)
+}
+
+// fileUpdateReqVals is fileUpdateReq with caller-supplied SHA values, so
+// tests can inject unknown SHAs on the fail-closed paths.
+func fileUpdateReqVals(t *testing.T, planSHA, stateSHA tftypes.Value, planAttrs map[string]tftypes.Value) (resource.UpdateRequest, *resource.UpdateResponse) {
+	t.Helper()
+	s := fileSchema(t)
+	planBase := fileUpdateObjBase("")
+	planBase["content"] = tftypes.NewValue(tftypes.String, nil)
+	planBase["content_base64"] = tftypes.NewValue(tftypes.String, "cmVncmVzcy1mMDMtYWRvcHQ=")
+	planBase["content_sha256"] = planSHA
+	for k, v := range planAttrs {
+		planBase[k] = v
+	}
+	stateBase := fileUpdateObjBase("")
+	stateBase["content"] = tftypes.NewValue(tftypes.String, "regress-f03-adopt")
+	stateBase["content_base64"] = tftypes.NewValue(tftypes.String, nil)
+	stateBase["content_sha256"] = stateSHA
+	return resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
+			State:  tfsdk.State{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), stateBase)},
+			Config: tfsdk.Config{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
+		}, &resource.UpdateResponse{
+			State: tfsdk.State{Schema: s},
+		}
+}
+
+func fileUpdateDiagStrings(diags diag.Diagnostics) []string {
+	out := make([]string, 0, len(diags))
+	for _, d := range diags {
+		out = append(out, d.Summary()+": "+d.Detail())
+	}
+	return out
+}
+
+// TestWindowsFileUpdate_IdenticalBytesRefreshes (F03): same SHA-256 and same
+// attributes must refresh via Read without a Set rewrite, so the adopted
+// archive bit and last_write_time survive the first apply.
+func TestWindowsFileUpdate_IdenticalBytesRefreshes(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	observed := &winclient.FileState{
+		Path:          `C:\acc\adopt.txt`,
+		SHA256:        sha,
+		SizeBytes:     17,
+		LastWriteTime: "2026-08-10T00:00:00Z",
+		Attributes:    []string{"archive"},
+	}
+	fc := &fakeFileResourceClient{readOut: observed}
+	req, resp := fileUpdateReq(t, sha, sha, nil)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Errorf("identical bytes + identical attributes must not call Set (setCalls=%d)", fc.setCalls)
+	}
+	if fc.readCalls != 1 || fc.readPath != `C:\acc\adopt.txt` {
+		t.Errorf("identical bytes must refresh via Read once, got readCalls=%d path=%q", fc.readCalls, fc.readPath)
+	}
+	var model windowsFileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("state read: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if model.ContentSHA256.ValueString() != sha {
+		t.Errorf("state sha = %q, want %q", model.ContentSHA256.ValueString(), sha)
+	}
+	var attrs []string
+	if d := model.Attributes.ElementsAs(context.Background(), &attrs, false); d.HasError() {
+		t.Fatalf("attributes read: %v", d)
+	}
+	if len(attrs) != 1 || attrs[0] != "archive" {
+		t.Errorf("state attributes = %v, want [archive]", attrs)
+	}
+}
+
+// TestWindowsFileUpdate_ChangedBytesWrites: a different SHA-256 must still
+// go through Set.
+func TestWindowsFileUpdate_ChangedBytesWrites(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	other := sha256Hex([]byte("regress-f03-changed!!"))
+	observed := &winclient.FileState{
+		Path:          `C:\acc\adopt.txt`,
+		SHA256:        other,
+		SizeBytes:     21,
+		LastWriteTime: "2026-08-11T00:00:00Z",
+		Attributes:    []string{"archive"},
+	}
+	fc := &fakeFileResourceClient{setOut: observed}
+	req, resp := fileUpdateReq(t, other, sha, nil)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("changed bytes must call Set once, got setCalls=%d", fc.setCalls)
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("changed bytes must not refresh via Read, got readCalls=%d", fc.readCalls)
+	}
+}
+
+// TestWindowsFileUpdate_ChangedAttributesWrites: identical bytes but
+// different attributes must still go through Set so the change is enforced.
+func TestWindowsFileUpdate_ChangedAttributesWrites(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	observed := &winclient.FileState{
+		Path:          `C:\acc\adopt.txt`,
+		SHA256:        sha,
+		SizeBytes:     17,
+		LastWriteTime: "2026-08-11T00:00:00Z",
+		Attributes:    []string{"archive", "hidden"},
+	}
+	fc := &fakeFileResourceClient{setOut: observed}
+	planAttrs := map[string]tftypes.Value{
+		"attributes": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, []tftypes.Value{
+			tftypes.NewValue(tftypes.String, "archive"),
+			tftypes.NewValue(tftypes.String, "hidden"),
+		}),
+	}
+	req, resp := fileUpdateReq(t, sha, sha, planAttrs)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("changed attributes must call Set once, got setCalls=%d", fc.setCalls)
+	}
+}
+
+// TestWindowsFileUpdate_UnknownSHAWrites (F03, fail-closed): an unknown plan
+// SHA-256 is never a no-op — the write must still run so Terraform can
+// validate the result.
+func TestWindowsFileUpdate_UnknownSHAWrites(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	observed := &winclient.FileState{
+		Path:          `C:\acc\adopt.txt`,
+		SHA256:        sha,
+		SizeBytes:     17,
+		LastWriteTime: "2026-08-11T00:00:00Z",
+		Attributes:    []string{"archive"},
+	}
+	fc := &fakeFileResourceClient{setOut: observed}
+	req, resp := fileUpdateReqVals(t,
+		tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		tftypes.NewValue(tftypes.String, sha),
+		nil)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("unknown plan SHA-256 must call Set once, got setCalls=%d", fc.setCalls)
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("unknown plan SHA-256 must not refresh via Read, got readCalls=%d", fc.readCalls)
+	}
+}
+
+// TestWindowsFileUpdate_UnknownAttributesWrites (F03, fail-closed): unknown
+// attributes are never a no-op — the write must still run so the enforced
+// attributes are validated.
+func TestWindowsFileUpdate_UnknownAttributesWrites(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	observed := &winclient.FileState{
+		Path:          `C:\acc\adopt.txt`,
+		SHA256:        sha,
+		SizeBytes:     17,
+		LastWriteTime: "2026-08-11T00:00:00Z",
+		Attributes:    []string{"archive"},
+	}
+	fc := &fakeFileResourceClient{setOut: observed}
+	planAttrs := map[string]tftypes.Value{
+		"attributes": tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, tftypes.UnknownValue),
+	}
+	req, resp := fileUpdateReq(t, sha, sha, planAttrs)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("unknown attributes must call Set once, got setCalls=%d", fc.setCalls)
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("unknown attributes must not refresh via Read, got readCalls=%d", fc.readCalls)
+	}
+}
+
+// TestWindowsFileUpdate_NoopRefreshFileGone (F03, fail-closed): when the
+// no-op refresh finds no file, Update surfaces an error diagnostic and never
+// calls Set.
+func TestWindowsFileUpdate_NoopRefreshFileGone(t *testing.T) {
+	sha := sha256Hex([]byte("regress-f03-adopt"))
+	fc := &fakeFileResourceClient{readOut: nil, readErr: nil}
+	req, resp := fileUpdateReq(t, sha, sha, nil)
+	r := &windowsFileResource{client: fc}
+	r.Update(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an error diagnostic when the file vanished, got none")
+	}
+	found := false
+	for _, d := range resp.Diagnostics {
+		if strings.Contains(d.Summary(), "file not found") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("expected a 'file not found' diagnostic, got: %v", fileUpdateDiagStrings(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Errorf("vanished file must not call Set, got setCalls=%d", fc.setCalls)
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("vanished file must refresh via Read once, got readCalls=%d", fc.readCalls)
 	}
 }
