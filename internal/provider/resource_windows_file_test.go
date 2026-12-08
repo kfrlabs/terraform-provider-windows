@@ -1061,13 +1061,15 @@ func fileUpdateReqVals(t *testing.T, planSHA, stateSHA tftypes.Value, planAttrs 
 	stateBase["content"] = tftypes.NewValue(tftypes.String, "regress-f03-adopt")
 	stateBase["content_base64"] = tftypes.NewValue(tftypes.String, nil)
 	stateBase["content_sha256"] = stateSHA
-	return resource.UpdateRequest{
-			Plan:   tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
-			State:  tfsdk.State{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), stateBase)},
-			Config: tfsdk.Config{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
-		}, &resource.UpdateResponse{
-			State: tfsdk.State{Schema: s},
-		}
+	req := resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
+		State:  tfsdk.State{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), stateBase)},
+		Config: tfsdk.Config{Schema: s, Raw: tftypes.NewValue(fileUpdateObjType(), planBase)},
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: s},
+	}
+	return req, resp
 }
 
 func fileUpdateDiagStrings(diags diag.Diagnostics) []string {
