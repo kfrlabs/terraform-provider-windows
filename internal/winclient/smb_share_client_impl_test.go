@@ -1009,3 +1009,46 @@ func TestSyncSmbShareAccess_ResolvesSIDToDisplayName(t *testing.T) {
 		t.Errorf("revoke paths must keep using observed host names, got:\n%s", gotScript)
 	}
 }
+
+// TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock pins F12: stale
+// Deny/No entries must be removed with Unblock-SmbShareAccess, because
+// Revoke-SmbShareAccess silently ignores Deny ACEs (proved live: Revoke on
+// BUILTIN\Guests leaves the Block-created Deny in place, Unblock removes
+// it). Both the Phase 1 level-change revoke and the Phase 2 revoke-stale
+// must branch on the OBSERVED level, and both revoke paths must keep using
+// the observed host names.
+func TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			FullAccess:   []string{"S-1-5-32-544"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Both revoke paths must use the observed host names.
+	for _, want := range []string{
+		"Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+		"Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must revoke via observed host names, missing %q", want)
+		}
+	}
+	// Both phases (level-change revoke and revoke-stale) must branch on the
+	// observed level so Deny/No entries take Unblock and Allow entries keep
+	// Revoke.
+	if got := strings.Count(gotScript, "if ($observed[$sid].level -eq 'No')"); got != 2 {
+		t.Errorf("both sync phases must branch revoke on the observed level, got %d Unblock guards", got)
+	}
+}

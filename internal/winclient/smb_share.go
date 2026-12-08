@@ -197,8 +197,10 @@ function Get-SmbShareData([string]$Name) {
 # Sync-SmbShareAccess converges the share access list on exactly the desired
 # trustees. Ordering is load-bearing:
 #   Phase 1 grants every desired trustee first (a level change is
-#   revoke-then-grant, because Revoke-SmbShareAccess strips every ACE of the
-#   account), so the share never passes through a state with no access.
+#   revoke-then-grant, because Revoke-SmbShareAccess strips every Allow ACE
+#   of the account while Unblock-SmbShareAccess removes Deny ACEs, which
+#   Revoke silently ignores (F12); the revoke follows the observed level),
+#   so the share never passes through a state with no access.
 #   Phase 2 revokes every observed trustee that is not desired, including the
 #   Everyone:Read entry New-SmbShare creates by default.
 function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, [string[]]$Read, [string[]]$No) {
@@ -241,7 +243,15 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     $want = $desired[$sid]
     if ($observed.ContainsKey($sid) -and $observed[$sid].level -eq $want.level) { continue }
     if ($observed.ContainsKey($sid)) {
-      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      # Revoke follows the OBSERVED level, not the desired one: a level
+      # change is revoke-then-grant, and Revoke-SmbShareAccess silently
+      # ignores Deny ACEs (F12), so an observed Deny/No entry needs
+      # Unblock-SmbShareAccess while Allow entries keep Revoke.
+      if ($observed[$sid].level -eq 'No') {
+        Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      } else {
+        Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+      }
     }
     if ($want.level -eq 'No') {
       Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
@@ -250,10 +260,15 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     }
   }
 
-  # Phase 2: revoke-stale.
+  # Phase 2: revoke-stale. Revoke follows the observed level for the
+  # same reason as Phase 1 (F12): stale Deny/No entries need Unblock.
   foreach ($sid in @($observed.Keys)) {
     if ($desired.ContainsKey($sid)) { continue }
-    Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    if ($observed[$sid].level -eq 'No') {
+      Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    } else {
+      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    }
   }
 }
 `
