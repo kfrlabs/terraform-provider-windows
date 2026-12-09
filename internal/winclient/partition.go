@@ -267,15 +267,27 @@ const psPartitionCreateBody = `
     Emit-Err 'unknown' ('mbr_type ' + $mbrType + ' requires an MBR disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
     return
   }
-  $sup = $null
+  $largest = 0
   try {
-    $sup = Get-PartitionSupportedSize -DiskNumber ([int]$d.Number) -ErrorAction Stop
+    # Unallocated bytes come from the Get-Disk object itself (total minus allocated).
+    # Never probe free space via the per-partition grow-range cmdlet here:
+    # without a partition scope it returns one object per existing partition
+    # (not free space), so the cast throws on the array and every
+    # explicit-size create is wrongly refused with largest = 0 (F02).
+    # Note: this is total unallocated space, an upper bound — not necessarily
+    # one contiguous hole; the creation cmdlet below remains the final arbiter
+    # and refuses genuinely fragmented requests.
+    $total = [uint64]$d.Size
+    $alloc = 0
+    try { $alloc = [uint64]$d.AllocatedSize } catch {
+      Emit-Err (Classify-Partition $_) ([string]$_.Exception.Message) @{ phase = 'probe_extent'; unique_id = [string]$d.UniqueId }
+      return
+    }
+    if ($total -gt $alloc) { $largest = $total - $alloc } else { $largest = 0 }
   } catch {
     Emit-Err (Classify-Partition $_) ([string]$_.Exception.Message) @{ phase = 'probe_extent'; unique_id = [string]$d.UniqueId }
     return
   }
-  $largest = 0
-  try { $largest = [uint64]$sup.SizeMax } catch { $largest = 0 }
   $params = @{ DiskNumber = ([int]$d.Number); ErrorAction = 'Stop'; AssignDriveLetter = $false }
   if ($useMax) {
     $params['UseMaximumSize'] = $true

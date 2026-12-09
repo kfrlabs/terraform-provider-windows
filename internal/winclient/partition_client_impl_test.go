@@ -893,7 +893,7 @@ func TestPartitionCreate_HappyPath(t *testing.T) {
 	if info == nil || info.SizeBytes != 16777216 {
 		t.Errorf("unexpected info: %+v", info)
 	}
-	for _, want := range []string{"New-Partition", "Get-PartitionSupportedSize", "insufficient_space", "disk_not_ready"} {
+	for _, want := range []string{"New-Partition", "AllocatedSize", "insufficient_space", "disk_not_ready"} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("create script must contain %q", want)
 		}
@@ -912,6 +912,59 @@ func TestPartitionCreate_InsufficientSpace(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "4096") {
 		t.Errorf("message should carry the largest extent: %s", err.Error())
+	}
+}
+
+func TestPartitionCreateScript_DiskFreeProbeF02(t *testing.T) {
+	// F02 (run 2612092129): the create probe ran
+	// Get-PartitionSupportedSize -DiskNumber without -PartitionNumber, which
+	// returns one grow-range object per existing partition (an array on a
+	// disk with >= 2 partitions, not free space), so [uint64]$sup.SizeMax
+	// threw and every explicit-size create was refused with largest = 0
+	// despite ~2 GiB really free. The probe must measure unallocated bytes
+	// via the Get-Disk object (Size - AllocatedSize) instead.
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	// Absence assertions run on executable code only: strip full-line PS
+	// comments ("#" as first non-blank char) so explanatory comments can
+	// neither trip nor mask them; presence assertions stay on the full
+	// script.
+	var codeLines []string
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(ln), "#") {
+			continue
+		}
+		codeLines = append(codeLines, ln)
+	}
+	code := strings.Join(codeLines, "\n")
+	if strings.Contains(code, "Get-PartitionSupportedSize") {
+		t.Error("create must not probe Get-PartitionSupportedSize (array of per-partition grow ranges without -PartitionNumber, never free space)")
+	}
+	if strings.Contains(code, "SizeMax") {
+		t.Error("create must not read SizeMax (a per-partition grow bound, not unallocated space)")
+	}
+	if strings.Contains(code, "catch { $alloc = 0 }") {
+		t.Error("create must fail closed (probe_extent) when the AllocatedSize cast throws, not absorb it with alloc=0")
+	}
+	for _, want := range []string{
+		"AllocatedSize",
+		"largest_free_extent_bytes",
+		"insufficient_space",
+		"$total -gt $alloc",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create script must contain %q", want)
+		}
+	}
+	// Honesty both ways: a truly full disk (Size == AllocatedSize) still
+	// yields largest 0 and keeps the insufficient_space refusal (F01 stays
+	// green); only the bogus always-zero probe is gone.
+	if !strings.Contains(s, "if ($total -gt $alloc) { $largest = $total - $alloc } else { $largest = 0 }") {
+		t.Error("create must clamp a full disk (Size == AllocatedSize) to largest 0")
+	}
+	// The grow body keeps its own targeted probe (-PartitionNumber scopes a
+	// single partition, so SizeMax is valid there) and must be untouched.
+	if !strings.Contains(buildPartitionGrowScript("U", "K", 33554432), "Get-PartitionSupportedSize -DiskNumber ([int]$d.Number) -PartitionNumber") {
+		t.Error("grow must keep its targeted Get-PartitionSupportedSize -PartitionNumber probe")
 	}
 }
 
