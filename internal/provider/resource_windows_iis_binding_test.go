@@ -541,6 +541,42 @@ func TestIISBindingStateToModel_PreservesPlannedStoreWithoutCertificate(t *testi
 	}
 }
 
+// TestIISBindingProjectThumbprint locks the F24 fix: an explicitly
+// configured empty string (detach via "") must round-trip to state ""
+// when nothing is bound, instead of projecting to null (which fails apply
+// with "Provider produced inconsistent result after apply: was "", now
+// null"). Null plan still projects to null, preserving the
+// detach-via-null path.
+func TestIISBindingProjectThumbprint(t *testing.T) {
+	bound := strings.Repeat("A", 40)
+	boundLowerSpaced := "ab cd " + strings.Repeat("0", 36)
+	boundCanonical := "ABCD" + strings.Repeat("0", 36)
+	other := strings.Repeat("B", 40)
+	cases := []struct {
+		name     string
+		plan     types.String
+		observed string
+		want     types.String
+	}{
+		{name: "null plan and empty observed stays null", plan: types.StringNull(), observed: "", want: types.StringNull()},
+		{name: "explicit empty plan and empty observed preserves empty", plan: types.StringValue(""), observed: "", want: types.StringValue("")},
+		{name: "whitespace-only plan and empty observed preserves planned spelling", plan: types.StringValue("  "), observed: "", want: types.StringValue("  ")},
+		{name: "unknown plan and empty observed stays null", plan: types.StringUnknown(), observed: "", want: types.StringNull()},
+		{name: "unknown plan and bound observed surfaces canonical", plan: types.StringUnknown(), observed: bound, want: types.StringValue(bound)},
+		{name: "matching spaced lower-case spelling preserved", plan: types.StringValue(boundLowerSpaced), observed: boundCanonical, want: types.StringValue(boundLowerSpaced)},
+		{name: "genuine drift surfaces observed canonical", plan: types.StringValue(bound), observed: other, want: types.StringValue(other)},
+		{name: "null plan with bound certificate surfaces observed", plan: types.StringNull(), observed: bound, want: types.StringValue(bound)},
+		{name: "empty plan with bound certificate surfaces observed", plan: types.StringValue(""), observed: bound, want: types.StringValue(bound)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := iisBindingProjectThumbprint(tc.plan, tc.observed); !got.Equal(tc.want) {
+				t.Errorf("iisBindingProjectThumbprint(%v, %q) = %v, want %v", tc.plan, tc.observed, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIISBindingConfigValidator(t *testing.T) {
 	v := iisBindingConfigValidator{}
 	run := func(proto string, sni bool, host, thumb string) diag.Diagnostics {
