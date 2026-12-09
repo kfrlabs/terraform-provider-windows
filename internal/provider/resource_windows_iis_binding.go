@@ -750,9 +750,11 @@ func iisBindingPreserveHostSpelling(plan types.String, observed string) types.St
 // certificate (hex-normalised comparison, so case/spacing differences are
 // not drift); a genuine out-of-band change surfaces the observed canonical
 // thumbprint (upper-case without spaces) so the next plan reconciles it,
-// and an empty host side projects to null ("no certificate"). A null or
-// empty plan with a bound certificate is itself drift (someone bound a
-// certificate out-of-band) and surfaces the observed value.
+// and an empty host side projects to null ("no certificate") — except an
+// explicitly configured empty string (detach via "") keeps its planned ""
+// spelling so the planned-"" vs state round-trip stays consistent (F24).
+// A null or empty plan with a bound certificate is itself drift (someone
+// bound a certificate out-of-band) and surfaces the observed value.
 func iisBindingProjectThumbprint(plan types.String, observed string) types.String {
 	obsNorm, obsErr := winclient.NormalizeIISBindingThumbprint(observed)
 	if plan.IsUnknown() {
@@ -761,9 +763,20 @@ func iisBindingProjectThumbprint(plan types.String, observed string) types.Strin
 		}
 		return types.StringValue(obsNorm)
 	}
-	if plan.IsNull() || strings.TrimSpace(plan.ValueString()) == "" {
+	if plan.IsNull() {
 		if obsErr != nil {
 			return types.StringNull()
+		}
+		return types.StringValue(obsNorm)
+	}
+	// Explicitly configured empty string (detach via ""): while nothing is
+	// bound the planned spelling is preserved verbatim (mirroring
+	// iisBindingPreserveIPSpelling/iisBindingPreserveHostSpelling), so
+	// plan "" round-trips to state "" instead of null. A bound certificate
+	// alongside an empty plan is drift and surfaces the observed value.
+	if strings.TrimSpace(plan.ValueString()) == "" {
+		if obsErr != nil {
+			return plan
 		}
 		return types.StringValue(obsNorm)
 	}
