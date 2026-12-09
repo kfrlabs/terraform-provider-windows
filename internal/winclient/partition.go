@@ -175,7 +175,7 @@ function Classify-Partition([object]$Rec) {
   if ($base -ne 'unknown') { return $base }
   $msg = ''
   try { $msg = [string]$Rec.Exception.Message } catch { $msg = [string]$Rec }
-  if ($msg -match 'not enough (free |usable )?space' -or $msg -match 'insufficient space' -or $msg -match 'no usable free extent' -or $msg -match 'There is not enough space') { return 'insufficient_space' }
+  if ($msg -match 'not enough (free |usable )?space' -or $msg -match 'insufficient space' -or $msg -match 'no usable free extent' -or $msg -match 'There is not enough space' -or $msg -match 'not enough available capacity') { return 'insufficient_space' }
   if ($msg -match 'already (assigned|in use|exists)' -or $msg -match 'is already in use' -or $msg -match 'drive letter .* (in use|unavailable)') { return 'drive_letter_in_use' }
   if ($msg -match 'is not initialized' -or $msg -match 'not initialized' -or $msg -match 'is offline' -or $msg -match 'read.only' -or $msg -match 'is RAW') { return 'disk_not_ready' }
   if ($msg -match 'No MSFT_Partition' -or $msg -match 'could not find' -or $msg -match 'Cannot find' -or $msg -match 'does not exist') { return 'not_found' }

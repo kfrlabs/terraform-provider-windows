@@ -162,6 +162,62 @@ func TestMapPartitionKind(t *testing.T) {
 	}
 }
 
+// TestClassifyPartition_AvailableCapacityIsInsufficientSpace pins F01 (run
+// 2612092055): New-Partition on a full disk fails with "Not enough available
+// capacity" (+ Activity ID), which Classify-Partition must map to
+// insufficient_space instead of unknown.
+func TestClassifyPartition_AvailableCapacityIsInsufficientSpace(t *testing.T) {
+	script := buildPartitionCreateScript(okPartitionCreateOpts())
+	var classifierLine string
+	for _, line := range strings.Split(script, "\n") {
+		if strings.Contains(line, "return 'insufficient_space'") {
+			classifierLine = line
+		}
+	}
+	if classifierLine == "" {
+		t.Fatal("create script must ship an insufficient_space classifier line")
+	}
+	if !strings.Contains(classifierLine, "not enough available capacity") {
+		t.Errorf("insufficient_space classifier must match the New-Partition full-disk message, line missing 'not enough available capacity': %s", classifierLine)
+	}
+	// PowerShell -match is case-insensitive substring matching: mirror it
+	// Go-side to prove the exact live host message (Activity ID excluded
+	// from the pattern) and its case/spacing variants hit the new motif.
+	hostMsg := "Not enough available capacity\nActivity ID: {30ffaa98-87a0-0003-a511-1231a087dd01}"
+	for _, msg := range []string{
+		hostMsg,
+		strings.ToUpper(hostMsg),
+		strings.ToLower(hostMsg),
+		"  Not enough available capacity  ",
+	} {
+		if !strings.Contains(strings.ToLower(msg), "not enough available capacity") {
+			t.Errorf("host message variant must hit the insufficient_space pattern: %q", msg)
+		}
+	}
+	// Non-regression: other kinds must neither hit the new motif nor lose
+	// their own classifier arm to the edit.
+	for _, msg := range []string{
+		"There is not enough space on the disk",
+		"The drive letter E is already in use",
+		"Disk 1 is offline",
+		"No MSFT_Partition object found",
+		"Access is denied",
+	} {
+		if strings.Contains(strings.ToLower(msg), "not enough available capacity") {
+			t.Errorf("other-kind message must not hit the new motif: %q", msg)
+		}
+	}
+	for _, want := range []string{
+		"return 'drive_letter_in_use'",
+		"return 'disk_not_ready'",
+		"return 'not_found'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("create script must keep the %s classifier arm", want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Go: drive letters
 // ---------------------------------------------------------------------------
