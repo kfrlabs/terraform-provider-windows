@@ -19,6 +19,7 @@ campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2`
 campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
+campagne `test/acc-cycles-feature-2612080621-feature` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
@@ -39,9 +40,9 @@ campagne `test/acc-cycles-smb_share-2612052105` (8 cycles, `STOP_WHEN_CLEAN=2` a
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 26 · Partielles : 4 · Standard CI : 4.
+Mûres : 27 · Partielles : 3 · Standard CI : 4.
 
-### Mûres (25)
+### Mûres (27)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -73,14 +74,15 @@ Mûres : 26 · Partielles : 4 · Standard CI : 4.
 
 | `certificate` | Campagne `test/acc-cycles-certificate-2612080621-certificate` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 3 findings (F15,F22,F23), 9 `regress-*` | F15 (high) destroy après suppression externe de clé → `Confirm-CertificateKeyAbsent` (preuve d'absence modulus RSA CAPI+CNG, skip KSP optionnel sans TPM, garde-fou F14 intact, test brace-balance) ; F22 (high) `store_name` espace final → rejet plan-time ; F23 (medium) store LF accepté → rejet `unicode.IsControl` plan-time + winclient defense-in-depth. Re-vérifiés live (reruns verts + rechecks cycle 4 : F14 bruyant, F08/F12/F13/F16/F18, datasource/idempotence/import 9/9). Cycle 1 : 8/10 puis fix non validé (stashé), cycle 2 : 3/12 puis 4/4 (F22+F23), cycle 3 : 9/11 puis regress-F15 vert (F15 fixé, watchdog overrun 16:04→16:36), cycle 4 : 9/9. 0 bug provider ouvert (F21/F24–F32 scenario_error/wontfix). Contexte antérieur : #422 (`certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105` (F08/F12/F13/F14/F16/F18). |
 
-### Partielles (4) — 1+ bug live corrigé, pas de campagne dédiée
+| `feature` | Campagnes `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug, sans commit) + `test/acc-cycles-feature-2612080621-feature` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit), 0 `regress-*` | Campagne 2612052105 : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11 (2 `scenario_error` authoring). Campagne 2612080621-feature : cycle 1 `lifecycle,idempotence,import` 5/5 + 2 `scenario_error` (bloc `timeouts {}` rejeté par terraform lab v1.16.5, plan vide correct après import Available ; incident `InstallPending` résolu par reboot 203) ; cycle 2 `inputs,negative` 9/9 + 2 `scenario_error` (point final accepté = contrat regex `^[A-Za-z0-9][A-Za-z0-9._-]*$` prouvé par `TestFeatureNameRegex`, import Available déjà tranché). 4 cycles cumulés, 0 `provider_bug`, 0 ouvert. Contexte antérieur : #423/#424/#425 (retouches) + lanes `feature-basic`/`feature-import` (DISM). |
+
+### Partielles (3) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Reste « Partielle » (findings ouverts). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug, sans commit) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) + `test/acc-cycles-file-2612080621-file` (3 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 2–3, 1 finding F03 fixé re-vérifié live, 3 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 4 pass/1 fail/1 scenario_error puis rerun 5/5 (F03 adoption `content_base64` : plan non vide + bit `archive` effacé silencieusement → `UseStateForUnknown` sur `attributes` + noop `fileUpdateIsNoop` + unknown-marking + ctx borné), cycle 2 `inputs,negative` 10 pass (rechecks F03 verts, F05 scenario_error wontfix — parent `create_parents` jamais supprimé au destroy, pattern F04), cycle 3 `adversarial,drift` 7 pass (F03-1 re-prouvé live, 2 scenario_error authoring). F01 scenario_error open `reproduced: false` (monitorer, rouvrir en `provider_bug` si `Hidden not enforced` se reproduit avec `-Force`) ; F02/F04/F05 scenario_error wontfix. |
 | `partition` | #387 (alias type, disque secondaire lab) + #423/#424 (contrat import `use_maximum_size`). |
-| `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
 ### Standard CI (4) — acc tests + lanes, aucune campagne live
 
