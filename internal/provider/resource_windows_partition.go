@@ -57,6 +57,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsPartitionResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsPartitionResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsPartitionResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsPartitionResource)(nil)
 )
 
 // NewWindowsPartitionResource is the constructor registered in provider.go.
@@ -296,6 +297,67 @@ func (r *windowsPartitionResource) ConfigValidators(_ context.Context) []resourc
 	}
 }
 
+// ModifyPlan marks access_paths unknown whenever the planned drive letter or
+// hidden flag differs from prior state. access_paths is Computed +
+// UseStateForUnknown, so without this the plan freezes the pre-update value
+// ([Volume], letter absent) while Update re-reads the post-reassignment
+// observation ([L:, Volume]): the cardinality change is never described by
+// the plan and Terraform aborts with "Provider produced inconsistent result
+// after apply" on every legitimate letter reassignment (F05). The same
+// applies to hidden toggles (a hidden partition exposes no usable path).
+// An unknown letter/flag (undecidable at plan time) also forces unknown:
+// the post-apply paths cannot be described either.
+func (r *windowsPartitionResource) ModifyPlan(
+	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // destroy, or create where everything is already unknown
+	}
+	var plan, prior windowsPartitionModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if partitionLetterChanged(plan.DriveLetter, prior.DriveLetter) ||
+		partitionHiddenChanged(plan.IsHidden, prior.IsHidden) {
+		plan.AccessPaths = types.ListUnknown(types.StringType)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+}
+
+// partitionLetterChanged reports whether the planned drive letter outcome
+// differs from prior state (null means "no letter"). Either side unknown
+// counts as changed: the post-apply access paths are undecidable.
+func partitionLetterChanged(plan, prior types.String) bool {
+	if plan.IsUnknown() || prior.IsUnknown() {
+		return true
+	}
+	norm := func(v types.String) string {
+		if v.IsNull() {
+			return ""
+		}
+		return strings.ToUpper(strings.TrimSpace(v.ValueString()))
+	}
+	return norm(plan) != norm(prior)
+}
+
+// partitionHiddenChanged reports whether the planned hidden flag differs
+// from prior state. Either side unknown counts as changed; a null side
+// (unmanaged) against a set side counts as changed as well.
+func partitionHiddenChanged(plan, prior types.Bool) bool {
+	if plan.IsUnknown() || prior.IsUnknown() {
+		return true
+	}
+	if plan.IsNull() != prior.IsNull() {
+		return true
+	}
+	if plan.IsNull() {
+		return false
+	}
+	return plan.ValueBool() != prior.ValueBool()
+}
+
 // Configure extracts the shared *winclient.Client from provider data.
 func (r *windowsPartitionResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	c := configuredClient(req.ProviderData, &resp.Diagnostics)
@@ -364,17 +426,23 @@ func partitionModelFromInfo(ctx context.Context, info *winclient.PartitionInfo, 
 		return windowsPartitionModel{}, diags
 	}
 	m.ID = types.StringValue(id)
-	if strings.TrimSpace(info.DriveLetter) == "" {
+	// A letterless host read carries U+0000 ([char] NUL stringified,
+	// which TrimSpace does not remove): strip NUL padding too (F07, same
+	// dns_client F01 pattern) so a letterless partition projects null
+	// instead of "\x00". parsePartitionInfo already normalises; this is
+	// defence in depth for any other PartitionInfo producer.
+	letter := strings.ToUpper(strings.Trim(info.DriveLetter, "\x00 \t\n\r\f\v"))
+	if letter == "" {
 		m.DriveLetter = types.StringNull()
 	} else {
-		m.DriveLetter = types.StringValue(strings.ToUpper(strings.TrimSpace(info.DriveLetter)))
+		m.DriveLetter = types.StringValue(letter)
 	}
 	if strings.TrimSpace(info.GUID) == "" {
 		m.GUID = types.StringNull()
 	} else {
 		m.GUID = types.StringValue(strings.TrimSpace(info.GUID))
 	}
-	paths, perr := types.ListValueFrom(ctx, types.StringType, info.AccessPaths)
+	paths, perr := types.ListValueFrom(ctx, types.StringType, winclient.CleanPartitionAccessPaths(info.AccessPaths))
 	if perr.HasError() {
 		diags.Append(perr...)
 		return windowsPartitionModel{}, diags
@@ -765,6 +833,29 @@ func (r *windowsPartitionResource) Update(ctx context.Context, req resource.Upda
 		}
 	}
 
+	// Hidden / active flags first. Null (unset) leaves the flag unmanaged;
+	// only a set value that differs from the observed state triggers a
+	// write. Flags run before the drive letter on purpose (F06): assigning
+	// a letter to a hidden partition silently does not take effect on
+	// Windows (success reported, letter unchanged), so the mask must be
+	// lifted before the assignment or the correction never converges.
+	var wantHidden, wantActive *bool
+	if !plan.IsHidden.IsNull() && !plan.IsHidden.IsUnknown() && plan.IsHidden.ValueBool() != info.IsHidden {
+		v := plan.IsHidden.ValueBool()
+		wantHidden = &v
+	}
+	if !plan.IsActive.IsNull() && !plan.IsActive.IsUnknown() && plan.IsActive.ValueBool() != info.IsActive {
+		v := plan.IsActive.ValueBool()
+		wantActive = &v
+	}
+	if wantHidden != nil || wantActive != nil {
+		info, err = r.partitions.SetFlags(ctx, disk, key, wantHidden, wantActive)
+		if err != nil {
+			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
+			return
+		}
+	}
+
 	// Drive letter change or removal. Null means "no letter".
 	wantLetter := ""
 	if !plan.DriveLetter.IsNull() && !plan.DriveLetter.IsUnknown() && strings.TrimSpace(plan.DriveLetter.ValueString()) != "" {
@@ -782,23 +873,24 @@ func (r *windowsPartitionResource) Update(ctx context.Context, req resource.Upda
 		}
 	}
 
-	// Hidden / active flags. Null (unset) leaves the flag unmanaged; only a
-	// set value that differs from the observed state triggers a write.
-	var wantHidden, wantActive *bool
-	if !plan.IsHidden.IsNull() && !plan.IsHidden.IsUnknown() && plan.IsHidden.ValueBool() != info.IsHidden {
-		v := plan.IsHidden.ValueBool()
-		wantHidden = &v
-	}
-	if !plan.IsActive.IsNull() && !plan.IsActive.IsUnknown() && plan.IsActive.ValueBool() != info.IsActive {
-		v := plan.IsActive.ValueBool()
-		wantActive = &v
-	}
-	if wantHidden != nil || wantActive != nil {
-		info, err = r.partitions.SetFlags(ctx, disk, key, wantHidden, wantActive)
-		if err != nil {
-			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
-			return
+	// The letter write must have converged: a silent non-application (F06:
+	// hidden mask, letter already taken between read and write) used to be
+	// persisted as-is and surfaced as a triple "inconsistent result" plus
+	// a perpetual diff. Fail honestly instead of persisting a state that
+	// disagrees with the plan.
+	if wantLetter != info.DriveLetter {
+		if wantLetter == "" {
+			resp.Diagnostics.AddError(
+				"Update windows_partition failed",
+				fmt.Sprintf("the drive letter removal did not converge: the host still reports letter %q after apply; re-plan and retry, and check whether the partition is hidden or the access path is in use.", info.DriveLetter),
+			)
+		} else {
+			resp.Diagnostics.AddError(
+				"Update windows_partition failed",
+				fmt.Sprintf("the drive letter change did not converge: planned %q but the host reports %q after apply; re-plan and retry, and check whether the partition is hidden or the letter is in use.", wantLetter, info.DriveLetter),
+			)
 		}
+		return
 	}
 
 	m, diags := partitionModelFromInfo(ctx, info, plan, plan.Timeouts)

@@ -1198,6 +1198,153 @@ func TestPartitionDelete_AccessDenied(t *testing.T) {
 	}
 }
 
+// F04 (run 2612092208): a failed drive-letter assignment at create time
+// must not leave an orphaned partition behind. The create script rolls
+// back the just-created partition ($fresh, resolved from the $created key
+// — never a pre-existing object) before emitting the original
+// drive_letter_in_use error (phase/kind/message preserved).
+func TestPartitionCreateScript_AssignLetterRollback(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	if !strings.Contains(s, "$fresh | Remove-Partition") {
+		t.Error("create must roll back the just-created partition when the letter assignment fails")
+	}
+	// The rollback targets the in-hand object: it must never select by
+	// partition number (scan-time assignment, unsafe).
+	if strings.Contains(s, "Remove-Partition -PartitionNumber") {
+		t.Error("rollback must remove the just-created object, never select by partition number")
+	}
+	// The original failure stays honest: kind mapping, phase, letter and
+	// the best-effort rollback outcome (ok/failed) in the error context.
+	for _, want := range []string{
+		"phase = 'assign_letter'",
+		"drive_letter = $driveLetter",
+		"rollback = $rollback",
+		"return 'drive_letter_in_use'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create must preserve the assignment failure (%q)", want)
+		}
+	}
+	// Ordering: the rollback runs before the assignment Emit-Err (the
+	// error is stashed first so the swallowed rollback failure cannot mask
+	// it).
+	rb := strings.Index(s, "$fresh | Remove-Partition")
+	emit := strings.Index(s, "phase = 'assign_letter'")
+	if rb < 0 || emit < 0 || rb > emit {
+		t.Error("rollback Remove-Partition must precede the assign_letter Emit-Err")
+	}
+	if !strings.Contains(s, "$assignErr = $_") {
+		t.Error("create must stash the assignment error before the best-effort rollback")
+	}
+	// The guarded delete path is untouched: delete still consults the
+	// partition guard (rollback of the just-created data partition is the
+	// only unguarded removal).
+	if !strings.Contains(buildPartitionDeleteScript("U", "K"), "Test-PartitionProtected") {
+		t.Error("delete must keep consulting the partition guard")
+	}
+}
+
+// Empty access-path entries carry no mount point (a hidden partition
+// exposes access_paths[0] == "") and must not reach the state: F06 showed
+// them as a phantom diff element (was "" now "J:\"). NUL-padded entries
+// (cf. F07) are blank too.
+func TestPartitionRead_FiltersEmptyAccessPaths(t *testing.T) {
+	data := fakePartitionData("1048576")
+	data["access_paths"] = []string{"", "  ", "E:\\", "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\"}
+	restore := stubPartitionRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return partitionOK(t, data), "", nil
+	})
+	defer restore()
+	f := NewPartitionClient(newPartitionTestClient(t))
+	info, err := f.Read(context.Background(), "U1", "1048576")
+	if err != nil {
+		t.Fatalf("Read err: %v", err)
+	}
+	if len(info.AccessPaths) != 2 || info.AccessPaths[0] != "E:\\" {
+		t.Errorf("blank access paths must be filtered, got %q", info.AccessPaths)
+	}
+}
+
+func TestCleanPartitionAccessPaths_Table(t *testing.T) {
+	got := CleanPartitionAccessPaths([]string{"", "\x00", " \x00 ", "E:\\", "\\\\?\\Volume{x}\\"})
+	if len(got) != 2 || got[0] != "E:\\" {
+		t.Errorf("NUL/blank entries must be dropped, order kept: %q", got)
+	}
+	if got := CleanPartitionAccessPaths(nil); len(got) != 0 {
+		t.Errorf("nil must project an empty list, got %q", got)
+	}
+}
+
+// F03 (run 2612092208): New-Partition refuses an explicit offset beyond the
+// disk with "The specified offset is not valid" (phase=create, live log
+// 03-s5-apply + 04-s2 replay) — previously Kind unknown. Classify-Partition
+// maps that exact refusal to insufficient_space.
+func TestPartitionClassify_OffsetBeyondDiskIsInsufficientSpace(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	var line string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "specified offset is not valid") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatal("Classify-Partition must match 'The specified offset is not valid'")
+	}
+	if !strings.Contains(line, "insufficient_space") {
+		t.Errorf("offset out of range must map to insufficient_space, got: %s", strings.TrimSpace(line))
+	}
+	if !strings.Contains(line, "not enough") {
+		t.Error("offset mapping must sit on the insufficient_space line, not a new Kind branch")
+	}
+}
+
+// F07 (run 2612092208): a letterless Get-Partition DriveLetter stringifies
+// to U+0000, which neither PowerShell .Trim() nor Go strings.TrimSpace
+// remove. parse must project "" ("no letter"), never "\x00" — the same NUL
+// pattern as dns_client F01.
+func TestParsePartitionInfo_NulDriveLetterMeansNone(t *testing.T) {
+	for _, raw := range []string{"\x00", " \x00 ", "\x00\x00"} {
+		data := fakePartitionData("1048576")
+		data["drive_letter"] = raw
+		payload, err := json.Marshal(data)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		info, err := parsePartitionInfo(payload, "win01")
+		if err != nil {
+			t.Fatalf("parsePartitionInfo(%q) err: %v", raw, err)
+		}
+		if info.DriveLetter != "" {
+			t.Errorf("parsePartitionInfo(%q) DriveLetter = %q, want \"\"", raw, info.DriveLetter)
+		}
+	}
+	// A real letter still normalises to upper-case.
+	data := fakePartitionData("1048576")
+	data["drive_letter"] = "e"
+	payload, err := json.Marshal(data)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	info, err := parsePartitionInfo(payload, "win01")
+	if err != nil {
+		t.Fatalf("parsePartitionInfo err: %v", err)
+	}
+	if info.DriveLetter != "E" {
+		t.Errorf("DriveLetter = %q, want \"E\"", info.DriveLetter)
+	}
+}
+
+// F07 (run 2612092208): the drive-letter removal branch must treat NUL as
+// "no letter" so removing an already-absent letter is a clean no-op instead
+// of attempting Remove-PartitionAccessPath on an empty path.
+func TestPartitionLetterScript_NulDriveLetterIsNoop(t *testing.T) {
+	s := buildPartitionLetterScript("U", "K", "")
+	if !strings.Contains(s, "-replace [string][char]0") {
+		t.Error("letter-removal branch must strip NUL before comparing the current letter")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time assertion mirror.
 // ---------------------------------------------------------------------------

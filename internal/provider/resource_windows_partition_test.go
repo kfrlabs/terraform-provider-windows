@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -1207,5 +1209,307 @@ func TestPartitionImportState_MalformedID(t *testing.T) {
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("malformed import ID must not reach the host, calls=%v", fake.calls)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan: access_paths unknown on letter/hidden change (F05)
+// ---------------------------------------------------------------------------
+
+func partitionStringList(vals ...string) tftypes.Value {
+	vs := make([]tftypes.Value, len(vals))
+	for i, s := range vals {
+		vs[i] = tftypes.NewValue(tftypes.String, s)
+	}
+	return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, vs)
+}
+
+// F05: the plan reassigns the letter (state has no letter after the drift,
+// plan wants L back). access_paths is Computed + UseStateForUnknown, so the
+// raw plan carries the pre-update single-element value; ModifyPlan must
+// mark it unknown or apply aborts with "inconsistent result" when Update
+// persists the post-reassignment two-element observation.
+func TestPartitionModifyPlan_LetterChangeMarksAccessPathsUnknown(t *testing.T) {
+	r := &windowsPartitionResource{}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	ctx := context.Background()
+	prior := partitionStringList(`\\?\Volume{f4012646-357e-49cf-aed8-5d99ca36d1ae}\`)
+	stateRaw := partitionObj(map[string]tftypes.Value{
+		"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+		"drive_letter": tftypes.NewValue(tftypes.String, nil),
+		"is_hidden":    tftypes.NewValue(tftypes.Bool, false),
+		"access_paths": prior,
+	})
+	planRaw := partitionObj(map[string]tftypes.Value{
+		"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+		"drive_letter": tftypes.NewValue(tftypes.String, "L"),
+		"is_hidden":    tftypes.NewValue(tftypes.Bool, false),
+		"access_paths": prior,
+	})
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+	}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsPartitionModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	if !got.AccessPaths.IsUnknown() {
+		t.Errorf("letter change must plan access_paths unknown, got %v", got.AccessPaths)
+	}
+	if !got.DriveLetter.Equal(types.StringValue("L")) {
+		t.Errorf("ModifyPlan must not touch drive_letter, got %v", got.DriveLetter)
+	}
+}
+
+// A hidden-flag correction also reshapes the paths (a hidden partition
+// exposes no usable path): same letter, hidden true -> false must plan
+// access_paths unknown as well.
+func TestPartitionModifyPlan_HiddenChangeMarksAccessPathsUnknown(t *testing.T) {
+	r := &windowsPartitionResource{}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	ctx := context.Background()
+	paths := partitionStringList(`\\?\Volume{d0873a6b-7b7b-4a2a-8d6e-040e4a0d15b7}\`)
+	mk := func(hidden bool) tftypes.Value {
+		return partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"drive_letter": tftypes.NewValue(tftypes.String, nil),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, hidden),
+			"access_paths": paths,
+		})
+	}
+	stateRaw, planRaw := mk(true), mk(false)
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+	}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsPartitionModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	if !got.AccessPaths.IsUnknown() {
+		t.Errorf("hidden change must plan access_paths unknown, got %v", got.AccessPaths)
+	}
+}
+
+// No letter/hidden change: the plan keeps the carried-over paths so
+// no-op plans stay empty (exit 0).
+func TestPartitionModifyPlan_NoChangeKeepsAccessPaths(t *testing.T) {
+	r := &windowsPartitionResource{}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	ctx := context.Background()
+	paths := partitionStringList(`E:\`, `\\?\Volume{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}\`)
+	mk := func() tftypes.Value {
+		return partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"drive_letter": tftypes.NewValue(tftypes.String, "E"),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, false),
+			"access_paths": paths,
+		})
+	}
+	stateRaw, planRaw := mk(), mk()
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+	}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsPartitionModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	if got.AccessPaths.IsUnknown() {
+		t.Error("stable letter/hidden must keep access_paths as planned, not unknown")
+	}
+	if !got.AccessPaths.Equal(types.ListValueMust(types.StringType,
+		[]attr.Value{types.StringValue(`E:\`), types.StringValue(`\\?\Volume{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}\`)})) {
+		t.Errorf("access_paths must be preserved, got %v", got.AccessPaths)
+	}
+}
+
+// Destroy plans (null plan) and creates (null state) pass through.
+func TestPartitionModifyPlan_NullPlanOrStateNoop(t *testing.T) {
+	r := &windowsPartitionResource{}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	ctx := context.Background()
+	full := partitionObj(map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, okPartitionID()),
+	})
+	nullPlan := tfsdk.Plan{Schema: schemaDef}
+	nullPlan.Raw = tftypes.NewValue(partitionObjectType(), nil)
+	nullState := tfsdk.State{Schema: schemaDef}
+	nullState.Raw = tftypes.NewValue(partitionObjectType(), nil)
+	for _, tc := range []struct {
+		name  string
+		plan  tfsdk.Plan
+		state tfsdk.State
+	}{
+		{"destroy", nullPlan, tfsdk.State{Schema: schemaDef, Raw: full.Copy()}},
+		{"create", tfsdk.Plan{Schema: schemaDef, Raw: full.Copy()}, nullState},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &resource.ModifyPlanResponse{Plan: tc.plan}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: tc.plan, State: tc.state}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F07: NUL drive letter projects null (defence in depth)
+// ---------------------------------------------------------------------------
+
+// F07 (run 2612092208): even if a "\x00" DriveLetter ever reaches the model
+// layer (parsePartitionInfo already normalises), the model must project
+// null — never persist "\x00" into state.
+func TestPartitionModelFromInfo_NulDriveLetterIsNull(t *testing.T) {
+	ctx := context.Background()
+	for _, raw := range []string{"\x00", " \x00 "} {
+		info := okPartitionInfo()
+		info.DriveLetter = raw
+		m, diags := partitionModelFromInfo(ctx, info, windowsPartitionModel{}, timeouts.Value{})
+		if diags.HasError() {
+			t.Fatalf("modelFromInfo(%q) diagnostics: %v", raw, diags)
+		}
+		if !m.DriveLetter.IsNull() {
+			t.Errorf("modelFromInfo(%q) drive_letter = %q, want null", raw, m.DriveLetter.ValueString())
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Update: flags-before-letter order + convergence check (F06)
+// ---------------------------------------------------------------------------
+
+// F06: drift moved the letter to J and hid the partition (refresh shows no
+// letter, hidden true). The correction (unhide + reassign I) must apply
+// flags BEFORE the letter: assigning a letter to a hidden partition
+// silently does not take effect. Order asserted on the fake call sequence,
+// convergence on the final state.
+func TestPartitionUpdate_Handler_FlagsBeforeLetter(t *testing.T) {
+	drifted := okPartitionInfo()
+	drifted.DriveLetter = ""
+	drifted.IsHidden = true
+	drifted.AccessPaths = []string{}
+	unhidden := okPartitionInfo()
+	unhidden.DriveLetter = ""
+	unhidden.IsHidden = false
+	unhidden.AccessPaths = []string{}
+	fixed := okPartitionInfo()
+	fixed.DriveLetter = "I"
+	fixed.IsHidden = false
+	fixed.AccessPaths = []string{`I:\`, `\\?\Volume{d0873a6b-7b7b-4a2a-8d6e-040e4a0d15b7}\`}
+	fake := &fakePartitionClient{readOut: drifted, flagsOut: unhidden, letterOut: fixed}
+	r := &windowsPartitionResource{partitions: fake}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"size_bytes":   tftypes.NewValue(tftypes.Number, 16777216),
+			"drive_letter": tftypes.NewValue(tftypes.String, nil),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, true),
+		}),
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"size_bytes":   tftypes.NewValue(tftypes.Number, 16777216),
+			"drive_letter": tftypes.NewValue(tftypes.String, "I"),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, false),
+		}),
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", resp.Diagnostics)
+	}
+	want := []string{"read", "set_flags", "set_letter"}
+	if len(fake.calls) != len(want) {
+		t.Fatalf("expected %v, calls=%v", want, fake.calls)
+	}
+	for i := range want {
+		if fake.calls[i] != want[i] {
+			t.Fatalf("expected order %v, calls=%v", want, fake.calls)
+		}
+	}
+	if fake.flagsHidden == nil || *fake.flagsHidden {
+		t.Errorf("flags must unhide first, got %v", fake.flagsHidden)
+	}
+	if fake.letterLetter != "I" {
+		t.Errorf("letter must be assigned after the unhide, got %q", fake.letterLetter)
+	}
+	var m windowsPartitionModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.DriveLetter.ValueString() != "I" || m.IsHidden.ValueBool() {
+		t.Errorf("state must converge to (I, visible), got (%v, %v)", m.DriveLetter, m.IsHidden)
+	}
+}
+
+// A letter write that silently does not take effect must fail honestly
+// instead of persisting a state that disagrees with the plan (which used
+// to surface as a triple "inconsistent result" plus a perpetual diff).
+func TestPartitionUpdate_Handler_LetterNonConvergenceErrors(t *testing.T) {
+	drifted := okPartitionInfo()
+	drifted.DriveLetter = ""
+	drifted.IsHidden = true
+	drifted.AccessPaths = []string{}
+	stillJ := okPartitionInfo()
+	stillJ.DriveLetter = "J"
+	stillJ.IsHidden = false
+	stillJ.AccessPaths = []string{`J:\`}
+	fake := &fakePartitionClient{readOut: drifted, flagsOut: stillJ, letterOut: stillJ}
+	r := &windowsPartitionResource{partitions: fake}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"size_bytes":   tftypes.NewValue(tftypes.Number, 16777216),
+			"drive_letter": tftypes.NewValue(tftypes.String, nil),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, true),
+		}),
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okPartitionID()),
+			"size_bytes":   tftypes.NewValue(tftypes.Number, 16777216),
+			"drive_letter": tftypes.NewValue(tftypes.String, "I"),
+			"is_hidden":    tftypes.NewValue(tftypes.Bool, false),
+		}),
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("non-converged letter must error, not persist J against plan I")
+	}
+	if !strings.Contains(strings.Join(diagDetails(resp.Diagnostics), "\n"), "did not converge") {
+		t.Errorf("expected convergence diagnostic, got: %v", diagDetails(resp.Diagnostics))
 	}
 }

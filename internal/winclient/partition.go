@@ -175,7 +175,7 @@ function Classify-Partition([object]$Rec) {
   if ($base -ne 'unknown') { return $base }
   $msg = ''
   try { $msg = [string]$Rec.Exception.Message } catch { $msg = [string]$Rec }
-  if ($msg -match 'not enough (free |usable )?space' -or $msg -match 'insufficient space' -or $msg -match 'no usable free extent' -or $msg -match 'There is not enough space' -or $msg -match 'not enough available capacity') { return 'insufficient_space' }
+  if ($msg -match 'not enough (free |usable )?space' -or $msg -match 'insufficient space' -or $msg -match 'no usable free extent' -or $msg -match 'There is not enough space' -or $msg -match 'not enough available capacity' -or $msg -match 'specified offset is not valid') { return 'insufficient_space' }
   if ($msg -match 'already (assigned|in use|exists)' -or $msg -match 'is already in use' -or $msg -match 'drive letter .* (in use|unavailable)') { return 'drive_letter_in_use' }
   if ($msg -match 'is not initialized' -or $msg -match 'not initialized' -or $msg -match 'is offline' -or $msg -match 'read.only' -or $msg -match 'is RAW') { return 'disk_not_ready' }
   if ($msg -match 'No MSFT_Partition' -or $msg -match 'could not find' -or $msg -match 'Cannot find' -or $msg -match 'does not exist') { return 'not_found' }
@@ -320,7 +320,22 @@ const psPartitionCreateBody = `
     try {
       $fresh | Set-Partition -NewDriveLetter $driveLetter -Confirm:$false -ErrorAction Stop
     } catch {
-      Emit-Err (Classify-Partition $_) ([string]$_.Exception.Message) @{ phase = 'assign_letter'; unique_id = [string]$d.UniqueId; drive_letter = $driveLetter }
+      $assignErr = $_
+      $assignMsg = [string]$assignErr.Exception.Message
+      # Best-effort rollback of the just-created partition ($fresh was
+      # resolved from $key, itself derived from $created: never a
+      # pre-existing or protected object). A rollback failure must not
+      # mask the original assignment error, so it is swallowed — but its
+      # outcome stays visible in the error context (F04 reviewer note).
+      $rollback = 'ok'
+      try {
+        $fresh | Remove-Partition -Confirm:$false -ErrorAction Stop
+      } catch {
+        # Swallowed on purpose: the Emit-Err below carries the original
+        # assignment failure (phase/kind/message preserved).
+        $rollback = 'failed'
+      }
+      Emit-Err (Classify-Partition $assignErr) ($assignMsg) @{ phase = 'assign_letter'; unique_id = [string]$d.UniqueId; drive_letter = $driveLetter; rollback = $rollback }
       return
     }
     $fresh = Resolve-Partition $d $key $false
@@ -428,7 +443,11 @@ const psPartitionLetterBody = `
     return
   }
   if ($driveLetter -eq '') {
-    $cur = ([string]$p.DriveLetter).Trim().ToUpperInvariant()
+    # A letterless DriveLetter is a [char] NUL ([string] casts it to U+0000,
+    # which .Trim() does not strip): drop NUL first so the removal is a
+    # clean no-op instead of attempting Remove-PartitionAccessPath on an
+    # empty path (F07).
+    $cur = (([string]$p.DriveLetter -replace [string][char]0, '').Trim().ToUpperInvariant())
     if ($cur -ne '') {
       try {
         $p | Remove-PartitionAccessPath -AccessPath ($cur + ':') -ErrorAction Stop -Confirm:$false
@@ -605,6 +624,31 @@ type partitionJSON struct {
 	AccessPaths       []string `json:"access_paths"`
 }
 
+// CleanPartitionAccessPaths drops empty access-path entries (a hidden
+// partition exposes access_paths[0] == "", and drive-letter-less reads can
+// carry NUL-padded entries): only non-blank paths describe mount points.
+// Real paths are kept verbatim (order preserved); a nil input stays empty
+// (never nil) so callers project a stable list.
+func CleanPartitionAccessPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if strings.Trim(p, "\x00 \t\n\r\f\v") == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// normalizePartitionDriveLetter canonicalises an observed drive letter:
+// NUL/blank padding is stripped (a letterless Get-Partition DriveLetter is
+// a [char] NUL that [string] renders as U+0000, which neither PowerShell
+// .Trim() nor Go strings.TrimSpace remove — the dns_client F01 pattern)
+// and the remainder is upper-cased. "" means "no letter".
+func normalizePartitionDriveLetter(s string) string {
+	return strings.ToUpper(strings.Trim(s, "\x00 \t\n\r\f\v"))
+}
+
 // parsePartitionInfo projects a partitionJSON payload onto a PartitionInfo.
 // An empty envelope, an unparseable payload or an overflowing size/offset is
 // an unknown error: the read cannot be trusted. An empty Guid is valid (MBR
@@ -624,17 +668,14 @@ func parsePartitionInfo(raw json.RawMessage, host string) (*PartitionInfo, error
 	if j.OffsetBytes > math.MaxInt64 {
 		return nil, NewPartitionError(PartitionErrorUnknown, "the host returned a partition offset that overflows int64", nil, ctx)
 	}
-	paths := j.AccessPaths
-	if paths == nil {
-		paths = []string{}
-	}
+	paths := CleanPartitionAccessPaths(j.AccessPaths)
 	return &PartitionInfo{
 		DiskUniqueID:      strings.TrimSpace(j.DiskUniqueID),
 		PartitionNumber:   j.PartitionNumber,
 		GUID:              strings.TrimSpace(j.GUID),
 		OffsetBytes:       int64(j.OffsetBytes),
 		SizeBytes:         int64(j.SizeBytes),
-		DriveLetter:       strings.ToUpper(strings.TrimSpace(j.DriveLetter)),
+		DriveLetter:       normalizePartitionDriveLetter(j.DriveLetter),
 		GptType:           strings.TrimSpace(j.GptType),
 		MbrType:           strings.TrimSpace(j.MbrType),
 		IsHidden:          j.IsHidden,
