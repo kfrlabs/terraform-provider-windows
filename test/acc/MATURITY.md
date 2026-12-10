@@ -21,6 +21,8 @@ campagne `test/acc-cycles-local_group-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2`
 campagne `test/acc-cycles-firewall_profile-2612052105` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir),
 campagne `test/acc-cycles-net_ip_address-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
+campagne `test/acc-cycles-feature-2612080621-feature` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
+campagne `test/acc-cycles-feature-2612100459` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-dns_client-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-environment_variable-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit),
 campagne `test/acc-cycles-eventlog-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
@@ -42,9 +44,9 @@ campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 27 · Partielles : 3 · Standard CI : 4.
+Mûres : 28 · Partielles : 2 · Standard CI : 4.
 
-### Mûres (27)
+### Mûres (28)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -78,13 +80,14 @@ Mûres : 27 · Partielles : 3 · Standard CI : 4.
 
 | `partition` | Campagne `test/acc-cycles-partition-2612092051-partition` cycles 1–8 (`STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir), 11 findings, 11 `regress-*` | F01 (medium) message disque-plein non classé → `insufficient_space` ; F02 (high) sonde espace multi-objets → `Size - AllocatedSize` ; F03 (medium) offset hors disque → `insufficient_space` ; F04 (high) orphelin assign_letter → rollback best-effort ; F05 (high) `access_paths` 1→2 → `ModifyPlan` unknown ; F06 (high) lettre+hidden → flags-avant-lettre + convergence ; F07 (low) `drive_letter` NUL → `null` ; F08 (medium) style-mismatch → `partition_style_mismatch` ; F11 (medium) sub-MiB → validateur plan-time 1 Mio ; F12 (medium) hidden+lettre → `ConfigValidator` ; F13 (medium) removal no-op → `null=unmanaged`. Re-vérifiés live (reruns verts + rechecks cycles 5–8, plans vides, E: restaurée, 0 résidu). Cycle 1 : 2 pass/3 scenario_error + F01 ; cycle 2 : 8 pass/1 fail puis 3/3 (F02) ; cycle 3 : 7 pass/2 fail puis 6/6 + 4/4 (F03–F07) ; cycle 4 : 8 pass/1 fail puis 3/3 (F08) ; cycle 5 : 4/4 ; cycle 6 : 6 pass/3 fail puis 3/3 (F11–F13) ; cycle 7 : 8/8 ; cycle 8 : 8/8. 0 bug provider ouvert (F02/F09/F10/F14/F15 `scenario_error`/`wontfix`). Contexte antérieur : #387 + #423/#424. |
 
-### Partielles (3) — 1+ bug live corrigé, pas de campagne dédiée
+| `feature` | Campagnes `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` cycles 1–2, 0 bug, sans commit) + `test/acc-cycles-feature-2612080621-feature` (2 cycles, `STOP_WHEN_CLEAN=2` cycles 1–2, 0 bug, sans commit) + `test/acc-cycles-feature-2612100459` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 bug, sans commit) : cycle 1 `lifecycle,idempotence,import` 4 pass + 1 infra_error + 2 scenario_error, cycle 2 `inputs,negative` 11 pass + 2 scenario_error | 6 cycles cumulés sans `provider_bug` (features sobres SNMP-Service/Internet-Print-Client/TFTP-Client/Telnet-Client), 0 finding ouvert, 0 `regress-*` (rien à verrouiller). Faits hôte : install SNMP propre ssi aucun reboot en attente, uninstall SNMP exige toujours un reboot (3010) ; `installed` pure-Computed → import `Available` donne plan vide. Contexte antérieur : #423/#424/#425 (retouches) + lanes `feature-basic`/`feature-import` (DISM). |
+
+### Partielles (2) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
 |---|---|
 | `iis_binding` | Campagne `test/acc-cycles-iis_binding-2611281403`, 10 cycles, 22 findings, 14 `regress-*` (PR à venir) : F01–F04 race/IPv6/store/wording, F06 backtick, F08 verrou XML, F09 detach, F10 orphelin, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-sans-host fixés ; ouverts : F14/F15 timeouts, F16 race sites, F17 hang detach, F18 session-leak (sans fix) ; F07 flaky, F05/F21/F22 wontfix. Rejou `test/acc-cycles-iis_binding-2612052105` (cycles 1–2, `STOP_WHEN_CLEAN=2` atteint, 19/22 pass, 0 nouveau bug, ex-F02/F06/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Rejou `test/acc-cycles-iis_binding-2612080621-iis_binding` (cycles 1–2, `STOP_WHEN_CLEAN=2`, 0 nouveau bug, ex-F01/F02/F03/F04/F06/F09/F10/F11/F12/F19/F20 re-vérifiés) — sans commit (aucun fix). Campagne `test/acc-cycles-iis_binding-2612090335-iis_binding` (cycles 1–4, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir) : cycle 1 `lifecycle,idempotence,import` 8/8, cycle 2 `inputs,negative` 6 pass/1 fail puis rerun 2/2 (F24 detach `""` → `inconsistent result after apply` fixé : `iisBindingProjectThumbprint` préserve `""`, 1 `regress-*`), cycle 3 `adversarial,drift` 10/10, cycle 4 `inputs,adversarial` 10 pass + 2 `scenario_error` authoring. Reste « Partielle » (F14/F15/F16/F17/F18 ouverts, sans fix). |
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug, sans commit) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) + `test/acc-cycles-file-2612080621-file` (3 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 2–3, 1 finding F03 fixé re-vérifié live, 3 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 4 pass/1 fail/1 scenario_error puis rerun 5/5 (F03 adoption `content_base64` : plan non vide + bit `archive` effacé silencieusement → `UseStateForUnknown` sur `attributes` + noop `fileUpdateIsNoop` + unknown-marking + ctx borné), cycle 2 `inputs,negative` 10 pass (rechecks F03 verts, F05 scenario_error wontfix — parent `create_parents` jamais supprimé au destroy, pattern F04), cycle 3 `adversarial,drift` 7 pass (F03-1 re-prouvé live, 2 scenario_error authoring). F01 scenario_error open `reproduced: false` (monitorer, rouvrir en `provider_bug` si `Hidden not enforced` se reproduit avec `-Force`) ; F02/F04/F05 scenario_error wontfix. |
-| `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
 ### Standard CI (4) — acc tests + lanes, aucune campagne live
 
