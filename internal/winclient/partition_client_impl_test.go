@@ -428,6 +428,17 @@ func TestDecidePartitionResize_Table(t *testing.T) {
 	if _, err = DecidePartitionResize(16777216, -8); err == nil {
 		t.Error("negative desired size must fail")
 	}
+	// F11: the host aligns extents to 1 MiB, so a sub-MiB desire would round
+	// up and desynchronise the plan from the state.
+	if _, err = DecidePartitionResize(16777216, 1048575); err == nil {
+		t.Error("sub-MiB desired size must fail")
+	}
+	if _, err = DecidePartitionResize(16777216, 17825793); err == nil {
+		t.Error("non-MiB-multiple desired size must fail")
+	}
+	if grow, err := DecidePartitionResize(16777216, 17825792); err != nil || !grow {
+		t.Errorf("MiB-aligned grow case = (%v, %v), want (true, nil)", grow, err)
+	}
 }
 
 func TestValidatePartitionCreateOptions(t *testing.T) {
@@ -443,6 +454,13 @@ func TestValidatePartitionCreateOptions(t *testing.T) {
 	bad.SizeBytes = 0
 	if err := ValidatePartitionCreateOptions(bad); err == nil {
 		t.Error("zero size without use_maximum_size must fail")
+	}
+	// F11: the host aligns extents to 1 MiB (1048575 creates 1048576), so a
+	// non-multiple must be refused before any remote call.
+	bad = okPartitionCreateOpts()
+	bad.SizeBytes = 1048575
+	if err := ValidatePartitionCreateOptions(bad); err == nil {
+		t.Error("sub-MiB size must fail")
 	}
 	maxOpts := okPartitionCreateOpts()
 	maxOpts.SizeBytes = 0
