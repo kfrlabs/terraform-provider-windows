@@ -539,3 +539,86 @@ func TestPayloadToState(t *testing.T) {
 		t.Errorf("payloadToState mismatch: %+v", s)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// F03 — rename failures must surface the real error (no `try` masking)
+// -----------------------------------------------------------------------------
+
+// captureHnScripts stubs runHostnamePowerShell with a pre-rename read followed
+// by a rename response, recording every script sent to the fake transport.
+func captureHnScripts(t *testing.T, renameOut [3]any) (restore func(), scripts *[]string) {
+	t.Helper()
+	var got []string
+	restore = stubHnRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		got = append(got, script)
+		if len(got) == 1 {
+			return hnOK(t, hnState("OLDNAME", "OLDNAME", "guid", false, "")), "", nil
+		}
+		stdout, _ := renameOut[0].(string)
+		stderr, _ := renameOut[1].(string)
+		var err error
+		if renameOut[2] != nil {
+			err, _ = renameOut[2].(error)
+		}
+		return stdout, stderr, err
+	})
+	return restore, &got
+}
+
+func renameScript(t *testing.T, scripts *[]string) string {
+	t.Helper()
+	if len(*scripts) < 2 {
+		t.Fatalf("expected pre-rename read + rename scripts, got %d calls", len(*scripts))
+	}
+	return (*scripts)[1]
+}
+
+func TestHostnameRenameScript_NoTryExpression_F03(t *testing.T) {
+	// `try`/`catch` is a PowerShell *statement*, not an expression: embedding
+	// `(try { ... } catch { ... })` as a hashtable value is invalid on PS 5.1
+	// ("The term 'try' is not recognized...") and masks the real
+	// Rename-Computer failure. observed_pending must be computed by prior
+	// statements ($obs) and only referenced in the Emit-Err hashtable.
+	restore, scripts := captureHnScripts(t,
+		[3]any{hnErr(t, "invalid_name", "real rename failure"), "", nil})
+	defer restore()
+	h := NewHostnameClient(newHnTestClient(t))
+	_, _ = h.Create(context.Background(), HostnameInput{Name: "NEWNAME"})
+	script := renameScript(t, scripts)
+	for _, frag := range []string{"(try", "(Try", "(TRY"} {
+		if strings.Contains(script, frag) {
+			t.Errorf("rename script must not embed %q as an expression:\n%s", frag, script)
+		}
+	}
+	if !strings.Contains(script, "observed_pending = $obs") {
+		t.Errorf("rename catch must pass observed_pending = $obs:\n%s", script)
+	}
+}
+
+func TestHostnameCreate_RenameFailureSurfacesRealError_F03(t *testing.T) {
+	// A genuine Rename-Computer failure must surface its real message and
+	// kind — never the PS 5.1 `(try ...)` masking error (Kind unreachable +
+	// "powershell script raised an uncaught error").
+	const realMsg = "Rename-Computer : Cannot process argument because the value of argument \"NewName\" is not valid"
+	restore, scripts := captureHnScripts(t,
+		[3]any{hnErr(t, "invalid_name", realMsg), "", nil})
+	defer restore()
+	h := NewHostnameClient(newHnTestClient(t))
+	_, err := h.Create(context.Background(), HostnameInput{Name: "NEWNAME"})
+	if err == nil {
+		t.Fatal("expected rename failure, got nil")
+	}
+	if IsHostnameError(err, HostnameErrorUnreachable) {
+		t.Errorf("rename failure must not map to unreachable (try-masking): %v", err)
+	}
+	if !IsHostnameError(err, HostnameErrorInvalidName) {
+		t.Errorf("expected invalid_name, got %v", err)
+	}
+	if !strings.Contains(err.Error(), realMsg) {
+		t.Errorf("error must carry the real Rename-Computer message, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "not recognized") {
+		t.Errorf("error must not contain the try-masking text, got: %v", err)
+	}
+	_ = renameScript(t, scripts)
+}

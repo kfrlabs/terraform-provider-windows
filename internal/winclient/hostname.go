@@ -246,7 +246,9 @@ try {
   Emit-OK $s
 } catch {
   $msg = $_.Exception.Message
-  Emit-Err (Classify-Hostname $msg) $msg @{ desired = %s; observed_pending = (try { (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name ComputerName -ErrorAction Stop).ComputerName } catch { '' }) }
+  $obs = ''
+  try { $obs = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ComputerName\ComputerName' -Name ComputerName -ErrorAction Stop).ComputerName } catch { $obs = '' }
+  Emit-Err (Classify-Hostname $msg) $msg @{ desired = %s; observed_pending = $obs }
 }
 `, psQuote(desired), forceFlag, psQuote(desired))
 
