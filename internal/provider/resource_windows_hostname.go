@@ -18,6 +18,7 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -28,6 +29,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -38,6 +41,7 @@ var (
 	_ resource.Resource                = (*windowsHostnameResource)(nil)
 	_ resource.ResourceWithConfigure   = (*windowsHostnameResource)(nil)
 	_ resource.ResourceWithImportState = (*windowsHostnameResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*windowsHostnameResource)(nil)
 )
 
 // NewWindowsHostnameResource is the constructor registered in provider.go.
@@ -62,14 +66,14 @@ const hostnameDefaultTimeout = 10 * time.Minute
 // MachineID is anchored as the Terraform resource ID (EC-8, EC-10): it
 // survives renames and detects machine replacement out-of-band.
 type windowsHostnameModel struct {
-	ID            types.String   `tfsdk:"id"`
-	Name          types.String   `tfsdk:"name"`
-	CurrentName   types.String   `tfsdk:"current_name"`
-	PendingName   types.String   `tfsdk:"pending_name"`
-	RebootPending types.Bool     `tfsdk:"reboot_pending"`
-	MachineID     types.String   `tfsdk:"machine_id"`
-	Force         types.Bool     `tfsdk:"force"`
-	Timeouts      timeouts.Value `tfsdk:"timeouts"`
+	ID            types.String      `tfsdk:"id"`
+	Name          hostnameNameValue `tfsdk:"name"`
+	CurrentName   types.String      `tfsdk:"current_name"`
+	PendingName   types.String      `tfsdk:"pending_name"`
+	RebootPending types.Bool        `tfsdk:"reboot_pending"`
+	MachineID     types.String      `tfsdk:"machine_id"`
+	Force         types.Bool        `tfsdk:"force"`
+	Timeouts      timeouts.Value    `tfsdk:"timeouts"`
 }
 
 // netbiosNameRegex enforces the structural part of the NetBIOS rule.
@@ -147,6 +151,7 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
+				CustomType:  hostnameNameType{},
 				Description: "Target NetBIOS computer name. 1..15 chars, alphanumeric + hyphen, cannot start/end with a hyphen, cannot be purely numeric. Case-insensitive comparison to current_name/pending_name.",
 				MarkdownDescription: "Target NetBIOS computer name.\n\n" +
 					"Constraints (enforced by schema validators and re-checked server-side, EC-1):\n" +
@@ -214,6 +219,193 @@ func (r *windowsHostnameResource) Configure(_ context.Context, req resource.Conf
 	r.hn = winclient.NewHostnameClient(c)
 }
 
+// ---------------------------------------------------------------------------
+// Case-insensitive hostname value (EC-2, F01/F02)
+// ---------------------------------------------------------------------------
+
+// hostnameNameValue is the framework value type for the `name` attribute. It
+// implements value-semantic equality so that spellings differing only in case
+// compare equal, suppressing the perpetual case-only diff (F01) and letting
+// the post-import plan converge (F02). The stored string is never rewritten
+// by the equality check; comparison only is relaxed (firewall_protocol /
+// certificate precedent).
+//
+// Equal itself is case-insensitive, not just StringSemanticEquals: the
+// framework's plan validation compares the ModifyPlan output with the
+// configuration via Equal, so an exact-but-textual Equal would reject the
+// folded plan with "Provider produced invalid plan".
+type hostnameNameValue struct {
+	basetypes.StringValue
+}
+
+// hostnameNameValueOf builds a hostnameNameValue from a raw string.
+func hostnameNameValueOf(s string) hostnameNameValue {
+	return hostnameNameValue{StringValue: types.StringValue(s)}
+}
+
+// hostnameNameNull returns a null hostnameNameValue.
+func hostnameNameNull() hostnameNameValue {
+	return hostnameNameValue{StringValue: types.StringNull()}
+}
+
+// Equal reports case-insensitive equality (EC-2). Null/unknown handling
+// defers to the embedded StringValue semantics: a null/unknown value only
+// equals an identical null/unknown, otherwise EqualFold on the raw strings.
+func (v hostnameNameValue) Equal(o attr.Value) bool {
+	other, ok := o.(hostnameNameValue)
+	if !ok {
+		return false
+	}
+	if v.StringValue.Equal(other.StringValue) {
+		return true
+	}
+	if v.IsNull() || v.IsUnknown() || other.IsNull() || other.IsUnknown() {
+		return false
+	}
+	return strings.EqualFold(v.ValueString(), other.ValueString())
+}
+
+// Type returns the attr.Type counterpart of hostnameNameValue.
+func (v hostnameNameValue) Type(_ context.Context) attr.Type {
+	return hostnameNameType{}
+}
+
+// StringSemanticEquals is consulted on the Create/Update/Read path: a live
+// uppercase PendingName and a lowercase configuration compare equal, so the
+// provider never reports an "inconsistent result after apply" for a
+// case-only spelling difference.
+func (v hostnameNameValue) StringSemanticEquals(_ context.Context, newValuable basetypes.StringValuable) (bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	other, ok := newValuable.(hostnameNameValue)
+	if !ok {
+		diags.AddError("Semantic Equality Check Error",
+			fmt.Sprintf("expected hostnameNameValue, got %T", newValuable))
+		return false, diags
+	}
+	if v.IsNull() || v.IsUnknown() || other.IsNull() || other.IsUnknown() {
+		return false, diags
+	}
+	return strings.EqualFold(v.ValueString(), other.ValueString()), diags
+}
+
+// hostnameNameType is the attr.Type counterpart of hostnameNameValue.
+type hostnameNameType struct {
+	basetypes.StringType
+}
+
+// Equal reports type equality.
+func (t hostnameNameType) Equal(o attr.Type) bool {
+	other, ok := o.(hostnameNameType)
+	if !ok {
+		return false
+	}
+	return t.StringType.Equal(other.StringType)
+}
+
+// String returns the type name.
+func (t hostnameNameType) String() string {
+	return "hostnameNameType"
+}
+
+// ValueFromString builds a hostnameNameValue from a StringValue.
+func (t hostnameNameType) ValueFromString(_ context.Context, in basetypes.StringValue) (basetypes.StringValuable, diag.Diagnostics) {
+	return hostnameNameValue{StringValue: in}, nil
+}
+
+// ValueFromTerraform converts a tftypes.Value into a hostnameNameValue.
+func (t hostnameNameType) ValueFromTerraform(ctx context.Context, in tftypes.Value) (attr.Value, error) {
+	attrValue, err := t.StringType.ValueFromTerraform(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	stringValue, ok := attrValue.(basetypes.StringValue)
+	if !ok {
+		return nil, fmt.Errorf("unexpected value type %T for hostnameNameType", attrValue)
+	}
+	valuable, diags := t.ValueFromString(ctx, stringValue)
+	if diags.HasError() {
+		return nil, fmt.Errorf("error converting StringValue to hostnameNameValue: %v", diags)
+	}
+	return valuable, nil
+}
+
+// ValueType returns a zero hostnameNameValue.
+func (t hostnameNameType) ValueType(_ context.Context) attr.Value {
+	return hostnameNameValue{}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — fold case-only name differences toward prior state (F01/F02)
+// ---------------------------------------------------------------------------
+
+// ModifyPlan folds a case-only name difference toward prior state (F01/F02).
+// The framework only runs StringSemanticEquals on the Create/Update/Read
+// responses — never inside PlanResourceChange (firewall F08 precedent,
+// TPF v1.19.0) — so after an import (which stores the live uppercase
+// spelling) the next plan would otherwise compare the verbatim lowercase
+// configuration against the uppercase prior with no semantic pass and report
+// a perpetual diff. Copying the prior values into the plan is accepted by
+// core here because hostnameNameValue.Equal is case-insensitive: the folded
+// plan still Equals the configuration. Genuine renames, case-only plans
+// with another pending change (`force`), and case-only plans where the
+// refreshed live pending name no longer denotes the desired name (external
+// rename to OTHER) flow through untouched so the Update persists the
+// canonical config spelling (F02) or the corrective rename.
+func (r *windowsHostnameResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsHostnameModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.Name.IsNull() || plan.Name.IsUnknown() ||
+		state.Name.IsNull() || state.Name.IsUnknown() {
+		return
+	}
+	if !strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		return // genuine rename: flows through untouched
+	}
+	// Case-only difference (F01/F02). Fold the plan back to the prior state
+	// ONLY when no other configured attribute changes: a pending real change
+	// (today: `force`) must keep the config-spelled name in the plan so the
+	// Update persists the canonical config spelling into state (F02). Folding
+	// here would persist the stale state spelling instead and the config/state
+	// spellings would diverge textually forever.
+	if plan.Force.IsNull() || plan.Force.IsUnknown() ||
+		state.Force.IsNull() || state.Force.IsUnknown() ||
+		!plan.Force.Equal(state.Force) {
+		return
+	}
+	// Live guard (review Medium): only fold when the refreshed pending name
+	// still denotes the desired name modulo case. After an out-of-band rename
+	// to a genuinely different name, refresh keeps state.name at the old
+	// spelling (modelFromHostnameState preserves prior on EqualFold) so
+	// EqualFold(plan,state) stays true while live pending (OTHER) != desired.
+	// Folding there would empty the plan and the corrective Update would never
+	// run. Leave the plan intact (non-empty) so the corrective Update executes.
+	if state.PendingName.IsNull() || state.PendingName.IsUnknown() ||
+		!strings.EqualFold(state.PendingName.ValueString(), plan.Name.ValueString()) {
+		return
+	}
+	// Full fold: restore the name AND the refresh-accurate computed values
+	// from state. Without the computed restore, core sees a case-only name
+	// "change" (config vs state differ textually), blanks
+	// current_name/pending_name/reboot_pending to (known after apply), and
+	// the plan exits 2 perpetually even though the name hunk is gone
+	// (attempt-2 residual). With the restore, the folded plan equals the
+	// prior state and the plan is empty (exit 0).
+	plan.Name = state.Name
+	plan.CurrentName = state.CurrentName
+	plan.PendingName = state.PendingName
+	plan.RebootPending = state.RebootPending
+	plan.MachineID = state.MachineID
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+}
+
 // ImportState lets `terraform import windows_hostname.this <machine_guid>` work.
 // The ID must be the machine GUID (HKLM MachineGuid); it is validated for
 // shape and then verified against the live host under a timeout, so a typo
@@ -260,7 +452,7 @@ func (r *windowsHostnameResource) ImportState(ctx context.Context, req resource.
 
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), types.StringValue(live.MachineID))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("machine_id"), types.StringValue(live.MachineID))...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), types.StringValue(live.PendingName))...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), hostnameNameValueOf(live.PendingName))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("current_name"), types.StringValue(live.CurrentName))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("pending_name"), types.StringValue(live.PendingName))...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("reboot_pending"), types.BoolValue(live.RebootPending))...)
@@ -436,11 +628,19 @@ var hnTimeoutsOpts = timeouts.Opts{
 // modelFromHostnameState projects a winclient.HostnameState onto a
 // windowsHostnameModel, preserving desired-input fields (name, force) from
 // the prior plan/state when present.
+//
+// Canonical spelling contract (F02): the state `name` always keeps the
+// prior plan/config spelling when it denotes the same NetBIOS name modulo
+// case (EqualFold) — coherent with Create and StringSemanticEquals — and is
+// never overwritten with the live uppercase spelling. ImportState is the only
+// seeder of a live spelling (no config exists at import time); the next real
+// Update re-canonicalizes it because ModifyPlan deliberately leaves the
+// config-spelled name in the plan whenever another change is pending.
 func modelFromHostnameState(state *winclient.HostnameState, prior windowsHostnameModel) windowsHostnameModel {
 	name := prior.Name
 	if name.IsNull() || name.IsUnknown() || name.ValueString() == "" {
-		// No prior plan/state \u2014 fall back to pending_name (drift target).
-		name = types.StringValue(state.PendingName)
+		// No prior plan/state — fall back to pending_name (drift target).
+		name = hostnameNameValueOf(state.PendingName)
 	}
 	force := prior.Force
 	if force.IsNull() || force.IsUnknown() {

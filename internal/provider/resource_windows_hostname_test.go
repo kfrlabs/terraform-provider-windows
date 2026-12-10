@@ -789,7 +789,7 @@ func TestHostnameDelete_NoOp(t *testing.T) {
 func TestModelFromHostnameState_AllFields(t *testing.T) {
 	state := fakeHnState("guid-99", "CUR-HOST", "PEND-HOST", true)
 	prior := windowsHostnameModel{
-		Name:  types.StringValue("PEND-HOST"),
+		Name:  hostnameNameValueOf("PEND-HOST"),
 		Force: types.BoolValue(true),
 	}
 	m := modelFromHostnameState(state, prior)
@@ -818,7 +818,7 @@ func TestModelFromHostnameState_NullPriorName(t *testing.T) {
 	// When prior Name is null, falls back to PendingName.
 	state := fakeHnState("guid-1", "OLD-NAME", "NEW-NAME", true)
 	prior := windowsHostnameModel{
-		Name:  types.StringNull(),
+		Name:  hostnameNameNull(),
 		Force: types.BoolNull(),
 	}
 	m := modelFromHostnameState(state, prior)
@@ -834,7 +834,7 @@ func TestModelFromHostnameState_EmptyPriorName(t *testing.T) {
 	// When prior Name is empty string, falls back to PendingName.
 	state := fakeHnState("guid-1", "CUR", "PEND", false)
 	prior := windowsHostnameModel{
-		Name:  types.StringValue(""),
+		Name:  hostnameNameValueOf(""),
 		Force: types.BoolValue(false),
 	}
 	m := modelFromHostnameState(state, prior)
@@ -1080,5 +1080,321 @@ func TestHostnameImportState_LeavesTimeoutsNull(t *testing.T) {
 	}
 	if !m.Timeouts.IsNull() {
 		t.Errorf("imported timeouts should be null, got %v", m.Timeouts)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Case-insensitive name equality (F01/F02, EC-2)
+// ---------------------------------------------------------------------------
+
+// hnModifyPlan runs resource ModifyPlan over raw plan/state values.
+func hnModifyPlan(t *testing.T, planRaw, stateRaw tftypes.Value) windowsHostnameModel {
+	t.Helper()
+	r := &windowsHostnameResource{}
+	schemaDef := windowsHostnameSchemaDefinition(context.Background())
+	ctx := context.Background()
+	resp := &resource.ModifyPlanResponse{
+		Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+	}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsHostnameModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	return got
+}
+
+func TestHostnameNameValue_SemanticEquals_CaseInsensitive(t *testing.T) {
+	for _, tc := range []struct{ config, state string }{
+		{"tfacc-0741a", "TFACC-0741A"}, {"TFACC-0741A", "tfacc-0741a"},
+		{"Web-Server", "WEB-SERVER"}, {"a", "A"},
+	} {
+		equal, diags := hostnameNameValueOf(tc.config).StringSemanticEquals(
+			context.Background(), hostnameNameValueOf(tc.state))
+		if diags.HasError() {
+			t.Fatalf("name %q vs %q: unexpected diags: %v", tc.config, tc.state, diags)
+		}
+		if !equal {
+			t.Errorf("name %q and state %q should compare equal (EC-2)", tc.config, tc.state)
+		}
+	}
+	for _, tc := range []struct{ config, state string }{
+		{"WEB-01", "WEB-02"}, {"HOST-A", "HOST-B"},
+	} {
+		equal, _ := hostnameNameValueOf(tc.config).StringSemanticEquals(
+			context.Background(), hostnameNameValueOf(tc.state))
+		if equal {
+			t.Errorf("name %q and %q must not compare equal", tc.config, tc.state)
+		}
+	}
+	for _, v := range []hostnameNameValue{
+		{StringValue: types.StringNull()},
+		{StringValue: types.StringUnknown()},
+	} {
+		if equal, _ := v.StringSemanticEquals(context.Background(), hostnameNameValueOf("WEB-01")); equal {
+			t.Error("null/unknown name must not compare equal to WEB-01")
+		}
+		if equal, _ := hostnameNameValueOf("WEB-01").StringSemanticEquals(context.Background(), v); equal {
+			t.Error("WEB-01 must not compare equal to null/unknown name")
+		}
+	}
+}
+
+func TestHostnameNameValue_SemanticEquals_WrongType(t *testing.T) {
+	_, diags := hostnameNameValueOf("WEB-01").StringSemanticEquals(
+		context.Background(), types.StringValue("WEB-01"))
+	if !diags.HasError() {
+		t.Error("semantic equality against a non-custom string value must raise a diagnostic")
+	}
+}
+
+func TestHostnameNameValue_Equal_CaseInsensitive(t *testing.T) {
+	// Equal itself is case-insensitive so the ModifyPlan fold (plan := prior)
+	// still Equals the configuration and core never rejects the folded plan
+	// with "Provider produced invalid plan" (certificate precedent).
+	if !hostnameNameValueOf("tfacc-0741a").Equal(hostnameNameValueOf("TFACC-0741A")) {
+		t.Error("Equal must be case-insensitive (EC-2)")
+	}
+	if hostnameNameValueOf("WEB-01").Equal(hostnameNameValueOf("WEB-02")) {
+		t.Error("genuinely different names must not be Equal")
+	}
+	if hostnameNameValueOf("WEB-01").Equal(types.StringValue("WEB-01")) {
+		t.Error("Equal against a non-custom value must be false")
+	}
+}
+
+func TestHostnameModifyPlan_CaseOnlyFoldsToPrior(t *testing.T) {
+	// F01: config changes case only (lower state, upper plan) -> plan folds
+	// to the prior so the plan is empty and no rename is proposed. The
+	// refresh-accurate computed values are restored from state as well:
+	// without that, core blanks them to (known after apply) and the plan
+	// exits 2 perpetually on computed-only unknowns (attempt-2 residual).
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+	})
+	stateRaw := hnObj(map[string]tftypes.Value{
+		"name":         tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+		"current_name": tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+		"pending_name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+	})
+	got := hnModifyPlan(t, planRaw, stateRaw)
+	if got.Name.ValueString() != "tfacc-0741a" {
+		t.Errorf("case-only plan must fold to prior: got %q want %q", got.Name.ValueString(), "tfacc-0741a")
+	}
+	if got.CurrentName.ValueString() != "tfacc-0741a" {
+		t.Errorf("fold must restore current_name from state: got %q", got.CurrentName.ValueString())
+	}
+	if got.PendingName.ValueString() != "TFACC-0741A" {
+		t.Errorf("fold must restore pending_name from state: got %q", got.PendingName.ValueString())
+	}
+	if got.RebootPending.ValueBool() {
+		t.Error("fold must restore reboot_pending=false from state")
+	}
+	// The folded plan still Equals the uppercase configuration, so core
+	// accepts it (no "Provider produced invalid plan").
+	if !got.Name.Equal(hostnameNameValueOf("TFACC-0741A")) {
+		t.Errorf("folded plan %q must Equal the uppercase configuration (case-insensitive)", got.Name.ValueString())
+	}
+}
+
+func TestHostnameModifyPlan_CaseOnlyWithForceChangeUntouched(t *testing.T) {
+	// F02 canonical spelling: when a real change (`force` false->true) is
+	// pending alongside a case-only name difference, ModifyPlan must leave
+	// the plan untouched so the Update carries the config-spelled name and
+	// persists it into state. Folding here would persist the stale state
+	// spelling instead.
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name":  tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+		"force": tftypes.NewValue(tftypes.Bool, true),
+	})
+	stateRaw := hnObj(map[string]tftypes.Value{
+		"name":         tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"current_name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"pending_name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"force":        tftypes.NewValue(tftypes.Bool, false),
+	})
+	got := hnModifyPlan(t, planRaw, stateRaw)
+	if got.Name.ValueString() != "tfacc-0741a" {
+		t.Errorf("plan with pending force change must keep config spelling: got %q want %q",
+			got.Name.ValueString(), "tfacc-0741a")
+	}
+	if !got.Force.ValueBool() {
+		t.Error("force hunk must be preserved in the plan")
+	}
+	if got.CurrentName.ValueString() != "" || got.PendingName.ValueString() != "" {
+		t.Errorf("computed must not be folded while a real change is pending: got current=%q pending=%q",
+			got.CurrentName.ValueString(), got.PendingName.ValueString())
+	}
+}
+
+func TestHostnameModifyPlan_GenuineChangeUntouched(t *testing.T) {
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "NEW-NAME"),
+	})
+	stateRaw := hnObj(map[string]tftypes.Value{
+		"name":         tftypes.NewValue(tftypes.String, "OLD-NAME"),
+		"current_name": tftypes.NewValue(tftypes.String, "OLD-NAME"),
+		"pending_name": tftypes.NewValue(tftypes.String, "OLD-NAME"),
+	})
+	got := hnModifyPlan(t, planRaw, stateRaw)
+	if got.Name.ValueString() != "NEW-NAME" {
+		t.Errorf("genuine rename must not fold: got %q want NEW-NAME", got.Name.ValueString())
+	}
+}
+
+func TestHostnameModifyPlan_NullPlanOrStateSkipped(t *testing.T) {
+	r := &windowsHostnameResource{}
+	schemaDef := windowsHostnameSchemaDefinition(context.Background())
+	ctx := context.Background()
+	empty := hnObj(map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "WEB-01"),
+	})
+	nullRaw := tftypes.NewValue(hnObjectType(), nil)
+	for _, tc := range []struct {
+		name  string
+		plan  tftypes.Value
+		state tftypes.Value
+	}{
+		{"null plan", nullRaw, empty},
+		{"null state", empty, nullRaw},
+	} {
+		resp := &resource.ModifyPlanResponse{
+			Plan: tfsdk.Plan{Schema: schemaDef, Raw: tc.plan.Copy()},
+		}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaDef, Raw: tc.plan.Copy()},
+			State: tfsdk.State{Schema: schemaDef, Raw: tc.state.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("%s: ModifyPlan must be a no-op without diagnostics: %v", tc.name, resp.Diagnostics)
+		}
+	}
+}
+
+func TestHostnameImportThenPlan_CaseOnlyEmpty(t *testing.T) {
+	// F02: ImportState seeds `name` from the live uppercase PendingName while
+	// the configuration is lowercase. ModifyPlan must fold the case-only
+	// difference so the post-import plan carries no `name` hunk (the `force`
+	// hunk is the documented one-shot convergence, not a bug).
+	const guid = "9a8b7c6d-1234-5678-abcd-ef0123456789"
+	fake := &fakeHostnameClient{
+		readOut: fakeHnState(guid, "TFACC-0741A", "TFACC-0741A", false),
+	}
+	r := &windowsHostnameResource{hn: fake}
+	schemaDef := windowsHostnameSchemaDefinition(context.Background())
+	importResp := &resource.ImportStateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: hnObj(nil)},
+	}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: guid}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState unexpected diags: %v", importResp.Diagnostics)
+	}
+	var imported windowsHostnameModel
+	if diags := importResp.State.Get(context.Background(), &imported); diags.HasError() {
+		t.Fatalf("imported State.Get: %v", diags)
+	}
+	if imported.Name.ValueString() != "TFACC-0741A" {
+		t.Fatalf("import must seed observed live name, got %q", imported.Name.ValueString())
+	}
+	if imported.MachineID.ValueString() != guid {
+		t.Fatalf("import must preserve machine_id (EC-10), got %q", imported.MachineID.ValueString())
+	}
+	// Post-import plan: lowercase config against the uppercase imported state.
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+	})
+	got := hnModifyPlan(t, planRaw, importResp.State.Raw)
+	if got.Name.ValueString() != "TFACC-0741A" {
+		t.Errorf("post-import case-only plan must fold to imported state: got %q", got.Name.ValueString())
+	}
+	// The folded plan still Equals the lowercase configuration, so core
+	// accepts it (no "Provider produced invalid plan").
+	if !got.Name.Equal(hostnameNameValueOf("tfacc-0741a")) {
+		t.Errorf("folded plan %q must Equal the lowercase configuration (case-insensitive)", got.Name.ValueString())
+	}
+	// Computed values are folded from the imported state as well, so the
+	// post-import plan is fully empty (no computed-only unknowns).
+	if got.PendingName.ValueString() != "TFACC-0741A" || got.CurrentName.ValueString() != "TFACC-0741A" {
+		t.Errorf("fold must restore computed from imported state: got current=%q pending=%q",
+			got.CurrentName.ValueString(), got.PendingName.ValueString())
+	}
+}
+
+func TestModelFromHostnameState_KeepsConfigSpellingOnEqualFold(t *testing.T) {
+	// F02 canonical spelling: when the prior (config) spelling and the live
+	// state denote the same NetBIOS name modulo case, the state keeps the
+	// config spelling — never the live uppercase spelling. This keeps Create
+	// and Update coherent (both persist what the configuration asked for).
+	live := fakeHnState("guid-1", "WIN-G6T8CUJDV62", "TFACC-0741A", true)
+	prior := windowsHostnameModel{
+		Name:  hostnameNameValueOf("tfacc-0741a"),
+		Force: types.BoolValue(true),
+	}
+	m := modelFromHostnameState(live, prior)
+	if m.Name.ValueString() != "tfacc-0741a" {
+		t.Errorf("state name must keep config spelling on EqualFold: got %q want %q",
+			m.Name.ValueString(), "tfacc-0741a")
+	}
+}
+
+func TestHostnameModifyPlan_ExternalRenamePendingMismatchNotFolded(t *testing.T) {
+	// Review Medium: case-only plan/state gap concurrent with an out-of-band
+	// rename to a genuinely different live name (pending=OTHER) must NOT
+	// fold. Refresh keeps state.name at the old spelling (modelFromHostnameState
+	// preserves prior on EqualFold) so EqualFold(plan,state) stays true, but
+	// live OTHER != desired. Folding would empty the plan and the corrective
+	// Update would never run — the plan must stay intact (non-empty).
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name": tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+	})
+	stateRaw := hnObj(map[string]tftypes.Value{
+		"name":         tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"current_name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"pending_name": tftypes.NewValue(tftypes.String, "OTHER-HOST"),
+	})
+	got := hnModifyPlan(t, planRaw, stateRaw)
+	if got.Name.ValueString() != "tfacc-0741a" {
+		t.Errorf("external rename must not fold: got name %q want config spelling %q",
+			got.Name.ValueString(), "tfacc-0741a")
+	}
+	if got.PendingName.ValueString() == "OTHER-HOST" {
+		t.Errorf("computed must not be restored from state when live pending != desired: got pending=%q",
+			got.PendingName.ValueString())
+	}
+	if got.CurrentName.ValueString() == "TFACC-0741A" && got.PendingName.ValueString() == "OTHER-HOST" {
+		t.Error("plan looks folded to state despite live pending mismatch; corrective Update would never run")
+	}
+}
+
+func TestHostnameModifyPlan_ForceUnknownLeavesPlanIntact(t *testing.T) {
+	// Low (no behavioral change): an unknown `force` in the plan must leave
+	// the plan untouched, even when names differ only by case and live pending
+	// matches the desired name. Documents the existing early-return guard.
+	planRaw := hnObj(map[string]tftypes.Value{
+		"name":  tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"force": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+	})
+	stateRaw := hnObj(map[string]tftypes.Value{
+		"name":         tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+		"current_name": tftypes.NewValue(tftypes.String, "tfacc-0741a"),
+		"pending_name": tftypes.NewValue(tftypes.String, "TFACC-0741A"),
+		"force":        tftypes.NewValue(tftypes.Bool, false),
+	})
+	got := hnModifyPlan(t, planRaw, stateRaw)
+	if got.Name.ValueString() != "TFACC-0741A" {
+		t.Errorf("unknown force must keep config spelling: got %q want %q",
+			got.Name.ValueString(), "TFACC-0741A")
+	}
+	if !got.Force.IsUnknown() {
+		t.Error("unknown force must stay unknown in the plan")
+	}
+	if got.PendingName.ValueString() == "TFACC-0741A" && got.CurrentName.ValueString() == "tfacc-0741a" {
+		t.Error("computed must not be folded while force is unknown")
 	}
 }
