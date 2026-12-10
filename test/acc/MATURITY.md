@@ -28,7 +28,8 @@ campagne `test/acc-cycles-local_group_member-2612052105` (4 cycles, `STOP_WHEN_C
 campagne `test/acc-cycles-net_route-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-registry_key-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-smb_share-2612052105` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir),
-campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir).
+campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir),
+campagne `test/acc-cycles-disk-2612092051-disk` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, sans commit : 0 `provider_bug`).
 
 ## Échelle
 
@@ -42,9 +43,9 @@ campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 27 · Partielles : 3 · Standard CI : 4.
+Mûres : 28 · Partielles : 3 · Standard CI : 3.
 
-### Mûres (27)
+### Mûres (28)
 
 | Ressource | Preuve | Détails |
 |---|---|---|
@@ -78,6 +79,8 @@ Mûres : 27 · Partielles : 3 · Standard CI : 4.
 
 | `partition` | Campagne `test/acc-cycles-partition-2612092051-partition` cycles 1–8 (`STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir), 11 findings, 11 `regress-*` | F01 (medium) message disque-plein non classé → `insufficient_space` ; F02 (high) sonde espace multi-objets → `Size - AllocatedSize` ; F03 (medium) offset hors disque → `insufficient_space` ; F04 (high) orphelin assign_letter → rollback best-effort ; F05 (high) `access_paths` 1→2 → `ModifyPlan` unknown ; F06 (high) lettre+hidden → flags-avant-lettre + convergence ; F07 (low) `drive_letter` NUL → `null` ; F08 (medium) style-mismatch → `partition_style_mismatch` ; F11 (medium) sub-MiB → validateur plan-time 1 Mio ; F12 (medium) hidden+lettre → `ConfigValidator` ; F13 (medium) removal no-op → `null=unmanaged`. Re-vérifiés live (reruns verts + rechecks cycles 5–8, plans vides, E: restaurée, 0 résidu). Cycle 1 : 2 pass/3 scenario_error + F01 ; cycle 2 : 8 pass/1 fail puis 3/3 (F02) ; cycle 3 : 7 pass/2 fail puis 6/6 + 4/4 (F03–F07) ; cycle 4 : 8 pass/1 fail puis 3/3 (F08) ; cycle 5 : 4/4 ; cycle 6 : 6 pass/3 fail puis 3/3 (F11–F13) ; cycle 7 : 8/8 ; cycle 8 : 8/8. 0 bug provider ouvert (F02/F09/F10/F14/F15 `scenario_error`/`wontfix`). Contexte antérieur : #387 + #423/#424. |
 
+| `disk` | Campagne `test/acc-cycles-disk-2612092051-disk` cycles 1–2 (`STOP_WHEN_CLEAN=2` atteint cycles 1–2, sans commit : 0 `provider_bug`, 0 `regress-*`) | Adoption-only vérifiée live sous autorisation explicite (disque 1 secondaire 20 Go GPT uniquement, disque 0 boot/system jamais visé). Cycle 1 `lifecycle,idempotence,import` : 7 pass (adoption number/unique_id, in-place no-op, mismatch `partition_style_mismatch`, idempotence, import+plan vide, IDs invalides), 1 scenario_error authoring (03 ForceNew sélecteurs, `detailed 0` vs 2 — sémantique core `optional+computed`), 1 `skipped_forbidden` (disque 0). Cycle 2 `inputs,negative` : 9 pass (bornes, casse/espaces, Unicode/injection inertes, styles invalides plan-time, managed→unmanaged no-op, DS filtres, ExactlyOneOf, imports hostiles), 1 scenario_error (06 retrait `partition_style`, `detailed 0` vs 2 — sémantique core `Optional+Computed`), 1 `skipped_forbidden` (DS `number=0`). 0 finding ouvert. E: TFDATA intacte, hostname `WIN-G6T8CUJDV62` inchangé, 0 résidu. Angles résiduels non joués (arrêt anticipé) : `adversarial/drift`, transitions `is_offline/is_read_only=true`, initialisation RAW. Contexte antérieur : #423 (missing coverage) + #387 (disque secondaire). |
+
 ### Partielles (3) — 1+ bug live corrigé, pas de campagne dédiée
 
 | Ressource | Preuve |
@@ -86,11 +89,10 @@ Mûres : 27 · Partielles : 3 · Standard CI : 4.
 | `file` | #422 : fichiers fantômes via noms DOS réservés (`NUL.txt`, `COM1`, espace final) → `validateFinalPathSegment` au plan ; campagnes `test/acc-cycles-file-2611190546` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 bug, sans commit) + `test/acc-cycles-file-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2`, 0 `provider_bug`, 2 `regress-*`, PR à venir) + `test/acc-cycles-file-2612080621-file` (3 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 2–3, 1 finding F03 fixé re-vérifié live, 3 `regress-*`, PR à venir) : cycle 1 `lifecycle,idempotence,import` 4 pass/1 fail/1 scenario_error puis rerun 5/5 (F03 adoption `content_base64` : plan non vide + bit `archive` effacé silencieusement → `UseStateForUnknown` sur `attributes` + noop `fileUpdateIsNoop` + unknown-marking + ctx borné), cycle 2 `inputs,negative` 10 pass (rechecks F03 verts, F05 scenario_error wontfix — parent `create_parents` jamais supprimé au destroy, pattern F04), cycle 3 `adversarial,drift` 7 pass (F03-1 re-prouvé live, 2 scenario_error authoring). F01 scenario_error open `reproduced: false` (monitorer, rouvrir en `provider_bug` si `Hidden not enforced` se reproduit avec `-Force`) ; F02/F04/F05 scenario_error wontfix. |
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 
-### Standard CI (4) — acc tests + lanes, aucune campagne live
+### Standard CI (3) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
-| `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
 | `hostname` | Import ajouté (#374) ; écriture interdite sans autorisation. |
 | `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
@@ -102,7 +104,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 
 1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30 + rejou 2 cycles 2026-12-05 (`STOP_WHEN_CLEAN=2`, 0 nouveau bug), reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
 2. `eventlog` : campagne `test/acc-cycles-eventlog-2612052105` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir) — promue « Mûre » (F01 fixé re-vérifié live, 0 ouvert ; F02/F03 scenario_error, F04 infra_error : wontfix). (`firewall_profile` : campagne 5 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `net_ip_address` : campagne 4 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
-3. `domain_membership`, `hostname`, `disk`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise. (`partition` : campagnée 2026-12-09/10 sous autorisation explicite — écritures uniquement disque secondaire de 203, hostname 203 restauré/vérifié après chaque cycle — 8 cycles, 11 findings fixés re-vérifiés live, promue « Mûre », voir tableau.)
+3. `domain_membership`, `hostname`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise. (`disk` : campagnée 2026-12-10 sous autorisation explicite — adoption uniquement sur disque secondaire de 203, disque 0 boot/system jamais visé — 2 cycles, 0 bug, promue « Mûre », voir tableau. `partition` : campagnée 2026-12-09/10 sous autorisation explicite — écritures uniquement disque secondaire de 203, hostname 203 restauré/vérifié après chaque cycle — 8 cycles, 11 findings fixés re-vérifiés live, promue « Mûre », voir tableau.)
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 
 ## Comment faire passer une ressource à « mûre »
