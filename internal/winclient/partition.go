@@ -260,11 +260,11 @@ const psPartitionCreateBody = `
     return
   }
   if ($gptType -ne '' -and [string]$d.PartitionStyle -ne 'GPT') {
-    Emit-Err 'unknown' ('gpt_type ' + $gptType + ' requires a GPT disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
+    Emit-Err 'partition_style_mismatch' ('gpt_type ' + $gptType + ' requires a GPT disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
     return
   }
   if ($mbrType -ne '' -and [string]$d.PartitionStyle -ne 'MBR') {
-    Emit-Err 'unknown' ('mbr_type ' + $mbrType + ' requires an MBR disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
+    Emit-Err 'partition_style_mismatch' ('mbr_type ' + $mbrType + ' requires an MBR disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
     return
   }
   $largest = 0
@@ -727,6 +727,7 @@ func mapPartitionKind(k string) PartitionErrorKind {
 		PartitionErrorDiskNotReady,
 		PartitionErrorInsufficientSpace,
 		PartitionErrorDriveLetterInUse,
+		PartitionErrorStyleMismatch,
 		PartitionErrorShrinkNotSupported,
 		PartitionErrorProtected,
 		PartitionErrorAccessDenied:

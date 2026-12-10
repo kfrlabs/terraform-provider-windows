@@ -147,13 +147,13 @@ func TestMapPartitionKind(t *testing.T) {
 		"disk_not_ready":           PartitionErrorDiskNotReady,
 		"insufficient_space":       PartitionErrorInsufficientSpace,
 		"drive_letter_in_use":      PartitionErrorDriveLetterInUse,
+		"partition_style_mismatch": PartitionErrorStyleMismatch,
 		"shrink_not_supported":     PartitionErrorShrinkNotSupported,
 		"protected_storage":        PartitionErrorProtected,
 		"access_denied":            PartitionErrorAccessDenied,
 		"unknown":                  PartitionErrorUnknown,
 		"":                         PartitionErrorUnknown,
 		"weird_kind":               PartitionErrorUnknown,
-		"partition_style_mismatch": PartitionErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapPartitionKind(in); got != want {
@@ -1296,6 +1296,62 @@ func TestPartitionClassify_OffsetBeyondDiskIsInsufficientSpace(t *testing.T) {
 	}
 	if !strings.Contains(line, "not enough") {
 		t.Error("offset mapping must sit on the insufficient_space line, not a new Kind branch")
+	}
+}
+
+// F08 (run 2612092325): the create style guards (mbr_type on a GPT disk,
+// gpt_type on an MBR disk) refused with a hard-coded 'unknown' Kind. Both
+// guards must emit the dedicated partition_style_mismatch Kind (mirroring
+// DiskErrorPartitionStyleMismatch on windows_disk), mapped end to end to
+// PartitionErrorStyleMismatch / ErrPartitionStyleMismatch via errors.Is.
+func TestPartitionCreateScript_StyleMismatchGuards(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	// Both guards emit the precise Kind with their human message intact.
+	for _, want := range []string{
+		"Emit-Err 'partition_style_mismatch' ('gpt_type '",
+		"Emit-Err 'partition_style_mismatch' ('mbr_type '",
+		"requires a GPT disk",
+		"requires an MBR disk",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create style guard must contain %q", want)
+		}
+	}
+	// No style guard may fall back to the catch-all: the only remaining
+	// 'unknown' literals live in Go-side constructors and the
+	// Classify-Partition fallthrough, never in the style guards.
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "requires a GPT disk") || strings.Contains(l, "requires an MBR disk") {
+			if strings.Contains(l, "'unknown'") {
+				t.Errorf("style guard must not emit 'unknown': %s", strings.TrimSpace(l))
+			}
+		}
+	}
+	// Non-regression: the neighbouring guards keep their own Kinds.
+	for _, want := range []string{
+		"Emit-Err 'protected_storage'",
+		"Emit-Err 'disk_not_ready'",
+		"Emit-Err 'insufficient_space'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create must keep the %s guard", want)
+		}
+	}
+	// End to end: the envelope Kind maps to the typed error and sentinel.
+	restore := stubPartitionRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return partitionErr(t, "partition_style_mismatch", "mbr_type 0x07 requires an MBR disk, but disk U carries partition style GPT."), "", nil
+	})
+	defer restore()
+	f := NewPartitionClient(newPartitionTestClient(t))
+	_, err := f.Create(context.Background(), okPartitionCreateOpts())
+	if !IsPartitionError(err, PartitionErrorStyleMismatch) {
+		t.Fatalf("expected partition_style_mismatch, got %v", err)
+	}
+	if !errors.Is(err, ErrPartitionStyleMismatch) {
+		t.Errorf("style mismatch must match the sentinel, got %v", err)
+	}
+	if errors.Is(err, ErrPartitionUnknown) {
+		t.Errorf("style mismatch must not match ErrPartitionUnknown, got %v", err)
 	}
 }
 

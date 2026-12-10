@@ -46,6 +46,17 @@ const (
 	// letter is already assigned on the host.
 	PartitionErrorDriveLetterInUse = "drive_letter_in_use"
 
+	// PartitionErrorStyleMismatch is returned when the requested partition
+	// type does not match the hosting disk's partition style (gpt_type on
+	// an MBR disk, mbr_type on a GPT disk). The style-vs-disk check runs
+	// host-side in the create script so a concurrent change cannot slip
+	// between check and write. It mirrors DiskErrorPartitionStyleMismatch
+	// ("partition_style_mismatch" on windows_disk): the same refusal
+	// vocabulary across both storage resources. It must not be recycled
+	// as insufficient_space (space is not at stake) or protected_storage
+	// (reserved for protected storage).
+	PartitionErrorStyleMismatch = "partition_style_mismatch"
+
 	// PartitionErrorShrinkNotSupported is returned Go-side when the desired
 	// size is smaller than the observed size. Shrinking a partition is out
 	// of scope in v1 and is refused before any remote call.
@@ -92,6 +103,7 @@ var (
 	ErrPartitionDiskNotReady       = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorDiskNotReady}
 	ErrPartitionInsufficientSpace  = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorInsufficientSpace}
 	ErrPartitionDriveLetterInUse   = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorDriveLetterInUse}
+	ErrPartitionStyleMismatch      = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorStyleMismatch}
 	ErrPartitionShrinkNotSupported = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorShrinkNotSupported}
 	ErrPartitionProtected          = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorProtected}
 	ErrPartitionAccessDenied       = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorAccessDenied}
