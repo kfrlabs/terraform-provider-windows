@@ -147,17 +147,73 @@ func TestMapPartitionKind(t *testing.T) {
 		"disk_not_ready":           PartitionErrorDiskNotReady,
 		"insufficient_space":       PartitionErrorInsufficientSpace,
 		"drive_letter_in_use":      PartitionErrorDriveLetterInUse,
+		"partition_style_mismatch": PartitionErrorStyleMismatch,
 		"shrink_not_supported":     PartitionErrorShrinkNotSupported,
 		"protected_storage":        PartitionErrorProtected,
 		"access_denied":            PartitionErrorAccessDenied,
 		"unknown":                  PartitionErrorUnknown,
 		"":                         PartitionErrorUnknown,
 		"weird_kind":               PartitionErrorUnknown,
-		"partition_style_mismatch": PartitionErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapPartitionKind(in); got != want {
 			t.Errorf("mapPartitionKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestClassifyPartition_AvailableCapacityIsInsufficientSpace pins F01 (run
+// 2612092055): New-Partition on a full disk fails with "Not enough available
+// capacity" (+ Activity ID), which Classify-Partition must map to
+// insufficient_space instead of unknown.
+func TestClassifyPartition_AvailableCapacityIsInsufficientSpace(t *testing.T) {
+	script := buildPartitionCreateScript(okPartitionCreateOpts())
+	var classifierLine string
+	for _, line := range strings.Split(script, "\n") {
+		if strings.Contains(line, "return 'insufficient_space'") {
+			classifierLine = line
+		}
+	}
+	if classifierLine == "" {
+		t.Fatal("create script must ship an insufficient_space classifier line")
+	}
+	if !strings.Contains(classifierLine, "not enough available capacity") {
+		t.Errorf("insufficient_space classifier must match the New-Partition full-disk message, line missing 'not enough available capacity': %s", classifierLine)
+	}
+	// PowerShell -match is case-insensitive substring matching: mirror it
+	// Go-side to prove the exact live host message (Activity ID excluded
+	// from the pattern) and its case/spacing variants hit the new motif.
+	hostMsg := "Not enough available capacity\nActivity ID: {30ffaa98-87a0-0003-a511-1231a087dd01}"
+	for _, msg := range []string{
+		hostMsg,
+		strings.ToUpper(hostMsg),
+		strings.ToLower(hostMsg),
+		"  Not enough available capacity  ",
+	} {
+		if !strings.Contains(strings.ToLower(msg), "not enough available capacity") {
+			t.Errorf("host message variant must hit the insufficient_space pattern: %q", msg)
+		}
+	}
+	// Non-regression: other kinds must neither hit the new motif nor lose
+	// their own classifier arm to the edit.
+	for _, msg := range []string{
+		"There is not enough space on the disk",
+		"The drive letter E is already in use",
+		"Disk 1 is offline",
+		"No MSFT_Partition object found",
+		"Access is denied",
+	} {
+		if strings.Contains(strings.ToLower(msg), "not enough available capacity") {
+			t.Errorf("other-kind message must not hit the new motif: %q", msg)
+		}
+	}
+	for _, want := range []string{
+		"return 'drive_letter_in_use'",
+		"return 'disk_not_ready'",
+		"return 'not_found'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("create script must keep the %s classifier arm", want)
 		}
 	}
 }
@@ -372,6 +428,17 @@ func TestDecidePartitionResize_Table(t *testing.T) {
 	if _, err = DecidePartitionResize(16777216, -8); err == nil {
 		t.Error("negative desired size must fail")
 	}
+	// F11: the host aligns extents to 1 MiB, so a sub-MiB desire would round
+	// up and desynchronise the plan from the state.
+	if _, err = DecidePartitionResize(16777216, 1048575); err == nil {
+		t.Error("sub-MiB desired size must fail")
+	}
+	if _, err = DecidePartitionResize(16777216, 17825793); err == nil {
+		t.Error("non-MiB-multiple desired size must fail")
+	}
+	if grow, err := DecidePartitionResize(16777216, 17825792); err != nil || !grow {
+		t.Errorf("MiB-aligned grow case = (%v, %v), want (true, nil)", grow, err)
+	}
 }
 
 func TestValidatePartitionCreateOptions(t *testing.T) {
@@ -387,6 +454,13 @@ func TestValidatePartitionCreateOptions(t *testing.T) {
 	bad.SizeBytes = 0
 	if err := ValidatePartitionCreateOptions(bad); err == nil {
 		t.Error("zero size without use_maximum_size must fail")
+	}
+	// F11: the host aligns extents to 1 MiB (1048575 creates 1048576), so a
+	// non-multiple must be refused before any remote call.
+	bad = okPartitionCreateOpts()
+	bad.SizeBytes = 1048575
+	if err := ValidatePartitionCreateOptions(bad); err == nil {
+		t.Error("sub-MiB size must fail")
 	}
 	maxOpts := okPartitionCreateOpts()
 	maxOpts.SizeBytes = 0
@@ -837,7 +911,7 @@ func TestPartitionCreate_HappyPath(t *testing.T) {
 	if info == nil || info.SizeBytes != 16777216 {
 		t.Errorf("unexpected info: %+v", info)
 	}
-	for _, want := range []string{"New-Partition", "Get-PartitionSupportedSize", "insufficient_space", "disk_not_ready"} {
+	for _, want := range []string{"New-Partition", "AllocatedSize", "insufficient_space", "disk_not_ready"} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("create script must contain %q", want)
 		}
@@ -856,6 +930,59 @@ func TestPartitionCreate_InsufficientSpace(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "4096") {
 		t.Errorf("message should carry the largest extent: %s", err.Error())
+	}
+}
+
+func TestPartitionCreateScript_DiskFreeProbeF02(t *testing.T) {
+	// F02 (run 2612092129): the create probe ran
+	// Get-PartitionSupportedSize -DiskNumber without -PartitionNumber, which
+	// returns one grow-range object per existing partition (an array on a
+	// disk with >= 2 partitions, not free space), so [uint64]$sup.SizeMax
+	// threw and every explicit-size create was refused with largest = 0
+	// despite ~2 GiB really free. The probe must measure unallocated bytes
+	// via the Get-Disk object (Size - AllocatedSize) instead.
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	// Absence assertions run on executable code only: strip full-line PS
+	// comments ("#" as first non-blank char) so explanatory comments can
+	// neither trip nor mask them; presence assertions stay on the full
+	// script.
+	var codeLines []string
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(ln), "#") {
+			continue
+		}
+		codeLines = append(codeLines, ln)
+	}
+	code := strings.Join(codeLines, "\n")
+	if strings.Contains(code, "Get-PartitionSupportedSize") {
+		t.Error("create must not probe Get-PartitionSupportedSize (array of per-partition grow ranges without -PartitionNumber, never free space)")
+	}
+	if strings.Contains(code, "SizeMax") {
+		t.Error("create must not read SizeMax (a per-partition grow bound, not unallocated space)")
+	}
+	if strings.Contains(code, "catch { $alloc = 0 }") {
+		t.Error("create must fail closed (probe_extent) when the AllocatedSize cast throws, not absorb it with alloc=0")
+	}
+	for _, want := range []string{
+		"AllocatedSize",
+		"largest_free_extent_bytes",
+		"insufficient_space",
+		"$total -gt $alloc",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create script must contain %q", want)
+		}
+	}
+	// Honesty both ways: a truly full disk (Size == AllocatedSize) still
+	// yields largest 0 and keeps the insufficient_space refusal (F01 stays
+	// green); only the bogus always-zero probe is gone.
+	if !strings.Contains(s, "if ($total -gt $alloc) { $largest = $total - $alloc } else { $largest = 0 }") {
+		t.Error("create must clamp a full disk (Size == AllocatedSize) to largest 0")
+	}
+	// The grow body keeps its own targeted probe (-PartitionNumber scopes a
+	// single partition, so SizeMax is valid there) and must be untouched.
+	if !strings.Contains(buildPartitionGrowScript("U", "K", 33554432), "Get-PartitionSupportedSize -DiskNumber ([int]$d.Number) -PartitionNumber") {
+		t.Error("grow must keep its targeted Get-PartitionSupportedSize -PartitionNumber probe")
 	}
 }
 
@@ -1086,6 +1213,209 @@ func TestPartitionDelete_AccessDenied(t *testing.T) {
 	err := f.Delete(context.Background(), "U", "K")
 	if !IsPartitionError(err, PartitionErrorAccessDenied) {
 		t.Errorf("expected access_denied, got %v", err)
+	}
+}
+
+// F04 (run 2612092208): a failed drive-letter assignment at create time
+// must not leave an orphaned partition behind. The create script rolls
+// back the just-created partition ($fresh, resolved from the $created key
+// — never a pre-existing object) before emitting the original
+// drive_letter_in_use error (phase/kind/message preserved).
+func TestPartitionCreateScript_AssignLetterRollback(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	if !strings.Contains(s, "$fresh | Remove-Partition") {
+		t.Error("create must roll back the just-created partition when the letter assignment fails")
+	}
+	// The rollback targets the in-hand object: it must never select by
+	// partition number (scan-time assignment, unsafe).
+	if strings.Contains(s, "Remove-Partition -PartitionNumber") {
+		t.Error("rollback must remove the just-created object, never select by partition number")
+	}
+	// The original failure stays honest: kind mapping, phase, letter and
+	// the best-effort rollback outcome (ok/failed) in the error context.
+	for _, want := range []string{
+		"phase = 'assign_letter'",
+		"drive_letter = $driveLetter",
+		"rollback = $rollback",
+		"return 'drive_letter_in_use'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create must preserve the assignment failure (%q)", want)
+		}
+	}
+	// Ordering: the rollback runs before the assignment Emit-Err (the
+	// error is stashed first so the swallowed rollback failure cannot mask
+	// it).
+	rb := strings.Index(s, "$fresh | Remove-Partition")
+	emit := strings.Index(s, "phase = 'assign_letter'")
+	if rb < 0 || emit < 0 || rb > emit {
+		t.Error("rollback Remove-Partition must precede the assign_letter Emit-Err")
+	}
+	if !strings.Contains(s, "$assignErr = $_") {
+		t.Error("create must stash the assignment error before the best-effort rollback")
+	}
+	// The guarded delete path is untouched: delete still consults the
+	// partition guard (rollback of the just-created data partition is the
+	// only unguarded removal).
+	if !strings.Contains(buildPartitionDeleteScript("U", "K"), "Test-PartitionProtected") {
+		t.Error("delete must keep consulting the partition guard")
+	}
+}
+
+// Empty access-path entries carry no mount point (a hidden partition
+// exposes access_paths[0] == "") and must not reach the state: F06 showed
+// them as a phantom diff element (was "" now "J:\"). NUL-padded entries
+// (cf. F07) are blank too.
+func TestPartitionRead_FiltersEmptyAccessPaths(t *testing.T) {
+	data := fakePartitionData("1048576")
+	data["access_paths"] = []string{"", "  ", "E:\\", "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\"}
+	restore := stubPartitionRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return partitionOK(t, data), "", nil
+	})
+	defer restore()
+	f := NewPartitionClient(newPartitionTestClient(t))
+	info, err := f.Read(context.Background(), "U1", "1048576")
+	if err != nil {
+		t.Fatalf("Read err: %v", err)
+	}
+	if len(info.AccessPaths) != 2 || info.AccessPaths[0] != "E:\\" {
+		t.Errorf("blank access paths must be filtered, got %q", info.AccessPaths)
+	}
+}
+
+func TestCleanPartitionAccessPaths_Table(t *testing.T) {
+	got := CleanPartitionAccessPaths([]string{"", "\x00", " \x00 ", "E:\\", "\\\\?\\Volume{x}\\"})
+	if len(got) != 2 || got[0] != "E:\\" {
+		t.Errorf("NUL/blank entries must be dropped, order kept: %q", got)
+	}
+	if got := CleanPartitionAccessPaths(nil); len(got) != 0 {
+		t.Errorf("nil must project an empty list, got %q", got)
+	}
+}
+
+// F03 (run 2612092208): New-Partition refuses an explicit offset beyond the
+// disk with "The specified offset is not valid" (phase=create, live log
+// 03-s5-apply + 04-s2 replay) — previously Kind unknown. Classify-Partition
+// maps that exact refusal to insufficient_space.
+func TestPartitionClassify_OffsetBeyondDiskIsInsufficientSpace(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	var line string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "specified offset is not valid") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatal("Classify-Partition must match 'The specified offset is not valid'")
+	}
+	if !strings.Contains(line, "insufficient_space") {
+		t.Errorf("offset out of range must map to insufficient_space, got: %s", strings.TrimSpace(line))
+	}
+	if !strings.Contains(line, "not enough") {
+		t.Error("offset mapping must sit on the insufficient_space line, not a new Kind branch")
+	}
+}
+
+// F08 (run 2612092325): the create style guards (mbr_type on a GPT disk,
+// gpt_type on an MBR disk) refused with a hard-coded 'unknown' Kind. Both
+// guards must emit the dedicated partition_style_mismatch Kind (mirroring
+// DiskErrorPartitionStyleMismatch on windows_disk), mapped end to end to
+// PartitionErrorStyleMismatch / ErrPartitionStyleMismatch via errors.Is.
+func TestPartitionCreateScript_StyleMismatchGuards(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	// Both guards emit the precise Kind with their human message intact.
+	for _, want := range []string{
+		"Emit-Err 'partition_style_mismatch' ('gpt_type '",
+		"Emit-Err 'partition_style_mismatch' ('mbr_type '",
+		"requires a GPT disk",
+		"requires an MBR disk",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create style guard must contain %q", want)
+		}
+	}
+	// No style guard may fall back to the catch-all: the only remaining
+	// 'unknown' literals live in Go-side constructors and the
+	// Classify-Partition fallthrough, never in the style guards.
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "requires a GPT disk") || strings.Contains(l, "requires an MBR disk") {
+			if strings.Contains(l, "'unknown'") {
+				t.Errorf("style guard must not emit 'unknown': %s", strings.TrimSpace(l))
+			}
+		}
+	}
+	// Non-regression: the neighbouring guards keep their own Kinds.
+	for _, want := range []string{
+		"Emit-Err 'protected_storage'",
+		"Emit-Err 'disk_not_ready'",
+		"Emit-Err 'insufficient_space'",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create must keep the %s guard", want)
+		}
+	}
+	// End to end: the envelope Kind maps to the typed error and sentinel.
+	restore := stubPartitionRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		return partitionErr(t, "partition_style_mismatch", "mbr_type 0x07 requires an MBR disk, but disk U carries partition style GPT."), "", nil
+	})
+	defer restore()
+	f := NewPartitionClient(newPartitionTestClient(t))
+	_, err := f.Create(context.Background(), okPartitionCreateOpts())
+	if !IsPartitionError(err, PartitionErrorStyleMismatch) {
+		t.Fatalf("expected partition_style_mismatch, got %v", err)
+	}
+	if !errors.Is(err, ErrPartitionStyleMismatch) {
+		t.Errorf("style mismatch must match the sentinel, got %v", err)
+	}
+	if errors.Is(err, ErrPartitionUnknown) {
+		t.Errorf("style mismatch must not match ErrPartitionUnknown, got %v", err)
+	}
+}
+
+// F07 (run 2612092208): a letterless Get-Partition DriveLetter stringifies
+// to U+0000, which neither PowerShell .Trim() nor Go strings.TrimSpace
+// remove. parse must project "" ("no letter"), never "\x00" — the same NUL
+// pattern as dns_client F01.
+func TestParsePartitionInfo_NulDriveLetterMeansNone(t *testing.T) {
+	for _, raw := range []string{"\x00", " \x00 ", "\x00\x00"} {
+		data := fakePartitionData("1048576")
+		data["drive_letter"] = raw
+		payload, err := json.Marshal(data)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		info, err := parsePartitionInfo(payload, "win01")
+		if err != nil {
+			t.Fatalf("parsePartitionInfo(%q) err: %v", raw, err)
+		}
+		if info.DriveLetter != "" {
+			t.Errorf("parsePartitionInfo(%q) DriveLetter = %q, want \"\"", raw, info.DriveLetter)
+		}
+	}
+	// A real letter still normalises to upper-case.
+	data := fakePartitionData("1048576")
+	data["drive_letter"] = "e"
+	payload, err := json.Marshal(data)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	info, err := parsePartitionInfo(payload, "win01")
+	if err != nil {
+		t.Fatalf("parsePartitionInfo err: %v", err)
+	}
+	if info.DriveLetter != "E" {
+		t.Errorf("DriveLetter = %q, want \"E\"", info.DriveLetter)
+	}
+}
+
+// F07 (run 2612092208): the drive-letter removal branch must treat NUL as
+// "no letter" so removing an already-absent letter is a clean no-op instead
+// of attempting Remove-PartitionAccessPath on an empty path.
+func TestPartitionLetterScript_NulDriveLetterIsNoop(t *testing.T) {
+	s := buildPartitionLetterScript("U", "K", "")
+	if !strings.Contains(s, "-replace [string][char]0") {
+		t.Error("letter-removal branch must strip NUL before comparing the current letter")
 	}
 }
 

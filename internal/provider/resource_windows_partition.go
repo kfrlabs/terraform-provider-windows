@@ -57,6 +57,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsPartitionResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsPartitionResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsPartitionResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsPartitionResource)(nil)
 )
 
 // NewWindowsPartitionResource is the constructor registered in provider.go.
@@ -148,17 +149,18 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"size_bytes": schema.Int64Attribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Desired partition size in bytes. Grows in place (`Resize-Partition`, which extends the file system with it for NTFS/ReFS); shrinking is refused with `shrink_not_supported` in v1. Conflicts with `use_maximum_size`.",
+				Description: "Desired partition size in bytes. Must be a multiple of 1048576 (1 MiB): the host aligns extents to a 1 MiB boundary and a sub-MiB value would round up and fail the apply. Grows in place (`Resize-Partition`, which extends the file system with it for NTFS/ReFS); shrinking is refused with `shrink_not_supported` in v1. Conflicts with `use_maximum_size`.",
 				PlanModifiers: []planmodifier.Int64{
 					int64planmodifier.UseStateForUnknown(),
 				},
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
+					partitionSizeValidator{},
 				},
 			},
 			"use_maximum_size": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Create the partition from the largest free extent (`-UseMaximumSize`) instead of an explicit `size_bytes`. Create-only (ForceNew): later growth is not automatic (set `size_bytes` to grow).",
+				Description: "Create the partition from the largest free extent (`-UseMaximumSize`) instead of an explicit `size_bytes`. Combined with `offset_bytes`, the offset sets the start of the partition and the size fills the remainder of the extent. Create-only (ForceNew): later growth is not automatic (set `size_bytes` to grow).",
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.RequiresReplace(),
 				},
@@ -166,7 +168,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"offset_bytes": schema.Int64Attribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Explicit partition offset in bytes (`New-Partition -Offset`). Null (default) places the partition at the first fitting extent. ForceNew.",
+				Description: "Explicit partition offset in bytes (`New-Partition -Offset`). Null (default) places the partition at the first fitting extent. With `use_maximum_size`, the offset sets the start of the partition and the size fills the remainder of the extent. ForceNew.",
 				PlanModifiers: []planmodifier.Int64{
 					int64planmodifier.UseStateForUnknown(),
 					int64planmodifier.RequiresReplace(),
@@ -178,7 +180,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"drive_letter": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Single drive letter D-Z (upper-cased), assigned explicitly after creation (`Set-Partition -NewDriveLetter`; removal via `Remove-PartitionAccessPath`). Null removes the letter. A, B and C are rejected (floppy- and system-reserved). A letter already in use is a `drive_letter_in_use` error.",
+				Description: "Single drive letter D-Z (upper-cased), assigned explicitly after creation (`Set-Partition -NewDriveLetter`). Null (default when omitted) leaves the observed letter unmanaged: the plan keeps the prior state and no removal is applied (removing a letter is not supported in v1; destroying the resource removes the partition and its letter). Cannot be combined with `is_hidden = true`. A, B and C are rejected (floppy- and system-reserved). A letter already in use is a `drive_letter_in_use` error.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -218,7 +220,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"is_hidden": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Whether the partition is hidden (`Set-Partition -IsHidden`). Null (unset) leaves the observed state unmanaged.",
+				Description: "Whether the partition is hidden (`Set-Partition -IsHidden`). Null (unset) leaves the observed state unmanaged. Cannot be combined with `drive_letter`: hiding a partition drops its drive letter on the host, so the combination never converges.",
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
@@ -282,7 +284,10 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 }
 
 // ConfigValidators enforces the mutual exclusions: an explicit size against
-// the largest-free-extent mode, and a GPT type against an MBR type.
+// the largest-free-extent mode, a GPT type against an MBR type, and the
+// hidden/letter incompatibility (F12): hiding a partition drops its drive
+// letter on the host, so is_hidden = true with a drive_letter never
+// converges and is refused at plan time.
 func (r *windowsPartitionResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
 		resourcevalidator.Conflicting(
@@ -293,7 +298,137 @@ func (r *windowsPartitionResource) ConfigValidators(_ context.Context) []resourc
 			path.MatchRoot("gpt_type"),
 			path.MatchRoot("mbr_type"),
 		),
+		partitionHiddenLetterValidator{},
 	}
+}
+
+// partitionHiddenLetterValidator refuses is_hidden = true combined with a
+// drive_letter (F12). Hiding a partition drops its drive letter on the host
+// (the refresh reads back a letterless, hidden partition), so the planned
+// letter diffs forever; unhiding later resurfaces an unexpected
+// host-picked letter and the reassignment fails with drive_letter_in_use.
+// Either side unknown (or an unset letter) skips validation: the outcome is
+// undecidable or already compatible at plan time.
+type partitionHiddenLetterValidator struct{}
+
+func (v partitionHiddenLetterValidator) Description(_ context.Context) string {
+	return "is_hidden = true cannot be combined with drive_letter."
+}
+
+func (v partitionHiddenLetterValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v partitionHiddenLetterValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var hidden types.Bool
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("is_hidden"), &hidden)...)
+	var letter types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("drive_letter"), &letter)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if hidden.IsNull() || hidden.IsUnknown() || !hidden.ValueBool() {
+		return
+	}
+	if letter.IsNull() || letter.IsUnknown() || strings.TrimSpace(letter.ValueString()) == "" {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(
+		path.Root("drive_letter"),
+		"Conflicting attributes",
+		fmt.Sprintf("is_hidden = true cannot be combined with drive_letter = %q: hiding a partition drops its drive letter on the host, so the combination never converges. Omit drive_letter (or keep is_hidden = false) and apply in two steps if both must change.", strings.TrimSpace(letter.ValueString())),
+	)
+}
+
+// partitionSizeValidator enforces the host granularity at plan time (F11):
+// New-Partition aligns the extent to a 1 MiB boundary, so a size that is not
+// a multiple of 1048576 would round up on the host and abort the apply with
+// "inconsistent result after apply" (e.g. 1048575 creates 1048576). Null or
+// unknown values are left untouched (use_maximum_size mode, or undecided).
+type partitionSizeValidator struct{}
+
+func (v partitionSizeValidator) Description(_ context.Context) string {
+	return "size_bytes must be a multiple of 1048576 (1 MiB)."
+}
+
+func (v partitionSizeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v partitionSizeValidator) ValidateInt64(_ context.Context, req validator.Int64Request, resp *validator.Int64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	size := req.ConfigValue.ValueInt64()
+	if size%winclient.PartitionSizeAlignmentBytes != 0 {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid size_bytes",
+			fmt.Sprintf("size_bytes must be a multiple of %d (1 MiB); got %d.",
+				winclient.PartitionSizeAlignmentBytes, size),
+		)
+	}
+}
+
+// ModifyPlan marks access_paths unknown whenever the planned drive letter or
+// hidden flag differs from prior state. access_paths is Computed +
+// UseStateForUnknown, so without this the plan freezes the pre-update value
+// ([Volume], letter absent) while Update re-reads the post-reassignment
+// observation ([L:, Volume]): the cardinality change is never described by
+// the plan and Terraform aborts with "Provider produced inconsistent result
+// after apply" on every legitimate letter reassignment (F05). The same
+// applies to hidden toggles (a hidden partition exposes no usable path).
+// An unknown letter/flag (undecidable at plan time) also forces unknown:
+// the post-apply paths cannot be described either.
+func (r *windowsPartitionResource) ModifyPlan(
+	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // destroy, or create where everything is already unknown
+	}
+	var plan, prior windowsPartitionModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if partitionLetterChanged(plan.DriveLetter, prior.DriveLetter) ||
+		partitionHiddenChanged(plan.IsHidden, prior.IsHidden) {
+		plan.AccessPaths = types.ListUnknown(types.StringType)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
+}
+
+// partitionLetterChanged reports whether the planned drive letter outcome
+// differs from prior state (null means "no letter"). Either side unknown
+// counts as changed: the post-apply access paths are undecidable.
+func partitionLetterChanged(plan, prior types.String) bool {
+	if plan.IsUnknown() || prior.IsUnknown() {
+		return true
+	}
+	norm := func(v types.String) string {
+		if v.IsNull() {
+			return ""
+		}
+		return strings.ToUpper(strings.TrimSpace(v.ValueString()))
+	}
+	return norm(plan) != norm(prior)
+}
+
+// partitionHiddenChanged reports whether the planned hidden flag differs
+// from prior state. Either side unknown counts as changed; a null side
+// (unmanaged) against a set side counts as changed as well.
+func partitionHiddenChanged(plan, prior types.Bool) bool {
+	if plan.IsUnknown() || prior.IsUnknown() {
+		return true
+	}
+	if plan.IsNull() != prior.IsNull() {
+		return true
+	}
+	if plan.IsNull() {
+		return false
+	}
+	return plan.ValueBool() != prior.ValueBool()
 }
 
 // Configure extracts the shared *winclient.Client from provider data.
@@ -364,17 +499,23 @@ func partitionModelFromInfo(ctx context.Context, info *winclient.PartitionInfo, 
 		return windowsPartitionModel{}, diags
 	}
 	m.ID = types.StringValue(id)
-	if strings.TrimSpace(info.DriveLetter) == "" {
+	// A letterless host read carries U+0000 ([char] NUL stringified,
+	// which TrimSpace does not remove): strip NUL padding too (F07, same
+	// dns_client F01 pattern) so a letterless partition projects null
+	// instead of "\x00". parsePartitionInfo already normalises; this is
+	// defence in depth for any other PartitionInfo producer.
+	letter := strings.ToUpper(strings.Trim(info.DriveLetter, "\x00 \t\n\r\f\v"))
+	if letter == "" {
 		m.DriveLetter = types.StringNull()
 	} else {
-		m.DriveLetter = types.StringValue(strings.ToUpper(strings.TrimSpace(info.DriveLetter)))
+		m.DriveLetter = types.StringValue(letter)
 	}
 	if strings.TrimSpace(info.GUID) == "" {
 		m.GUID = types.StringNull()
 	} else {
 		m.GUID = types.StringValue(strings.TrimSpace(info.GUID))
 	}
-	paths, perr := types.ListValueFrom(ctx, types.StringType, info.AccessPaths)
+	paths, perr := types.ListValueFrom(ctx, types.StringType, winclient.CleanPartitionAccessPaths(info.AccessPaths))
 	if perr.HasError() {
 		diags.Append(perr...)
 		return windowsPartitionModel{}, diags
@@ -707,10 +848,11 @@ func (r *windowsPartitionResource) Read(ctx context.Context, req resource.ReadRe
 // Update
 // ---------------------------------------------------------------------------
 
-// Update grows the partition in place, changes or removes the drive letter,
-// and enforces the hidden/active flags. Disk, offset, maximum-size mode and
-// partition types force replacement via RequiresReplace, so Update never
-// sees them change; shrinking is refused with shrink_not_supported.
+// Update grows the partition in place, assigns the drive letter (null leaves
+// it unmanaged: no removal is applied), and enforces the hidden/active
+// flags. Disk, offset, maximum-size mode and partition types force
+// replacement via RequiresReplace, so Update never sees them change;
+// shrinking is refused with shrink_not_supported.
 func (r *windowsPartitionResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, prior windowsPartitionModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -765,25 +907,12 @@ func (r *windowsPartitionResource) Update(ctx context.Context, req resource.Upda
 		}
 	}
 
-	// Drive letter change or removal. Null means "no letter".
-	wantLetter := ""
-	if !plan.DriveLetter.IsNull() && !plan.DriveLetter.IsUnknown() && strings.TrimSpace(plan.DriveLetter.ValueString()) != "" {
-		wantLetter, err = winclient.NormalizeDriveLetter(plan.DriveLetter.ValueString())
-		if err != nil {
-			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
-			return
-		}
-	}
-	if wantLetter != info.DriveLetter {
-		info, err = r.partitions.SetDriveLetter(ctx, disk, key, wantLetter)
-		if err != nil {
-			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
-			return
-		}
-	}
-
-	// Hidden / active flags. Null (unset) leaves the flag unmanaged; only a
-	// set value that differs from the observed state triggers a write.
+	// Hidden / active flags first. Null (unset) leaves the flag unmanaged;
+	// only a set value that differs from the observed state triggers a
+	// write. Flags run before the drive letter on purpose (F06): assigning
+	// a letter to a hidden partition silently does not take effect on
+	// Windows (success reported, letter unchanged), so the mask must be
+	// lifted before the assignment or the correction never converges.
 	var wantHidden, wantActive *bool
 	if !plan.IsHidden.IsNull() && !plan.IsHidden.IsUnknown() && plan.IsHidden.ValueBool() != info.IsHidden {
 		v := plan.IsHidden.ValueBool()
@@ -797,6 +926,38 @@ func (r *windowsPartitionResource) Update(ctx context.Context, req resource.Upda
 		info, err = r.partitions.SetFlags(ctx, disk, key, wantHidden, wantActive)
 		if err != nil {
 			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
+			return
+		}
+	}
+
+	// Drive letter assignment. Null (or unknown) leaves the letter unmanaged
+	// (F13): the plan keeps the prior state via UseStateForUnknown and no
+	// write is applied — the provider never removes the letter. Only a set
+	// value that differs from the observed state triggers a write.
+	if !plan.DriveLetter.IsNull() && !plan.DriveLetter.IsUnknown() && strings.TrimSpace(plan.DriveLetter.ValueString()) != "" {
+		wantLetter, err := winclient.NormalizeDriveLetter(plan.DriveLetter.ValueString())
+		if err != nil {
+			addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
+			return
+		}
+		if wantLetter != info.DriveLetter {
+			info, err = r.partitions.SetDriveLetter(ctx, disk, key, wantLetter)
+			if err != nil {
+				addPartitionDiag(&resp.Diagnostics, "Update windows_partition failed", err)
+				return
+			}
+		}
+
+		// The letter write must have converged: a silent non-application
+		// (F06: hidden mask, letter already taken between read and write)
+		// used to be persisted as-is and surfaced as a triple "inconsistent
+		// result" plus a perpetual diff. Fail honestly instead of persisting
+		// a state that disagrees with the plan.
+		if wantLetter != info.DriveLetter {
+			resp.Diagnostics.AddError(
+				"Update windows_partition failed",
+				fmt.Sprintf("the drive letter change did not converge: planned %q but the host reports %q after apply; re-plan and retry, and check whether the partition is hidden or the letter is in use.", wantLetter, info.DriveLetter),
+			)
 			return
 		}
 	}

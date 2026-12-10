@@ -46,6 +46,17 @@ const (
 	// letter is already assigned on the host.
 	PartitionErrorDriveLetterInUse = "drive_letter_in_use"
 
+	// PartitionErrorStyleMismatch is returned when the requested partition
+	// type does not match the hosting disk's partition style (gpt_type on
+	// an MBR disk, mbr_type on a GPT disk). The style-vs-disk check runs
+	// host-side in the create script so a concurrent change cannot slip
+	// between check and write. It mirrors DiskErrorPartitionStyleMismatch
+	// ("partition_style_mismatch" on windows_disk): the same refusal
+	// vocabulary across both storage resources. It must not be recycled
+	// as insufficient_space (space is not at stake) or protected_storage
+	// (reserved for protected storage).
+	PartitionErrorStyleMismatch = "partition_style_mismatch"
+
 	// PartitionErrorShrinkNotSupported is returned Go-side when the desired
 	// size is smaller than the observed size. Shrinking a partition is out
 	// of scope in v1 and is refused before any remote call.
@@ -92,6 +103,7 @@ var (
 	ErrPartitionDiskNotReady       = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorDiskNotReady}
 	ErrPartitionInsufficientSpace  = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorInsufficientSpace}
 	ErrPartitionDriveLetterInUse   = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorDriveLetterInUse}
+	ErrPartitionStyleMismatch      = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorStyleMismatch}
 	ErrPartitionShrinkNotSupported = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorShrinkNotSupported}
 	ErrPartitionProtected          = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorProtected}
 	ErrPartitionAccessDenied       = &PartitionError{Resource: "windows_partition", Kind: PartitionErrorAccessDenied}
@@ -353,6 +365,14 @@ func mbrTypeError(raw string) *PartitionError {
 // "<disk_unique_id>|<offset>" on MBR.
 const PartitionIDSeparator = "|"
 
+// PartitionSizeAlignmentBytes is the host allocation granularity for
+// partition sizes: New-Partition aligns the extent to a 1 MiB boundary and
+// the host reports the rounded size. A configured size that is not a
+// multiple (F11: 1048575 accepted at plan, host created 1048576) aborts the
+// apply with "inconsistent result after apply", so both the plan-time
+// validator and the Go-side guards below refuse non-multiples honestly.
+const PartitionSizeAlignmentBytes = int64(1048576)
+
 // BuildPartitionID renders the Terraform resource ID for (diskUniqueID, key).
 // Both parts must be non-empty.
 func BuildPartitionID(diskUniqueID, key string) (string, error) {
@@ -404,6 +424,10 @@ func DecidePartitionResize(currentBytes, desiredBytes int64) (grow bool, err err
 		return false, NewPartitionError(PartitionErrorUnknown,
 			fmt.Sprintf("invalid desired partition size %d: must be a positive number of bytes", desiredBytes),
 			nil, map[string]string{"desired_bytes": strconv.FormatInt(desiredBytes, 10)})
+	case desiredBytes%PartitionSizeAlignmentBytes != 0:
+		return false, NewPartitionError(PartitionErrorUnknown,
+			fmt.Sprintf("invalid desired partition size %d: must be a multiple of %d (1 MiB); got %d", desiredBytes, PartitionSizeAlignmentBytes, desiredBytes),
+			nil, map[string]string{"desired_bytes": strconv.FormatInt(desiredBytes, 10)})
 	case desiredBytes < currentBytes:
 		return false, NewPartitionError(PartitionErrorShrinkNotSupported,
 			fmt.Sprintf("shrinking a partition from %d to %d bytes is not supported in v1: grow only", currentBytes, desiredBytes),
@@ -441,6 +465,11 @@ func ValidatePartitionCreateOptions(opts PartitionCreateOptions) error {
 	if opts.UseMaximumSize && opts.SizeBytes != 0 {
 		return NewPartitionError(PartitionErrorUnknown,
 			fmt.Sprintf("invalid partition size %d: size_bytes must not be set when use_maximum_size is true", opts.SizeBytes),
+			nil, map[string]string{"size_bytes": strconv.FormatInt(opts.SizeBytes, 10)})
+	}
+	if !opts.UseMaximumSize && opts.SizeBytes%PartitionSizeAlignmentBytes != 0 {
+		return NewPartitionError(PartitionErrorUnknown,
+			fmt.Sprintf("invalid partition size %d: must be a multiple of %d (1 MiB); got %d", opts.SizeBytes, PartitionSizeAlignmentBytes, opts.SizeBytes),
 			nil, map[string]string{"size_bytes": strconv.FormatInt(opts.SizeBytes, 10)})
 	}
 	if opts.HasOffset && opts.OffsetBytes < 0 {
