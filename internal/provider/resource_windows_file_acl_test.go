@@ -165,7 +165,11 @@ func TestWindowsFileACLResource_ConfigValidatorsPresent(t *testing.T) {
 func TestFileACLUnknownAccessRuleDefersValidation(t *testing.T) {
 	ctx := context.Background()
 	s := fileACLSchema(t)
-	schemaType := s.Type().TerraformType(ctx).(tftypes.Object)
+	terraformType := s.Type().TerraformType(ctx)
+	schemaType, ok := terraformType.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", terraformType)
+	}
 
 	vals := map[string]tftypes.Value{}
 	for name, typ := range schemaType.AttributeTypes {
