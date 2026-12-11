@@ -861,6 +861,14 @@ func TestVolumeFileSystemCanonicalizeModifier(t *testing.T) {
 		{"exfat, matching prior", "EXFAT", types.StringValue("exFAT"), "exFAT"},
 		{"fat32, matching prior", "fat32", types.StringValue("FAT32"), "FAT32"},
 		{"lower, different prior", "ntfs", types.StringValue("ReFS"), "ntfs"},
+		// State preserves the configured spelling, so a canonical plan
+		// against a non-canonical prior echoes prior state instead of
+		// ForceNew-reformatting a semantically identical volume (F01).
+		{"canonical plan, spaced prior", "NTFS", types.StringValue("  nTfS  "), "  nTfS  "},
+		{"lower plan, spaced prior", "ntfs", types.StringValue("  nTfS  "), "  nTfS  "},
+		{"canonical plan, lower prior", "ReFS", types.StringValue("refs"), "refs"},
+		{"canonical plan, spaced exfat prior", "exFAT", types.StringValue(" ExFat "), " ExFat "},
+		{"canonical plan, genuinely different prior", "NTFS", types.StringValue("refs"), "NTFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := volumeFileSystemCanonicalizeModifier{}
@@ -883,5 +891,67 @@ func TestVolumeFileSystemCanonicalizeModifier(t *testing.T) {
 	m.PlanModifyString(ctx, planmodifier.StringRequest{PlanValue: types.StringValue("ext4")}, resp)
 	if resp.PlanValue.ValueString() == "NTFS" {
 		t.Errorf("invalid fs plan must not canonicalize, got %q", resp.PlanValue.ValueString())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// file_system spelling echo (F01)
+// ---------------------------------------------------------------------------
+
+func TestVolumeModelFromInfo_FileSystemSpellingEcho(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		keep     types.String
+		observed string
+		want     string
+	}{
+		{"spaced mixed-case keep echoes", types.StringValue("  nTfS  "), "NTFS", "  nTfS  "},
+		{"lower keep echoes", types.StringValue("ntfs"), "NTFS", "ntfs"},
+		{"canonical keep echoes", types.StringValue("NTFS"), "NTFS", "NTFS"},
+		{"genuinely different observed surfaces", types.StringValue("ReFS"), "NTFS", "NTFS"},
+		{"invalid keep surfaces observed", types.StringValue("ext4"), "NTFS", "NTFS"},
+		{"null keep (import) surfaces observed", types.StringNull(), "NTFS", "NTFS"},
+		{"unknown keep surfaces observed", types.StringUnknown(), "ReFS", "ReFS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keep := windowsVolumeModel{FileSystem: tc.keep}
+			info := okVolumeInfo()
+			info.FileSystem = tc.observed
+			got := volumeModelFromInfo(info, keep, volumeNullTimeouts())
+			if got.FileSystem.ValueString() != tc.want {
+				t.Errorf("file_system = %q, want %q", got.FileSystem.ValueString(), tc.want)
+			}
+		})
+	}
+}
+
+// A refresh must not rewrite state for a spelling-only difference: prior
+// state "  nTfS  " against observed "NTFS" keeps the prior spelling so the
+// next plan exits without drift (F01).
+func TestVolumeRead_Handler_NonCanonicalSpellingNoDrift(t *testing.T) {
+	fake := &fakeVolumeClient{readOut: okVolumeInfo()}
+	r := &windowsVolumeResource{volumes: fake}
+	schemaDef := windowsVolumeSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: volumeObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, okVolumeUniqueID),
+			"partition_id": tftypes.NewValue(tftypes.String, okVolumePartitionID),
+			"file_system":  tftypes.NewValue(tftypes.String, "  nTfS  "),
+		}),
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", resp.Diagnostics)
+	}
+	var m windowsVolumeModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.FileSystem.ValueString() != "  nTfS  " {
+		t.Errorf("refresh must echo the kept spelling, got %q", m.FileSystem.ValueString())
 	}
 }
