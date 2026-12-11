@@ -71,7 +71,7 @@ resource "windows_volume" "backup" {
 
 ### Required
 
-- `file_system` (String) File system to format the partition with: `NTFS`, `ReFS`, `exFAT` or `FAT32` (case-insensitive, stored in canonical form). ForceNew: changing it reformats the volume and destroys its data (plan warns).
+- `file_system` (String) File system to format the partition with: `NTFS`, `ReFS`, `exFAT` or `FAT32` (case-insensitive; the configured spelling is preserved in state while equivalent). ForceNew: changing it reformats the volume and destroys its data (plan warns).
 - `partition_id` (String) Hosting partition in `<disk_unique_id>|<guid_or_offset>` form (the `id` of a `windows_partition` resource: the GUID on GPT disks, the byte offset on MBR disks). ForceNew: a different partition is a different volume.
 
 ### Optional
