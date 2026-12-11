@@ -72,6 +72,13 @@ type windowsFileACLResource struct {
 }
 
 // windowsFileACLModel is the Terraform plan/state model for windows_file_acl.
+//
+// AccessRules is a types.List (not []windowsFileACLRuleModel) on purpose:
+// a Go slice cannot hold an unknown value, so Config.Get into a slice fails
+// with "Value Conversion Error" as soon as access_rule is unknown — which is
+// exactly what Terraform sends during `terraform validate` for a dynamic
+// block (issue #479). A ListValue carries unknowns cleanly and lets
+// ValidateResource/ModifyPlan defer the check until apply time.
 type windowsFileACLModel struct {
 	ID   types.String `tfsdk:"id"`
 	Path types.String `tfsdk:"path"`
@@ -82,7 +89,7 @@ type windowsFileACLModel struct {
 	InheritanceEnabled         types.Bool `tfsdk:"inheritance_enabled"`
 	PreserveInheritedOnProtect types.Bool `tfsdk:"preserve_inherited_on_protect"`
 
-	AccessRules []windowsFileACLRuleModel `tfsdk:"access_rule"`
+	AccessRules types.List `tfsdk:"access_rule"`
 
 	TargetType           types.String `tfsdk:"target_type"`
 	OwnerSID             types.String `tfsdk:"owner_sid"`
@@ -115,6 +122,19 @@ var fileACLEffectiveRuleAttrTypes = map[string]attr.Type{
 }
 
 var fileACLEffectiveRuleObjectType = types.ObjectType{AttrTypes: fileACLEffectiveRuleAttrTypes}
+
+// fileACLRuleAttrTypes describes one access_rule block as an object type. It
+// mirrors windowsFileACLRuleModel field for field and is the element type of
+// the AccessRules ListValue in the model.
+var fileACLRuleAttrTypes = map[string]attr.Type{
+	"identity":    types.StringType,
+	"rights":      types.SetType{ElemType: types.StringType},
+	"type":        types.StringType,
+	"inheritance": types.StringType,
+	"propagation": types.StringType,
+}
+
+var fileACLRuleObjectType = types.ObjectType{AttrTypes: fileACLRuleAttrTypes}
 
 // ---------------------------------------------------------------------------
 // Metadata / Schema / ConfigValidators
@@ -387,12 +407,19 @@ func (v fileACLCrossFieldValidator) ValidateResource(ctx context.Context, req re
 	// specifically unknown whenever it references another resource, as in
 	// path = windows_file.f.path, which is the idiomatic way to secure a file
 	// this provider also creates. Validating it here would reject that config
-	// outright with "path must not be empty".
+	// outright with "path must not be empty". access_rule is unknown whenever
+	// a dynamic block expands over a not-yet-known for_each (issue #479):
+	// the whole list is unknown during validate and must not error.
 	if cfg.Path.IsUnknown() || cfg.Mode.IsUnknown() ||
-		cfg.InheritanceEnabled.IsUnknown() || cfg.PreserveInheritedOnProtect.IsUnknown() {
+		cfg.InheritanceEnabled.IsUnknown() || cfg.PreserveInheritedOnProtect.IsUnknown() ||
+		cfg.AccessRules.IsUnknown() {
 		return
 	}
-	for _, rule := range cfg.AccessRules {
+	rules, ok := fileACLDecodeRuleModels(ctx, cfg.AccessRules, &resp.Diagnostics)
+	if !ok {
+		return
+	}
+	for _, rule := range rules {
 		if rule.Identity.IsUnknown() || rule.Rights.IsUnknown() ||
 			rule.Type.IsUnknown() || rule.Inheritance.IsUnknown() || rule.Propagation.IsUnknown() {
 			return
@@ -498,21 +525,42 @@ func (r *windowsFileACLResource) ModifyPlan(ctx context.Context, req resource.Mo
 }
 
 // fileACLManagedEqual reports whether the two models describe the same desired
-// descriptor.
+// descriptor. AccessRules are compared by decoding both Lists: a null list
+// and an empty list both mean "no blocks" and compare equal, preserving the
+// pre-#479 semantics of len(nil)==len([])==0. An unknown list cannot be
+// compared yet, so it counts as different and drives the unknown-marking
+// path in ModifyPlan.
 func fileACLManagedEqual(a, b *windowsFileACLModel) bool {
 	if !a.Mode.Equal(b.Mode) ||
 		!a.Owner.Equal(b.Owner) ||
 		!a.InheritanceEnabled.Equal(b.InheritanceEnabled) ||
-		!a.PreserveInheritedOnProtect.Equal(b.PreserveInheritedOnProtect) ||
-		len(a.AccessRules) != len(b.AccessRules) {
+		!a.PreserveInheritedOnProtect.Equal(b.PreserveInheritedOnProtect) {
 		return false
 	}
-	for i := range a.AccessRules {
-		if !a.AccessRules[i].Identity.Equal(b.AccessRules[i].Identity) ||
-			!a.AccessRules[i].Rights.Equal(b.AccessRules[i].Rights) ||
-			!a.AccessRules[i].Type.Equal(b.AccessRules[i].Type) ||
-			!a.AccessRules[i].Inheritance.Equal(b.AccessRules[i].Inheritance) ||
-			!a.AccessRules[i].Propagation.Equal(b.AccessRules[i].Propagation) {
+	if a.AccessRules.IsUnknown() || b.AccessRules.IsUnknown() {
+		// Unknown elements inside a known list also count as different: Element
+		// unknowns are only knowable at apply time.
+		if a.AccessRules.Equal(b.AccessRules) {
+			return true
+		}
+		return false
+	}
+	ctx := context.Background()
+	var diags diag.Diagnostics
+	aBlocks, okA := fileACLDecodeRuleModels(ctx, a.AccessRules, &diags)
+	bBlocks, okB := fileACLDecodeRuleModels(ctx, b.AccessRules, &diags)
+	if !okA || !okB || diags.HasError() {
+		return false
+	}
+	if len(aBlocks) != len(bBlocks) {
+		return false
+	}
+	for i := range aBlocks {
+		if !aBlocks[i].Identity.Equal(bBlocks[i].Identity) ||
+			!aBlocks[i].Rights.Equal(bBlocks[i].Rights) ||
+			!aBlocks[i].Type.Equal(bBlocks[i].Type) ||
+			!aBlocks[i].Inheritance.Equal(bBlocks[i].Inheritance) ||
+			!aBlocks[i].Propagation.Equal(bBlocks[i].Propagation) {
 			return false
 		}
 	}
@@ -629,7 +677,7 @@ func (r *windowsFileACLResource) Update(ctx context.Context, req resource.Update
 
 	// The previously managed rules are what additive mode has to strip before
 	// re-adding, so a shrinking rights list actually takes effect.
-	prior, ok := fileACLRulesFromModel(ctx, state.AccessRules, &resp.Diagnostics)
+	prior, ok := fileACLRulesFromList(ctx, state.AccessRules, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -660,7 +708,7 @@ func (r *windowsFileACLResource) Delete(ctx context.Context, req resource.Delete
 
 	tflog.Debug(ctx, "windows_file_acl Delete", map[string]interface{}{"path": state.Path.ValueString()})
 
-	managed, ok := fileACLRulesFromModel(ctx, state.AccessRules, &resp.Diagnostics)
+	managed, ok := fileACLRulesFromList(ctx, state.AccessRules, &resp.Diagnostics)
 	if !ok {
 		return
 	}
@@ -718,16 +766,54 @@ func (r *windowsFileACLResource) ImportState(ctx context.Context, req resource.I
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("preserve_inherited_on_protect"), true)...)
 	// Overwritten by the Read that follows; set so the state is complete.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("inheritance_enabled"), true)...)
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("access_rule"), []windowsFileACLRuleModel{})...)
+	emptyRules := types.ListValueMust(fileACLRuleObjectType, []attr.Value{})
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("access_rule"), emptyRules)...)
 }
 
 // ---------------------------------------------------------------------------
 // Model conversion
 // ---------------------------------------------------------------------------
 
+// fileACLDecodeRuleModels decodes an access_rule ListValue into rule models.
+// A null list means "no blocks" and decodes to an empty slice. An unknown
+// list cannot be decoded yet: it returns ok=false with no diagnostic so the
+// caller defers to apply time (issue #479).
+func fileACLDecodeRuleModels(ctx context.Context, list types.List, diags *diag.Diagnostics) ([]windowsFileACLRuleModel, bool) {
+	if list.IsNull() {
+		return []windowsFileACLRuleModel{}, true
+	}
+	if list.IsUnknown() {
+		return nil, false
+	}
+	var blocks []windowsFileACLRuleModel
+	diags.Append(list.ElementsAs(ctx, &blocks, false)...)
+	if diags.HasError() {
+		return nil, false
+	}
+	if blocks == nil {
+		blocks = []windowsFileACLRuleModel{}
+	}
+	return blocks, true
+}
+
+// fileACLEncodeRuleModels encodes rule models back into an access_rule
+// ListValue. An empty input encodes to an empty (non-null) list so ImportState
+// and Read keep the previous empty-list spelling.
+func fileACLEncodeRuleModels(ctx context.Context, blocks []windowsFileACLRuleModel, diags *diag.Diagnostics) types.List {
+	if len(blocks) == 0 {
+		return types.ListValueMust(fileACLRuleObjectType, []attr.Value{})
+	}
+	list, d := types.ListValueFrom(ctx, fileACLRuleObjectType, blocks)
+	diags.Append(d...)
+	if d.HasError() {
+		return types.ListValueMust(fileACLRuleObjectType, []attr.Value{})
+	}
+	return list
+}
+
 // fileACLInputFromModel builds the winclient input from a plan or config model.
 func fileACLInputFromModel(ctx context.Context, m *windowsFileACLModel, prior []winclient.FileACLAccessRule, diags *diag.Diagnostics) (winclient.FileACLInput, bool) {
-	rules, ok := fileACLRulesFromModel(ctx, m.AccessRules, diags)
+	rules, ok := fileACLRulesFromList(ctx, m.AccessRules, diags)
 	if !ok {
 		return winclient.FileACLInput{}, false
 	}
@@ -757,8 +843,19 @@ func fileACLInputFromModel(ctx context.Context, m *windowsFileACLModel, prior []
 	}, true
 }
 
-// fileACLRulesFromModel converts the access_rule blocks to client rules.
-func fileACLRulesFromModel(ctx context.Context, blocks []windowsFileACLRuleModel, diags *diag.Diagnostics) ([]winclient.FileACLAccessRule, bool) {
+// fileACLRulesFromList converts the access_rule ListValue to client rules.
+// Unknown lists cannot be converted yet and return ok=false without a
+// diagnostic so the caller defers to apply time.
+func fileACLRulesFromList(ctx context.Context, list types.List, diags *diag.Diagnostics) ([]winclient.FileACLAccessRule, bool) {
+	blocks, ok := fileACLDecodeRuleModels(ctx, list, diags)
+	if !ok {
+		return nil, false
+	}
+	return fileACLRulesFromBlocks(ctx, blocks, diags)
+}
+
+// fileACLRulesFromBlocks converts decoded access_rule blocks to client rules.
+func fileACLRulesFromBlocks(ctx context.Context, blocks []windowsFileACLRuleModel, diags *diag.Diagnostics) ([]winclient.FileACLAccessRule, bool) {
 	out := make([]winclient.FileACLAccessRule, 0, len(blocks))
 	for _, block := range blocks {
 		var rights []string
@@ -814,7 +911,15 @@ func applyFileACLState(ctx context.Context, m *windowsFileACLModel, st *winclien
 		m.Owner = types.StringValue(st.Owner)
 	}
 
-	m.AccessRules = reconcileFileACLRules(ctx, m.AccessRules, st, mode, diags)
+	declared, ok := fileACLDecodeRuleModels(ctx, m.AccessRules, diags)
+	if !ok {
+		return
+	}
+	reconciled := reconcileFileACLRules(ctx, declared, st, mode, diags)
+	if diags.HasError() {
+		return
+	}
+	m.AccessRules = fileACLEncodeRuleModels(ctx, reconciled, diags)
 }
 
 // reconcileFileACLRules matches each declared rule against the observed explicit
