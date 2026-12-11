@@ -28,7 +28,8 @@ campagne `test/acc-cycles-local_group_member-2612052105` (4 cycles, `STOP_WHEN_C
 campagne `test/acc-cycles-net_route-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-registry_key-2612052105` (4 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir),
 campagne `test/acc-cycles-smb_share-2612052105` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir),
-campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir).
+campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir),
+campagne `test/acc-cycles-volume-2612102224-m2612092051` (5 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir).
 
 ## Échelle
 
@@ -42,7 +43,7 @@ campagne `test/acc-cycles-partition-2612092051-partition` (8 cycles, `STOP_WHEN_
 
 ## Vue d'ensemble (34 ressources)
 
-Mûres : 27 · Partielles : 4 · Standard CI : 3.
+Mûres : 28 · Partielles : 4 · Standard CI : 2.
 
 ### Mûres (27)
 
@@ -77,6 +78,7 @@ Mûres : 27 · Partielles : 4 · Standard CI : 3.
 | `certificate` | Campagne `test/acc-cycles-certificate-2612080621-certificate` cycles 1–4 (`STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir), 3 findings (F15,F22,F23), 9 `regress-*` | F15 (high) destroy après suppression externe de clé → `Confirm-CertificateKeyAbsent` (preuve d'absence modulus RSA CAPI+CNG, skip KSP optionnel sans TPM, garde-fou F14 intact, test brace-balance) ; F22 (high) `store_name` espace final → rejet plan-time ; F23 (medium) store LF accepté → rejet `unicode.IsControl` plan-time + winclient defense-in-depth. Re-vérifiés live (reruns verts + rechecks cycle 4 : F14 bruyant, F08/F12/F13/F16/F18, datasource/idempotence/import 9/9). Cycle 1 : 8/10 puis fix non validé (stashé), cycle 2 : 3/12 puis 4/4 (F22+F23), cycle 3 : 9/11 puis regress-F15 vert (F15 fixé, watchdog overrun 16:04→16:36), cycle 4 : 9/9. 0 bug provider ouvert (F21/F24–F32 scenario_error/wontfix). Contexte antérieur : #422 (`certificatePEMRequiresReplace`) + campagne `test/acc-cycles-certificate-2612052105` (F08/F12/F13/F14/F16/F18). |
 
 | `partition` | Campagne `test/acc-cycles-partition-2612092051-partition` cycles 1–8 (`STOP_WHEN_CLEAN=2` atteint cycles 7–8, PR à venir), 11 findings, 11 `regress-*` | F01 (medium) message disque-plein non classé → `insufficient_space` ; F02 (high) sonde espace multi-objets → `Size - AllocatedSize` ; F03 (medium) offset hors disque → `insufficient_space` ; F04 (high) orphelin assign_letter → rollback best-effort ; F05 (high) `access_paths` 1→2 → `ModifyPlan` unknown ; F06 (high) lettre+hidden → flags-avant-lettre + convergence ; F07 (low) `drive_letter` NUL → `null` ; F08 (medium) style-mismatch → `partition_style_mismatch` ; F11 (medium) sub-MiB → validateur plan-time 1 Mio ; F12 (medium) hidden+lettre → `ConfigValidator` ; F13 (medium) removal no-op → `null=unmanaged`. Re-vérifiés live (reruns verts + rechecks cycles 5–8, plans vides, E: restaurée, 0 résidu). Cycle 1 : 2 pass/3 scenario_error + F01 ; cycle 2 : 8 pass/1 fail puis 3/3 (F02) ; cycle 3 : 7 pass/2 fail puis 6/6 + 4/4 (F03–F07) ; cycle 4 : 8 pass/1 fail puis 3/3 (F08) ; cycle 5 : 4/4 ; cycle 6 : 6 pass/3 fail puis 3/3 (F11–F13) ; cycle 7 : 8/8 ; cycle 8 : 8/8. 0 bug provider ouvert (F02/F09/F10/F14/F15 `scenario_error`/`wontfix`). Contexte antérieur : #387 + #423/#424. |
+| `volume` | Campagne `test/acc-cycles-volume-2612102224-m2612092051` cycles 1–5 (`STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir), 2 findings, 2 `regress-*` | F01 (high) orthographe `file_system` non canonique stockée verbatim → drift perpétuel → écho préservant l'orthographe + comparateur canonique-vs-canonique (plan modifier) ; F03 (high) drift `file_system_label`/`allocation_unit_size` externe invisible au Read → écho-si-égal/surface-si-différent. Re-vérifiés live (reruns verts + rechecks cycles 4–5 sous formes variées, plans vides, E: restaurée, 0 résidu). Cycle 1 : 8 pass + 2 scenario_error ; cycle 2 : 9 pass/1 fail puis 8/8 (F01) ; cycle 3 : 7 pass/1 fail puis 4/4 (F03) ; cycle 4 : 7/7 ; cycle 5 : 8/8. 0 bug provider ouvert (F02 `scenario_error`/wontfix — bug d'auteur designer). Contexte antérieur : #389 (canonicalisation `partition_id`), jamais exercée en live avant ; écritures disque 1 uniquement sous autorisation explicite (matrice 2612092051), jamais disque 0, E: TFDATA préservée. |
 
 ### Partielles (4) — 1+ bug live corrigé, pas de campagne dédiée
 
@@ -87,13 +89,12 @@ Mûres : 27 · Partielles : 4 · Standard CI : 3.
 | `feature` | #423/#424/#425 (retouches) + lanes dédiées `feature-basic`/`feature-import` (DISM) + campagne `test/acc-cycles-feature-2612052105` (2 cycles, `STOP_WHEN_CLEAN=2` atteint cycles 1–2, 0 `provider_bug`, 0 `regress-*`, sans commit : cycle 1 `lifecycle,idempotence,import` 7/7, cycle 2 `inputs,negative` 10/11, 2 `scenario_error` authoring). |
 | `hostname` | Campagne `test/acc-cycles-hostname-2612100740-m2612092051` (cycles 1–3/10, STOP `blocked` cycle 3 infra, PR à venir) : cycle 1 `lifecycle,idempotence,import` 4 pass/2 fail puis rerun 5/5 (F01 high EC-2 casse au plan → CustomType + ModifyPlan fold + gardes `force`/live-pending, F02 high plan post-import → résolu via F01, F03 medium masquage erreur rename PS 5.1 → `$obs` en instructions, 3 `regress-*`), cycle 2 `inputs,negative` 12 pass + rechecks F01/F02/F03 verts (F05 scenario_error authoring), cycle 3 `adversarial,drift` 4 pass puis BLOQUÉ (sshd 203 mort après drift `ActiveComputerName` direct — leçon : drift = pending + reboot uniquement — restore `WIN-G6T8CUJDV62` PENDANT, reprise manuelle requise avant tout autre run). 0 bug provider ouvert (F04/F05 scenario_error). Reste « Partielle » (campagne incomplète, adversarial/drift inachevés). |
 
-### Standard CI (3) — acc tests + lanes, aucune campagne live
+### Standard CI (2) — acc tests + lanes, aucune campagne live
 
 | Ressource | Note |
 |---|---|
-| `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; lab disque secondaire (#387) côté partition. |
+| `disk` | Évoqué en #423 (missing coverage) sans fix dédié ; campagné pour `partition`/`volume` sous autorisation explicite (matrice 2612092051, disque 1 uniquement), jamais en écriture directe dédiée. |
 | `domain_membership` | Squelettes retirés (#276), caveat reboot (#415), import ajouté (#374). Écriture interdite sans autorisation (`risk: forbidden`). |
-| `volume` | Canonicalisation `partition_id` (#389), pas de live dédié. |
 
 Data sources de collection (`os_info`, `installed_software`, `local_users`, `local_groups`,
 `network_adapters`, `domain_membership` DS) : Standard CI uniquement.
@@ -102,7 +103,7 @@ Data sources de collection (`os_info`, `installed_software`, `local_users`, `loc
 
 1. `service` : campagne `test/acc-cycles-service-2612030431` terminée (cycles 1–5, `STOP_WHEN_CLEAN=2` atteint cycles 4–5, PR à venir) — promue « Mûre » (F06–F09,F11–F13 fixés re-vérifiés live, 0 ouvert ; F10 wontfix, F14/F15 scenario_error). Ancienne campagne `2612012136` (PR #442) : stashes `acc-service-cycle2-unvalidated` désormais mergés via F06–F09. (`iis_binding` : campagne 10 cycles terminée 2026-11-30 + rejou 2 cycles 2026-12-05 (`STOP_WHEN_CLEAN=2`, 0 nouveau bug), reste « Partielle » — F14/F15/F16/F17/F18 ouverts).
 2. `eventlog` : campagne `test/acc-cycles-eventlog-2612052105` terminée (cycles 1–4, `STOP_WHEN_CLEAN=2` atteint cycles 3–4, PR à venir) — promue « Mûre » (F01 fixé re-vérifié live, 0 ouvert ; F02/F03 scenario_error, F04 infra_error : wontfix). (`firewall_profile` : campagne 5 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `net_ip_address` : campagne 4 cycles terminée 2026-12-07, promue « Mûre » — 0 bug provider ouvert ; `power_plan` : campagne 5 cycles terminée 2026-12-05, promue « Mûre » — 0 bug provider ouvert ; `ntp` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert ; `timezone` : campagne 4 cycles terminée 2026-12-02, promue « Mûre » — 0 finding ouvert).
-3. `domain_membership`, `disk`, `volume` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise. (`hostname` : campagné 2026-12-10 sous autorisation explicite — cycles 1–3/10, F01–F03 fixés re-vérifiés live, promu « Partielle », MAIS cycle 3 `blocked` infra : sshd 203 mort, restore `WIN-G6T8CUJDV62` PENDANT — reprise manuelle requise avant tout autre run 203. `partition` : campagnée 2026-12-09/10 sous autorisation explicite — écritures uniquement disque secondaire de 203, hostname 203 restauré/vérifié après chaque cycle — 8 cycles, 11 findings fixés re-vérifiés live, promue « Mûre », voir tableau.)
+3. `domain_membership`, `disk` : `risk: forbidden` — scénarios documentés non exécutés, autorisation explicite requise. (`volume` : campagnée 2026-12-10/11 sous autorisation explicite matrice 2612092051 — écritures disque 1 uniquement, E: TFDATA préservée — 5 cycles, F01/F03 fixés re-vérifiés live, promue « Mûre », voir tableau. `hostname` : campagné 2026-12-10 sous autorisation explicite — cycles 1–3/10, F01–F03 fixés re-vérifiés live, promu « Partielle », MAIS cycle 3 `blocked` infra : sshd 203 mort, restore `WIN-G6T8CUJDV62` PENDANT — reprise manuelle requise avant tout autre run 203. `partition` : campagnée 2026-12-09/10 sous autorisation explicite — écritures uniquement disque secondaire de 203, hostname 203 restauré/vérifié après chaque cycle — 8 cycles, 11 findings fixés re-vérifiés live, promue « Mûre », voir tableau.)
 4. `iis_app_pool` : rejouer un cycle `lifecycle,idempotence,import` (le cycle 1 d'origine était `blocked`).
 
 ## Comment faire passer une ressource à « mûre »

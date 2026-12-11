@@ -137,7 +137,7 @@ func windowsVolumeSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 			"file_system": schema.StringAttribute{
 				Required:    true,
-				Description: "File system to format the partition with: `NTFS`, `ReFS`, `exFAT` or `FAT32` (case-insensitive, stored in canonical form). ForceNew: changing it reformats the volume and destroys its data (plan warns).",
+				Description: "File system to format the partition with: `NTFS`, `ReFS`, `exFAT` or `FAT32` (case-insensitive; the configured spelling is preserved in state while equivalent). ForceNew: changing it reformats the volume and destroys its data (plan warns).",
 				PlanModifiers: []planmodifier.String{
 					volumeFileSystemCanonicalizeModifier{},
 					stringplanmodifier.RequiresReplace(),
@@ -393,14 +393,45 @@ func volumeNullTimeouts() timeouts.Value {
 	return timeouts.Value{Object: types.ObjectNull(attrTypes)}
 }
 
+// volumePreserveFileSystemSpelling keeps the kept file_system spelling in
+// state while it denotes the observed file system (case-insensitive with
+// surrounding whitespace tolerated, via CanonicalizeVolumeFileSystem), and
+// surfaces the observed canonical value otherwise. file_system is Required
+// (not Computed), so a plan-time rewrite would be rejected as an invalid
+// plan on create (same reason the smb_share F02 and iis_binding fixes
+// preserve the configured spelling): preserving the spelling keeps plan and
+// state concordant, so a refresh never rewrites state for a spelling-only
+// difference. A genuinely different observed file system surfaces the
+// observed value so the next plan reconciles it (ForceNew replacement).
+func volumePreserveFileSystemSpelling(keep types.String, observed string) types.String {
+	if keep.IsNull() || keep.IsUnknown() {
+		return types.StringValue(observed)
+	}
+	if canon, err := winclient.CanonicalizeVolumeFileSystem(keep.ValueString()); err == nil && canon == observed {
+		return keep
+	}
+	return types.StringValue(observed)
+}
+
 // volumeModelFromInfo projects an observed VolumeInfo onto a model,
-// preserving the operator-owned inputs carried by keep (plan on Create, prior
-// state on Read). The file system is stored in canonical form so a
-// lower-case spelling never shows a perpetual diff against RequiresReplace.
+// preserving the operator-owned inputs carried by keep (plan on Create,
+// prior state on Read, plan on Update). The file system keeps the planned
+// or prior spelling while canonically equivalent to the observed value, so
+// a non-canonical spelling never shows perpetual drift against
+// RequiresReplace; the canonical form still surfaces for genuinely new
+// values (create with an equivalent spelling converges without a diff,
+// unlike the old refresh-rewrites-state behavior). The label and allocation
+// unit size have no spelling-vs-canonical distinction (exact string / int64),
+// so any observed difference is genuine drift: the kept value echoes only on
+// exact equality (a semantic no-op that keeps the shape parallel to
+// volumePreserveFileSystemSpelling and smb_share's applySmbShareInfo) and
+// the observed value surfaces otherwise, letting the next plan diff (label:
+// in-place Update via Set-Volume; allocation unit size: RequiresReplace)
+// instead of staying permanently invisible (F03). A null/unknown keep
+// (unmanaged label/size, import) always reflects the observed state.
 func volumeModelFromInfo(info *winclient.VolumeInfo, keep windowsVolumeModel, tm timeouts.Value) windowsVolumeModel {
 	m := windowsVolumeModel{
 		ID:                 types.StringValue(info.UniqueID),
-		FileSystem:         types.StringValue(info.FileSystem),
 		DriveLetter:        volumeStringOrNull(info.DriveLetter),
 		Path:               volumeStringOrNull(info.Path),
 		SizeBytes:          types.Int64Value(info.SizeBytes),
@@ -417,20 +448,32 @@ func volumeModelFromInfo(info *winclient.VolumeInfo, keep windowsVolumeModel, tm
 	} else {
 		m.PartitionID = keep.PartitionID
 	}
-	// The label and allocation unit size are Optional+Computed: a configured
-	// value is authoritative, an absent one reflects the observed state.
+	// The label and allocation unit size are Optional+Computed: a null or
+	// unknown keep (unmanaged, import) reflects the observed state, a keep
+	// equal to the observed value echoes (no-op), and any observed
+	// difference surfaces the observed value so external drift diffs on the
+	// next plan (F03). Exact comparison: labels pass through the host
+	// un-normalized (winclient keeps j.FileSystemLabel verbatim) and sizes
+	// are int64, so any difference is genuine drift.
 	if keep.FileSystemLabel.IsNull() || keep.FileSystemLabel.IsUnknown() {
 		m.FileSystemLabel = volumeStringOrNull(info.FileSystemLabel)
-	} else {
+	} else if keep.FileSystemLabel.ValueString() == info.FileSystemLabel {
 		m.FileSystemLabel = keep.FileSystemLabel
+	} else {
+		m.FileSystemLabel = volumeStringOrNull(info.FileSystemLabel)
 	}
 	if keep.AllocationUnitSize.IsNull() || keep.AllocationUnitSize.IsUnknown() {
 		m.AllocationUnitSize = volumeInt64OrNull(info.AllocationUnitSize)
-	} else {
+	} else if keep.AllocationUnitSize.ValueInt64() == info.AllocationUnitSize {
 		m.AllocationUnitSize = keep.AllocationUnitSize
+	} else {
+		m.AllocationUnitSize = volumeInt64OrNull(info.AllocationUnitSize)
 	}
 	m.AllowFormatExisting = keep.AllowFormatExisting
 	m.FullFormat = keep.FullFormat
+	// Echo the kept file_system spelling while it denotes the observed file
+	// system; a genuinely different observed value surfaces instead.
+	m.FileSystem = volumePreserveFileSystemSpelling(keep.FileSystem, info.FileSystem)
 	return m
 }
 
@@ -459,8 +502,12 @@ func volumeInt64OrNull(v int64) types.Int64 {
 // disagrees with a non-null configuration unless it exactly matches prior
 // state (the "functionally equivalent" signal), so on create (no prior
 // state) or when the file system actually changes (replacement), the
-// configured spelling is left untouched and the canonical form lands in
-// state at apply/refresh.
+// configured spelling is left untouched and the kept spelling lands in
+// state via the volumeModelFromInfo echo. Both sides are canonicalized
+// before comparing because state preserves the configured spelling (which
+// may be non-canonical, e.g. "  nTfS  "): a later config edit to the
+// canonical spelling ("NTFS") echoes prior state instead of
+// ForceNew-reformatting a semantically identical volume.
 type volumeFileSystemCanonicalizeModifier struct{}
 
 func (m volumeFileSystemCanonicalizeModifier) Description(_ context.Context) string {
@@ -482,10 +529,17 @@ func (m volumeFileSystemCanonicalizeModifier) PlanModifyString(_ context.Context
 	if req.StateValue.IsNull() || req.StateValue.IsUnknown() {
 		return // create (or first plan): leave the configured spelling
 	}
-	if normalised != req.StateValue.ValueString() {
+	// State preserves the configured spelling, so canonicalize it too: a
+	// non-canonical prior (e.g. "  nTfS  ") still matches a canonical plan
+	// ("NTFS"). An unparseable prior falls back to the raw comparison.
+	stateCanon, serr := winclient.CanonicalizeVolumeFileSystem(req.StateValue.ValueString())
+	if serr != nil {
+		stateCanon = req.StateValue.ValueString()
+	}
+	if normalised != stateCanon {
 		return // genuine file system change: leave it, RequiresReplace takes over
 	}
-	resp.PlanValue = types.StringValue(normalised)
+	resp.PlanValue = req.StateValue
 }
 
 // addVolumeDiag converts a winclient.VolumeError into a TPF diagnostic.
@@ -584,16 +638,10 @@ func (r *windowsVolumeResource) Create(ctx context.Context, req resource.CreateR
 
 	// The state keeps the planned file system spelling on create: the plan
 	// must equal the configuration when there is no prior state, and the
-	// state must equal the plan. The canonical form (NTFS, ReFS, exFAT,
-	// FAT32) lands in state on refresh (Read stores the observed value),
-	// after which the plan modifier converges on it via the prior-state
-	// exemption.
+	// state must equal the plan. volumeModelFromInfo echoes the planned
+	// spelling while it denotes the observed file system, so state and plan
+	// stay concordant across refreshes with no perpetual drift.
 	m := volumeModelFromInfo(info, plan, plan.Timeouts)
-	if !plan.FileSystem.IsNull() && !plan.FileSystem.IsUnknown() {
-		m.FileSystem = plan.FileSystem
-	} else {
-		m.FileSystem = types.StringValue(opts.FileSystem)
-	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -603,7 +651,9 @@ func (r *windowsVolumeResource) Create(ctx context.Context, req resource.CreateR
 
 // Read refreshes Terraform state from the live host by UniqueId (the
 // resource ID). A vanished or unformatted volume removes the resource from
-// state; operator-owned inputs stay as recorded.
+// state. The file system keeps the prior spelling while canonically
+// equivalent (F01); label and allocation unit size surface the observed
+// values on any difference so external drift diffs on the next plan (F03).
 func (r *windowsVolumeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsVolumeModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
