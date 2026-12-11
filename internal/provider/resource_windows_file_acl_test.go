@@ -156,6 +156,56 @@ func TestWindowsFileACLResource_ConfigValidatorsPresent(t *testing.T) {
 	}
 }
 
+// TestFileACLUnknownAccessRuleDefersValidation is the regression test for
+// issue #479: a dynamic access_rule block is unknown during
+// `terraform validate`, and Config.Get into a Go slice fails outright with
+// "Value Conversion Error ... Target Type: []provider.windowsFileACLRuleModel".
+// The model stores access_rule as a types.List precisely so the unknown list
+// decodes cleanly and validation defers to apply time.
+func TestFileACLUnknownAccessRuleDefersValidation(t *testing.T) {
+	ctx := context.Background()
+	s := fileACLSchema(t)
+	terraformType := s.Type().TerraformType(ctx)
+	schemaType, ok := terraformType.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", terraformType)
+	}
+
+	vals := map[string]tftypes.Value{}
+	for name, typ := range schemaType.AttributeTypes {
+		switch name {
+		case "access_rule":
+			vals[name] = tftypes.NewValue(typ, tftypes.UnknownValue)
+		case "path":
+			vals[name] = tftypes.NewValue(typ, `C:\Program Files\BackInfo`)
+		default:
+			vals[name] = tftypes.NewValue(typ, nil)
+		}
+	}
+	cfg := tfsdk.Config{Schema: s, Raw: tftypes.NewValue(schemaType, vals)}
+
+	var model windowsFileACLModel
+	if d := cfg.Get(ctx, &model); d.HasError() {
+		t.Fatalf("Config.Get with unknown access_rule must not error (issue #479): %v", d)
+	}
+	if !model.AccessRules.IsUnknown() {
+		t.Fatalf("AccessRules should be unknown, got null=%v unknown=%v",
+			model.AccessRules.IsNull(), model.AccessRules.IsUnknown())
+	}
+
+	aclRes, ok := NewWindowsFileACLResource().(*windowsFileACLResource)
+	if !ok {
+		t.Fatalf("expected *windowsFileACLResource, got %T", aclRes)
+	}
+	for _, v := range aclRes.ConfigValidators(ctx) {
+		vresp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfg}, vresp)
+		if vresp.Diagnostics.HasError() {
+			t.Fatalf("ValidateResource with unknown access_rule must defer, got: %v", vresp.Diagnostics)
+		}
+	}
+}
+
 func TestFileACLPathValidator(t *testing.T) {
 	tests := []struct {
 		path    string
@@ -433,16 +483,19 @@ func TestReconcileFileACLRules(t *testing.T) {
 
 func TestFileACLManagedEqual(t *testing.T) {
 	mk := func(rights string) *windowsFileACLModel {
+		ctx := context.Background()
+		var diags diag.Diagnostics
+		blocks := []windowsFileACLRuleModel{{
+			Identity: types.StringValue("tfacc"),
+			Rights:   rightsSet(t, rights),
+			Type:     types.StringValue(winclient.FileACLTypeAllow),
+		}}
 		return &windowsFileACLModel{
 			Mode:                       types.StringValue(winclient.FileACLModeAuthoritative),
 			Owner:                      types.StringNull(),
 			InheritanceEnabled:         types.BoolValue(true),
 			PreserveInheritedOnProtect: types.BoolValue(true),
-			AccessRules: []windowsFileACLRuleModel{{
-				Identity: types.StringValue("tfacc"),
-				Rights:   rightsSet(t, rights),
-				Type:     types.StringValue(winclient.FileACLTypeAllow),
-			}},
+			AccessRules:                fileACLEncodeRuleModels(ctx, blocks, &diags),
 		}
 	}
 	if !fileACLManagedEqual(mk("Modify"), mk("Modify")) {
@@ -632,6 +685,14 @@ func TestFileACLModifyPlan_PreserveSuppressedWhenImmaterial(t *testing.T) {
 	ctx := context.Background()
 	def := fileACLSchema(t)
 	mkModel := func(mode string, preserve bool) *windowsFileACLModel {
+		var diags diag.Diagnostics
+		blocks := []windowsFileACLRuleModel{{
+			Identity:    types.StringValue("S-1-5-32-544"),
+			Rights:      rightsSet(t, "FullControl"),
+			Type:        types.StringValue(winclient.FileACLTypeAllow),
+			Inheritance: types.StringValue(winclient.FileACLInheritanceNone),
+			Propagation: types.StringValue(winclient.FileACLPropagationNone),
+		}}
 		return &windowsFileACLModel{
 			ID:                         types.StringValue(`C:\acc\file.txt`),
 			Path:                       types.StringValue(`C:\acc\file.txt`),
@@ -639,18 +700,12 @@ func TestFileACLModifyPlan_PreserveSuppressedWhenImmaterial(t *testing.T) {
 			Owner:                      types.StringNull(),
 			InheritanceEnabled:         types.BoolValue(false),
 			PreserveInheritedOnProtect: types.BoolValue(preserve),
-			AccessRules: []windowsFileACLRuleModel{{
-				Identity:    types.StringValue("S-1-5-32-544"),
-				Rights:      rightsSet(t, "FullControl"),
-				Type:        types.StringValue(winclient.FileACLTypeAllow),
-				Inheritance: types.StringValue(winclient.FileACLInheritanceNone),
-				Propagation: types.StringValue(winclient.FileACLPropagationNone),
-			}},
-			TargetType:           types.StringNull(),
-			OwnerSID:             types.StringNull(),
-			SDDL:                 types.StringNull(),
-			EffectiveAccessRules: types.ListNull(fileACLEffectiveRuleObjectType),
-			Timeouts:             fileACLNullTimeouts(),
+			AccessRules:                fileACLEncodeRuleModels(ctx, blocks, &diags),
+			TargetType:                 types.StringNull(),
+			OwnerSID:                   types.StringNull(),
+			SDDL:                       types.StringNull(),
+			EffectiveAccessRules:       types.ListNull(fileACLEffectiveRuleObjectType),
+			Timeouts:                   fileACLNullTimeouts(),
 		}
 	}
 	runModifyPlan := func(t *testing.T, mode string, planPreserve, statePreserve bool) windowsFileACLModel {
