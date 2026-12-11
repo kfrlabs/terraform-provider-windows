@@ -420,7 +420,15 @@ func volumePreserveFileSystemSpelling(keep types.String, observed string) types.
 // a non-canonical spelling never shows perpetual drift against
 // RequiresReplace; the canonical form still surfaces for genuinely new
 // values (create with an equivalent spelling converges without a diff,
-// unlike the old refresh-rewrites-state behavior).
+// unlike the old refresh-rewrites-state behavior). The label and allocation
+// unit size have no spelling-vs-canonical distinction (exact string / int64),
+// so any observed difference is genuine drift: the kept value echoes only on
+// exact equality (a semantic no-op that keeps the shape parallel to
+// volumePreserveFileSystemSpelling and smb_share's applySmbShareInfo) and
+// the observed value surfaces otherwise, letting the next plan diff (label:
+// in-place Update via Set-Volume; allocation unit size: RequiresReplace)
+// instead of staying permanently invisible (F03). A null/unknown keep
+// (unmanaged label/size, import) always reflects the observed state.
 func volumeModelFromInfo(info *winclient.VolumeInfo, keep windowsVolumeModel, tm timeouts.Value) windowsVolumeModel {
 	m := windowsVolumeModel{
 		ID:                 types.StringValue(info.UniqueID),
@@ -440,17 +448,26 @@ func volumeModelFromInfo(info *winclient.VolumeInfo, keep windowsVolumeModel, tm
 	} else {
 		m.PartitionID = keep.PartitionID
 	}
-	// The label and allocation unit size are Optional+Computed: a configured
-	// value is authoritative, an absent one reflects the observed state.
+	// The label and allocation unit size are Optional+Computed: a null or
+	// unknown keep (unmanaged, import) reflects the observed state, a keep
+	// equal to the observed value echoes (no-op), and any observed
+	// difference surfaces the observed value so external drift diffs on the
+	// next plan (F03). Exact comparison: labels pass through the host
+	// un-normalized (winclient keeps j.FileSystemLabel verbatim) and sizes
+	// are int64, so any difference is genuine drift.
 	if keep.FileSystemLabel.IsNull() || keep.FileSystemLabel.IsUnknown() {
 		m.FileSystemLabel = volumeStringOrNull(info.FileSystemLabel)
-	} else {
+	} else if keep.FileSystemLabel.ValueString() == info.FileSystemLabel {
 		m.FileSystemLabel = keep.FileSystemLabel
+	} else {
+		m.FileSystemLabel = volumeStringOrNull(info.FileSystemLabel)
 	}
 	if keep.AllocationUnitSize.IsNull() || keep.AllocationUnitSize.IsUnknown() {
 		m.AllocationUnitSize = volumeInt64OrNull(info.AllocationUnitSize)
-	} else {
+	} else if keep.AllocationUnitSize.ValueInt64() == info.AllocationUnitSize {
 		m.AllocationUnitSize = keep.AllocationUnitSize
+	} else {
+		m.AllocationUnitSize = volumeInt64OrNull(info.AllocationUnitSize)
 	}
 	m.AllowFormatExisting = keep.AllowFormatExisting
 	m.FullFormat = keep.FullFormat
@@ -634,7 +651,9 @@ func (r *windowsVolumeResource) Create(ctx context.Context, req resource.CreateR
 
 // Read refreshes Terraform state from the live host by UniqueId (the
 // resource ID). A vanished or unformatted volume removes the resource from
-// state; operator-owned inputs stay as recorded.
+// state. The file system keeps the prior spelling while canonically
+// equivalent (F01); label and allocation unit size surface the observed
+// values on any difference so external drift diffs on the next plan (F03).
 func (r *windowsVolumeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsVolumeModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
