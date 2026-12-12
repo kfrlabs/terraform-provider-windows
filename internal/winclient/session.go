@@ -161,7 +161,7 @@ func encodeReplSecret(secret string) string {
 // preceding the marker on its line is kept verbatim as script output. The
 // marker is always the last thing written on its stream for the call, so a
 // suffix match cannot misfire on script output.
-func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut string, status int, err error) {
+func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut string, status int, err error) { //nolint:unparam // test helper keeps the nonce parameter; production calls readReplResponseWithProbe directly
 	return readReplResponseWithProbe(stdout, stderr, nonce, nil)
 }
 

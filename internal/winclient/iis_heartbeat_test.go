@@ -8,6 +8,7 @@ package winclient
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func TestSanitizeIISHeartbeatToken_Hostile(t *testing.T) {
 	} {
 		got := sanitizeIISHeartbeatToken(in, 32)
 		for _, r := range got {
-			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '-' && r != '_' {
 				t.Errorf("sanitize(%q) = %q: rune %q outside [A-Za-z0-9_-]", in, got, r)
 			}
 		}
@@ -308,8 +309,8 @@ func TestIISHeartbeat_BindingTimeout_AttachesLastPhase(t *testing.T) {
 
 	c := iisBindingNewClient(t)
 	_, err := c.runBindingEnvelope(context.Background(), "read", "web", "$x = 1")
-	abe := err.(*IISBindingError)
-	if abe == nil {
+	var abe *IISBindingError
+	if !errors.As(err, &abe) {
 		t.Fatalf("expected *IISBindingError, got %T (%v)", err, err)
 	}
 	if !strings.Contains(abe.Message, `operation "read" timed out or was cancelled`) {
@@ -334,8 +335,8 @@ func TestIISHeartbeat_SiteTimeout_AttachesLastPhase(t *testing.T) {
 
 	c := iisSiteNewClient(t)
 	_, err := c.runSiteEnvelope(context.Background(), "create", "web", "$x = 1")
-	ase, ok := err.(*IISSiteError)
-	if !ok {
+	var ase *IISSiteError
+	if !errors.As(err, &ase) {
 		t.Fatalf("expected *IISSiteError, got %T (%v)", err, err)
 	}
 	if ase.Context["last_phase"] != "mutate" {
@@ -354,7 +355,10 @@ func TestIISHeartbeat_ProbeAbsent(t *testing.T) {
 
 	c := iisBindingNewClient(t)
 	_, err := c.runBindingEnvelope(context.Background(), "create", "web", "$x = 1")
-	abe := err.(*IISBindingError)
+	var abe *IISBindingError
+	if !errors.As(err, &abe) {
+		t.Fatalf("expected *IISBindingError, got %T (%v)", err, err)
+	}
 	if abe.Context["last_phase"] != "absent" {
 		t.Errorf("last_phase = %q, want absent (ctx %v)", abe.Context["last_phase"], abe.Context)
 	}
@@ -375,7 +379,10 @@ func TestIISHeartbeat_ProbeError_Unreadable(t *testing.T) {
 	c := iisBindingNewClient(t)
 	before := `operation "delete" timed out or was cancelled`
 	_, err := c.runBindingEnvelope(context.Background(), "delete", "web", "$x = 1")
-	abe := err.(*IISBindingError)
+	var abe *IISBindingError
+	if !errors.As(err, &abe) {
+		t.Fatalf("expected *IISBindingError, got %T (%v)", err, err)
+	}
 	if abe.Context["last_phase"] != "unreadable" {
 		t.Errorf("last_phase = %q, want unreadable (ctx %v)", abe.Context["last_phase"], abe.Context)
 	}
@@ -400,7 +407,10 @@ func TestIISHeartbeat_ProbeTimeout_Unreadable(t *testing.T) {
 
 	c := iisBindingNewClient(t)
 	_, err := c.runBindingEnvelope(context.Background(), "update", "web", "$x = 1")
-	abe := err.(*IISBindingError)
+	var abe *IISBindingError
+	if !errors.As(err, &abe) {
+		t.Fatalf("expected *IISBindingError, got %T (%v)", err, err)
+	}
 	if abe.Context["last_phase"] != "unreadable" {
 		t.Errorf("probe timeout must surface unreadable, got %q (ctx %v)", abe.Context["last_phase"], abe.Context)
 	}
@@ -423,7 +433,10 @@ func TestIISHeartbeat_RemoteErrorCarriesNoLastPhase(t *testing.T) {
 
 	c := iisBindingNewClient(t)
 	_, err := c.runBindingEnvelope(context.Background(), "create", "web", "$x = 1")
-	abe := err.(*IISBindingError)
+	var abe *IISBindingError
+	if !errors.As(err, &abe) {
+		t.Fatalf("expected *IISBindingError, got %T (%v)", err, err)
+	}
 	if probeCalls != 0 {
 		t.Errorf("remote (Emit-Err) failures must not trigger the probe, got %d calls", probeCalls)
 	}
