@@ -270,17 +270,31 @@ func mapIISSiteKind(kind, _ string) IISSiteErrorKind {
 // the JSON envelope through the shared runEnvelope helper. Transport and
 // parsing failures become IISSiteErrorUnknown; timeouts keep their
 // operation-scoped message.
+//
+// F14 heartbeat (2026-12-12, campagne acc-cycles 2612120534): same shared
+// mechanism as runBindingEnvelope (see iis_heartbeat.go) — the runner
+// prepends the iisHeartbeatPrelude ('header' phase, per-op file in
+// $env:TEMP) and appends the iisHeartbeatTrailer ('envelope' phase +
+// best-effort file deletion). Site writes have no direct
+// applicationHost.config Save step, so they emit header/get/mutate/
+// verify/envelope. After an EnvelopeStageTimeout ONLY, one separate
+// read-only probe enriches the error context with `last_phase` (+
+// `phase_ts`); never a retry, never a stage/message/cause change.
 func (a *IISSiteClient) runSiteEnvelope(ctx context.Context, op, name, script string) (*psResponse, error) {
+	hbPrelude, hbFile := iisHeartbeatPrelude(op, name)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
 			return runIISPowerShell(ctx, a.c, full, stdin)
 		},
-		op, psIISHeader+"\n"+iisSiteReadFragment+"\n"+script, "", baseContext)
+		op, psIISHeader+"\n"+hbPrelude+"\n"+iisSiteReadFragment+"\n"+script+"\n"+iisHeartbeatTrailer(), "", baseContext)
 	if eerr == nil {
 		return resp, nil
 	}
 	if eerr.Stage != EnvelopeStageRemote {
+		if eerr.Stage == EnvelopeStageTimeout {
+			iisHeartbeatProbeAndAttach(ctx, a.c, hbFile, eerr.Context)
+		}
 		return nil, NewIISSiteError(IISSiteErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	return resp, NewIISSiteError(mapIISSiteKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)
@@ -319,6 +333,12 @@ func isSiteWriteFlake(ae *IISSiteError) bool {
 // concurrent writers). Reads never take this lock. Lock ordering: global
 // only here (no per-site lock on the site path), so no inversion is
 // possible; see iis_common.go for the global-then-per-site rule.
+//
+// F14 heartbeat worst case (2026-12-12): on an op timeout the envelope
+// runner issues one read-only phase-file probe (<=30 s on the same
+// transport) BEFORE this runner releases the lock, so a hung write can
+// retain the global mutex up to deadline + ~30 s; retained, never leaked
+// (the deferred unlock always runs).
 //
 // Create is not idempotent across retries: a first attempt may pass
 // New-Item and then fail on a Set with the flake while the best-effort
@@ -498,6 +518,9 @@ if ($found) {
   Emit-Err 'already_exists' ('IIS site ''' + $found.Name + ''' already exists on this host (use ''terraform import'' to bring it under management instead of creating a duplicate).') @{ name = $found.Name }
   return
 }
+# F14 heartbeat (2026-12-12, campagne 2612120534): the existence check
+# above is the 'get' phase of site create (best-effort, file-only).
+try { Write-Heartbeat 'get' } catch {}
 if ($null -ne $SiteId) {
   $idClash = Get-ChildItem 'IIS:\Sites' -ErrorAction Stop | Where-Object { $_.ID -eq $SiteId }
   if ($idClash) {
@@ -515,6 +538,9 @@ try {
   # bindings can never transiently steal *:80:http from another site.
   $newParams = @{ physicalPath = $PhysicalPath; bindings = @{protocol="http";bindingInformation="*:80:"}; ErrorAction = 'Stop' }
   if ($null -ne $SiteId) { $newParams.id = $SiteId }
+  # F14 heartbeat (2026-12-12, campagne 2612120534): New-Item is the
+  # 'mutate' phase of site create (best-effort, file-only).
+  try { Write-Heartbeat 'mutate' } catch {}
   New-Item $sitePath @newParams | Out-Null
   if ($null -ne $SiteId) {
     # IIS silently ignores some configured IDs it cannot honour
@@ -536,6 +562,9 @@ try {
   try {
 %s
 %s
+    # F14 heartbeat (2026-12-12, campagne 2612120534): the read-back is the
+    # 'verify' phase of site create (best-effort, file-only).
+    try { Write-Heartbeat 'verify' } catch {}
     Emit-OK (Get-SiteData $Name)
   } catch {
     try { Remove-Website -Name %s -ErrorAction SilentlyContinue } catch {}
@@ -667,11 +696,20 @@ if (-not $found) {
   Emit-Err 'not_found' ('IIS site ''' + $Name + ''' was not found on this host.') @{ name = $Name }
   return
 }
+# F14 heartbeat (2026-12-12, campagne 2612120534): the existence check
+# above is the 'get' phase of site update (best-effort, file-only).
+try { Write-Heartbeat 'get' } catch {}
 %s
 %s
 try {
+  # F14 heartbeat (2026-12-12, campagne 2612120534): the Set-*/state block
+  # below is the 'mutate' phase of site update, the read-back its 'verify'
+  # phase (best-effort, file-only; site writes have no direct
+  # applicationHost.config Save step).
+  try { Write-Heartbeat 'mutate' } catch {}
 %s
 %s
+  try { Write-Heartbeat 'verify' } catch {}
   Emit-OK (Get-SiteData $Name)
 } catch {
   Emit-Err (Classify-Site $_.Exception.Message) ([string]$_.Exception.Message) @{ name = $Name; step = 'update' }
@@ -711,7 +749,12 @@ if (-not $found) {
   Emit-OK ([ordered]@{ deleted = $true; note = 'already_absent' })
   return
 }
+# F14 heartbeat (2026-12-12, campagne 2612120534): the existence check
+# above is the 'get' phase of site delete, Remove-Website its 'mutate'
+# phase (best-effort, file-only; no verify step on this path).
+try { Write-Heartbeat 'get' } catch {}
 try {
+  try { Write-Heartbeat 'mutate' } catch {}
   Remove-Website -Name %s -ErrorAction Stop
   Emit-OK ([ordered]@{ deleted = $true })
 } catch {

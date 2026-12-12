@@ -269,6 +269,11 @@ foreach ($sn in $siteNames) {
     }
   }
 }
+# F14 heartbeat (2026-12-12, campagne 2612120534): the scan is the 'get'
+# phase of the binding create/update scripts (best-effort, file-only,
+# never stdout; Write-Heartbeat comes from the iisHeartbeatPrelude the
+# envelope runner prepends).
+try { Write-Heartbeat 'get' } catch {}
 `
 
 // iisBindingSSLCheckFragment emits the HTTP.sys SSL ownership pre-checks
@@ -378,6 +383,9 @@ func iisBindingXMLFallbackFragment(step string) string {
           while (-not $saved) {
             $saveAttempts += 1
             try {
+              # F14 heartbeat (2026-12-12, campagne 2612120534): the direct
+              # config edit is the 'save' phase (best-effort, file-only).
+              try { Write-Heartbeat 'save' } catch {}
               $cfgXml.Save($cfgPath)
               $saved = $true
             } catch {
@@ -436,6 +444,18 @@ func mapIISBindingKind(kind, _ string) IISBindingErrorKind {
 // binding fragments) and parses the JSON envelope through the shared
 // runEnvelope helper. Transport and parsing failures become
 // IISBindingErrorUnknown; timeouts keep their operation-scoped message.
+//
+// F14 heartbeat (2026-12-12, campagne acc-cycles 2612120534): the runner
+// prepends the iisHeartbeatPrelude ('header' phase, per-op file in
+// $env:TEMP) and appends the iisHeartbeatTrailer ('envelope' phase +
+// best-effort file deletion, so completed operations leave no residue).
+// Intermediate phases (get/mutate/save/verify) are one-liner markers at
+// the real script steps. After an EnvelopeStageTimeout ONLY, one separate
+// read-only probe of the phase file enriches the error context with
+// `last_phase` (+ `phase_ts`); the probe never retries the mutation and
+// never changes stage/message/cause (probe failure/timeout surfaces as
+// last_phase=unreadable). NO retry-after-timeout: the timed-out outcome
+// stays unknown and the caller must not replay it.
 func (b *IISBindingClient) runBindingEnvelope(ctx context.Context, op, site, script string) (*psResponse, error) {
 	// F14 (2026-12-12): timeout errors already carry the WHERE via the
 	// shared runEnvelope context (remote_output none/partial plus
@@ -443,16 +463,20 @@ func (b *IISBindingClient) runBindingEnvelope(ctx context.Context, op, site, scr
 	// error below — no transport change needed. The next F14 occurrence
 	// therefore distinguishes "no remote byte" (transport/pre-output stall)
 	// from "partial output then silence" (script stalled mid-run).
+	hbPrelude, hbFile := iisHeartbeatPrelude(op, site)
 	baseContext := map[string]string{"site_name": site, "host": b.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
 			return runIISPowerShell(ctx, b.c, full, stdin)
 		},
-		op, psIISHeader+"\n"+iisBindingWildcardEscape+iisBindingReadFragment+"\n"+script, "", baseContext)
+		op, psIISHeader+"\n"+hbPrelude+"\n"+iisBindingWildcardEscape+iisBindingReadFragment+"\n"+script+"\n"+iisHeartbeatTrailer(), "", baseContext)
 	if eerr == nil {
 		return resp, nil
 	}
 	if eerr.Stage != EnvelopeStageRemote {
+		if eerr.Stage == EnvelopeStageTimeout {
+			iisHeartbeatProbeAndAttach(ctx, b.c, hbFile, eerr.Context)
+		}
 		return nil, NewIISBindingError(IISBindingErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	return resp, NewIISBindingError(mapIISBindingKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)
@@ -563,6 +587,12 @@ func isBindingWriteFlake(ae *IISBindingError) bool {
 // lock-free runBindingEnvelope), so the order is cycle-free. The
 // pre-write ManagementPath probe (ensureIISBindingPortSafe) runs before
 // this runner, outside the critical section.
+//
+// F14 heartbeat worst case (2026-12-12): on an op timeout the envelope
+// runner issues one read-only phase-file probe (<=30 s on the same
+// transport) BEFORE this runner releases the locks, so a hung write can
+// retain the global (+ per-site, delete path) mutex up to deadline +
+// ~30 s; retained, never leaked (deferred unlocks always run).
 func (b *IISBindingClient) runBindingWrite(
 	ctx context.Context, op, site, script string,
 ) (*psResponse, error) {
@@ -915,6 +945,9 @@ $sslIpPort = ''
 # Go writer still keys on op plus the hostile-header marker, never on step.
 $createPhase = 'fresh'
 try {
+  # F14 heartbeat (2026-12-12, campagne 2612120534): New-WebBinding is the
+  # 'mutate' phase of create (best-effort, file-only).
+  try { Write-Heartbeat 'mutate' } catch {}
   New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
   $createdBinding = $true
   try {
@@ -1021,6 +1054,9 @@ try {
       }
     }
     $createPhase = 'readback'
+    # F14 heartbeat (2026-12-12, campagne 2612120534): the read-back is the
+    # 'verify' phase of create (best-effort, file-only).
+    try { Write-Heartbeat 'verify' } catch {}
     try {
       $siteProps = Get-ItemProperty ('IIS:\Sites\' + $Name) -ErrorAction Stop
       if ($siteProps.serverAutoStart) { Start-Website -Name %s -ErrorAction Stop }
@@ -1412,6 +1448,9 @@ try {
     }
   }
   $updatePhase = 'remove'
+  # F14 heartbeat (2026-12-12, campagne 2612120534): the removal is the
+  # 'mutate' phase of update (best-effort, file-only).
+  try { Write-Heartbeat 'mutate' } catch {}
   try {
     Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -ErrorAction Stop
   } catch {
@@ -1466,6 +1505,10 @@ try {
             while (-not $reSaved) {
               $reSaveAttempts += 1
               try {
+                # F14 heartbeat (2026-12-12, campagne 2612120534): the
+                # re-add config insert is the 'save' phase of update
+                # (best-effort, file-only).
+                try { Write-Heartbeat 'save' } catch {}
                 $reCfgXml.Save($reCfgPath)
                 $reSaved = $true
               } catch {
@@ -1559,6 +1602,9 @@ try {
       }
     }
     $updatePhase = 'readback'
+    # F14 heartbeat (2026-12-12, campagne 2612120534): the read-back is the
+    # 'verify' phase of update (best-effort, file-only).
+    try { Write-Heartbeat 'verify' } catch {}
     # Tolerant read-back (F12): the final Get-BindingData enumeration throws
     # the same Value-range on backtick bindings even though the re-add above
     # succeeded (live: SNI bit flipped, cert still bound). On the hostile
@@ -1753,9 +1799,15 @@ try {
     Emit-OK ([ordered]@{ deleted = $true; note = 'already_absent' })
     return
   }
+  # F14 heartbeat (2026-12-12, campagne 2612120534): the target resolution
+  # above is the 'get' phase of delete (best-effort, file-only).
+  try { Write-Heartbeat 'get' } catch {}
   if ($Protocol -eq 'https') {
     try { $target.RemoveSslCertificate() } catch {}
   }
+  # F14 heartbeat (2026-12-12, campagne 2612120534): the removal is the
+  # 'mutate' phase of delete (best-effort, file-only).
+  try { Write-Heartbeat 'mutate' } catch {}
   Remove-WebBinding -Name %s -Protocol $Protocol -IPAddress %s -Port %d -HostHeader %s -ErrorAction Stop
   # F10 verify-after-delete: a concurrent writer can overwrite this removal
   # (lost update) after the cmdlet succeeds, which previously reported
@@ -1764,6 +1816,9 @@ try {
   # survives fails loud instead of reporting a silent success.
   $removeErr = ''
   $delAttempts = 0
+  # F14 heartbeat (2026-12-12, campagne 2612120534): the re-resolution is
+  # the 'verify' phase of delete (best-effort, file-only).
+  try { Write-Heartbeat 'verify' } catch {}
   $stillDel = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
   while ($stillDel -and $delAttempts -lt 3) {
     $delAttempts += 1

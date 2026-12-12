@@ -526,6 +526,9 @@ func TestIISBindingRead_RetryOnTimeout(t *testing.T) {
 	oldBackoff := iisRetryBackoff
 	iisRetryBackoff = func(int) time.Duration { return 0 }
 	defer func() { iisRetryBackoff = oldBackoff }()
+	// F14 heartbeat (2026-12-12): the timeout probe is stubbed (no
+	// transport) so this test keeps counting only the read attempts.
+	defer stubIISHeartbeatProbe("unreadable", "")()
 
 	calls := 0
 	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
@@ -565,6 +568,10 @@ func TestIISBindingRead_NoRetryOnRemoteError(t *testing.T) {
 }
 
 func TestIISBindingRead_NoRetryWhenContextExpired(t *testing.T) {
+	// F14 heartbeat (2026-12-12): the timeout probe is stubbed (no
+	// transport) so an expired context still fails fast with one call.
+	defer stubIISHeartbeatProbe("unreadable", "")()
+
 	calls := 0
 	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
 		calls++
