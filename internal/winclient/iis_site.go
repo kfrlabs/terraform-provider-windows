@@ -312,6 +312,14 @@ func isSiteWriteFlake(ae *IISSiteError) bool {
 // surfaces as unknown). The backoff sleep honours ctx cancellation
 // so a timed-out operation never sleeps past its deadline.
 //
+// Serialisation (F16): holds the host's global IIS write mutex for the
+// whole operation (retries included), so parallel creates/updates/deletes
+// of DISTINCT sites cannot race on applicationHost.config (NullReference,
+// already_exists TOCTOU, disposed ServerManager share the one root cause:
+// concurrent writers). Reads never take this lock. Lock ordering: global
+// only here (no per-site lock on the site path), so no inversion is
+// possible; see iis_common.go for the global-then-per-site rule.
+//
 // Create is not idempotent across retries: a first attempt may pass
 // New-Item and then fail on a Set with the flake while the best-effort
 // Remove-Website cleanup also fails, so the retry hits the $found guard
@@ -321,6 +329,17 @@ func isSiteWriteFlake(ae *IISSiteError) bool {
 func (a *IISSiteClient) runSiteWrite(
 	ctx context.Context, op, name, script string,
 ) (*psResponse, error) {
+	host := ""
+	if a != nil && a.c != nil {
+		host = a.c.cfg.Host
+	}
+	unlock, lockErr := iisLockGlobalWrite(ctx, host)
+	if lockErr != nil {
+		return nil, NewIISSiteError(IISSiteErrorUnknown,
+			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock", op),
+			lockErr, map[string]string{"name": name, "host": host})
+	}
+	defer unlock()
 	var flakeErr *IISSiteError
 	for attempt := 1; ; attempt++ {
 		resp, err := a.runSiteEnvelope(ctx, op, name, script)

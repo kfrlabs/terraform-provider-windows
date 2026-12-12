@@ -75,6 +75,43 @@ func TestRunEnvelopeTimeout(t *testing.T) {
 	}
 }
 
+func TestRunEnvelopeTimeoutRemoteOutputLabel(t *testing.T) {
+	// F14 (2026-12-12): the timeout context must distinguish "no remote
+	// byte" from "partial output then silence" without touching the
+	// transport. No retry behaviour changes: stage/message/cause stay.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, eerr := runEnvelope(ctx,
+		envelopeRunner("", "", context.Canceled, nil, nil),
+		"update", "Set-Thing", "", nil)
+	if eerr == nil || eerr.Stage != EnvelopeStageTimeout {
+		t.Fatalf("expected a timeout error, got %+v", eerr)
+	}
+	if eerr.Context["remote_output"] != "none" {
+		t.Errorf("remote_output = %q, want %q", eerr.Context["remote_output"], "none")
+	}
+	if eerr.Context["stdout_bytes"] != "0" || eerr.Context["stderr_bytes"] != "0" {
+		t.Errorf("byte counts = %q/%q, want 0/0", eerr.Context["stdout_bytes"], eerr.Context["stderr_bytes"])
+	}
+
+	_, eerr = runEnvelope(ctx,
+		envelopeRunner("detach-clear:get-done\r\n", "warn", context.Canceled, nil, nil),
+		"update", "Set-Thing", "", nil)
+	if eerr == nil || eerr.Stage != EnvelopeStageTimeout {
+		t.Fatalf("expected a timeout error, got %+v", eerr)
+	}
+	if eerr.Context["remote_output"] != "partial" {
+		t.Errorf("remote_output = %q, want %q", eerr.Context["remote_output"], "partial")
+	}
+	if eerr.Context["stdout_bytes"] == "0" || eerr.Context["stdout_bytes"] == "" {
+		t.Errorf("stdout_bytes = %q, want the surviving byte count", eerr.Context["stdout_bytes"])
+	}
+	if !strings.Contains(eerr.Message, "timed out or was cancelled") {
+		t.Errorf("Message = %q, want the unchanged timeout message", eerr.Message)
+	}
+}
+
 func TestRunEnvelopeTransportError(t *testing.T) {
 	transportErr := errors.New("ssh dial failed")
 	resp, eerr := runEnvelope(context.Background(),

@@ -437,6 +437,12 @@ func mapIISBindingKind(kind, _ string) IISBindingErrorKind {
 // runEnvelope helper. Transport and parsing failures become
 // IISBindingErrorUnknown; timeouts keep their operation-scoped message.
 func (b *IISBindingClient) runBindingEnvelope(ctx context.Context, op, site, script string) (*psResponse, error) {
+	// F14 (2026-12-12): timeout errors already carry the WHERE via the
+	// shared runEnvelope context (remote_output none/partial plus
+	// stdout_bytes/stderr_bytes and excerpts), which flows into the typed
+	// error below — no transport change needed. The next F14 occurrence
+	// therefore distinguishes "no remote byte" (transport/pre-output stall)
+	// from "partial output then silence" (script stalled mid-run).
 	baseContext := map[string]string{"site_name": site, "host": b.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
@@ -544,24 +550,56 @@ func isBindingWriteFlake(ae *IISBindingError) bool {
 // keeps surfacing as unknown via Read. The backoff sleep honours ctx
 // cancellation so a timed-out operation never sleeps past its deadline.
 //
-// On the create path only, the transient scan-enumeration Value-range flake
-// (F13: Get-WebBinding throwing "Value does not fall within the expected
-// range" while concurrent backtick siblings are mid-write) is also retried
-// under the same unknown-kind guard. Update/Delete keep failing fast on the
-// same text: there it marks the deterministic cmdlet-match failure
-// (F06/F11/F12) that the XML fallback already handles script-side, and a
-// Go-side retry would only replay Remove/re-add mutations.
-//
-// Create is not idempotent across retries: a first attempt may pass
-// New-WebBinding and then fail on the read-back with the flake, so the
-// retry hits the $mine guard and returns already_exists instead of the
-// flake. When op is "create" and already_exists follows an observed flake,
-// the original flake error is returned instead of the misleading
-// already_exists.
+// Serialisation (F16): holds the host's global IIS write mutex for the
+// whole operation (retries included), so parallel binding and site writers
+// cannot race on applicationHost.config/ServerManager (already_exists
+// TOCTOU, NullReference, disposed ServerManager share that one root
+// cause). The delete path additionally holds the per-site mutex (F10)
+// INSIDE this runner, acquired strictly AFTER the global (global, then
+// per-site, never the reverse — see iis_common.go). Reads never take these
+// locks. This runner is the only place that acquires both, and no write
+// path calls another write path while holding a lock (each
+// Create/Update/Delete calls this runner once; the runner calls only the
+// lock-free runBindingEnvelope), so the order is cycle-free. The
+// pre-write ManagementPath probe (ensureIISBindingPortSafe) runs before
+// this runner, outside the critical section.
 func (b *IISBindingClient) runBindingWrite(
 	ctx context.Context, op, site, script string,
 ) (*psResponse, error) {
+	host := ""
+	if b != nil && b.c != nil {
+		host = b.c.cfg.Host
+	}
+	unlockGlobal, lockErr := iisLockGlobalWrite(ctx, host)
+	if lockErr != nil {
+		return nil, NewIISBindingError(IISBindingErrorUnknown,
+			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock", op),
+			lockErr, map[string]string{"site_name": site, "host": host})
+	}
+	defer unlockGlobal()
+	if op == "delete" {
+		unlockSite, siteErr := iisBindingLockSite(ctx, site)
+		if siteErr != nil {
+			return nil, siteErr
+		}
+		defer unlockSite()
+	}
 	var flakeErr *IISBindingError
+
+	// On the create path only, the transient scan-enumeration Value-range flake
+	// (F13: Get-WebBinding throwing "Value does not fall within the expected
+	// range" while concurrent backtick siblings are mid-write) is also retried
+	// under the same unknown-kind guard. Update/Delete keep failing fast on the
+	// same text: there it marks the deterministic cmdlet-match failure
+	// (F06/F11/F12) that the XML fallback already handles script-side, and a
+	// Go-side retry would only replay Remove/re-add mutations.
+	//
+	// Create is not idempotent across retries: a first attempt may pass
+	// New-WebBinding and then fail on the read-back with the flake, so the
+	// retry hits the $mine guard and returns already_exists instead of the
+	// flake. When op is "create" and already_exists follows an observed flake,
+	// the original flake error is returned instead of the misleading
+	// already_exists.
 	for attempt := 1; ; attempt++ {
 		resp, err := b.runBindingEnvelope(ctx, op, site, script)
 		if err == nil {
@@ -1246,33 +1284,98 @@ try {
   # SNI entries only match on hostname when the property is present, and an
   # unproven clear throws loud into the restore path rather than reporting
   # a detached '' that re-inherits (B2).
-  # F17 isolation note (no code change): the first detach on a plain host
-  # stalled once ~191s to the update timeout with zero provider output and
-  # provably no server-side effect, then converged on retry in 2s (cycle-7
-  # 32, phase timings 11s/191s/2s/8s/8s; same silent-detach shape in
-  # cycle-6 08). Unchanged host state proves a pre-mutation stall: not the
-  # Remove/re-add, not the read-back, and no Save runs on this plain path.
-  # Remaining candidates are the Get-WebBinding enumeration just below and
-  # the best-effort $certTarget.RemoveSslCertificate() call itself, whose
-  # catch{} also swallows any hang signal — indistinguishable from these
-  # timings without in-script progress markers. Deliberately no timeout
-  # wrapper or retry here: PS 5.1 has no timeout on MWA method calls and a
-  # job-based bound would change detach semantics on the normal path.
-  # Revisit only with a second isolated reproduction (32-step3 alone).
-  # F17 why no progress marker (no code change): on a hang the transport
-  # never returns an envelope — runEnvelope classifies the ctx timeout
-  # without inspecting stdout, so in-band markers streamed before the stall
-  # are discarded on exactly the path that needs them. Other streams are
-  # not part of the envelope channel, and a bound would change semantics
-  # (refused). The hang therefore stays black-box until host-side
-  # instrumentation (transcript or ETW around the two calls below) exists.
+  # F17 bounded detach-clear (2026-12-12, 4th live reproduction run
+  # 2612120235 01-DETACH#1: detach-null in place on a plain host hung 190s
+  # to the 3m update deadline with zero provider output and provably no
+  # server-side effect, then converged on retry in ~7s; 3 prior occurrences
+  # at 189-191s, cycles 4/6/7). Hang point: the Get-WebBinding enumeration
+  # or the best-effort RemoveSslCertificate() call, whose catch{} can never
+  # report a hang. Both now run inside a bounded background job (Start-Job
+  # + Wait-Job -Timeout): a hang surfaces as a loud unknown Emit-Err naming
+  # the stalled phase (detach-clear-get vs detach-clear-remove, from the
+  # in-job progress marker received before the timeout) instead of a silent
+  # 3m/10m stall. Bound 60s: a legitimate detach converges in 7-13s live,
+  # so 60s is wide headroom while staying far below the update deadlines
+  # (3m/10m). ERRORS keep the exact previous best-effort semantics (hostile
+  # get error takes the B2 direct SslBindings removal below, every other
+  # error is swallowed, the update never fails here); only the HANG is
+  # bounded. NO retry after a timeout: the outcome is unknown (the stopped
+  # job may still have mutated the host), so the update fails loud and the
+  # operator retries — retry-after-timeout with unknown outcome stays
+  # forbidden (F14 rule). RemoveSslCertificate() idempotence is unproven
+  # live, hence no in-script replay either.
   $updatePhase = 'detach'
   if ($Protocol -eq 'https' -and $Thumb -eq '' -and $OldThumb -ne '') {
     try {
-      $certTarget = @(Get-WebBinding -Name $escSite -ErrorAction Stop) | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI } | Select-Object -First 1
-      if ($certTarget) { try { $certTarget.RemoveSslCertificate() } catch {} }
+      # Self-contained job body: jobs do not inherit the parent functions,
+      # so the lookup re-implements the parsed-tuple match on scalar args
+      # only (right-split parse like Get-BindingParts, brackets stripped).
+      $detachJobBody = {
+        param($djName, $djProtocol, $djIP, $djPort, $djHost)
+        Import-Module WebAdministration -ErrorAction Stop
+        $djTarget = $null
+        foreach ($djB in @(Get-WebBinding -Name $djName -ErrorAction Stop)) {
+          if ([string]$djB.protocol -ne $djProtocol) { continue }
+          $djBI = [string]$djB.bindingInformation
+          $djH = $djBI.LastIndexOf(':')
+          if ($djH -lt 0) { continue }
+          $djHostGot = $djBI.Substring($djH + 1)
+          $djHead = $djBI.Substring(0, $djH)
+          $djP = $djHead.LastIndexOf(':')
+          if ($djP -lt 0) { continue }
+          $djIPGot = $djHead.Substring(0, $djP)
+          if ($djIPGot.StartsWith('[')) {
+            $djEnd = $djIPGot.IndexOf(']')
+            if ($djEnd -gt 0) { $djIPGot = $djIPGot.Substring(1, $djEnd - 1) }
+          }
+          $djPortGot = 0
+          if (-not [int]::TryParse($djHead.Substring($djP + 1), [ref]$djPortGot)) { continue }
+          if ([string]$djIPGot -ne $djIP) { continue }
+          if ([int]$djPortGot -ne [int]$djPort) { continue }
+          if ([string]$djHostGot -ne $djHost) { continue }
+          $djTarget = $djB
+          break
+        }
+        if ($djTarget) {
+          Write-Output 'detach-clear:get-done'
+          $djTarget.RemoveSslCertificate()
+          Write-Output 'detach-clear:remove-done'
+        } else {
+          Write-Output 'detach-clear:target-absent'
+        }
+      }
+      $detachErr = ''
+      $detachRemovePhase = $false
+      $detachPlumbed = $false
+      $detachJob = Start-Job -ScriptBlock $detachJobBody -ArgumentList $escSite, $Protocol, $WantedIP, $Port, $WantedHost
+      $detachPlumbed = $true
+      $detachWaited = Wait-Job $detachJob -Timeout 60
+      $detachJobOut = ''
+      try { $detachJobOut = ((Receive-Job $detachJob -ErrorAction SilentlyContinue) | Out-String) } catch {}
+      $detachJobFailed = ($detachJob.State -eq 'Failed')
+      if ($detachJobFailed) {
+        try { $detachErr = [string]$detachJob.ChildJobs[0].JobStateInfo.Reason.Message } catch {}
+        $detachRemovePhase = ($detachJobOut -match 'detach-clear:get-done')
+      }
+      if (-not $detachWaited) {
+        try { Stop-Job $detachJob -ErrorAction SilentlyContinue } catch {}
+        try { Remove-Job $detachJob -Force -ErrorAction SilentlyContinue } catch {}
+        $detachHungPhase = 'detach-clear-get'
+        if ($detachJobOut -match 'detach-clear:get-done') { $detachHungPhase = 'detach-clear-remove' }
+        $updatePhase = $detachHungPhase
+        Emit-Err 'unknown' ('the IIS binding detach-clear step hung with no progress for 60s in phase ''' + $detachHungPhase + ''' (the Get-WebBinding enumeration or RemoveSslCertificate call stalled; a legitimate detach converges in seconds). The certificate state is unknown: retry the operation before assuming the binding is detached.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = ('update-' + $detachHungPhase) }
+        return
+      }
+      try { Remove-Job $detachJob -Force -ErrorAction SilentlyContinue } catch {}
     } catch {
+      # Only reachable when the job plumbing itself throws (Start-Job /
+      # Wait-Job): brand-new failure mode, fail loud into the update catch
+      # below instead of silently skipping the detach.
+      if (-not $detachPlumbed) { throw }
       $detachErr = [string]$_.Exception.Message
+      $detachRemovePhase = $false
+    }
+    if (($detachErr -ne '') -and (-not $detachRemovePhase)) {
       if ($detachErr -match 'Value does not fall within the expected range|Input string was not in a correct format') {
         $hostilePath = $true
         $detachSni = (([int]$OldFlags -band 1) -ne 0) -or (([int]$SslFlags -band 1) -ne 0)
@@ -1610,13 +1713,15 @@ try {
 // the host header, or '$()'/'${}' sequences that surface raw .NET format
 // errors — all cases where the cmdlet cannot match the header internally),
 // the binding element is removed from applicationHost.config directly
-// instead (lock-tolerant Save). Same-site deletes are serialised Go-side
-// (F10: per-site mutex, ctx-aware) so concurrent writers cannot lost-update
-// each other into a silent orphan; the script-side verify-after-delete
-// stays as the point-in-time check inside the critical section. A
-// successful removal is verified by re-resolving the binding with bounded
-// retries: a concurrent-writer lost update that kept the binding fails loud
-// instead of orphaning silently.
+// instead (lock-tolerant Save). Serialisation (F16): runBindingWrite holds
+// the host's global IIS write mutex for the whole delete, then the per-site
+// mutex (F10) inside the runner — global, then per-site, never the reverse
+// — so concurrent writers cannot lost-update each other into a silent
+// orphan (F10) nor race across sites/host config (F16); the script-side
+// verify-after-delete stays as the point-in-time check inside the critical
+// section. A successful removal is verified by re-resolving the binding
+// with bounded retries: a concurrent-writer lost update that kept the
+// binding fails loud instead of orphaning silently.
 func (b *IISBindingClient) Delete(ctx context.Context, site, protocol, bindingInformation string) error {
 	if err := ValidateIISSiteName(site); err != nil {
 		return NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
@@ -1629,18 +1734,6 @@ func (b *IISBindingClient) Delete(ctx context.Context, site, protocol, bindingIn
 	if err != nil {
 		return NewIISBindingError(IISBindingErrorUnknown, err.Error(), nil, map[string]string{"site_name": site})
 	}
-	// F10: serialise same-site deletes. Parallel destroys on one site raced
-	// read-modify-write on applicationHost.config: a sibling Save after our
-	// verify re-created our binding (lost update, state said destroyed).
-	// The mutex is per normalised site name, held for the whole script, and
-	// acquired with ctx-aware bounded waiting (never blocks past deadline).
-	// This also shrinks the F08 file-lock window; residual races keep the
-	// lock-tolerant Save retries script-side.
-	unlock, lockErr := iisBindingLockSite(ctx, site)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer unlock()
 	canonBI := BuildIISBindingInformation(ip, port, host)
 	script := fmt.Sprintf(`
 $Name = %s

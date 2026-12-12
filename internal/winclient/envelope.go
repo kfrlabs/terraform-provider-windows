@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -130,12 +131,27 @@ func runEnvelope(
 			if ctxErr != nil {
 				cause = ctxErr
 			}
+			// F14 (2026-12-12): a timeout says WHERE the op stalled via the
+			// remote_output key (remoteOutputLabel): "none" means no remote
+			// byte survived (transport hang or pre-output script stall),
+			// "partial" means bytes arrived then silence (script started,
+			// stalled mid-run). Diagnostic-only: stage, message and the
+			// no-retry-after-timeout rule are untouched. Caveat: the
+			// one-shot transport reports no output when its post-cancel
+			// grace expires (see oneShotCancelGrace), so "none" there also
+			// covers output lost to the grace expiry.
 			return nil, &EnvelopeError{
 				Stage:     EnvelopeStageTimeout,
 				Operation: op,
 				Message:   fmt.Sprintf("operation %q timed out or was cancelled", op),
-				Context:   envelopeContext(baseContext, op, nil),
-				Cause:     cause,
+				Context: envelopeContext(baseContext, op, map[string]string{
+					"stdout_bytes":  strconv.Itoa(len(stdout)),
+					"stderr_bytes":  strconv.Itoa(len(stderr)),
+					"remote_output": remoteOutputLabel(stdout, stderr),
+					"stdout":        truncate(stdout, 2048),
+					"stderr":        truncate(stderr, 2048),
+				}),
+				Cause: cause,
 			}
 		}
 		// A valid envelope on stdout wins over the transport error: some
@@ -253,6 +269,17 @@ func extractLastJSONLine(stdout string) string {
 		}
 	}
 	return ""
+}
+
+// remoteOutputLabel classifies how much remote output survived before a
+// timeout (F14, 2026-12-12): "none" means the transport returned no byte at
+// all, "partial" means bytes arrived and then silence. See the timeout
+// branch of runEnvelope for the semantics and the one-shot grace caveat.
+func remoteOutputLabel(stdout, stderr string) string {
+	if len(stdout) == 0 && len(stderr) == 0 {
+		return "none"
+	}
+	return "partial"
 }
 
 // envelopeLineTrim normalises one stdout line before the envelope prefix
