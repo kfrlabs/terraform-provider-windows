@@ -29,6 +29,16 @@ func stubIISHeartbeatProbe(phase, ts string) func() {
 // Sanitisation (site name is user input: strict [A-Za-z0-9_-])
 // ---------------------------------------------------------------------------
 
+// isHeartbeatTokenRune reports whether r is in the strict [A-Za-z0-9_-]
+// heartbeat token alphabet.
+func isHeartbeatTokenRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return r == '-' || r == '_'
+}
+
 func TestSanitizeIISHeartbeatToken_Hostile(t *testing.T) {
 	for _, in := range []string{
 		`..\..\foo`,          // path traversal
@@ -44,7 +54,7 @@ func TestSanitizeIISHeartbeatToken_Hostile(t *testing.T) {
 	} {
 		got := sanitizeIISHeartbeatToken(in, 32)
 		for _, r := range got {
-			if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '-' && r != '_' {
+			if !isHeartbeatTokenRune(r) {
 				t.Errorf("sanitize(%q) = %q: rune %q outside [A-Za-z0-9_-]", in, got, r)
 			}
 		}
