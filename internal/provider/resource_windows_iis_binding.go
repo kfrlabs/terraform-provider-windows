@@ -168,12 +168,12 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 
 			"protocol": schema.StringAttribute{
 				Required:    true,
-				Description: "Binding protocol. One of `http`, `https`. Immutable after creation (ForceNew).",
+				Description: "Binding protocol. One of `http`, `https` (case-insensitive, canonical lower-case). Immutable after creation (ForceNew).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators: []validator.String{
-					stringvalidator.OneOf("http", "https"),
+					iisBindingProtocolValidator{},
 				},
 			},
 
@@ -233,9 +233,9 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString("My"),
-				Description: "LocalMachine store holding the certificate. One of `My`, `WebHosting`. Only meaningful alongside `certificate_thumbprint`. Updated in place. Defaults to `My`.",
+				Description: "LocalMachine store holding the certificate. One of `My`, `WebHosting` (case-insensitive, canonical exact spelling). Only meaningful alongside `certificate_thumbprint`. Updated in place. Defaults to `My`.",
 				Validators: []validator.String{
-					stringvalidator.OneOf("My", "WebHosting"),
+					iisBindingStoreNameValidator{},
 				},
 			},
 
@@ -257,6 +257,51 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 // ---------------------------------------------------------------------------
 // Validators
 // ---------------------------------------------------------------------------
+
+// iisBindingProtocolValidator accepts http/https case-insensitively at
+// plan time, mirroring winclient.CanonicalizeIISBindingProtocol (lower-case
+// canonical form). The strict stringvalidator.OneOf it replaces rejected
+// e.g. "HTTP" before canonicalisation ran (F19).
+type iisBindingProtocolValidator struct{}
+
+func (v iisBindingProtocolValidator) Description(_ context.Context) string {
+	return "Binding protocol must be http or https (case-insensitive)."
+}
+
+func (v iisBindingProtocolValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v iisBindingProtocolValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if _, err := winclient.CanonicalizeIISBindingProtocol(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid protocol", err.Error())
+	}
+}
+
+// iisBindingStoreNameValidator accepts My/WebHosting case-insensitively at
+// plan time, mirroring winclient.CanonicalizeIISBindingStoreName (exact
+// canonical spelling). Same F19 inconsistency as protocol.
+type iisBindingStoreNameValidator struct{}
+
+func (v iisBindingStoreNameValidator) Description(_ context.Context) string {
+	return "Certificate store name must be My or WebHosting (case-insensitive)."
+}
+
+func (v iisBindingStoreNameValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v iisBindingStoreNameValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if _, err := winclient.CanonicalizeIISBindingStoreName(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid certificate store name", err.Error())
+	}
+}
 
 // iisBindingIPAddressValidator accepts "*" or a parseable IP address
 // without a zone ID at plan time (canonicalisation happens in the CRUD
@@ -586,9 +631,25 @@ func iisBindingEffectiveThumbprint(v types.String) string {
 	return strings.TrimSpace(v.ValueString())
 }
 
+// iisBindingEffectiveStoreName resolves a store value to its canonical
+// spelling for comparison (case-insensitive via
+// winclient.CanonicalizeIISBindingStoreName); unparseable values fall back
+// to the trimmed raw spelling so invalid input never compares equal.
+func iisBindingEffectiveStoreName(v types.String) string {
+	if v.IsNull() || v.IsUnknown() {
+		return ""
+	}
+	if canon, err := winclient.CanonicalizeIISBindingStoreName(v.ValueString()); err == nil {
+		return canon
+	}
+	return strings.TrimSpace(v.ValueString())
+}
+
 // iisBindingInPlaceChanged reports whether any in-place attribute
 // (require_sni, certificate_thumbprint, certificate_store_name) differs
-// between plan and prior state.
+// between plan and prior state. The store compares canonically
+// (case-insensitive): "webhosting" vs "WebHosting" is the same store, so
+// it must not trigger an Update loop (F19).
 func iisBindingInPlaceChanged(plan, prior windowsIISBindingModel) bool {
 	if !plan.RequireSNI.Equal(prior.RequireSNI) {
 		return true
@@ -601,7 +662,7 @@ func iisBindingInPlaceChanged(plan, prior windowsIISBindingModel) bool {
 	// The store only matters while a certificate is bound: an empty
 	// effective thumbprint on both sides means "no certificate", and a
 	// store-only drift then carries no host meaning.
-	if planThumb != "" && !plan.CertificateStoreName.Equal(prior.CertificateStoreName) {
+	if planThumb != "" && iisBindingEffectiveStoreName(plan.CertificateStoreName) != iisBindingEffectiveStoreName(prior.CertificateStoreName) {
 		return true
 	}
 	return false
@@ -790,6 +851,38 @@ func iisBindingProjectThumbprint(plan types.String, observed string) types.Strin
 	return plan
 }
 
+// iisBindingPreserveProtocolSpelling keeps the configured protocol spelling
+// in state while it canonicalises to the observed protocol (lower-case),
+// and surfaces the observed canonical protocol otherwise. Without this,
+// a config of "HTTPS" would perpetually diff against the canonical "https"
+// state despite RequiresReplace (F19).
+func iisBindingPreserveProtocolSpelling(plan types.String, observed string) types.String {
+	if plan.IsNull() || plan.IsUnknown() {
+		return types.StringValue(observed)
+	}
+	if planCanon, planErr := winclient.CanonicalizeIISBindingProtocol(plan.ValueString()); planErr == nil {
+		if obsCanon, obsErr := winclient.CanonicalizeIISBindingProtocol(observed); obsErr == nil && planCanon == obsCanon {
+			return plan
+		}
+	}
+	return types.StringValue(observed)
+}
+
+// iisBindingPreserveStoreSpelling keeps the configured store spelling in
+// state while it canonicalises to the observed store (exact "My" /
+// "WebHosting" spelling), and surfaces the observed store otherwise.
+func iisBindingPreserveStoreSpelling(plan types.String, observed string) types.String {
+	if plan.IsNull() || plan.IsUnknown() {
+		return types.StringValue(observed)
+	}
+	if planCanon, planErr := winclient.CanonicalizeIISBindingStoreName(plan.ValueString()); planErr == nil {
+		if obsCanon, obsErr := winclient.CanonicalizeIISBindingStoreName(observed); obsErr == nil && planCanon == obsCanon {
+			return plan
+		}
+	}
+	return types.StringValue(observed)
+}
+
 // iisBindingStateToModel projects an observed IISBindingState into a
 // Terraform model. The ForceNew identity attributes keep the planned
 // spelling (a known configured value can never be rewritten at plan time:
@@ -813,7 +906,7 @@ func iisBindingStateToModel(plan windowsIISBindingModel, s *winclient.IISBinding
 	m := windowsIISBindingModel{
 		ID:                 types.StringValue(winclient.IISBindingID(s.SiteName, s.Protocol, s.BindingInformation)),
 		SiteName:           plan.SiteName,
-		Protocol:           types.StringValue(s.Protocol),
+		Protocol:           iisBindingPreserveProtocolSpelling(plan.Protocol, s.Protocol),
 		IPAddress:          iisBindingPreserveIPSpelling(plan.IPAddress, s.IPAddress),
 		Port:               types.Int64Value(s.Port),
 		HostHeader:         iisBindingPreserveHostSpelling(plan.HostHeader, s.HostHeader),
@@ -834,9 +927,9 @@ func iisBindingStateToModel(plan windowsIISBindingModel, s *winclient.IISBinding
 			m.CertificateStoreName = types.StringValue(winclient.IISBindingStoreMy)
 		}
 	} else if strings.TrimSpace(s.CertificateStoreName) == "" {
-		m.CertificateStoreName = types.StringValue(winclient.IISBindingStoreMy)
+		m.CertificateStoreName = iisBindingPreserveStoreSpelling(plan.CertificateStoreName, winclient.IISBindingStoreMy)
 	} else {
-		m.CertificateStoreName = types.StringValue(strings.TrimSpace(s.CertificateStoreName))
+		m.CertificateStoreName = iisBindingPreserveStoreSpelling(plan.CertificateStoreName, strings.TrimSpace(s.CertificateStoreName))
 	}
 	return m
 }
