@@ -17,7 +17,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -86,6 +89,172 @@ func (e *EnvelopeError) Error() string {
 // Unwrap returns the underlying cause.
 func (e *EnvelopeError) Unwrap() error { return e.Cause }
 
+// timingProbe carries transport-level timing from the SSH transports to
+// runEnvelope across a cancelled context, so a timeout can say WHERE the op
+// stalled without changing stage/message or the no-retry-after-timeout rule.
+//
+// F14 (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5) : the previous
+// remote_output none/partial diagnostic could not distinguish a
+// pre-execution stall from a mid-script hang on its own. The probe closes
+// that gap with two fail-loud Context keys on EnvelopeStageTimeout only:
+//   - time_to_first_byte_ms : ms between "request bytes accepted by the
+//     transport" and "first remote byte observed at the byte-read level",
+//     or a lower-bound/elapsed form when no byte ever arrived (one-shot),
+//     or "unknown (repl-discard)" when the REPL discarded its output on
+//     cancel (see below).
+//   - bytes_before_stall : transport-observed remote bytes (stdout+stderr)
+//     before the timeout; 0 when none arrived. The per-stream surviving
+//     split stays in stdout_bytes/stderr_bytes.
+//
+// Reading guide for the next F14 hang (unchanged stage/message, Context
+// additions only) :
+//   - TTFB ~= timeout with 203 idle and bytes_before_stall == 0 => stall
+//     pre-execution (transport/session : REPL session.go vs one-shot),
+//     the script likely never started.
+//   - small TTFB with bytes_before_stall > 0 then silence => the script
+//     started and hung mid-run (Save loop, IIS writer contention).
+//
+// Honest REPL limit (reviewer reserve, cycle 4) : on cancel the persistent
+// session REPL closes the session and returns "", "" -- the in-flight
+// readReplResponse lines are abandoned, so a first byte that arrived only
+// as a partial line (no '\n') is never observed at the line level. In that
+// case the probe has a write time but no first byte and runEnvelope reports
+// "unknown (repl-discard)" instead of inventing an elapsed value that would
+// always read ~= timeout on this path. The one-shot transport keeps its own
+// buffers past the cancel grace, so it can honestly report the elapsed
+// wait without a byte as a numeric lower bound.
+type timingProbe struct {
+	mu            sync.Mutex
+	transport     string // "oneshot" or "repl"
+	writeTime     time.Time
+	hasWrite      bool
+	firstTime     time.Time
+	hasFirst      bool
+	bytesObserved int
+}
+
+// timingProbeKey is the context key carrying the *timingProbe that
+// runEnvelope creates and the transports fill in.
+type timingProbeKey struct{}
+
+// withTimingProbe returns a derived context carrying a fresh probe. The
+// caller (runEnvelope) keeps the probe pointer so timing survives even when
+// the transport discards its stdout/stderr on cancel.
+func withTimingProbe(ctx context.Context) (context.Context, *timingProbe) {
+	p := &timingProbe{}
+	return context.WithValue(ctx, timingProbeKey{}, p), p
+}
+
+// probeFromContext returns the probe carried by ctx, or nil when the caller
+// did not go through runEnvelope (direct transport use, older fakes).
+func probeFromContext(ctx context.Context) *timingProbe {
+	if ctx == nil {
+		return nil
+	}
+	p, _ := ctx.Value(timingProbeKey{}).(*timingProbe)
+	return p
+}
+
+// markTransport records which transport owns this call. Nil-safe.
+func (p *timingProbe) markTransport(t string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.transport == "" {
+		p.transport = t
+	}
+}
+
+// markRequestWritten records the "request written" transition and its
+// transport. Nil-safe; first write wins so retries never move it.
+func (p *timingProbe) markRequestWritten(t string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.transport == "" {
+		p.transport = t
+	}
+	if !p.hasWrite {
+		p.writeTime = time.Now()
+		p.hasWrite = true
+	}
+}
+
+// markBytes records n observed remote bytes; the first call also stamps the
+// first-byte transition. Nil-safe. Both stdout and stderr count: any remote
+// byte proves the script (or at least the remote) started.
+func (p *timingProbe) markBytes(n int) {
+	if p == nil || n <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bytesObserved += n
+	if !p.hasFirst {
+		p.firstTime = time.Now()
+		p.hasFirst = true
+	}
+}
+
+// timeToFirstByteMs renders the TTFB Context value for a timeout observed at
+// now. Exact first-minus-write when both transitions were stamped; the
+// one-shot elapsed wait without a byte as a numeric lower bound (its buffers
+// survive the cancel grace, so the wait is real); "unknown (repl-discard)"
+// for the REPL when no first byte was line-observed (output abandoned on
+// Close -- never invent ~= timeout there); "unknown (no-write)" when the
+// request was never stamped as written.
+func (p *timingProbe) timeToFirstByteMs(now time.Time) string {
+	if p == nil {
+		return "unknown (no-probe)"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hasWrite && p.hasFirst {
+		ms := p.firstTime.Sub(p.writeTime).Milliseconds()
+		if ms < 0 {
+			ms = 0
+		}
+		return strconv.FormatInt(ms, 10)
+	}
+	if p.hasWrite && p.transport == "oneshot" {
+		ms := now.Sub(p.writeTime).Milliseconds()
+		if ms < 0 {
+			ms = 0
+		}
+		return strconv.FormatInt(ms, 10)
+	}
+	if p.transport == "repl" {
+		return "unknown (repl-discard)"
+	}
+	if p.hasWrite {
+		ms := now.Sub(p.writeTime).Milliseconds()
+		if ms < 0 {
+			ms = 0
+		}
+		return strconv.FormatInt(ms, 10)
+	}
+	return "unknown (no-write)"
+}
+
+// bytesBeforeStall renders the bytes_before_stall Context value: the
+// transport-observed byte count when the probe owns the call, otherwise the
+// surviving stdout length so runners that predate the probe stay sensible.
+func (p *timingProbe) bytesBeforeStall(fallback int) string {
+	if p == nil {
+		return strconv.Itoa(fallback)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.transport == "" && !p.hasWrite && !p.hasFirst {
+		return strconv.Itoa(fallback)
+	}
+	return strconv.Itoa(p.bytesObserved)
+}
+
 // EnvelopeRunner executes one PowerShell script and returns its stdout,
 // stderr and transport error. Clients pass a closure around their
 // test-substitutable runner (e.g. runDirectoryPowerShell) so the helper does
@@ -116,7 +285,8 @@ func runEnvelope(
 		}
 	}
 
-	stdout, stderr, err := run(ctx, script, stdin)
+	probeCtx, probe := withTimingProbe(ctx)
+	stdout, stderr, err := run(probeCtx, script, stdin)
 	if err != nil {
 		// Timeout classification consults the caller's context AND the
 		// returned error. A transport that reports cancellation or expiry
@@ -130,12 +300,40 @@ func runEnvelope(
 			if ctxErr != nil {
 				cause = ctxErr
 			}
+			// F14 (2026-12-12): a timeout says WHERE the op stalled via the
+			// remote_output key (remoteOutputLabel): "none" means no remote
+			// byte survived (transport hang or pre-output script stall),
+			// "partial" means bytes arrived then silence (script started,
+			// stalled mid-run). Diagnostic-only: stage, message and the
+			// no-retry-after-timeout rule are untouched. Caveat: the
+			// one-shot transport reports no output when its post-cancel
+			// grace expires (see oneShotCancelGrace), so "none" there also
+			// covers output lost to the grace expiry.
+			//
+			// F14 (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5) :
+			// time_to_first_byte_ms + bytes_before_stall come from the
+			// transport-level timingProbe (byte-read level on both
+			// transports, surviving the cancel discard). TTFB ~= timeout
+			// with 203 idle and bytes 0 => stall pre-execution
+			// (transport/session); small TTFB with bytes > 0 then silence
+			// => hang mid-script. The REPL reports "unknown (repl-discard)"
+			// when its line-observed output was abandoned on Close instead
+			// of an invented elapsed value.
+			timeoutNow := time.Now()
 			return nil, &EnvelopeError{
 				Stage:     EnvelopeStageTimeout,
 				Operation: op,
 				Message:   fmt.Sprintf("operation %q timed out or was cancelled", op),
-				Context:   envelopeContext(baseContext, op, nil),
-				Cause:     cause,
+				Context: envelopeContext(baseContext, op, map[string]string{
+					"stdout_bytes":          strconv.Itoa(len(stdout)),
+					"stderr_bytes":          strconv.Itoa(len(stderr)),
+					"remote_output":         remoteOutputLabel(stdout, stderr),
+					"time_to_first_byte_ms": probe.timeToFirstByteMs(timeoutNow),
+					"bytes_before_stall":    probe.bytesBeforeStall(len(stdout)),
+					"stdout":                truncate(stdout, 2048),
+					"stderr":                truncate(stderr, 2048),
+				}),
+				Cause: cause,
 			}
 		}
 		// A valid envelope on stdout wins over the transport error: some
@@ -253,6 +451,17 @@ func extractLastJSONLine(stdout string) string {
 		}
 	}
 	return ""
+}
+
+// remoteOutputLabel classifies how much remote output survived before a
+// timeout (F14, 2026-12-12): "none" means the transport returned no byte at
+// all, "partial" means bytes arrived and then silence. See the timeout
+// branch of runEnvelope for the semantics and the one-shot grace caveat.
+func remoteOutputLabel(stdout, stderr string) string {
+	if len(stdout) == 0 && len(stderr) == 0 {
+		return "none"
+	}
+	return "partial"
 }
 
 // envelopeLineTrim normalises one stdout line before the envelope prefix

@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -224,6 +225,69 @@ func IISConcurrentWriteNullReference(msg string) bool {
 
 // iisWriteMaxAttempts bounds the retry loop for IIS writes.
 const iisWriteMaxAttempts = 3
+
+// iisGlobalWriteLocks serialises ALL IIS mutating calls process-wide (F16):
+// site create/update/delete (runSiteWrite) and binding create/update/delete
+// (runBindingWrite) each hold the host's mutex for the whole operation,
+// including Go-side retries. Concurrent WebAdministration writers race on
+// the single applicationHost.config (plus the shared ServerManager object:
+// NullReference on parallel creates of DISTINCT sites, already_exists
+// TOCTOU when two creates pass the $found guard together, disposed
+// ServerManager on parallel deletes), so per-site serialisation alone
+// cannot fix cross-site races — only a global writer lock can.
+//
+// Keying: one mutex per normalised target host (lower-cased, trimmed;
+// port excluded: same host + different sshd port still share the one
+// applicationHost.config). In production the provider builds one shared
+// *Client per process so the map collapses to a single entry (equivalent
+// to a global unique mutex); host keying only avoids head-of-line blocking
+// across hosts in multi-client processes (tests, multi-provider binaries)
+// where the configs are independent. An empty host collapses to one bucket
+// (safe over-serialisation, never under-serialisation).
+//
+// Lock ordering (deadlock rule, F16): GLOBAL first, PER-SITE second, never
+// the reverse. runBindingWrite is the ONLY place that acquires both (delete
+// path: global, then iisBindingLockSite). Site writes take only the global.
+// Coexists with the F08/F10 per-site mutex (same-site deletes still
+// serialise per-site; script-side verify-after-delete and XML Save retries
+// unchanged). No write path calls another write path while holding a lock
+// (each Create/Update/Delete calls its runner once; runners call only the
+// lock-free runSiteEnvelope/runBindingEnvelope), so the order is a strict
+// partial order with no cycle.
+var iisGlobalWriteLocks sync.Map // normalised host -> *sync.Mutex
+
+// iisGlobalWriteMutex returns the canonical global write mutex for host
+// (case-insensitive: DNS names compare case-insensitively; IPs are
+// unaffected by lower-casing).
+func iisGlobalWriteMutex(host string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(host))
+	m := &sync.Mutex{}
+	actual, _ := iisGlobalWriteLocks.LoadOrStore(key, m)
+	if mu, ok := actual.(*sync.Mutex); ok {
+		return mu
+	}
+	return m
+}
+
+// iisLockGlobalWrite acquires the host's global IIS write mutex with
+// bounded, ctx-aware waiting: TryLock polling so a cancelled Terraform
+// operation never blocks past its deadline (mirror of iisBindingLockSite,
+// same 20 ms poll). The caller must call the returned unlock func (defer
+// unlock()). On ctx expiry returns ctx.Err() so the caller can wrap it in
+// its typed error kind.
+func iisLockGlobalWrite(ctx context.Context, host string) (func(), error) {
+	mu := iisGlobalWriteMutex(host)
+	for {
+		if mu.TryLock() {
+			return mu.Unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
 
 // iisRetryBackoff is the pause before retry attempt n (1-based). A variable
 // so unit tests can stub it to zero; production backoff stays short.

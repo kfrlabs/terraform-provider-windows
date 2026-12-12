@@ -1,9 +1,11 @@
 # Acceptance maturity matrix — `windows_*` resources
 
-Date: 2026-12-11. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
+Date: 2026-12-12. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
 aggressive CLI salvos LAB 201 → LAB 203, unit fixes), `test/acc/` scenarios,
 lanes in `.github/testacc-groups.json`, matrix `2612111544`
-(`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged).
+(`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged),
+campaign `2612112151` (`iis_binding` 10 aggressive cycles, F16+F17 fixed,
+PR pending).
 
 ## Scale
 
@@ -60,7 +62,7 @@ Mature: 32 · Partial: 1 · Standard CI: 1.
 
 | Resource | Evidence |
 |---|---|
-| `iis_binding` | 10 cycles (22 findings, 14 `regress-*`): F01–F04 race/IPv6/store/wording, F06 backtick, F08 XML lock, F09 detach, F10 orphan, F11 `$(`/`${}`, F12/F20 hostile-SNI (plan-reject + ForceNew), F13 scan, F19 SNI-without-host fixed; open with no fix: F14/F15 timeouts, F16 site race, F17 detach hang, F18 session leak; F07 flaky, F05/F21/F22 wontfix. Replays (2+2 cycles, 0 new bug, ex-fix re-verified) + 4 cycles (F24 detach `""` → `inconsistent result after apply` fixed via `iisBindingProjectThumbprint` preserving `""`, 1 `regress-*`) + matrix 2612111544 (2 cycles, `STOP_WHEN_CLEAN=2`, 0 new `provider_bug`, PR #476 merged docs-only): 18 scenarios (14 pass, 1 fail = F14 occurrence, 3 authoring `scenario_error` wontfix F27/F28/F29). Stays Partial (F14–F18 open). |
+| `iis_binding` | 10 aggressive cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR pending) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F16 (high) fixed: global IIS write mutex (TOCTOU `already_exists` 2/2 → 0, 5 first-try 30–41 s greens, `regress-F16`); F17 (high) fixed weak: detach-clear bounded (PS job 60 s + signed phases, green 7–12 s vs 190 s hangs, `regress-F17`); TTFB + `remote_output` + heartbeat-file diagnostics committed (4+2 live emissions: TTFB 566–2468 ms + 11 B eager CLIXML + `last_phase=absent` ⇒ stdin-pipe stall hypothesis N°1). OPEN with no fix: F14 timeouts (7 live occurrences incl. Unicode hosts + partial-effect + continuous spectrum), F15 read-retry (dormant, never solicited in 10 cycles), F18 session-leak (orphans kept as evidence, no close hook). Watchdog 90 s + proof-gated safe-retry armed 63× live (0 false fire) but efficacy 0 trial → stashed, reprise documented. Stays Partial (F14/F15/F18 open). |
 
 ### Standard CI (1) — acc tests + lanes, no live campaign
 
@@ -73,7 +75,7 @@ Collection data sources (`os_info`, `installed_software`, `local_users`, `local_
 
 ## Priority gaps
 
-1. `iis_binding`: the only non-mature resource with a fix path — fix at least one of F14/F15/F16/F17/F18, re-verify live with `regress-*`, then run clean cycles.
+1. `iis_binding`: the only non-mature resource — F16/F17 fixed this campaign; remaining fix path: F14 watchdog 90 s + proof-gated safe-retry (armed 63× live, 0 false fire, efficacy 0 trial — stashed `acc-iis_binding-cycle10-unvalidated-FINAL`, reprise: pop + rebuild + rerun sensors until 1 signed hang-timeout, then commit), F15 (never solicited in 10 cycles — refresh-destroy refresh coverage still open), F18 (session close via future TPF hook; orphans kept as evidence).
 2. `domain_membership`: `risk: forbidden` — documented scenarios never executed, explicit authorization required. Stays Standard CI otherwise.
 3. `iis_app_pool`: replay one `lifecycle,idempotence,import` cycle (the original cycle 1 was `blocked`).
 

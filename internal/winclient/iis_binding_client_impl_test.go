@@ -526,6 +526,9 @@ func TestIISBindingRead_RetryOnTimeout(t *testing.T) {
 	oldBackoff := iisRetryBackoff
 	iisRetryBackoff = func(int) time.Duration { return 0 }
 	defer func() { iisRetryBackoff = oldBackoff }()
+	// F14 heartbeat (2026-12-12): the timeout probe is stubbed (no
+	// transport) so this test keeps counting only the read attempts.
+	defer stubIISHeartbeatProbe("unreadable", "")()
 
 	calls := 0
 	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
@@ -565,6 +568,10 @@ func TestIISBindingRead_NoRetryOnRemoteError(t *testing.T) {
 }
 
 func TestIISBindingRead_NoRetryWhenContextExpired(t *testing.T) {
+	// F14 heartbeat (2026-12-12): the timeout probe is stubbed (no
+	// transport) so an expired context still fails fast with one call.
+	defer stubIISHeartbeatProbe("unreadable", "")()
+
 	calls := 0
 	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
 		calls++
@@ -765,11 +772,19 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	for _, want := range []string{
-		"$certTarget",
+		// F17: the detach-clear runs bounded in a background job.
+		"$detachJobBody",
+		"Start-Job -ScriptBlock $detachJobBody",
+		"Wait-Job $detachJob -Timeout 60",
+		"detach-clear:get-done",
+		"detach-clear:remove-done",
+		"detach-clear-get",
+		"detach-clear-remove",
+		"$detachHungPhase",
 		"$Thumb -eq ''",
 		"$OldThumb -ne ''",
 		"RemoveSslCertificate",
-		"$certTarget.RemoveSslCertificate",
+		"$djTarget.RemoveSslCertificate()",
 		"$detachErr",
 		"$detachSni",
 		"$detachCleared",
@@ -784,7 +799,7 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 	// The certificate must be cleared before the binding is removed (code
 	// shapes, not bare substrings: the F09 comment above the code mentions
 	// Remove-WebBinding by name).
-	if strings.Index(gotScript, "$certTarget.RemoveSslCertificate") > strings.Index(gotScript, "Remove-WebBinding -Name") {
+	if strings.Index(gotScript, "$djTarget.RemoveSslCertificate()") > strings.Index(gotScript, "Remove-WebBinding -Name") {
 		t.Error("detach update must clear the SSL certificate before Remove-WebBinding (re-added binding would re-inherit it)")
 	}
 }
@@ -1195,9 +1210,13 @@ func TestIISBindingUpdate_HostilePathAvoidsThrowingGetters(t *testing.T) {
 		"$updatePhase = 'bind'",
 		"$updatePhase = 'readback'",
 		"('update-' + $updatePhase)",
-		// F17: the detach hang stays black-box (documented, no timeout
-		// wrapper, no behavior change).
-		"stays black-box until host-side",
+		// F17: the detach-clear is bounded (job + Wait-Job timeout) and
+		// the hang surfaces loud with the stalled phase named.
+		"Wait-Job $detachJob -Timeout 60",
+		"detach-clear:get-done",
+		"detach-clear-get",
+		"detach-clear-remove",
+		"$detachHungPhase",
 		"Get-BindingData $Name $Protocol $BindingInfo",
 		"$freshHostile",
 		"$boundOk",
