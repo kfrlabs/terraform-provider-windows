@@ -162,6 +162,20 @@ func encodeReplSecret(secret string) string {
 // marker is always the last thing written on its stream for the call, so a
 // suffix match cannot misfire on script output.
 func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut string, status int, err error) {
+	return readReplResponseWithProbe(stdout, stderr, nonce, nil)
+}
+
+// readReplResponseWithProbe is readReplResponse with F14 transport timing
+// (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): every line chunk
+// observed on either stream stamps the probe's first-byte transition and
+// accumulates bytes_before_stall, at the byte-read level -- below the
+// ps.run cancel that discards the strings (cf. reviewer reserve cycle 4:
+// measuring above the cancel would always read ~= timeout on this path).
+// When the cancel abandons the readers before any line completes, the probe
+// keeps no first byte and runEnvelope honestly reports
+// "unknown (repl-discard)". Framing, nonce rules and return values are
+// unchanged; a nil probe disables the stamps.
+func readReplResponseWithProbe(stdout, stderr *bufio.Reader, nonce string, probe *timingProbe) (out, errOut string, status int, err error) {
 	type stdoutResult struct {
 		out    string
 		status int
@@ -183,6 +197,9 @@ func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut s
 		var outBuf strings.Builder
 		for {
 			line, rerr := stdout.ReadString('\n')
+			if len(line) > 0 && probe != nil {
+				probe.markBytes(len(line))
+			}
 			trimmed := strings.TrimRight(line, "\r\n")
 			if idx := strings.LastIndex(trimmed, stdoutPrefix); idx >= 0 && strings.HasSuffix(trimmed, replEndStdoutSuffix) {
 				code := strings.TrimSuffix(trimmed[idx+len(stdoutPrefix):], replEndStdoutSuffix)
@@ -205,6 +222,9 @@ func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut s
 		var errBuf strings.Builder
 		for {
 			line, rerr := stderr.ReadString('\n')
+			if len(line) > 0 && probe != nil {
+				probe.markBytes(len(line))
+			}
 			if trimmed := strings.TrimRight(line, "\r\n"); strings.HasSuffix(trimmed, stderrMarker) {
 				errBuf.WriteString(strings.TrimSuffix(trimmed, stderrMarker))
 				stderrDone <- stderrResult{errBuf.String(), nil}

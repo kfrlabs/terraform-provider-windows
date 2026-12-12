@@ -535,6 +535,24 @@ func composeOneShotStdin(script, input string) io.Reader {
 // on timeout anyway (the envelope maps it to a timeout stage).
 const oneShotCancelGrace = 5 * time.Second
 
+// probeWriter counts remote bytes at the byte-read level for the F14
+// timingProbe (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): the
+// first Write stamps the first-byte transition and every Write accumulates
+// bytes_before_stall, so the timing survives even when runOneShot discards
+// its buffers on grace expiry. Diagnostic-only: the returned strings are
+// unchanged.
+type probeWriter struct {
+	buf   *bytes.Buffer
+	probe *timingProbe
+}
+
+func (w *probeWriter) Write(p []byte) (int, error) {
+	if w.probe != nil && len(p) > 0 {
+		w.probe.markBytes(len(p))
+	}
+	return w.buf.Write(p)
+}
+
 // runOneShot dials a fresh SSH connection, opens a session running the
 // fixed one-shot bootstrap command with the script piped on stdin, and
 // returns its stdout/stderr. Used when no pwsh.exe is available for the
@@ -557,8 +575,22 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	defer func() { _ = session.Close() }()
 
 	var stdout, stderr bytes.Buffer
-	session.Stdout = &stdout
-	session.Stderr = &stderr
+	// F14 (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): stamp the
+	// request-written transition and count remote bytes at the writer level
+	// so TTFB/bytes survive the post-cancel grace discard. The returned
+	// strings and the grace semantics are unchanged.
+	probe := probeFromContext(ctx)
+	if probe != nil {
+		probe.markRequestWritten("oneshot")
+	}
+	stdoutW := io.Writer(&stdout)
+	stderrW := io.Writer(&stderr)
+	if probe != nil {
+		stdoutW = &probeWriter{buf: &stdout, probe: probe}
+		stderrW = &probeWriter{buf: &stderr, probe: probe}
+	}
+	session.Stdout = stdoutW
+	session.Stderr = stderrW
 	session.Stdin = composeOneShotStdin(script, secret)
 
 	done := make(chan error, 1)
@@ -847,13 +879,27 @@ func (ps *persistentSession) run(ctx context.Context, script, secret string) (st
 	if ctx.Err() != nil {
 		return "", "", ctx.Err()
 	}
+	// F14 (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): own the
+	// probe as "repl" before the write so a cancel that discards the
+	// response still reports "unknown (repl-discard)" instead of an
+	// invented elapsed value. The request-written stamp is taken after the
+	// write succeeds (TTFB origin); first-byte/bytes are stamped at the
+	// line-read level in readReplResponseWithProbe. Return values and the
+	// no-retry semantics are unchanged.
+	probe := probeFromContext(ctx)
+	if probe != nil {
+		probe.markTransport("repl")
+	}
 	done := make(chan result, 1)
 	go func() {
 		if _, err := io.WriteString(ps.stdin, encodeReplRequest(script, secret)); err != nil {
 			done <- result{err: &replWriteError{err: err}}
 			return
 		}
-		stdout, stderr, status, err := readReplResponse(ps.stdout, ps.stderr, ps.marker)
+		if probe != nil {
+			probe.markRequestWritten("repl")
+		}
+		stdout, stderr, status, err := readReplResponseWithProbe(ps.stdout, ps.stderr, ps.marker, probe)
 		if err != nil {
 			done <- result{stdout: stdout, stderr: stderr, err: &replTransportError{err: err}}
 			return
