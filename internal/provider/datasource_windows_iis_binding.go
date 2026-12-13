@@ -74,10 +74,16 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 			"site_name": datasourceschema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Nom du site IIS proprietaire du binding.",
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 			},
 			"binding_information": datasourceschema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "Chaine canonique \"IP:port:hostheader\" (ex \"*:80:example.com\").",
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 			},
 			"protocol": datasourceschema.StringAttribute{
 				Optional: true,
