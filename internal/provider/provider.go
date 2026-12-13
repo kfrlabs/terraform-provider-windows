@@ -448,6 +448,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsFirewallProfileDataSource,
 		NewWindowsHostnameDataSource,
 		NewWindowsIISAppPoolDataSource,
+		NewWindowsIISBindingDataSource,
 		NewWindowsIISSiteDataSource,
 		NewWindowsInstalledSoftwareDataSource,
 		NewWindowsLegacyPackageDataSource,
