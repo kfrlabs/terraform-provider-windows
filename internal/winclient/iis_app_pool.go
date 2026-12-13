@@ -235,6 +235,48 @@ func buildIISAppPoolSetStatements(s IISAppPoolSettings, withPassword bool) strin
 	return sb.String()
 }
 
+// buildIISAppPoolRestartStabilization renders a server-side stabilization
+// loop for the recycling/periodicRestart read-back. Get-WebConfiguration can
+// return a stale cached section immediately after Set-ItemProperty commits
+// (observed: privateMemory read back as 0 in the same script while a later
+// Read returns the written 1048576), which surfaces as a Terraform
+// "produced an unexpected new value" error. When time and/or privateMemory
+// were explicitly set, poll the section until both match (or attempts run
+// out) before the final Get-AppPoolData. Emits nothing when neither was set.
+func buildIISAppPoolRestartStabilization(s IISAppPoolSettings) string {
+	if s.RecyclingPeriodicRestartMinutes == nil && s.RecyclingPrivateMemoryKB == nil {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("  $restartStabFilter = ('system.applicationHost/applicationPools/add[@name=\"' + $Name + '\"]/recycling/periodicRestart')\n")
+	if s.RecyclingPeriodicRestartMinutes != nil {
+		fmt.Fprintf(&sb, "  $expectedRestartMinutes = %d\n", *s.RecyclingPeriodicRestartMinutes)
+	} else {
+		sb.WriteString("  $expectedRestartMinutes = $null\n")
+	}
+	if s.RecyclingPrivateMemoryKB != nil {
+		fmt.Fprintf(&sb, "  $expectedRestartMemory = %d\n", *s.RecyclingPrivateMemoryKB)
+	} else {
+		sb.WriteString("  $expectedRestartMemory = $null\n")
+	}
+	sb.WriteString(`  for ($ri = 0; $ri -lt 6; $ri++) {
+    $restartStable = $true
+    try {
+      $rsCheck = Get-WebConfiguration -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter $restartStabFilter -ErrorAction Stop
+      if ($null -ne $expectedRestartMinutes) {
+        if (($null -eq $rsCheck.time) -or ([int64][math]::Round($rsCheck.time.TotalMinutes) -ne $expectedRestartMinutes)) { $restartStable = $false }
+      }
+      if ($null -ne $expectedRestartMemory) {
+        if (($null -eq $rsCheck.privateMemory) -or ([int64]$rsCheck.privateMemory -ne $expectedRestartMemory)) { $restartStable = $false }
+      }
+    } catch { $restartStable = $false }
+    if ($restartStable) { break }
+    Start-Sleep -Milliseconds 500
+  }
+`)
+	return sb.String()
+}
+
 // buildIISAppPoolStateStatement renders the runtime-state enforcement lines.
 // A nil state emits nothing: the pool keeps whatever state the host reports.
 func buildIISAppPoolStateStatement(state *string, escapedName string) string {
@@ -537,6 +579,7 @@ try {
   try {
 %s
 %s
+%s
     Emit-OK (Get-AppPoolData $Name)
   } catch {
     try { Remove-WebAppPool -Name %s -ErrorAction SilentlyContinue } catch {}
@@ -566,6 +609,7 @@ try {
 		psQuote(psEscapeWildcard(in.Name)),
 		buildIISAppPoolSetStatements(in.Settings, withPassword),
 		buildIISAppPoolStateStatement(in.Settings.State, psQuote(psEscapeWildcard(in.Name))),
+		buildIISAppPoolRestartStabilization(in.Settings),
 		psQuote(psEscapeWildcard(in.Name)),
 	)
 
@@ -642,6 +686,7 @@ if (-not $found) {
 try {
 %s
 %s
+%s
   Emit-OK (Get-AppPoolData $Name)
 } catch {
   Emit-Err (Classify-AppPool $_.Exception.Message) ([string]$_.Exception.Message) @{ name = $Name; step = 'update' }
@@ -651,6 +696,7 @@ try {
 		pwRead,
 		buildIISAppPoolSetStatements(in.Settings, withPassword),
 		buildIISAppPoolStateStatement(in.Settings.State, psQuote(psEscapeWildcard(in.Name))),
+		buildIISAppPoolRestartStabilization(in.Settings),
 	)
 
 	resp, err := a.runAppPoolWrite(ctx, "update", in.Name, script, stdin)
