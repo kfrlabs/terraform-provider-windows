@@ -95,7 +95,7 @@ func windowsIISAppPoolSchemaDefinition(ctx context.Context) schema.Schema {
 
 			"name": schema.StringAttribute{
 				Required: true,
-				Description: "Application pool name. 1-64 characters; must not contain `/ \\ [ ] : ; , ? * \" < > |` " +
+				Description: "Application pool name. 1-64 characters; must not contain `/ \\ [ ] : ; , ? * \" < > | { }` " +
 					"and must not have leading or trailing spaces. Immutable after creation (ForceNew).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),

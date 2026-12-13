@@ -713,9 +713,21 @@ try {
 // Delete removes the named pool. When sites or applications still reference
 // it, the delete is refused with in_use listing them. A missing pool is
 // already absent (Emit-OK, nil error).
+// F01: brace names ('{', '}') are rejected at plan time by
+// ValidateIISAppPoolName because the WebAdministration IIS: provider path
+// and Remove-WebAppPool throw FormatException on them; a legacy pool that
+// already contains braces (created outside Terraform) must be removed
+// out-of-band with 'appcmd delete apppool /apppool.name:<name>' (which
+// succeeds where the cmdlets fail). F02: single-quote names are supported;
+// the resource Delete honors the timeouts.delete block (default 10m) so
+// Terraform never blocks forever.
 func (a *IISAppPoolClient) Delete(ctx context.Context, name string) error {
 	if err := ValidateIISAppPoolName(name); err != nil {
-		return NewIISAppPoolError(IISAppPoolErrorUnknown, err.Error(), nil, map[string]string{"name": name})
+		msg := err.Error()
+		if strings.ContainsAny(name, "{}") {
+			msg += " (legacy pool names containing '{' or '}' cannot be managed by the WebAdministration cmdlets; remove out-of-band with 'appcmd delete apppool /apppool.name:<name>')"
+		}
+		return NewIISAppPoolError(IISAppPoolErrorUnknown, msg, nil, map[string]string{"name": name})
 	}
 	script := fmt.Sprintf(`
 $Name = %s

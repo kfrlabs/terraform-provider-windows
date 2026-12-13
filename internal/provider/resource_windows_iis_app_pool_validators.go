@@ -50,7 +50,7 @@ const iisAppPoolUsernameDesc = "must be a DOMAIN\\user account, a UPN (user@doma
 type iisAppPoolNameValidator struct{}
 
 func (v iisAppPoolNameValidator) Description(_ context.Context) string {
-	return "Application pool name must not contain / \\ [ ] : ; , ? * \" < > | and must not have leading or trailing spaces."
+	return "Application pool name must not contain / \\ [ ] : ; , ? * \" < > | { } and must not have leading or trailing spaces."
 }
 
 func (v iisAppPoolNameValidator) MarkdownDescription(ctx context.Context) string {
@@ -70,11 +70,11 @@ func (v iisAppPoolNameValidator) ValidateString(_ context.Context, req validator
 		)
 		return
 	}
-	if strings.ContainsAny(val, `/\[]:;,?*"<>|`) {
+	if strings.ContainsAny(val, `/\[]:;,?*"<>|{}`) {
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
 			"Invalid application pool name",
-			fmt.Sprintf("Application pool name %q must not contain any of / \\ [ ] : ; , ? * \" < > |.", val),
+			fmt.Sprintf("Application pool name %q must not contain any of / \\ [ ] : ; , ? * \" < > | { }.", val),
 		)
 	}
 }

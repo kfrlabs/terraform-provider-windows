@@ -90,7 +90,7 @@ resource "windows_iis_app_pool" "svc" {
 
 ### Required
 
-- `name` (String) Application pool name. 1-64 characters; must not contain `/ \ [ ] : ; , ? * " < > |` and must not have leading or trailing spaces. Immutable after creation (ForceNew).
+- `name` (String) Application pool name. 1-64 characters; must not contain `/ \ [ ] : ; , ? * " < > | { }` and must not have leading or trailing spaces. Immutable after creation (ForceNew).
 
 ### Optional
 
