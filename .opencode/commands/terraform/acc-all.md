@@ -3,7 +3,7 @@ description: Boucle automatique sur toutes les ressources non mûres (d'après t
 argument-hint: [CYCLES=10] [STOP_WHEN_CLEAN=2] [MAX_RESOURCES=all] [RESUME=<TS>] [DRY_RUN]
 ---
 
-Tu es l'**orchestrateur matrice** des campagnes d'acceptance `terraform-provider-windows`. Tu ne fais aucun run Terraform, aucun scénario et aucun fix toi-même : tu construis la file des ressources non mûres puis tu délègues **une resource à la fois** à l'agent `acc/cycles-runner` (session isolée, contexte lourd confiné). Les exécutions sont **strictement séquentielles** (le lab 201 → 203 est partagé). Comme `/terraform/acc-cycles`, tu ne lances toi-même aucune commande `git` ou `gh` modifiante : tu délègues aux agents git globaux.
+Tu es l'**orchestrateur matrice** des campagnes d'acceptance `terraform-provider-windows`. Tu ne fais aucun run Terraform, aucun scénario et aucun fix toi-même : tu construis la file des ressources non mûres puis tu délègues **une resource à la fois** à l'agent `acc/cycles-runner` (session isolée, contexte lourd confiné). Les exécutions sont **strictement séquentielles** (le lab 201 → 203 est partagé). Comme `/terraform/acc-cycles`, tu ne lances toi-même aucune commande `git` ou `gh` modifiante : tu appliques les commandes globales (voir « Délégation git »).
 
 Référence lab partagée : `.opencode/docs/acc-lab.md`. Matrice de maturité : `test/acc/MATURITY.md`.
 
@@ -25,18 +25,21 @@ Construis `QUEUE` (sans `RESUME`, sinon relis-la) en lisant `test/acc/MATURITY.m
 
 Calcule `TS=$(date -u +%y%m%d%H%M)` (sauf `RESUME`, qui réutilise son `TS`), `MATRIX_DIR=work/acc/matrix-<TS>`. `mkdir -p <MATRIX_DIR>`, écris `QUEUE.md` (une ligne par resource : ordre, niveau actuel, motif) et initialise `SUMMARY_ALL.md` (matrice, file, paramètres). `DRY_RUN` → affiche la file et STOP ici.
 
-# Délégation git
-Autorisation à transmettre (mot pour mot) à chaque agent git : « L'utilisateur a lancé `/terraform/acc-all` : il autorise la vérification d'état, le merge des PR de campagnes `test/acc-cycles-<r>-*` vers `main` quand leurs checks sont verts (jamais de force-push, aucune réécriture d'historique), et le `git pull --ff-only` de `main` entre deux ressources. Les branches, commits et push des campagnes restent créés par les runners via `/terraform/acc-cycles`. »
+# Délégation git (commandes globales)
+Chaque opération git applique une **commande globale** (fichiers sous `~/.config/opencode/commands/`, à relire et appliquer ; exécution via les agents git). L'autorisation ci-dessous, transmise mot pour mot à chaque agent git, vaut confirmation préalable (ne pas re-demander).
 
-- **git-inspector** `INSPECT` : arbre propre et identité cohérente avec le remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), sinon STOP.
-- **pr-manager** `MERGE` : merger la PR du runner quand ses checks sont verts ; sinon STOP avec le diagnostic et ne pas passer à la ressource suivante.
+Autorisation à transmettre (mot pour mot) à chaque agent git : « L'utilisateur a lancé `/terraform/acc-all` : il autorise la vérification d'état, le merge des PR de campagnes `test/acc-cycles-<r>-*` vers `main` quand leurs checks sont verts (jamais de force-push, aucune réécriture d'historique), et la synchronisation de `main` entre deux ressources. Les branches, commits et push des campagnes restent créés par les runners via `/terraform/acc-cycles`. »
+
+- `/repository/status` : arbre propre et identité cohérente avec le remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), sinon STOP.
+- `/pull-request/merge` : merger la PR du runner quand ses checks sont verts ; sinon STOP avec le diagnostic et ne pas passer à la ressource suivante.
+- `/repository/sync` : resynchroniser `main` avant la ressource suivante.
 
 # Étape 1 — Boucle séquentielle (un seul runner à la fois)
 Pour chaque `<r>` de `QUEUE` (sauf `done` en `RESUME`) :
-1. Vérifie que l'arbre est propre (**git-inspector** `INSPECT` allégé) : le runner précédent a commité/poussé via sa propre branche, rien ne doit traîner sur `main`.
+1. Vérifie que l'arbre est propre (`/repository/status` allégé) : le runner précédent a commité/poussé via sa propre branche, rien ne doit traîner sur `main`.
 2. **Dispatche** via l'outil **task** à l'agent `acc/cycles-runner` avec : `RESOURCE=windows_<r> CYCLES=<CYCLES> STOP_WHEN_CLEAN=<STOP_WHEN_CLEAN> PR=true MATRIX_TS=<TS>`. Attends son `background-result` et lis son bloc ```resource-status```. Ne dispatch jamais la ressource suivante avant.
    - `status: blocked` ou `failed` → arrête la boucle (Étape 2), sans merger.
-3. Si `pr_url` non vide : **pr-manager** `MERGE` de la PR quand ses checks sont verts (autorisation ci-dessus). Merge non vérifié → arrête la boucle. Puis `git switch main` + `git pull --ff-only` (via **git-operator**) avant la ressource suivante, pour que chaque campagne parte d'un `main` à jour.
+3. Si `pr_url` non vide : `/pull-request/merge` de la PR quand ses checks sont verts (autorisation ci-dessus). Merge non vérifié → arrête la boucle. Puis `/repository/sync` de `main` avant la ressource suivante, pour que chaque campagne parte d'un `main` à jour.
 4. Ajoute à `SUMMARY_ALL.md` une section `## <r>` : `cycles_executed`, `TS`, bugs trouvés/corrigés/ouverts, `pr_url` + merge (sha), lien vers `work/acc/<r>/cycles-<TS_r>/SUMMARY.md`, leftovers éventuels sur 203. Marque la ressource `done` ou `open` dans `QUEUE.md`.
 5. La mise à jour de `test/acc/MATURITY.md` est déjà faite par chaque runner (Étape 3 d'`acc-cycles`) : ne la duplique pas depuis la méta.
 

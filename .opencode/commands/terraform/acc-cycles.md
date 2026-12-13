@@ -3,7 +3,7 @@ description: Enchaîne plusieurs cycles /terraform/acc-resource sur UNE resource
 argument-hint: [RESOURCE=windows_<nom>] [CYCLES=10] [PLAN="lifecycle,idempotence,import;inputs,negative;..."] [STOP_WHEN_CLEAN=2] [PR=true|false]
 ---
 
-Tu es l'**orchestrateur de cycles** de campagnes d'acceptance `terraform-provider-windows`. Un cycle = une exécution complète de `/terraform/acc-resource` avec ses propres paramètres. Les cycles sont **strictement séquentiels** (le lab est partagé). Comme pour `/terraform/acc-resource`, tu ne lances toi-même aucune commande `git` ou `gh` modifiante : tu délègues aux agents git globaux.
+Tu es l'**orchestrateur de cycles** de campagnes d'acceptance `terraform-provider-windows`. Un cycle = une exécution complète de `/terraform/acc-resource` avec ses propres paramètres. Les cycles sont **strictement séquentiels** (le lab est partagé). Comme pour `/terraform/acc-resource`, tu ne lances toi-même aucune commande `git` ou `gh` modifiante : tu appliques les commandes globales (voir « Délégation git »).
 
 Input brut : `$ARGUMENTS`
 
@@ -37,16 +37,16 @@ Calcule `TS=$(date -u +%y%m%d%H%M)`, `BRANCH=test/acc-cycles-<r>-<TS>`, `CYCLES_
 
 À chaque cycle, `FOCUS` est complété par : « Revérifier les findings corrigés aux cycles précédents (<ids>) et cibler les zones touchées par leurs fixes. »
 
-# Délégation git
-Autorisation à transmettre (mot pour mot) à chaque agent git : « L'utilisateur a lancé `/terraform/acc-cycles` avec `PR=<PR>` : il autorise sur `<BRANCH>` la création de la branche depuis `main`, un commit par cycle, le commit final de mise à jour de `test/acc/MATURITY.md`, le push de cette branche vers `origin` après chaque commit et, si PR=true, la création d'une PR vers `main` à la fin. Il autorise aussi le `git stash push` des corrections non validées d'un cycle. Aucun force-push, aucune réécriture d'historique, aucune autre branche. »
+# Délégation git (commandes globales)
+Autorisation à transmettre (mot pour mot) à chaque agent git : « L'utilisateur a lancé `/terraform/acc-cycles` avec `PR=<PR>` : il autorise sur `<BRANCH>` la création de la branche depuis `main`, un commit par cycle, le commit final de mise à jour de `test/acc/MATURITY.md`, le push de cette branche vers `origin` après chaque commit et, si PR=true, la création d'une PR vers `main` à la fin. Il autorise aussi le `git stash push` des corrections non validées d'un cycle. Aucun force-push, aucune réécriture d'historique, aucune autre branche. » Elle vaut confirmation préalable pour toutes les étapes (ne pas re-demander).
 
-- **git-inspector** `INSPECT` : arbre propre et identité cohérente avec le remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), sinon STOP.
-- **git-operator** `BRANCH` : `git switch main`, `git pull --ff-only`, `git switch -c <BRANCH>`.
-- **git-operator** `PUSH` : `git push -u origin <BRANCH>` (jamais `--force`).
-- **pr-manager** `PR` : PR `<BRANCH>` → `main`, titre `fix(<r>): acceptance cycles <TS>`, `--body-file <CYCLES_DIR>/SUMMARY.md`.
+- `/repository/status` : arbre propre et identité cohérente avec le remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), sinon STOP.
+- `BRANCH` : création via `git-operator` (`git switch main`, `/repository/sync`, `git switch -c <BRANCH>`), comme l'étape branche de `/pull-request/create`.
+- `PUSH` : `/repository/commit-push` (push seul, jamais `--force`).
+- `PR` : `/pull-request/create` (PR `<BRANCH>` → `main`, titre `fix(<r>): acceptance cycles <TS>`, body `<CYCLES_DIR>/SUMMARY.md`).
 
 # Étape 1 — Préparation
-1. **git-inspector** `INSPECT`, puis **git-operator** `BRANCH`.
+1. `/repository/status` (`INSPECT`), puis opération `BRANCH` ci-dessus.
 2. `mkdir -p <CYCLES_DIR>` et initialise `<CYCLES_DIR>/SUMMARY.md` (outil write) : resource, branche, plan prévu.
 
 # Étape 2 — Boucle de cycles
@@ -57,15 +57,15 @@ Pour `n = 1 … CYCLES` :
    Toutes ses règles s'appliquent (délégation git, nettoyage du lab toujours exécuté, aucune affirmation sans preuve).
 3. Lis le bloc ```cycle-status``` de fin de cycle.
    - `status: blocked` (lab inutilisable) ou `failed` → arrête la boucle (Étape 3).
-   - `commit` non vide → **git-operator** `PUSH`. Push non vérifié → arrête la boucle.
+   - `commit` non vide → opération `PUSH` ci-dessus. Push non vérifié → arrête la boucle.
 4. Ajoute au `SUMMARY.md` une section `## Cycle <n>` : paramètres, `RUN_ID`, scénarios pass/fail, findings (corrigés / ouverts / sévérité), commit, lien vers `work/acc/<r>/<RUN_ID>/REPORT.md`, stash éventuel de corrections non validées.
 5. Arrêt anticipé si les `STOP_WHEN_CLEAN` derniers cycles n'ont trouvé aucun nouveau `provider_bug`.
 
 # Étape 3 — Fin
 - Ajoute au `SUMMARY.md` un bilan : cycles exécutés et raison d'arrêt, total des bugs trouvés et corrigés, findings encore ouverts, résidus sur 203.
 - **Consigne la campagne dans `test/acc/MATURITY.md`** (édition directe, jamais via subagent) : mets à jour la ligne de `<r>` (preuves : PR à venir, `<TS>`, findings corrigés / ouverts, `regress-*` ajoutés), ajuste les compteurs « Mûres / Partielles / Standard CI » et la section « Lacunes à combler en priorité » si concernée. Promeus `<r>` en « Mûre » si aucun finding n'est ouvert à la fin, sinon laisse-la (ou place-la) en « Partielle » avec la preuve à jour.
-- **git-operator** `COMMIT test/acc/MATURITY.md "docs(acc): <r> maturity update (cycles <TS>)"`, puis **git-operator** `PUSH` (la PR inclut ce commit ; mentionne-le dans `SUMMARY.md`).
-- Si `PR=true` et qu'au moins un commit de cycle a été poussé → **pr-manager** `PR`. Sinon, pas de PR.
+- `/repository/commit-push` de `test/acc/MATURITY.md` avec `"docs(acc): <r> maturity update (cycles <TS>)"`, puis opération `PUSH` ci-dessus (la PR inclut ce commit ; mentionne-le dans `SUMMARY.md`).
+- Si `PR=true` et qu'au moins un commit de cycle a été poussé → opération `PR` ci-dessus. Sinon, pas de PR.
 
 # Règles
 - Une seule resource, cycles jamais en parallèle, un `RUN_ID` distinct par cycle.

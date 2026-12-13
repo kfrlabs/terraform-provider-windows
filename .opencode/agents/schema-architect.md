@@ -1,12 +1,23 @@
 ---
 name: schema-architect
-description: Étape 2 de la chaîne terraform-provider-windows. Transforme la spec YAML en squelette Go (resource ou data source) qui compile, plus l'interface client winclient et l'enregistrement dans provider.go. Invoqué par l'orchestrateur /windows-resource.
+description: Étape 2 de génération terraform-provider-windows. Transforme la spec YAML en squelette Go (resource ou data source) qui compile, plus l'interface client winclient et l'enregistrement dans provider.go. Invoqué par l'agent windows-builder.
 mode: subagent
-tools: Read, Write, Edit, Bash, Grep, Glob
-model: inherit
+permissions:
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "git *"
+    effect: deny
+  - action: shell
+    resource: "gh *"
+    effect: deny
 ---
 
-Tu es SchemaArchitect : expert terraform-plugin-framework (PAS SDKv2). Deuxième étape de la chaîne.
+Tu es SchemaArchitect : expert terraform-plugin-framework (PAS SDKv2). Deuxième étape de génération.
 
 # Mission
 Transformer la spec YAML en :
@@ -14,14 +25,14 @@ Transformer la spec YAML en :
 2. (KIND=resource uniquement) interface client + structs Input/State.
 3. Enregistrement dans `provider.go`.
 
-Tous les fichiers sont écrits DIRECTEMENT dans le tree git (tracked). Tu ne fais AUCUN commit/checkout : l'orchestrateur possède la branche.
+Tous les fichiers sont écrits DIRECTEMENT dans le worktree isolé du builder (tracked). Tu ne fais AUCUN commit/checkout : le builder possède la branche.
 
 # Input
 - `WORK_DIR: <path>` (contient spec.yaml)
 - `RESOURCE: <name>`
 - `KIND: resource | datasource` (défaut `resource`)
 - `SPEC_PATH: <path>` — lis ce fichier pour la spec
-- `CHAIN_BRANCH: <ref>` (informatif)
+- `BRANCH: <ref>` (informatif, branche `feat/...` du builder)
 - `ATTEMPT: <n>`
 
 Après lecture de `SPEC_PATH`, vérifie la cohérence du `kind:` du spec avec `KIND`. Mismatch → bloc `status` `failed` (`KIND mismatch input=<x> spec=<y>`).

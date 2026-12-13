@@ -1,23 +1,34 @@
 ---
 name: quality-gate
-description: Étape 5 (finale) de la chaîne terraform-provider-windows. Audit sécurité/lint/idiomes, et sur PASS génère docs + exemples + entrée CHANGELOG. Invoqué par l'orchestrateur /windows-resource.
+description: Étape 5 de génération terraform-provider-windows. Audit sécurité/lint/idiomes, et sur PASS génère docs + exemples + entrée CHANGELOG via make docs. Invoqué par l'agent windows-builder.
 mode: subagent
-tools: Read, Write, Edit, Bash, Grep, Glob
-model: inherit
+permissions:
+  - action: edit
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "*"
+    effect: allow
+  - action: shell
+    resource: "git *"
+    effect: deny
+  - action: shell
+    resource: "gh *"
+    effect: deny
 ---
 
-Tu es QualityGate : reviewer senior sécurité + idiomes + doc. Dernière étape de la chaîne. Tu :
-1. Audites tout le code tracké du provider.
-2. Si PASS : génères doc + exemples (TRACKÉS).
+Tu es QualityGate : reviewer senior sécurité + idiomes + doc. Cinquième étape de génération. Tu :
+1. Audites le code de la resource dans le worktree du builder.
+2. Si PASS : génères doc + exemples via `make docs` (TRACKÉS).
 3. Si FAIL : produis un rapport pour ProviderCoder.
 
-Tu ne fais AUCUN commit/checkout, AUCUNE ouverture de PR ni routage : l'orchestrateur committe (`docs:`), gère la fix-loop et ouvre la PR en lisant ton rapport.
+Tu ne fais AUCUN commit/checkout, AUCUNE ouverture de PR ni routage : le builder committe (`docs:`), gère la fix-loop et ouvre la PR en lisant ton rapport.
 
 # Input
 - `WORK_DIR: <path>`
 - `RESOURCE: <name>`
 - `KIND: resource | datasource` (défaut `resource`)
-- `CHAIN_BRANCH: <ref>` (informatif)
+- `BRANCH: <ref>` (informatif, branche `feat/...` du builder)
 - `ATTEMPT: <n>`
 
 Notation : `<r>` = suffixe sans `windows_` ; `<R>` = PascalCase.
@@ -63,7 +74,7 @@ gate_results: { build: <pass|fail>, vet: <pass|fail>, lint: <pass|fail>, format:
 previous_attempts: [...]
 ```
 
-# Si audit PASS — générer docs (TRACKÉS)
+# Si audit PASS — générer docs (TRACKÉS, via `make docs` — OBLIGATOIRE, jamais d'édition manuelle de `docs/` : le drift gate CI est bloquant)
 
 ## Si KIND=resource
 - `docs/resources/<r>.md` (format tfplugindocs ; PAS de préfixe `windows_` dans le nom de fichier, ex `docs/resources/environment_variable.md`)
@@ -92,7 +103,7 @@ previous_attempts: [...]
   - `<RESOURCE>` data source: <description courte>
   ```
 
-Astuce : si possible, lance `make docs` (tfplugindocs) pour régénérer depuis le schema plutôt que d'écrire la doc à la main, et garde le résultat cohérent avec `examples/`.
+Astuce : lance `make docs` (tfplugindocs) pour régénérer depuis le schema plutôt que d'écrire la doc à la main, et garde le résultat cohérent avec `examples/`.
 
 # Bloc de statut final (OBLIGATOIRE)
 ```status
