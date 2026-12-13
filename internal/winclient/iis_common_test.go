@@ -166,7 +166,7 @@ func TestValidateIISAppPoolName(t *testing.T) {
 		"", strings.Repeat("a", 65),
 		" leading", "trailing ", " ",
 		"a/b", `a\b`, "a[b", "a]b", "a:b", "a;b", "a,b", "a?b", "a*b",
-		`a"b`, "a<b", "a>b", "a|b",
+		`a"b`, "a<b", "a>b", "a|b", "a{b", "a}b",
 	} {
 		if err := ValidateIISAppPoolName(bad); err == nil {
 			t.Errorf("name %q should be rejected", bad)

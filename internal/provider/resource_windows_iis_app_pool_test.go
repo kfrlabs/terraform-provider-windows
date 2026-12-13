@@ -368,7 +368,7 @@ func TestIISAppPoolNameValidator(t *testing.T) {
 			t.Errorf("name %q should pass, got %v", p, resp.Diagnostics)
 		}
 	}
-	for _, p := range []string{" leading", "trailing ", "a/b", `a\b`, "a[b", "a:b", "a,b", "a?b", "a*b", `a"b`, "a<b", "a|b"} {
+	for _, p := range []string{" leading", "trailing ", "a/b", `a\b`, "a[b", "a:b", "a,b", "a?b", "a*b", `a"b`, "a<b", "a|b", "a{b", "a}b"} {
 		resp := &validator.StringResponse{}
 		v.ValidateString(context.Background(), validator.StringRequest{
 			Path: path.Root("name"), ConfigValue: types.StringValue(p),

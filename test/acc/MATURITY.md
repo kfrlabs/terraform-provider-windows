@@ -26,7 +26,7 @@ Mature: 32 · Partial: 1 · Standard CI: 1.
 | Resource | Evidence | Details |
 |---|---|---|
 | `firewall_rule` | PR #436, 7+ cycles, 8 findings, 9 `regress-*` | F01–F04 (cycle 2), F08 (cycle 4), F10/F11 (cycle 6), F14/F15. Deepest campaign. 0 open. |
-| `iis_app_pool` | PR #438, cycles 3–5, 7 findings, 4 `regress-*` | F01/F02 validators (periodic 432000, schedule HH:MM:00), F05/F06/F07 `periodicRestart` read via `Get-WebConfiguration`, F08 concurrent-write retry. Reserve: original cycle 1 was `blocked`, lifecycle base never replayed. |
+| `iis_app_pool` | PR #438 + cycles 2612130554 (5 cycles, STOP_WHEN_CLEAN=2: cycles 4–5, F10+F01/F02 fixed, `regress-F11`, lifecycle-blocked reserve replayed) | F01/F02 validators (periodic 432000, schedule HH:MM:00), F05/F06/F07 `periodicRestart` read via `Get-WebConfiguration`, F08 concurrent-write retry. Campaign 2612130554: F10 stale `periodicRestart` read-back → server-side stabilization; F01 brace names plan-rejected (winclient+provider+schema, docs regen); F02 quoted delete verified. 0 open. |
 | `iis_site` | PR #433 + salvos #423/#424, F01–F03, 3 `regress-*` | F01 ignored max `site_id` → NRE on destroy, F02 apostrophe breaking MWA XPath, F03 `site_id` conflict. |
 | `file_acl` | PR #434, cycles 1–2, F01+F02, 2 `regress-*` | F01 non-empty import plan (SID identity + preserve + computed), F02 case-insensitive rights validator. |
 | `directory` | PR #435, cycles 1–2, F01, 1 `regress-*` | F01 canonical `attributes` order + validators. |
@@ -77,7 +77,6 @@ Collection data sources (`os_info`, `installed_software`, `local_users`, `local_
 
 1. `iis_binding`: the only non-mature resource — F16/F17/F19 fixed, F34 mitigated (campaign 2612121819); remaining path: F14 (dedicated hang repro with TTFB/heartbeat still needed), F15 (dedicated destroy-after-external-delete refresh coverage), F18 (session close via future TPF hook).
 2. `domain_membership`: `risk: forbidden` — documented scenarios never executed, explicit authorization required. Stays Standard CI otherwise.
-3. `iis_app_pool`: replay one `lifecycle,idempotence,import` cycle (the original cycle 1 was `blocked`).
 
 ## How to promote a resource to Mature
 

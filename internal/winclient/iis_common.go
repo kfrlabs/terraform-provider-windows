@@ -144,8 +144,11 @@ func IISMinutesToTimeSpan(minutes int64) string {
 // ---------------------------------------------------------------------------
 
 // iisAppPoolForbiddenChars are the characters IIS rejects in pool names and
-// the wildcard characters PowerShell -Name parameters would expand.
-const iisAppPoolForbiddenChars = `/\[]:;,?*"<>|`
+// the wildcard characters PowerShell -Name parameters would expand, plus
+// '{' and '}' which the WebAdministration IIS: provider path and
+// Remove-WebAppPool cannot parse (FormatException, F01) even though
+// New-WebAppPool accepts them.
+const iisAppPoolForbiddenChars = `/\[]:;,?*"<>|{}`
 
 // isControlRune reports whether r is a C0 control or DEL: characters that
 // can never appear in an IIS, DNS or NTP name and that would truncate (NUL)
@@ -155,8 +158,10 @@ func isControlRune(r rune) bool {
 }
 
 // ValidateIISAppPoolName rejects names IIS cannot carry: anything outside
-// 1-64 characters, the forbidden / \ [ ] : ; , ? * " < > | set (which also
-// keeps wildcard expansion impossible), leading/trailing spaces, and control
+// 1-64 characters, the forbidden / \ [ ] : ; , ? * " < > | { } set (which also
+// keeps wildcard expansion impossible; '{' '}' are rejected because the
+// WebAdministration IIS: provider path and Remove-WebAppPool throw
+// FormatException on them, F01), leading/trailing spaces, and control
 // characters (NUL/CR/LF would truncate or corrupt the applicationHost.config
 // XML entry at apply time, so they fail fast here instead).
 func ValidateIISAppPoolName(name string) error {
@@ -167,7 +172,7 @@ func ValidateIISAppPoolName(name string) error {
 		return fmt.Errorf("invalid IIS application pool name %q: must not have leading or trailing spaces", name)
 	}
 	if strings.ContainsAny(name, iisAppPoolForbiddenChars) {
-		return fmt.Errorf("invalid IIS application pool name %q: must not contain any of / \\ [ ] : ; , ? * \" < > |", name)
+		return fmt.Errorf("invalid IIS application pool name %q: must not contain any of / \\ [ ] : ; , ? * \" < > | { }", name)
 	}
 	if strings.IndexFunc(name, isControlRune) >= 0 {
 		return fmt.Errorf("invalid IIS application pool name %q: must not contain control characters", name)

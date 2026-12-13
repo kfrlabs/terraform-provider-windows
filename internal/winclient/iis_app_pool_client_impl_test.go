@@ -814,3 +814,32 @@ func TestIISAppPoolIISNotInstalled(t *testing.T) {
 		t.Errorf("missing-IIS error must point at windows_feature, got %v", err)
 	}
 }
+
+func TestBuildIISAppPoolRestartStabilization(t *testing.T) {
+	empty := buildIISAppPoolRestartStabilization(IISAppPoolSettings{})
+	if empty != "" {
+		t.Errorf("expected no stabilization snippet when restart fields unset, got %q", empty)
+	}
+	minutes := int64(432000)
+	memory := int64(1048576)
+	got := buildIISAppPoolRestartStabilization(IISAppPoolSettings{
+		RecyclingPeriodicRestartMinutes: &minutes,
+		RecyclingPrivateMemoryKB:        &memory,
+	})
+	for _, want := range []string{
+		"$expectedRestartMinutes = 432000",
+		"$expectedRestartMemory = 1048576",
+		"Get-WebConfiguration",
+		"recycling/periodicRestart",
+		"Start-Sleep",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stabilization snippet missing %q", want)
+		}
+	}
+	// Only memory set: minutes expectation stays null-guarded.
+	onlyMem := buildIISAppPoolRestartStabilization(IISAppPoolSettings{RecyclingPrivateMemoryKB: &memory})
+	if !strings.Contains(onlyMem, "$expectedRestartMinutes = $null") {
+		t.Errorf("expected null minutes guard, got %q", onlyMem)
+	}
+}
