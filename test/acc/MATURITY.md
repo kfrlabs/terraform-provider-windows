@@ -5,7 +5,8 @@ aggressive CLI salvos LAB 201 → LAB 203, unit fixes), `test/acc/` scenarios,
 lanes in `.github/testacc-groups.json`, matrix `2612111544`
 (`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged),
 campaign `2612112151` (`iis_binding` 10 aggressive cycles, F16+F17 fixed,
-PR pending).
+PR pending), replay `2612131324` (`iis_app_pool` lifecycle/idempotence/import,
+6/6 pass, 0 findings).
 
 ## Scale
 
@@ -26,7 +27,7 @@ Mature: 32 · Partial: 1 · Standard CI: 1.
 | Resource | Evidence | Details |
 |---|---|---|
 | `firewall_rule` | PR #436, 7+ cycles, 8 findings, 9 `regress-*` | F01–F04 (cycle 2), F08 (cycle 4), F10/F11 (cycle 6), F14/F15. Deepest campaign. 0 open. |
-| `iis_app_pool` | PR #438 + cycles 2612130554 (5 cycles, STOP_WHEN_CLEAN=2: cycles 4–5, F10+F01/F02 fixed, `regress-F11`, lifecycle-blocked reserve replayed) | F01/F02 validators (periodic 432000, schedule HH:MM:00), F05/F06/F07 `periodicRestart` read via `Get-WebConfiguration`, F08 concurrent-write retry. Campaign 2612130554: F10 stale `periodicRestart` read-back → server-side stabilization; F01 brace names plan-rejected (winclient+provider+schema, docs regen); F02 quoted delete verified. 0 open. |
+| `iis_app_pool` | PR #438 + cycles 2612130554 (5 cycles, STOP_WHEN_CLEAN=2: cycles 4–5, F10+F01/F02 fixed, `regress-F11`) + replay 2612131324 (lifecycle/idempotence/import, 6/6 pass, 0 findings, 0 residue) | F01/F02 validators (periodic 432000, schedule HH:MM:00), F05/F06/F07 `periodicRestart` read via `Get-WebConfiguration`, F08 concurrent-write retry. Campaign 2612130554: F10 stale `periodicRestart` read-back → server-side stabilization; F01 brace names plan-rejected (winclient+provider+schema, docs regen); F02 quoted delete verified. Replay 2612131324 closes the original cycle-1 `blocked` reserve (base lifecycle re-exercised cleanly). 0 open. |
 | `iis_site` | PR #433 + salvos #423/#424, F01–F03, 3 `regress-*` | F01 ignored max `site_id` → NRE on destroy, F02 apostrophe breaking MWA XPath, F03 `site_id` conflict. |
 | `file_acl` | PR #434, cycles 1–2, F01+F02, 2 `regress-*` | F01 non-empty import plan (SID identity + preserve + computed), F02 case-insensitive rights validator. |
 | `directory` | PR #435, cycles 1–2, F01, 1 `regress-*` | F01 canonical `attributes` order + validators. |
