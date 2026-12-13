@@ -7,6 +7,9 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
@@ -15,6 +18,7 @@ import (
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -126,8 +130,129 @@ func (d *windowsIISBindingDataSource) Configure(_ context.Context, req datasourc
 	d.client = winclient.NewIISBindingClient(c)
 }
 
+// iisBindingDSDefaultTimeout bounds the data source Read when the
+// configuration omits the `timeouts` block, matching the sibling resource
+// default so a stalled session surfaces a timeout diagnostic instead of
+// blocking plan forever.
+const iisBindingDSDefaultTimeout = 10 * time.Minute
+
 // Read is a stub: provider-coder / test-engineer will implement the lookup
 // via winclient.WindowsIISBindingClient.Read.
-func (d *windowsIISBindingDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_iis_binding data source Read is not implemented yet (schema-architect stub).")
+func (d *windowsIISBindingDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsIISBindingDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := config.Timeouts.Read(ctx, iisBindingDSDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	site := strings.TrimSpace(config.SiteName.ValueString())
+	bindingInfoRaw := strings.TrimSpace(config.BindingInformation.ValueString())
+
+	// Normalise the binding_information Go-side so "**:80:host"-style and
+	// IPv6/host spellings resolve to the canonical form the client matches.
+	ip, port, host, err := winclient.ParseIISBindingInformation(bindingInfoRaw)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid binding_information", err.Error())
+		return
+	}
+	bindingInfo := winclient.BuildIISBindingInformation(ip, port, host)
+
+	protocolFilter := ""
+	if !config.Protocol.IsNull() && !config.Protocol.IsUnknown() {
+		protocolFilter = strings.ToLower(strings.TrimSpace(config.Protocol.ValueString()))
+	}
+
+	// Resolve the lookup protocol: an explicit filter is used verbatim
+	// (the client matches exact site + protocol + binding_information);
+	// otherwise probe http then https — the binding exists under exactly
+	// one of them.
+	candidates := []string{winclient.IISBindingProtocolHTTP, winclient.IISBindingProtocolHTTPS}
+	if protocolFilter != "" {
+		candidates = []string{protocolFilter}
+	}
+
+	tflog.Debug(ctx, "windows_iis_binding data source Read", map[string]interface{}{
+		"site_name":           site,
+		"binding_information": bindingInfo,
+		"protocol_filter":     protocolFilter,
+	})
+
+	var observed *winclient.IISBindingState
+	var lastErr error
+	for _, proto := range candidates {
+		st, rerr := d.client.Read(ctx, site, proto, bindingInfo)
+		if rerr != nil {
+			// A site_not_found / iis_not_installed / access error is
+			// terminal: the other protocol cannot succeed either.
+			if winclient.IsIISBindingError(rerr, winclient.IISBindingErrorSiteNotFound) ||
+				winclient.IsIISBindingError(rerr, winclient.IISBindingErrorIISNotInstalled) ||
+				winclient.IsIISBindingError(rerr, winclient.IISBindingErrorAccessDenied) {
+				addIISBindingDiag(&resp.Diagnostics, "Error reading Windows IIS binding", rerr)
+				return
+			}
+			lastErr = rerr
+			continue
+		}
+		if st != nil {
+			observed = st
+			break
+		}
+	}
+	if observed == nil {
+		if lastErr != nil {
+			addIISBindingDiag(&resp.Diagnostics, "Error reading Windows IIS binding", lastErr)
+			return
+		}
+		if protocolFilter != "" {
+			resp.Diagnostics.AddError(
+				"Windows IIS binding not found",
+				fmt.Sprintf("IIS binding %q (protocol %q) on site %q does not exist on the target host.", bindingInfo, protocolFilter, site),
+			)
+		} else {
+			resp.Diagnostics.AddError(
+				"Windows IIS binding not found",
+				fmt.Sprintf("IIS binding %q on site %q does not exist on the target host (probed http and https).", bindingInfo, site),
+			)
+		}
+		return
+	}
+
+	// Protocol verification filter: when the config sets a protocol it must
+	// equal the observed one (case-insensitive canonical compare).
+	if protocolFilter != "" && !strings.EqualFold(observed.Protocol, protocolFilter) {
+		resp.Diagnostics.AddError(
+			"Windows IIS binding not found",
+			fmt.Sprintf("IIS binding %q on site %q uses protocol %q, not the requested %q.", bindingInfo, site, observed.Protocol, protocolFilter),
+		)
+		return
+	}
+
+	state := windowsIISBindingDataSourceModel{
+		ID:                   types.StringValue(winclient.IISBindingID(observed.SiteName, observed.Protocol, observed.BindingInformation)),
+		SiteName:             types.StringValue(observed.SiteName),
+		BindingInformation:   types.StringValue(observed.BindingInformation),
+		Protocol:             types.StringValue(observed.Protocol),
+		IPAddress:            types.StringValue(observed.IPAddress),
+		Port:                 types.Int64Value(observed.Port),
+		HostHeader:           types.StringValue(observed.HostHeader),
+		CertificateHash:      types.StringValue(observed.CertificateThumbprint),
+		CertificateStoreName: types.StringValue(observed.CertificateStoreName),
+		SSLFlags:             types.Int64Value(observed.SslFlags),
+		Timeouts:             config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_iis_binding data source Read end", map[string]interface{}{
+		"id":       state.ID.ValueString(),
+		"protocol": observed.Protocol,
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
