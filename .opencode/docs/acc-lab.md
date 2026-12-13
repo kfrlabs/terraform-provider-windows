@@ -1,27 +1,27 @@
-# Lab d'acceptance Terraform : LAB 201 → LAB 203
+# Terraform acceptance lab: LAB 201 → LAB 203
 
-Référence partagée par `/terraform/acc-resource` et les subagents `acc/*`. Lis ce fichier avant toute action sur le lab.
+Shared reference for `/terraform/acc-resource` and the `acc/*` subagents. Read this file before any action on the lab.
 
 ## Machines
 
-| Rôle | Hôte | Détails |
+| Role | Host | Details |
 |---|---|---|
-| Contrôleur Terraform | LAB 201 — `172.18.122.201` (`LAB-WINDOCKER-01`) | Terraform `C:\Ecritel\Tools\terraform\terraform.exe` (dans le PATH). **Go absent** : on ne compile jamais sur 201. |
-| Cible managée | LAB 203 — `172.18.122.203` (Windows Server 2025, PowerShell 5.1) | Joignable depuis 201 en SSH (port 22). |
+| Terraform controller | LAB 201 — `172.18.122.201` (`LAB-WINDOCKER-01`) | Terraform `C:\Ecritel\Tools\terraform\terraform.exe` (on the PATH). **No Go**: never compile on 201. |
+| Managed target | LAB 203 — `172.18.122.203` (Windows Server 2025, PowerShell 5.1) | Reachable from 201 via SSH (port 22). |
 
-LAB 201 est exclusivement le contrôleur, LAB 203 exclusivement la cible. Ne jamais inverser les rôles.
+LAB 201 is exclusively the controller, LAB 203 exclusively the target. Never swap the roles.
 
-Accès depuis OpenChamber (compte `adminlocalecritel`, authentification par clé déjà en place).
-Pattern durci obligatoire (voir § Garde-fous temporels) — `timeout` + vivacité, jamais de `ssh`/`scp` nu :
+Access from OpenChamber (`adminlocalecritel` account, key auth already in place).
+Mandatory hardened pattern (see Time guardrails) — `timeout` + liveness, never a bare `ssh`/`scp`:
 
 ```bash
 timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.201 'powershell -NoProfile -Command "..."'
 timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.203 'powershell -NoProfile -Command "..."'
 ```
 
-Ne jamais demander de mot de passe ni de clé privée en chat, ne jamais désactiver la vérification de host key.
+Never ask for a password or private key in chat, never disable host key verification.
 
-## Bloc provider des scénarios (exécutés sur 201, ciblant 203)
+## Provider block for scenarios (run on 201, targeting 203)
 
 ```hcl
 terraform {
@@ -38,11 +38,11 @@ provider "windows" {
 }
 ```
 
-Les secrets éventuels (mots de passe de comptes de test) passent par `TF_VAR_*` dans l'environnement de la session PowerShell, jamais dans un fichier `.tf`, un log ou un argument `-var`.
+Any secrets (test account passwords) go through `TF_VAR_*` in the PowerShell session environment, never in a `.tf` file, log, or `-var` argument.
 
-## Build du provider (local, Docker, cross-compilation)
+## Provider build (local, Docker, cross-compilation)
 
-Go n'est installé ni dans OpenChamber ni sur 201 : on compile dans un conteneur `golang` sur le démon Docker local. Le chemin de bind mount est celui de l'**hôte Docker** :
+Go is installed neither in OpenChamber nor on 201: compile in a `golang` container on the local Docker daemon. The bind mount path is the **Docker host's**:
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
@@ -52,20 +52,20 @@ docker run --rm --user "$(id -u):$(id -g)" \
   golang:1.26 go build -buildvcs=false -o /src/dist/acc/terraform-provider-windows.exe .
 ```
 
-Même image (sans `GOOS`/`GOARCH`) pour `go build ./...`, `go vet ./...`, `gofmt -l .` et `go test -short ./...`. `dist/`, `.gocache/` et `.gomodcache/` sont gitignorés.
+Same image (without `GOOS`/`GOARCH`) for `go build ./...`, `go vet ./...`, `gofmt -l .`, and `go test -short ./...`. `dist/`, `.gocache/`, and `.gomodcache/` are gitignored.
 
-## Arborescence d'un run
+## Run layout
 
-`<r>` = nom de la resource sans `windows_` ; `<run_id>` = `date -u +%y%m%d%H%M`.
+`<r>` = resource name without `windows_`; `<run_id>` = `date -u +%y%m%d%H%M`.
 
-| Local (gitignoré) `WORK_DIR=work/acc/<r>/<run_id>/` | LAB 201 `LAB_DIR=C:\lab\terraform-windows-test\acc\<r>\<run_id>\` |
+| Local (gitignored) `WORK_DIR=work/acc/<r>/<run_id>/` | LAB 201 `LAB_DIR=C:\lab\terraform-windows-test\acc\<r>\<run_id>\` |
 |---|---|
-| `scenarios.yaml`, `scenarios/<id>/*.tf` | `<id>\*.tf` + state isolé du scénario |
+| `scenarios.yaml`, `scenarios/<id>/*.tf` | `<id>\*.tf` + per-scenario isolated state |
 | `run_report.yaml`, `findings.yaml`, `REPORT.md`, `logs/` | `bin\terraform-provider-windows.exe`, `terraform.rc`, `logs\` |
 
-Upload : `scp -q -o BatchMode=yes <fichier> "adminlocalecritel@172.18.122.201:C:/lab/terraform-windows-test/acc/<r>/<run_id>/bin/"` (créer les dossiers d'abord avec `New-Item -ItemType Directory -Force`). `scp -r` pour un dossier de scénario.
+Upload: `scp -q -o BatchMode=yes <file> "adminlocalecritel@172.18.122.201:C:/lab/terraform-windows-test/acc/<r>/<run_id>/bin/"` (create folders first with `New-Item -ItemType Directory -Force`). `scp -r` for a scenario folder.
 
-`LAB_DIR\terraform.rc` :
+`LAB_DIR\terraform.rc`:
 
 ```hcl
 provider_installation {
@@ -76,32 +76,32 @@ provider_installation {
 }
 ```
 
-Chaque commande Terraform s'exécute ainsi, et l'exit code est toujours capturé :
+Each Terraform command runs this way, and the exit code is always captured:
 
 ```powershell
 $env:TF_CLI_CONFIG_FILE = 'C:\lab\terraform-windows-test\acc\<r>\<run_id>\terraform.rc'
 terraform -chdir='<LAB_DIR>\<id>' plan -input=false -no-color *> '<LAB_DIR>\logs\<id>-<n>-plan.log'; $LASTEXITCODE
 ```
 
-Utilise `plan -detailed-exitcode` pour l'idempotence (0 = aucun changement, 2 = diff, 1 = erreur).
+Use `plan -detailed-exitcode` for idempotence (0 = no change, 2 = diff, 1 = error).
 
-## Règles du lab (non négociables)
+## Lab rules (non-negotiable)
 
-- Ne touche **jamais** aux fichiers à la racine de `C:\lab\terraform-windows-test` (binaire provider partagé, `terraform.tfstate`, `terraform.tfvars`, `.tf` existants) ni aux autres dossiers de campagnes : tout se passe sous `acc\<r>\<run_id>\`.
-- Tout objet Windows créé porte le préfixe `tfacc-<run_id>` (ou `tfacc<run_id>` quand le nom n'accepte pas `-`), pour un nettoyage ciblé et sûr.
-- Ne jamais viser l'interface MGMT (`172.18.122.203`) avec `dns_client`, `net_ip_address` ou `net_route` : interface `TEST` uniquement.
-- Jamais d'écriture via `hostname`, `domain_membership`, `disk`, `partition` ou `volume` sans autorisation explicite de l'utilisateur : ces scénarios sont documentés `risk: forbidden` et non exécutés.
-- Singletons (`timezone`, `ntp`, `power_plan`, `eventlog`, `firewall_profile`, …) : toujours `restore_on_destroy = true` quand l'attribut existe, et vérifier l'état d'origine après destroy.
-- Pas de modification destructive de domaine, firewall, réseau, routage ou service critique.
-- Horloge de 203 décalée d'environ +7 h (cosmétique, ex. `install_date`). Les téléchargements `http://` non TLS échouent depuis 203.
-- Ne jamais déclarer un test réussi sans exécution réelle ; `terraform validate` seul ne prouve rien.
+- Never touch files at the root of `C:\lab\terraform-windows-test` (shared provider binary, `terraform.tfstate`, `terraform.tfvars`, existing `.tf`) or other campaigns' folders: everything stays under `acc\<r>\<run_id>\`.
+- Every Windows object created carries the `tfacc-<run_id>` prefix (or `tfacc<run_id>` when `-` is not accepted in the name), for targeted, safe cleanup.
+- Never target the MGMT interface (`172.18.122.203`) with `dns_client`, `net_ip_address`, or `net_route`: `TEST` interface only.
+- No writes via `hostname`, `domain_membership`, `disk`, `partition`, or `volume` without explicit user authorization: these scenarios are documented `risk: forbidden` and never executed.
+- Singletons (`timezone`, `ntp`, `power_plan`, `eventlog`, `firewall_profile`, …): always `restore_on_destroy = true` when the attribute exists, and verify the original state after destroy.
+- No destructive modification of domain, firewall, network, routing, or critical services.
+- 203's clock is offset by ~7 h (cosmetic, e.g. `install_date`). Non-TLS `http://` downloads fail from 203.
+- Never declare a test passed without a live run; `terraform validate` alone proves nothing.
 
-## Garde-fous temporels (non négociables)
+## Time guardrails (non-negotiable)
 
-Constat (matrice 2612052105, cycle 10 `certificate`) : un script distant terminé (`##DONE` reçu) mais la session `ssh` jamais refermée — processus enfant fantôme sur 201 gardant le pipe ouvert, `powershell.exe` orphelins vieux d'un mois, `ssh` de campagne survivant 3 jours. Aucune commande vers le lab ne doit pouvoir attendre indéfiniment.
+Known case (matrix 2612052105, `certificate` cycle 10): a finished remote script (`##DONE` received) but the `ssh` session never closed — a ghost child process on 201 keeping the pipe open, month-old orphaned `powershell.exe`, a campaign `ssh` surviving 3 days. No lab-bound command may wait forever.
 
-- **Tout `ssh`/`scp` vers 201/203 passe par `timeout -s KILL`** (GNU coreutils, présent dans OpenChamber) avec les flags de vivacité du pattern ci-dessus. Plafonds : sondes et smoke ≤ 120 s ; commande unitaire ≤ 600 s ; script de scénario entier ≤ 1800 s. Un `timeout` qui tue = `infra_error` (pas un bug provider), documenté avec la commande et le plafond, puis suite du run (retry ≤ 2 fois à l'identique, ensuite escalade — jamais de retry aveugle infini).
-- **Deadline par scénario : 30 min** (voir `acc/lab-runner`) : à l'expiration, scénario marqué `timeout`, destroy + cleanup quand même exécutés, logs partiels rapatriés, scénario suivant.
-- **Deadline par cycle : 120 min** (voir `acc/cycles-runner`) : à l'expiration, cleanup, rapport, cycle suivant (ou arrêt `blocked` si le lab est coincé, 2 cycles coincés de suite → fin de campagne).
-- **Reaper en preflight** (voir `acc/lab-preflight`) : le lab est strictement séquentiel, donc tout `powershell.exe`/`terraform.exe` sur 201 et tout `ssh` local vers 201/203 antérieurs au `RUN_ID` courant sont stale par construction (plafond 1800 s ⇒ un `ssh` lab vieux de plus de 3600 s est forcément fantôme) : les tuer et consigner.
-- **Règle d'or** : aucun `shell` vers le lab sans borne temporelle explicite, côté OpenChamber (`timeout`) comme côté distant (étapes non interactives, `-input=false`, `TF_IN_AUTOMATION=1`, jamais d'attente sur stdin).
+- **Every `ssh`/`scp` to 201/203 goes through `timeout -s KILL`** (GNU coreutils, present in OpenChamber) with the liveness flags from the pattern above. Ceilings: probes and smoke ≤ 120 s; single command ≤ 600 s; whole scenario script ≤ 1800 s. A `timeout` kill = `infra_error` (not a provider bug), documented with the command and ceiling, then continue the run (retry ≤ 2 times identically, then escalate — never blind infinite retry).
+- **Per-scenario deadline: 30 min** (see `acc/lab-runner`): on expiry, scenario marked `timeout`, destroy + cleanup still run, partial logs retrieved, next scenario.
+- **Per-cycle deadline: 120 min** (see `acc/cycles-runner`): on expiry, cleanup, report, next cycle (or `blocked` stop if the lab is stuck, 2 stuck cycles in a row → end of campaign).
+- **Reaper in preflight** (see `acc/lab-preflight`): the lab is strictly sequential, so any `powershell.exe`/`terraform.exe` on 201 and any local `ssh` to 201/203 older than the current `RUN_ID` is stale by construction (1800 s ceiling ⇒ a lab `ssh` older than 3600 s is necessarily a ghost): kill and record them (`reaped`).
+- **Golden rule**: no shell to the lab without an explicit time bound, on the OpenChamber side (`timeout`) and on the remote side (non-interactive steps, `-input=false`, `TF_IN_AUTOMATION=1`, never wait on stdin).

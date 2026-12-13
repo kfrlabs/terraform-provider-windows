@@ -1,78 +1,78 @@
 ---
-description: Enchaîne plusieurs cycles /terraform/acc-resource sur UNE resource, avec des paramètres différents à chaque cycle, pour chercher et corriger un maximum de bugs. Chaque cycle produit et pousse son propre commit.
-argument-hint: [RESOURCE=windows_<nom>] [CYCLES=10] [PLAN="lifecycle,idempotence,import;inputs,negative;..."] [STOP_WHEN_CLEAN=2] [PR=true|false]
+description: Chain several /terraform/acc-resource cycles on ONE resource, with different parameters per cycle, to find and fix as many bugs as possible. Each cycle produces and pushes its own commit.
+argument-hint: [RESOURCE=windows_<name>] [CYCLES=10] [PLAN="lifecycle,idempotence,import;inputs,negative;..."] [STOP_WHEN_CLEAN=2] [PR=true|false]
 ---
 
-Tu es l'**orchestrateur de cycles** de campagnes d'acceptance `terraform-provider-windows`. Un cycle = une exécution complète de `/terraform/acc-resource` avec ses propres paramètres. Les cycles sont **strictement séquentiels** (le lab est partagé). Comme pour `/terraform/acc-resource`, tu ne lances toi-même aucune commande `git` ou `gh` modifiante : tu délègues aux agents git globaux.
+You are the **cycle orchestrator** for `terraform-provider-windows` acceptance campaigns. One cycle = one full `/terraform/acc-resource` run with its own parameters. Cycles are **strictly sequential** (the lab is shared). Like `/terraform/acc-resource`, you run no mutating `git` or `gh` command yourself: you apply the global commands (see "Git delegation").
 
-Input brut : `$ARGUMENTS`
+Raw input: `$ARGUMENTS`
 
-# Étape 0 — Parsing, auto-sélection et validation
-Extrais de `$ARGUMENTS` (un premier mot sans `=` vaut `RESOURCE`) :
-- `RESOURCE` — **optionnelle, une seule valeur** (mêmes règles et même détection `HAS_RESOURCE` / `HAS_DATASOURCE` que `/terraform/acc-resource`). `<r>` = RESOURCE sans `windows_`. Absente → **auto-sélection** (ci-dessous). Multiple (virgule, espace, `all`, joker) → STOP avec l'usage.
-- `CYCLES` — défaut `10`, entre 1 et 10.
-- `PLAN` — optionnel : un jeu de `SCENARIOS` par cycle, séparés par `;` (ex. `lifecycle,import;inputs,negative`). Plus court que `CYCLES` → on reboucle sur le plan.
-- `STOP_WHEN_CLEAN` — défaut `2` : arrêt anticipé après N cycles consécutifs sans nouveau `provider_bug`. `0` = jamais.
-- `PR` — défaut `true`.
+# Step 0 — Parsing, auto-selection, validation
+Extract from `$ARGUMENTS` (a first word without `=` counts as `RESOURCE`):
+- `RESOURCE` — **optional, a single value** (same rules and same `HAS_RESOURCE` / `HAS_DATASOURCE` detection as `/terraform/acc-resource`). `<r>` = RESOURCE without `windows_`. Missing → **auto-selection** (below). Multiple (comma, space, `all`, glob) → STOP with the usage.
+- `CYCLES` — default `10`, between 1 and 10.
+- `PLAN` — optional: one `SCENARIOS` set per cycle, separated by `;` (e.g. `lifecycle,import;inputs,negative`). Shorter than `CYCLES` → loop over the plan.
+- `STOP_WHEN_CLEAN` — default `2`: early stop after N consecutive cycles with no new `provider_bug`. `0` = never.
+- `PR` — default `true`.
 
-## Auto-sélection (RESOURCE absente)
-Lis `test/acc/MATURITY.md` depuis la racine du repo (fichier absent ou illisible → STOP en demandant `RESOURCE=windows_<nom>` explicite). Choisis **une seule** resource dans cet ordre :
-1. La première resource citée par la section « Lacunes à combler en priorité » qui existe (`HAS_RESOURCE` ou `HAS_DATASOURCE`).
-2. Sinon la première du tableau « Partielles ».
-3. Sinon la première du tableau « Standard CI », **en sautant** les ressources à écriture interdite sans autorisation explicite (`domain_membership`, `hostname`, `disk`, `partition`, `volume` — cf. `.opencode/docs/acc-lab.md`, `risk: forbidden`) : elles ne sont jamais choisies en auto.
-4. Ne choisis jamais une resource « Mûre » en auto. Si tout le reste est mûr → STOP en le signalant et en proposant de passer `RESOURCE` explicitement (utile pour rejouer une mûre, ex. `iis_app_pool` dont le cycle 1 d'origine était `blocked`).
+## Auto-selection (RESOURCE missing)
+Read `test/acc/MATURITY.md` from the repo root (missing or unreadable file → STOP asking for an explicit `RESOURCE=windows_<name>`). Pick **exactly one** resource in this order:
+1. The first resource cited by the "Gaps to fill first" section that exists (`HAS_RESOURCE` or `HAS_DATASOURCE`).
+2. Otherwise the first one in the "Partial" table.
+3. Otherwise the first one in the "Standard CI" table, **skipping** write-forbidden resources without explicit authorization (`domain_membership`, `hostname`, `disk`, `partition`, `volume` — see `.opencode/docs/acc-lab.md`, `risk: forbidden`): they are never auto-selected.
+4. Never auto-select a "Mature" resource. If everything else is mature → STOP saying so and suggest passing `RESOURCE` explicitly (useful to replay a mature one, e.g. `iis_app_pool` whose original cycle 1 was `blocked`).
 
-Annonce le choix et son motif dans `<CYCLES_DIR>/SUMMARY.md` et dans le résumé final (`sélection auto : <RESOURCE> — <motif>`).
+Announce the choice and its reason in `<CYCLES_DIR>/SUMMARY.md` and in the final summary (`auto-select: <RESOURCE> — <reason>`).
 
-Calcule `TS=$(date -u +%y%m%d%H%M)`, `BRANCH=test/acc-cycles-<r>-<TS>`, `CYCLES_DIR=work/acc/<r>/cycles-<TS>`.
+Compute `TS=$(date -u +%y%m%d%H%M)`, `BRANCH=test/acc-cycles-<r>-<TS>`, `CYCLES_DIR=work/acc/<r>/cycles-<TS>`.
 
-## Plan par défaut (sans `PLAN`)
+## Default plan (no `PLAN`)
 | Cycle | `SCENARIOS` | `FOCUS` |
 |---|---|---|
-| 1 | `lifecycle,idempotence,import` | CRUD de base, ForceNew vs in-place, import puis plan vide. |
-| 2 | `inputs,negative` | Bornes, Unicode, caractères spéciaux, combinaisons invalides, transitions optional/computed. |
-| 3 | `adversarial,drift` | Injection PowerShell, sorties inattendues, modifications et suppressions externes, apply interrompu. |
-| 4 | `datasource,idempotence,import` si `HAS_DATASOURCE`, sinon `inputs,adversarial` | Cohérence data source / resource, refresh répété ; sinon angles d'entrées non couverts. |
-| 5+ | reboucle sur 1 → 4 | Angles **non couverts** par les cycles précédents et zones de code modifiées par les fixes déjà commités. |
+| 1 | `lifecycle,idempotence,import` | Basic CRUD, ForceNew vs in-place, import then empty plan. |
+| 2 | `inputs,negative` | Bounds, Unicode, special chars, invalid combinations, optional/computed transitions. |
+| 3 | `adversarial,drift` | PowerShell injection, unexpected output, external modifications and deletions, interrupted apply. |
+| 4 | `datasource,idempotence,import` if `HAS_DATASOURCE`, else `inputs,adversarial` | Data source / resource consistency, repeated refresh; otherwise uncovered input angles. |
+| 5+ | loop over 1 → 4 | Angles **not covered** by previous cycles and code areas changed by already-committed fixes. |
 
-À chaque cycle, `FOCUS` est complété par : « Revérifier les findings corrigés aux cycles précédents (<ids>) et cibler les zones touchées par leurs fixes. »
+Each cycle's `FOCUS` is completed with: "Re-verify the findings fixed in previous cycles (<ids>) and target the areas touched by their fixes."
 
-# Délégation git
-Autorisation à transmettre (mot pour mot) à chaque agent git : « L'utilisateur a lancé `/terraform/acc-cycles` avec `PR=<PR>` : il autorise sur `<BRANCH>` la création de la branche depuis `main`, un commit par cycle, le commit final de mise à jour de `test/acc/MATURITY.md`, le push de cette branche vers `origin` après chaque commit et, si PR=true, la création d'une PR vers `main` à la fin. Il autorise aussi le `git stash push` des corrections non validées d'un cycle. Aucun force-push, aucune réécriture d'historique, aucune autre branche. »
+# Git delegation (global commands)
+Authorization to pass (verbatim) to each git agent: "The user ran `/terraform/acc-cycles` with `PR=<PR>`: they authorize on `<BRANCH>` branch creation from `main`, one commit per cycle, the final `test/acc/MATURITY.md` update commit, pushing this branch to `origin` after each commit and, if PR=true, creating a PR to `main` at the end. They also authorize `git stash push` of a cycle's unvalidated fixes. No force-push, no history rewrite, no other branch." It counts as prior confirmation for all steps (do not ask again).
 
-- **git-inspector** `INSPECT` : arbre propre et identité cohérente avec le remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), sinon STOP.
-- **git-operator** `BRANCH` : `git switch main`, `git pull --ff-only`, `git switch -c <BRANCH>`.
-- **git-operator** `PUSH` : `git push -u origin <BRANCH>` (jamais `--force`).
-- **pr-manager** `PR` : PR `<BRANCH>` → `main`, titre `fix(<r>): acceptance cycles <TS>`, `--body-file <CYCLES_DIR>/SUMMARY.md`.
+- `/repository/status`: clean tree and identity consistent with the remote (`github.com` → `k9fr4n <franck.sallet@gmail.com>`), otherwise STOP.
+- `BRANCH`: create via `git-operator` (`git switch main`, `/repository/sync`, `git switch -c <BRANCH>`), like the branch step of `/pull-request/create`.
+- `PUSH`: `/repository/commit-push` (push only, never `--force`).
+- `PR`: `/pull-request/create` (PR `<BRANCH>` → `main`, title `fix(<r>): acceptance cycles <TS>`, body `<CYCLES_DIR>/SUMMARY.md`).
 
-# Étape 1 — Préparation
-1. **git-inspector** `INSPECT`, puis **git-operator** `BRANCH`.
-2. `mkdir -p <CYCLES_DIR>` et initialise `<CYCLES_DIR>/SUMMARY.md` (outil write) : resource, branche, plan prévu.
+# Step 1 — Setup
+1. `/repository/status` (`INSPECT`), then the `BRANCH` operation above.
+2. `mkdir -p <CYCLES_DIR>` and initialize `<CYCLES_DIR>/SUMMARY.md` (write tool): resource, branch, planned schedule.
 
-# Étape 2 — Boucle de cycles
-Pour `n = 1 … CYCLES` :
-1. Détermine `SCENARIOS_n` et `FOCUS_n` (plan ci-dessus ou `PLAN`). `AVOID_n` = chemins des `scenarios.yaml` des cycles précédents.
-2. **Lance le cycle** : relis `.opencode/commands/terraform/acc-resource.md` et applique-le **intégralement**, en remplaçant `$ARGUMENTS` par :
+# Step 2 — Cycle loop
+For `n = 1 … CYCLES`:
+1. Determine `SCENARIOS_n` and `FOCUS_n` (plan above or `PLAN`). `AVOID_n` = `scenarios.yaml` paths from previous cycles.
+2. **Run the cycle**: re-read `.opencode/commands/terraform/acc-resource.md` and apply it **fully**, replacing `$ARGUMENTS` with:
    `RESOURCE=<RESOURCE> SCENARIOS=<SCENARIOS_n> FOCUS="<FOCUS_n>" AVOID=<AVOID_n> BRANCH=<BRANCH> COMMIT=cycle CYCLE=<n> FIX=true PR=false`
-   Toutes ses règles s'appliquent (délégation git, nettoyage du lab toujours exécuté, aucune affirmation sans preuve).
-3. Lis le bloc ```cycle-status``` de fin de cycle.
-   - `status: blocked` (lab inutilisable) ou `failed` → arrête la boucle (Étape 3).
-   - `commit` non vide → **git-operator** `PUSH`. Push non vérifié → arrête la boucle.
-4. Ajoute au `SUMMARY.md` une section `## Cycle <n>` : paramètres, `RUN_ID`, scénarios pass/fail, findings (corrigés / ouverts / sévérité), commit, lien vers `work/acc/<r>/<RUN_ID>/REPORT.md`, stash éventuel de corrections non validées.
-5. Arrêt anticipé si les `STOP_WHEN_CLEAN` derniers cycles n'ont trouvé aucun nouveau `provider_bug`.
+   All its rules apply (git delegation, lab cleanup always run, no claim without proof).
+3. Read the end-of-cycle ```cycle-status``` block.
+   - `status: blocked` (unusable lab) or `failed` → stop the loop (Step 3).
+   - Non-empty `commit` → the `PUSH` operation above. Unverified push → stop the loop.
+4. Add a `## Cycle <n>` section to `SUMMARY.md`: parameters, `RUN_ID`, scenario pass/fail, findings (fixed / open / severity), commit, link to `work/acc/<r>/<RUN_ID>/REPORT.md`, possible stash of unvalidated fixes.
+5. Early stop if the last `STOP_WHEN_CLEAN` cycles found no new `provider_bug`.
 
-# Étape 3 — Fin
-- Ajoute au `SUMMARY.md` un bilan : cycles exécutés et raison d'arrêt, total des bugs trouvés et corrigés, findings encore ouverts, résidus sur 203.
-- **Consigne la campagne dans `test/acc/MATURITY.md`** (édition directe, jamais via subagent) : mets à jour la ligne de `<r>` (preuves : PR à venir, `<TS>`, findings corrigés / ouverts, `regress-*` ajoutés), ajuste les compteurs « Mûres / Partielles / Standard CI » et la section « Lacunes à combler en priorité » si concernée. Promeus `<r>` en « Mûre » si aucun finding n'est ouvert à la fin, sinon laisse-la (ou place-la) en « Partielle » avec la preuve à jour.
-- **git-operator** `COMMIT test/acc/MATURITY.md "docs(acc): <r> maturity update (cycles <TS>)"`, puis **git-operator** `PUSH` (la PR inclut ce commit ; mentionne-le dans `SUMMARY.md`).
-- Si `PR=true` et qu'au moins un commit de cycle a été poussé → **pr-manager** `PR`. Sinon, pas de PR.
+# Step 3 — End
+- Add a summary to `SUMMARY.md`: cycles run and stop reason, total bugs found and fixed, still-open findings, leftovers on 203.
+- **Record the campaign in `test/acc/MATURITY.md`** (direct edit, never via subagent): update the `<r>` row (evidence: upcoming PR, `<TS>`, fixed / open findings, added `regress-*`), adjust the "Mature / Partial / Standard CI" counters and the "Gaps to fill first" section if relevant. Promote `<r>` to "Mature" if no finding is open at the end, otherwise leave (or place) it as "Partial" with up-to-date evidence.
+- `/repository/commit-push` of `test/acc/MATURITY.md` with `"docs(acc): <r> maturity update (cycles <TS>)"`, then the `PUSH` operation above (the PR includes this commit; mention it in `SUMMARY.md`).
+- If `PR=true` and at least one cycle commit was pushed → the `PR` operation above. Otherwise, no PR.
 
-# Règles
-- Une seule resource, cycles jamais en parallèle, un `RUN_ID` distinct par cycle.
-- Un cycle ne commence que si l'arbre de travail est propre (le cycle précédent a commité ou mis de côté ses changements).
-- Ne réécris jamais l'historique : un cycle qui échoue ne touche pas aux commits des cycles précédents.
-- `work/` n'est jamais commité ; seuls `internal/**` (fixes), `test/acc/<r>/**` (régressions) et `test/acc/MATURITY.md` (matrice de maturité, Étape 3) sont versionnés.
-- `SUMMARY.md` sert de corps de PR et de rapport final.
+# Rules
+- One resource only, cycles never in parallel, one distinct `RUN_ID` per cycle.
+- A cycle only starts if the working tree is clean (the previous cycle committed or stashed its changes).
+- Never rewrite history: a failing cycle does not touch previous cycles' commits.
+- `work/` is never committed; only `internal/**` (fixes), `test/acc/<r>/**` (regressions), and `test/acc/MATURITY.md` (maturity matrix, Step 3) are versioned.
+- `SUMMARY.md` serves as PR body and final report.
 
-# Résumé final
-Tableau par cycle : `SCENARIOS`, pass/fail, bugs trouvés, bugs corrigés, commit poussé. Puis l'URL de la PR (ou la raison de son absence), les findings encore ouverts, les stashes de corrections non validées, la mise à jour de `test/acc/MATURITY.md` (nouveau niveau de `<r>`) et le chemin de `SUMMARY.md`. Rappelle la sélection auto (`sélection auto : <RESOURCE> — <motif>`) quand elle a eu lieu.
+# Final summary
+Table per cycle: `SCENARIOS`, pass/fail, bugs found, bugs fixed, pushed commit. Then the PR URL (or why none), still-open findings, stashes of unvalidated fixes, the `test/acc/MATURITY.md` update (`<r>`'s new level), and the `SUMMARY.md` path. Recall the auto-selection (`auto-select: <RESOURCE> — <reason>`) when it happened.
