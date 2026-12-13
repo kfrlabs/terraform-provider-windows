@@ -214,6 +214,29 @@ func (d *windowsIISBindingDataSource) Read(ctx context.Context, req datasource.R
 			return
 		}
 		if protocolFilter != "" {
+			// A filtered miss is ambiguous: winclient Read maps an
+			// absent binding to (nil, nil), so the binding may exist
+			// under the other protocol. Probe it so a protocol
+			// mismatch surfaces the "not the requested" diagnostic
+			// instead of "does not exist".
+			other := winclient.IISBindingProtocolHTTPS
+			if strings.EqualFold(protocolFilter, winclient.IISBindingProtocolHTTPS) {
+				other = winclient.IISBindingProtocolHTTP
+			}
+			if st, oerr := d.client.Read(ctx, site, other, bindingInfo); oerr != nil {
+				addIISBindingDiag(&resp.Diagnostics, "Error reading Windows IIS binding", oerr)
+				return
+			} else if st != nil {
+				actual := st.Protocol
+				if actual == "" {
+					actual = other
+				}
+				resp.Diagnostics.AddError(
+					"Windows IIS binding not found",
+					fmt.Sprintf("IIS binding %q on site %q uses protocol %q, not the requested %q.", bindingInfo, site, actual, protocolFilter),
+				)
+				return
+			}
 			resp.Diagnostics.AddError(
 				"Windows IIS binding not found",
 				fmt.Sprintf("IIS binding %q (protocol %q) on site %q does not exist on the target host.", bindingInfo, protocolFilter, site),

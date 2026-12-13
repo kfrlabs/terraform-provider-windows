@@ -26,6 +26,10 @@ type fakeIISBindingClientDS struct {
 	readOut *winclient.IISBindingState
 	readErr error
 
+	// readFunc, when set, overrides readOut/readErr with per-call
+	// behavior (e.g. per-protocol responses for filter tests).
+	readFunc func(ctx context.Context, site, protocol, bindingInformation string) (*winclient.IISBindingState, error)
+
 	lastSite, lastProto, lastInfo string
 	calls                         int
 	deadline                      time.Time
@@ -36,6 +40,9 @@ func (f *fakeIISBindingClientDS) Read(ctx context.Context, site, protocol, bindi
 	f.lastSite, f.lastProto, f.lastInfo = site, protocol, bindingInformation
 	f.calls++
 	f.deadline, f.ok = ctx.Deadline()
+	if f.readFunc != nil {
+		return f.readFunc(ctx, site, protocol, bindingInformation)
+	}
 	return f.readOut, f.readErr
 }
 
@@ -448,5 +455,88 @@ func TestIISBindingDSRead_GenericError(t *testing.T) {
 
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error from generic read error")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — protocol filter miss disambiguation (F35)
+// ---------------------------------------------------------------------------
+
+// Read — filtered miss where the binding exists under the other protocol
+// must report the mismatch ("not the requested"), not "does not exist".
+func TestIISBindingDSRead_FilterMismatch(t *testing.T) {
+	httpState := okIISBindingDSState() // http, *:80:example.com
+	fake := &fakeIISBindingClientDS{
+		readFunc: func(_ context.Context, _, protocol, _ string) (*winclient.IISBindingState, error) {
+			if protocol == winclient.IISBindingProtocolHTTP {
+				return httpState, nil
+			}
+			return nil, nil // filtered protocol misses
+		},
+	}
+	d := &windowsIISBindingDataSource{client: fake}
+	proto := "https"
+	cfg := iisBindDSConfig("Default Web Site", "*:80:example.com", &proto)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected mismatch error for wrong protocol filter")
+	}
+	if fake.calls != 2 {
+		t.Errorf("calls = %d, want 2 (filtered probe + other-protocol probe)", fake.calls)
+	}
+	detail := resp.Diagnostics[0].Detail()
+	if !strings.Contains(detail, "not the requested") {
+		t.Errorf("detail = %q, want the mismatch message", detail)
+	}
+	if !strings.Contains(detail, `"http"`) || !strings.Contains(detail, `"https"`) {
+		t.Errorf("detail = %q, want both protocols named", detail)
+	}
+}
+
+// Read — filtered miss on both protocols stays "does not exist".
+func TestIISBindingDSRead_FilterMissBothProtocols(t *testing.T) {
+	fake := &fakeIISBindingClientDS{readOut: nil, readErr: nil}
+	d := &windowsIISBindingDataSource{client: fake}
+	proto := "https"
+	cfg := iisBindDSConfig("Default Web Site", "*:80:example.com", &proto)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected not-found error for absent binding")
+	}
+	if fake.calls != 2 {
+		t.Errorf("calls = %d, want 2 (filtered probe + other-protocol probe)", fake.calls)
+	}
+	detail := resp.Diagnostics[0].Detail()
+	if !strings.Contains(detail, "does not exist") {
+		t.Errorf("detail = %q, want the not-found message", detail)
+	}
+	if strings.Contains(detail, "not the requested") {
+		t.Errorf("detail = %q, must not report a mismatch when neither protocol has the binding", detail)
+	}
+}
+
+// Read — safety-net branch: a client that returns a mismatched-protocol
+// state on the filtered probe still yields the mismatch diagnostic.
+func TestIISBindingDSRead_ProtocolMismatchSafetyNet(t *testing.T) {
+	st := okIISBindingDSState() // http state despite https filter
+	fake := &fakeIISBindingClientDS{readOut: st}
+	d := &windowsIISBindingDataSource{client: fake}
+	proto := "https"
+	cfg := iisBindDSConfig("Default Web Site", "*:80:example.com", &proto)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected mismatch error from safety-net branch")
+	}
+	if detail := resp.Diagnostics[0].Detail(); !strings.Contains(detail, "not the requested") {
+		t.Errorf("detail = %q, want the mismatch message", detail)
 	}
 }
