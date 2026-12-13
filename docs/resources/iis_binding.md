@@ -104,12 +104,12 @@ resource "windows_iis_binding" "https" {
 ### Required
 
 - `port` (Number) Port to listen on (1-65535). Binding the SSH management port is refused fail-closed (`would_lock_out`). Immutable after creation (ForceNew).
-- `protocol` (String) Binding protocol. One of `http`, `https`. Immutable after creation (ForceNew).
+- `protocol` (String) Binding protocol. One of `http`, `https` (case-insensitive, canonical lower-case). Immutable after creation (ForceNew).
 - `site_name` (String) Owning IIS site. 1-64 characters; must not contain `/ \ [ ] : ; , ? * " < > |` and must not have leading or trailing spaces. The site must already exist (manage it with `windows_iis_site`); it is never created implicitly. Immutable after creation (ForceNew).
 
 ### Optional
 
-- `certificate_store_name` (String) LocalMachine store holding the certificate. One of `My`, `WebHosting`. Only meaningful alongside `certificate_thumbprint`. Updated in place. Defaults to `My`.
+- `certificate_store_name` (String) LocalMachine store holding the certificate. One of `My`, `WebHosting` (case-insensitive, canonical exact spelling). Only meaningful alongside `certificate_thumbprint`. Updated in place. Defaults to `My`.
 - `certificate_thumbprint` (String) Thumbprint of the certificate to bind (`Cert:\LocalMachine\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = "https"`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Omit (null) for no certificate. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces).
 - `host_header` (String) Host header (server name). Empty means the catch-all binding. Must not contain `|`, `:` or whitespace. Required when `require_sni` is true. The configured spelling is preserved in state; the lower-case canonical form appears in `binding_information` and `id`. Immutable after creation (ForceNew). Defaults to `""`.
 - `ip_address` (String) IP address to listen on (`"*"` listens on all unassigned addresses; zone IDs are rejected). The configured spelling is preserved in state; the canonical form (`netip`: lower-case, compressed IPv6) appears in `binding_information` and `id`. Immutable after creation (ForceNew). Defaults to `"*"`.

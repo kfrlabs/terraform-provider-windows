@@ -603,7 +603,7 @@ func (b *IISBindingClient) runBindingWrite(
 	unlockGlobal, lockErr := iisLockGlobalWrite(ctx, host)
 	if lockErr != nil {
 		return nil, NewIISBindingError(IISBindingErrorUnknown,
-			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock", op),
+			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock (IIS writes are serialised process-wide; retry with -parallelism=1 or raise the operation timeout via a timeouts = { create/update/delete } block)", op),
 			lockErr, map[string]string{"site_name": site, "host": host})
 	}
 	defer unlockGlobal()

@@ -541,6 +541,77 @@ func TestIISBindingStateToModel_PreservesPlannedStoreWithoutCertificate(t *testi
 	}
 }
 
+// TestIISBindingStateToModel_PreservesPlanSpellingProtocolStore locks the
+// F19 fix: non-canonical but canonically-equal spellings ("HTTPS",
+// "webhosting") must round-trip to state verbatim instead of being
+// rewritten to the canonical form (which would perpetually diff against
+// config despite RequiresReplace / trigger an Update loop), and
+// iisBindingInPlaceChanged must treat them as unchanged. The second-plan
+// case (empty thumbprint) keeps a null thumbprint while preserving the
+// configured store spelling.
+func TestIISBindingStateToModel_PreservesPlanSpellingProtocolStore(t *testing.T) {
+	thumb := strings.Repeat("A", 40)
+	newModel := func(proto, store string, thumbVal types.String) windowsIISBindingModel {
+		return windowsIISBindingModel{
+			SiteName:              types.StringValue("web"),
+			Protocol:              types.StringValue(proto),
+			IPAddress:             types.StringValue("*"),
+			Port:                  types.Int64Value(443),
+			HostHeader:            types.StringValue(""),
+			RequireSNI:            types.BoolValue(false),
+			CertificateThumbprint: thumbVal,
+			CertificateStoreName:  types.StringValue(store),
+			Timeouts:              iisBindingNullTimeouts(),
+			BindingInformation:    types.StringNull(),
+			ID:                    types.StringNull(),
+		}
+	}
+	observed := func() *winclient.IISBindingState {
+		return &winclient.IISBindingState{
+			SiteName: "web", Protocol: "https", IPAddress: "*",
+			Port: 443, HostHeader: "", RequireSNI: false,
+			CertificateThumbprint: thumb,
+			CertificateStoreName:  "WebHosting",
+			BindingInformation:    "*:443:",
+		}
+	}
+	m := iisBindingStateToModel(newModel("HTTPS", "webhosting", types.StringValue(thumb)), observed())
+	if m.Protocol.ValueString() != "HTTPS" {
+		t.Errorf("protocol = %q, want planned spelling preserved", m.Protocol.ValueString())
+	}
+	if m.CertificateStoreName.ValueString() != "webhosting" {
+		t.Errorf("certificate_store_name = %q, want planned spelling preserved", m.CertificateStoreName.ValueString())
+	}
+	if iisBindingInPlaceChanged(newModel("HTTPS", "webhosting", types.StringValue(thumb)), m) {
+		t.Error("iisBindingInPlaceChanged must be false for canonically-equal spellings")
+	}
+	// Second plan with no certificate: null thumbprint stays null (no
+	// out-of-band certificate), store spelling still preserved.
+	empty := observed()
+	empty.CertificateThumbprint = ""
+	empty.CertificateStoreName = ""
+	m2 := iisBindingStateToModel(newModel("HTTPS", "webhosting", types.StringNull()), empty)
+	if !m2.CertificateThumbprint.IsNull() {
+		t.Errorf("thumbprint must stay null, got %q", m2.CertificateThumbprint.ValueString())
+	}
+	if m2.CertificateStoreName.ValueString() != "webhosting" {
+		t.Errorf("certificate_store_name = %q, want planned spelling preserved", m2.CertificateStoreName.ValueString())
+	}
+	// Genuine store drift still surfaces the observed spelling.
+	m3 := iisBindingStateToModel(newModel("HTTPS", "My", types.StringValue(thumb)), observed())
+	if m3.CertificateStoreName.ValueString() != "WebHosting" {
+		t.Errorf("certificate_store_name = %q, want observed on genuine drift", m3.CertificateStoreName.ValueString())
+	}
+	if !iisBindingInPlaceChanged(newModel("HTTPS", "My", types.StringValue(thumb)), m3) {
+		t.Error("iisBindingInPlaceChanged must be true on genuine store drift")
+	}
+	// Surrounding whitespace is trimmed before canonical comparison
+	// (documented validator behaviour): " http " is accepted as http.
+	if _, err := winclient.CanonicalizeIISBindingProtocol(" http "); err != nil {
+		t.Errorf("padded protocol must canonicalise, got %v", err)
+	}
+}
+
 // TestIISBindingProjectThumbprint locks the F24 fix: an explicitly
 // configured empty string (detach via "") must round-trip to state ""
 // when nothing is bound, instead of projecting to null (which fails apply

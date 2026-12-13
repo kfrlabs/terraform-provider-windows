@@ -62,7 +62,7 @@ Mature: 32 · Partial: 1 · Standard CI: 1.
 
 | Resource | Evidence |
 |---|---|
-| `iis_binding` | 10 aggressive cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR pending) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F16 (high) fixed: global IIS write mutex (TOCTOU `already_exists` 2/2 → 0, 5 first-try 30–41 s greens, `regress-F16`); F17 (high) fixed weak: detach-clear bounded (PS job 60 s + signed phases, green 7–12 s vs 190 s hangs, `regress-F17`); TTFB + `remote_output` + heartbeat-file diagnostics committed (4+2 live emissions: TTFB 566–2468 ms + 11 B eager CLIXML + `last_phase=absent` ⇒ stdin-pipe stall hypothesis N°1). OPEN with no fix: F14 timeouts (7 live occurrences incl. Unicode hosts + partial-effect + continuous spectrum), F15 read-retry (dormant, never solicited in 10 cycles), F18 session-leak (orphans kept as evidence, no close hook). Watchdog 90 s + proof-gated safe-retry armed 63× live (0 false fire) but efficacy 0 trial → stashed, reprise documented. Stays Partial (F14/F15/F18 open). |
+| `iis_binding` | 6 aggressive cycles TS `2612121819` (F19 FIXED + `regress-F19`, F34 mitigated + `regress-F34`, PR pending, STOP_WHEN_CLEAN=2: cycles 5–6 clean) + 10 cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR #481 merged) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F19 (medium) fixed: `protocol`/`certificate_store_name` OneOf strict vs case-insensitive Canonicalize → case-insensitive validators + plan-spelling preservation (`StateToModel`, `InPlaceChanged` canonical) + unit test, verified live (HTTP→http, double empty plan, `regress-F19`); F34 (medium) mitigated: 5-parallel burst starves on global IIS write lock (3/5 timeouts under defaults) → actionable lock-wait diagnostic (`-parallelism=1`, `timeouts = { }`), message captured 3× live, 0 corruption, `regress-F34`. OPEN with no fix: F14 timeouts (transient SSH stalls + 1 apply hang >600 s, retries green, no repro), F15 read-retry (refresh→re-import→destroy green but dedicated destroy-refresh coverage still thin), F18 session-leak (repeated apply/plan cycles, 0 orphans observed, no close hook). Stays Partial (F14/F15/F18 open). |
 
 ### Standard CI (1) — acc tests + lanes, no live campaign
 
@@ -75,7 +75,7 @@ Collection data sources (`os_info`, `installed_software`, `local_users`, `local_
 
 ## Priority gaps
 
-1. `iis_binding`: the only non-mature resource — F16/F17 fixed this campaign; remaining fix path: F14 watchdog 90 s + proof-gated safe-retry (armed 63× live, 0 false fire, efficacy 0 trial — stashed `acc-iis_binding-cycle10-unvalidated-FINAL`, reprise: pop + rebuild + rerun sensors until 1 signed hang-timeout, then commit), F15 (never solicited in 10 cycles — refresh-destroy refresh coverage still open), F18 (session close via future TPF hook; orphans kept as evidence).
+1. `iis_binding`: the only non-mature resource — F16/F17/F19 fixed, F34 mitigated (campaign 2612121819); remaining path: F14 (dedicated hang repro with TTFB/heartbeat still needed), F15 (dedicated destroy-after-external-delete refresh coverage), F18 (session close via future TPF hook).
 2. `domain_membership`: `risk: forbidden` — documented scenarios never executed, explicit authorization required. Stays Standard CI otherwise.
 3. `iis_app_pool`: replay one `lifecycle,idempotence,import` cycle (the original cycle 1 was `blocked`).
 
