@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Data Sources
+
+#### Added
+
+- `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
+
 ## [0.5.0] - 2026-12-12
 
 ### Security

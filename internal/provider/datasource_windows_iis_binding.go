@@ -12,7 +12,6 @@ import (
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
-	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -42,17 +41,17 @@ type windowsIISBindingDataSource struct {
 // windowsIISBindingDataSourceModel is the Terraform state/config model for the
 // windows_iis_binding data source.
 type windowsIISBindingDataSourceModel struct {
-	ID                  types.String     `tfsdk:"id"`
-	SiteName            types.String     `tfsdk:"site_name"`
-	BindingInformation  types.String     `tfsdk:"binding_information"`
-	Protocol            types.String     `tfsdk:"protocol"`
-	IPAddress           types.String     `tfsdk:"ip_address"`
-	Port                types.Int64      `tfsdk:"port"`
-	HostHeader          types.String     `tfsdk:"host_header"`
-	CertificateHash     types.String     `tfsdk:"certificate_hash"`
-	CertificateStoreName types.String    `tfsdk:"certificate_store_name"`
-	SSLFlags            types.Int64      `tfsdk:"ssl_flags"`
-	Timeouts            dstimeouts.Value `tfsdk:"timeouts"`
+	ID                   types.String     `tfsdk:"id"`
+	SiteName             types.String     `tfsdk:"site_name"`
+	BindingInformation   types.String     `tfsdk:"binding_information"`
+	Protocol             types.String     `tfsdk:"protocol"`
+	IPAddress            types.String     `tfsdk:"ip_address"`
+	Port                 types.Int64      `tfsdk:"port"`
+	HostHeader           types.String     `tfsdk:"host_header"`
+	CertificateHash      types.String     `tfsdk:"certificate_hash"`
+	CertificateStoreName types.String     `tfsdk:"certificate_store_name"`
+	SSLFlags             types.Int64      `tfsdk:"ssl_flags"`
+	Timeouts             dstimeouts.Value `tfsdk:"timeouts"`
 }
 
 // Metadata sets the data source type name ("windows_iis_binding").
@@ -93,10 +92,7 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 				MarkdownDescription: "Adresse IP du binding (\"*\" = toutes les adresses non assignees).",
 			},
 			"port": datasourceschema.Int64Attribute{
-				Computed: true,
-				Validators: []validator.Int64{
-					int64validator.Between(1, 65535),
-				},
+				Computed:            true,
 				MarkdownDescription: "Port TCP du binding (1-65535).",
 			},
 			"host_header": datasourceschema.StringAttribute{
