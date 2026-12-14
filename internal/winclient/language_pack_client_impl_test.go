@@ -88,16 +88,13 @@ func lpOKEnvelope(t *testing.T, data any) string {
 }
 
 // lpErrEnvelope marshals an ok=false envelope to a newline-terminated JSON string.
-func lpErrEnvelope(t *testing.T, kind, msg string, ctx map[string]string) string {
+func lpErrEnvelope(t *testing.T, kind, msg string) string {
 	t.Helper()
-	if ctx == nil {
-		ctx = map[string]string{}
-	}
 	b, err := json.Marshal(map[string]any{
 		"ok":      false,
 		"kind":    kind,
 		"message": msg,
-		"context": ctx,
+		"context": map[string]string{},
 	})
 	if err != nil {
 		t.Fatalf("lpErrEnvelope marshal: %v", err)
@@ -388,7 +385,7 @@ func TestLanguagePackRead_EmptyLanguage(t *testing.T) {
 
 func TestLanguagePackRead_InvalidTagRemote(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "invalid_language_tag", "Invalid BCP-47 language tag: xx", nil), "", nil
+		return lpErrEnvelope(t, "invalid_language_tag", "Invalid BCP-47 language tag: xx"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	if _, err := lp.Read(context.Background(), "xx"); !IsLanguagePackError(err, LanguagePackErrorInvalidLanguageTag) {
@@ -455,7 +452,7 @@ func TestLanguagePackRead_UnparsableDataField(t *testing.T) {
 
 func TestLanguagePackRead_InsufficientPrivileges(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "insufficient_privileges", "Access is denied", nil), "", nil
+		return lpErrEnvelope(t, "insufficient_privileges", "Access is denied"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	if _, err := lp.Read(context.Background(), "fr-FR"); !IsLanguagePackError(err, LanguagePackErrorInsufficientPrivileges) {
@@ -548,7 +545,7 @@ func TestLanguagePackCreate_SourceRequired(t *testing.T) {
 
 func TestLanguagePackCreate_InstallFailed(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "install_failed", "Add-WindowsCapability failed: 0x800f081f", nil), "", nil
+		return lpErrEnvelope(t, "install_failed", "Add-WindowsCapability failed: 0x800f081f"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	_, err := lp.Create(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true})
@@ -562,7 +559,7 @@ func TestLanguagePackCreate_InstallFailed(t *testing.T) {
 
 func TestLanguagePackCreate_CapabilityNotAvailable(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "capability_not_available", "source files could not be found (0x800f081f)", nil), "", nil
+		return lpErrEnvelope(t, "capability_not_available", "source files could not be found (0x800f081f)"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	_, err := lp.Create(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true})
@@ -573,7 +570,7 @@ func TestLanguagePackCreate_CapabilityNotAvailable(t *testing.T) {
 
 func TestLanguagePackCreate_InvalidTag(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "invalid_language_tag", "Invalid BCP-47 language tag", nil), "", nil
+		return lpErrEnvelope(t, "invalid_language_tag", "Invalid BCP-47 language tag"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	_, err := lp.Create(context.Background(), LanguagePackInput{Language: "xx", InstallViaCapability: true})
@@ -693,7 +690,7 @@ func TestLanguagePackUpdate_EmptyLanguage(t *testing.T) {
 func TestLanguagePackUpdate_NotInstalledNormalised(t *testing.T) {
 	for _, kind := range []string{"not_found", "not_installed"} {
 		defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-			return lpErrEnvelope(t, kind, "pack is not installed", nil), "", nil
+			return lpErrEnvelope(t, kind, "pack is not installed"), "", nil
 		})()
 		lp := newLPTestClient(t)
 		_, err := lp.Update(context.Background(), LanguagePackInput{Language: "fr-FR"})
@@ -705,7 +702,7 @@ func TestLanguagePackUpdate_NotInstalledNormalised(t *testing.T) {
 
 func TestLanguagePackUpdate_ErrorPassthrough(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "install_failed", "optional capability failed", nil), "", nil
+		return lpErrEnvelope(t, "install_failed", "optional capability failed"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	_, err := lp.Update(context.Background(), LanguagePackInput{Language: "fr-FR"})
@@ -741,7 +738,7 @@ func TestLanguagePackDelete_HappyPath(t *testing.T) {
 func TestLanguagePackDelete_Idempotent_MissingPack(t *testing.T) {
 	for _, kind := range []string{"not_found", "not_installed"} {
 		defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-			return lpErrEnvelope(t, kind, "not installed", nil), "", nil
+			return lpErrEnvelope(t, kind, "not installed"), "", nil
 		})()
 		lp := newLPTestClient(t)
 		if err := lp.Delete(context.Background(), "fr-FR"); err != nil {
@@ -759,7 +756,7 @@ func TestLanguagePackDelete_EmptyLanguage(t *testing.T) {
 
 func TestLanguagePackDelete_RemoveFailed(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lpErrEnvelope(t, "remove_failed", "Refusing to remove the active system UI language", nil), "", nil
+		return lpErrEnvelope(t, "remove_failed", "Refusing to remove the active system UI language"), "", nil
 	})()
 	lp := newLPTestClient(t)
 	if err := lp.Delete(context.Background(), "fr-FR"); !IsLanguagePackError(err, LanguagePackErrorRemoveFailed) {
