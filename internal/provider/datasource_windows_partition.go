@@ -13,6 +13,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -76,6 +77,11 @@ type windowsPartitionDataSourceModel struct {
 	Timeouts          dstimeouts.Value `tfsdk:"timeouts"`
 }
 
+// partitionDSGUIDPattern accepts a GPT partition GUID with optional
+// surrounding braces (the same spelling winclient.CanonicalizeGPTType
+// accepts). Null/unknown values skip attribute validation automatically.
+var partitionDSGUIDPattern = regexp.MustCompile(`^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}?$`)
+
 // Metadata sets the data source type name ("windows_partition", the same
 // Terraform type name as the sibling resource per ADR-0009).
 func (d *windowsPartitionDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -111,7 +117,10 @@ func (d *windowsPartitionDataSource) Schema(ctx context.Context, _ datasource.Sc
 				Computed:    true,
 				Description: "Partition GUID (GPT disks). Lookup key on GPT; empty on MBR disks. Exactly one of guid / offset_bytes must be set.",
 				Validators: []validator.String{
-					stringvalidator.LengthAtLeast(1),
+					stringvalidator.RegexMatches(
+						partitionDSGUIDPattern,
+						"must be a GUID with optional surrounding braces (e.g. 3d5a2c1e-9b4f-4e6a-8c7d-1a2b3c4d5e6f)",
+					),
 				},
 			},
 			"offset_bytes": datasourceschema.Int64Attribute{
@@ -214,6 +223,14 @@ func (d *windowsPartitionDataSource) Read(ctx context.Context, req datasource.Re
 	}
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
+
+	if d.partitions == nil {
+		resp.Diagnostics.AddError(
+			"Provider not configured",
+			"Read needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry.",
+		)
+		return
+	}
 
 	disk := strings.TrimSpace(config.DiskUniqueID.ValueString())
 	key, ok := partitionDSLookupKeyFromTF(config.GUID, config.OffsetBytes)
