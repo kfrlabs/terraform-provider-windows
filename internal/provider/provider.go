@@ -462,6 +462,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsNTPDataSource,
 		NewWindowsNetworkAdaptersDataSource,
 		NewWindowsOSInfoDataSource,
+		NewWindowsPartitionDataSource,
 		NewWindowsPowerPlanDataSource,
 		NewWindowsRegistryValueDataSource,
 		NewWindowsRegistryKeyDataSource,
