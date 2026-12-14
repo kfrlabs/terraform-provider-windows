@@ -44,37 +44,37 @@ type windowsLanguagePackResource struct {
 // windows_language_pack resource. One instance manages a single BCP-47
 // language tag.
 type windowsLanguagePackModel struct {
-	ID                      types.String `tfsdk:"id"`
-	Language                types.String `tfsdk:"language"`
-	Type                    types.String `tfsdk:"type"`
-	Source                  types.String `tfsdk:"source"`
-	InstallViaCapability    types.Bool   `tfsdk:"install_via_capability"`
-	SetAsSystemUILanguage   types.Bool   `tfsdk:"set_as_system_ui_language"`
-	SetAsUserUILanguage     types.Bool   `tfsdk:"set_as_user_ui_language"`
-	User                    types.String `tfsdk:"user"`
-	InputMethod             types.String `tfsdk:"input_method"`
-	AddInputMethod          types.Bool   `tfsdk:"add_input_method"`
-	RegionalFormat          types.String `tfsdk:"regional_format"`
-	InstallSpeech           types.Bool   `tfsdk:"install_speech"`
-	InstallHandwriting      types.Bool   `tfsdk:"install_handwriting"`
-	InstallOCR              types.Bool   `tfsdk:"install_ocr"`
-	RemoveUnusedLanguages   types.Bool   `tfsdk:"remove_unused_languages"`
-	Installed               types.Bool   `tfsdk:"installed"`
-	CapabilityName          types.String `tfsdk:"capability_name"`
-	SystemUILanguage        types.String `tfsdk:"system_ui_language"`
-	UserUILanguages         types.List   `tfsdk:"user_ui_languages"`
-	InputMethods            types.List   `tfsdk:"input_methods"`
-	SpeechInstalled         types.Bool   `tfsdk:"speech_installed"`
-	HandwritingInstalled    types.Bool   `tfsdk:"handwriting_installed"`
-	OCRInstalled            types.Bool   `tfsdk:"ocr_installed"`
-	RebootRequired          types.Bool   `tfsdk:"reboot_required"`
+	ID                    types.String `tfsdk:"id"`
+	Language              types.String `tfsdk:"language"`
+	Type                  types.String `tfsdk:"type"`
+	Source                types.String `tfsdk:"source"`
+	InstallViaCapability  types.Bool   `tfsdk:"install_via_capability"`
+	SetAsSystemUILanguage types.Bool   `tfsdk:"set_as_system_ui_language"`
+	SetAsUserUILanguage   types.Bool   `tfsdk:"set_as_user_ui_language"`
+	User                  types.String `tfsdk:"user"`
+	InputMethod           types.String `tfsdk:"input_method"`
+	AddInputMethod        types.Bool   `tfsdk:"add_input_method"`
+	RegionalFormat        types.String `tfsdk:"regional_format"`
+	InstallSpeech         types.Bool   `tfsdk:"install_speech"`
+	InstallHandwriting    types.Bool   `tfsdk:"install_handwriting"`
+	InstallOCR            types.Bool   `tfsdk:"install_ocr"`
+	RemoveUnusedLanguages types.Bool   `tfsdk:"remove_unused_languages"`
+	Installed             types.Bool   `tfsdk:"installed"`
+	CapabilityName        types.String `tfsdk:"capability_name"`
+	SystemUILanguage      types.String `tfsdk:"system_ui_language"`
+	UserUILanguages       types.List   `tfsdk:"user_ui_languages"`
+	InputMethods          types.List   `tfsdk:"input_methods"`
+	SpeechInstalled       types.Bool   `tfsdk:"speech_installed"`
+	HandwritingInstalled  types.Bool   `tfsdk:"handwriting_installed"`
+	OCRInstalled          types.Bool   `tfsdk:"ocr_installed"`
+	RebootRequired        types.Bool   `tfsdk:"reboot_required"`
 }
 
 // Spec-derived validation patterns.
 var (
-	languagePackTagRegex = regexp.MustCompile(`^([A-Za-z]{2,3})(-[A-Za-z0-9]{2,8})+$`)
-	languagePackCabRegex  = regexp.MustCompile(`^(?i)[a-z]:\\.+\.cab$`)
-	languagePackUserRegex = regexp.MustCompile(`^[^/\\":;|+=,?*<>]{1,20}$`)
+	languagePackTagRegex   = regexp.MustCompile(`^([A-Za-z]{2,3})(-[A-Za-z0-9]{2,8})+$`)
+	languagePackCabRegex   = regexp.MustCompile(`^(?i)[a-z]:\\.+\.cab$`)
+	languagePackUserRegex  = regexp.MustCompile(`^[^/\\":;|+=,?*<>]{1,20}$`)
 	languagePackInputRegex = regexp.MustCompile(`^([A-Za-z]{2,3})(-[A-Za-z0-9]{2,8})(-[A-Za-z0-9]+)*$`)
 )
 
@@ -246,27 +246,4 @@ func (r *windowsLanguagePackResource) Configure(_ context.Context, req resource.
 	r.client = winclient.NewLanguagePackClient(c)
 }
 
-// Create installs the language pack. Skeleton: not implemented.
-func (r *windowsLanguagePackResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack Create is not implemented")
-}
-
-// Read refreshes Terraform state. Skeleton: not implemented.
-func (r *windowsLanguagePackResource) Read(_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack Read is not implemented")
-}
-
-// Update applies settings-only changes. Skeleton: not implemented.
-func (r *windowsLanguagePackResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack Update is not implemented")
-}
-
-// Delete removes the language pack. Skeleton: not implemented.
-func (r *windowsLanguagePackResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack Delete is not implemented")
-}
-
-// ImportState imports a language pack by its BCP-47 tag. Skeleton: not implemented.
-func (r *windowsLanguagePackResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack ImportState is not implemented")
-}
+// (CRUD handlers live in resource_windows_language_pack_crud.go.)
