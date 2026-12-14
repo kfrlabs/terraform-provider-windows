@@ -53,7 +53,9 @@ const (
 
 	// DSCResourceErrorResourceNotFound is returned when the requested DSC
 	// resource is not exposed by the resolved module on the target host.
-	// On Read it drops the Terraform resource from state.
+	// On Read the error is propagated to the caller: the managed-resource
+	// handler maps it to resp.State.RemoveResource(), while the data source
+	// handler surfaces it as a diagnostic carrying the kind.
 	DSCResourceErrorResourceNotFound = "resource_not_found"
 
 	// DSCResourceErrorInvalidProperty is returned when properties names an
@@ -343,8 +345,10 @@ type WindowsDSCResourceClient interface {
 	Ensure(ctx context.Context, input DSCEnsureInput) (*DSCEnsureResult, error)
 
 	// Read reports the live state without changing it (Test plus Get, never
-	// Set). Returns (nil, nil) when the module or resource is gone from the
-	// host: the resource handler must call resp.State.RemoveResource().
+	// Set). A module_not_found / resource_not_found preflight outcome is
+	// returned as a typed *DSCResourceError: the resource handler maps it
+	// to resp.State.RemoveResource(), the data source handler to an error
+	// diagnostic.
 	Read(ctx context.Context, input DSCEnsureInput) (*DSCEnsureResult, error)
 
 	// Delete converges the target to the destroy configuration via Set

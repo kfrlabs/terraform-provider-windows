@@ -455,6 +455,43 @@ func TestDSCConfigure(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------------
+// Read — gone module/resource (F04)
+// -----------------------------------------------------------------------------
+
+// TestDSCResourceRead_GoneRemovesResource covers the winclient-to-handler
+// contract behind F04: winclient Read propagates a typed module_not_found /
+// resource_not_found error, and the resource Read handler maps it to
+// RemoveResource (null state, no diagnostic) instead of an error.
+func TestDSCResourceRead_GoneRemovesResource(t *testing.T) {
+	for _, kind := range []winclient.DSCResourceErrorKind{
+		winclient.DSCResourceErrorModuleNotFound,
+		winclient.DSCResourceErrorResourceNotFound,
+	} {
+		t.Run(string(kind), func(t *testing.T) {
+			ctx := context.Background()
+			fake := &fakeDSCResourceClient{
+				readErr: winclient.NewDSCResourceError(kind, "gone from host", nil, nil),
+			}
+			r := &windowsDSCResourceResource{dsc: fake}
+			schemaDef := windowsDSCResourceSchemaDefinition(ctx)
+			model, _ := dscBaseModels(t)
+			prior := tfsdk.State{Schema: schemaDef}
+			if diags := prior.Set(ctx, &model); diags.HasError() {
+				t.Fatalf("State.Set: %v", diags)
+			}
+			resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef}}
+			r.Read(ctx, resource.ReadRequest{State: prior}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("gone %s must not error, got: %v", kind, resp.Diagnostics)
+			}
+			if !resp.State.Raw.IsNull() {
+				t.Errorf("gone %s must RemoveResource (null state)", kind)
+			}
+		})
+	}
+}
+
 // Compile-time references so unused-import mistakes surface here rather than
 // in the resource file: path is used by the resource for diagnostics.
 var _ = path.Root
