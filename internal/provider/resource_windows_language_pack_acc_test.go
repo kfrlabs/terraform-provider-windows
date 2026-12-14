@@ -12,12 +12,22 @@
 // The suite uses fr-FR (and de-DE for the ForceNew step) as representative
 // BCP-47 tags. Every mutating test leaves the host clean via destroy, and the
 // drift test removes the pack out-of-band through a direct winclient call.
+//
+// Environmental skip: some hosts (notably the CI windows-latest runner and
+// the lab host) refuse FoD language-capability installs at the servicing
+// stack (CBS E_ACCESSDENIED / Access is denied), reproducibly even outside
+// Terraform via raw Add-WindowsCapability. Each test calls
+// requireLanguagePackFoDInstall, which probes a minimal FoD install once per
+// test process through a direct winclient Create/Delete and skips with
+// "host servicing stack denies FoD install" when the stack refuses; any other
+// probe failure is a hard failure so a real bug is never masked as a skip.
 package provider
 
 import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,6 +73,86 @@ func accLanguagePackClient(t *testing.T) *winclient.LanguagePackClientImpl {
 	return c
 }
 
+// languagePackFoDProbeResult is the cached outcome of the once-per-process
+// FoD install probe. runnable means the host servicing stack permits FoD
+// language-capability installs and the suite should run; otherwise the suite
+// must skip (skipMsg, environmental) or fail hard (fatalErr, real bug).
+type languagePackFoDProbeResult struct {
+	runnable bool
+	skipMsg  string
+	fatalErr error
+}
+
+var (
+	languagePackFoDProbeOnce   sync.Once
+	languagePackFoDProbeCached languagePackFoDProbeResult
+)
+
+// probeLanguagePackFoDInstall checks whether the target host permits FoD
+// language-capability installs. It performs no testing.T calls; the caller
+// decides between Skip and Fail. Steps: direct winclient Read(tag) —
+// installed means runnable; otherwise a minimal FoD Create
+// ({Language: tag, Type: "LanguagePack", InstallViaCapability: true} — the
+// Type/flag must be set explicitly, zero values would take the DISM path)
+// followed by a Delete cleanup on success. An
+// insufficient_privileges/capability_not_available Create failure means the
+// host servicing stack refuses FoD installs (environmental skip); any other
+// failure is returned as fatalErr; a failed cleanup is always fatal to avoid
+// leftovers.
+func probeLanguagePackFoDInstall(tag string) languagePackFoDProbeResult {
+	c, err := newAccLanguagePackClient()
+	if err != nil {
+		return languagePackFoDProbeResult{fatalErr: fmt.Errorf("winclient.New: %w", err)}
+	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer readCancel()
+	st, err := c.Read(readCtx, tag)
+	if err != nil {
+		return languagePackFoDProbeResult{fatalErr: fmt.Errorf("FoD probe read %q: %w", tag, err)}
+	}
+	if st != nil && st.Installed {
+		return languagePackFoDProbeResult{runnable: true}
+	}
+	createCtx, createCancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer createCancel()
+	if _, err := c.Create(createCtx, winclient.LanguagePackInput{
+		Language:             tag,
+		Type:                 "LanguagePack",
+		InstallViaCapability: true,
+	}); err != nil {
+		if winclient.IsLanguagePackError(err, winclient.LanguagePackErrorInsufficientPrivileges) ||
+			winclient.IsLanguagePackError(err, winclient.LanguagePackErrorCapabilityNotAvailable) {
+			return languagePackFoDProbeResult{skipMsg: fmt.Sprintf("host servicing stack denies FoD install (%s probe: %v); FoD lifecycle needs a host whose CBS permits language-capability install; skipping", tag, err)}
+		}
+		return languagePackFoDProbeResult{fatalErr: fmt.Errorf("FoD probe create %q: %w", tag, err)}
+	}
+	delCtx, delCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer delCancel()
+	if err := c.Delete(delCtx, tag); err != nil {
+		return languagePackFoDProbeResult{fatalErr: fmt.Errorf("FoD probe cleanup delete %q: %w", tag, err)}
+	}
+	return languagePackFoDProbeResult{runnable: true}
+}
+
+// requireLanguagePackFoDInstall runs the once-per-process FoD install probe
+// (result cached; the acceptance tests run sequentially) and either returns
+// (host permits FoD installs), skips (host servicing stack denies FoD
+// installs — environmental), or fails hard (any other probe failure, so a
+// real bug is never masked as a skip).
+func requireLanguagePackFoDInstall(t *testing.T, tag string) {
+	t.Helper()
+	languagePackFoDProbeOnce.Do(func() {
+		languagePackFoDProbeCached = probeLanguagePackFoDInstall(tag)
+	})
+	res := languagePackFoDProbeCached
+	if res.fatalErr != nil {
+		t.Fatalf("language pack FoD probe failed: %v", res.fatalErr)
+	}
+	if !res.runnable {
+		t.Skipf("%s", res.skipMsg)
+	}
+}
+
 func languagePackAccConfig(tag string) string {
 	return fmt.Sprintf(`
 resource "windows_language_pack" "acc" {
@@ -103,6 +193,7 @@ func checkAccLanguagePackGone(tag string) resource.TestCheckFunc {
 // TestAccWindowsLanguagePack_Basic — Create + Read + idempotency.
 func TestAccWindowsLanguagePack_Basic(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	cfg := languagePackAccConfig("fr-FR")
 	resource.Test(t, resource.TestCase{
@@ -130,6 +221,7 @@ func TestAccWindowsLanguagePack_Basic(t *testing.T) {
 // other settings-only attributes) converges without replacement.
 func TestAccWindowsLanguagePack_UpdateInPlace(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -155,6 +247,7 @@ func TestAccWindowsLanguagePack_UpdateInPlace(t *testing.T) {
 // TestAccWindowsLanguagePack_ForceNew — changing language replaces the pack.
 func TestAccWindowsLanguagePack_ForceNew(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -180,6 +273,7 @@ func TestAccWindowsLanguagePack_ForceNew(t *testing.T) {
 // TestAccWindowsLanguagePack_Import — import an installed pack by its BCP-47 tag.
 func TestAccWindowsLanguagePack_Import(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -202,6 +296,7 @@ func TestAccWindowsLanguagePack_Import(t *testing.T) {
 // non-empty plan (the pack is recreated on next apply).
 func TestAccWindowsLanguagePack_Drift(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	cfg := languagePackAccConfig("fr-FR")
 	resource.Test(t, resource.TestCase{
@@ -230,6 +325,7 @@ func TestAccWindowsLanguagePack_Drift(t *testing.T) {
 // TestAccWindowsLanguagePack_Delete — destroy removes the pack (CheckDestroy).
 func TestAccWindowsLanguagePack_Delete(t *testing.T) {
 	testAccLanguagePackPreCheck(t)
+	requireLanguagePackFoDInstall(t, "fr-FR")
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,

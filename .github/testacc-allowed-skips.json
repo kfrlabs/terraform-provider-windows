@@ -130,6 +130,11 @@
       "pattern": "^TestAccWindowsPowerPlan",
       "reasons": ["unsupported", "immutable"],
       "comment": "Power plans are unavailable where the target shares the host power policy (lab container): the mutability probe skips instead of failing, naming the typed unsupported kind or the immutable condition. The InvalidPlan plan-time test matches the pattern but never skips."
+    },
+    {
+      "pattern": "^TestAccWindowsLanguagePack_",
+      "reasons": ["host servicing stack denies FoD install"],
+      "comment": "FoD language-capability install is refused by the host servicing stack (CBS E_ACCESSDENIED / Access is denied, raw-reproducible on lab 203 and GH runners via Add-WindowsCapability outside Terraform); the full FoD lifecycle needs a host whose CBS permits language-capability install, so the probe skips instead of failing."
     }
   ]
 }
