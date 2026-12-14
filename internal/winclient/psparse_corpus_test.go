@@ -372,6 +372,16 @@ func psParseRegistry() []psParseBuilder {
 				psQuote(s), psBool(false), psBool(false))
 			return psFeatureHeader + "\n" + psFeatureUninstallBody + "\n" + call + "\n", nil
 		}},
+		{Name: "psLanguagePackReadBody", Render: func(s string) (string, error) {
+			return psLanguagePackHeader + "\n" + psLanguagePackReadBody + "\nRead-LanguagePack -Tag " + psQuote(s) + "\n", nil
+		}},
+		{Name: "psLanguagePackApplyBody", Render: func(s string) (string, error) {
+			in := LanguagePackInput{Language: s, Type: s, Source: s, InstallViaCapability: true, SetAsUserUILanguage: false, SetAsSystemUILanguage: false, User: s, InputMethod: s, AddInputMethod: true, RegionalFormat: s}
+			return psLanguagePackHeader + "\n" + psLanguagePackApplyBody + "\n" + applyCall(in, false) + "\n", nil
+		}},
+		{Name: "psLanguagePackDeleteBody", Render: func(s string) (string, error) {
+			return psLanguagePackHeader + "\n" + psLanguagePackDeleteBody + "\nRemove-LanguagePack -Tag " + psQuote(s) + "\n", nil
+		}},
 		{Name: "psDirectoryCreateBody", Render: func(s string) (string, error) {
 			attrs, err := NormaliseDirectoryAttributes([]string{"readonly"})
 			if err != nil {
@@ -720,6 +730,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psDirectoryHeader", Unseeded: true, Render: psParseOk(psDirectoryHeader)},
 		{Name: "psDomainMembershipHeader", Unseeded: true, Render: psParseOk(psDomainMembershipHeader)},
 		{Name: "psFeatureHeader", Unseeded: true, Render: psParseOk(psFeatureHeader)},
+		{Name: "psLanguagePackHeader", Unseeded: true, Render: psParseOk(psLanguagePackHeader)},
 		{Name: "psOSInfoHeader", Unseeded: true, Render: psParseOk(psOSInfoHeader)},
 		{Name: "psSmbShareHeader", Unseeded: true, Render: psParseOk(psSmbShareHeader)},
 		{Name: "psNTPHeader", Unseeded: true, Render: psParseOk(psNTPHeader)},
