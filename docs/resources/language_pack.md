@@ -65,10 +65,10 @@ resource "windows_language_pack" "de" {
 
 - `add_input_method` (Boolean) When true ensure the input_method is in the user's language list without removing other entries.
 - `input_method` (String) Input method / keyboard tag to ensure present (may differ from language, e.g. zh-CN-Pinyin, ja-JP-MS-IME). Defaults to language when add_input_method is true and empty.
-- `install_handwriting` (Boolean) Install Language.Handwriting~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
-- `install_ocr` (Boolean) Install Language.OCR~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
-- `install_speech` (Boolean) Install Language.Speech~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
-- `install_via_capability` (Boolean) When true install Language.Basic~~~~<tag> via Add-WindowsCapability (preferred, Win10 1809+/Server 2019+). When false install source .cab via DISM Add-WindowsPackage. **ForceNew:** changing this destroys the old pack and creates a new one.
+- `install_handwriting` (Boolean) Install Language.Handwriting~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
+- `install_ocr` (Boolean) Install Language.OCR~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
+- `install_speech` (Boolean) Install Language.Speech~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.
+- `install_via_capability` (Boolean) When true install Language.Basic~~~<tag> via Add-WindowsCapability (preferred, Win10 1809+/Server 2019+). When false install source .cab via DISM Add-WindowsPackage. **ForceNew:** changing this destroys the old pack and creates a new one.
 - `regional_format` (String) Desired regional format culture (date/time/number/currency) applied via Set-Culture. When unset, reflects the live Get-Culture value. Global host setting: set on at most one windows_language_pack instance (last-apply-wins when several instances set it).
 - `remove_unused_languages` (Boolean) When true, remove other installed language capabilities outside this language during update. Never removes en-US or the active system UI language. Mutually exclusive across instances: enable on at most one windows_language_pack instance (ideally none when using for_each/count), otherwise instances delete each other's packs.
 - `set_as_system_ui_language` (Boolean) When true call Set-WinSystemLocale for this language. Takes effect after reboot and sets reboot_required. Global host setting: enable on at most one windows_language_pack instance (last-apply-wins when several instances set it).
@@ -79,14 +79,14 @@ resource "windows_language_pack" "de" {
 
 ### Read-Only
 
-- `capability_name` (String) Synthesized FoD name Language.Basic~~~~<tag>~0.0.1.0 used for install/read/remove.
-- `handwriting_installed` (Boolean) True when Language.Handwriting~~~~<tag> is installed.
+- `capability_name` (String) Synthesized FoD name Language.Basic~~~<tag>~0.0.1.0 used for install/read/remove.
+- `handwriting_installed` (Boolean) True when Language.Handwriting~~~<tag> is installed.
 - `id` (String) Terraform resource ID. The BCP-47 language tag (e.g. `fr-FR`).
 - `input_methods` (List of String) Live installed input method tags.
 - `installed` (Boolean) True when the Basic capability (FoD) or DISM package for language is installed.
-- `ocr_installed` (Boolean) True when Language.OCR~~~~<tag> is installed.
+- `ocr_installed` (Boolean) True when Language.OCR~~~<tag> is installed.
 - `reboot_required` (Boolean) True when the system UI language was changed and a reboot is pending. The provider never reboots automatically.
-- `speech_installed` (Boolean) True when Language.Speech~~~~<tag> is installed.
+- `speech_installed` (Boolean) True when Language.Speech~~~<tag> is installed.
 - `system_ui_language` (String) Live system UI language from Get-WinSystemLocale.
 - `user_ui_languages` (List of String) Live per-user preferred UI language tag list from Get-WinUserLanguageList.
 
