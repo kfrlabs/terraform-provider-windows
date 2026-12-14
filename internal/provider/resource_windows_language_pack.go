@@ -142,7 +142,7 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.RequiresReplace(),
 				},
-				Description: "When true install Language.Basic~~~~<tag> via Add-WindowsCapability " +
+				Description: "When true install Language.Basic~~~<tag> via Add-WindowsCapability " +
 					"(preferred, Win10 1809+/Server 2019+). When false install source .cab via DISM " +
 					"Add-WindowsPackage. **ForceNew:** changing this destroys the old pack and creates a new one.",
 			},
@@ -189,15 +189,15 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"install_speech": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.Speech~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
+				Description: "Install Language.Speech~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"install_handwriting": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.Handwriting~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
+				Description: "Install Language.Handwriting~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"install_ocr": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.OCR~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
+				Description: "Install Language.OCR~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"remove_unused_languages": schema.BoolAttribute{
 				Optional: true,
@@ -210,7 +210,7 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"capability_name": schema.StringAttribute{
 				Computed:    true,
-				Description: "Synthesized FoD name Language.Basic~~~~<tag>~0.0.1.0 used for install/read/remove.",
+				Description: "Synthesized FoD name Language.Basic~~~<tag>~0.0.1.0 used for install/read/remove.",
 			},
 			"system_ui_language": schema.StringAttribute{
 				Computed:    true,
@@ -228,15 +228,15 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"speech_installed": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True when Language.Speech~~~~<tag> is installed.",
+				Description: "True when Language.Speech~~~<tag> is installed.",
 			},
 			"handwriting_installed": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True when Language.Handwriting~~~~<tag> is installed.",
+				Description: "True when Language.Handwriting~~~<tag> is installed.",
 			},
 			"ocr_installed": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True when Language.OCR~~~~<tag> is installed.",
+				Description: "True when Language.OCR~~~<tag> is installed.",
 			},
 			"reboot_required": schema.BoolAttribute{
 				Computed:    true,

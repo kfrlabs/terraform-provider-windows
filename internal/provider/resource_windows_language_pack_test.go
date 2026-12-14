@@ -14,7 +14,7 @@
 //	addLanguagePackDiag             — privileges / invalid tag / source /
 //	                                  capability / remove_failed / default / plain error
 //	languagePackInputFromPlan       — defaults (type, viaCap) + passthrough
-//	languagePackModelFromState      — computed mapped, defaults echoed
+//	languagePackModelFromState      — computed mapped, plan nulls preserved
 //	refreshLanguagePackComputed     — preserves configured, refreshes computed
 //	Create (happy FoD)              — input forwarded, state recorded
 //	Create (DISM guard)             — viaCap=false without source errors, no call
@@ -112,7 +112,7 @@ func okLanguagePackState() *winclient.LanguagePackState {
 		InstallOCR:            false,
 		RemoveUnusedLanguages: false,
 		Installed:             true,
-		CapabilityName:        "Language.Basic~~~~fr-FR~0.0.1.0",
+		CapabilityName:        "Language.Basic~~~fr-FR~0.0.1.0",
 		SystemUILanguage:      "en-US",
 		UserUILanguages:       []string{"fr-FR", "en-US"},
 		InputMethods:          []string{"0409:00000409"},
@@ -523,13 +523,13 @@ func TestLanguagePackModelFromState_MapsComputed(t *testing.T) {
 	if model.ID.ValueString() != "fr-FR" || model.Language.ValueString() != "fr-FR" {
 		t.Errorf("ID/Language = %q/%q", model.ID.ValueString(), model.Language.ValueString())
 	}
-	if model.Type.ValueString() != "LanguagePack" {
-		t.Errorf("null Type must echo default LanguagePack, got %q", model.Type.ValueString())
+	if !model.Type.IsNull() {
+		t.Errorf("null Type must stay null post-apply (Optional non-Computed), got %q", model.Type.ValueString())
 	}
-	if !model.InstallViaCapability.ValueBool() {
-		t.Error("null InstallViaCapability must echo true")
+	if !model.InstallViaCapability.IsNull() {
+		t.Error("null InstallViaCapability must stay null post-apply (Optional non-Computed)")
 	}
-	if !model.Installed.ValueBool() || model.CapabilityName.ValueString() != "Language.Basic~~~~fr-FR~0.0.1.0" {
+	if !model.Installed.ValueBool() || model.CapabilityName.ValueString() != "Language.Basic~~~fr-FR~0.0.1.0" {
 		t.Errorf("computed not mapped: installed=%v cap=%q", model.Installed.ValueBool(), model.CapabilityName.ValueString())
 	}
 	if model.RegionalFormat.ValueString() != "fr-FR" {

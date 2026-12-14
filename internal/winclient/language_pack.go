@@ -41,9 +41,9 @@ func NewWindowsLanguagePackClient(c *Client) *LanguagePackClientImpl {
 }
 
 // languagePackCapabilityName synthesises the FoD capability name for a tag:
-// Language.Basic~~~~<tag>~0.0.1.0 (issue #501 design source).
+// Language.Basic~~~<tag>~0.0.1.0 (3 tildes: Basic~~~<tag>).
 func languagePackCapabilityName(tag string) string {
-	return "Language.Basic~~~~" + tag + "~0.0.1.0"
+	return "Language.Basic~~~" + tag + "~0.0.1.0"
 }
 
 // runLanguagePackPowerShell is the indirection used by LanguagePackClientImpl.
@@ -99,17 +99,17 @@ function Test-LanguagePackRebootPending {
 }
 
 function Get-LanguagePackLive([string]$Tag) {
-  $capName = ('Language.Basic~~~~' + $Tag + '~0.0.1.0')
+  $capName = ('Language.Basic~~~' + $Tag + '~0.0.1.0')
   $installed = $false
   $speech = $false; $hw = $false; $ocr = $false
   try {
-    $caps = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object { $_.Name -like ('Language.*~~~~' + $Tag + '*') }
+    $caps = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object { $_.Name -like ('Language.*~~~' + $Tag + '*') }
     foreach ($cp in $caps) {
       if ($cp.State -eq 'Installed') {
-        if ($cp.Name -like 'Language.Basic~~~~*') { $installed = $true }
-        if ($cp.Name -like 'Language.Speech~~~~*') { $speech = $true }
-        if ($cp.Name -like 'Language.Handwriting~~~~*') { $hw = $true }
-        if ($cp.Name -like 'Language.OCR~~~~*') { $ocr = $true }
+        if ($cp.Name -like 'Language.Basic~~~*') { $installed = $true }
+        if ($cp.Name -like 'Language.Speech~~~*') { $speech = $true }
+        if ($cp.Name -like 'Language.Handwriting~~~*') { $hw = $true }
+        if ($cp.Name -like 'Language.OCR~~~*') { $ocr = $true }
       }
     }
   } catch {}
@@ -351,7 +351,7 @@ function Invoke-LanguagePackApply(
       Emit-Err 'invalid_language_tag' ('Invalid BCP-47 language tag: ' + $Tag + '. Expected e.g. fr-FR, de-DE, ja-JP.') @{ language = $Tag }
       return
     }
-    $capName = ('Language.Basic~~~~' + $Tag + '~0.0.1.0')
+    $capName = ('Language.Basic~~~' + $Tag + '~0.0.1.0')
     $isLIP = ($PackType -eq 'LanguageInterfacePack')
     if ($SetSys -and $isLIP) {
       Emit-Err 'system_locale_change_failed' ('Pack type LanguageInterfacePack provides partial UI only; the system UI language cannot be set to a LIP-only tag ' + $Tag + '.') @{ language = $Tag; type = $PackType }
@@ -399,9 +399,9 @@ function Invoke-LanguagePackApply(
 
     # --- Optional capabilities (idempotent per-capability checks).
     $optMap = @(
-      @('Language.Speech~~~~' + $Tag + '~0.0.1.0', $WantSpeech),
-      @('Language.Handwriting~~~~' + $Tag + '~0.0.1.0', $WantHW),
-      @('Language.OCR~~~~' + $Tag + '~0.0.1.0', $WantOCR)
+      @('Language.Speech~~~' + $Tag + '~0.0.1.0', $WantSpeech),
+      @('Language.Handwriting~~~' + $Tag + '~0.0.1.0', $WantHW),
+      @('Language.OCR~~~' + $Tag + '~0.0.1.0', $WantOCR)
     )
     foreach ($row in $optMap) {
       $optName = [string]$row[0]
@@ -503,11 +503,11 @@ function Invoke-LanguagePackApply(
         $sysNow = ''
         try { $sysNow = [string](Get-WinSystemLocale -ErrorAction Stop).Name } catch {}
         $foreign = Get-WindowsCapability -Online -ErrorAction Stop | Where-Object {
-          $_.Name -like 'Language.*~~~~*' -and $_.Name -notlike ('Language.*~~~~' + $Tag + '*') -and $_.State -eq 'Installed'
+          $_.Name -like 'Language.*~~~*' -and $_.Name -notlike ('Language.*~~~' + $Tag + '*') -and $_.State -eq 'Installed'
         }
         foreach ($f in $foreign) {
-          if ($f.Name -like 'Language.*~~~~en-US*') { continue }
-          if ($sysNow -ne '' -and ($f.Name -like ('Language.*~~~~' + $sysNow + '*'))) { continue }
+          if ($f.Name -like 'Language.*~~~en-US*') { continue }
+          if ($sysNow -ne '' -and ($f.Name -like ('Language.*~~~' + $sysNow + '*'))) { continue }
           try { $null = Remove-WindowsCapability -Online -Name $f.Name -ErrorAction Stop } catch {
             Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; capability = [string]$f.Name; phase = 'prune' }
             return
@@ -604,7 +604,7 @@ function Remove-LanguagePack([string]$Tag) {
       Emit-Err 'remove_failed' 'Refusing to remove the en-US fallback language.' @{ language = $Tag }
       return
     }
-    $capName = ('Language.Basic~~~~' + $Tag + '~0.0.1.0')
+    $capName = ('Language.Basic~~~' + $Tag + '~0.0.1.0')
     $live = Get-LanguagePackLive -Tag $Tag
     if (-not $live['installed']) {
       Emit-OK ([ordered]@{ removed = $false; reason = 'not_installed'; language = $Tag })
@@ -629,7 +629,7 @@ function Remove-LanguagePack([string]$Tag) {
     # Best-effort optional FoDs for this tag (installed via
     # install_speech/install_handwriting/install_ocr): leaving them behind
     # would leak Language.Speech/Handwriting/OCR capabilities on destroy.
-    foreach ($opt in @('Language.Speech~~~~' + $Tag + '~0.0.1.0', 'Language.Handwriting~~~~' + $Tag + '~0.0.1.0', 'Language.OCR~~~~' + $Tag + '~0.0.1.0')) {
+    foreach ($opt in @('Language.Speech~~~' + $Tag + '~0.0.1.0', 'Language.Handwriting~~~' + $Tag + '~0.0.1.0', 'Language.OCR~~~' + $Tag + '~0.0.1.0')) {
       try {
         $oc = Get-WindowsCapability -Online -Name $opt -ErrorAction SilentlyContinue
         if ($oc -and $oc.State -eq 'Installed') {

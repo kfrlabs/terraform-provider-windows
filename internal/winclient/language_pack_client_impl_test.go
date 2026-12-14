@@ -106,7 +106,7 @@ func lpErrEnvelope(t *testing.T, kind, msg string) string {
 func lpLiveData(tag string, installed bool) map[string]any {
 	return map[string]any{
 		"installed":             installed,
-		"capability_name":       "Language.Basic~~~~" + tag + "~0.0.1.0",
+		"capability_name":       "Language.Basic~~~" + tag + "~0.0.1.0",
 		"system_ui_language":    "en-US",
 		"user_ui_languages":     []string{tag, "en-US"},
 		"input_methods":         []string{"0409:00000409"},
@@ -130,7 +130,7 @@ func lpMin(a, b int) int {
 // ---------------------------------------------------------------------------
 
 func TestLanguagePackCapabilityName(t *testing.T) {
-	if got := languagePackCapabilityName("fr-FR"); got != "Language.Basic~~~~fr-FR~0.0.1.0" {
+	if got := languagePackCapabilityName("fr-FR"); got != "Language.Basic~~~fr-FR~0.0.1.0" {
 		t.Errorf("capability name = %q", got)
 	}
 }
@@ -263,14 +263,14 @@ func TestNewLanguagePackClient_NotNil(t *testing.T) {
 func TestStateFromLive_NilSlicesBecomeEmpty(t *testing.T) {
 	in := LanguagePackInput{Language: "fr-FR", Type: "LanguagePack", InstallViaCapability: true}
 	live := &languagePackLivePayload{
-		Installed: true, CapabilityName: "Language.Basic~~~~fr-FR~0.0.1.0",
+		Installed: true, CapabilityName: "Language.Basic~~~fr-FR~0.0.1.0",
 		SystemUILanguage: "en-US", RegionalFormat: "fr-FR",
 	}
 	st := stateFromLive(in, live)
 	if st.UserUILanguages == nil || st.InputMethods == nil {
 		t.Error("nil slices must become empty, non-nil slices")
 	}
-	if st.Language != "fr-FR" || st.CapabilityName != "Language.Basic~~~~fr-FR~0.0.1.0" {
+	if st.Language != "fr-FR" || st.CapabilityName != "Language.Basic~~~fr-FR~0.0.1.0" {
 		t.Errorf("unexpected state: %+v", st)
 	}
 	if st.RegionalFormat != "fr-FR" {
@@ -335,7 +335,7 @@ func TestLanguagePackRead_HappyPath_Installed(t *testing.T) {
 	if !st.Installed {
 		t.Error("Installed must be true")
 	}
-	if st.CapabilityName != "Language.Basic~~~~fr-FR~0.0.1.0" {
+	if st.CapabilityName != "Language.Basic~~~fr-FR~0.0.1.0" {
 		t.Errorf("CapabilityName = %q", st.CapabilityName)
 	}
 	if st.SystemUILanguage != "en-US" {
@@ -823,7 +823,7 @@ func TestLanguagePackDelete_RemovesOptionalFoDs(t *testing.T) {
 	if err := lp.Delete(context.Background(), "fr-FR"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	for _, want := range []string{"Language.Speech~~~~", "Language.Handwriting~~~~", "Language.OCR~~~~"} {
+	for _, want := range []string{"Language.Speech~~~", "Language.Handwriting~~~", "Language.OCR~~~"} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("delete script must remove optional FoD %q", want)
 		}

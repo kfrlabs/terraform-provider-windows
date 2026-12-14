@@ -181,13 +181,13 @@ type LanguagePackInput struct {
 	// RegionalFormat is the desired regional culture applied via Set-Culture.
 	RegionalFormat string
 
-	// InstallSpeech installs Language.Speech~~~~<tag>.
+	// InstallSpeech installs Language.Speech~~~<tag>.
 	InstallSpeech bool
 
-	// InstallHandwriting installs Language.Handwriting~~~~<tag>.
+	// InstallHandwriting installs Language.Handwriting~~~<tag>.
 	InstallHandwriting bool
 
-	// InstallOCR installs Language.OCR~~~~<tag>.
+	// InstallOCR installs Language.OCR~~~<tag>.
 	InstallOCR bool
 
 	// RemoveUnusedLanguages removes other installed language capabilities
@@ -248,7 +248,7 @@ type LanguagePackState struct {
 	// Installed is true when the Basic capability (FoD) or DISM package is installed.
 	Installed bool
 
-	// CapabilityName is the synthesised FoD name Language.Basic~~~~<tag>~0.0.1.0.
+	// CapabilityName is the synthesised FoD name Language.Basic~~~<tag>~0.0.1.0.
 	CapabilityName string
 
 	// SystemUILanguage is the live system UI language (Get-WinSystemLocale).
@@ -261,13 +261,13 @@ type LanguagePackState struct {
 	// InputMethods is the live installed input method tag list.
 	InputMethods []string
 
-	// SpeechInstalled is true when Language.Speech~~~~<tag> is installed.
+	// SpeechInstalled is true when Language.Speech~~~<tag> is installed.
 	SpeechInstalled bool
 
-	// HandwritingInstalled is true when Language.Handwriting~~~~<tag> is installed.
+	// HandwritingInstalled is true when Language.Handwriting~~~<tag> is installed.
 	HandwritingInstalled bool
 
-	// OCRInstalled is true when Language.OCR~~~~<tag> is installed.
+	// OCRInstalled is true when Language.OCR~~~<tag> is installed.
 	OCRInstalled bool
 
 	// RebootRequired is true when the system UI language changed and a

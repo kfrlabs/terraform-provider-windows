@@ -115,7 +115,7 @@ func TestAccWindowsLanguagePack_Basic(t *testing.T) {
 					resource.TestCheckResourceAttr("windows_language_pack.acc", "id", "fr-FR"),
 					resource.TestCheckResourceAttr("windows_language_pack.acc", "language", "fr-FR"),
 					resource.TestCheckResourceAttr("windows_language_pack.acc", "installed", "true"),
-					resource.TestCheckResourceAttr("windows_language_pack.acc", "capability_name", "Language.Basic~~~~fr-FR~0.0.1.0"),
+					resource.TestCheckResourceAttr("windows_language_pack.acc", "capability_name", "Language.Basic~~~fr-FR~0.0.1.0"),
 				),
 			},
 			{

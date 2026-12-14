@@ -118,22 +118,16 @@ func languagePackInputFromPlan(plan windowsLanguagePackModel) winclient.Language
 
 // languagePackModelFromState maps a winclient state onto the Terraform model,
 // preserving configured (non-computed) attributes from the plan and filling
-// computed attributes from the observed state.
+// computed attributes from the observed state. Optional non-Computed
+// attributes (type, install_via_capability) stay exactly as planned: a null
+// plan value must remain null post-apply, otherwise Terraform core reports
+// "inconsistent result after apply". Resolved defaults are only used as
+// client input via languagePackInputFromPlan, never echoed back into state.
 func languagePackModelFromState(plan windowsLanguagePackModel, st *winclient.LanguagePackState) (windowsLanguagePackModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	model := plan
 	model.ID = types.StringValue(st.Language)
 	model.Language = types.StringValue(st.Language)
-	// Echo resolved defaults back so state is explicit.
-	if plan.Type.IsNull() || plan.Type.IsUnknown() {
-		model.Type = types.StringValue(st.Type)
-		if st.Type == "" {
-			model.Type = types.StringValue("LanguagePack")
-		}
-	}
-	if plan.InstallViaCapability.IsNull() || plan.InstallViaCapability.IsUnknown() {
-		model.InstallViaCapability = types.BoolValue(st.InstallViaCapability)
-	}
 	// regional_format is Optional+Computed: reflect the live value.
 	if st.RegionalFormat != "" {
 		model.RegionalFormat = types.StringValue(st.RegionalFormat)
