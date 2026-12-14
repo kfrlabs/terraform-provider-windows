@@ -1355,3 +1355,72 @@ func TestIISBindingCreate_HostilePostWriteTolerance(t *testing.T) {
 		t.Errorf("create script quotes the flake trigger phrases outside a guard/marker (F13 retry trap): %q", strings.TrimSpace(line))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// F41: host-native unbracketed IPv6 canonicalisation on the read path
+// ---------------------------------------------------------------------------
+
+func TestIISBindingParseState_UnbracketedIPv6Canonicalises(t *testing.T) {
+	// F41: Get-BindingData projects the host spelling verbatim, and IIS
+	// natively stores "::1:port:host" unbracketed while the schema
+	// promises the canonical bracketed form ("[::1]:port:host").
+	// parseIISBindingState must canonicalise Go-side so every Read path
+	// (resource + data source share this helper) returns the bracketed
+	// spelling. An unparsable spelling must fall back to the trimmed
+	// host spelling, never fail the good read-back.
+	payload := map[string]any{
+		"protocol": "http", "binding_information": "::1:19061:",
+		"ip_address": "::1", "port": 19061, "host_header": "",
+		"ssl_flags": 0, "require_sni": false,
+		"certificate_thumbprint": "", "certificate_store_name": "",
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	got, err := parseIISBindingState("read", "web", json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("parseIISBindingState unexpected error: %v", err)
+	}
+	if got == nil {
+		t.Fatal("parseIISBindingState returned nil state")
+	}
+	if got.BindingInformation != "[::1]:19061:" {
+		t.Errorf("BindingInformation = %q, want %q (canonical bracketed)", got.BindingInformation, "[::1]:19061:")
+	}
+	if got.IPAddress != "::1" || got.Port != 19061 || got.HostHeader != "" {
+		t.Errorf("tuple = (%q, %d, %q), want (::1, 19061, \"\")", got.IPAddress, got.Port, got.HostHeader)
+	}
+	// Canonical spellings stay untouched.
+	for _, tc := range []struct{ in, want string }{
+		{"[::1]:19061:", "[::1]:19061:"},
+		{"*:80:example.com", "*:80:example.com"},
+		{"127.0.0.1:8080:", "127.0.0.1:8080:"},
+	} {
+		payload["binding_information"] = tc.in
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		got, err := parseIISBindingState("read", "web", json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("parseIISBindingState(%q) unexpected error: %v", tc.in, err)
+		}
+		if got.BindingInformation != tc.want {
+			t.Errorf("parseIISBindingState(%q) BindingInformation = %q, want %q", tc.in, got.BindingInformation, tc.want)
+		}
+	}
+	// Unparsable spelling falls back to the trimmed host text.
+	payload["binding_information"] = "  not-a-binding  "
+	raw, err = json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	got, err = parseIISBindingState("read", "web", json.RawMessage(raw))
+	if err != nil {
+		t.Fatalf("parseIISBindingState unparsable unexpected error: %v", err)
+	}
+	if got.BindingInformation != "not-a-binding" {
+		t.Errorf("unparsable BindingInformation = %q, want trimmed %q", got.BindingInformation, "not-a-binding")
+	}
+}

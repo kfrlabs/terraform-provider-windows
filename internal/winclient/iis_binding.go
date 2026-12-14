@@ -806,6 +806,18 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 			store = strings.TrimSpace(j.CertificateStoreName)
 		}
 	}
+	// F41: the host stores IPv6 binding_information unbracketed
+	// (e.g. "::1:19061:...") while the schema promises the canonical
+	// bracketed form ("[::1]:19061:..."). Canonicalise Go-side through
+	// the existing Parse+Build helpers so every Read path (resource and
+	// data source share this helper) returns the bracketed spelling.
+	// Unparsable spellings fall back to the trimmed host spelling so a
+	// good read-back never fails on the rendering alone.
+	rawBI := strings.TrimSpace(j.BindingInformation)
+	canonBI := rawBI
+	if cip, cport, chost, perr := ParseIISBindingInformation(rawBI); perr == nil {
+		canonBI = BuildIISBindingInformation(cip, cport, chost)
+	}
 	return &IISBindingState{
 		SiteName:              site,
 		Protocol:              strings.ToLower(strings.TrimSpace(j.Protocol)),
@@ -815,7 +827,7 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 		RequireSNI:            IISBindingRequireSNIFromSslFlags(j.SslFlags) || j.RequireSNI,
 		CertificateThumbprint: thumb,
 		CertificateStoreName:  store,
-		BindingInformation:    strings.TrimSpace(j.BindingInformation),
+		BindingInformation:    canonBI,
 		SslFlags:              j.SslFlags,
 	}, nil
 }
