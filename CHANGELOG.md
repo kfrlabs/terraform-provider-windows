@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 - `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
 - `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
+- `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
 
 ## [0.5.0] - 2026-12-12
 

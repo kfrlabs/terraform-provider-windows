@@ -495,8 +495,11 @@ func (d *DSCResourceClient) Ensure(ctx context.Context, input DSCEnsureInput) (*
 }
 
 // Read reports the live state without changing it (Test plus Get, never
-// Set). Returns (nil, nil) when the module or resource is gone from the
-// host, so the resource handler can drop it from state.
+// Set). The typed module_not_found / resource_not_found preflight error is
+// propagated to the caller: the managed-resource handler maps it to
+// resp.State.RemoveResource(), while the data source handler surfaces it via
+// addDSCDiag so the Kind string reaches the diagnostic. A (nil, nil) return
+// never occurs from the live path; callers keep a defensive nil-result guard.
 func (d *DSCResourceClient) Read(ctx context.Context, input DSCEnsureInput) (*DSCEnsureResult, error) {
 	if strings.TrimSpace(input.ModuleName) == "" || strings.TrimSpace(input.ResourceName) == "" {
 		return nil, NewDSCResourceError(
@@ -514,10 +517,6 @@ func (d *DSCResourceClient) Read(ctx context.Context, input DSCEnsureInput) (*DS
 	}
 	schema, err := d.dscPreflight(ctx, input.ModuleName, input.ModuleVersion, input.ResourceName)
 	if err != nil {
-		if IsDSCResourceError(err, DSCResourceErrorModuleNotFound) ||
-			IsDSCResourceError(err, DSCResourceErrorResourceNotFound) {
-			return nil, nil
-		}
 		return nil, err
 	}
 	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials)

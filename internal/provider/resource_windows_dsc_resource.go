@@ -416,6 +416,12 @@ func (r *windowsDSCResourceResource) Read(ctx context.Context, req resource.Read
 	}
 	result, err := r.dsc.Read(ctx, input)
 	if err != nil {
+		if winclient.IsDSCResourceError(err, winclient.DSCResourceErrorModuleNotFound) ||
+			winclient.IsDSCResourceError(err, winclient.DSCResourceErrorResourceNotFound) {
+			// Module or resource gone from the host.
+			resp.State.RemoveResource(ctx)
+			return
+		}
 		if winclient.IsDSCResourceError(err, winclient.DSCResourceErrorMissingProperty) {
 			state.InDesiredState = types.BoolValue(false)
 			resp.Diagnostics.AddAttributeWarning(
@@ -433,7 +439,8 @@ func (r *windowsDSCResourceResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 	if result == nil {
-		// Module or resource gone from the host.
+		// Defensive fallback: the live Read path never returns (nil, nil)
+		// (gone module/resource arrives as a typed error handled above).
 		resp.State.RemoveResource(ctx)
 		return
 	}

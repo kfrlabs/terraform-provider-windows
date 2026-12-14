@@ -439,6 +439,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsDiskDataSource,
 		NewWindowsDNSClientDataSource,
 		NewWindowsDomainMembershipDataSource,
+		NewWindowsDSCResourceDataSource,
 		NewWindowsEnvironmentVariableDataSource,
 		NewWindowsEventLogDataSource,
 		NewWindowsFeatureDataSource,
