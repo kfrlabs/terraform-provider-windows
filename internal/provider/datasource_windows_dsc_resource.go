@@ -10,14 +10,18 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -149,12 +153,107 @@ func (d *windowsDSCResourceDataSource) Configure(_ context.Context, req datasour
 	d.dsc = winclient.NewDSCResourceClient(c)
 }
 
-// Read reports the live DSC state without changing the host (Test plus Get,
-// never Set). Skeleton stub: provider-coder implements the Test/Get round
-// trip via d.dsc.Read.
-func (d *windowsDSCResourceDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError(
-		"not implemented",
-		"windows_dsc_resource data source Read is not implemented",
-	)
+// Read reports the live DSC state without changing the host (Test plus
+// Get, never Set). It reuses the twin resource client Read as-is with an
+// empty credential map (no credential inputs on this data source by design).
+// A missing module or resource is a read error: data sources have no state
+// to drop, so the plan fails with a guided diagnostic.
+func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsDSCResourceDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := config.Timeouts.Read(ctx, dscResourceDSDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	if d.dsc == nil {
+		resp.Diagnostics.AddError(
+			"Provider not configured",
+			"Read needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry.",
+		)
+		return
+	}
+
+	moduleName := strings.TrimSpace(config.ModuleName.ValueString())
+	resourceName := strings.TrimSpace(config.ResourceName.ValueString())
+	moduleVersion := ""
+	if !config.ModuleVersion.IsNull() && !config.ModuleVersion.IsUnknown() {
+		moduleVersion = strings.TrimSpace(config.ModuleVersion.ValueString())
+	}
+
+	props, diags := dscDynamicToGo(ctx, config.Properties, path.Root("properties"))
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Debug(ctx, "windows_dsc_resource data source Read start", map[string]interface{}{
+		"module":   moduleName,
+		"resource": resourceName,
+	})
+
+	input := winclient.DSCEnsureInput{
+		ModuleName:    moduleName,
+		ModuleVersion: moduleVersion,
+		ResourceName:  resourceName,
+		Properties:    props,
+		Credentials:   map[string]winclient.DSCredential{},
+	}
+	result, err := d.dsc.Read(ctx, input)
+	if err != nil {
+		addDSCDiag(&resp.Diagnostics, "Read data source windows_dsc_resource failed", err)
+		return
+	}
+	if result == nil {
+		resp.Diagnostics.AddError(
+			"Data source not found: windows_dsc_resource ("+moduleName+"|"+resourceName+")",
+			"No DSC resource \""+resourceName+"\" in module \""+moduleName+"\" was found on the target host. "+
+				"The module may not be installed, the pinned module_version may not match, or the resource "+
+				"name may be misspelled.",
+		)
+		return
+	}
+	if result.ID == "" {
+		resp.Diagnostics.AddError(
+			"windows_dsc_resource data source read returned no ID",
+			"The DSC read completed but returned no resource ID. This is a provider bug: "+
+				"report it with the module and resource names.",
+		)
+		return
+	}
+
+	stateJSON, err := json.Marshal(result.CurrentState)
+	if err != nil {
+		resp.Diagnostics.AddError(
+			"windows_dsc_resource failed to encode observed state",
+			"The DSC Get output could not be encoded as JSON: "+err.Error(),
+		)
+		return
+	}
+
+	state := windowsDSCResourceDataSourceModel{
+		ID:                    types.StringValue(result.ID),
+		ModuleName:            types.StringValue(moduleName),
+		ModuleVersion:         config.ModuleVersion,
+		ResourceName:          types.StringValue(resourceName),
+		Properties:            config.Properties,
+		InDesiredState:        types.BoolValue(result.InDesiredState),
+		CurrentStateJSON:      types.StringValue(string(stateJSON)),
+		ResolvedModuleVersion: types.StringValue(result.ResolvedModuleVersion),
+		RebootRequired:        types.BoolValue(result.RebootRequired),
+		Timeouts:              config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_dsc_resource data source Read end", map[string]interface{}{
+		"id": state.ID.ValueString(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
