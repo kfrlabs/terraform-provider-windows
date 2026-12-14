@@ -26,7 +26,10 @@
 //	Read (kind)  — typed module_not_found / resource_not_found errors →
 //	               diagnostics carrying the kind
 //	Read (other) — unknown error → diagnostic; empty ID → diagnostic
-//	Read (guard) — nil client / unknown properties → error, no remote call
+//	Read (guard) — nil client / unknown properties / blank-or-unknown lookup
+//	               keys / blank module_version → error, no remote call;
+//	               unknown module_version counts as unset; nil CurrentState
+//	               encodes as {}
 //	Read (time)  — bounded by timeouts.read (default + custom)
 package provider
 
@@ -529,6 +532,97 @@ func TestDSCDataSource_Read_UnknownProperties_NoRemoteCall(t *testing.T) {
 	}
 	if fake.calls != 0 {
 		t.Errorf("unreadable properties must not reach the host, calls=%d", fake.calls)
+	}
+}
+
+func TestDSCDataSource_Read_BlankLookupKeys_NoRemoteCall(t *testing.T) {
+	cases := map[string]map[string]tftypes.Value{
+		"whitespace module": {
+			"module_name": tftypes.NewValue(tftypes.String, "   "),
+		},
+		"whitespace resource": {
+			"resource_name": tftypes.NewValue(tftypes.String, "  "),
+		},
+		"unknown module": {
+			"module_name": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		},
+		"unknown resource": {
+			"resource_name": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		},
+	}
+	for name, overrides := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeDSCResourceClient{readOut: dscDSOkResult()}
+			ds := &windowsDSCResourceDataSource{dsc: fake}
+
+			resp := dscDSRead(t, ds, dscDSConfig(t, overrides))
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("blank/unknown lookup keys must error before the host call")
+			}
+			if fake.calls != 0 {
+				t.Errorf("invalid lookup must not reach the host, calls=%d", fake.calls)
+			}
+			joined := strings.Join(dscDSDiagTexts(resp), "\n")
+			if !strings.Contains(joined, "Missing DSC lookup") {
+				t.Errorf("diagnostic should say Missing DSC lookup, got:\n%s", joined)
+			}
+		})
+	}
+}
+
+func TestDSCDataSource_Read_BlankModuleVersion_NoRemoteCall(t *testing.T) {
+	fake := &fakeDSCResourceClient{readOut: dscDSOkResult()}
+	ds := &windowsDSCResourceDataSource{dsc: fake}
+
+	resp := dscDSRead(t, ds, dscDSConfig(t, map[string]tftypes.Value{
+		"module_version": tftypes.NewValue(tftypes.String, "   "),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("blank module_version must error before the host call")
+	}
+	if fake.calls != 0 {
+		t.Errorf("blank module_version must not reach the host, calls=%d", fake.calls)
+	}
+	joined := strings.Join(dscDSDiagTexts(resp), "\n")
+	if !strings.Contains(joined, "Missing DSC lookup") {
+		t.Errorf("diagnostic should say Missing DSC lookup, got:\n%s", joined)
+	}
+}
+
+func TestDSCDataSource_Read_UnknownModuleVersion_AsUnset(t *testing.T) {
+	fake := &fakeDSCResourceClient{readOut: dscDSOkResult()}
+	ds := &windowsDSCResourceDataSource{dsc: fake}
+
+	resp := dscDSRead(t, ds, dscDSConfig(t, map[string]tftypes.Value{
+		"module_version": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	}))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unknown module_version counts as unset, got: %v", resp.Diagnostics)
+	}
+	if fake.calls != 1 {
+		t.Fatalf("unknown module_version must fall back to the highest installed version with one host call, got %d calls", fake.calls)
+	}
+	if fake.readIn.ModuleVersion != "" {
+		t.Errorf("ModuleVersion = %q, want empty (unknown counts as unset)", fake.readIn.ModuleVersion)
+	}
+}
+
+func TestDSCDataSource_Read_NilCurrentState_EmptyObject(t *testing.T) {
+	res := dscDSOkResult()
+	res.CurrentState = nil
+	fake := &fakeDSCResourceClient{readOut: res}
+	ds := &windowsDSCResourceDataSource{dsc: fake}
+
+	resp := dscDSRead(t, ds, dscDSConfig(t, nil))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	var m windowsDSCResourceDataSourceModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if got := m.CurrentStateJSON.ValueString(); got != "{}" {
+		t.Errorf("current_state_json = %q, want %q (nil CurrentState must encode as an empty object)", got, "{}")
 	}
 }
 

@@ -1,4 +1,4 @@
-// Package provider: windows_dsc_resource data source implementation (skeleton).
+// Package provider: windows_dsc_resource data source implementation.
 //
 // Read-only view of one Windows DSC resource instance via the Test/Get path
 // (never Set). Reuses the twin resource winclient interface
@@ -183,9 +183,25 @@ func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.
 
 	moduleName := strings.TrimSpace(config.ModuleName.ValueString())
 	resourceName := strings.TrimSpace(config.ResourceName.ValueString())
+	if moduleName == "" || resourceName == "" {
+		resp.Diagnostics.AddError(
+			"Missing DSC lookup",
+			"module_name and resource_name must both be set to read a windows_dsc_resource data source.",
+		)
+		return
+	}
 	moduleVersion := ""
+	// An unknown module_version counts as unset: the value is not known until
+	// apply, so the read falls back to the highest installed version.
 	if !config.ModuleVersion.IsNull() && !config.ModuleVersion.IsUnknown() {
 		moduleVersion = strings.TrimSpace(config.ModuleVersion.ValueString())
+		if moduleVersion == "" {
+			resp.Diagnostics.AddError(
+				"Missing DSC lookup",
+				"module_name and resource_name must both be set, and module_version must be either unset or a non-blank version.",
+			)
+			return
+		}
 	}
 
 	props, diags := dscDynamicToGo(ctx, config.Properties, path.Root("properties"))
@@ -229,7 +245,11 @@ func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
-	stateJSON, err := json.Marshal(result.CurrentState)
+	currentState := result.CurrentState
+	if currentState == nil {
+		currentState = map[string]any{}
+	}
+	stateJSON, err := json.Marshal(currentState)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"windows_dsc_resource failed to encode observed state",
