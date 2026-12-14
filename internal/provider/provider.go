@@ -411,6 +411,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewWindowsIISAppPoolResource,
 		NewWindowsIISBindingResource,
 		NewWindowsIISSiteResource,
+		NewWindowsLanguagePackResource,
 		NewWindowsLegacyPackageResource,
 		NewWindowsLocalGroupResource,
 		NewWindowsLocalGroupMemberResource,
