@@ -829,3 +829,33 @@ func TestLanguagePackDelete_RemovesOptionalFoDs(t *testing.T) {
 		}
 	}
 }
+
+// TestLanguagePackScripts_RegionalFormatFromRegistry (F05): the live read
+// and the apply compare must NOT use Get-Culture, which the shared
+// InvariantCulture prelude pin renders empty inside provider sessions.
+// Both must read HKCU:\Control Panel\International\LocaleName, the store
+// Set-Culture writes.
+func TestLanguagePackScripts_RegionalFormatFromRegistry(t *testing.T) {
+	var scripts []string
+	defer stubLPRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		scripts = append(scripts, script)
+		return lpOKEnvelope(t, lpLiveData("fr-FR", true)), "", nil
+	})()
+	lp := newLPTestClient(t)
+	_, _ = lp.Read(context.Background(), "fr-FR")
+	_, _ = lp.Create(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true, RegionalFormat: "fr-FR"})
+	_, _ = lp.Update(context.Background(), LanguagePackInput{Language: "fr-FR", RegionalFormat: "fr-FR"})
+	if len(scripts) != 3 {
+		t.Fatalf("expected 3 captured scripts, got %d", len(scripts))
+	}
+	for i, s := range scripts {
+		if !strings.Contains(s, `HKCU:\Control Panel\International`) || !strings.Contains(s, "LocaleName") {
+			t.Errorf("script %d must read regional_format from HKCU International LocaleName", i)
+		}
+	}
+	for i, s := range scripts {
+		if strings.Contains(s, "(Get-Culture") {
+			t.Errorf("script %d must not invoke Get-Culture (empty under the InvariantCulture prelude pin)", i)
+		}
+	}
+}

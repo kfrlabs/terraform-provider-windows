@@ -139,7 +139,12 @@ function Get-LanguagePackLive([string]$Tag) {
     }
   } catch {}
   $culture = ''
-  try { $cu = Get-Culture -ErrorAction Stop; if ($cu -and $cu.Name) { $culture = [string]$cu.Name } } catch {}
+  # NOTE (F05): must NOT use Get-Culture here. psEnvelopePrelude pins the
+  # thread culture to InvariantCulture for locale-stable envelopes, so
+  # Get-Culture always yields '' inside provider sessions. Read the
+  # configured user locale from the same store Set-Culture writes
+  # (HKCU:\Control Panel\International\LocaleName) instead.
+  try { $culture = [string](Get-ItemProperty -Path 'HKCU:\Control Panel\International' -Name LocaleName -ErrorAction Stop).LocaleName } catch { $culture = '' }
   $pending = Test-LanguagePackRebootPending
   return [ordered]@{
     installed = [bool]$installed
@@ -486,10 +491,11 @@ function Invoke-LanguagePackApply(
       }
     }
 
-    # --- Regional format.
+    # --- Regional format (F05: compare against the registry store, not
+    # Get-Culture, which the InvariantCulture prelude pin renders empty).
     if (-not [string]::IsNullOrWhiteSpace($Regional)) {
       try {
-        $cur = [string](Get-Culture -ErrorAction Stop).Name
+        $cur = [string](Get-ItemProperty -Path 'HKCU:\Control Panel\International' -Name LocaleName -ErrorAction Stop).LocaleName
         if ($cur -ne $Regional) { $null = Set-Culture -CultureInfo $Regional -ErrorAction Stop }
       } catch {
         Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; regional_format = $Regional; phase = 'regional_format' }
