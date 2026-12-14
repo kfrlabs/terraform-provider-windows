@@ -10,8 +10,9 @@
 //	                                  language/type/install_via_capability,
 //	                                  regional_format Optional+Computed
 //	Configure                       — nil (no-op) / wrong type (error) / valid
+//	ConfigValidators                — user/input_method/FoD guards, unknown deferral
 //	addLanguagePackDiag             — privileges / invalid tag / source /
-//	                                  capability / default / plain error
+//	                                  capability / remove_failed / default / plain error
 //	languagePackInputFromPlan       — defaults (type, viaCap) + passthrough
 //	languagePackModelFromState      — computed mapped, defaults echoed
 //	refreshLanguagePackComputed     — preserves configured, refreshes computed
@@ -286,7 +287,7 @@ func TestLanguagePackSchema_ForceNewAttributes(t *testing.T) {
 	if !found {
 		t.Error("language must have RequiresReplace plan modifier")
 	}
-	for _, name := range []string{"type", "install_via_capability"} {
+	for _, name := range []string{"type", "install_via_capability", "source"} {
 		attr := s.Attributes[name]
 		var mods []interface {
 			Description(context.Context) string
@@ -417,6 +418,7 @@ func TestAddLanguagePackDiag_Branches(t *testing.T) {
 		{"source not found", winclient.LanguagePackErrorSourceNotFound, "DISM source problem"},
 		{"source invalid", winclient.LanguagePackErrorSourceInvalid, "DISM source problem"},
 		{"capability", winclient.LanguagePackErrorCapabilityNotAvailable, "Capability payload unavailable"},
+		{"remove refused", winclient.LanguagePackErrorRemoveFailed, "removal refused"},
 		{"default", winclient.LanguagePackErrorInstallFailed, "windows_language_pack"},
 	}
 	for _, tc := range cases {
@@ -906,5 +908,97 @@ func TestLanguagePackImportState_ClientError(t *testing.T) {
 	r.ImportState(context.Background(), resource.ImportStateRequest{ID: "fr-FR"}, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Error("expected error from client Read failure")
+	}
+}
+
+func TestLanguagePackCabRegex_Separators(t *testing.T) {
+	for _, ok := range []string{`D:\LangPacks\fr-FR.cab`, `D:/LangPacks/fr-FR.cab`, `d:\lp\de-DE.CAB`} {
+		if !languagePackCabRegex.MatchString(ok) {
+			t.Errorf("expected %q to match cab regex", ok)
+		}
+	}
+	for _, bad := range []string{"", `fr-FR.cab`, `D:\LangPacks\fr-FR.msu`, `\\share\lp\fr-FR.cab`, `D:LangPacks\fr-FR.cab`} {
+		if languagePackCabRegex.MatchString(bad) {
+			t.Errorf("expected %q NOT to match cab regex", bad)
+		}
+	}
+}
+
+// langPackConfig builds a tfsdk.Config for ConfigValidator tests.
+func langPackConfig(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Config {
+	t.Helper()
+	s := langPackTestSchema(context.Background())
+	return tfsdk.Config{Raw: langPackObj(overrides), Schema: s}
+}
+
+func TestLanguagePackConfigValidator(t *testing.T) {
+	v := languagePackConfigValidator{}
+	run := func(overrides map[string]tftypes.Value) diag.Diagnostics {
+		req := resource.ValidateConfigRequest{Config: langPackConfig(t, overrides)}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		return resp.Diagnostics
+	}
+	if d := run(nil); d.HasError() {
+		t.Errorf("empty config must pass, got %v", langPackDiagSummaries(d))
+	}
+	// H4: any non-empty user is rejected at plan time.
+	if d := run(map[string]tftypes.Value{"user": tftypes.NewValue(tftypes.String, "Admin")}); !d.HasError() {
+		t.Error("non-empty user must fail plan-time validation")
+	} else if joined := strings.Join(langPackDiagSummaries(d), "\n"); !strings.Contains(joined, "SSH") {
+		t.Errorf("user refusal must mention SSH, got:\n%s", joined)
+	}
+	// M2: input_method without add_input_method=true is rejected.
+	if d := run(map[string]tftypes.Value{"input_method": tftypes.NewValue(tftypes.String, "zh-CN-Pinyin")}); !d.HasError() {
+		t.Error("input_method without add_input_method=true must fail")
+	}
+	if d := run(map[string]tftypes.Value{
+		"input_method":     tftypes.NewValue(tftypes.String, "zh-CN-Pinyin"),
+		"add_input_method": tftypes.NewValue(tftypes.Bool, true),
+	}); d.HasError() {
+		t.Errorf("input_method with add_input_method=true must pass, got %v", langPackDiagSummaries(d))
+	}
+	// L1: FeatureOnDemand contradicts install_via_capability=false.
+	if d := run(map[string]tftypes.Value{
+		"type":                   tftypes.NewValue(tftypes.String, "FeatureOnDemand"),
+		"install_via_capability": tftypes.NewValue(tftypes.Bool, false),
+	}); !d.HasError() {
+		t.Error("FeatureOnDemand with install_via_capability=false must fail")
+	}
+	if d := run(map[string]tftypes.Value{
+		"type":                   tftypes.NewValue(tftypes.String, "FeatureOnDemand"),
+		"install_via_capability": tftypes.NewValue(tftypes.Bool, true),
+	}); d.HasError() {
+		t.Errorf("FeatureOnDemand with install_via_capability=true must pass, got %v", langPackDiagSummaries(d))
+	}
+	if d := run(map[string]tftypes.Value{
+		"type": tftypes.NewValue(tftypes.String, "LanguagePack"),
+	}); d.HasError() {
+		t.Errorf("plain LanguagePack type must pass, got %v", langPackDiagSummaries(d))
+	}
+}
+
+func TestLanguagePackConfigValidator_UnknownsDefer(t *testing.T) {
+	v := languagePackConfigValidator{}
+	s := langPackTestSchema(context.Background())
+	over := map[string]tftypes.Value{
+		"user":                   tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"input_method":           tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"add_input_method":       tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+		"type":                   tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		"install_via_capability": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+	}
+	req := resource.ValidateConfigRequest{Config: tfsdk.Config{Raw: langPackObj(over), Schema: s}}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("unknown values must defer validation, got %v", langPackDiagSummaries(resp.Diagnostics))
+	}
+}
+
+func TestLanguagePackResource_ConfigValidators(t *testing.T) {
+	r := &windowsLanguagePackResource{}
+	if got := r.ConfigValidators(context.Background()); len(got) == 0 {
+		t.Error("ConfigValidators must return at least the cross-field validator")
 	}
 }

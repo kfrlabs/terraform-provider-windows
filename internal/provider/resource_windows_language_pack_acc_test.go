@@ -91,11 +91,6 @@ func checkAccLanguagePackGone(tag string) resource.TestCheckFunc {
 		defer cancel()
 		st, err := c.Read(ctx, tag)
 		if err != nil {
-			// A typed not_found from a host that validates the tag is also gone.
-			if winclient.IsLanguagePackError(err, winclient.LanguagePackErrorNotFound) ||
-				winclient.IsLanguagePackError(err, winclient.LanguagePackErrorNotInstalled) {
-				return nil
-			}
 			return fmt.Errorf("post-destroy read: %w", err)
 		}
 		if st != nil {

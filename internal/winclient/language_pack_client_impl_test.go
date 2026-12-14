@@ -32,7 +32,7 @@
 //	Update (not installed)     — not_found/not_installed normalised to not_installed
 //	Update (empty language)    — invalid_language_tag
 //	Update (error passthrough) — install_failed wrapped with op prefix
-//	Delete (happy removed)     — nil error
+//	Delete (happy removed)     — nil error, optional Speech/Handwriting/OCR FoDs removed
 //	Delete (idempotent)        — not_found/not_installed swallowed to nil
 //	Delete (empty language)    — invalid_language_tag
 //	Delete (remove_failed)     — typed error preserved
@@ -809,6 +809,23 @@ func TestLanguagePackScripts_NoExit(t *testing.T) {
 		if !strings.Contains(s, "Emit-OK") || !strings.Contains(s, "Emit-Err") {
 			t.Error("every script must embed the Emit-OK/Emit-Err envelope helpers")
 			break
+		}
+	}
+}
+
+func TestLanguagePackDelete_RemovesOptionalFoDs(t *testing.T) {
+	var captured string
+	defer stubLPRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return lpOKEnvelope(t, map[string]any{"removed": true, "reason": "removed", "language": "fr-FR"}), "", nil
+	})()
+	lp := newLPTestClient(t)
+	if err := lp.Delete(context.Background(), "fr-FR"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for _, want := range []string{"Language.Speech~~~~", "Language.Handwriting~~~~", "Language.OCR~~~~"} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("delete script must remove optional FoD %q", want)
 		}
 	}
 }

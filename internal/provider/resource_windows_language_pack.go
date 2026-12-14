@@ -10,8 +10,10 @@ package provider
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
@@ -25,9 +27,10 @@ import (
 
 // Framework interface assertions.
 var (
-	_ resource.Resource                = (*windowsLanguagePackResource)(nil)
-	_ resource.ResourceWithConfigure   = (*windowsLanguagePackResource)(nil)
-	_ resource.ResourceWithImportState = (*windowsLanguagePackResource)(nil)
+	_ resource.Resource                     = (*windowsLanguagePackResource)(nil)
+	_ resource.ResourceWithConfigure        = (*windowsLanguagePackResource)(nil)
+	_ resource.ResourceWithImportState      = (*windowsLanguagePackResource)(nil)
+	_ resource.ResourceWithConfigValidators = (*windowsLanguagePackResource)(nil)
 )
 
 // NewWindowsLanguagePackResource is the constructor registered in provider.go.
@@ -73,7 +76,7 @@ type windowsLanguagePackModel struct {
 // Spec-derived validation patterns.
 var (
 	languagePackTagRegex   = regexp.MustCompile(`^([A-Za-z]{2,3})(-[A-Za-z0-9]{2,8})+$`)
-	languagePackCabRegex   = regexp.MustCompile(`^(?i)[a-z]:\\.+\.cab$`)
+	languagePackCabRegex   = regexp.MustCompile(`^(?i)[a-z]:[\\/].+\.cab$`)
 	languagePackUserRegex  = regexp.MustCompile(`^[^/\\":;|+=,?*<>]{1,20}$`)
 	languagePackInputRegex = regexp.MustCompile(`^([A-Za-z]{2,3})(-[A-Za-z0-9]{2,8})(-[A-Za-z0-9]+)*$`)
 )
@@ -123,12 +126,16 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"source": schema.StringAttribute{
 				Optional: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(languagePackCabRegex,
-						"source must be a local .cab path on the target (e.g. D:\\LangPacks\\fr-FR.cab)."),
+						"source must be a local .cab path on the target (e.g. D:\\LangPacks\\fr-FR.cab or D:/LangPacks/fr-FR.cab)."),
 				},
 				Description: "Local .cab path on the target used with DISM Add-WindowsPackage when " +
-					"install_via_capability is false (e.g. D:\\LangPacks\\fr-FR.cab). Ignored for FoD installs.",
+					"install_via_capability is false (e.g. D:\\LangPacks\\fr-FR.cab). Ignored for FoD installs. " +
+					"**ForceNew:** changing `source` destroys the old pack and creates a new one.",
 			},
 			"install_via_capability": schema.BoolAttribute{
 				Optional: true,
@@ -140,8 +147,9 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 					"Add-WindowsPackage. **ForceNew:** changing this destroys the old pack and creates a new one.",
 			},
 			"set_as_system_ui_language": schema.BoolAttribute{
-				Optional:    true,
-				Description: "When true call Set-WinSystemLocale for this language. Takes effect after reboot and sets reboot_required.",
+				Optional: true,
+				Description: "When true call Set-WinSystemLocale for this language. Takes effect after reboot and sets reboot_required. " +
+					"Global host setting: enable on at most one windows_language_pack instance (last-apply-wins when several instances set it).",
 			},
 			"set_as_user_ui_language": schema.BoolAttribute{
 				Optional:    true,
@@ -153,7 +161,7 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 					stringvalidator.RegexMatches(languagePackUserRegex,
 						"user must be 1-20 characters and must not contain /\\\":;|+=,?*<>."),
 				},
-				Description: "Target user for set_as_user_ui_language. Defaults to the SSH connection user when empty.",
+				Description: "Target user for set_as_user_ui_language. Per-user targeting is not supported over SSH: leave `user` empty to use the SSH connection user. Any non-empty value is rejected at plan time.",
 			},
 			"input_method": schema.StringAttribute{
 				Optional: true,
@@ -176,23 +184,25 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 						"regional_format must be a BCP-47 culture tag."),
 				},
 				Description: "Desired regional format culture (date/time/number/currency) applied via Set-Culture. " +
-					"When unset, reflects the live Get-Culture value.",
+					"When unset, reflects the live Get-Culture value. " +
+					"Global host setting: set on at most one windows_language_pack instance (last-apply-wins when several instances set it).",
 			},
 			"install_speech": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.Speech~~~~<tag> FoD for this language.",
+				Description: "Install Language.Speech~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"install_handwriting": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.Handwriting~~~~<tag> FoD for this language.",
+				Description: "Install Language.Handwriting~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"install_ocr": schema.BoolAttribute{
 				Optional:    true,
-				Description: "Install Language.OCR~~~~<tag> FoD for this language.",
+				Description: "Install Language.OCR~~~~<tag> FoD for this language. Install-only: setting it back to false does not uninstall the capability.",
 			},
 			"remove_unused_languages": schema.BoolAttribute{
-				Optional:    true,
-				Description: "When true, remove other installed language capabilities outside this language during update. Never removes en-US or the active system UI language.",
+				Optional: true,
+				Description: "When true, remove other installed language capabilities outside this language during update. Never removes en-US or the active system UI language. " +
+					"Mutually exclusive across instances: enable on at most one windows_language_pack instance (ideally none when using for_each/count), otherwise instances delete each other's packs.",
 			},
 			"installed": schema.BoolAttribute{
 				Computed:    true,
@@ -244,6 +254,75 @@ func (r *windowsLanguagePackResource) Configure(_ context.Context, req resource.
 		return
 	}
 	r.client = winclient.NewLanguagePackClient(c)
+}
+
+// languagePackConfigValidator enforces cross-field rules at plan time so
+// misconfigurations fail fast instead of surfacing as silent no-ops or
+// deep apply failures:
+//
+//   - user must stay empty: per-user targeting is not supported over SSH
+//     (the Win32 per-user APIs are unavailable in an SSH session and the
+//     apply script rejects any non-empty user).
+//   - input_method requires add_input_method=true: the apply script only
+//     acts on the input method when add_input_method is set, so a lone
+//     input_method would be silently ignored.
+//   - type=FeatureOnDemand contradicts install_via_capability=false: a FoD
+//     install never falls back to DISM, so the combination is rejected.
+type languagePackConfigValidator struct{}
+
+func (v languagePackConfigValidator) Description(_ context.Context) string {
+	return "Validates the windows_language_pack user/input-method/type combination."
+}
+
+func (v languagePackConfigValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v languagePackConfigValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg windowsLanguagePackModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Unknown values cannot be validated yet: defer to apply time.
+	if cfg.User.IsUnknown() || cfg.InputMethod.IsUnknown() || cfg.AddInputMethod.IsUnknown() ||
+		cfg.Type.IsUnknown() || cfg.InstallViaCapability.IsUnknown() {
+		return
+	}
+
+	if !cfg.User.IsNull() && strings.TrimSpace(cfg.User.ValueString()) != "" {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("user"),
+			"Unsupported per-user targeting",
+			"user must be empty: per-user targeting is not supported over SSH; leave `user` empty to use the SSH connection user.",
+		)
+	}
+
+	if !cfg.InputMethod.IsNull() && strings.TrimSpace(cfg.InputMethod.ValueString()) != "" {
+		if cfg.AddInputMethod.IsNull() || !cfg.AddInputMethod.ValueBool() {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("input_method"),
+				"input_method requires add_input_method",
+				"input_method is only applied when add_input_method is true; setting input_method alone is a silent no-op.",
+			)
+		}
+	}
+
+	if !cfg.Type.IsNull() && cfg.Type.ValueString() == "FeatureOnDemand" {
+		if !cfg.InstallViaCapability.IsNull() && !cfg.InstallViaCapability.ValueBool() {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("install_via_capability"),
+				"Conflicting install flavour",
+				"type \"FeatureOnDemand\" installs only the Basic FoD without DISM fallback and contradicts install_via_capability=false.",
+			)
+		}
+	}
+}
+
+// ConfigValidators returns the resource-level cross-field validators.
+func (r *windowsLanguagePackResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{languagePackConfigValidator{}}
 }
 
 // (CRUD handlers live in resource_windows_language_pack_crud.go.)

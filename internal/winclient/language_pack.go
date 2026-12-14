@@ -626,6 +626,17 @@ function Remove-LanguagePack([string]$Tag) {
       Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; capability = $capName; phase = 'remove_capability' }
       return
     }
+    # Best-effort optional FoDs for this tag (installed via
+    # install_speech/install_handwriting/install_ocr): leaving them behind
+    # would leak Language.Speech/Handwriting/OCR capabilities on destroy.
+    foreach ($opt in @('Language.Speech~~~~' + $Tag + '~0.0.1.0', 'Language.Handwriting~~~~' + $Tag + '~0.0.1.0', 'Language.OCR~~~~' + $Tag + '~0.0.1.0')) {
+      try {
+        $oc = Get-WindowsCapability -Online -Name $opt -ErrorAction SilentlyContinue
+        if ($oc -and $oc.State -eq 'Installed') {
+          try { $null = Remove-WindowsCapability -Online -Name $opt -ErrorAction Stop; $removed = $true } catch {}
+        }
+      } catch {}
+    }
     # Best-effort DISM packages matching the tag (source installs).
     try {
       $pkgs = Get-WindowsPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.PackageName -like ('*' + $Tag + '*') }

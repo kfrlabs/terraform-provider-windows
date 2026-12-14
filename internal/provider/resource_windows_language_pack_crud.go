@@ -54,6 +54,11 @@ func addLanguagePackDiag(diags *diag.Diagnostics, op string, err error) {
 				fmt.Sprintf("Capability payload unavailable during %s", op),
 				fmt.Sprintf("%s. The host needs Windows Update / WSUS / FoD ISO access, or use install_via_capability=false with a source .cab.", lpe.Message),
 			)
+		case winclient.LanguagePackErrorRemoveFailed:
+			diags.AddError(
+				fmt.Sprintf("Language pack removal refused during %s", op),
+				fmt.Sprintf("%s. The provider refuses to remove en-US or the active system UI language: change the system UI language first, then retry.", lpe.Message),
+			)
 		default:
 			diags.AddError(
 				fmt.Sprintf("Error during windows_language_pack %s", op),
