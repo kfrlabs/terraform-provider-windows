@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- New `windows_language_pack` resource: installs a Windows language pack
+  via Features on Demand capability (`Add-WindowsCapability`) or DISM
+  `.cab` (`Add-WindowsPackage`) and configures system/user UI language
+  (`Set-WinSystemLocale` / `Set-WinUserLanguageList` /
+  `Set-WinUILanguageOverride`), input methods and regional format
+  (`Set-Culture`) with reboot tracking. One resource instance manages a
+  single BCP-47 language tag (`language` is Required + ForceNew, the
+  Terraform ID); multi-language setups use one instance per tag
+  (`for_each` / `count`). `type` (`LanguagePack` / `LanguageInterfacePack`
+  / `FeatureOnDemand`) and `install_via_capability` are ForceNew; UI,
+  input-method, regional-format, optional Speech/Handwriting/OCR
+  capabilities and `remove_unused_languages` pruning apply in place.
+  `reboot_required` reports a pending reboot (the provider never reboots
+  automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+
 ### Data Sources
 
 #### Added
