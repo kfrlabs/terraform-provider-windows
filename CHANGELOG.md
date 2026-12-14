@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 #### Added
 
 - `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
+- `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
 
 ## [0.5.0] - 2026-12-12
 
