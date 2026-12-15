@@ -8,6 +8,15 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_ssh_server` resource: manages the OpenSSH Server (sshd)
+  singleton in place — `sshd_config` global directives (`Port`,
+  `PasswordAuthentication`, `PubkeyAuthentication`,
+  `PermitEmptyPasswords`, `StrictModes`) with atomic temp-file writes,
+  `sshd -t` validation and restart only on effective config change,
+  host key generation with strict ACLs, per-user `authorized_keys`
+  management, plus the `sshd` service state/startup and the inbound
+  firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
+  pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
 - New `windows_language_pack` resource: installs a Windows language pack
   via Features on Demand capability (`Add-WindowsCapability`) or DISM
   `.cab` (`Add-WindowsPackage`) and configures system/user UI language
