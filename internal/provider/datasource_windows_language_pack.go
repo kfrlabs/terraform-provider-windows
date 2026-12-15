@@ -8,6 +8,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -15,6 +16,7 @@ import (
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -190,7 +192,95 @@ func (d *windowsLanguagePackDataSource) Configure(_ context.Context, req datasou
 	d.client = winclient.NewLanguagePackClient(c)
 }
 
-// Read fetches the language pack state from the remote Windows host (stub).
-func (d *windowsLanguagePackDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_language_pack data source Read is not implemented yet.")
+// Read fetches the language pack state from the remote Windows host.
+//
+// A missing pack is a hard error: unlike the resource drift path (which
+// removes from state on (nil, nil)), a data source must never state-clear,
+// so (nil, nil) and not_found both surface a not_found diagnostic.
+func (d *windowsLanguagePackDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var data windowsLanguagePackDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	defer cancel()
+
+	language := data.Language.ValueString()
+
+	tflog.Debug(ctx, "windows_language_pack data source Read", map[string]interface{}{
+		"language": language,
+	})
+
+	st, err := d.client.Read(ctx, language)
+	if err != nil {
+		if winclient.IsLanguagePackError(err, winclient.LanguagePackErrorNotFound) {
+			resp.Diagnostics.AddError(
+				fmt.Sprintf("Data source not found: windows_language_pack %q", language),
+				fmt.Sprintf("Language pack %q is not installed on the target host. Verify the BCP-47 tag, or use a windows_language_pack resource to install it.", language),
+			)
+			return
+		}
+		addLanguagePackDiag(&resp.Diagnostics, "data source Read", err)
+		return
+	}
+	if st == nil {
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_language_pack %q", language),
+			fmt.Sprintf("Language pack %q is not installed on the target host. Verify the BCP-47 tag, or use a windows_language_pack resource to install it.", language),
+		)
+		return
+	}
+
+	userUILangs := st.UserUILanguages
+	if userUILangs == nil {
+		userUILangs = []string{}
+	}
+	inputMethods := st.InputMethods
+	if inputMethods == nil {
+		inputMethods = []string{}
+	}
+	userLangs, diags := types.ListValueFrom(ctx, types.StringType, userUILangs)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	imTips, diags := types.ListValueFrom(ctx, types.StringType, inputMethods)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	data.ID = types.StringValue(language)
+	data.Language = types.StringValue(st.Language)
+	data.Type = types.StringValue(st.Type)
+	data.Source = types.StringValue(st.Source)
+	data.InstallViaCapability = types.BoolValue(st.InstallViaCapability)
+	data.SetAsSystemUILanguage = types.BoolValue(st.SetAsSystemUILanguage)
+	data.SetAsUserUILanguage = types.BoolValue(st.SetAsUserUILanguage)
+	data.User = types.StringValue(st.User)
+	data.InputMethod = types.StringValue(st.InputMethod)
+	data.AddInputMethod = types.BoolValue(st.AddInputMethod)
+	data.RegionalFormat = types.StringValue(st.RegionalFormat)
+	data.InstallSpeech = types.BoolValue(st.InstallSpeech)
+	data.InstallHandwriting = types.BoolValue(st.InstallHandwriting)
+	data.InstallOCR = types.BoolValue(st.InstallOCR)
+	data.Installed = types.BoolValue(st.Installed)
+	data.CapabilityName = types.StringValue(st.CapabilityName)
+	data.SystemUILanguage = types.StringValue(st.SystemUILanguage)
+	data.UserUILanguages = userLangs
+	data.InputMethods = imTips
+	data.SpeechInstalled = types.BoolValue(st.SpeechInstalled)
+	data.HandwritingInstalled = types.BoolValue(st.HandwritingInstalled)
+	data.OCRInstalled = types.BoolValue(st.OCRInstalled)
+	data.RebootRequired = types.BoolValue(st.RebootRequired)
+
+	tflog.Debug(ctx, "windows_language_pack data source Read end", map[string]interface{}{
+		"language":  data.Language.ValueString(),
+		"id":        data.ID.ValueString(),
+		"installed": data.Installed.ValueBool(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
