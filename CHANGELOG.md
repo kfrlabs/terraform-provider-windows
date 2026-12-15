@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- New `windows_language_pack` resource: installs a Windows language pack
+  via Features on Demand capability (`Add-WindowsCapability`) or DISM
+  `.cab` (`Add-WindowsPackage`) and configures system/user UI language
+  (`Set-WinSystemLocale` / `Set-WinUserLanguageList` /
+  `Set-WinUILanguageOverride`), input methods and regional format
+  (`Set-Culture`) with reboot tracking. One resource instance manages a
+  single BCP-47 language tag (`language` is Required + ForceNew, the
+  Terraform ID); multi-language setups use one instance per tag
+  (`for_each` / `count`). `type` (`LanguagePack` / `LanguageInterfacePack`
+  / `FeatureOnDemand`) and `install_via_capability` are ForceNew; UI,
+  input-method, regional-format, optional Speech/Handwriting/OCR
+  capabilities and `remove_unused_languages` pruning apply in place.
+  `reboot_required` reports a pending reboot (the provider never reboots
+  automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+
 ### Data Sources
 
 #### Added
@@ -11,6 +30,7 @@ All notable changes to this project will be documented in this file.
 - `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
 - `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
 - `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
+- `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
 
 ## [0.5.0] - 2026-12-12
 

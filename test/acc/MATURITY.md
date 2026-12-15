@@ -18,9 +18,9 @@ PR pending), replay `2612131324` (`iis_app_pool` lifecycle/idempotence/import,
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (34 resources)
+## Overview (35 resources)
 
-Mature: 32 · Partial: 1 · Standard CI: 1.
+Mature: 33 · Partial: 1 · Standard CI: 1.
 
 ### Mature (32)
 
@@ -58,6 +58,7 @@ Mature: 32 · Partial: 1 · Standard CI: 1.
 | `volume` | 5 cycles (`STOP_WHEN_CLEAN=2`, cycles 4–5), F01/F03, 2 `regress-*` | F01 (high) non-canonical `file_system` spelling stored verbatim → perpetual drift → spelling-preserving echo + canonical-vs-canonical comparator; F03 (high) external `file_system_label`/`allocation_unit_size` drift invisible to Read → echo-if-equal/surface-if-different. Re-verified live, E: restored, 0 residue. Secondary disk 1 only, explicit authorization. 0 open. |
 | `hostname` | 3 cycles + 2 completion cycles (`STOP_WHEN_CLEAN=2`), PR #472 merged, F01–F03, 3 `regress-*` | F01 (high) plan casing → `hostnameNameValue` custom type (Equal + EqualFold) + `ModifyPlan` fold + `force`/live-pending guards; F02 (high) non-empty post-import plan → fixed via F01; F03 (medium) invalid PS 5.1 hashtable masking rename errors. Re-verified live, origin `WIN-G6T8CUJDV62` restored and verified, 0 residue. Explicit authorization. 0 open. |
 | `file` | 11 cycles total, PR #453 merged (F03, commit `c6c59c9`) + PR #477 merged (matrix docs), 3 `regress-*` | #422 ghost DOS names (`NUL.txt`, `COM1`, trailing space) → `validateFinalPathSegment` plan guard, re-verified live on 7 novel spellings. F03 (high) `content_base64` adoption: non-empty plan + silently cleared `archive` bit → `UseStateForUnknown` on `attributes` + `fileUpdateIsNoop` + unknown-marking, re-verified live (bytes intact, `Archive` kept, mtime unbumped, empty re-plan). Regressions: `regress-F01` (hidden/readonly/archive transition with `-Force` controls), `regress-F02` (`content_wo`/encoding gates without secret leak), `regress-F03` (`content_base64` adoption without rewrite). Decisions 2026-12-11: F01 `Hidden not enforced` closed as `scenario_error`/`wontfix` and monitored (origin check without `-Force` is blind under PS 5.1, 4/4 clean replays, green rechecks); F02/F04/F05 confirmed `scenario_error`/`wontfix` (core echoes, authoring bugs). 0 residue. Promoted to Mature (matrix 2612111544). |
+| `language_pack` | PR #513 (resource + twin datasource) + cycles 2612141352 (3 cycles resource-only, F01/F02/F05, 4 `regress-*`) + replay 2612151325 (2 cycles, `STOP_WHEN_CLEAN=2` cycles 1–2, 18 scenarios, 0 findings) | F01 (high) null-plan echo-back → plan-value preservation; F02 (high) 4-tilde FoD names → 3-tilde spelling; F05 (high) `Get-Culture` drift blindness → `LocaleName` registry read. All fixed + re-verified live (rechecks in replay cycles 1–2). Twin datasource (language + 11 live fields + `timeouts`; input mirrors dropped per review) proven live: resource↔data 11-field equality, `not_found` hard error, BCP-47 plan rejection, `timeouts = {}` attribute syntax. F03 wontfix (FoD install E_ACCESSDENIED on 203, raw-reproducible). 0 open, 0 residue, 203 never rebooted. |
 
 ### Partial (1) — open findings, no fix
 
