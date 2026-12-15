@@ -27,24 +27,25 @@ resource "windows_ssh_server" "this" {
   }
 }
 
-# Advanced example: custom port with the managed firewall rule, service
-# control and strict key modes. Changing the port drops the provider's own
-# SSH session: the apply completes server-side first, then the client
-# reconnects with the new endpoint.
-resource "windows_ssh_server" "custom" {
-  port                    = 2222
-  password_authentication = false
-  pubkey_authentication   = true
-  permit_empty_passwords  = false
-  strict_modes            = true
-  service_startup         = "Automatic"
-  service_state           = "running"
-  firewall_enabled        = true
-
-  authorized_keys = {
-    Administrator = "ssh-ed25519 AAAA... administrator@example"
-  }
-}
+# Advanced alternative (singleton: keep only one windows_ssh_server block —
+# uncomment this INSTEAD of the minimal block above to run sshd on a custom
+# port with the managed firewall rule, service control and strict key modes).
+# Changing the port drops the provider's own SSH session: the apply completes
+# server-side first, then the client reconnects with the new endpoint.
+# resource "windows_ssh_server" "this" {
+#   port                    = 2222
+#   password_authentication = false
+#   pubkey_authentication   = true
+#   permit_empty_passwords  = false
+#   strict_modes            = true
+#   service_startup         = "Automatic"
+#   service_state           = "running"
+#   firewall_enabled        = true
+#
+#   authorized_keys = {
+#     Administrator = "ssh-ed25519 AAAA... administrator@example"
+#   }
+# }
 
 output "ssh_server_port" {
   value       = windows_ssh_server.this.port

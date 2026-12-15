@@ -54,24 +54,25 @@ resource "windows_ssh_server" "this" {
   }
 }
 
-# Advanced example: custom port with the managed firewall rule, service
-# control and strict key modes. Changing the port drops the provider's own
-# SSH session: the apply completes server-side first, then the client
-# reconnects with the new endpoint.
-resource "windows_ssh_server" "custom" {
-  port                    = 2222
-  password_authentication = false
-  pubkey_authentication   = true
-  permit_empty_passwords  = false
-  strict_modes            = true
-  service_startup         = "Automatic"
-  service_state           = "running"
-  firewall_enabled        = true
-
-  authorized_keys = {
-    Administrator = "ssh-ed25519 AAAA... administrator@example"
-  }
-}
+# Advanced alternative (singleton: keep only one windows_ssh_server block —
+# uncomment this INSTEAD of the minimal block above to run sshd on a custom
+# port with the managed firewall rule, service control and strict key modes).
+# Changing the port drops the provider's own SSH session: the apply completes
+# server-side first, then the client reconnects with the new endpoint.
+# resource "windows_ssh_server" "this" {
+#   port                    = 2222
+#   password_authentication = false
+#   pubkey_authentication   = true
+#   permit_empty_passwords  = false
+#   strict_modes            = true
+#   service_startup         = "Automatic"
+#   service_state           = "running"
+#   firewall_enabled        = true
+#
+#   authorized_keys = {
+#     Administrator = "ssh-ed25519 AAAA... administrator@example"
+#   }
+# }
 
 output "ssh_server_port" {
   value       = windows_ssh_server.this.port
@@ -89,21 +90,32 @@ output "ssh_server_config_hash" {
 
 ### Optional
 
-- `authorized_keys` (Map of String) Map of Windows username to newline-separated authorized public keys.
+- `authorized_keys` (Map of String) Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.
 - `firewall_enabled` (Boolean) Whether the inbound firewall rule for the sshd port is managed.
 - `password_authentication` (Boolean) Whether password authentication is allowed.
 - `permit_empty_passwords` (Boolean) Whether empty passwords are permitted (strongly discouraged).
 - `port` (Number) TCP port sshd listens on (`sshd_config` `Port` directive, mirrored in the firewall rule).
 - `pubkey_authentication` (Boolean) Whether public key authentication is allowed.
 - `service_startup` (String) sshd service startup type. One of `Automatic`, `Manual`, `Disabled`.
-- `service_state` (String) Desired sshd service state. One of `running`, `stopped`.
+- `service_state` (String) Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).
 - `strict_modes` (Boolean) `StrictModes` directive for user key files (does not cover host keys, which are always strict).
+- `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
 
 - `config_hash` (String) SHA256 of the effective global `sshd_config` directives, for drift detection and restart gating.
 - `host_key_fingerprints` (List of String) SHA256 fingerprints of the host public keys, as reported by `ssh-keygen`.
 - `id` (String) Singleton identifier, always `"sshd"`.
+
+<a id="nestedatt--timeouts"></a>
+### Nested Schema for `timeouts`
+
+Optional:
+
+- `create` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).
+- `delete` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours). Setting a timeout for a Delete operation is only applicable if changes are saved into state before the destroy operation occurs.
+- `read` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours). Read operations occur during any refresh or planning operation when refresh is enabled.
+- `update` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).
 
 ## Import
 

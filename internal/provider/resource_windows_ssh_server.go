@@ -15,6 +15,10 @@
 //
 // Spec alignment: windows_ssh_server spec (issue #494).
 // Framework:       terraform-plugin-framework v1.13.0.
+//
+// Singleton teardown: Delete never uninstalls OpenSSH — it removes managed
+// authorized_keys entries and the managed firewall rule, restores Port 22 +
+// pubkey defaults, starts sshd if stopped, and leaves sshd running.
 package provider
 
 import (
@@ -23,8 +27,10 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -57,18 +63,48 @@ type windowsSSHServerResource struct {
 // windows_ssh_server resource. Field tags match the snake_case attribute
 // names declared in the schema below.
 type windowsSSHServerModel struct {
-	ID                   types.String `tfsdk:"id"`
-	Port                 types.Int64  `tfsdk:"port"`
-	PasswordAuth         types.Bool   `tfsdk:"password_authentication"`
-	PubkeyAuth           types.Bool   `tfsdk:"pubkey_authentication"`
-	PermitEmptyPasswords types.Bool   `tfsdk:"permit_empty_passwords"`
-	StrictModes          types.Bool   `tfsdk:"strict_modes"`
-	ServiceStartup       types.String `tfsdk:"service_startup"`
-	ServiceState         types.String `tfsdk:"service_state"`
-	FirewallEnabled      types.Bool   `tfsdk:"firewall_enabled"`
-	AuthorizedKeys       types.Map    `tfsdk:"authorized_keys"`
-	HostKeyFingerprints  types.List   `tfsdk:"host_key_fingerprints"`
-	ConfigHash           types.String `tfsdk:"config_hash"`
+	ID                   types.String   `tfsdk:"id"`
+	Port                 types.Int64    `tfsdk:"port"`
+	PasswordAuth         types.Bool     `tfsdk:"password_authentication"`
+	PubkeyAuth           types.Bool     `tfsdk:"pubkey_authentication"`
+	PermitEmptyPasswords types.Bool     `tfsdk:"permit_empty_passwords"`
+	StrictModes          types.Bool     `tfsdk:"strict_modes"`
+	ServiceStartup       types.String   `tfsdk:"service_startup"`
+	ServiceState         types.String   `tfsdk:"service_state"`
+	FirewallEnabled      types.Bool     `tfsdk:"firewall_enabled"`
+	AuthorizedKeys       types.Map      `tfsdk:"authorized_keys"`
+	HostKeyFingerprints  types.List     `tfsdk:"host_key_fingerprints"`
+	ConfigHash           types.String   `tfsdk:"config_hash"`
+	Timeouts             timeouts.Value `tfsdk:"timeouts"`
+}
+
+// sshServerTimeoutsOpts declares which per-operation timeouts the resource exposes.
+var sshServerTimeoutsOpts = timeouts.Opts{
+	Create: true,
+	Read:   true,
+	Update: true,
+	Delete: true,
+}
+
+// sshServerNullTimeouts returns a null timeouts value carrying the schema's
+// attribute types. The zero timeouts.Value wraps an object with NO attribute
+// types, which the framework rejects on State.Set — the failure mode on
+// import, where there is no prior state to copy the value from.
+func sshServerNullTimeouts() timeouts.Value {
+	attrTypes := map[string]attr.Type{}
+	if sshServerTimeoutsOpts.Create {
+		attrTypes["create"] = types.StringType
+	}
+	if sshServerTimeoutsOpts.Read {
+		attrTypes["read"] = types.StringType
+	}
+	if sshServerTimeoutsOpts.Update {
+		attrTypes["update"] = types.StringType
+	}
+	if sshServerTimeoutsOpts.Delete {
+		attrTypes["delete"] = types.StringType
+	}
+	return timeouts.Value{Object: types.ObjectNull(attrTypes)}
 }
 
 // Metadata sets the resource type name ("windows_ssh_server").
@@ -77,7 +113,7 @@ func (r *windowsSSHServerResource) Metadata(_ context.Context, req resource.Meta
 }
 
 // Schema returns the complete TPF schema.
-func (r *windowsSSHServerResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manages the OpenSSH Server (sshd) of a remote Windows machine over SSH/PowerShell.\n\n" +
 			"Writes the `sshd_config` global directives (`Port`, `PasswordAuthentication`, `PubkeyAuthentication`, " +
@@ -149,8 +185,8 @@ func (r *windowsSSHServerResource) Schema(_ context.Context, _ resource.SchemaRe
 			"service_state": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Desired sshd service state. One of running, stopped.",
-				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`.",
+				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).",
+				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).",
 				Validators: []validator.String{
 					stringvalidator.OneOf(
 						winclient.SSHServerStateRunning,
@@ -168,8 +204,8 @@ func (r *windowsSSHServerResource) Schema(_ context.Context, _ resource.SchemaRe
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Description:         "Map of Windows username to newline-separated authorized public keys.",
-				MarkdownDescription: "Map of Windows username to newline-separated authorized public keys.",
+				Description:         "Map of Windows username to newline-separated authorized public keys. Authoritative when set: every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed BEGIN/END marker blocks are never imported into state and never deleted.",
+				MarkdownDescription: "Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.",
 			},
 			"host_key_fingerprints": schema.ListAttribute{
 				Computed:            true,
@@ -185,6 +221,12 @@ func (r *windowsSSHServerResource) Schema(_ context.Context, _ resource.SchemaRe
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			// Per-operation timeouts (terraform-plugin-framework-timeouts).
+			// Create/Update/Delete/Read each default to
+			// sshServerDefaultTimeout so a stalled or severed remote
+			// command surfaces a timeout diagnostic instead of blocking
+			// Terraform indefinitely.
+			"timeouts": timeouts.Attributes(ctx, sshServerTimeoutsOpts),
 		},
 	}
 }
@@ -286,7 +328,8 @@ func sshServerInputFromPlan(ctx context.Context, plan windowsSSHServerModel, dia
 
 // sshServerModelFromState maps a winclient observed state onto the Terraform
 // model. Computed scalars are always set from the remote; authorized_keys is
-// null when the host reports no keys.
+// null when the host reports no keys. The caller preserves timeouts
+// separately (plan on write paths, state on read paths).
 func sshServerModelFromState(ctx context.Context, st *winclient.SSHServerState, diags *diag.Diagnostics) windowsSSHServerModel {
 	var keys types.Map
 	if len(st.AuthorizedKeys) == 0 {
@@ -327,7 +370,12 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	createTimeout, diags := plan.Timeouts.Create(ctx, sshServerDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
 	input := sshServerInputFromPlan(ctx, plan, &resp.Diagnostics)
@@ -351,11 +399,17 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Preserve the user-configured per-operation timeouts: the projection
+	// covers only host-observed fields, and Set overwrites the full state.
+	model.Timeouts = plan.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
 // Read refreshes Terraform state from the live sshd configuration. When sshd
-// is absent the resource is removed from state (drift signal).
+// is absent the resource is removed from state (drift signal). Read only
+// surfaces Terraform-managed keys (the client ignores key material outside
+// its BEGIN/END marker blocks), so unmanaged out-of-band keys never enter
+// state and a later destroy cannot delete them.
 func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsSSHServerModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -363,7 +417,12 @@ func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	readTimeout, diags := state.Timeouts.Read(ctx, sshServerDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
 	if r.ssh == nil {
@@ -384,25 +443,59 @@ func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	model.Timeouts = state.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
 // Update applies sshd configuration changes in place (no replacement: the
 // singleton config is rewritten, validated with `sshd -t`, and sshd is
 // restarted only when the effective config changed).
+//
+// authorized_keys is authoritative when set: usernames present in the prior
+// state but absent from the plan are sent as explicit empty-string entries
+// so the client strips their managed blocks (and only those blocks —
+// unmanaged out-of-band key material is never touched). A null (unconfigured)
+// plan map leaves all key files untouched.
 func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsSSHServerModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	var prior windowsSSHServerModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
-	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	updateTimeout, diags := plan.Timeouts.Update(ctx, sshServerDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
 	input := sshServerInputFromPlan(ctx, plan, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// Authoritative key removal: the apply script only touches the users in
+	// AuthorizedKeys, so users dropped from the map must be sent explicitly
+	// as empty strings. Null (unconfigured) stays nil: untouched.
+	if input.AuthorizedKeys != nil &&
+		!prior.AuthorizedKeys.IsNull() && !prior.AuthorizedKeys.IsUnknown() {
+		priorKeys := map[string]string{}
+		resp.Diagnostics.Append(prior.AuthorizedKeys.ElementsAs(ctx, &priorKeys, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		for u := range priorKeys {
+			if _, ok := input.AuthorizedKeys[u]; !ok {
+				input.AuthorizedKeys[u] = ""
+			}
+		}
 	}
 
 	tflog.Debug(ctx, "windows_ssh_server Update", map[string]interface{}{"id": plan.ID.ValueString()})
@@ -421,6 +514,7 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	model.Timeouts = plan.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
@@ -428,8 +522,12 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 // per-user authorized_keys entries are cleared first (via Update with empty
 // content for each managed user; terraform-managed blocks are stripped from
 // the shared administrators file by the client Delete), then the client
-// removes the managed firewall rule, restores Port 22 + pubkey defaults and
-// leaves sshd running.
+// removes the managed firewall rule, restores Port 22 + pubkey defaults,
+// starts sshd if stopped, and leaves sshd running.
+//
+// State holds only Terraform-managed users (Read ignores key material
+// outside the client's BEGIN/END marker blocks), so clearing state users
+// cannot touch unmanaged out-of-band keys.
 func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsSSHServerModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -437,10 +535,16 @@ func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, sshServerDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
 	defer cancel()
 
 	if r.ssh == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The windows_ssh_server resource has no SSH client. Configure the provider first.")
 		return
 	}
 
@@ -511,6 +615,11 @@ func (r *windowsSSHServerResource) ImportState(ctx context.Context, req resource
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Import starts from no prior state, so there are no user-configured
+	// timeouts to preserve. The zero timeouts.Value carries no attribute
+	// types and is rejected by State.Set — use a typed null instead (the
+	// subsequent Read fills in the configured values).
+	model.Timeouts = sshServerNullTimeouts()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), winclient.SSHServerSingletonID)...)
 }

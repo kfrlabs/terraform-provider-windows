@@ -24,7 +24,7 @@
 //	Delete (no keys)      — no Update call, straight to Delete
 //	Delete (not_found)    — idempotent, no diagnostic
 //	Delete (clear fails)  — diagnostic, Delete not called
-//	Delete (no client)    — early return, no diagnostic
+//	Delete (no client)    — "Provider not configured" diagnostic
 //	ImportState (happy)   — only "sshd" accepted, live state adopted
 //	ImportState (bad id)  — diagnostic error
 //	ImportState (absent)  — diagnostic error, not RemoveResource
@@ -34,7 +34,10 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -133,7 +136,22 @@ func sshServerObjType() tftypes.Object {
 		"authorized_keys":         tftypes.Map{ElementType: tftypes.String},
 		"host_key_fingerprints":   tftypes.List{ElementType: tftypes.String},
 		"config_hash":             tftypes.String,
+		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+			"create": tftypes.String,
+			"read":   tftypes.String,
+			"update": tftypes.String,
+			"delete": tftypes.String,
+		}},
 	}}
+}
+
+func sshServerNullTimeoutsValue() tftypes.Value {
+	return tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"create": tftypes.String,
+		"read":   tftypes.String,
+		"update": tftypes.String,
+		"delete": tftypes.String,
+	}}, nil)
 }
 
 func sshServerKeysValue(t *testing.T, m map[string]string) tftypes.Value {
@@ -162,6 +180,7 @@ func sshServerObjBase() map[string]tftypes.Value {
 		"authorized_keys":         tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 		"host_key_fingerprints":   tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
 		"config_hash":             tftypes.NewValue(tftypes.String, nil),
+		"timeouts":                sshServerNullTimeoutsValue(),
 	}
 }
 
@@ -204,7 +223,7 @@ func TestWindowsSSHServerResource_Schema(t *testing.T) {
 		"id", "port", "password_authentication", "pubkey_authentication",
 		"permit_empty_passwords", "strict_modes", "service_startup",
 		"service_state", "firewall_enabled", "authorized_keys",
-		"host_key_fingerprints", "config_hash",
+		"host_key_fingerprints", "config_hash", "timeouts",
 	} {
 		if _, ok := s.Attributes[name]; !ok {
 			t.Errorf("schema missing attribute %q", name)
@@ -259,6 +278,9 @@ func TestWindowsSSHServerResource_Schema(t *testing.T) {
 	}
 	if !hashAttr.Computed || hashAttr.Optional || hashAttr.Required {
 		t.Error("config_hash must be computed only")
+	}
+	if _, ok := s.Attributes["timeouts"]; !ok {
+		t.Error("schema missing timeouts block")
 	}
 }
 
@@ -813,8 +835,8 @@ func TestWindowsSSHServerResource_DeleteNoClient(t *testing.T) {
 	req := resource.DeleteRequest{State: sshServerState(t, nil)}
 	resp := &resource.DeleteResponse{State: sshServerState(t, nil)}
 	r.Delete(context.Background(), req, resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("nil client Delete must return silently: %v", fpDiagSummaries(resp.Diagnostics))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected Provider not configured diagnostic")
 	}
 }
 
@@ -892,5 +914,207 @@ func TestWindowsSSHServerResource_ImportStateNoClient(t *testing.T) {
 	r.ImportState(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected Provider not configured diagnostic")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HIGH 1 — authoritative authorized_keys: dropping a user removes its keys
+// ---------------------------------------------------------------------------
+
+func TestWindowsSSHServerResource_UpdateRemovesDroppedUsers(t *testing.T) {
+	live := okSSHServerState()
+	live.AuthorizedKeys = map[string]string{"alice": "ssh-ed25519 AAAA alice"}
+	fc := &fakeSSHServerClient{updateOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	req := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"authorized_keys": sshServerKeysValue(t, map[string]string{"alice": "ssh-ed25519 AAAA alice"}),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"authorized_keys": sshServerKeysValue(t, map[string]string{
+				"alice": "ssh-ed25519 AAAA alice",
+				"bob":   "ssh-ed25519 BBBB bob",
+			}),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateIn.AuthorizedKeys["alice"] != "ssh-ed25519 AAAA alice" {
+		t.Errorf("kept user must be forwarded verbatim, got %+v", fc.updateIn.AuthorizedKeys)
+	}
+	if v, ok := fc.updateIn.AuthorizedKeys["bob"]; !ok || v != "" {
+		t.Errorf("dropped user must be sent as an explicit empty entry, got %+v", fc.updateIn.AuthorizedKeys)
+	}
+}
+
+func TestWindowsSSHServerResource_UpdateNullPlanKeysLeavesUntouched(t *testing.T) {
+	live := okSSHServerState()
+	fc := &fakeSSHServerClient{updateOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	req := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"strict_modes": tftypes.NewValue(tftypes.Bool, false),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"authorized_keys": sshServerKeysValue(t, map[string]string{"alice": "ssh-ed25519 AAAA alice"}),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateIn.AuthorizedKeys != nil {
+		t.Errorf("null plan map must stay nil (untouched), got %+v", fc.updateIn.AuthorizedKeys)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// MEDIUM 2 — timeouts block honored on every operation
+// ---------------------------------------------------------------------------
+
+// sshServerTimeoutsValue builds a timeouts.Value carrying per-op durations,
+// reusing the schema's attribute types so the value matches what the
+// framework decodes.
+func sshServerTimeoutsValue(t *testing.T, vals map[string]string) timeouts.Value {
+	t.Helper()
+	attrTypes := map[string]attr.Type{
+		"create": types.StringType,
+		"read":   types.StringType,
+		"update": types.StringType,
+		"delete": types.StringType,
+	}
+	attrVals := map[string]attr.Value{
+		"create": types.StringNull(),
+		"read":   types.StringNull(),
+		"update": types.StringNull(),
+		"delete": types.StringNull(),
+	}
+	for k, v := range vals {
+		attrVals[k] = types.StringValue(v)
+	}
+	obj, diags := types.ObjectValue(attrTypes, attrVals)
+	if diags.HasError() {
+		t.Fatalf("ObjectValue: %v", diags)
+	}
+	return timeouts.Value{Object: obj}
+}
+
+// deadlineSSHServerClient records the context deadline of each call while
+// replaying canned outputs.
+type deadlineSSHServerClient struct {
+	fakeSSHServerClient
+	deadlines map[string]time.Time
+	has       map[string]bool
+}
+
+func (f *deadlineSSHServerClient) Create(ctx context.Context, in winclient.SSHServerInput) (*winclient.SSHServerState, error) {
+	f.deadlines["create"], f.has["create"] = ctx.Deadline()
+	return f.fakeSSHServerClient.Create(ctx, in)
+}
+
+func (f *deadlineSSHServerClient) Read(ctx context.Context) (*winclient.SSHServerState, error) {
+	f.deadlines["read"], f.has["read"] = ctx.Deadline()
+	return f.fakeSSHServerClient.Read(ctx)
+}
+
+func (f *deadlineSSHServerClient) Update(ctx context.Context, in winclient.SSHServerInput) (*winclient.SSHServerState, error) {
+	f.deadlines["update"], f.has["update"] = ctx.Deadline()
+	return f.fakeSSHServerClient.Update(ctx, in)
+}
+
+func (f *deadlineSSHServerClient) Delete(ctx context.Context) error {
+	f.deadlines["delete"], f.has["delete"] = ctx.Deadline()
+	return f.fakeSSHServerClient.Delete(ctx)
+}
+
+func TestWindowsSSHServerResource_TimeoutsDefaultAndCustom(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		op     string
+		custom string // empty = absent timeouts block (default 10m)
+		want   time.Duration
+	}{
+		{"create default", "create", "", sshServerDefaultTimeout},
+		{"create custom", "create", "5s", 5 * time.Second},
+		{"read default", "read", "", sshServerDefaultTimeout},
+		{"read custom", "read", "5s", 5 * time.Second},
+		{"update default", "update", "", sshServerDefaultTimeout},
+		{"update custom", "update", "5s", 5 * time.Second},
+		{"delete default", "delete", "", sshServerDefaultTimeout},
+		{"delete custom", "delete", "5s", 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := okSSHServerState()
+			base := &fakeSSHServerClient{createOut: live, readOut: live, updateOut: live}
+			fc := &deadlineSSHServerClient{
+				fakeSSHServerClient: *base,
+				deadlines:           map[string]time.Time{},
+				has:                 map[string]bool{},
+			}
+			r := &windowsSSHServerResource{ssh: fc}
+
+			var timeoutsAttr tftypes.Value
+			if tc.custom == "" {
+				timeoutsAttr = sshServerNullTimeoutsValue()
+			} else {
+				tv := sshServerTimeoutsValue(t, map[string]string{tc.op: tc.custom})
+				raw, err := tv.ToTerraformValue(ctx)
+				if err != nil {
+					t.Fatalf("ToTerraformValue: %v", err)
+				}
+				timeoutsAttr = raw
+			}
+
+			switch tc.op {
+			case "create":
+				req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{"timeouts": timeoutsAttr})}
+				resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+				r.Create(ctx, req, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+				}
+			case "read":
+				st := sshServerState(t, map[string]tftypes.Value{"timeouts": timeoutsAttr})
+				req := resource.ReadRequest{State: st}
+				resp := &resource.ReadResponse{State: st}
+				r.Read(ctx, req, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+				}
+			case "update":
+				req := resource.UpdateRequest{
+					Plan:  sshServerPlan(t, map[string]tftypes.Value{"timeouts": timeoutsAttr}),
+					State: sshServerState(t, nil),
+				}
+				resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+				r.Update(ctx, req, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+				}
+			case "delete":
+				st := sshServerState(t, map[string]tftypes.Value{"timeouts": timeoutsAttr})
+				req := resource.DeleteRequest{State: st}
+				resp := &resource.DeleteResponse{State: st}
+				r.Delete(ctx, req, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+				}
+			}
+			if !fc.has[tc.op] {
+				t.Fatalf("%s ran without a context deadline; timeouts.%s is not bound", tc.op, tc.op)
+			}
+			if remaining := time.Until(fc.deadlines[tc.op]); remaining <= 0 || remaining > tc.want {
+				t.Errorf("%s deadline in %v, want (0, %v]", tc.op, remaining, tc.want)
+			}
+		})
 	}
 }

@@ -694,3 +694,106 @@ func TestSSHServerError_MessageCarriesOp(t *testing.T) {
 		t.Errorf("create error must carry the op prefix, got %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Username validation (LOW 3 — path traversal guard)
+// ---------------------------------------------------------------------------
+
+func TestValidateSSHServerUsername(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		user    string
+		wantErr bool
+	}{
+		{"plain", "alice", false},
+		{"domain qualified", `CONTOSO\alice`, false},
+		{"empty", "", true},
+		{"whitespace", "   ", true},
+		{"leading space", " alice", true},
+		{"trailing dot", "alice.", true},
+		{"dot", ".", true},
+		{"dotdot", "..", true},
+		{"double backslash", `A\B\C`, true},
+		{"empty part", `CONTOSO\`, true},
+		{"slash", "a/b", true},
+		{"colon", "a:b", true},
+		{"pipe", "a|b", true},
+		{"control char", "a\x01b", true},
+		{"too long", strings.Repeat("a", 21), true},
+		{"max length", strings.Repeat("a", 20), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateSSHServerUsername(tc.user)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("validateSSHServerUsername(%q) err=%v, wantErr=%v", tc.user, err, tc.wantErr)
+			}
+			if err != nil && !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+				t.Errorf("username rejection must be invalid_config, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateSSHServerInput_RejectsBadUsername(t *testing.T) {
+	if err := validateSSHServerInput(SSHServerInput{
+		AuthorizedKeys: map[string]string{"a/b": "ssh-ed25519 AAAA"},
+	}); !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+		t.Errorf("slash username must fail invalid_config, got %v", err)
+	}
+	if err := validateSSHServerInput(SSHServerInput{
+		AuthorizedKeys: map[string]string{`CONTOSO\alice`: "ssh-ed25519 AAAA"},
+	}); err != nil {
+		t.Errorf("domain-qualified username must pass, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HIGH 2 — per-user authorized_keys markers: unmanaged keys stay untouched
+// ---------------------------------------------------------------------------
+
+func TestSSHServerHeader_PerUserMarkers(t *testing.T) {
+	header := psSSHServerHeader
+	// Read must only import per-user content inside managed BEGIN/END blocks.
+	if !strings.Contains(header+psSSHServerReadBody, "BEGIN terraform windows_ssh_server user:") {
+		t.Error("read script must parse managed BEGIN/END blocks")
+	}
+	if !strings.Contains(header+psSSHServerReadBody, "unmanaged") &&
+		!strings.Contains(header+psSSHServerReadBody, "sawMarker") {
+		t.Error("read script must skip per-user files without a managed marker")
+	}
+	// Apply must preserve unmanaged lines and strip only the managed block.
+	apply := header + psSSHServerApplyBody
+	for _, frag := range []string{
+		"$unmanaged",
+		"# BEGIN terraform windows_ssh_server user:",
+		"# END terraform windows_ssh_server user:",
+	} {
+		if !strings.Contains(apply, frag) {
+			t.Errorf("apply script must contain %q (preserve unmanaged, mark managed)", frag)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// LOW 1 — firewall presence checks the rule's LocalPort, LOW 4 — enum compare
+// ---------------------------------------------------------------------------
+
+func TestSSHServerHeader_FirewallChecksPort(t *testing.T) {
+	header := psSSHServerHeader
+	if !strings.Contains(header, "Get-NetFirewallPortFilter") {
+		t.Error("Get-FirewallPresent must resolve ports via Get-NetFirewallPortFilter")
+	}
+	if !strings.Contains(header, "[string]$lp") || !strings.Contains(header, "[string]$Port") {
+		t.Error("Get-FirewallPresent must compare each LocalPort against the effective port")
+	}
+}
+
+func TestSSHServerHeader_RestartGateStringCompare(t *testing.T) {
+	header := psSSHServerHeader
+	if !strings.Contains(header+psSSHServerApplyBody, ".Status.ToString()") {
+		t.Error("restart gate must compare Status.ToString() to 'Running' (enum-to-string)")
+	}
+	if strings.Contains(header+psSSHServerApplyBody, "$now -eq 'Running'") {
+		t.Error("restart gate must not compare the raw Status enum to a string")
+	}
+}

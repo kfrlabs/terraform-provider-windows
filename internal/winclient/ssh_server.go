@@ -179,8 +179,8 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	return st
 }
 
-// validateSSHServerInput rejects out-of-range ports and unknown service
-// enums before any remote call.
+// validateSSHServerInput rejects out-of-range ports, unknown service
+// enums and unsafe usernames before any remote call.
 func validateSSHServerInput(input SSHServerInput) error {
 	if input.Port != nil && (*input.Port < 1 || *input.Port > 65535) {
 		return NewSSHServerError(SSHServerErrorInvalidConfig,
@@ -197,6 +197,57 @@ func validateSSHServerInput(input SSHServerInput) error {
 	default:
 		return NewSSHServerError(SSHServerErrorInvalidConfig,
 			fmt.Sprintf("service_state must be running or stopped, got %q", input.ServiceState), nil, nil)
+	}
+	for u := range input.AuthorizedKeys {
+		if err := validateSSHServerUsername(u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSSHServerUsername rejects authorized_keys usernames that could
+// escape the intended key path (path traversal) or that Windows cannot
+// resolve. DOMAIN\user is accepted (at most one backslash separator); each
+// part must be non-empty, must not contain /:*?"<>|, must not be "." or
+// "..", must not have leading/trailing spaces or dots, and the short
+// (SAM) name is capped at 20 characters.
+func validateSSHServerUsername(u string) error {
+	invalid := func(reason string) error {
+		return NewSSHServerError(SSHServerErrorInvalidConfig,
+			fmt.Sprintf("authorized_keys username %q is invalid: %s", u, reason), nil, nil)
+	}
+	if strings.TrimSpace(u) == "" {
+		return invalid("must not be empty or whitespace-only")
+	}
+	if u != strings.TrimSpace(u) {
+		return invalid("must not have leading or trailing whitespace")
+	}
+	parts := strings.Split(u, "\\")
+	if len(parts) > 2 {
+		return invalid("at most one domain separator (\\) is allowed")
+	}
+	for _, p := range parts {
+		if p == "" {
+			return invalid("domain and username parts must both be non-empty")
+		}
+		if p == "." || p == ".." {
+			return invalid("must not be \".\" or \"..\"")
+		}
+		if strings.HasSuffix(p, " ") || strings.HasSuffix(p, ".") {
+			return invalid("must not end with a space or dot")
+		}
+		if strings.ContainsAny(p, "/:*?\"<>|") {
+			return invalid("must not contain any of /:*?\"<>|")
+		}
+		for _, r := range p {
+			if r < 0x20 {
+				return invalid("must not contain control characters")
+			}
+		}
+	}
+	if short := parts[len(parts)-1]; len(short) > 20 {
+		return invalid("short name must be at most 20 characters (SAM limit)")
 	}
 	return nil
 }
@@ -313,7 +364,16 @@ function Get-FirewallPresent([string]$FwName, [int]$Port) {
   try {
     $rules = @(Get-NetFirewallRule -DisplayName $FwName -ErrorAction Stop)
     if ($rules.Count -eq 0) { return $false }
-    return $true
+    foreach ($r in $rules) {
+      try { $filters = @($r | Get-NetFirewallPortFilter -ErrorAction Stop) }
+      catch { continue }
+      foreach ($f in $filters) {
+        foreach ($lp in @($f.LocalPort)) {
+          if ([string]$lp -eq [string]$Port) { return $true }
+        }
+      }
+    }
+    return $false
   } catch { return $false }
 }
 
@@ -398,9 +458,27 @@ function Read-ManagedKeys([string]$SSHDir, [string]$AdminKeys) {
     if (Test-IsAdminUser $name) { continue }
     $f = Join-Path $d.FullName '.ssh\authorized_keys'
     if (Test-Path $f) {
+      # Per-user files carry the same BEGIN/END managed markers as the
+      # shared administrators file; files without a marker for this user
+      # are unmanaged and must never be imported into state (otherwise a
+      # later destroy would delete keys Terraform never managed).
       $c = (Get-Content -Path $f -Raw -ErrorAction SilentlyContinue)
       if ($null -eq $c) { $c = '' }
-      $result[$name] = $c.Trim()
+      $inManaged = $false
+      $sawMarker = $false
+      $buf = @()
+      foreach ($ln in ($c -split "\r?\n")) {
+        if ($ln -match '^# BEGIN terraform windows_ssh_server user:(.+)$') {
+          if ($Matches[1].Trim() -eq $name) { $inManaged = $true; $sawMarker = $true; $buf = @() }
+          continue
+        }
+        if ($ln -match '^# END terraform windows_ssh_server user:(.+)$') {
+          if ($Matches[1].Trim() -eq $name) { $inManaged = $false }
+          continue
+        }
+        if ($inManaged) { $buf += $ln }
+      }
+      if ($sawMarker) { $result[$name] = (($buf -join "\n").Trim()) }
     }
   }
   return $result
@@ -558,11 +636,41 @@ const psSSHServerApplyBody = `
           $base = Get-UserProfileDir $uname
           $sshDir = Join-Path $base '.ssh'
           $f = Join-Path $sshDir 'authorized_keys'
+          # Split the existing file into unmanaged lines (preserved
+          # verbatim) and the managed BEGIN/END block for this user.
+          # Files without a managed block are unmanaged: an empty desired
+          # value must leave them alone, never delete them.
+          $unmanaged = @()
+          if (Test-Path $f) {
+            $prev = (Get-Content -Path $f -Raw -ErrorAction SilentlyContinue)
+            if ($null -eq $prev) { $prev = '' }
+            $inM = $false
+            foreach ($ln in ($prev -split "\r?\n")) {
+              if ($ln -match '^# BEGIN terraform windows_ssh_server user:(.+)$') {
+                if ($Matches[1].Trim() -eq $uname) { $inM = $true; continue }
+                $unmanaged += $ln; continue
+              }
+              if ($ln -match '^# END terraform windows_ssh_server user:(.+)$') {
+                if ($Matches[1].Trim() -eq $uname) { $inM = $false; continue }
+                $unmanaged += $ln; continue
+              }
+              if (-not $inM) { $unmanaged += $ln }
+            }
+          }
           if ($content -eq '') {
-            if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
+            $final = (($unmanaged -join "\r\n").Trim())
+            if ($final -eq '') {
+              if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
+            } else {
+              Set-Content -Path $f -Value $final -Encoding ascii -Force -ErrorAction Stop
+              Set-StrictKeyAcl $f @($uname, $short)
+            }
           } else {
+            $out = @($unmanaged)
+            $out += @('# BEGIN terraform windows_ssh_server user:' + $uname, $content, '# END terraform windows_ssh_server user:' + $uname)
+            $final = (($out -join "\r\n").Trim())
             if (-not (Test-Path $sshDir)) { New-Item -Path $sshDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
-            Set-Content -Path $f -Value $content -Encoding ascii -NoNewline:$false -Force -ErrorAction Stop
+            Set-Content -Path $f -Value $final -Encoding ascii -NoNewline:$false -Force -ErrorAction Stop
             Set-StrictKeyAcl $f @($uname, $short)
           }
         }
@@ -628,8 +736,8 @@ const psSSHServerApplyBody = `
       else { Stop-Service -Name sshd -Force -ErrorAction Stop }
     }
     if ($configChanged) {
-      $now = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status
-      if ($now -eq 'Running' -and $DesiredState -ne 'stopped') {
+      $nowStatus = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status.ToString()
+      if ($nowStatus -eq 'Running' -and $DesiredState -ne 'stopped') {
         Restart-Service -Name sshd -Force -ErrorAction Stop
         $restarted = $true
       }
@@ -712,7 +820,7 @@ const psSSHServerDeleteBody = `
           Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
           throw
         }
-        if ((Get-Service -Name sshd -ErrorAction SilentlyContinue).Status -eq 'Running') {
+        if ((Get-Service -Name sshd -ErrorAction SilentlyContinue).Status.ToString() -eq 'Running') {
           Restart-Service -Name sshd -Force -ErrorAction Stop
         }
       }
