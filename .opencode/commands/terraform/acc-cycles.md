@@ -63,9 +63,15 @@ For `n = 1 … CYCLES`:
 
 # Step 3 — End
 - Add a summary to `SUMMARY.md`: cycles run and stop reason, total bugs found and fixed, still-open findings, leftovers on 203.
-- **Record the campaign in `test/acc/MATURITY.md`** (direct edit, never via subagent): update the `<r>` row (evidence: upcoming PR, `<TS>`, fixed / open findings, added `regress-*`), adjust the "Mature / Partial / Standard CI" counters and the "Gaps to fill first" section if relevant. Promote `<r>` to "Mature" if no finding is open at the end, otherwise leave (or place) it as "Partial" with up-to-date evidence.
-- `/repository/commit-push` of `test/acc/MATURITY.md` with `"docs(acc): <r> maturity update (cycles <TS>)"`, then the `PUSH` operation above (the PR includes this commit; mention it in `SUMMARY.md`).
-- If `PR=true` and at least one cycle commit was pushed → the `PR` operation above. Otherwise, no PR.
+
+## Step 3a — Maturity record (always, standalone and driven)
+- **Record the campaign in `test/acc/MATURITY.md`** (direct edit by you, never via subagent): when the local base may be stale (parallel campaigns share this file), re-read `test/acc/MATURITY.md` from `origin/main` first and keep the edit row-oriented to limit merge conflicts. Then update the `<r>` row — evidence (`<TS>`, cycles executed, fixed / open findings, added `regress-*`, branch; plus the PR URL when known — in driven mode the PR does not exist yet, so cite the branch instead), adjust the "Mature / Partial / Standard CI" counters, the Overview counts, and the "Gaps to fill first" section if relevant. Create the row if `<r>` is absent (new resource: Evidence names the branch + `<TS>`; Details is a one-line summary): a `datasource`-only delivery gets a row in the same table with Evidence suffixed `(datasource)`.
+- Promotion rule: `Mature` requires ≥2 cycles executed, zero open findings, and fixes re-verified live (or zero findings with lifecycle coverage); otherwise leave (or place) `<r>` as `Partial` with up-to-date evidence. Never promote on a single non-replayed cycle.
+- `/repository/commit-push` of `test/acc/MATURITY.md` with `"docs(acc): <r> maturity update (cycles <TS>)"` (standalone: via the `PUSH` operation below so the PR includes this commit; driven: leave the commit for the driver, which pushes it grouped with the cycle commits; mention it in `SUMMARY.md` either way).
+
+## Step 3b — Push + PR (standalone only)
+- Standalone (no driver `BRANCH`): the `PUSH` operation above, then if `PR=true` and at least one cycle commit was pushed → the `PR` operation above. Otherwise, no PR.
+- Driven mode (invoked with `BRANCH` set by a driver such as `windows-builder`): no push nor PR here — the driver handles the grouped push and the PR. Return with the cycle commits plus the Step 3a maturity commit left on the branch.
 
 # Rules
 - One resource only, cycles never in parallel, one distinct `RUN_ID` per cycle.

@@ -40,7 +40,7 @@ For each `<r>` of `QUEUE` (except `done` with `RESUME`):
 2. **Dispatch** via the **task** tool to the `acc/cycles-runner` agent with: `RESOURCE=windows_<r> CYCLES=<CYCLES> STOP_WHEN_CLEAN=<STOP_WHEN_CLEAN> PR=true MATRIX_TS=<TS>`. Wait for its `background-result` and read its ```resource-status``` block. Never dispatch the next resource before that.
    - `status: blocked` or `failed` → stop the loop (Step 2), without merging.
 3. If `pr_url` is non-empty: `/pull-request/merge` the PR when its checks are green (authorization above). Unverified merge → stop the loop. Then `/repository/sync` `main` before the next resource, so each campaign starts from an up-to-date `main`.
-4. Add a `## <r>` section to `SUMMARY_ALL.md`: `cycles_executed`, `TS`, bugs found/fixed/open, `pr_url` + merge (sha), link to `work/acc/<r>/cycles-<TS_r>/SUMMARY.md`, possible leftovers on 203. Mark the resource `done` or `open` in `QUEUE.md`.
+4. Add a `## <r>` section to `SUMMARY_ALL.md`: `cycles_executed`, `TS`, bugs found/fixed/open, maturity level + commit (from the runner's ```resource-status```), `pr_url` + merge (sha), link to `work/acc/<r>/cycles-<TS_r>/SUMMARY.md`, possible leftovers on 203. Mark the resource `done` or `open` in `QUEUE.md`.
 5. The `test/acc/MATURITY.md` update is already done by each runner (`acc-cycles` Step 3): do not duplicate it from the meta level.
 
 # Step 2 — End

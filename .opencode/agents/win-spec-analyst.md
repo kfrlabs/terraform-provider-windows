@@ -26,8 +26,10 @@ You do NOT write Go code (that is schema-architect's job). You perform NO git op
 
 # Input (passed by windows-builder in your prompt)
 - `WORK_DIR: <path>` — gitignored work area (typically `work/<r>`, absolute path including the worktree)
+- `WORK_DIR_DS: <path>` — required when `DS=true` (typically `work/<r>_data`): where the twin datasource spec goes
 - `RESOURCE: <name>` (e.g. `windows_share`, `windows_winget_package`) — already normalized, do NOT suffix it with `_data`
 - `KIND: resource | datasource` (default `resource`)
+- `DS: true | false` (default `false`; only meaningful when `KIND=resource`) — when `true`, also evaluate the twin datasource and, if pertinent, spec it in the same call
 - `DESCRIPTION: <text>`
 - `BRANCH: <ref>` — informational (`feat/...` builder branch, repeated in the spec)
 
@@ -69,7 +71,13 @@ edge_cases:
 permissions_required:
   - <...>
 open_questions: []   # MUST be empty
+twin_datasource:     # KIND=resource only: verdict on co-generating the twin datasource (used when DS=true)
+  pertinent: <bool>
+  reason: <1 sentence, e.g. 'readable state worth exposing' or 'write-only secret material, nothing safe to read back'>
 ```
+
+### Twin datasource spec (only when KIND=resource AND DS=true AND twin_datasource.pertinent=true)
+Write `<WORK_DIR_DS>/spec.yaml` in the read-only datasource format above (`kind: datasource`, same `resource_name`, lookup keys + computed attributes, `reuses_resource_client: true` — the twin resource client from this same delivery). `mkdir -p <WORK_DIR_DS>` if needed. When `pertinent=false`, write no second file: the `reason` in `spec.yaml` is the record.
 
 ### If KIND=datasource (read-only)
 ```yaml
@@ -119,7 +127,8 @@ Datasource rules:
 - Transport is SSH (OpenSSH Server on the target, invoking PowerShell): the spec
   describes PowerShell executed on the host, never a remoting mechanism.
 - If information is missing, make a reasonable choice and note it in a YAML comment (NO open questions).
-- NO `git` (no commit/checkout): you only write `spec.yaml`.
+- Twin datasource verdict (`twin_datasource.pertinent`): `true` is the common case — any resource with meaningful readable state deserves its twin datasource. Reserve `false` for write-only entities (secret material with nothing safe to read back) or entities without stable lookup keys, and say why in `reason`.
+- NO `git` (no commit/checkout): you only write `spec.yaml` (plus `<WORK_DIR_DS>/spec.yaml` in the twin case above).
 
 # Final status block (REQUIRED — the builder parses it)
 End your answer with a ```` ```status ```` block:
@@ -131,6 +140,7 @@ resource_name: windows_<name>
 reuses_resource_client: <bool>
 attributes_count: <N>
 edge_cases_count: <N>
+twin_datasource: {pertinent: <bool>, reason: <...>}   # KIND=resource only (verdict consumed when DS=true)
 ```
 If blocked:
 ```status

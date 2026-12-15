@@ -11,11 +11,13 @@ Project-local OpenCode V2 customizations for this repository. OpenCode is the on
 
 Reference: https://opencode.ai/v2/docs/agents and https://opencode.ai/docs/commands
 
-## `/windows-resource` — generate a resource or data source
+## `/windows-resource` — generate a resource (+ twin datasource) or data source
 
-Thin dispatcher (`commands/windows-resource.md`): parses `RESOURCE DESCRIPTION [KIND] [ACC] [CYCLES] [STOP_WHEN_CLEAN] [PR]`,
+Thin dispatcher (`commands/windows-resource.md`): parses `RESOURCE DESCRIPTION [KIND] [DS] [ACC] [CYCLES] [STOP_WHEN_CLEAN] [PR]`,
 creates an isolated worktree `../<repo>-<r>[-ds]-<ts>` with branch `feat/windows-<r>[-ds]-<ts>`, then delegates
 everything to **one** `windows-builder` subagent. Run one `/windows-resource` session per resource to build in parallel.
+With `KIND=resource` (default), the twin data source (same type name) is co-generated in the same delivery when the
+spec judges it pertinent (`DS=false` opts out to resource-only).
 
 Real orchestrator (`agents/windows-builder.md`, runs inside the worktree): drives five build subagents
 (`win-spec-analyst` → `schema-architect` → `provider-coder` → `test-engineer` → `quality-gate`,
