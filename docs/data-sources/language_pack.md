@@ -43,29 +43,29 @@ output "language_pack_info" {
 
 ### Required
 
-- `language` (String) BCP-47 language tag of the pack to look up (e.g. fr-FR, de-DE, ja-JP).
+- `language` (String) BCP-47 language tag of the pack to look up. Use BCP-47 casing xx-YY (e.g. fr-FR, de-DE, ja-JP).
+
+### Optional
+
+- `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
 
-- `add_input_method` (Boolean) Whether the input_method is ensured present in the user's language list.
 - `capability_name` (String) Synthesized FoD name Language.Basic~~~<tag>~0.0.1.0 used for the lookup.
 - `handwriting_installed` (Boolean) True when Language.Handwriting~~~<tag> is installed.
 - `id` (String) Data source identifier; equal to the language tag.
-- `input_method` (String) Configured input method / keyboard tag (may differ from language, e.g. zh-CN-Pinyin, ja-JP-MS-IME).
 - `input_methods` (List of String) Live installed input method tags.
-- `install_handwriting` (Boolean) Whether Language.Handwriting~~~<tag> FoD is desired/installed for this language.
-- `install_ocr` (Boolean) Whether Language.OCR~~~<tag> FoD is desired/installed for this language.
-- `install_speech` (Boolean) Whether Language.Speech~~~<tag> FoD is desired/installed for this language.
-- `install_via_capability` (Boolean) True when the pack was installed via Add-WindowsCapability (Language.Basic~~~<tag>); false for DISM .cab installs.
 - `installed` (Boolean) True when the Basic capability (FoD) or DISM package for language is installed.
 - `ocr_installed` (Boolean) True when Language.OCR~~~<tag> is installed.
 - `reboot_required` (Boolean) True when the system UI language was changed and a reboot is pending. The provider never reboots automatically.
 - `regional_format` (String) Live regional format culture (date/time/number/currency) from Get-Culture.
-- `set_as_system_ui_language` (Boolean) Whether this language is the configured system UI language target.
-- `set_as_user_ui_language` (Boolean) Whether this language is the configured preferred user UI language target.
-- `source` (String) DISM .cab source path on the target when installed via Add-WindowsPackage; empty for FoD installs.
 - `speech_installed` (Boolean) True when Language.Speech~~~<tag> is installed.
 - `system_ui_language` (String) Live system UI language from Get-WinSystemLocale.
-- `type` (String) Pack flavour mirrored from configuration or observed state (LanguagePack, LanguageInterfacePack, FeatureOnDemand).
-- `user` (String) Target user for the user UI language lookup. Empty means the SSH connection user.
 - `user_ui_languages` (List of String) Live per-user preferred UI language tag list from Get-WinUserLanguageList.
+
+<a id="nestedatt--timeouts"></a>
+### Nested Schema for `timeouts`
+
+Optional:
+
+- `read` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).

@@ -1,4 +1,4 @@
-// Package provider: windows_language_pack data source implementation (skeleton).
+// Package provider: windows_language_pack data source implementation.
 //
 // Reads the installed language pack state plus live UI/input/culture
 // settings for one BCP-47 language tag, without managing its lifecycle.
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"regexp"
 
+	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
@@ -39,31 +40,24 @@ type windowsLanguagePackDataSource struct {
 
 // windowsLanguagePackDataSourceModel is the Terraform state/config model for
 // the windows_language_pack data source. One instance reads a single BCP-47
-// language tag.
+// language tag. Only the lookup key (language) plus live observed state is
+// exposed; write-only resource inputs (type, source, install_via_capability,
+// UI-language targets, user, input method flags, install_* FoD flags) are
+// intentionally absent.
 type windowsLanguagePackDataSourceModel struct {
-	ID                    types.String `tfsdk:"id"`
-	Language              types.String `tfsdk:"language"`
-	Type                  types.String `tfsdk:"type"`
-	Source                types.String `tfsdk:"source"`
-	InstallViaCapability  types.Bool   `tfsdk:"install_via_capability"`
-	SetAsSystemUILanguage types.Bool   `tfsdk:"set_as_system_ui_language"`
-	SetAsUserUILanguage   types.Bool   `tfsdk:"set_as_user_ui_language"`
-	User                  types.String `tfsdk:"user"`
-	InputMethod           types.String `tfsdk:"input_method"`
-	AddInputMethod        types.Bool   `tfsdk:"add_input_method"`
-	RegionalFormat        types.String `tfsdk:"regional_format"`
-	InstallSpeech         types.Bool   `tfsdk:"install_speech"`
-	InstallHandwriting    types.Bool   `tfsdk:"install_handwriting"`
-	InstallOCR            types.Bool   `tfsdk:"install_ocr"`
-	Installed             types.Bool   `tfsdk:"installed"`
-	CapabilityName        types.String `tfsdk:"capability_name"`
-	SystemUILanguage      types.String `tfsdk:"system_ui_language"`
-	UserUILanguages       types.List   `tfsdk:"user_ui_languages"`
-	InputMethods          types.List   `tfsdk:"input_methods"`
-	SpeechInstalled       types.Bool   `tfsdk:"speech_installed"`
-	HandwritingInstalled  types.Bool   `tfsdk:"handwriting_installed"`
-	OCRInstalled          types.Bool   `tfsdk:"ocr_installed"`
-	RebootRequired        types.Bool   `tfsdk:"reboot_required"`
+	ID                   types.String     `tfsdk:"id"`
+	Language             types.String     `tfsdk:"language"`
+	RegionalFormat       types.String     `tfsdk:"regional_format"`
+	Installed            types.Bool       `tfsdk:"installed"`
+	CapabilityName       types.String     `tfsdk:"capability_name"`
+	SystemUILanguage     types.String     `tfsdk:"system_ui_language"`
+	UserUILanguages      types.List       `tfsdk:"user_ui_languages"`
+	InputMethods         types.List       `tfsdk:"input_methods"`
+	SpeechInstalled      types.Bool       `tfsdk:"speech_installed"`
+	HandwritingInstalled types.Bool       `tfsdk:"handwriting_installed"`
+	OCRInstalled         types.Bool       `tfsdk:"ocr_installed"`
+	RebootRequired       types.Bool       `tfsdk:"reboot_required"`
+	Timeouts             dstimeouts.Value `tfsdk:"timeouts"`
 }
 
 // languagePackDSTagRegex validates the BCP-47 lookup key at plan time.
@@ -75,7 +69,7 @@ func (d *windowsLanguagePackDataSource) Metadata(_ context.Context, req datasour
 }
 
 // Schema returns the TPF schema for the windows_language_pack data source.
-func (d *windowsLanguagePackDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+func (d *windowsLanguagePackDataSource) Schema(ctx context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = datasourceschema.Schema{
 		MarkdownDescription: "Reads the installed language pack state plus live UI/input/culture " +
 			"settings for one BCP-47 language tag, without managing its lifecycle.",
@@ -90,55 +84,11 @@ func (d *windowsLanguagePackDataSource) Schema(_ context.Context, _ datasource.S
 					stringvalidator.RegexMatches(languagePackDSTagRegex,
 						"language must be a BCP-47 language tag (e.g. fr-FR, de-DE, ja-JP)."),
 				},
-				MarkdownDescription: "BCP-47 language tag of the pack to look up (e.g. fr-FR, de-DE, ja-JP).",
-			},
-			"type": datasourceschema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Pack flavour mirrored from configuration or observed state (LanguagePack, LanguageInterfacePack, FeatureOnDemand).",
-			},
-			"source": datasourceschema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "DISM .cab source path on the target when installed via Add-WindowsPackage; empty for FoD installs.",
-			},
-			"install_via_capability": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "True when the pack was installed via Add-WindowsCapability (Language.Basic~~~<tag>); false for DISM .cab installs.",
-			},
-			"set_as_system_ui_language": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether this language is the configured system UI language target.",
-			},
-			"set_as_user_ui_language": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether this language is the configured preferred user UI language target.",
-			},
-			"user": datasourceschema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Target user for the user UI language lookup. Empty means the SSH connection user.",
-			},
-			"input_method": datasourceschema.StringAttribute{
-				Computed:            true,
-				MarkdownDescription: "Configured input method / keyboard tag (may differ from language, e.g. zh-CN-Pinyin, ja-JP-MS-IME).",
-			},
-			"add_input_method": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether the input_method is ensured present in the user's language list.",
+				MarkdownDescription: "BCP-47 language tag of the pack to look up. Use BCP-47 casing xx-YY (e.g. fr-FR, de-DE, ja-JP).",
 			},
 			"regional_format": datasourceschema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Live regional format culture (date/time/number/currency) from Get-Culture.",
-			},
-			"install_speech": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether Language.Speech~~~<tag> FoD is desired/installed for this language.",
-			},
-			"install_handwriting": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether Language.Handwriting~~~<tag> FoD is desired/installed for this language.",
-			},
-			"install_ocr": datasourceschema.BoolAttribute{
-				Computed:            true,
-				MarkdownDescription: "Whether Language.OCR~~~<tag> FoD is desired/installed for this language.",
 			},
 			"installed": datasourceschema.BoolAttribute{
 				Computed:            true,
@@ -178,6 +128,11 @@ func (d *windowsLanguagePackDataSource) Schema(_ context.Context, _ datasource.S
 				Computed:            true,
 				MarkdownDescription: "True when the system UI language was changed and a reboot is pending. The provider never reboots automatically.",
 			},
+			// Read timeout bounds the remote lookup so a stalled session
+			// surfaces a timeout diagnostic instead of blocking plan
+			// forever. Absent configuration falls back to
+			// languagePackDefaultTimeout (shared with the twin resource).
+			"timeouts": dstimeouts.Attributes(ctx),
 		},
 	}
 }
@@ -198,16 +153,21 @@ func (d *windowsLanguagePackDataSource) Configure(_ context.Context, req datasou
 // removes from state on (nil, nil)), a data source must never state-clear,
 // so (nil, nil) and not_found both surface a not_found diagnostic.
 func (d *windowsLanguagePackDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
-	var data windowsLanguagePackDataSourceModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	var config windowsLanguagePackDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	readTimeout, diags := config.Timeouts.Read(ctx, languagePackDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	language := data.Language.ValueString()
+	language := config.Language.ValueString()
 
 	tflog.Debug(ctx, "windows_language_pack data source Read", map[string]interface{}{
 		"language": language,
@@ -252,35 +212,27 @@ func (d *windowsLanguagePackDataSource) Read(ctx context.Context, req datasource
 		return
 	}
 
-	data.ID = types.StringValue(language)
-	data.Language = types.StringValue(st.Language)
-	data.Type = types.StringValue(st.Type)
-	data.Source = types.StringValue(st.Source)
-	data.InstallViaCapability = types.BoolValue(st.InstallViaCapability)
-	data.SetAsSystemUILanguage = types.BoolValue(st.SetAsSystemUILanguage)
-	data.SetAsUserUILanguage = types.BoolValue(st.SetAsUserUILanguage)
-	data.User = types.StringValue(st.User)
-	data.InputMethod = types.StringValue(st.InputMethod)
-	data.AddInputMethod = types.BoolValue(st.AddInputMethod)
-	data.RegionalFormat = types.StringValue(st.RegionalFormat)
-	data.InstallSpeech = types.BoolValue(st.InstallSpeech)
-	data.InstallHandwriting = types.BoolValue(st.InstallHandwriting)
-	data.InstallOCR = types.BoolValue(st.InstallOCR)
-	data.Installed = types.BoolValue(st.Installed)
-	data.CapabilityName = types.StringValue(st.CapabilityName)
-	data.SystemUILanguage = types.StringValue(st.SystemUILanguage)
-	data.UserUILanguages = userLangs
-	data.InputMethods = imTips
-	data.SpeechInstalled = types.BoolValue(st.SpeechInstalled)
-	data.HandwritingInstalled = types.BoolValue(st.HandwritingInstalled)
-	data.OCRInstalled = types.BoolValue(st.OCRInstalled)
-	data.RebootRequired = types.BoolValue(st.RebootRequired)
+	state := windowsLanguagePackDataSourceModel{
+		ID:                   types.StringValue(language),
+		Language:             types.StringValue(st.Language),
+		RegionalFormat:       types.StringValue(st.RegionalFormat),
+		Installed:            types.BoolValue(st.Installed),
+		CapabilityName:       types.StringValue(st.CapabilityName),
+		SystemUILanguage:     types.StringValue(st.SystemUILanguage),
+		UserUILanguages:      userLangs,
+		InputMethods:         imTips,
+		SpeechInstalled:      types.BoolValue(st.SpeechInstalled),
+		HandwritingInstalled: types.BoolValue(st.HandwritingInstalled),
+		OCRInstalled:         types.BoolValue(st.OCRInstalled),
+		RebootRequired:       types.BoolValue(st.RebootRequired),
+		Timeouts:             config.Timeouts,
+	}
 
 	tflog.Debug(ctx, "windows_language_pack data source Read end", map[string]interface{}{
-		"language":  data.Language.ValueString(),
-		"id":        data.ID.ValueString(),
-		"installed": data.Installed.ValueBool(),
+		"language":  state.Language.ValueString(),
+		"id":        state.ID.ValueString(),
+		"installed": state.Installed.ValueBool(),
 	})
 
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
