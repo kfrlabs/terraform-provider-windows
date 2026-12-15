@@ -30,6 +30,7 @@ All notable changes to this project will be documented in this file.
 - `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
 - `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
 - `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
+- `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
 
 ## [0.5.0] - 2026-12-12
 

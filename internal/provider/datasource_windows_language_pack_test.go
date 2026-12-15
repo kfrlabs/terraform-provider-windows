@@ -223,7 +223,11 @@ func TestLanguagePackDataSource_Configure_WrongType(t *testing.T) {
 
 func TestLanguagePackDataSource_Read_HappyPath(t *testing.T) {
 	fake := &fakeLanguagePackClient{readOut: okLanguagePackState()}
-	resp := dsLangPackRead(t, fake, nil)
+	// Explicit lookup-key override exercises the overrides plumbing; the
+	// value matches the default config so the assertions below are unchanged.
+	resp := dsLangPackRead(t, fake, map[string]tftypes.Value{
+		"language": tftypes.NewValue(tftypes.String, "fr-FR"),
+	})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("unexpected error: %v", langPackDiagSummaries(resp.Diagnostics))
 	}
