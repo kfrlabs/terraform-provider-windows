@@ -453,6 +453,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsIISBindingDataSource,
 		NewWindowsIISSiteDataSource,
 		NewWindowsInstalledSoftwareDataSource,
+		NewWindowsLanguagePackDataSource,
 		NewWindowsLegacyPackageDataSource,
 		NewWindowsLocalGroupDataSource,
 		NewWindowsLocalGroupMemberDataSource,
