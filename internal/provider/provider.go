@@ -473,6 +473,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsScheduledTaskDataSource,
 		NewWindowsServiceDataSource,
 		NewWindowsSmbShareDataSource,
+		NewWindowsSSHServerDataSource,
 		NewWindowsTimezoneDataSource,
 		NewWindowsVolumeDataSource,
 		NewWindowsWingetPackageDataSource,
