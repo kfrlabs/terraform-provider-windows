@@ -58,12 +58,12 @@ type windowsSSHServerDataSourceModel struct {
 	PubkeyAuth           types.Bool       `tfsdk:"pubkey_authentication"`
 	PermitEmptyPasswords types.Bool       `tfsdk:"permit_empty_passwords"`
 	StrictModes          types.Bool       `tfsdk:"strict_modes"`
-	ServiceStartup      types.String     `tfsdk:"service_startup"`
-	ServiceState        types.String     `tfsdk:"service_state"`
-	FirewallEnabled     types.Bool       `tfsdk:"firewall_enabled"`
-	HostKeyFingerprints types.List       `tfsdk:"host_key_fingerprints"`
-	ConfigHash          types.String     `tfsdk:"config_hash"`
-	Timeouts            dstimeouts.Value `tfsdk:"timeouts"`
+	ServiceStartup       types.String     `tfsdk:"service_startup"`
+	ServiceState         types.String     `tfsdk:"service_state"`
+	FirewallEnabled      types.Bool       `tfsdk:"firewall_enabled"`
+	HostKeyFingerprints  types.List       `tfsdk:"host_key_fingerprints"`
+	ConfigHash           types.String     `tfsdk:"config_hash"`
+	Timeouts             dstimeouts.Value `tfsdk:"timeouts"`
 }
 
 // Metadata sets the data source type name ("windows_ssh_server").
