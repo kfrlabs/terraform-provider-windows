@@ -286,7 +286,10 @@ func TestWindowsSSHServerResource_Schema(t *testing.T) {
 
 func TestWindowsSSHServerResource_PortValidator(t *testing.T) {
 	s := sshServerTestSchema(context.Background())
-	portAttr := s.Attributes["port"].(schema.Int64Attribute)
+	portAttr, ok := s.Attributes["port"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatal("port attribute is not an Int64Attribute")
+	}
 	for _, tc := range []struct {
 		val     types.Int64
 		wantErr bool
@@ -316,7 +319,10 @@ func TestWindowsSSHServerResource_PortValidator(t *testing.T) {
 
 func TestWindowsSSHServerResource_StartupStateValidators(t *testing.T) {
 	s := sshServerTestSchema(context.Background())
-	startupAttr := s.Attributes["service_startup"].(schema.StringAttribute)
+	startupAttr, ok := s.Attributes["service_startup"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("service_startup attribute is not a StringAttribute")
+	}
 	for _, tc := range []struct {
 		val     types.String
 		wantErr bool
@@ -341,7 +347,10 @@ func TestWindowsSSHServerResource_StartupStateValidators(t *testing.T) {
 			t.Errorf("service_startup %v: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
 		}
 	}
-	stateAttr := s.Attributes["service_state"].(schema.StringAttribute)
+	stateAttr, ok := s.Attributes["service_state"].(schema.StringAttribute)
+	if !ok {
+		t.Fatal("service_state attribute is not a StringAttribute")
+	}
 	for _, tc := range []struct {
 		val     types.String
 		wantErr bool
