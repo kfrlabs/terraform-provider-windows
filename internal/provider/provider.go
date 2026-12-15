@@ -426,6 +426,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewWindowsScheduledTaskResource,
 		NewWindowsServiceResource,
 		NewWindowsSmbShareResource,
+		NewWindowsSSHServerResource,
 		NewWindowsTimezoneResource,
 		NewWindowsVolumeResource,
 		NewWindowsWingetPackageResource,
