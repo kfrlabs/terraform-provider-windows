@@ -19,15 +19,21 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -193,27 +199,318 @@ func (r *windowsSSHServerResource) Configure(_ context.Context, req resource.Con
 	r.ssh = winclient.NewSSHServerClient(c)
 }
 
-// Create applies the sshd configuration in place (skeleton).
-func (r *windowsSSHServerResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ssh_server Create is not implemented yet (skeleton).")
+// sshServerDefaultTimeout bounds every CRUD operation so a stalled sshd
+// apply surfaces a timeout diagnostic instead of blocking Terraform
+// indefinitely.
+const sshServerDefaultTimeout = 10 * time.Minute
+
+// addSSHServerDiag appends a diagnostic from an SSHServerClient error,
+// branching on the typed kind via errors.As.
+func addSSHServerDiag(diags *diag.Diagnostics, op string, err error) {
+	var rerr *winclient.SSHServerError
+	if errors.As(err, &rerr) {
+		switch rerr.Kind {
+		case string(winclient.SSHServerErrorPermission):
+			diags.AddError(
+				fmt.Sprintf("Permission denied during %s", op),
+				fmt.Sprintf("%s. Ensure the SSH credentials belong to a member of the local "+
+					"Administrators group on the target host.", rerr.Message),
+			)
+		case string(winclient.SSHServerErrorInvalidConfig):
+			diags.AddError(
+				fmt.Sprintf("Invalid sshd configuration during %s", op),
+				rerr.Message+" The live sshd_config was left untouched and sshd was not restarted.",
+			)
+		case string(winclient.SSHServerErrorNotFound):
+			diags.AddError(
+				fmt.Sprintf("OpenSSH Server not found during %s", op),
+				rerr.Message+" Ensure OpenSSH Server (sshd) is installed on the target host.",
+			)
+		default:
+			diags.AddError(
+				fmt.Sprintf("Error during windows_ssh_server %s", op),
+				rerr.Message,
+			)
+		}
+		return
+	}
+	diags.AddError(
+		fmt.Sprintf("Error during windows_ssh_server %s", op),
+		err.Error(),
+	)
 }
 
-// Read refreshes Terraform state from the live sshd configuration (skeleton).
-func (r *windowsSSHServerResource) Read(_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ssh_server Read is not implemented yet (skeleton).")
+// sshServerInputFromPlan converts the Terraform plan/state model into a
+// winclient input. Null values become nil (leave the host value untouched).
+func sshServerInputFromPlan(ctx context.Context, plan windowsSSHServerModel, diags *diag.Diagnostics) winclient.SSHServerInput {
+	var input winclient.SSHServerInput
+	if !plan.Port.IsNull() && !plan.Port.IsUnknown() {
+		p := plan.Port.ValueInt64()
+		input.Port = &p
+	}
+	if !plan.PasswordAuth.IsNull() && !plan.PasswordAuth.IsUnknown() {
+		b := plan.PasswordAuth.ValueBool()
+		input.PasswordAuthentication = &b
+	}
+	if !plan.PubkeyAuth.IsNull() && !plan.PubkeyAuth.IsUnknown() {
+		b := plan.PubkeyAuth.ValueBool()
+		input.PubkeyAuthentication = &b
+	}
+	if !plan.PermitEmptyPasswords.IsNull() && !plan.PermitEmptyPasswords.IsUnknown() {
+		b := plan.PermitEmptyPasswords.ValueBool()
+		input.PermitEmptyPasswords = &b
+	}
+	if !plan.StrictModes.IsNull() && !plan.StrictModes.IsUnknown() {
+		b := plan.StrictModes.ValueBool()
+		input.StrictModes = &b
+	}
+	if !plan.ServiceStartup.IsNull() && !plan.ServiceStartup.IsUnknown() {
+		input.ServiceStartup = plan.ServiceStartup.ValueString()
+	}
+	if !plan.ServiceState.IsNull() && !plan.ServiceState.IsUnknown() {
+		input.ServiceState = plan.ServiceState.ValueString()
+	}
+	if !plan.FirewallEnabled.IsNull() && !plan.FirewallEnabled.IsUnknown() {
+		b := plan.FirewallEnabled.ValueBool()
+		input.FirewallEnabled = &b
+	}
+	if !plan.AuthorizedKeys.IsNull() && !plan.AuthorizedKeys.IsUnknown() {
+		m := map[string]string{}
+		diags.Append(plan.AuthorizedKeys.ElementsAs(ctx, &m, false)...)
+		if !diags.HasError() {
+			input.AuthorizedKeys = m
+		}
+	}
+	return input
 }
 
-// Update applies sshd configuration changes in place (skeleton).
-func (r *windowsSSHServerResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ssh_server Update is not implemented yet (skeleton).")
+// sshServerModelFromState maps a winclient observed state onto the Terraform
+// model. Computed scalars are always set from the remote; authorized_keys is
+// null when the host reports no keys.
+func sshServerModelFromState(ctx context.Context, st *winclient.SSHServerState, diags *diag.Diagnostics) windowsSSHServerModel {
+	var keys types.Map
+	if len(st.AuthorizedKeys) == 0 {
+		keys = types.MapNull(types.StringType)
+	} else {
+		v, d := types.MapValueFrom(ctx, types.StringType, st.AuthorizedKeys)
+		diags.Append(d...)
+		keys = v
+	}
+	fps := st.HostKeyFingerprints
+	if fps == nil {
+		fps = []string{}
+	}
+	lv, d := types.ListValueFrom(ctx, types.StringType, fps)
+	diags.Append(d...)
+	return windowsSSHServerModel{
+		ID:                   types.StringValue(winclient.SSHServerSingletonID),
+		Port:                 types.Int64Value(st.Port),
+		PasswordAuth:         types.BoolValue(st.PasswordAuthentication),
+		PubkeyAuth:           types.BoolValue(st.PubkeyAuthentication),
+		PermitEmptyPasswords: types.BoolValue(st.PermitEmptyPasswords),
+		StrictModes:          types.BoolValue(st.StrictModes),
+		ServiceStartup:       types.StringValue(st.ServiceStartup),
+		ServiceState:         types.StringValue(st.ServiceState),
+		FirewallEnabled:      types.BoolValue(st.FirewallEnabled),
+		AuthorizedKeys:       keys,
+		HostKeyFingerprints:  lv,
+		ConfigHash:           types.StringValue(st.ConfigHash),
+	}
 }
 
-// Delete removes managed state without uninstalling OpenSSH (skeleton).
-func (r *windowsSSHServerResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ssh_server Delete is not implemented yet (skeleton).")
+// Create applies the sshd configuration in place (singleton: nothing is
+// provisioned, the single sshd_config is rewritten atomically).
+func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan windowsSSHServerModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	defer cancel()
+
+	input := sshServerInputFromPlan(ctx, plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Debug(ctx, "windows_ssh_server Create", map[string]interface{}{"id": winclient.SSHServerSingletonID})
+
+	if r.ssh == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The windows_ssh_server resource has no SSH client. Configure the provider first.")
+		return
+	}
+	st, err := r.ssh.Create(ctx, input)
+	if err != nil {
+		addSSHServerDiag(&resp.Diagnostics, "Create", err)
+		return
+	}
+
+	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
-// ImportState adopts the live singleton sshd configuration (skeleton).
-func (r *windowsSSHServerResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ssh_server ImportState is not implemented yet (skeleton).")
+// Read refreshes Terraform state from the live sshd configuration. When sshd
+// is absent the resource is removed from state (drift signal).
+func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state windowsSSHServerModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	defer cancel()
+
+	if r.ssh == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The windows_ssh_server resource has no SSH client. Configure the provider first.")
+		return
+	}
+	st, err := r.ssh.Read(ctx)
+	if err != nil {
+		addSSHServerDiag(&resp.Diagnostics, "Read", err)
+		return
+	}
+	if st == nil {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+
+	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+}
+
+// Update applies sshd configuration changes in place (no replacement: the
+// singleton config is rewritten, validated with `sshd -t`, and sshd is
+// restarted only when the effective config changed).
+func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan windowsSSHServerModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	defer cancel()
+
+	input := sshServerInputFromPlan(ctx, plan, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Debug(ctx, "windows_ssh_server Update", map[string]interface{}{"id": plan.ID.ValueString()})
+
+	if r.ssh == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The windows_ssh_server resource has no SSH client. Configure the provider first.")
+		return
+	}
+	st, err := r.ssh.Update(ctx, input)
+	if err != nil {
+		addSSHServerDiag(&resp.Diagnostics, "Update", err)
+		return
+	}
+
+	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+}
+
+// Delete tears down the managed state without uninstalling OpenSSH: managed
+// per-user authorized_keys entries are cleared first (via Update with empty
+// content for each managed user; terraform-managed blocks are stripped from
+// the shared administrators file by the client Delete), then the client
+// removes the managed firewall rule, restores Port 22 + pubkey defaults and
+// leaves sshd running.
+func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state windowsSSHServerModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	defer cancel()
+
+	if r.ssh == nil {
+		return
+	}
+
+	if !state.AuthorizedKeys.IsNull() && !state.AuthorizedKeys.IsUnknown() {
+		m := map[string]string{}
+		resp.Diagnostics.Append(state.AuthorizedKeys.ElementsAs(ctx, &m, false)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if len(m) > 0 {
+			cleared := make(map[string]string, len(m))
+			for u := range m {
+				cleared[u] = ""
+			}
+			tflog.Debug(ctx, "windows_ssh_server Delete: clearing managed authorized_keys", map[string]interface{}{"users": len(cleared)})
+			if _, err := r.ssh.Update(ctx, winclient.SSHServerInput{AuthorizedKeys: cleared}); err != nil {
+				addSSHServerDiag(&resp.Diagnostics, "Delete (clear authorized_keys)", err)
+				return
+			}
+		}
+	}
+
+	tflog.Debug(ctx, "windows_ssh_server Delete", map[string]interface{}{"id": state.ID.ValueString()})
+
+	if err := r.ssh.Delete(ctx); err != nil {
+		// Idempotency: sshd already gone means there is nothing to restore.
+		var rerr *winclient.SSHServerError
+		if errors.As(err, &rerr) && rerr.Kind == string(winclient.SSHServerErrorNotFound) {
+			return
+		}
+		addSSHServerDiag(&resp.Diagnostics, "Delete", err)
+	}
+}
+
+// ImportState adopts the live singleton sshd configuration. The only valid
+// import ID is the fixed singleton id "sshd".
+func (r *windowsSSHServerResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if req.ID != winclient.SSHServerSingletonID {
+		resp.Diagnostics.AddError(
+			"Invalid import ID",
+			fmt.Sprintf("windows_ssh_server is a singleton: the import ID must be %q, got %q "+
+				"(e.g. terraform import windows_ssh_server.this sshd).", winclient.SSHServerSingletonID, req.ID),
+		)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sshServerDefaultTimeout)
+	defer cancel()
+
+	if r.ssh == nil {
+		resp.Diagnostics.AddError("Provider not configured", "The windows_ssh_server resource has no SSH client. Configure the provider first.")
+		return
+	}
+	st, err := r.ssh.Read(ctx)
+	if err != nil {
+		addSSHServerDiag(&resp.Diagnostics, "ImportState", err)
+		return
+	}
+	if st == nil {
+		resp.Diagnostics.AddError(
+			"Import failed: OpenSSH Server not found",
+			"sshd (service or sshd_config) does not exist on the target host. Install OpenSSH Server first.",
+		)
+		return
+	}
+
+	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), winclient.SSHServerSingletonID)...)
 }
