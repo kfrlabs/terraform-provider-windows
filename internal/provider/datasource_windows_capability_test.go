@@ -192,7 +192,10 @@ func TestCapabilityDSSchema_ComputedAttributes(t *testing.T) {
 	}
 	// install_state is pure-Computed with no validators: an unexpected host
 	// spelling must surface as a Read-time error, never plan-time rejection.
-	attr := s.Attributes["install_state"].(datasourceschema.StringAttribute)
+	attr, ok := s.Attributes["install_state"].(datasourceschema.StringAttribute)
+	if !ok {
+		t.Fatalf("install_state attr type = %T", s.Attributes["install_state"])
+	}
 	if len(attr.Validators) != 0 {
 		t.Error("install_state must have no schema validators")
 	}
