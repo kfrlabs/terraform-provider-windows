@@ -8,6 +8,15 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_ssh_server` resource: manages the OpenSSH Server (sshd)
+  singleton in place — `sshd_config` global directives (`Port`,
+  `PasswordAuthentication`, `PubkeyAuthentication`,
+  `PermitEmptyPasswords`, `StrictModes`) with atomic temp-file writes,
+  `sshd -t` validation and restart only on effective config change,
+  host key generation with strict ACLs, per-user `authorized_keys`
+  management, plus the `sshd` service state/startup and the inbound
+  firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
+  pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
 - New `windows_language_pack` resource: installs a Windows language pack
   via Features on Demand capability (`Add-WindowsCapability`) or DISM
   `.cab` (`Add-WindowsPackage`) and configures system/user UI language
@@ -31,6 +40,7 @@ All notable changes to this project will be documented in this file.
 - `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
 - `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
 - `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
+- `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error).
 
 ## [0.5.0] - 2026-12-12
 

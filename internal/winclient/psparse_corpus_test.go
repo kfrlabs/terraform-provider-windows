@@ -434,6 +434,39 @@ func psParseRegistry() []psParseBuilder {
 			)
 			return psEnvVarHeader + "\n" + repl.Replace(psEnvVarDeleteBody), nil
 		}},
+		{Name: "buildApplyScript", Render: func(s string) (string, error) {
+			return buildApplyScript(SSHServerInput{
+				Port:                   psParseI64Ptr(2222),
+				PasswordAuthentication: BoolPtr(false),
+				PubkeyAuthentication:   BoolPtr(true),
+				PermitEmptyPasswords:   BoolPtr(false),
+				StrictModes:            BoolPtr(true),
+				ServiceStartup:         s,
+				ServiceState:           s,
+				FirewallEnabled:        BoolPtr(true),
+				AuthorizedKeys:         map[string]string{s: s},
+			}), nil
+		}},
+		{Name: "psSSHServerReadBody", Unseeded: true, Render: func(string) (string, error) {
+			return psSSHServerHeader + "\n" + psSSHServerReadBody, nil
+		}},
+		{Name: "psSSHServerApplyBody", Render: func(s string) (string, error) {
+			repl := strings.NewReplacer(
+				"@@PORT@@", "2222",
+				"@@PW@@", psQuote("yes"),
+				"@@PUB@@", psQuote("yes"),
+				"@@PERMIT@@", psQuote("no"),
+				"@@STRICT@@", psQuote("yes"),
+				"@@STARTUP@@", psQuote(s),
+				"@@STATE@@", psQuote(s),
+				"@@FW@@", "$true",
+				"@@KEYS@@", "@{"+psQuote(s)+" = "+psQuote(s)+"}",
+			)
+			return psSSHServerHeader + "\n" + repl.Replace(psSSHServerApplyBody), nil
+		}},
+		{Name: "psSSHServerDeleteBody", Unseeded: true, Render: func(string) (string, error) {
+			return psSSHServerHeader + "\n" + psSSHServerDeleteBody, nil
+		}},
 		{Name: "psRegistryValueSetBody", Render: func(s string) (string, error) {
 			repl := strings.NewReplacer(
 				"@@HIVE@@", psQuote(s),
@@ -740,6 +773,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "lgPsHeader", Unseeded: true, Render: psParseOk(lgPsHeader)},
 		{Name: "luPsHeader", Unseeded: true, Render: psParseOk(luPsHeader)},
 		{Name: "psEnvVarHeader", Unseeded: true, Render: psParseOk(psEnvVarHeader)},
+		{Name: "psSSHServerHeader", Unseeded: true, Render: psParseOk(psSSHServerHeader)},
 		{Name: "psRegistryValueHeader", Unseeded: true, Render: psParseOk(psRegistryValueHeader)},
 		{Name: "psFileHeader", Unseeded: true, Render: psParseOk(psFileHeader)},
 		{Name: "psFileACLHeader", Unseeded: true, Render: psParseOk(psFileACLHeader)},
