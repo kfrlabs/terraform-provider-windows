@@ -14,12 +14,16 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -28,6 +32,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -213,22 +218,283 @@ func (r *windowsCapabilityResource) ImportState(ctx context.Context, req resourc
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
 }
 
-// Create installs the capability. Skeleton stub (phase 2): not yet implemented.
-func (r *windowsCapabilityResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_capability Create is not yet implemented.")
+// capabilityInputFromModel projects the desired-state fields of a plan
+// model onto a winclient.CapabilityInput. Null/unknown source and
+// limit_access degrade to the zero values (empty / false), matching the
+// schema defaults.
+func capabilityInputFromModel(m windowsCapabilityModel) winclient.CapabilityInput {
+	in := winclient.CapabilityInput{Name: m.Name.ValueString()}
+	if !m.Source.IsNull() && !m.Source.IsUnknown() {
+		in.Source = m.Source.ValueString()
+	}
+	if !m.LimitAccess.IsNull() && !m.LimitAccess.IsUnknown() {
+		in.LimitAccess = m.LimitAccess.ValueBool()
+	}
+	return in
 }
 
-// Read refreshes state from the host. Skeleton stub (phase 2): not yet implemented.
-func (r *windowsCapabilityResource) Read(_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_capability Read is not yet implemented.")
+// Create installs the capability idempotently and persists the observed
+// state. A restart requirement surfaces as restart_pending plus a warning
+// diagnostic; the provider never reboots the host automatically.
+func (r *windowsCapabilityResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan windowsCapabilityModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	createTimeout, diags := plan.Timeouts.Create(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	in := capabilityInputFromModel(plan)
+	tflog.Debug(ctx, "windows_capability Create", map[string]interface{}{
+		"name":         in.Name,
+		"source":       in.Source,
+		"limit_access": in.LimitAccess,
+	})
+	st, err := r.client.Create(ctx, in)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Create windows_capability failed", err)
+		return
+	}
+	final, md := modelFromCapability(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "install")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
-// Update applies in-place convergence. Skeleton stub (phase 2): not yet implemented.
-func (r *windowsCapabilityResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_capability Update is not yet implemented.")
+// Read refreshes Terraform state from the host. Removes the resource when
+// the host no longer enumerates the capability (nil state) or reports
+// NotPresent (drift: removed out-of-band, next plan reinstalls). Transitional
+// states (Staged/InstallPending/UninstallPending) keep the resource with
+// installed=false so a settling CBS operation stays visible.
+func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state windowsCapabilityModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	readTimeout, diags := state.Timeouts.Read(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Read", map[string]interface{}{"name": name})
+	st, err := r.client.Read(ctx, name)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Read windows_capability failed", err)
+		return
+	}
+	if st == nil || st.InstallState == winclient.CapabilityInstallStateNotPresent {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	final, md := modelFromCapability(st, state)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
-// Delete removes the capability. Skeleton stub (phase 2): not yet implemented.
-func (r *windowsCapabilityResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_capability Delete is not yet implemented.")
+// Update applies in-place convergence. Name is ForceNew, so only
+// source/limit_access changes reach Update; the winclient re-runs the
+// idempotent install (a no-op when the capability is already installed).
+func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, prior windowsCapabilityModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	updateTimeout, diags := plan.Timeouts.Update(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	in := capabilityInputFromModel(plan)
+	if in.Name == "" {
+		in.Name = prior.Name.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Update", map[string]interface{}{
+		"name":         in.Name,
+		"source":       in.Source,
+		"limit_access": in.LimitAccess,
+	})
+	st, err := r.client.Update(ctx, in)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Update windows_capability failed", err)
+		return
+	}
+	final, md := modelFromCapability(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "update")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Delete removes the capability idempotently. A vanished capability is a
+// success; a restart requirement after removal surfaces as a warning
+// diagnostic only (the resource leaves state, so restart_pending cannot
+// persist) and never schedules a reboot.
+func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state windowsCapabilityModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Delete", map[string]interface{}{"name": name})
+	st, err := r.client.Delete(ctx, name)
+	if err != nil {
+		if winclient.IsCapabilityError(err, winclient.CapabilityErrorNotFound) {
+			return // already gone
+		}
+		addCapabilityDiag(&resp.Diagnostics, "Delete windows_capability failed", err)
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "removal")
+}
+
+// modelFromCapability projects a winclient.CapabilityState onto a
+// windowsCapabilityModel, preserving the configured source/limit_access
+// (and timeouts) from the prior plan/state: Get-WindowsCapability reports
+// neither, mirroring windows_feature. The host-reported InstallState is
+// validated here, not by a schema validator: install_state is
+// pure-Computed, so an unexpected host spelling must surface as a
+// Read-time error diagnostic, never as plan-time schema rejection. The
+// host-returned canonical Name wins for both id and name.
+func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityModel) (windowsCapabilityModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if st == nil {
+		diags.AddError("Unexpected empty windows_capability state", "The host returned no capability state.")
+		return prior, diags
+	}
+	switch st.InstallState {
+	case winclient.CapabilityInstallStateInstalled,
+		winclient.CapabilityInstallStateNotPresent,
+		winclient.CapabilityInstallStateStaged,
+		winclient.CapabilityInstallStateInstallPending,
+		winclient.CapabilityInstallStateUninstallPending:
+	default:
+		diags.AddError(
+			"Unexpected Windows capability install state",
+			fmt.Sprintf("The host reported install state %q for capability %q; expected one of Installed, NotPresent, Staged, InstallPending, UninstallPending.", string(st.InstallState), st.Name),
+		)
+	}
+	name := st.Name
+	if name == "" {
+		name = prior.Name.ValueString()
+	}
+	installed := st.Installed
+	if st.InstallState != "" {
+		installed = st.InstallState == winclient.CapabilityInstallStateInstalled
+	}
+	out := windowsCapabilityModel{
+		ID:             types.StringValue(name),
+		Name:           types.StringValue(name),
+		DisplayName:    types.StringValue(st.DisplayName),
+		Installed:      types.BoolValue(installed),
+		InstallState:   types.StringValue(string(st.InstallState)),
+		RestartPending: types.BoolValue(st.RestartPending),
+		// Preserve the user-configured source/limit_access and timeouts
+		// across the projection (Set overwrites the full state object).
+		Source:   prior.Source,
+		Timeouts: prior.Timeouts,
+	}
+	if out.Source.IsUnknown() {
+		out.Source = types.StringNull()
+	}
+	switch {
+	case !prior.LimitAccess.IsNull() && !prior.LimitAccess.IsUnknown():
+		out.LimitAccess = prior.LimitAccess
+	default:
+		out.LimitAccess = types.BoolValue(st.LimitAccess)
+	}
+	return out, diags
+}
+
+// addCapabilityRestartWarning emits the reboot-required warning when the
+// observed state reports a pending restart. The provider never schedules
+// a reboot (Add-/Remove-WindowsCapability have no -Restart parameter);
+// the operator reboots the host out-of-band.
+func addCapabilityRestartWarning(diags *diag.Diagnostics, st *winclient.CapabilityState, op string) {
+	if st == nil || !st.RestartPending {
+		return
+	}
+	diags.AddWarning(
+		"Reboot required",
+		fmt.Sprintf("windows_capability %s of capability %q requires a host reboot (RestartNeeded reported or a pending-reboot OS flag is set). Reboot the target host out-of-band to complete the operation; the provider never reboots automatically.", op, st.Name),
+	)
+}
+
+// addCapabilityDiag converts a winclient.CapabilityError into a TPF
+// diagnostic.
+func addCapabilityDiag(diags *diag.Diagnostics, summary string, err error) {
+	var ce *winclient.CapabilityError
+	if errors.As(err, &ce) {
+		detail := ce.Message
+		if len(ce.Context) > 0 {
+			keys := make([]string, 0, len(ce.Context))
+			for k := range ce.Context {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			detail += "\n\nContext:"
+			for _, k := range keys {
+				detail += fmt.Sprintf("\n  %s = %s", k, ce.Context[k])
+			}
+		}
+		if ce.Cause != nil {
+			detail += "\n\nCause: " + ce.Cause.Error()
+		}
+		if ce.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", ce.Kind)
+		}
+		diags.AddError(summary, detail)
+		return
+	}
+	diags.AddError(summary, err.Error())
 }

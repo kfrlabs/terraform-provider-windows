@@ -382,6 +382,17 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psLanguagePackDeleteBody", Render: func(s string) (string, error) {
 			return psLanguagePackHeader + "\n" + psLanguagePackDeleteBody + "\nRemove-LanguagePack -Tag " + psQuote(s) + "\n", nil
 		}},
+		{Name: "psCapabilityReadBody", Render: func(s string) (string, error) {
+			return psCapabilityHeader + "\n" + psCapabilityReadBody + "\nif (Ensure-CapabilityCmdlets) { Read-Capability -Name " + psQuote(s) + " }\n", nil
+		}},
+		{Name: "psCapabilityApplyBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("if (Ensure-CapabilityCmdlets) { Invoke-CapabilityApply -Name %s -Source %s -LimitAccess:$%s }",
+				psQuote(s), psQuote(s), psBool(false))
+			return psCapabilityHeader + "\n" + psCapabilityApplyBody + "\n" + call + "\n", nil
+		}},
+		{Name: "psCapabilityDeleteBody", Render: func(s string) (string, error) {
+			return psCapabilityHeader + "\n" + psCapabilityDeleteBody + "\nif (Ensure-CapabilityCmdlets) { Invoke-CapabilityRemove -Name " + psQuote(s) + " }\n", nil
+		}},
 		{Name: "psDirectoryCreateBody", Render: func(s string) (string, error) {
 			attrs, err := NormaliseDirectoryAttributes([]string{"readonly"})
 			if err != nil {
@@ -764,6 +775,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psDomainMembershipHeader", Unseeded: true, Render: psParseOk(psDomainMembershipHeader)},
 		{Name: "psFeatureHeader", Unseeded: true, Render: psParseOk(psFeatureHeader)},
 		{Name: "psLanguagePackHeader", Unseeded: true, Render: psParseOk(psLanguagePackHeader)},
+		{Name: "psCapabilityHeader", Unseeded: true, Render: psParseOk(psCapabilityHeader)},
 		{Name: "psOSInfoHeader", Unseeded: true, Render: psParseOk(psOSInfoHeader)},
 		{Name: "psSmbShareHeader", Unseeded: true, Render: psParseOk(psSmbShareHeader)},
 		{Name: "psNTPHeader", Unseeded: true, Render: psParseOk(psNTPHeader)},

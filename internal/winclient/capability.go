@@ -6,7 +6,7 @@
 // so stdout is machine-parseable regardless of Windows locale, backed by the
 // DISM cmdlets Get/Add/Remove-WindowsCapability.
 //
-// Security invariants (to be honoured by the implementation):
+// Security invariants:
 //   - Every user-supplied value (name, source) is interpolated only through
 //     psQuote (single-quoted PS literal) so $var / backtick / subexpression
 //     injection is impossible.
@@ -14,11 +14,16 @@
 //   - Scripts must never exit the shared persistent PowerShell session; the
 //     cmdlets guard returns instead so a missing DISM module surfaces as a
 //     typed error rather than a dead session.
+//   - Add-/Remove-WindowsCapability have no -Restart parameter and it is
+//     never passed; a restart requirement is reported via restart_pending
+//     and the provider never reboots automatically.
 package winclient
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
+	"fmt"
+	"strings"
 )
 
 // CapabilityClient is the interface for creating, reading, updating, and
@@ -75,22 +80,495 @@ func NewCapabilityClient(c *Client) *CapabilityClientImpl {
 	return &CapabilityClientImpl{c: c}
 }
 
-// Create installs the capability. Not yet implemented (skeleton, phase 2).
-func (c *CapabilityClientImpl) Create(_ context.Context, _ CapabilityInput) (*CapabilityState, error) {
-	return nil, errors.New("capability: not implemented")
+// runCapabilityPowerShell is the indirection used by CapabilityClientImpl.
+// Tests can override it; production code must not.
+var runCapabilityPowerShell = func(ctx context.Context, c *Client, script string) (string, string, error) {
+	return c.RunPowerShell(ctx, script)
 }
 
-// Read retrieves the observed capability state. Not yet implemented (skeleton, phase 2).
-func (c *CapabilityClientImpl) Read(_ context.Context, _ string) (*CapabilityState, error) {
-	return nil, errors.New("capability: not implemented")
+// capabilityPSResponse is the parsed JSON envelope for capability
+// operations. It aliases the shared Envelope type so every resource parses
+// the same shape through runEnvelope (#198).
+type capabilityPSResponse = Envelope
+
+// psCapabilityHeader prepends Emit-OK/Emit-Err and Classify-Capability.
+//
+// Classify-Capability maps common DISM cmdlet error substrings to
+// CapabilityErrorKind values. Detection is best-effort and substring-based
+// because Windows error messages are localised; callers fall back to a
+// phase-specific kind (install_failed / remove_failed) when the classifier
+// returns "unknown".
+const psCapabilityHeader = psEnvelopePrelude + psClassifyPrelude + psCapabilityRemainder
+
+// psCapabilityRemainder holds the classifier, the pending-reboot probe, the
+// cmdlets guard and the payload converter. Envelope emitters come from the
+// prelude.
+const psCapabilityRemainder = `function Classify-Capability([string]$Msg) {
+  return (Classify-ByPatterns $Msg @(
+    @('Access is denied|AccessDenied|not authorized|requires elevation|run as administrator|0x80070005', 'permission_denied'),
+    @('CommandNotFoundException|is not recognized as the name of a cmdlet', 'module_missing'),
+    @('InstallPending|UninstallPending|operation is in progress|already in progress|servicing.*in progress', 'transitional_state'),
+    @('0x800f081f|source files could not be found|specify an alternate source|source.*(not found|could not be found|cannot find|does not exist)', 'source_missing'),
+    @('0x800f0906|0x800f0950|0x800f0806|download.*(fail|failed|error)|Windows Update.*(fail|unreachable|cannot connect|could not connect)', 'download_failed'),
+    @('No match was found|No capability.*found|capability.*(not found|could not be found)|cannot be found.*capability|is not a valid capability|unknown capability', 'not_found'),
+    @('invalid.*(parameter|argument)|parameter.*invalid', 'invalid_parameter'),
+    @('remove.*(fail|failed|error|cannot|unable)|uninstall.*(fail|failed|error|cannot|unable)', 'remove_failed'),
+    @('install.*(fail|failed|error|cannot|unable)|add.*(fail|failed|error|cannot|unable)|0x800f', 'install_failed')
+  ))
 }
 
-// Update converges the capability in place. Not yet implemented (skeleton, phase 2).
-func (c *CapabilityClientImpl) Update(_ context.Context, _ CapabilityInput) (*CapabilityState, error) {
-	return nil, errors.New("capability: not implemented")
+function Test-CapabilityRebootPending {
+  if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { return $true }
+  if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { return $true }
+  try {
+    $sm = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -ErrorAction Stop
+    if ($sm.PSObject.Properties['PendingFileRenameOperations']) { return $true }
+  } catch {}
+  return $false
 }
 
-// Delete removes the capability. Not yet implemented (skeleton, phase 2).
-func (c *CapabilityClientImpl) Delete(_ context.Context, _ string) (*CapabilityState, error) {
-	return nil, errors.New("capability: not implemented")
+function Ensure-CapabilityCmdlets {
+  # Returns $false (after Emit-Err) instead of exiting the process: since
+  # #81 this script may run inside a long-lived, reused PowerShell session,
+  # where "exit" would kill that session instead of just this call. Callers
+  # must check the return value and stop rather than fall through to
+  # Get-WindowsCapability et al., which would otherwise overwrite the JSON
+  # envelope already emitted here with a second, less specific error.
+  if (-not (Get-Command Add-WindowsCapability -ErrorAction SilentlyContinue)) {
+    Emit-Err 'module_missing' 'The DISM PowerShell cmdlets (Add/Get/Remove-WindowsCapability) are not available on this host. windows_capability requires a full Windows 10 / Windows Server 2016 or later installation with the DISM module; Nano/minimal images and WinPE are not supported.' @{}
+    return $false
+  }
+  return $true
+}
+
+function ConvertTo-CapabilityData($Cap, [bool]$Pending) {
+  if (-not $Cap) { return $null }
+  return [ordered]@{
+    name            = [string]$Cap.Name
+    display_name    = [string]$Cap.DisplayName
+    installed       = ([string]$Cap.State -eq 'Installed')
+    install_state   = [string]$Cap.State
+    restart_pending = [bool]$Pending
+  }
+}
+`
+
+// runCapabilityEnvelope executes script (prepended with psCapabilityHeader)
+// and parses the JSON envelope through the shared runEnvelope helper (#198).
+func (c *CapabilityClientImpl) runCapabilityEnvelope(ctx context.Context, op, name, script string) (*capabilityPSResponse, error) {
+	baseContext := map[string]string{"name": name, "host": c.c.cfg.Host}
+	resp, eerr := runEnvelope(ctx,
+		func(ctx context.Context, full, stdin string) (string, string, error) {
+			return runCapabilityPowerShell(ctx, c.c, full)
+		},
+		op, psCapabilityHeader+"\n"+script, "", baseContext)
+	if eerr == nil {
+		return resp, nil
+	}
+
+	// Context cancellation keeps the CapabilityErrorTimeout kind and a
+	// message explaining that capability installs can take many minutes.
+	if eerr.Stage == EnvelopeStageTimeout {
+		eerr.Message = fmt.Sprintf("operation %q on capability %q timed out or was cancelled (capability installs can take many minutes; consider increasing the provider timeout)", op, name)
+		return nil, NewCapabilityError(CapabilityErrorTimeout, eerr.Message, eerr.Cause, eerr.Context)
+	}
+	if eerr.Stage != EnvelopeStageRemote {
+		return nil, NewCapabilityError(CapabilityErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
+	}
+	kind := mapCapabilityKind(eerr.RemoteKind)
+	msg := eerr.Message
+	switch kind {
+	case CapabilityErrorPermissionDenied:
+		msg += " (Local Administrator on the target host is required.)"
+	case CapabilityErrorSourceMissing:
+		msg += ` (Check the -Source payload location on the target host; see C:\Windows\Logs\DISM\dism.log.)`
+	case CapabilityErrorDownloadFailed:
+		msg += ` (DISM could not reach a payload source; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.)`
+	}
+	return resp, NewCapabilityError(kind, msg, nil, eerr.Context)
+}
+
+// mapCapabilityKind translates the PS-side "kind" string to a typed
+// CapabilityErrorKind.
+func mapCapabilityKind(k string) CapabilityErrorKind {
+	switch k {
+	case string(CapabilityErrorNotFound),
+		string(CapabilityErrorPermissionDenied),
+		string(CapabilityErrorSourceMissing),
+		string(CapabilityErrorInvalidParameter),
+		string(CapabilityErrorInstallFailed),
+		string(CapabilityErrorDownloadFailed),
+		string(CapabilityErrorRemoveFailed),
+		string(CapabilityErrorModuleMissing),
+		string(CapabilityErrorTransitionalState),
+		string(CapabilityErrorTimeout):
+		return CapabilityErrorKind(k)
+	default:
+		return CapabilityErrorUnknown
+	}
+}
+
+// capabilityDataPayload mirrors the JSON object returned for one capability.
+type capabilityDataPayload struct {
+	Name           string `json:"name"`
+	DisplayName    string `json:"display_name"`
+	Installed      bool   `json:"installed"`
+	InstallState   string `json:"install_state"`
+	RestartPending bool   `json:"restart_pending"`
+}
+
+// capabilityApplyPayload mirrors the JSON returned by the apply/remove
+// scripts: the post-operation capability (or null), plus the restart and
+// online side-channels probed from the cmdlet result.
+type capabilityApplyPayload struct {
+	Capability     *capabilityDataPayload `json:"capability"`
+	RestartNeeded  bool                   `json:"restart_needed"`
+	RestartPending bool                   `json:"restart_pending"`
+	Online         *bool                  `json:"online"`
+	Removed        bool                   `json:"removed"`
+}
+
+// toCapabilityState projects a capabilityDataPayload onto a CapabilityState.
+// Installed is derived from InstallState so the invariant "installed is
+// true exactly when install_state is Installed" holds even if a payload
+// disagrees with itself.
+func toCapabilityState(d *capabilityDataPayload) *CapabilityState {
+	if d == nil {
+		return nil
+	}
+	st := &CapabilityState{
+		Name:           d.Name,
+		DisplayName:    d.DisplayName,
+		Installed:      d.Installed,
+		InstallState:   CapabilityInstallState(d.InstallState),
+		RestartPending: d.RestartPending,
+	}
+	if d.InstallState != "" {
+		st.Installed = d.InstallState == string(CapabilityInstallStateInstalled)
+	}
+	return st
+}
+
+// stateFromCapabilityPayload folds an apply/remove payload into a
+// CapabilityState, OR-ing the restart side-channels together and mirroring
+// the configured source/limit_access from the input. Returns nil when the
+// payload carries no capability object.
+func stateFromCapabilityPayload(p *capabilityApplyPayload, in CapabilityInput) *CapabilityState {
+	if p == nil || p.Capability == nil {
+		return nil
+	}
+	st := toCapabilityState(p.Capability)
+	st.RestartPending = st.RestartPending || p.RestartPending || p.RestartNeeded
+	st.Source = in.Source
+	st.LimitAccess = in.LimitAccess
+	return st
+}
+
+// psCapabilityReadBody emits the capability data (or null when the host
+// catalog enumerates no object for the name).
+const psCapabilityReadBody = `
+function Read-Capability([string]$Name) {
+  try {
+    $cap = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $msg = $_.Exception.Message
+    Emit-Err (Classify-Capability $msg) $msg @{ name = $Name; phase = 'read' }
+    return
+  }
+  if (-not $cap) { Emit-OK $null; return }
+  $pending = Test-CapabilityRebootPending
+  Emit-OK (ConvertTo-CapabilityData $cap $pending)
+}
+`
+
+// Read implements CapabilityClient.Read.
+//
+// Returns (nil, nil) only when the host enumerates no object for the name;
+// every catalog-known capability is returned whatever its State.
+func (c *CapabilityClientImpl) Read(ctx context.Context, name string) (*CapabilityState, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, NewCapabilityError(CapabilityErrorInvalidParameter, "capability name is empty", nil, nil)
+	}
+	script := psCapabilityReadBody + "\nif (Ensure-CapabilityCmdlets) { Read-Capability -Name " + psQuote(name) + " }\n"
+	resp, err := c.runCapabilityEnvelope(ctx, "read", name, script)
+	if err != nil {
+		if IsCapabilityError(err, CapabilityErrorNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(resp.Data) == 0 || string(resp.Data) == "null" {
+		return nil, nil
+	}
+	var payload capabilityDataPayload
+	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+		return nil, NewCapabilityError(CapabilityErrorUnknown, "failed to parse capability payload", jerr, map[string]string{"name": name})
+	}
+	return toCapabilityState(&payload), nil
+}
+
+// psCapabilityApplyBody installs a capability idempotently and emits the
+// post-check state plus the restart side-channel. It pre-checks the current
+// State, skips Add when already Installed, refuses to race a transitional
+// CBS operation, guards limit_access/source before Add, and treats an
+// Online=$false result or a NotPresent post-check as an install/download
+// failure (DISM can fail silently). Never passes -Restart: the cmdlets
+// have no such parameter, and the provider never reboots automatically.
+const psCapabilityApplyBody = `
+function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAccess) {
+  $cur = $null
+  try {
+    $cur = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $msg = $_.Exception.Message
+    Emit-Err (Classify-Capability $msg) $msg @{ name = $Name; phase = 'precheck' }
+    return
+  }
+  if (-not $cur) {
+    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog. Run 'Get-WindowsCapability -Online' on the target to list valid names.") @{ name = $Name }
+    return
+  }
+  $state = [string]$cur.State
+  if ($state -eq 'InstallPending' -or $state -eq 'UninstallPending') {
+    Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $state + "' (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $state }
+    return
+  }
+  $restartNeeded = $false
+  $online = $true
+  if ($cur.PSObject.Properties['Online']) { $online = [bool]$cur.Online }
+  if ($state -ne 'Installed') {
+    # Guards before Add (also enforced at plan time and in Go): DISM with
+    # -LimitAccess and no -Source has no payload location at all.
+    if ($LimitAccess -and [string]::IsNullOrWhiteSpace($Source)) {
+      Emit-Err 'invalid_parameter' 'limit_access=true requires a non-empty source: with -LimitAccess DISM does not contact Windows Update, so source must name the Features on Demand payload location on the target host.' @{ name = $Name }
+      return
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Source) -and -not (Test-Path -LiteralPath $Source)) {
+      Emit-Err 'source_missing' ("Source path '" + $Source + "' does not exist on the target host.") @{ name = $Name; source = $Source }
+      return
+    }
+    $params = @{ Name = $Name; Online = $true; ErrorAction = 'Stop' }
+    if (-not [string]::IsNullOrWhiteSpace($Source)) { $params['Source'] = $Source }
+    if ($LimitAccess) { $params['LimitAccess'] = $true }
+    # NOTE: never pass -Restart to the cmdlet. Add-WindowsCapability has no
+    # -Restart parameter, and the provider never reboots automatically; a
+    # restart requirement is reported via restart_pending instead.
+    $r = $null
+    try {
+      $r = Add-WindowsCapability @params
+    } catch {
+      $msg = $_.Exception.Message
+      $k = Classify-Capability $msg
+      if ($k -eq 'unknown') { $k = 'install_failed' }
+      Emit-Err $k $msg @{ name = $Name; phase = 'add' }
+      return
+    }
+    if ($r) {
+      if ($r.PSObject.Properties['RestartNeeded']) { $restartNeeded = ($r.RestartNeeded -eq $true -or $r.RestartNeeded -eq 'Yes' -or $r.RestartNeeded -eq 1) }
+      if ($r.PSObject.Properties['Online']) { $online = [bool]$r.Online }
+    }
+    if ($r -and $r.PSObject.Properties['Online'] -and ($r.Online -eq $false)) {
+      Emit-Err 'download_failed' ("Add-WindowsCapability reported Online=false for '" + $Name + "': DISM could not reach a payload source. Check network access to Windows Update (or set source/limit_access) and see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; phase = 'add' }
+      return
+    }
+  }
+  $post = $null
+  try {
+    $post = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $msg = $_.Exception.Message
+    Emit-Err (Classify-Capability $msg) $msg @{ name = $Name; phase = 'postcheck' }
+    return
+  }
+  if (-not $post) {
+    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog after install.") @{ name = $Name }
+    return
+  }
+  $postState = [string]$post.State
+  if ($state -ne 'Installed') {
+    if ($postState -eq 'NotPresent') {
+      $k = 'install_failed'
+      $hint = 'Check that the source holds the Features on Demand payload for this capability.'
+      if ([string]::IsNullOrWhiteSpace($Source) -and -not $LimitAccess) {
+        $k = 'download_failed'
+        $hint = 'Windows Update may be unreachable from the target host; a source can be supplied via the source attribute.'
+      }
+      Emit-Err $k ("Add-WindowsCapability did not install '" + $Name + "' (post-check State=NotPresent). " + $hint + " See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+      return
+    }
+    if ($postState -eq 'UninstallPending') {
+      Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state 'UninstallPending' after Add-WindowsCapability (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+      return
+    }
+    # Installed, InstallPending and Staged are accepted: the first two
+    # transitional spellings mean CBS is still settling and surface as
+    # install_state with installed=false. Any other unexpected spelling is
+    # passed through for the provider layer to report.
+  }
+  $pending = (Test-CapabilityRebootPending) -or $restartNeeded
+  Emit-OK ([ordered]@{
+    capability      = (ConvertTo-CapabilityData $post $pending)
+    restart_needed  = [bool]$restartNeeded
+    restart_pending = [bool]$pending
+    online          = [bool]$online
+  })
+}
+`
+
+// Create implements CapabilityClient.Create.
+func (c *CapabilityClientImpl) Create(ctx context.Context, input CapabilityInput) (*CapabilityState, error) {
+	return c.apply(ctx, input, "create")
+}
+
+// Update implements CapabilityClient.Update. Name is ForceNew, so only
+// source/limit_access changes reach Update; convergence is the same
+// idempotent install as Create.
+func (c *CapabilityClientImpl) Update(ctx context.Context, input CapabilityInput) (*CapabilityState, error) {
+	return c.apply(ctx, input, "update")
+}
+
+// apply is the shared idempotent-install path behind Create and Update.
+func (c *CapabilityClientImpl) apply(ctx context.Context, input CapabilityInput, op string) (*CapabilityState, error) {
+	if strings.TrimSpace(input.Name) == "" {
+		return nil, NewCapabilityError(CapabilityErrorInvalidParameter, "capability name is empty", nil, nil)
+	}
+	// Apply-time guard (also enforced at plan time and host-side before
+	// Add): -LimitAccess without a -Source leaves DISM no payload location.
+	if input.LimitAccess && strings.TrimSpace(input.Source) == "" {
+		return nil, NewCapabilityError(CapabilityErrorInvalidParameter,
+			"limit_access=true requires a non-empty source: with limit_access DISM does not contact Windows Update, so source must name the Features on Demand payload location on the target host.",
+			nil, map[string]string{"name": input.Name})
+	}
+	call := fmt.Sprintf("if (Ensure-CapabilityCmdlets) { Invoke-CapabilityApply -Name %s -Source %s -LimitAccess:$%s }",
+		psQuote(input.Name),
+		psQuote(input.Source),
+		psBool(input.LimitAccess),
+	)
+	script := psCapabilityApplyBody + "\n" + call + "\n"
+	resp, err := c.runCapabilityEnvelope(ctx, op, input.Name, script)
+	if err != nil {
+		return nil, fmt.Errorf("capability %s: %w", op, err)
+	}
+	var payload capabilityApplyPayload
+	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+		return nil, NewCapabilityError(CapabilityErrorUnknown, "failed to parse capability payload", jerr, map[string]string{"name": input.Name})
+	}
+	st := stateFromCapabilityPayload(&payload, input)
+	if st == nil {
+		return nil, NewCapabilityError(CapabilityErrorUnknown,
+			"capability apply returned no capability object", nil, map[string]string{"name": input.Name})
+	}
+	return st, nil
+}
+
+// psCapabilityDeleteBody removes a capability idempotently and emits the
+// post-remove state plus the restart side-channel. A missing or NotPresent
+// capability is a silent no-op; a transitional state refuses to race CBS.
+// Never passes -Source, -LimitAccess or -Restart: Remove-WindowsCapability
+// accepts none of them.
+const psCapabilityDeleteBody = `
+function Invoke-CapabilityRemove([string]$Name) {
+  $cur = $null
+  try {
+    $cur = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $msg = $_.Exception.Message
+    $k = Classify-Capability $msg
+    if ($k -eq 'not_found') {
+      Emit-OK ([ordered]@{ capability = $null; restart_needed = $false; restart_pending = [bool](Test-CapabilityRebootPending); online = $true; removed = $false })
+      return
+    }
+    Emit-Err $k $msg @{ name = $Name; phase = 'precheck' }
+    return
+  }
+  $pending0 = Test-CapabilityRebootPending
+  if (-not $cur) {
+    Emit-OK ([ordered]@{ capability = $null; restart_needed = $false; restart_pending = [bool]$pending0; online = $true; removed = $false })
+    return
+  }
+  $state = [string]$cur.State
+  if ($state -eq 'NotPresent') {
+    Emit-OK ([ordered]@{ capability = (ConvertTo-CapabilityData $cur $pending0); restart_needed = $false; restart_pending = [bool]$pending0; online = $true; removed = $false })
+    return
+  }
+  if ($state -eq 'InstallPending' -or $state -eq 'UninstallPending') {
+    Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $state + "' (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $state }
+    return
+  }
+  if ($state -ne 'Installed' -and $state -ne 'Staged') {
+    # Unexpected spelling: leave the payload for the provider layer to
+    # report and treat the destroy as a no-op rather than guessing.
+    Emit-OK ([ordered]@{ capability = (ConvertTo-CapabilityData $cur $pending0); restart_needed = $false; restart_pending = [bool]$pending0; online = $true; removed = $false })
+    return
+  }
+  $r = $null
+  $restartNeeded = $false
+  $online = $true
+  if ($cur.PSObject.Properties['Online']) { $online = [bool]$cur.Online }
+  try {
+    $r = Remove-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $msg = $_.Exception.Message
+    $k = Classify-Capability $msg
+    if ($k -eq 'unknown') { $k = 'remove_failed' }
+    Emit-Err $k $msg @{ name = $Name; phase = 'remove' }
+    return
+  }
+  if ($r) {
+    if ($r.PSObject.Properties['RestartNeeded']) { $restartNeeded = ($r.RestartNeeded -eq $true -or $r.RestartNeeded -eq 'Yes' -or $r.RestartNeeded -eq 1) }
+    if ($r.PSObject.Properties['Online']) { $online = [bool]$r.Online }
+  }
+  $post = $null
+  try {
+    $post = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
+  } catch {
+    $post = $null
+  }
+  $pending = $pending0 -or $restartNeeded
+  Emit-OK ([ordered]@{
+    capability      = (ConvertTo-CapabilityData $post $pending)
+    restart_needed  = [bool]$restartNeeded
+    restart_pending = [bool]$pending
+    online          = [bool]$online
+    removed         = $true
+  })
+}
+`
+
+// Delete implements CapabilityClient.Delete.
+//
+// Idempotent: a NotPresent or unenumerated capability is a silent no-op
+// success. The returned state (when non-nil) carries RestartPending so the
+// provider can emit its reboot-required warning even though the resource
+// leaves state.
+func (c *CapabilityClientImpl) Delete(ctx context.Context, name string) (*CapabilityState, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, NewCapabilityError(CapabilityErrorInvalidParameter, "capability name is empty", nil, nil)
+	}
+	script := psCapabilityDeleteBody + "\nif (Ensure-CapabilityCmdlets) { Invoke-CapabilityRemove -Name " + psQuote(name) + " }\n"
+	resp, err := c.runCapabilityEnvelope(ctx, "delete", name, script)
+	if err != nil {
+		if IsCapabilityError(err, CapabilityErrorNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("capability delete: %w", err)
+	}
+	var payload capabilityApplyPayload
+	if len(resp.Data) > 0 && string(resp.Data) != "null" {
+		if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+			return nil, NewCapabilityError(CapabilityErrorUnknown, "failed to parse capability payload", jerr, map[string]string{"name": name})
+		}
+	}
+	st := stateFromCapabilityPayload(&payload, CapabilityInput{Name: name})
+	if st == nil {
+		// No-op success (capability not enumerable): synthesise the
+		// observed NotPresent state so a pending reboot probe still
+		// reaches the provider's warning diagnostic.
+		return &CapabilityState{
+			Name:           name,
+			InstallState:   CapabilityInstallStateNotPresent,
+			RestartPending: payload.RestartPending || payload.RestartNeeded,
+		}, nil
+	}
+	return st, nil
 }
