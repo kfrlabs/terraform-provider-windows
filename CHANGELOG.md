@@ -31,6 +31,15 @@ All notable changes to this project will be documented in this file.
   capabilities and `remove_unused_languages` pruning apply in place.
   `reboot_required` reports a pending reboot (the provider never reboots
   automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+- `windows_capability` resource: manages a single Windows Capability
+  (Feature on Demand) via `Get/Add/Remove-WindowsCapability` — installs
+  only if not present, destroy removes only if present. One capability
+  per resource (use `for_each` over a set of names for batch installs);
+  optional on-host `source` payload with `limit_access` (never passed to
+  reads/removes); `install_state`/`installed`/`display_name` observed on
+  read and `restart_pending` plus a reboot-required warning (the provider
+  never reboots automatically). Import by exact capability name (e.g.
+  `OpenSSH.Server~~~~0.0.1.0`).
 
 ### Data Sources
 

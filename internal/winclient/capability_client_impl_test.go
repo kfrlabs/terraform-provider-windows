@@ -84,9 +84,9 @@ func capData(name, state string) map[string]any {
 	}
 }
 
-func capApplyData(name, state string, restartNeeded, restartPending bool) map[string]any {
+func capApplyData(state string, restartNeeded, restartPending bool) map[string]any {
 	return map[string]any{
-		"capability":      capData(name, state),
+		"capability":      capData(capTestName, state),
 		"restart_needed":  restartNeeded,
 		"restart_pending": restartPending,
 		"online":          true,
@@ -544,7 +544,7 @@ func TestCapabilityCreate_HappyPath(t *testing.T) {
 	var captured string
 	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		return capOK(t, capApplyData(capTestName, "Installed", false, false)), "", nil
+		return capOK(t, capApplyData("Installed", false, false)), "", nil
 	})
 	defer restore()
 	c := newCapTestClient(t)
@@ -576,7 +576,7 @@ func TestCapabilityCreate_HappyPath(t *testing.T) {
 func TestCapabilityCreate_RestartNeededSideChannel(t *testing.T) {
 	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		// capability.restart_pending=false, restart_needed=true at top level.
-		return capOK(t, capApplyData(capTestName, "Installed", true, false)), "", nil
+		return capOK(t, capApplyData("Installed", true, false)), "", nil
 	})
 	defer restore()
 	c := newCapTestClient(t)
@@ -679,7 +679,7 @@ func TestCapabilityUpdate_HappyPath(t *testing.T) {
 	var captured string
 	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		return capOK(t, capApplyData(capTestName, "Installed", false, true)), "", nil
+		return capOK(t, capApplyData("Installed", false, true)), "", nil
 	})
 	defer restore()
 	c := newCapTestClient(t)
@@ -720,7 +720,7 @@ func TestCapabilityCreate_NoRestartParam(t *testing.T) {
 	var captured string
 	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		return capOK(t, capApplyData(capTestName, "Installed", true, true)), "", nil
+		return capOK(t, capApplyData("Installed", true, true)), "", nil
 	})
 	defer restore()
 	c := newCapTestClient(t)
@@ -752,7 +752,7 @@ func TestCapabilityDelete_HappyPath(t *testing.T) {
 	var captured string
 	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		d := capApplyData(capTestName, "NotPresent", true, false)
+		d := capApplyData("NotPresent", true, false)
 		d["removed"] = true
 		return capOK(t, d), "", nil
 	})
@@ -916,7 +916,7 @@ func TestCapabilityScripts_NoExitAndEnvelope(t *testing.T) {
 		// apply payload. Emit the apply payload: Read's unmarshal of it
 		// into capabilityDataPayload yields a zero-ish name but no error,
 		// which is fine for invariant capture.
-		return capOK(t, capApplyData(capTestName, "Installed", false, false)), "", nil
+		return capOK(t, capApplyData("Installed", false, false)), "", nil
 	})
 	defer restore()
 	c := newCapTestClient(t)
