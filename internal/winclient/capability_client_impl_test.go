@@ -12,6 +12,10 @@
 //	source_missing / download   -> typed kinds with DISM log hints
 //	restart_needed              -> restart_pending via side-channel OR
 //	transitional states         -> typed transitional_state errors on apply/delete
+//	post-install InstallPending -> transitional_state (Create and Update);
+//	                             Staged only with a pending restart
+//	post-remove Installed/Staged-without-Removed/unexpected state
+//	                             -> remove_failed; Staged+Removed accepted
 //	module_missing              -> typed kind, script never exits the session
 //	timeout / transport / bad JSON -> timeout / unknown kinds
 package winclient
@@ -796,6 +800,58 @@ func TestCapabilityCreate_PostInstallStagedHandling(t *testing.T) {
 	}
 }
 
+// The shared apply path must reject transitional/Staged-no-restart
+// post-install states on Update exactly as on Create (op prefix aside):
+// accepting InstallPending would persist installed=false with an empty
+// next plan, and Staged without a restart means the install did not
+// converge. Staged is accepted only with a pending restart, whether it
+// arrives via the top-level side-channel or the capability object.
+func TestCapabilityUpdate_PostInstallTransitionalAndStaged(t *testing.T) {
+	c := newCapTestClient(t)
+
+	for _, state := range []string{"InstallPending", "UninstallPending"} {
+		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return capOK(t, capApplyData(state, false, false)), "", nil
+		})
+		_, err := c.Update(context.Background(), CapabilityInput{Name: capTestName})
+		restore()
+		if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
+			t.Errorf("update post-install %s: expected transitional_state, got %v", state, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "capability update:") {
+			t.Errorf("update post-install %s: error should carry op prefix, got: %v", state, err)
+		}
+	}
+
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capOK(t, capApplyData("Staged", false, false)), "", nil
+	})
+	_, err := c.Update(context.Background(), CapabilityInput{Name: capTestName})
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorInstallFailed) {
+		t.Errorf("update Staged without restart: expected install_failed, got %v", err)
+	}
+
+	// Staged accepted when restart_pending arrives inside the capability
+	// object (not only via the top-level side-channels).
+	restore = stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		d := capApplyData("Staged", false, false)
+		if capObj, ok := d["capability"].(map[string]any); ok {
+			capObj["restart_pending"] = true
+		}
+		return capOK(t, d), "", nil
+	})
+	st, err := c.Update(context.Background(), CapabilityInput{Name: capTestName})
+	restore()
+	if err != nil {
+		t.Fatalf("update Staged with restart pending in capability payload must be accepted, got %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateStaged || st.Installed || !st.RestartPending {
+		t.Errorf("update Staged with restart in payload: unexpected state %+v", st)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Delete
 // -----------------------------------------------------------------------------
@@ -884,6 +940,75 @@ func TestCapabilityDelete_PostRemovePendingTransitional(t *testing.T) {
 		if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
 			t.Errorf("post-remove %s: expected transitional_state, got %v", state, err)
 		}
+	}
+}
+
+// Post-remove Staged is a successful removal only when the payload
+// reports Removed=true (payload staged but no longer installed); a
+// leftover Staged with Removed=false, an unexpected post-remove state,
+// or a payload that still claims Installed with no install_state at all
+// are all remove_failed errors — none may pass as a silent destroy.
+func TestCapabilityDelete_PostRemoveStagedRemovedAndInvalidStates(t *testing.T) {
+	c := newCapTestClient(t)
+
+	// Staged + Removed=true: accepted, no longer installed.
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		d := capApplyData("Staged", false, false)
+		d["removed"] = true
+		if !strings.Contains(script, "left staged but no") && !strings.Contains(script, "post-remove") {
+			t.Error("delete script should document the post-remove Staged acceptance")
+		}
+		return capOK(t, d), "", nil
+	})
+	st, err := c.Delete(context.Background(), capTestName)
+	restore()
+	if err != nil {
+		t.Fatalf("Staged with Removed=true must be accepted, got %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateStaged || st.Installed {
+		t.Errorf("Staged removed: unexpected state %+v", st)
+	}
+
+	// Staged + Removed=false (nothing was removed): remove_failed.
+	restore = stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		d := capApplyData("Staged", false, false)
+		d["removed"] = false
+		return capOK(t, d), "", nil
+	})
+	_, err = c.Delete(context.Background(), capTestName)
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorRemoveFailed) {
+		t.Errorf("Staged with Removed=false: expected remove_failed, got %v", err)
+	}
+
+	// Unexpected post-remove state spelling: remove_failed even when the
+	// payload claims Removed=true.
+	restore = stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		d := capApplyData("BogusState", false, false)
+		d["removed"] = true
+		return capOK(t, d), "", nil
+	})
+	_, err = c.Delete(context.Background(), capTestName)
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorRemoveFailed) {
+		t.Errorf("unexpected post-remove state: expected remove_failed, got %v", err)
+	}
+
+	// Payload disagrees with itself: installed=true with an empty
+	// install_state (kept verbatim by toCapabilityState) still counts as
+	// still installed after Delete.
+	restore = stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		d := capApplyData("", false, false)
+		if capObj, ok := d["capability"].(map[string]any); ok {
+			capObj["installed"] = true
+		}
+		d["removed"] = true
+		return capOK(t, d), "", nil
+	})
+	_, err = c.Delete(context.Background(), capTestName)
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorRemoveFailed) {
+		t.Errorf("installed=true with empty install_state: expected remove_failed, got %v", err)
 	}
 }
 

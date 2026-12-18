@@ -20,6 +20,7 @@
 //	                             states kept, unknown state, timeouts deadline
 //	Update                     — happy in-place, name fallback, error, warning
 //	Delete                     — happy, restart warning, not_found swallowed,
+//	                             still-installed guard (both flag/state halves),
 //	                             other errors, ID fallback, nil client
 //	ImportState                — id + name only
 package provider
@@ -1207,6 +1208,41 @@ func TestCapabilityDelete_Handler_StillInstalledError(t *testing.T) {
 	}
 	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "still installed") {
 		t.Errorf("error should explain the capability is still installed:\n%s", capJoinedDiags(resp.Diagnostics))
+	}
+}
+
+// The provider guard is defense in depth behind the winclient's own
+// remove_failed check: either inconsistent half of a still-installed
+// returned state (Installed flag alone, or InstallState=Installed
+// alone) must fail the destroy rather than silently orphaning it.
+func TestCapabilityDelete_Handler_StillInstalledVariants(t *testing.T) {
+	cases := []struct {
+		name  string
+		state *winclient.CapabilityState
+	}{
+		{"InstalledFlagOnly", &winclient.CapabilityState{
+			Name: capTestName, Installed: true, InstallState: winclient.CapabilityInstallStateNotPresent,
+		}},
+		{"InstallStateOnly", &winclient.CapabilityState{
+			Name: capTestName, Installed: false, InstallState: winclient.CapabilityInstallStateInstalled,
+		}},
+	}
+	for _, tc := range cases {
+		fake := &fakeCapabilityClient{deleteOut: tc.state}
+		r := &windowsCapabilityResource{client: fake}
+		prior := capabilityState(t, map[string]tftypes.Value{
+			"id":   capStrVal(capTestName),
+			"name": capStrVal(capTestName),
+		})
+		resp := &resource.DeleteResponse{}
+		r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("%s: a still-installed capability after Delete must fail the destroy", tc.name)
+			continue
+		}
+		if !strings.Contains(capJoinedDiags(resp.Diagnostics), "still installed") {
+			t.Errorf("%s: error should explain the capability is still installed:\n%s", tc.name, capJoinedDiags(resp.Diagnostics))
+		}
 	}
 }
 
