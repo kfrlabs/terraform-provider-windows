@@ -135,6 +135,11 @@
       "pattern": "^TestAccWindowsLanguagePack_",
       "reasons": ["host servicing stack denies FoD install"],
       "comment": "FoD language-capability install is refused by the host servicing stack (CBS E_ACCESSDENIED / Access is denied, raw-reproducible on lab 203 and GH runners via Add-WindowsCapability outside Terraform); the full FoD lifecycle needs a host whose CBS permits language-capability install, so the probe skips instead of failing."
+    },
+    {
+      "pattern": "^TestAccWindowsSSHServerDataSource_NotFound$",
+      "reasons": ["sshd installed on target; not_found path covered by unit tests"],
+      "comment": "sshd is necessarily installed on every acceptance target (it is the transport), so the NotFound branch is unreachable live; covered by unit tests with a fake client."
     }
   ]
 }
