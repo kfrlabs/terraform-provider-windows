@@ -121,7 +121,9 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"`authorized_keys` with strict ACLs, and owns the `sshd` service state/startup plus the inbound firewall rule.\n\n" +
 			"The configuration is a **singleton**: the host always has exactly one `sshd_config`, so creating this resource " +
 			"never provisions anything new — it applies in place, validates every write with `sshd -t` before (re)starting sshd, " +
-			"and restarts sshd only when the effective config changed. Globals are always written before the first `Match` block; " +
+			"and restarts sshd only when the effective config changed. Restarts and stops are detached (~5 s delay, launched via CIM `Win32_Process.Create` so they survive session teardown) so the result " +
+			"is delivered before sshd drops the transport; a restart is reported optimistically and the detached outcome is logged to " +
+			"`%SystemRoot%\\Temp\\terraform-windows_ssh_server-sshd-restart.log` on the target host. Globals are always written before the first `Match` block; " +
 			"`Match` blocks and unknown directives are preserved verbatim.\n\n" +
 			"**Destroy never uninstalls OpenSSH:** it removes managed `authorized_keys` entries and the managed firewall rule, " +
 			"restores `Port 22` + pubkey defaults, and leaves sshd running. **Changing the port or the in-use auth method drops " +
@@ -185,8 +187,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"service_state": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).",
-				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).",
+				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). stopped is eventually consistent (~5 s): the apply returns before the detached stop lands, so state briefly still reports running and converges on the next refresh.",
+				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). `stopped` is eventually consistent (~5 s): the apply returns before the detached stop lands, so state briefly still reports `running` and converges on the next refresh.",
 				Validators: []validator.String{
 					stringvalidator.OneOf(
 						winclient.SSHServerStateRunning,
@@ -204,8 +206,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				Optional:            true,
 				Computed:            true,
 				ElementType:         types.StringType,
-				Description:         "Map of Windows username to newline-separated authorized public keys. Authoritative when set: every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed BEGIN/END marker blocks are never imported into state and never deleted.",
-				MarkdownDescription: "Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.",
+				Description:         "Map of Windows username to newline-separated authorized public keys. Authoritative when set: every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); an empty non-null map ({}) is authoritative removal of all managed keys and projects to an empty map in state; a null (unconfigured) map leaves all key files untouched. Key content must be printable ASCII (tab and newline allowed) and must not contain lines shaped like the provider's BEGIN/END terraform windows_ssh_server managed markers. Keys the host holds outside Terraform-managed BEGIN/END marker blocks are never imported into state and never deleted.",
+				MarkdownDescription: "Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); an empty non-null map (`{}`) is authoritative removal of all managed keys and projects to an empty map in state; a null (unconfigured) map leaves all key files untouched. Key content must be printable ASCII (tab and newline allowed) and must not contain lines shaped like the provider's `BEGIN`/`END terraform windows_ssh_server` managed markers. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.",
 			},
 			"host_key_fingerprints": schema.ListAttribute{
 				Computed:            true,
@@ -217,9 +219,14 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				Computed:            true,
 				Description:         "SHA256 of the effective global sshd_config directives, for drift detection and restart gating.",
 				MarkdownDescription: "SHA256 of the effective global `sshd_config` directives, for drift detection and restart gating.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
-				},
+				// No UseStateForUnknown here (F12): config_hash changes
+				// whenever a hash input (port, password/pubkey auth,
+				// permit_empty_passwords, strict_modes) changes, so
+				// reusing the prior-state hash as the planned value
+				// makes Terraform core reject the fresh hash returned
+				// by apply as inconsistent. Leaving the planned value
+				// unknown on update (like the other computed-only
+				// siblings) lets apply return the fresh hash.
 			},
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
 			// Create/Update/Delete/Read each default to
@@ -327,13 +334,24 @@ func sshServerInputFromPlan(ctx context.Context, plan windowsSSHServerModel, dia
 }
 
 // sshServerModelFromState maps a winclient observed state onto the Terraform
-// model. Computed scalars are always set from the remote; authorized_keys is
-// null when the host reports no keys. The caller preserves timeouts
-// separately (plan on write paths, state on read paths).
-func sshServerModelFromState(ctx context.Context, st *winclient.SSHServerState, diags *diag.Diagnostics) windowsSSHServerModel {
+// model. Computed scalars are always set from the remote. The host cannot
+// distinguish an explicitly emptied managed map (config {}) from never-managed
+// (both are "no managed blocks"), so intent is re-supplied via keysHint (plan
+// on Create/Update, prior state on Read, null on Import): an empty observed
+// result projects to MapValEmpty only when the hint is a non-null, known,
+// empty map, and to null otherwise. Non-empty observed keys always win.
+// The caller preserves timeouts separately (plan on write paths, state on
+// read paths).
+func sshServerModelFromState(ctx context.Context, st *winclient.SSHServerState, keysHint types.Map, diags *diag.Diagnostics) windowsSSHServerModel {
 	var keys types.Map
 	if len(st.AuthorizedKeys) == 0 {
-		keys = types.MapNull(types.StringType)
+		if !keysHint.IsNull() && !keysHint.IsUnknown() && len(keysHint.Elements()) == 0 {
+			v, d := types.MapValueFrom(ctx, types.StringType, map[string]string{})
+			diags.Append(d...)
+			keys = v
+		} else {
+			keys = types.MapNull(types.StringType)
+		}
 	} else {
 		v, d := types.MapValueFrom(ctx, types.StringType, st.AuthorizedKeys)
 		diags.Append(d...)
@@ -395,7 +413,7 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 
-	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	model := sshServerModelFromState(ctx, st, plan.AuthorizedKeys, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -439,7 +457,7 @@ func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 
-	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	model := sshServerModelFromState(ctx, st, state.AuthorizedKeys, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -510,7 +528,7 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 		return
 	}
 
-	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	model := sshServerModelFromState(ctx, st, plan.AuthorizedKeys, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -527,7 +545,10 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 //
 // State holds only Terraform-managed users (Read ignores key material
 // outside the client's BEGIN/END marker blocks), so clearing state users
-// cannot touch unmanaged out-of-band keys.
+// cannot touch unmanaged out-of-band keys. When state holds no managed
+// keys the pre-clear is skipped, and the client Delete is marker-gated as
+// well: an administrators_authorized_keys file without any managed marker
+// is left byte-identical (never rewritten, never deleted).
 func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsSSHServerModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -611,7 +632,7 @@ func (r *windowsSSHServerResource) ImportState(ctx context.Context, req resource
 		return
 	}
 
-	model := sshServerModelFromState(ctx, st, &resp.Diagnostics)
+	model := sshServerModelFromState(ctx, st, types.MapNull(types.StringType), &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}

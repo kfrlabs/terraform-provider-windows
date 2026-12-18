@@ -9,10 +9,14 @@
 //	Metadata              — returns "windows_ssh_server"
 //	Schema                — port range validator, startup/state OneOf,
 //	                        authorized_keys Optional+Computed, fingerprints/
-//	                        config_hash computed-only, id singleton
-//	Input mapping         — null/unknown plan values stay unmanaged (nil)
-//	Model mapping         — empty keys project to null, nil prints to empty
-//	                        list, id anchored to "sshd"
+//	                        config_hash computed-only (config_hash carries
+//	                        NO UseStateForUnknown — F12), id singleton
+//	Input mapping         — null/unknown plan values stay unmanaged (nil);
+//	                        MapValEmpty -> non-nil empty map (F16)
+//	Model mapping         — empty observed + null hint projects to null,
+//	                        empty observed + explicit-empty hint projects to
+//	                        MapValEmpty (F16), nil prints to empty list, id
+//	                        anchored to "sshd"
 //	Create (happy)        — forwards input, maps computed, id anchored
 //	Create (no client)    — "Provider not configured" diagnostic
 //	Create (errors)       — permission/invalid_config/not_found diagnostics
@@ -32,6 +36,7 @@ package provider
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +47,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -279,8 +286,139 @@ func TestWindowsSSHServerResource_Schema(t *testing.T) {
 	if !hashAttr.Computed || hashAttr.Optional || hashAttr.Required {
 		t.Error("config_hash must be computed only")
 	}
+	if len(hashAttr.PlanModifiers) != 0 {
+		t.Errorf("config_hash must carry no plan modifiers (F12: UseStateForUnknown reuses the prior-state hash and makes config-changing updates fail inconsistent), got %v", hashAttr.PlanModifiers)
+	}
 	if _, ok := s.Attributes["timeouts"]; !ok {
 		t.Error("schema missing timeouts block")
+	}
+}
+
+// TestWindowsSSHServerResource_ConfigHashStaysUnknownOnHashInputUpdate is
+// the F12 regression pin. config_hash is a hash of the managed directives
+// (port, password/pubkey authentication, permit_empty_passwords,
+// strict_modes), so ANY update to those inputs changes it. With
+// UseStateForUnknown the framework planned the PRIOR-state hash as a known
+// value on update, and Terraform core rejected the fresh hash returned by
+// apply as inconsistent ("was <prior> but now <fresh>"). The planned value
+// must therefore stay unknown on update, exactly like the other
+// computed-only siblings (host_key_fingerprints etc.), so apply can
+// return the fresh hash. The constant singleton id is the deliberate
+// contrast: it keeps UseStateForUnknown, and applying its modifier chain
+// to an unknown planned value with a known state must yield the state
+// value — proving this harness would catch a reintroduced modifier.
+func TestWindowsSSHServerResource_ConfigHashStaysUnknownOnHashInputUpdate(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+
+	hashAttr, ok := s.Attributes["config_hash"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", s.Attributes["config_hash"])
+	}
+	if len(hashAttr.PlanModifiers) != 0 {
+		t.Fatalf("config_hash must carry no plan modifiers, got %v", hashAttr.PlanModifiers)
+	}
+
+	// UseStateForUnknown no-ops when req.State.Raw is null (create), so the
+	// simulated requests below carry a real prior-state Raw and a null
+	// (known, unconfigured) ConfigValue for the computed-only attribute.
+	applyModifiers := func(t *testing.T, attr string, mods []planmodifier.String, planned, stateVal types.String, priorState tfsdk.State) types.String {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.StringResponse{PlanValue: planned}
+			mod.PlanModifyString(ctx, planmodifier.StringRequest{
+				Path:        path.Root(attr),
+				State:       priorState,
+				ConfigValue: types.StringNull(),
+				PlanValue:   planned,
+				StateValue:  stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+
+	// Prior hash for the StrictModes=no directive set (F12 live values).
+	const priorHash = "d95914364ebfa010989da2064f7dc3c68b277b11cd9896decfc76095108b2ac7"
+	priorState := sshServerState(t, map[string]tftypes.Value{
+		"id":           tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+		"strict_modes": tftypes.NewValue(tftypes.Bool, false),
+		"config_hash":  tftypes.NewValue(tftypes.String, priorHash),
+	})
+	planned := applyModifiers(t, "config_hash", hashAttr.PlanModifiers,
+		types.StringUnknown(), types.StringValue(priorHash), priorState)
+	if !planned.IsUnknown() {
+		t.Errorf("planned config_hash on a hash-input update = %v, want unknown (prior-state hash %q must not be reused as the planned value)", planned, priorHash)
+	}
+
+	// Contrast/control: the singleton id keeps UseStateForUnknown, and
+	// driving its chain the same way turns unknown into the state value.
+	idAttr, ok := s.Attributes["id"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", s.Attributes["id"])
+	}
+	if len(idAttr.PlanModifiers) != 1 || !reflect.DeepEqual(idAttr.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
+		t.Fatalf("id must keep exactly UseStateForUnknown (constant singleton), got %v", idAttr.PlanModifiers)
+	}
+	plannedID := applyModifiers(t, "id", idAttr.PlanModifiers,
+		types.StringUnknown(), types.StringValue(winclient.SSHServerSingletonID), priorState)
+	if plannedID.IsUnknown() || plannedID.ValueString() != winclient.SSHServerSingletonID {
+		t.Errorf("id modifier chain control: planned id = %v, want known %q from state", plannedID, winclient.SSHServerSingletonID)
+	}
+}
+
+// TestWindowsSSHServerResource_UpdateStrictModesFlipReturnsFreshConfigHash
+// pins the apply side of F12: an update flipping a hash input
+// (strict_modes false -> true) whose planned config_hash is unknown must
+// record the FRESH hash returned by the client (StrictModes=yes set in
+// the F12 live reproduction), never the prior state hash.
+func TestWindowsSSHServerResource_UpdateStrictModesFlipReturnsFreshConfigHash(t *testing.T) {
+	const priorHash = "d95914364ebfa010989da2064f7dc3c68b277b11cd9896decfc76095108b2ac7" // StrictModes=no
+	const freshHash = "1f2de3698e74ed9a1a7665b038a58cdb839e659ac1ea7a7544bca5a2026958c6" // StrictModes=yes
+
+	live := okSSHServerState()
+	live.StrictModes = true
+	live.ConfigHash = freshHash
+	fc := &fakeSSHServerClient{updateOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	req := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"strict_modes": tftypes.NewValue(tftypes.Bool, true),
+			"config_hash":  tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"strict_modes": tftypes.NewValue(tftypes.Bool, false),
+			"config_hash":  tftypes.NewValue(tftypes.String, priorHash),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateIn.StrictModes == nil || !*fc.updateIn.StrictModes {
+		t.Errorf("Update strict_modes = %+v, want true (the flipped hash input)", fc.updateIn.StrictModes)
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.ConfigHash.ValueString() != freshHash {
+		t.Errorf("config_hash after flip update = %q, want fresh %q (prior %q must not be carried into state)", m.ConfigHash.ValueString(), freshHash, priorHash)
+	}
+	if !m.StrictModes.ValueBool() {
+		t.Error("strict_modes must refresh to true after the flip")
+	}
+	if m.ID.ValueString() != winclient.SSHServerSingletonID {
+		t.Errorf("id must stay the singleton, got %q", m.ID.ValueString())
 	}
 }
 
@@ -476,18 +614,23 @@ func TestSSHServerInputFromPlan_ValuesForwarded(t *testing.T) {
 	}
 }
 
+// TestSSHServerModelFromState_EmptyKeysAndNilPrints pins the null-hint half
+// of the F16 contract: with no explicit-empty intent (null hint), an empty
+// observed result still projects to null, and nil fingerprints to an empty
+// list. The explicit-empty half is pinned by
+// TestSSHServerModelFromState_EmptyMapHint.
 func TestSSHServerModelFromState_EmptyKeysAndNilPrints(t *testing.T) {
 	ctx := context.Background()
 	var diags diag.Diagnostics
 	st := okSSHServerState()
 	st.AuthorizedKeys = map[string]string{}
 	st.HostKeyFingerprints = nil
-	m := sshServerModelFromState(ctx, st, &diags)
+	m := sshServerModelFromState(ctx, st, types.MapNull(types.StringType), &diags)
 	if diags.HasError() {
 		t.Fatalf("diags: %v", diags)
 	}
 	if !m.AuthorizedKeys.IsNull() {
-		t.Error("empty authorized_keys must project to null")
+		t.Error("empty authorized_keys with a null hint must project to null")
 	}
 	if m.HostKeyFingerprints.IsNull() || len(m.HostKeyFingerprints.Elements()) != 0 {
 		t.Errorf("nil fingerprints must project to an empty list, got %v", m.HostKeyFingerprints)
@@ -497,6 +640,123 @@ func TestSSHServerModelFromState_EmptyKeysAndNilPrints(t *testing.T) {
 	}
 	if m.ConfigHash.ValueString() != "deadbeef" {
 		t.Errorf("config_hash = %q", m.ConfigHash.ValueString())
+	}
+}
+
+// TestSSHServerModelFromState_EmptyMapHint is the F16 projection table: the
+// host cannot distinguish "explicitly emptied" from "never managed", so an
+// empty observed result projects to MapValEmpty only when the hint (plan on
+// Create/Update, prior state on Read) is a known empty map. Non-empty
+// observed keys always win over any hint.
+func TestSSHServerModelFromState_EmptyMapHint(t *testing.T) {
+	ctx := context.Background()
+	emptyHint, dh := types.MapValueFrom(ctx, types.StringType, map[string]string{})
+	if dh.HasError() {
+		t.Fatalf("empty hint: %v", dh)
+	}
+	nonEmptyHint, d := types.MapValueFrom(ctx, types.StringType, map[string]string{"alice": "ssh-ed25519 AAAA alice"})
+	if d.HasError() {
+		t.Fatalf("non-empty hint: %v", d)
+	}
+	observed := map[string]string{"alice": "ssh-ed25519 AAAA alice"}
+
+	for _, tc := range []struct {
+		name     string
+		observed map[string]string
+		hint     types.Map
+		wantNull bool
+		wantKeys map[string]string
+	}{
+		{"empty observed + empty hint -> empty map", map[string]string{}, emptyHint, false, map[string]string{}},
+		{"empty observed + null hint -> null", map[string]string{}, types.MapNull(types.StringType), true, nil},
+		{"empty observed + unknown hint -> null", map[string]string{}, types.MapUnknown(types.StringType), true, nil},
+		{"empty observed + non-empty hint -> null (out-of-band removal)", map[string]string{}, nonEmptyHint, true, nil},
+		{"nil observed + empty hint -> empty map", nil, emptyHint, false, map[string]string{}},
+		{"observed + empty hint -> observed wins", observed, emptyHint, false, observed},
+		{"observed + null hint -> observed wins", observed, types.MapNull(types.StringType), false, observed},
+		{"observed + unknown hint -> observed wins", observed, types.MapUnknown(types.StringType), false, observed},
+		{"observed + non-empty hint -> observed wins", observed, nonEmptyHint, false, observed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			st := okSSHServerState()
+			st.AuthorizedKeys = tc.observed
+			m := sshServerModelFromState(ctx, st, tc.hint, &diags)
+			if diags.HasError() {
+				t.Fatalf("diags: %v", diags)
+			}
+			if tc.wantNull {
+				if !m.AuthorizedKeys.IsNull() {
+					t.Errorf("authorized_keys = %v, want null", m.AuthorizedKeys)
+				}
+				return
+			}
+			if m.AuthorizedKeys.IsNull() || m.AuthorizedKeys.IsUnknown() {
+				t.Fatalf("authorized_keys = %v, want a known map", m.AuthorizedKeys)
+			}
+			got := map[string]string{}
+			diags.Append(m.AuthorizedKeys.ElementsAs(ctx, &got, false)...)
+			if diags.HasError() {
+				t.Fatalf("ElementsAs: %v", diags)
+			}
+			if !reflect.DeepEqual(got, tc.wantKeys) {
+				t.Errorf("authorized_keys = %+v, want %+v", got, tc.wantKeys)
+			}
+		})
+	}
+}
+
+// TestSSHServerInputFromPlan_EmptyVsNullKeys pins the input half of F16:
+// MapValEmpty must reach the client as a non-nil empty map (authoritative
+// removal), distinct from MapNull (untouched, nil).
+func TestSSHServerInputFromPlan_EmptyVsNullKeys(t *testing.T) {
+	ctx := context.Background()
+	base := windowsSSHServerModel{
+		Port:                 types.Int64Value(2222),
+		PasswordAuth:         types.BoolValue(true),
+		PubkeyAuth:           types.BoolValue(true),
+		PermitEmptyPasswords: types.BoolValue(false),
+		StrictModes:          types.BoolValue(true),
+		ServiceStartup:       types.StringValue("Manual"),
+		ServiceState:         types.StringValue("stopped"),
+		FirewallEnabled:      types.BoolValue(true),
+	}
+
+	plan := base
+	emptyMap, dem := types.MapValueFrom(ctx, types.StringType, map[string]string{})
+	if dem.HasError() {
+		t.Fatalf("empty map: %v", dem)
+	}
+	plan.AuthorizedKeys = emptyMap
+	var diags diag.Diagnostics
+	in := sshServerInputFromPlan(ctx, plan, &diags)
+	if diags.HasError() {
+		t.Fatalf("diags: %v", diags)
+	}
+	if in.AuthorizedKeys == nil || len(in.AuthorizedKeys) != 0 {
+		t.Errorf("MapValEmpty must map to a non-nil empty input map, got %+v", in.AuthorizedKeys)
+	}
+
+	plan = base
+	plan.AuthorizedKeys = types.MapNull(types.StringType)
+	diags = diag.Diagnostics{}
+	in = sshServerInputFromPlan(ctx, plan, &diags)
+	if diags.HasError() {
+		t.Fatalf("diags: %v", diags)
+	}
+	if in.AuthorizedKeys != nil {
+		t.Errorf("MapNull must map to a nil input map (untouched), got %+v", in.AuthorizedKeys)
+	}
+
+	plan = base
+	plan.AuthorizedKeys = types.MapUnknown(types.StringType)
+	diags = diag.Diagnostics{}
+	in = sshServerInputFromPlan(ctx, plan, &diags)
+	if diags.HasError() {
+		t.Fatalf("diags: %v", diags)
+	}
+	if in.AuthorizedKeys != nil {
+		t.Errorf("unknown map must map to a nil input map (untouched), got %+v", in.AuthorizedKeys)
 	}
 }
 
@@ -982,6 +1242,109 @@ func TestWindowsSSHServerResource_UpdateNullPlanKeysLeavesUntouched(t *testing.T
 	}
 	if fc.updateIn.AuthorizedKeys != nil {
 		t.Errorf("null plan map must stay nil (untouched), got %+v", fc.updateIn.AuthorizedKeys)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F16 — authoritative empty map (managed -> {}) must project to MapValEmpty
+// ---------------------------------------------------------------------------
+
+// TestWindowsSSHServerResource_UpdateEmptyMapProjectsEmpty is the exact F16
+// unit assertion: plan authorized_keys=MapValEmpty with the client returning
+// an empty observed map must yield a non-null empty state map (previously
+// null -> "inconsistent result after apply"). The dropped-user injection
+// (prior alice -> explicit "") must still reach the client.
+func TestWindowsSSHServerResource_UpdateEmptyMapProjectsEmpty(t *testing.T) {
+	live := okSSHServerState()
+	live.AuthorizedKeys = map[string]string{}
+	fc := &fakeSSHServerClient{updateOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	req := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"authorized_keys": sshServerKeysValue(t, map[string]string{}),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"authorized_keys": sshServerKeysValue(t, map[string]string{"alice": "ssh-ed25519 AAAA alice"}),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateIn.AuthorizedKeys == nil {
+		t.Fatal("empty plan map must reach the client as a non-nil map")
+	}
+	if v, ok := fc.updateIn.AuthorizedKeys["alice"]; !ok || v != "" {
+		t.Errorf("dropped user must be sent as an explicit empty entry, got %+v", fc.updateIn.AuthorizedKeys)
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.AuthorizedKeys.IsNull() || m.AuthorizedKeys.IsUnknown() || len(m.AuthorizedKeys.Elements()) != 0 {
+		t.Errorf("authorized_keys must project to a known empty map (MapValEmpty), got %v", m.AuthorizedKeys)
+	}
+}
+
+func TestWindowsSSHServerResource_CreateEmptyMapProjectsEmpty(t *testing.T) {
+	live := okSSHServerState()
+	live.AuthorizedKeys = map[string]string{}
+	fc := &fakeSSHServerClient{createOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+		"authorized_keys": sshServerKeysValue(t, map[string]string{}),
+	})}
+	resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.createIn.AuthorizedKeys == nil || len(fc.createIn.AuthorizedKeys) != 0 {
+		t.Errorf("empty plan map must reach the client as a non-nil empty map, got %+v", fc.createIn.AuthorizedKeys)
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.AuthorizedKeys.IsNull() || m.AuthorizedKeys.IsUnknown() || len(m.AuthorizedKeys.Elements()) != 0 {
+		t.Errorf("authorized_keys must project to a known empty map (MapValEmpty), got %v", m.AuthorizedKeys)
+	}
+}
+
+// TestWindowsSSHServerResource_ReadPreservesEmptyMap pins the Read half of
+// F16: a prior-state MapValEmpty must survive refresh (observed empty + prior
+// empty hint -> MapValEmpty), so the plan after a successful empty apply is
+// empty instead of a perpetual diff.
+func TestWindowsSSHServerResource_ReadPreservesEmptyMap(t *testing.T) {
+	live := okSSHServerState()
+	live.AuthorizedKeys = map[string]string{}
+	fc := &fakeSSHServerClient{readOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+
+	prior := sshServerState(t, map[string]tftypes.Value{
+		"authorized_keys": sshServerKeysValue(t, map[string]string{}),
+	})
+	req := resource.ReadRequest{State: prior}
+	resp := &resource.ReadResponse{State: sshServerState(t, nil)}
+	r.Read(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.AuthorizedKeys.IsNull() || m.AuthorizedKeys.IsUnknown() || len(m.AuthorizedKeys.Elements()) != 0 {
+		t.Errorf("prior empty map must be preserved across Read (MapValEmpty), got %v", m.AuthorizedKeys)
 	}
 }
 

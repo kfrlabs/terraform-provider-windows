@@ -7,8 +7,12 @@
 //
 // Failure model:
 //   - All sshd_config writes go through a temp file + `sshd -t`
-//     validation + rename; rollback on failure, and sshd is never
-//     restarted with an unvalidated config.
+//     validation + rename; the strict SYSTEM/Administrators-only ACL
+//     is restored on the installed file after the rename (the temp
+//     file inherits the ssh directory ACLs, F08) and trailing blank
+//     lines are trimmed so rewrites do not accumulate them; rollback
+//     on failure, and sshd is never restarted with an unvalidated
+//     config.
 //   - Host keys are generated with ssh-keygen -A when missing and their
 //     ACLs are repaired with icacls to SYSTEM/Administrators-only (a
 //     ContainerAdministrator-owned key is rejected by sshd as "permissions
@@ -16,6 +20,20 @@
 //   - Changing the port or the in-use auth method drops the provider's own
 //     SSH session: the apply completes server-side first, then the client
 //     reconnects with the new endpoint/credentials.
+//   - sshd is never restarted or stopped from inside the managed persistent
+//     session (that would kill the transport before the Emit-OK envelope
+//     is delivered): restarts and stops are delegated to a detached
+//     grandchild powershell.exe (Invoke-DetachedSshdRestart, 5 s delay)
+//     launched via CIM Win32_Process.Create so the grandchild is owned by
+//     the WMI service and survives SSH session/job teardown (a
+//     Start-Process child was killed during the 5 s sleep, F07); its
+//     payload is -EncodedCommand (Unicode base64). Callers record intent
+//     during the body and launch only immediately before Emit-OK, so the
+//     5 s delay starts at envelope flush, the result is delivered, and
+//     the call returns BEFORE sshd drops the transport (F02). The
+//     grandchild logs its outcome to the absolute path
+//     %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log
+//     (valid in both user and SYSTEM contexts; $env:TEMP is not).
 //
 // Security invariants:
 //   - User-supplied values (directives, keys, usernames) are interpolated
@@ -31,6 +49,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -179,8 +198,16 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	return st
 }
 
+// sshServerMarkerLineRe matches a content line shaped like the provider's
+// managed-block markers (F18). It is deliberately a superset of the exact
+// PowerShell -match grammar used by Read-ManagedKeys (leading whitespace,
+// case-insensitive) so marker-shaped content can never reach the wire and
+// hijack the read-back parse.
+var sshServerMarkerLineRe = regexp.MustCompile(`(?i)^\s*#\s+(BEGIN|END)\s+terraform\s+windows_ssh_server\s+user:\s*\S`)
+
 // validateSSHServerInput rejects out-of-range ports, unknown service
-// enums and unsafe usernames before any remote call.
+// enums, unsafe usernames and unsafe authorized_keys content before any
+// remote call.
 func validateSSHServerInput(input SSHServerInput) error {
 	if input.Port != nil && (*input.Port < 1 || *input.Port > 65535) {
 		return NewSSHServerError(SSHServerErrorInvalidConfig,
@@ -198,9 +225,47 @@ func validateSSHServerInput(input SSHServerInput) error {
 		return NewSSHServerError(SSHServerErrorInvalidConfig,
 			fmt.Sprintf("service_state must be running or stopped, got %q", input.ServiceState), nil, nil)
 	}
-	for u := range input.AuthorizedKeys {
+	for u, content := range input.AuthorizedKeys {
 		if err := validateSSHServerUsername(u); err != nil {
 			return err
+		}
+		if err := validateSSHServerKeyContent(u, content); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSSHServerKeyContent rejects authorized_keys content that cannot
+// round-trip faithfully. Every key-file write uses Set-Content -Encoding
+// ascii, which silently replaces non-ASCII characters with '?' (F17), so
+// only printable ASCII plus tab/CR/LF is allowed. A content line shaped
+// like a managed-block marker would hijack the Read-ManagedKeys parse on
+// read-back (F18), so marker-shaped lines are rejected too. Empty content
+// (the dropped-user injection) always passes. Errors name the user (and,
+// for markers, the truncated offending line) but never dump full content.
+func validateSSHServerKeyContent(u, content string) error {
+	if content == "" {
+		return nil
+	}
+	for _, r := range content {
+		if r == '\t' || r == '\r' || r == '\n' {
+			continue
+		}
+		if r < 0x20 || r > 0x7e {
+			return NewSSHServerError(SSHServerErrorInvalidConfig,
+				fmt.Sprintf("authorized_keys content for user %q must be ASCII (printable characters, tab or newline); found non-ASCII/control character %U", u, r), nil, nil)
+		}
+	}
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if sshServerMarkerLineRe.MatchString(line) {
+			shown := line
+			if len(shown) > 80 {
+				shown = shown[:80] + "..."
+			}
+			return NewSSHServerError(SSHServerErrorInvalidConfig,
+				fmt.Sprintf("authorized_keys content for user %q must not contain a terraform windows_ssh_server marker line: %q", u, shown), nil, nil)
 		}
 	}
 	return nil
@@ -429,6 +494,11 @@ function Repair-HostKeyAcls([string]$SSHDir) {
 }
 
 function Read-ManagedKeys([string]$SSHDir, [string]$AdminKeys) {
+  # Line joins use real newline characters ([char]10 for state strings,
+  # [Environment]::NewLine for CRLF files): an escaped backslash-n inside
+  # a PowerShell double-quoted string is literal text, NOT a newline, and
+  # would glue every line into one (F05/F06). The -split patterns below
+  # stay regexes, where those escapes ARE correct.
   $result = @{}
   if (Test-Path $AdminKeys) {
     $content = (Get-Content -Path $AdminKeys -Raw -ErrorAction SilentlyContinue)
@@ -437,14 +507,27 @@ function Read-ManagedKeys([string]$SSHDir, [string]$AdminKeys) {
     $buf = @()
     foreach ($ln in ($content -split "\r?\n")) {
       if ($ln -match '^# BEGIN terraform windows_ssh_server user:(.+)$') {
-        $cur = $Matches[1].Trim()
-        $buf = @()
+        # F18 defense-in-depth: a nested BEGIN while already capturing must
+        # not hijack the capture (overwrite $cur / reset $buf); keep the
+        # outer user and treat the line as ordinary content.
+        if ($null -eq $cur) {
+          $cur = $Matches[1].Trim()
+          $buf = @()
+        } elseif ($cur) {
+          $buf += $ln
+        }
         continue
       }
       if ($ln -match '^# END terraform windows_ssh_server user:(.+)$') {
-        if ($cur) { $result[$cur] = (($buf -join "\n").Trim()) }
-        $cur = $null
-        $buf = @()
+        # F18: only the END matching the captured user closes the block; a
+        # mismatched END is ordinary content while capturing.
+        if ($cur -and $Matches[1].Trim() -eq $cur) {
+          $result[$cur] = (($buf -join [char]10).Trim())
+          $cur = $null
+          $buf = @()
+        } elseif ($cur) {
+          $buf += $ln
+        }
         continue
       }
       if ($cur) { $buf += $ln }
@@ -469,19 +552,100 @@ function Read-ManagedKeys([string]$SSHDir, [string]$AdminKeys) {
       $buf = @()
       foreach ($ln in ($c -split "\r?\n")) {
         if ($ln -match '^# BEGIN terraform windows_ssh_server user:(.+)$') {
-          if ($Matches[1].Trim() -eq $name) { $inManaged = $true; $sawMarker = $true; $buf = @() }
+          # F18 defense-in-depth (mirror of the admin branch): a nested
+          # BEGIN while already capturing must not reset $buf; keep the
+          # outer capture and treat the line as ordinary content.
+          if ($inManaged) {
+            $buf += $ln
+          } elseif ($Matches[1].Trim() -eq $name) {
+            $inManaged = $true; $sawMarker = $true; $buf = @()
+          }
           continue
         }
         if ($ln -match '^# END terraform windows_ssh_server user:(.+)$') {
-          if ($Matches[1].Trim() -eq $name) { $inManaged = $false }
+          if ($Matches[1].Trim() -eq $name) {
+            $inManaged = $false
+          } elseif ($inManaged) {
+            $buf += $ln
+          }
           continue
         }
         if ($inManaged) { $buf += $ln }
       }
-      if ($sawMarker) { $result[$name] = (($buf -join "\n").Trim()) }
+      if ($sawMarker) { $result[$name] = (($buf -join [char]10).Trim()) }
     }
   }
   return $result
+}
+`
+
+// psSSHServerDetachedRestart defines Invoke-DetachedSshdRestart, used by
+// the apply and delete bodies to restart (or stop) sshd WITHOUT killing
+// the managed persistent session.
+//
+// Background (ADR-0010 2026-08-28 amendment): the provider reuses one
+// persistent powershell.exe per SSH connection, so an inline
+// Restart-Service/Stop-Service sshd -Force kills the very transport the
+// Emit-OK envelope must travel on: the client reports a transport error
+// even though the remote work succeeded (tainted state, F02). Instead the
+// restart/stop is delegated to a detached grandchild powershell.exe that
+// outlives both this session and the sshd restart.
+//
+// Launch mechanism (F07): the grandchild is spawned via CIM
+// Win32_Process.Create (Invoke-CimMethod), so it is owned by the WMI
+// service and is independent of the SSH session/job. The earlier
+// Start-Process spawn left the grandchild inside the session job: live
+// evidence showed it killed during its 5 s sleep when the session was
+// torn down (no outcome log line >=16 s after dispatch), silently losing
+// the restart. CIM creation also avoids stdout/stderr pipe inheritance
+// entirely (no redirects needed, so the R1 identical-redirect-target
+// constraint no longer applies), and the caller checks ReturnValue,
+// throwing on non-zero so a launch failure surfaces as Emit-Err via the
+// outer catch instead of failing silently.
+//   - The grandchild script is passed as -EncodedCommand (Unicode
+//     base64), never -Command: the embedded script contains double
+//     quotes and quoting of embedded quotes mangles -Command payloads
+//     (R1/R4). EncodedCommand stays the safest carrier regardless of
+//     the spawning API.
+//   - A 5 s delay inside the grandchild, starting when the helper is
+//     launched, lets Emit-OK flush and the call return BEFORE sshd drops
+//     the transport. Callers invoke the helper only immediately before
+//     Emit-OK (R2), so no remaining script work can burn the fuse.
+//
+// restarted=true is envelope-only: nothing in the Go layer consumes it,
+// and the same-script read-back already reflects the validated on-disk
+// config regardless of whether the detached restart later succeeds. The
+// grandchild appends one line per run to the ABSOLUTE log path
+// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log
+// (Join-Path $env:SystemRoot 'Temp\...') recording success or the failure
+// message; unhandled grandchild errors (escaping the inner try/catch)
+// go to the matching .err file. SystemRoot\Temp is valid in both user
+// and SYSTEM contexts, unlike $env:TEMP which is context-dependent.
+// That log is the only signal of a detached failure (LOW 2, tempered
+// per R6). Operators can inspect that log (or the System event log sshd
+// writes to) when the service does not converge on the next refresh.
+//
+// It lives in its own const (composed only into the apply/delete scripts,
+// never read) so the read path carries no service-control code at all.
+const psSSHServerDetachedRestart = `
+function Invoke-DetachedSshdRestart([switch]$Stop) {
+  if ($Stop) { $action = 'Stop-Service -Name sshd -Force' } else { $action = 'Restart-Service -Name sshd -Force' }
+  # Absolute outcome paths (F07): Join-Path $env:SystemRoot 'Temp\...'
+  # (C:\Windows\Temp) is valid in both user and SYSTEM contexts, unlike
+  # the context-dependent $env:TEMP. The grandchild appends one line per
+  # run to the log; errors escaping the inner try/catch (e.g. the log
+  # write itself failing) land in the matching .err file.
+  $logPath = Join-Path $env:SystemRoot 'Temp\terraform-windows_ssh_server-sshd-restart.log'
+  $errPath = Join-Path $env:SystemRoot 'Temp\terraform-windows_ssh_server-sshd-restart.err'
+  $cmd = 'try { try { Start-Sleep -Seconds 5; ' + $action + ' -ErrorAction Stop; Add-Content -Path "' + $logPath + '" -Value ((Get-Date -Format o) + " sshd detached action succeeded") } catch { Add-Content -Path "' + $logPath + '" -Value ((Get-Date -Format o) + " sshd detached action FAILED: " + $_.Exception.Message) } } catch { Add-Content -Path "' + $errPath + '" -Value ((Get-Date -Format o) + " sshd detached action unhandled error: " + $_.Exception.Message) }'
+  # Launch mechanics (F07): CIM Win32_Process.Create (WMI-service-owned,
+  # independent of the SSH session/job, no inherited pipes to hold open)
+  # with an -EncodedCommand (Unicode base64) payload. A non-zero
+  # ReturnValue throws into the caller's outer catch (loud failure).
+  $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cmd))
+  $cmdLine = 'powershell.exe -NoProfile -NonInteractive -EncodedCommand ' + $enc
+  $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine } -ErrorAction Stop
+  if ($created.ReturnValue -ne 0) { throw ('Win32_Process.Create failed to launch the detached sshd action (ReturnValue ' + $created.ReturnValue + ')') }
 }
 `
 
@@ -591,7 +755,22 @@ const psSSHServerApplyBody = `
       }
       $newLines = @($kept + $managed)
       if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $parsed.Tail) }
-      $newContent = ($newLines -join "\r\n")
+      # Drop trailing blank lines (F08): Get-SSHGlobals splits the raw
+      # file on CRLF, so every trailing CRLF leaves an empty element at
+      # the end of the assembled list; preserved verbatim, and with
+      # Set-Content adding its own final CRLF, blanks accumulated on
+      # every rewrite (live: 10 -> 11 -> 12 lines). Interior blanks are
+      # preserved — only the tail is trimmed, before the join, so the
+      # split-back invariant below compares against the trimmed count.
+      while ($newLines.Count -gt 0 -and $newLines[$newLines.Count - 1] -eq '') { $newLines = @($newLines | Select-Object -First ($newLines.Count - 1)) }
+      # Real CRLF separator (F05): a literal escaped separator in a
+      # PowerShell double-quoted string is text, not a newline, and
+      # would glue the whole config into one physical line.
+      $newContent = ($newLines -join [Environment]::NewLine)
+      # Defence-in-depth (F05): the joined text must split back (regex
+      # split is safe) into exactly the lines we joined, or a separator
+      # regression would silently install a glued one-line config.
+      if ((@($newContent -split "\r?\n")).Count -ne $newLines.Count) { throw 'sshd_config validation failed: joined content does not split back to the expected line count' }
       $tmp = Join-Path $SSHDir ('sshd_config.terraform.' + [System.Guid]::NewGuid().ToString('N'))
       try {
         Set-Content -Path $tmp -Value $newContent -Encoding ascii -Force -ErrorAction Stop
@@ -606,6 +785,22 @@ const psSSHServerApplyBody = `
         Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
         throw
       }
+      # ACL repair (F08): Move-Item on the same volume preserves the
+      # temp file's security descriptor, inherited from the ssh
+      # directory (SYSTEM/Administrators (I)(F) plus Authenticated
+      # Users (I)(RX)), replacing the strict baseline descriptor.
+      # Restore SYSTEM/Administrators-only, non-inherited, on EVERY
+      # install: this block runs only on the configChanged write path,
+      # and installation happens only here. Loud on failure, mirroring
+      # the admin-key /setowner repairs — capture the icacls output
+      # and throw embedding it single-lined, so the outer catch's
+      # Emit-Err surfaces it (a denied repair classifies
+      # permission_denied via the existing classifier patterns; no new
+      # pattern). No /setowner: Move-Item preserves the owner
+      # (BUILTIN\Administrators, baseline-matching live), unlike the
+      # Set-Content-rewritten key files whose owner flips.
+      $cfgAclOut = & icacls.exe $CfgPath /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1
+      if ($LASTEXITCODE -ne 0) { throw ('icacls ACL repair failed for sshd_config (exit ' + $LASTEXITCODE + '): ' + (($cfgAclOut | Out-String).Trim() -replace '\s+', ' ')) }
       & $Sshd -t 2>&1 | Out-Null
       if ($LASTEXITCODE -ne 0) {
         Emit-Err 'invalid_config' ('sshd -t rejects the live sshd_config after write (exit ' + $LASTEXITCODE + ').') @{}
@@ -641,13 +836,14 @@ const psSSHServerApplyBody = `
           # Files without a managed block are unmanaged: an empty desired
           # value must leave them alone, never delete them.
           $unmanaged = @()
+          $sawManaged = $false
           if (Test-Path $f) {
             $prev = (Get-Content -Path $f -Raw -ErrorAction SilentlyContinue)
             if ($null -eq $prev) { $prev = '' }
             $inM = $false
             foreach ($ln in ($prev -split "\r?\n")) {
               if ($ln -match '^# BEGIN terraform windows_ssh_server user:(.+)$') {
-                if ($Matches[1].Trim() -eq $uname) { $inM = $true; continue }
+                if ($Matches[1].Trim() -eq $uname) { $inM = $true; $sawManaged = $true; continue }
                 $unmanaged += $ln; continue
               }
               if ($ln -match '^# END terraform windows_ssh_server user:(.+)$') {
@@ -657,8 +853,19 @@ const psSSHServerApplyBody = `
               if (-not $inM) { $unmanaged += $ln }
             }
           }
-          if ($content -eq '') {
-            $final = (($unmanaged -join "\r\n").Trim())
+          # Drop trailing blank lines (F15, mirror of the F08 config
+          # trim): the split above leaves an empty element for the
+          # file-final CRLF, which would otherwise sit immediately
+          # before the appended BEGIN marker and accumulate one blank
+          # per rewrite. Interior blanks are preserved — only the
+          # tail is trimmed, before the block append below.
+          while ($unmanaged.Count -gt 0 -and $unmanaged[$unmanaged.Count - 1] -eq '') { $unmanaged = @($unmanaged | Select-Object -First ($unmanaged.Count - 1)) }
+          if ($content -eq '' -and -not $sawManaged) {
+            # Empty desired value + no managed block for this user: the
+            # file is unmanaged (or absent) — leave it byte-identical
+            # (F01). Never rewrite, never delete.
+          } elseif ($content -eq '') {
+            $final = (($unmanaged -join [Environment]::NewLine).Trim())
             if ($final -eq '') {
               if (Test-Path $f) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }
             } else {
@@ -667,8 +874,8 @@ const psSSHServerApplyBody = `
             }
           } else {
             $out = @($unmanaged)
-            $out += @('# BEGIN terraform windows_ssh_server user:' + $uname, $content, '# END terraform windows_ssh_server user:' + $uname)
-            $final = (($out -join "\r\n").Trim())
+            $out += @(('# BEGIN terraform windows_ssh_server user:' + $uname), $content, ('# END terraform windows_ssh_server user:' + $uname))
+            $final = (($out -join [Environment]::NewLine).Trim())
             if (-not (Test-Path $sshDir)) { New-Item -Path $sshDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
             Set-Content -Path $f -Value $final -Encoding ascii -NoNewline:$false -Force -ErrorAction Stop
             Set-StrictKeyAcl $f @($uname, $short)
@@ -680,6 +887,13 @@ const psSSHServerApplyBody = `
         $existing = (Get-Content -Path $AdminKeys -Raw -ErrorAction SilentlyContinue)
         if ($null -eq $existing) { $existing = '' }
       }
+      # Marker gate (F01): without a managed BEGIN block there is nothing
+      # Terraform manages in this file — an unmanaged-only file must be
+      # left byte-identical below (no rewrite, no delete). The gate is
+      # anchored (?m)^ to line start, matching the per-line strip logic:
+      # a key comment merely containing the marker text mid-line must NOT
+      # count as managed.
+      $adminSawManaged = ($existing -match '(?m)^# BEGIN terraform windows_ssh_server user:')
       $keptLines = @()
       $skip = $false
       $managedUsers = @($DesiredKeys.Keys)
@@ -695,21 +909,62 @@ const psSSHServerApplyBody = `
         }
         if (-not $skip) { $keptLines += $ln }
       }
+      # Drop trailing blank lines (F15, mirror of the F08 config
+      # trim): the split above leaves an empty element for the
+      # file-final CRLF, which would otherwise sit immediately
+      # before the appended BEGIN marker and accumulate one blank
+      # per rewrite. Interior blanks are preserved — only the tail
+      # is trimmed, before the block append and join, so the
+      # split-back invariant below counts the trimmed list.
+      while ($keptLines.Count -gt 0 -and $keptLines[$keptLines.Count - 1] -eq '') { $keptLines = @($keptLines | Select-Object -First ($keptLines.Count - 1)) }
       $out = @($keptLines)
       foreach ($uname in $adminUsers) {
         $content = [string]$adminBlocks[$uname]
         if ($content -eq '') { continue }
-        $out += @('# BEGIN terraform windows_ssh_server user:' + $uname, $content, '# END terraform windows_ssh_server user:' + $uname)
+        $out += @(('# BEGIN terraform windows_ssh_server user:' + $uname), $content, ('# END terraform windows_ssh_server user:' + $uname))
       }
-      $final = (($out -join "\r\n").Trim())
+      # Real CRLF separator + defence-in-depth (F06): a literal escaped
+      # separator would glue every key onto one line, swallowing all but
+      # the first. Assert (before Trim, and counting any newlines inside
+      # multi-line key content element-wise) that the joined text splits
+      # back (regex split is safe) into exactly the expected lines, or
+      # refuse to rewrite the admin login file at all.
+      $joined = ($out -join [Environment]::NewLine)
+      $expectedLines = 0
+      foreach ($el in $out) { $expectedLines += @(([string]$el) -split "\r?\n").Count }
+      if ($out.Count -gt 0 -and ((@($joined -split "\r?\n")).Count -ne $expectedLines)) { throw 'administrators_authorized_keys validation failed: joined content does not split back to the expected line count' }
+      $final = ($joined.Trim())
       $hadFile = Test-Path $AdminKeys
       if ($final -eq '') {
-        if ($hadFile -and ($keptLines -join '').Trim() -eq '') { Remove-Item -Path $AdminKeys -Force -ErrorAction SilentlyContinue }
-        elseif ($hadFile) { Set-Content -Path $AdminKeys -Value $final -Encoding ascii -Force -ErrorAction Stop }
+        if ($adminSawManaged -and ($keptLines -join '').Trim() -eq '') {
+          # Only managed blocks (and blanks) remain: safe to remove.
+          Remove-Item -Path $AdminKeys -Force -ErrorAction SilentlyContinue
+        } elseif ($hadFile -and $adminSawManaged) {
+          # Unmanaged residue remains: keep the file (managed-empty) and
+          # ALWAYS repair the ACL — a Set-Content rewrite without
+          # Set-StrictKeyAcl flips ownership to the SSH user, which sshd
+          # rejects under StrictModes=yes (F01 admin key-auth lockout).
+          # Owner repair (shared admin file only, F06): also restore
+          # ownership to SYSTEM (host-key repair form) so a Set-Content
+          # owner flip cannot persist; loud on failure. Per-user files
+          # keep user ownership and get no /setowner.
+          Set-Content -Path $AdminKeys -Value $final -Encoding ascii -Force -ErrorAction Stop
+          Set-StrictKeyAcl $AdminKeys @()
+          $ownerOut = & icacls.exe $AdminKeys /setowner 'SYSTEM' 2>&1
+          if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for administrators_authorized_keys (exit ' + $LASTEXITCODE + '): ' + (($ownerOut | Out-String).Trim() -replace '\s+', ' ')) }
+        }
+        # else: unmanaged-only (or empty/absent) file with nothing managed
+        # to clear — leave it byte-identical: never rewrite, never delete.
       } else {
         if (-not (Test-Path $AdminKeys)) { New-Item -Path $AdminKeys -ItemType File -Force -ErrorAction Stop | Out-Null }
+        # Owner repair (shared admin file only, F06): after the ACL
+        # repair, restore ownership to SYSTEM (host-key repair form) so
+        # a Set-Content/New-Item owner flip cannot persist under
+        # StrictModes=yes; loud on failure. Per-user files unchanged.
         Set-Content -Path $AdminKeys -Value $final -Encoding ascii -Force -ErrorAction Stop
         Set-StrictKeyAcl $AdminKeys @()
+        $ownerOut = & icacls.exe $AdminKeys /setowner 'SYSTEM' 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for administrators_authorized_keys (exit ' + $LASTEXITCODE + '): ' + (($ownerOut | Out-String).Trim() -replace '\s+', ' ')) }
       }
     }
 
@@ -731,14 +986,33 @@ const psSSHServerApplyBody = `
     if ($null -ne $DesiredStartup) {
       Set-Service -Name sshd -StartupType $DesiredStartup -ErrorAction Stop
     }
+    $pendingStop = $false
+    $pendingRestart = $false
+    $stopScheduled = $false
     if ($null -ne $DesiredState) {
       if ($DesiredState -eq 'running') { Start-Service -Name sshd -ErrorAction Stop }
-      else { Stop-Service -Name sshd -Force -ErrorAction Stop }
+      else {
+        # Record intent only (R2): the detached launch happens after the
+        # read-back below, immediately before Emit-OK, so the 5 s fuse
+        # starts at envelope flush and cannot be burned by the remaining
+        # work. An inline Stop-Service would kill this managed session
+        # before Emit-OK (same transport-kill as restart, F02). The stop
+        # lands ~5 s after that launch; the state re-read below still
+        # observes 'running', which converges on the next refresh.
+        # Eventual consistency (LOW 3): service_state=stopped shows a ~5 s
+        # spurious diff (state says running until the detached stop lands).
+        # Never Stop-Service inline here — always via the detached helper.
+        $pendingStop = $true
+        $stopScheduled = $true
+      }
     }
-    if ($configChanged) {
+    if ($configChanged -and -not $stopScheduled) {
       $nowStatus = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status.ToString()
       if ($nowStatus -eq 'Running' -and $DesiredState -ne 'stopped') {
-        Restart-Service -Name sshd -Force -ErrorAction Stop
+        # Record intent only (R2): launched after the read-back below,
+        # immediately before Emit-OK, so Emit-OK is delivered before sshd
+        # drops the transport (F02). Never Restart-Service inline here.
+        $pendingRestart = $true
         $restarted = $true
       }
     }
@@ -749,6 +1023,15 @@ const psSSHServerApplyBody = `
     $fw = Get-FirewallPresent $FwName $eff2.Port
     $keys = Read-ManagedKeys $SSHDir $AdminKeys
     $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
+    # Dispatch the detached stop/restart only now (R2): launching here,
+    # immediately before Emit-OK, starts the 5 s delay at envelope flush.
+    # Stop wins over restart: pendingRestart is only set when no stop is
+    # scheduled, and -Stop is bound to pendingStop. A launch failure
+    # throws (-ErrorAction Stop in the helper) into the outer catch and
+    # surfaces as Emit-Err instead of failing silently (R1).
+    if ($pendingStop -or $pendingRestart) {
+      Invoke-DetachedSshdRestart -Stop:$pendingStop
+    }
     Emit-OK @{
       found = $true
       port = $eff2.Port
@@ -780,6 +1063,7 @@ const psSSHServerDeleteBody = `
     $SSHDir = Split-Path $CfgPath
     $AdminKeys = Join-Path $SSHDir 'administrators_authorized_keys'
     $FwName = 'Terraform windows_ssh_server sshd'
+    $pendingRestart = $false
     $Sshd = Get-SshdExePath
     if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host.' @{}; return }
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
@@ -805,7 +1089,19 @@ const psSSHServerDeleteBody = `
         }
         $newLines = @($kept + $managed)
         if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $parsed.Tail) }
-        $newContent = ($newLines -join "\r\n")
+        # Drop trailing blank lines (F08, delete twin of the apply
+        # site): trailing CRLFs leave empty elements at the end of the
+        # assembled list and blanks accumulated per rewrite (live:
+        # 10 -> 11 -> 12 lines). Interior blanks are preserved — only
+        # the tail is trimmed, before the join, so the split-back
+        # invariant below compares against the trimmed count.
+        while ($newLines.Count -gt 0 -and $newLines[$newLines.Count - 1] -eq '') { $newLines = @($newLines | Select-Object -First ($newLines.Count - 1)) }
+        # Real CRLF separator + defence-in-depth (F05, delete twin of
+        # the apply site): the joined text must split back (regex split
+        # is safe) into exactly the joined lines, or abort instead of
+        # installing a glued one-line config.
+        $newContent = ($newLines -join [Environment]::NewLine)
+        if ((@($newContent -split "\r?\n")).Count -ne $newLines.Count) { throw 'sshd_config validation failed: joined content does not split back to the expected line count' }
         $tmp = Join-Path $SSHDir ('sshd_config.terraform.' + [System.Guid]::NewGuid().ToString('N'))
         try {
           Set-Content -Path $tmp -Value $newContent -Encoding ascii -Force -ErrorAction Stop
@@ -820,27 +1116,79 @@ const psSSHServerDeleteBody = `
           Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
           throw
         }
+        # ACL repair (F08, delete twin of the apply site): Move-Item
+        # preserves the temp file's directory-inherited descriptor
+        # (incl. Authenticated Users (I)(RX)); restore
+        # SYSTEM/Administrators-only, non-inherited, on EVERY install
+        # (this block runs only on the config-change write path, and
+        # installation happens only here). Loud on failure, mirroring
+        # the admin-key /setowner repairs: capture the icacls output
+        # and throw embedding it single-lined, so the outer catch's
+        # Emit-Err surfaces it (a denied repair classifies
+        # permission_denied via the existing classifier patterns). No
+        # /setowner: the owner (BUILTIN\Administrators) is preserved
+        # by Move-Item, unlike the Set-Content-rewritten key files.
+        $cfgAclOut = & icacls.exe $CfgPath /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ('icacls ACL repair failed for sshd_config (exit ' + $LASTEXITCODE + '): ' + (($cfgAclOut | Out-String).Trim() -replace '\s+', ' ')) }
         if ((Get-Service -Name sshd -ErrorAction SilentlyContinue).Status.ToString() -eq 'Running') {
-          Restart-Service -Name sshd -Force -ErrorAction Stop
+          # Record intent only (R2): the detached launch happens after
+          # the admin-key strip and firewall removal below, immediately
+          # before Emit-OK, so the 5 s fuse cannot be burned by that
+          # remaining work. Emit-OK must be delivered before sshd drops
+          # the transport (F02). Never Restart-Service inline.
+          $pendingRestart = $true
         }
       }
     }
 
+    # Strip ONLY terraform-managed BEGIN/END blocks; unmanaged lines are
+    # preserved verbatim. A file without any managed marker is unmanaged
+    # (e.g. lab keys Delete never managed): leave it byte-identical — no
+    # rewrite (which would flip ownership/ACLs) and no delete (F01).
+    # The gate is anchored (?m)^ to line start, matching the per-line
+    # strip logic: marker text appearing mid-line is NOT managed.
     if (Test-Path $AdminKeys) {
       $existing = (Get-Content -Path $AdminKeys -Raw -ErrorAction SilentlyContinue)
       if ($null -eq $existing) { $existing = '' }
-      $keptLines = @()
-      $skip = $false
-      foreach ($ln in ($existing -split "\r?\n")) {
-        if ($ln -match '^# BEGIN terraform windows_ssh_server user:.+$') { $skip = $true; continue }
-        if ($ln -match '^# END terraform windows_ssh_server user:.+$') { $skip = $false; continue }
-        if (-not $skip) { $keptLines += $ln }
-      }
-      $final = (($keptLines -join "\r\n").Trim())
-      if ($final -eq '') {
-        if (($keptLines -join '').Trim() -eq '') { Remove-Item -Path $AdminKeys -Force -ErrorAction SilentlyContinue }
-      } else {
-        Set-Content -Path $AdminKeys -Value $final -Encoding ascii -Force -ErrorAction Stop
+      $adminSawManaged = ($existing -match '(?m)^# BEGIN terraform windows_ssh_server user:')
+      if ($adminSawManaged) {
+        $keptLines = @()
+        $skip = $false
+        foreach ($ln in ($existing -split "\r?\n")) {
+          if ($ln -match '^# BEGIN terraform windows_ssh_server user:.+$') { $skip = $true; continue }
+          if ($ln -match '^# END terraform windows_ssh_server user:.+$') { $skip = $false; continue }
+          if (-not $skip) { $keptLines += $ln }
+        }
+        # Drop trailing blank lines (F15, delete-strip mirror of the
+        # F08/F15 apply trims): removes the split-artifact tail before
+        # the join/invariant below. Residue/remove decisions are
+        # unchanged — $residue below keeps only lines with Trim() -ne
+        # '', so trailing '' elements never counted there, and the
+        # $final Trim() makes the joined text identical either way.
+        while ($keptLines.Count -gt 0 -and $keptLines[$keptLines.Count - 1] -eq '') { $keptLines = @($keptLines | Select-Object -First ($keptLines.Count - 1)) }
+        # Real CRLF separator + defence-in-depth (F06, delete twin of
+        # the apply site): the joined text must split back (regex split
+        # is safe) into exactly the kept lines, or abort before
+        # rewriting the admin login file glued into one line.
+        $joined = ($keptLines -join [Environment]::NewLine)
+        if ($keptLines.Count -gt 0 -and ((@($joined -split "\r?\n")).Count -ne $keptLines.Count)) { throw 'administrators_authorized_keys validation failed: joined content does not split back to the expected line count' }
+        $final = ($joined.Trim())
+        $residue = @($keptLines | Where-Object { $_.Trim() -ne '' })
+        if ($residue.Count -eq 0) {
+          # Nothing but managed blocks (and blanks): safe to remove.
+          Remove-Item -Path $AdminKeys -Force -ErrorAction SilentlyContinue
+        } else {
+          # Unmanaged entries remain: keep the file (managed-empty) and
+          # ALWAYS repair the ACL — Set-Content flips ownership to the SSH
+          # user, which sshd rejects under StrictModes=yes (F01).
+          # Owner repair (shared admin file only, F06): also restore
+          # ownership to SYSTEM (host-key repair form) so a Set-Content
+          # owner flip cannot persist; loud on failure.
+          Set-Content -Path $AdminKeys -Value $final -Encoding ascii -Force -ErrorAction Stop
+          Set-StrictKeyAcl $AdminKeys @()
+          $ownerOut = & icacls.exe $AdminKeys /setowner 'SYSTEM' 2>&1
+          if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for administrators_authorized_keys (exit ' + $LASTEXITCODE + '): ' + (($ownerOut | Out-String).Trim() -replace '\s+', ' ')) }
+        }
       }
     }
 
@@ -849,6 +1197,14 @@ const psSSHServerDeleteBody = `
 
     $cur = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if ($cur -and $cur.Status -ne 'Running') { Start-Service -Name sshd -ErrorAction Stop }
+
+    # Dispatch the detached restart only now (R2): launching here,
+    # immediately before Emit-OK, starts the 5 s delay at envelope flush.
+    # A launch failure throws (-ErrorAction Stop in the helper) into the
+    # outer catch and surfaces as Emit-Err instead of failing silently.
+    if ($pendingRestart) {
+      Invoke-DetachedSshdRestart
+    }
 
     Emit-OK @{ deleted = $true }
   } catch {
@@ -902,7 +1258,7 @@ func buildApplyScript(input SSHServerInput) string {
 		"@@FW@@", fw,
 		"@@KEYS@@", keys,
 	)
-	return repl.Replace(psSSHServerHeader + psSSHServerApplyBody)
+	return repl.Replace(psSSHServerHeader + psSSHServerDetachedRestart + psSSHServerApplyBody)
 }
 
 // parseState unmarshals envelope data into an SSHServerState.
@@ -921,6 +1277,17 @@ func parseSSHServerState(resp *sshServerPSResponse) (*SSHServerState, error) {
 // rule, sets the service startup type and starts sshd. Restart happens only
 // when the effective config changed. Nil input fields leave the host value
 // untouched.
+//
+// The restart is detached (queued ~5 s out via Invoke-DetachedSshdRestart,
+// launched immediately before Emit-OK) so the result envelope is delivered
+// before sshd drops the transport. restarted=true is envelope-only — the
+// Go layer does not consume it and the read-back already reflects the
+// on-disk config — so the detached grandchild's outcome line in
+// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
+// if the detached restart later fails.
+// Requesting service_state=stopped is eventually consistent: the returned
+// state still says running until the detached stop lands (~5 s) and
+// converges on the next refresh.
 //
 // Godoc: SSHServerClient.Create implementation.
 func (s *SSHServerClientImpl) Create(ctx context.Context, input SSHServerInput) (*SSHServerState, error) {
@@ -961,9 +1328,19 @@ func (s *SSHServerClientImpl) Read(ctx context.Context) (*SSHServerState, error)
 
 // Update applies sshd configuration changes in place. The config is
 // validated with `sshd -t` before any restart, and sshd restarts only when
-// the effective config changed. Port/auth changes may drop the provider's
-// own SSH session: the apply completes server-side first, then the client
-// reconnects with the new endpoint/credentials.
+// the effective config changed. The restart is detached (queued ~5 s out
+// via Invoke-DetachedSshdRestart, launched immediately before Emit-OK) so
+// the result envelope is delivered before sshd drops the transport.
+// restarted=true is envelope-only (not consumed by the Go layer; the
+// read-back already reflects the on-disk config), so the detached
+// grandchild's outcome line in
+// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
+// if the detached restart later fails. Port/auth changes may drop the
+// provider's own SSH session:
+// the apply completes server-side first, then the client reconnects with the
+// new endpoint/credentials. Requesting service_state=stopped is eventually
+// consistent: the returned state still says running until the detached stop
+// lands (~5 s) and converges on the next refresh; never stop sshd inline.
 //
 // Godoc: SSHServerClient.Update implementation.
 func (s *SSHServerClientImpl) Update(ctx context.Context, input SSHServerInput) (*SSHServerState, error) {
@@ -981,16 +1358,24 @@ func (s *SSHServerClientImpl) Update(ctx context.Context, input SSHServerInput) 
 	return st, nil
 }
 
-// Delete is the singleton teardown: it never uninstalls OpenSSH. It removes
-// terraform-managed blocks from administrators_authorized_keys (per-user
-// files for managed users are cleared by the provider via Update before
-// calling Delete), removes the managed firewall rule, restores Port 22 +
-// pubkey defaults (validated, restart only on change), and leaves sshd
-// running.
+// Delete is the singleton teardown: it never uninstalls OpenSSH. It strips
+// only terraform-managed BEGIN/END blocks from
+// administrators_authorized_keys (per-user files for managed users are
+// cleared by the provider via Update before calling Delete), removes the
+// managed firewall rule, restores Port 22 + pubkey defaults (validated,
+// restart only on change, detached so the result is delivered first), and
+// leaves sshd running. A key file without any managed marker is unmanaged
+// and is left byte-identical (never rewritten, never deleted, ACLs
+// untouched); every admin-file rewrite is followed by a SYSTEM +
+// Administrators ACL repair so StrictModes=yes keeps accepting admin keys.
+// The post-restore restart is detached, launched immediately before
+// Emit-OK, and envelope-only like Update's; its outcome line in
+// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
+// if the detached restart later fails.
 //
 // Godoc: SSHServerClient.Delete implementation.
 func (s *SSHServerClientImpl) Delete(ctx context.Context) error {
-	if _, err := s.runScript(ctx, "delete", psSSHServerHeader+psSSHServerDeleteBody); err != nil {
+	if _, err := s.runScript(ctx, "delete", psSSHServerHeader+psSSHServerDetachedRestart+psSSHServerDeleteBody); err != nil {
 		return fmt.Errorf("ssh_server delete: %w", err)
 	}
 	return nil
