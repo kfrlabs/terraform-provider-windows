@@ -1,7 +1,9 @@
 // Package winclient: Windows capability (Feature on Demand) CRUD over SSH.
 //
 // This file provides CapabilityClient, the concrete client used by the
-// windows_capability Terraform resource and its twin data source. Operations
+// windows_capability Terraform resource and its twin data source (the twin
+// data source lands in Phase 5.5 of this delivery, in the same PR, and
+// reuses this client's Read contract as-is). Operations
 // execute PowerShell scripts wrapped in a JSON envelope (Emit-OK/Emit-Err)
 // so stdout is machine-parseable regardless of Windows locale, backed by the
 // DISM cmdlets Get/Add/Remove-WindowsCapability.
@@ -33,17 +35,24 @@ import (
 //   - Read returns (nil, nil) only when the host catalog enumerates no
 //     object for the name (CapabilityErrorNotFound); every catalog-known
 //     capability is returned whatever its State (including NotPresent and
-//     the pending states), so the twin data source can gate on
-//     InstallState. The resource Read handler removes the resource when
-//     Read returns (nil, nil) or InstallState is NotPresent.
+//     the pending states), so the twin data source (Phase 5.5 of this
+//     delivery, same PR) can gate on InstallState. The resource Read
+//     handler removes the resource when Read returns (nil, nil) or
+//     InstallState is NotPresent.
 //   - Create/Update are idempotent installs: an already Installed
-//     capability skips Add-WindowsCapability entirely.
+//     capability skips Add-WindowsCapability entirely. A post-install
+//     InstallPending/UninstallPending is a retryable transitional_state
+//     error, never a silent success; a post-install Staged is accepted
+//     only when a restart is pending (see the apply script).
 //   - Delete is idempotent: a NotPresent or unenumerated capability is a
-//     silent no-op success. It returns the observed state (when non-nil)
-//     as the restart side-channel: after a remove that reports
-//     RestartNeeded or leaves a pending-reboot flag, RestartPending is
-//     true so the provider can emit its reboot-required warning even
-//     though the resource leaves state.
+//     silent no-op success. Removal is verified: a post-remove Installed
+//     state is a remove_failed error (in the PowerShell script, in this
+//     client's Delete, and guarded again in the provider handler), never
+//     a silent success that orphans the capability. Delete returns the
+//     observed state (when non-nil) as the restart side-channel: after a
+//     remove that reports RestartNeeded or leaves a pending-reboot flag,
+//     RestartPending is true so the provider can emit its reboot-required
+//     warning even though the resource leaves state.
 type CapabilityClient interface {
 	// Create installs the capability if not already present and returns
 	// the post-install observed state.
@@ -53,7 +62,7 @@ type CapabilityClient interface {
 	//
 	// Returns (nil, nil) when the host enumerates no object for the name
 	// (drift signal for the resource; a hard not_found error for the twin
-	// data source).
+	// data source landing in Phase 5.5 of this delivery, same PR).
 	Read(ctx context.Context, name string) (*CapabilityState, error)
 
 	// Update converges the capability in place (name is ForceNew, so only
@@ -61,8 +70,9 @@ type CapabilityClient interface {
 	// state.
 	Update(ctx context.Context, input CapabilityInput) (*CapabilityState, error)
 
-	// Delete removes the capability if present. Idempotent: a missing
-	// capability is a silent no-op success.
+	// Delete removes the capability if present and verifies the removal.
+	// Idempotent: a missing capability is a silent no-op success; a
+	// post-remove Installed state is a remove_failed error.
 	Delete(ctx context.Context, name string) (*CapabilityState, error)
 }
 
@@ -312,7 +322,14 @@ func (c *CapabilityClientImpl) Read(ctx context.Context, name string) (*Capabili
 // State, skips Add when already Installed, refuses to race a transitional
 // CBS operation, guards limit_access/source before Add, and treats an
 // Online=$false result or a NotPresent post-check as an install/download
-// failure (DISM can fail silently). Never passes -Restart: the cmdlets
+// failure (DISM can fail silently). A post-check InstallPending (like
+// UninstallPending) is a retryable transitional_state error: accepting it
+// would persist installed=false/InstallPending with an empty next plan
+// that never converges. A post-check Staged is accepted only when a
+// restart is pending (RestartNeeded or the pending-reboot probe), so the
+// provider persists it paired with the reboot-required warning; a Staged
+// result with no restart requirement means the install did not converge
+// and is an install_failed error. Never passes -Restart: the cmdlets
 // have no such parameter, and the provider never reboots automatically.
 const psCapabilityApplyBody = `
 function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAccess) {
@@ -396,14 +413,31 @@ function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAcce
       Emit-Err $k ("Add-WindowsCapability did not install '" + $Name + "' (post-check State=NotPresent). " + $hint + " See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
       return
     }
-    if ($postState -eq 'UninstallPending') {
-      Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state 'UninstallPending' after Add-WindowsCapability (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+    if ($postState -eq 'InstallPending' -or $postState -eq 'UninstallPending') {
+      # Transitional post-check states are a retryable error, exactly like
+      # the pre-check refusal above: persisting InstallPending with
+      # installed=false would succeed silently and leave an empty next
+      # plan that never converges, because nothing would re-run the Add.
+      Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $postState + "' after Add-WindowsCapability (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
       return
     }
-    # Installed, InstallPending and Staged are accepted: the first two
-    # transitional spellings mean CBS is still settling and surface as
-    # install_state with installed=false. Any other unexpected spelling is
-    # passed through for the provider layer to report.
+    if ($postState -eq 'Staged') {
+      # Deliberate Staged handling: DISM can leave the payload staged
+      # awaiting a reboot to finish the install. Accept Staged only when
+      # a restart requirement is already pending (RestartNeeded from the
+      # Add result or the pending-reboot probe), so the accepted state is
+      # persisted with restart_pending=true and the provider emits its
+      # reboot-required warning instead of succeeding silently. Without a
+      # pending restart, Staged means the install did not converge:
+      # fail retryably as install_failed rather than persisting a
+      # non-installed state that the next (empty) plan would never fix.
+      if (-not $restartNeeded -and -not (Test-CapabilityRebootPending)) {
+        Emit-Err 'install_failed' ("Add-WindowsCapability left '" + $Name + "' in State=Staged without reporting a restart requirement: the capability did not finish installing. Retry the apply; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+        return
+      }
+    }
+    # Installed is accepted. Any other unexpected spelling is passed
+    # through for the provider layer to report.
   }
   $pending = (Test-CapabilityRebootPending) -or $restartNeeded
   Emit-OK ([ordered]@{
@@ -458,14 +492,35 @@ func (c *CapabilityClientImpl) apply(ctx context.Context, input CapabilityInput,
 		return nil, NewCapabilityError(CapabilityErrorUnknown,
 			"capability apply returned no capability object", nil, map[string]string{"name": input.Name})
 	}
+	// Defense in depth mirroring the host-side post-check: a transitional
+	// post-install state must fail retryably instead of persisting
+	// installed=false with an empty next plan, and a Staged result is
+	// accepted only when a restart is pending (the provider then pairs it
+	// with the reboot-required warning), never as a silent success.
+	switch st.InstallState {
+	case CapabilityInstallStateInstallPending, CapabilityInstallStateUninstallPending:
+		return nil, fmt.Errorf("capability %s: %w", op, NewCapabilityError(CapabilityErrorTransitionalState,
+			fmt.Sprintf("capability %q is in transitional state %q after install (CBS servicing is busy); wait for the operation to settle or reboot the host out-of-band, then retry.", input.Name, st.InstallState),
+			nil, map[string]string{"name": input.Name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+	case CapabilityInstallStateStaged:
+		if !st.RestartPending {
+			return nil, fmt.Errorf("capability %s: %w", op, NewCapabilityError(CapabilityErrorInstallFailed,
+				fmt.Sprintf("capability %q is in state Staged after install without a pending restart requirement: the capability did not finish installing; retry the apply and see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log.", input.Name),
+				nil, map[string]string{"name": input.Name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		}
+	}
 	return st, nil
 }
 
-// psCapabilityDeleteBody removes a capability idempotently and emits the
-// post-remove state plus the restart side-channel. A missing or NotPresent
-// capability is a silent no-op; a transitional state refuses to race CBS.
-// Never passes -Source, -LimitAccess or -Restart: Remove-WindowsCapability
-// accepts none of them.
+// psCapabilityDeleteBody removes a capability idempotently, verifies the
+// removal with a post-remove Get, and emits the post-remove state plus the
+// restart side-channel. A missing or NotPresent capability is a silent
+// no-op; a transitional state refuses to race CBS. Removal is verified:
+// a post-remove Installed (or otherwise unexpected) state, or a post-check
+// that cannot be performed, is a remove_failed error rather than an
+// unconditional removed=$true, so a destroy can never succeed while the
+// capability is still installed. Never passes -Source, -LimitAccess or
+// -Restart: Remove-WindowsCapability accepts none of them.
 const psCapabilityDeleteBody = `
 function Invoke-CapabilityRemove([string]$Name) {
   $cur = $null
@@ -496,9 +551,10 @@ function Invoke-CapabilityRemove([string]$Name) {
     return
   }
   if ($state -ne 'Installed' -and $state -ne 'Staged') {
-    # Unexpected spelling: leave the payload for the provider layer to
-    # report and treat the destroy as a no-op rather than guessing.
-    Emit-OK ([ordered]@{ capability = (ConvertTo-CapabilityData $cur $pending0); restart_needed = $false; restart_pending = [bool]$pending0; online = $true; removed = $false })
+    # Unexpected spelling: never report a silent no-op success for a
+    # capability whose state the provider cannot interpret; fail so the
+    # destroy is retried/visible instead of silently orphaning it.
+    Emit-Err 'remove_failed' ("Capability '" + $Name + "' is in unexpected state '" + $state + "' and cannot be removed safely. Wait for the host to settle or reboot the host out-of-band, then retry; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $state; phase = 'precheck' }
     return
   }
   $r = $null
@@ -519,12 +575,43 @@ function Invoke-CapabilityRemove([string]$Name) {
     if ($r.PSObject.Properties['Online']) { $online = [bool]$r.Online }
   }
   $post = $null
+  $postErr = $null
   try {
     $post = Get-WindowsCapability -Online -Name $Name -ErrorAction Stop
   } catch {
-    $post = $null
+    $postErr = $_.Exception.Message
   }
   $pending = $pending0 -or $restartNeeded
+  if ($postErr) {
+    $k = Classify-Capability $postErr
+    if ($k -eq 'not_found') {
+      # The catalog no longer enumerates the capability: it is gone, so
+      # the removal is verified even without a post-remove object.
+      Emit-OK ([ordered]@{ capability = $null; restart_needed = [bool]$restartNeeded; restart_pending = [bool]$pending; online = [bool]$online; removed = $true })
+      return
+    }
+    # A post-check that cannot be performed must not be swallowed as a
+    # successful removal: fail retryably instead of reporting removed.
+    Emit-Err 'remove_failed' ("Remove-WindowsCapability ran for '" + $Name + "' but the post-remove state could not be verified (" + $postErr + "). Check the host state and retry the destroy; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; phase = 'postcheck' }
+    return
+  }
+  if ($post) {
+    $postState = [string]$post.State
+    if ($postState -eq 'Installed') {
+      Emit-Err 'remove_failed' ("Remove-WindowsCapability did not remove '" + $Name + "' (post-check State=Installed). Retry the destroy; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+      return
+    }
+    if ($postState -eq 'InstallPending' -or $postState -eq 'UninstallPending') {
+      Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $postState + "' after Remove-WindowsCapability (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+      return
+    }
+    if ($postState -ne 'NotPresent' -and $postState -ne 'Staged') {
+      Emit-Err 'remove_failed' ("Remove-WindowsCapability left '" + $Name + "' in unexpected post-remove state '" + $postState + "'. Check the host state and retry the destroy; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
+      return
+    }
+    # NotPresent (fully removed) or Staged (payload left staged but no
+    # longer installed) both mean the capability is no longer installed.
+  }
   Emit-OK ([ordered]@{
     capability      = (ConvertTo-CapabilityData $post $pending)
     restart_needed  = [bool]$restartNeeded
@@ -538,7 +625,12 @@ function Invoke-CapabilityRemove([string]$Name) {
 // Delete implements CapabilityClient.Delete.
 //
 // Idempotent: a NotPresent or unenumerated capability is a silent no-op
-// success. The returned state (when non-nil) carries RestartPending so the
+// success. Removal is verified against the returned payload: a
+// post-remove Installed state (payload.Removed set, or still installed on
+// a no-op path) is a remove_failed error, a pending state is a retryable
+// transitional_state error, and an unexpected state is a remove_failed
+// error — a destroy must never succeed while the capability remains.
+// The returned state (when non-nil) carries RestartPending so the
 // provider can emit its reboot-required warning even though the resource
 // leaves state.
 func (c *CapabilityClientImpl) Delete(ctx context.Context, name string) (*CapabilityState, error) {
@@ -560,6 +652,34 @@ func (c *CapabilityClientImpl) Delete(ctx context.Context, name string) (*Capabi
 		}
 	}
 	st := stateFromCapabilityPayload(&payload, CapabilityInput{Name: name})
+	// Verify the removal (defense in depth behind the host-side
+	// post-check): the Removed side-channel and the observed state must
+	// agree that the capability is no longer installed. A still-Installed
+	// capability after Delete is a remove_failed error whether the
+	// payload claims Removed or not, so a destroy cannot silently orphan
+	// it; a leftover Staged with Removed=false likewise means nothing
+	// was removed, while Staged with Removed=true only leaves the
+	// payload staged and not installed.
+	if st != nil {
+		switch {
+		case st.Installed || st.InstallState == CapabilityInstallStateInstalled:
+			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
+				fmt.Sprintf("Remove-WindowsCapability did not remove capability %q (post-remove state is still Installed); retry the destroy and see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log.", name),
+				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		case st.InstallState == CapabilityInstallStateInstallPending || st.InstallState == CapabilityInstallStateUninstallPending:
+			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorTransitionalState,
+				fmt.Sprintf("capability %q is in transitional state %q after removal (CBS servicing is busy); wait for the operation to settle or reboot the host out-of-band, then retry.", name, st.InstallState),
+				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		case st.InstallState == CapabilityInstallStateStaged && !payload.Removed:
+			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
+				fmt.Sprintf("capability %q is still Staged after Delete without a removal being reported; retry the destroy and see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log.", name),
+				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		case st.InstallState != CapabilityInstallStateNotPresent && st.InstallState != CapabilityInstallStateStaged && st.InstallState != "":
+			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
+				fmt.Sprintf("capability %q is in unexpected state %q after Delete and cannot be confirmed removed; check the host state and retry the destroy.", name, st.InstallState),
+				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		}
+	}
 	if st == nil {
 		// No-op success (capability not enumerable): synthesise the
 		// observed NotPresent state so a pending reboot probe still

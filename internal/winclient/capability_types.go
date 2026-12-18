@@ -56,7 +56,9 @@ const (
 	// CapabilityErrorDownloadFailed is returned when DISM cannot reach the
 	// payload (no source / Windows Update unreachable).
 	CapabilityErrorDownloadFailed = "download_failed"
-	// CapabilityErrorRemoveFailed is returned when Remove-WindowsCapability fails.
+	// CapabilityErrorRemoveFailed is returned when Remove-WindowsCapability
+	// fails or the post-remove verification finds the capability still
+	// installed (or otherwise not confirmed removed).
 	CapabilityErrorRemoveFailed = "remove_failed"
 	// CapabilityErrorModuleMissing is returned when the DISM PowerShell
 	// cmdlets (Add/Get/Remove-WindowsCapability) are unavailable on the host.

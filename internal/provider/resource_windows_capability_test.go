@@ -1191,6 +1191,25 @@ func TestCapabilityDelete_Handler_HappyPath(t *testing.T) {
 	}
 }
 
+func TestCapabilityDelete_Handler_StillInstalledError(t *testing.T) {
+	fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
+		Name: capTestName, Installed: true, InstallState: winclient.CapabilityInstallStateInstalled,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a still-installed capability after Delete must fail the destroy, not succeed silently")
+	}
+	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "still installed") {
+		t.Errorf("error should explain the capability is still installed:\n%s", capJoinedDiags(resp.Diagnostics))
+	}
+}
+
 func TestCapabilityDelete_Handler_RestartWarning(t *testing.T) {
 	fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
 		Name: capTestName, InstallState: winclient.CapabilityInstallStateNotPresent,

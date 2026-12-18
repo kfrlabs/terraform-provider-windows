@@ -744,6 +744,58 @@ func TestCapabilityCreate_NoRestartParam(t *testing.T) {
 	}
 }
 
+// A post-install InstallPending must fail retryably as transitional_state
+// (like UninstallPending), never persist as a silent success: the payload
+// below simulates the host script reporting InstallPending after Add, and
+// both the script text and the Go post-check must reject it.
+func TestCapabilityCreate_PostInstallPendingTransitional(t *testing.T) {
+	for _, state := range []string{"InstallPending", "UninstallPending"} {
+		var captured string
+		restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+			captured = script
+			return capOK(t, capApplyData(state, false, false)), "", nil
+		})
+		c := newCapTestClient(t)
+		_, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+		restore()
+		if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
+			t.Errorf("post-install %s: expected transitional_state, got %v", state, err)
+			continue
+		}
+		if !strings.Contains(captured, "after Add-WindowsCapability") {
+			t.Errorf("post-install %s: script must refuse the transitional post-check state", state)
+		}
+	}
+}
+
+// Staged after Add is accepted only paired with a pending restart (the
+// provider then emits its reboot-required warning); without one it means
+// the install did not converge and must fail as install_failed.
+func TestCapabilityCreate_PostInstallStagedHandling(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capOK(t, capApplyData("Staged", false, false)), "", nil
+	})
+	c := newCapTestClient(t)
+	_, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorInstallFailed) {
+		t.Errorf("Staged without restart: expected install_failed, got %v", err)
+	}
+
+	restore = stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		// Staged with restart_needed=true at top level.
+		return capOK(t, capApplyData("Staged", true, false)), "", nil
+	})
+	st, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+	restore()
+	if err != nil {
+		t.Fatalf("Staged with restart pending must be accepted, got %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateStaged || st.Installed || !st.RestartPending {
+		t.Errorf("Staged with restart: unexpected state %+v", st)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Delete
 // -----------------------------------------------------------------------------
@@ -783,6 +835,54 @@ func TestCapabilityDelete_HappyPath(t *testing.T) {
 	for _, banned := range []string{"-Source", "-LimitAccess", "-Restart"} {
 		if strings.Contains(line, banned) {
 			t.Errorf("delete invocation must not pass %s: %q", banned, line)
+		}
+	}
+}
+
+// Removal must be verified: a post-remove Installed payload (whether the
+// payload claims removed=true or a no-op removed=false) is a remove_failed
+// error, never a silent destroy success that orphans the capability.
+func TestCapabilityDelete_PostRemoveInstalledRemoveFailed(t *testing.T) {
+	for _, removed := range []bool{true, false} {
+		var captured string
+		restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+			captured = script
+			d := capApplyData("Installed", false, false)
+			d["removed"] = removed
+			return capOK(t, d), "", nil
+		})
+		c := newCapTestClient(t)
+		_, err := c.Delete(context.Background(), capTestName)
+		restore()
+		if !IsCapabilityError(err, CapabilityErrorRemoveFailed) {
+			t.Errorf("removed=%v still Installed: expected remove_failed, got %v", removed, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "capability delete:") {
+			t.Errorf("removed=%v: error should carry op prefix, got: %v", removed, err)
+		}
+		if !strings.Contains(captured, "post-check State=Installed") {
+			t.Error("delete script must verify the post-remove state host-side")
+		}
+		if !strings.Contains(captured, "unexpected state") {
+			t.Error("delete script must error on an unexpected pre-remove state, not no-op OK")
+		}
+	}
+}
+
+// A post-remove pending state is a retryable transitional_state error.
+func TestCapabilityDelete_PostRemovePendingTransitional(t *testing.T) {
+	for _, state := range []string{"InstallPending", "UninstallPending"} {
+		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			d := capApplyData(state, false, false)
+			d["removed"] = true
+			return capOK(t, d), "", nil
+		})
+		c := newCapTestClient(t)
+		_, err := c.Delete(context.Background(), capTestName)
+		restore()
+		if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
+			t.Errorf("post-remove %s: expected transitional_state, got %v", state, err)
 		}
 	}
 }

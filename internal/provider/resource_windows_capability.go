@@ -1,4 +1,4 @@
-// Package provider: windows_capability resource implementation (skeleton).
+// Package provider: windows_capability resource implementation.
 //
 // Manages a single Windows Capability (Feature on Demand) on a remote host
 // via SSH and PowerShell using the DISM cmdlets
@@ -361,10 +361,15 @@ func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.Upd
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
-// Delete removes the capability idempotently. A vanished capability is a
-// success; a restart requirement after removal surfaces as a warning
-// diagnostic only (the resource leaves state, so restart_pending cannot
-// persist) and never schedules a reboot.
+// Delete removes the capability idempotently and verifies the removal. A
+// vanished capability is a success; a capability that is still Installed
+// after the delete call is an error so the destroy fails (and the resource
+// stays in state) instead of silently orphaning it — the winclient already
+// errors in that case, this guard is defense in depth for any client that
+// returns the still-installed state without an error. A restart
+// requirement after removal surfaces as a warning diagnostic only (the
+// resource leaves state, so restart_pending cannot persist) and never
+// schedules a reboot.
 func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsCapabilityModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -393,6 +398,13 @@ func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.Del
 			return // already gone
 		}
 		addCapabilityDiag(&resp.Diagnostics, "Delete windows_capability failed", err)
+		return
+	}
+	if st != nil && (st.Installed || st.InstallState == winclient.CapabilityInstallStateInstalled) {
+		resp.Diagnostics.AddError(
+			"Delete windows_capability failed",
+			fmt.Sprintf("Capability %q is still installed after removal (install_state=%s): the destroy did not remove it. Retry the destroy; see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log on the target host.", name, string(st.InstallState)),
+		)
 		return
 	}
 	addCapabilityRestartWarning(&resp.Diagnostics, st, "removal")
