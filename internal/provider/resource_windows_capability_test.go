@@ -1,0 +1,1301 @@
+// Package provider — unit tests for windows_capability.
+//
+// These tests exercise schema, ConfigValidators, CRUD handlers, ImportState
+// and helpers without SSH. A fakeCapabilityClient is injected into
+// windowsCapabilityResource.client.
+//
+// Edge cases covered:
+//
+//	Metadata / Schema          — attributes, ForceNew on name, computed-only attrs
+//	Name regex                 — exact names only, no wildcards/whitespace
+//	Configure                  — nil (no-op) / wrong type (error) / valid
+//	ConfigValidators           — limit_access requires source; unknowns defer
+//	capabilityInputFromModel   — defaults + passthrough
+//	modelFromCapability        — canonical name wins, installed derived,
+//	                             prior source/limit_access preserved, bad state
+//	addCapabilityDiag          — structured / plain errors
+//	addCapabilityRestartWarning — reboot warning only when pending
+//	Create                     — happy, restart warning, typed errors, nil client
+//	Read                       — happy, drift (nil + NotPresent), transitional
+//	                             states kept, unknown state, timeouts deadline
+//	Update                     — happy in-place, name fallback, error, warning
+//	Delete                     — happy, restart warning, not_found swallowed,
+//	                             other errors, ID fallback, nil client
+//	ImportState                — id + name only
+package provider
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
+)
+
+const capTestName = "OpenSSH.Server~~~~0.0.1.0"
+
+// -----------------------------------------------------------------------------
+// Fake CapabilityClient
+// -----------------------------------------------------------------------------
+
+type fakeCapabilityClient struct {
+	createOut *winclient.CapabilityState
+	createErr error
+	readOut   *winclient.CapabilityState
+	readErr   error
+	updateOut *winclient.CapabilityState
+	updateErr error
+	deleteOut *winclient.CapabilityState
+	deleteErr error
+
+	lastCreateInput winclient.CapabilityInput
+	lastUpdateInput winclient.CapabilityInput
+	lastRead        string
+	lastDelete      string
+	createCalls     int
+	updateCalls     int
+	deleteCalls     int
+}
+
+func (f *fakeCapabilityClient) Create(_ context.Context, in winclient.CapabilityInput) (*winclient.CapabilityState, error) {
+	f.lastCreateInput = in
+	f.createCalls++
+	return f.createOut, f.createErr
+}
+
+func (f *fakeCapabilityClient) Read(_ context.Context, name string) (*winclient.CapabilityState, error) {
+	f.lastRead = name
+	return f.readOut, f.readErr
+}
+
+func (f *fakeCapabilityClient) Update(_ context.Context, in winclient.CapabilityInput) (*winclient.CapabilityState, error) {
+	f.lastUpdateInput = in
+	f.updateCalls++
+	return f.updateOut, f.updateErr
+}
+
+func (f *fakeCapabilityClient) Delete(_ context.Context, name string) (*winclient.CapabilityState, error) {
+	f.lastDelete = name
+	f.deleteCalls++
+	return f.deleteOut, f.deleteErr
+}
+
+func okCapabilityState() *winclient.CapabilityState {
+	return &winclient.CapabilityState{
+		Name:           capTestName,
+		DisplayName:    "OpenSSH Server",
+		Installed:      true,
+		InstallState:   winclient.CapabilityInstallStateInstalled,
+		RestartPending: false,
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Schema-shaped helpers (built from the live schema type)
+// -----------------------------------------------------------------------------
+
+func capabilityTestSchema(t *testing.T) rschema.Schema {
+	t.Helper()
+	r := &windowsCapabilityResource{}
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diags: %v", resp.Diagnostics)
+	}
+	return resp.Schema
+}
+
+func capabilityObjType(t *testing.T) tftypes.Object {
+	t.Helper()
+	s := capabilityTestSchema(t)
+	typ := s.Type().TerraformType(context.Background())
+	objTyp, ok := typ.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", typ)
+	}
+	return objTyp
+}
+
+// capabilityObj builds a full-schema tftypes object: every attribute null
+// unless overridden.
+func capabilityObj(t *testing.T, overrides map[string]tftypes.Value) tftypes.Value {
+	t.Helper()
+	objTyp := capabilityObjType(t)
+	vals := make(map[string]tftypes.Value, len(objTyp.AttributeTypes))
+	for name, typ := range objTyp.AttributeTypes {
+		vals[name] = tftypes.NewValue(typ, nil)
+	}
+	for k, v := range overrides {
+		if _, ok := objTyp.AttributeTypes[k]; !ok {
+			t.Fatalf("unknown attribute %q in overrides", k)
+		}
+		vals[k] = v
+	}
+	return tftypes.NewValue(objTyp, vals)
+}
+
+func capabilityState(t *testing.T, overrides map[string]tftypes.Value) tfsdk.State {
+	t.Helper()
+	return tfsdk.State{Schema: capabilityTestSchema(t), Raw: capabilityObj(t, overrides)}
+}
+
+func capabilityPlan(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Plan {
+	t.Helper()
+	return tfsdk.Plan{Schema: capabilityTestSchema(t), Raw: capabilityObj(t, overrides)}
+}
+
+func capabilityConfig(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Config {
+	t.Helper()
+	return tfsdk.Config{Schema: capabilityTestSchema(t), Raw: capabilityObj(t, overrides)}
+}
+
+func capStrVal(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+func capBoolVal(b bool) tftypes.Value  { return tftypes.NewValue(tftypes.Bool, b) }
+
+func capDiagStrings(d diag.Diagnostics) []string {
+	out := make([]string, 0, len(d))
+	for _, x := range d {
+		out = append(out, x.Summary()+": "+x.Detail())
+	}
+	return out
+}
+
+func capJoinedDiags(d diag.Diagnostics) string {
+	return strings.Join(capDiagStrings(d), "\n")
+}
+
+// capabilityTimeoutsVal builds a timeouts {} value with only read set.
+func capabilityTimeoutsVal(t *testing.T, read string) tftypes.Value {
+	t.Helper()
+	objTyp := capabilityObjType(t)
+	toTyp, ok := objTyp.AttributeTypes["timeouts"].(tftypes.Object)
+	if !ok {
+		t.Fatalf("timeouts type = %T, want tftypes.Object", objTyp.AttributeTypes["timeouts"])
+	}
+	vals := make(map[string]tftypes.Value, len(toTyp.AttributeTypes))
+	for name, typ := range toTyp.AttributeTypes {
+		vals[name] = tftypes.NewValue(typ, nil)
+	}
+	if _, ok := vals["read"]; !ok {
+		t.Fatalf("timeouts attributes = %v, want a read key", vals)
+	}
+	vals["read"] = tftypes.NewValue(tftypes.String, read)
+	return tftypes.NewValue(toTyp, vals)
+}
+
+func capabilityModelFromState(t *testing.T, st tfsdk.State) windowsCapabilityModel {
+	t.Helper()
+	var m windowsCapabilityModel
+	if d := st.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v capDiagStrings=%v", d, capDiagStrings(d))
+	}
+	return m
+}
+
+// -----------------------------------------------------------------------------
+// Metadata + Schema
+// -----------------------------------------------------------------------------
+
+func TestCapabilityMetadata(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	resp := &resource.MetadataResponse{}
+	r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "windows"}, resp)
+	if resp.TypeName != "windows_capability" {
+		t.Errorf("TypeName = %q, want windows_capability", resp.TypeName)
+	}
+}
+
+func TestCapabilitySchema_HasRequiredAttributes(t *testing.T) {
+	s := capabilityTestSchema(t)
+	for _, k := range []string{
+		"id", "name", "source", "limit_access", "display_name",
+		"installed", "install_state", "restart_pending", "timeouts",
+	} {
+		if _, ok := s.Attributes[k]; !ok {
+			t.Errorf("schema missing attribute %q", k)
+		}
+	}
+}
+
+func TestCapabilitySchema_ResourceLevelCall(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+	if len(resp.Schema.Attributes) == 0 {
+		t.Error("Schema() produced empty schema")
+	}
+}
+
+// name is the only ForceNew attribute: changing it replaces the capability.
+func TestCapabilitySchema_ForceNewName(t *testing.T) {
+	s := capabilityTestSchema(t)
+	matchesReplace := func(desc string) bool {
+		l := strings.ToLower(desc)
+		return strings.Contains(l, "replace") || strings.Contains(l, "recreate") ||
+			strings.Contains(l, "forcenew") || strings.Contains(l, "force")
+	}
+	nameAttr, ok := s.Attributes["name"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("name attr type = %T", s.Attributes["name"])
+	}
+	found := false
+	for _, m := range nameAttr.PlanModifiers {
+		if matchesReplace(m.Description(context.Background())) ||
+			matchesReplace(m.MarkdownDescription(context.Background())) {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("name must have RequiresReplace plan modifier")
+	}
+}
+
+func TestCapabilitySchema_ComputedAndOptional(t *testing.T) {
+	s := capabilityTestSchema(t)
+
+	idAttr, ok := s.Attributes["id"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("id attr type = %T", s.Attributes["id"])
+	}
+	if !idAttr.Computed || idAttr.Required || idAttr.Optional {
+		t.Error("id must be computed only")
+	}
+
+	nameAttr, ok := s.Attributes["name"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("name attr type = %T", s.Attributes["name"])
+	}
+	if !nameAttr.Required || nameAttr.Computed || nameAttr.Optional {
+		t.Error("name must be required only")
+	}
+
+	srcAttr, ok := s.Attributes["source"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("source attr type = %T", s.Attributes["source"])
+	}
+	if !srcAttr.Optional || srcAttr.Computed || srcAttr.Required {
+		t.Error("source must be optional only")
+	}
+
+	limitAttr, ok := s.Attributes["limit_access"].(rschema.BoolAttribute)
+	if !ok {
+		t.Fatalf("limit_access attr type = %T", s.Attributes["limit_access"])
+	}
+	if !limitAttr.Optional || !limitAttr.Computed {
+		t.Error("limit_access must be Optional+Computed")
+	}
+
+	for _, k := range []string{"display_name", "install_state"} {
+		attr, ok := s.Attributes[k].(rschema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s attr type = %T", k, s.Attributes[k])
+		}
+		if !attr.Computed || attr.Optional || attr.Required {
+			t.Errorf("%s must be computed only", k)
+		}
+		// install_state is pure-Computed with no validators: a bad host
+		// spelling must surface at Read time, never plan time.
+		if k == "install_state" && len(attr.Validators) != 0 {
+			t.Error("install_state must have no schema validators")
+		}
+	}
+	for _, k := range []string{"installed", "restart_pending"} {
+		attr, ok := s.Attributes[k].(rschema.BoolAttribute)
+		if !ok {
+			t.Fatalf("%s attr type = %T", k, s.Attributes[k])
+		}
+		if !attr.Computed || attr.Optional || attr.Required {
+			t.Errorf("%s must be computed only", k)
+		}
+	}
+}
+
+func TestCapabilityNameRegex(t *testing.T) {
+	ok := []string{
+		"OpenSSH.Server~~~~0.0.1.0",
+		"Rsat.Dns.Tools~~~~0.0.1.0",
+		"Language.Basic~~~fr-FR~0.0.1.0",
+		"a",
+		"A1",
+		"Some-Capability_2~x",
+		strings.Repeat("a", 512),
+	}
+	for _, s := range ok {
+		if !capabilityNameRegex.MatchString(s) {
+			t.Errorf("expected %q to match", s)
+		}
+	}
+	ko := []string{
+		"",
+		"-Web",
+		".dot",
+		"~tilde",
+		"with space",
+		"with/slash",
+		"wild*card",
+		"with$dollar",
+		strings.Repeat("a", 513),
+	}
+	for _, s := range ko {
+		if capabilityNameRegex.MatchString(s) {
+			t.Errorf("expected %q NOT to match", s)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Configure
+// -----------------------------------------------------------------------------
+
+func TestCapabilityConfigure_NilProviderData(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	resp := &resource.ConfigureResponse{}
+	r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: nil}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("nil ProviderData should be a no-op, got %v", resp.Diagnostics)
+	}
+	if r.client != nil {
+		t.Error("nil ProviderData must leave client unset")
+	}
+}
+
+func TestCapabilityConfigure_WrongType(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	resp := &resource.ConfigureResponse{}
+	r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: "not-a-client"}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Error("wrong-type ProviderData should error")
+	}
+}
+
+func TestCapabilityConfigure_Valid(t *testing.T) {
+	c, err := winclient.New(winclient.Config{Host: "h", Username: "u", Password: "p", InsecureIgnoreHostKey: winclient.BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("winclient.New: %v", err)
+	}
+	r := &windowsCapabilityResource{}
+	resp := &resource.ConfigureResponse{}
+	r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: c}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	if r.client == nil {
+		t.Error("Configure must populate client")
+	}
+}
+
+func TestNewWindowsCapabilityResource_NotNil(t *testing.T) {
+	if NewWindowsCapabilityResource() == nil {
+		t.Fatal("constructor must not return nil")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ConfigValidators: limit_access requires source
+// -----------------------------------------------------------------------------
+
+func TestCapabilityConfigValidator(t *testing.T) {
+	v := capabilityConfigValidator{}
+	run := func(overrides map[string]tftypes.Value) diag.Diagnostics {
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), resource.ValidateConfigRequest{
+			Config: capabilityConfig(t, overrides),
+		}, resp)
+		return resp.Diagnostics
+	}
+
+	// limit_access omitted (null) + no source: fine.
+	if d := run(nil); d.HasError() {
+		t.Errorf("empty config must pass, got %v", capDiagStrings(d))
+	}
+	// limit_access=false + no source: fine.
+	if d := run(map[string]tftypes.Value{"limit_access": capBoolVal(false)}); d.HasError() {
+		t.Errorf("limit_access=false without source must pass, got %v", capDiagStrings(d))
+	}
+	// limit_access=true + source set: fine.
+	if d := run(map[string]tftypes.Value{
+		"limit_access": capBoolVal(true),
+		"source":       capStrVal(`C:\FoD`),
+	}); d.HasError() {
+		t.Errorf("limit_access=true with source must pass, got %v", capDiagStrings(d))
+	}
+}
+
+func TestCapabilityConfigValidator_LimitAccessWithoutSource(t *testing.T) {
+	v := capabilityConfigValidator{}
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]tftypes.Value
+	}{
+		{"null source", map[string]tftypes.Value{"limit_access": capBoolVal(true)}},
+		{"empty source", map[string]tftypes.Value{
+			"limit_access": capBoolVal(true),
+			"source":       capStrVal(""),
+		}},
+		{"whitespace source", map[string]tftypes.Value{
+			"limit_access": capBoolVal(true),
+			"source":       capStrVal("   "),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), resource.ValidateConfigRequest{
+				Config: capabilityConfig(t, tc.overrides),
+			}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("limit_access=true without source must fail plan-time validation")
+			}
+			joined := capJoinedDiags(resp.Diagnostics)
+			if !strings.Contains(joined, "limit_access requires source") {
+				t.Errorf("diagnostic should name the rule, got:\n%s", joined)
+			}
+		})
+	}
+}
+
+func TestCapabilityConfigValidator_UnknownsDefer(t *testing.T) {
+	v := capabilityConfigValidator{}
+	for _, tc := range []struct {
+		name      string
+		overrides map[string]tftypes.Value
+	}{
+		{"unknown limit_access", map[string]tftypes.Value{
+			"limit_access": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+		}},
+		{"unknown source", map[string]tftypes.Value{
+			"limit_access": capBoolVal(true),
+			"source":       tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), resource.ValidateConfigRequest{
+				Config: capabilityConfig(t, tc.overrides),
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Errorf("unknown values must defer validation, got %v", capDiagStrings(resp.Diagnostics))
+			}
+		})
+	}
+}
+
+func TestCapabilityResource_ConfigValidators(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	got := r.ConfigValidators(context.Background())
+	if len(got) != 1 {
+		t.Fatalf("ConfigValidators = %d validators, want 1", len(got))
+	}
+	if got[0].Description(context.Background()) == "" {
+		t.Error("validator description must not be empty")
+	}
+	if md := got[0].MarkdownDescription(context.Background()); md != got[0].Description(context.Background()) {
+		t.Errorf("MarkdownDescription = %q, want it to mirror Description", md)
+	}
+	// path import guard (attribute path used by the validator).
+	if p := path.Root("limit_access"); p.String() == "" {
+		t.Error("path.Root(limit_access) must be usable")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// capabilityInputFromModel
+// -----------------------------------------------------------------------------
+
+func TestCapabilityInputFromModel_Defaults(t *testing.T) {
+	m := windowsCapabilityModel{
+		Name:        types.StringValue(capTestName),
+		Source:      types.StringNull(),
+		LimitAccess: types.BoolNull(),
+	}
+	in := capabilityInputFromModel(m)
+	if in.Name != capTestName || in.Source != "" || in.LimitAccess {
+		t.Errorf("nulls must degrade to zero values: %+v", in)
+	}
+
+	m.Source = types.StringUnknown()
+	m.LimitAccess = types.BoolUnknown()
+	in = capabilityInputFromModel(m)
+	if in.Source != "" || in.LimitAccess {
+		t.Errorf("unknowns must defer to zero values: %+v", in)
+	}
+}
+
+func TestCapabilityInputFromModel_Passthrough(t *testing.T) {
+	m := windowsCapabilityModel{
+		Name:        types.StringValue(capTestName),
+		Source:      types.StringValue(`\\srv\share\fod`),
+		LimitAccess: types.BoolValue(true),
+	}
+	in := capabilityInputFromModel(m)
+	if in.Source != `\\srv\share\fod` || !in.LimitAccess {
+		t.Errorf("configured values not forwarded: %+v", in)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// modelFromCapability
+// -----------------------------------------------------------------------------
+
+func TestModelFromCapability_AllFields(t *testing.T) {
+	st := okCapabilityState()
+	// Payload disagrees on Installed: projection derives it from state.
+	st.Installed = false
+	prior := windowsCapabilityModel{
+		Name:        types.StringValue("openssh.server~~~~0.0.1.0"),
+		Source:      types.StringValue(`C:\FoD`),
+		LimitAccess: types.BoolValue(true),
+	}
+	got, md := modelFromCapability(st, prior)
+	if md.HasError() {
+		t.Fatalf("modelFromCapability diags: %v", md)
+	}
+	if got.ID.ValueString() != capTestName || got.Name.ValueString() != capTestName {
+		t.Errorf("canonical host name must win for id/name: %+v", got)
+	}
+	if !got.Installed.ValueBool() || got.InstallState.ValueString() != "Installed" {
+		t.Errorf("installed/install_state mismatch: %+v", got)
+	}
+	if got.DisplayName.ValueString() != "OpenSSH Server" {
+		t.Errorf("display_name = %q", got.DisplayName.ValueString())
+	}
+	if got.Source.ValueString() != `C:\FoD` || !got.LimitAccess.ValueBool() {
+		t.Errorf("configured source/limit_access must be preserved: %+v", got)
+	}
+	if got.RestartPending.ValueBool() {
+		t.Error("restart_pending must be false")
+	}
+}
+
+func TestModelFromCapability_StagedInstalledFalse(t *testing.T) {
+	st := &winclient.CapabilityState{
+		Name: capTestName, Installed: true, // payload disagrees
+		InstallState: winclient.CapabilityInstallStateStaged,
+	}
+	got, md := modelFromCapability(st, windowsCapabilityModel{})
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if got.Installed.ValueBool() {
+		t.Error("installed must be derived false for Staged")
+	}
+}
+
+func TestModelFromCapability_EmptyNameFallsBackToPrior(t *testing.T) {
+	st := &winclient.CapabilityState{
+		InstallState: winclient.CapabilityInstallStateInstalled,
+	}
+	prior := windowsCapabilityModel{Name: types.StringValue(capTestName)}
+	got, md := modelFromCapability(st, prior)
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if got.ID.ValueString() != capTestName || got.Name.ValueString() != capTestName {
+		t.Errorf("empty host name must fall back to prior name: %+v", got)
+	}
+}
+
+func TestModelFromCapability_InvalidInstallState(t *testing.T) {
+	st := &winclient.CapabilityState{Name: capTestName, InstallState: "Bogus"}
+	_, md := modelFromCapability(st, windowsCapabilityModel{})
+	if !md.HasError() {
+		t.Fatal("expected error diagnostic for unknown host install_state")
+	}
+	joined := capJoinedDiags(md)
+	if !strings.Contains(joined, "Bogus") || !strings.Contains(joined, "Installed") {
+		t.Errorf("diagnostic should name the bad value and expected values, got:\n%s", joined)
+	}
+}
+
+func TestModelFromCapability_NilState(t *testing.T) {
+	_, md := modelFromCapability(nil, windowsCapabilityModel{})
+	if !md.HasError() {
+		t.Fatal("expected error for nil state")
+	}
+}
+
+func TestModelFromCapability_UnknownSourceBecomesNull(t *testing.T) {
+	st := okCapabilityState()
+	st.LimitAccess = true
+	prior := windowsCapabilityModel{
+		Source:      types.StringUnknown(),
+		LimitAccess: types.BoolNull(), // falls back to observed state
+	}
+	got, md := modelFromCapability(st, prior)
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if !got.Source.IsNull() {
+		t.Errorf("unknown source must become null, got %v", got.Source)
+	}
+	if !got.LimitAccess.ValueBool() {
+		t.Error("null prior limit_access must fall back to observed state")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// addCapabilityDiag + addCapabilityRestartWarning
+// -----------------------------------------------------------------------------
+
+func TestAddCapabilityDiag_StructuredError(t *testing.T) {
+	var diags diag.Diagnostics
+	ce := winclient.NewCapabilityError(
+		winclient.CapabilityErrorPermissionDenied,
+		"access denied", errors.New("0x80070005"),
+		map[string]string{"name": capTestName, "host": "WIN01"},
+	)
+	addCapabilityDiag(&diags, "Read failed", ce)
+	if !diags.HasError() {
+		t.Fatal("expected error diag")
+	}
+	detail := diags[0].Detail()
+	for _, want := range []string{"permission_denied", "access denied", capTestName, "WIN01", "0x80070005"} {
+		if !strings.Contains(detail, want) {
+			t.Errorf("detail missing %q: %s", want, detail)
+		}
+	}
+}
+
+func TestAddCapabilityDiag_PlainError(t *testing.T) {
+	var diags diag.Diagnostics
+	addCapabilityDiag(&diags, "Generic", errors.New("boom"))
+	if !diags.HasError() {
+		t.Fatal("expected error diag")
+	}
+	if !strings.Contains(diags[0].Detail(), "boom") {
+		t.Errorf("missing plain error text: %s", diags[0].Detail())
+	}
+}
+
+func TestAddCapabilityRestartWarning(t *testing.T) {
+	var diags diag.Diagnostics
+	addCapabilityRestartWarning(&diags, nil, "install")
+	addCapabilityRestartWarning(&diags, &winclient.CapabilityState{Name: capTestName}, "install")
+	if diags.WarningsCount() != 0 || diags.HasError() {
+		t.Fatalf("nil/no-pending state must not warn, got %v", diags)
+	}
+
+	addCapabilityRestartWarning(&diags, &winclient.CapabilityState{
+		Name: capTestName, RestartPending: true,
+	}, "install")
+	if diags.WarningsCount() != 1 {
+		t.Fatalf("pending restart must warn once, got %v", diags)
+	}
+	joined := capDiagStrings(diags)[0]
+	if !strings.Contains(joined, "Reboot required") || !strings.Contains(joined, capTestName) ||
+		!strings.Contains(joined, "never reboots") {
+		t.Errorf("warning text unexpected: %s", joined)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Create
+// -----------------------------------------------------------------------------
+
+func TestCapabilityCreate_Handler_HappyPath(t *testing.T) {
+	fake := &fakeCapabilityClient{createOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{
+		"name":         capStrVal(capTestName),
+		"source":       capStrVal(`C:\FoD`),
+		"limit_access": capBoolVal(true),
+	})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.createCalls != 1 {
+		t.Fatalf("Create calls = %d, want 1", fake.createCalls)
+	}
+	in := fake.lastCreateInput
+	if in.Name != capTestName || in.Source != `C:\FoD` || !in.LimitAccess {
+		t.Errorf("input not propagated: %+v", in)
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if m.ID.ValueString() != capTestName || m.Name.ValueString() != capTestName {
+		t.Errorf("state id/name = %q/%q", m.ID.ValueString(), m.Name.ValueString())
+	}
+	if !m.Installed.ValueBool() || m.InstallState.ValueString() != "Installed" {
+		t.Errorf("state installed/install_state = %v/%q", m.Installed.ValueBool(), m.InstallState.ValueString())
+	}
+	if m.Source.ValueString() != `C:\FoD` || !m.LimitAccess.ValueBool() {
+		t.Errorf("state source/limit_access not preserved: %+v", m)
+	}
+}
+
+func TestCapabilityCreate_Handler_RestartWarning(t *testing.T) {
+	st := okCapabilityState()
+	st.RestartPending = true
+	fake := &fakeCapabilityClient{createOut: st}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("expected a reboot warning when RestartPending is true")
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if !m.RestartPending.ValueBool() {
+		t.Error("state restart_pending must be true")
+	}
+}
+
+func TestCapabilityCreate_Handler_ErrorKinds(t *testing.T) {
+	cases := []struct {
+		name string
+		kind winclient.CapabilityErrorKind
+	}{
+		{"not_found", winclient.CapabilityErrorNotFound},
+		{"source_missing", winclient.CapabilityErrorSourceMissing},
+		{"install_failed", winclient.CapabilityErrorInstallFailed},
+		{"download_failed", winclient.CapabilityErrorDownloadFailed},
+		{"transitional_state", winclient.CapabilityErrorTransitionalState},
+		{"permission_denied", winclient.CapabilityErrorPermissionDenied},
+		{"timeout", winclient.CapabilityErrorTimeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCapabilityClient{
+				createErr: winclient.NewCapabilityError(tc.kind, "remote failure", nil,
+					map[string]string{"name": capTestName}),
+			}
+			r := &windowsCapabilityResource{client: fake}
+			plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+			resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+			r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("expected error diag")
+			}
+			if !strings.Contains(capJoinedDiags(resp.Diagnostics), string(tc.kind)) {
+				t.Errorf("expected kind %s in detail, got:\n%s", tc.kind, capJoinedDiags(resp.Diagnostics))
+			}
+		})
+	}
+}
+
+func TestCapabilityCreate_Handler_InvalidInstallState(t *testing.T) {
+	st := okCapabilityState()
+	st.InstallState = "Bogus"
+	fake := &fakeCapabilityClient{createOut: st}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("unknown host install_state must error on Create")
+	}
+}
+
+func TestCapabilityCreate_Handler_NilClient(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for unconfigured client")
+	}
+	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "not configured") {
+		t.Errorf("unexpected diag: %s", capJoinedDiags(resp.Diagnostics))
+	}
+}
+
+// deadlineCapabilityClient captures the ctx deadline seen by Read.
+type deadlineCapabilityClient struct {
+	fakeCapabilityClient
+	deadline time.Time
+	ok       bool
+}
+
+func (f *deadlineCapabilityClient) Read(ctx context.Context, _ string) (*winclient.CapabilityState, error) {
+	f.deadline, f.ok = ctx.Deadline()
+	return okCapabilityState(), nil
+}
+
+// TestCapabilityRead_BoundedByTimeouts verifies Read runs under a deadline
+// derived from timeouts.read: capabilityDefaultTimeout when absent, the
+// configured value when set.
+func TestCapabilityRead_BoundedByTimeouts(t *testing.T) {
+	cases := []struct {
+		name     string
+		timeouts tftypes.Value
+		want     time.Duration
+	}{
+		{"default", capabilityObjTimeoutsNull(t), capabilityDefaultTimeout},
+		{"custom", capabilityTimeoutsVal(t, "5s"), 5 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &deadlineCapabilityClient{}
+			fake.readOut = okCapabilityState()
+			r := &windowsCapabilityResource{client: fake}
+			prior := capabilityState(t, map[string]tftypes.Value{
+				"id":       capStrVal(capTestName),
+				"name":     capStrVal(capTestName),
+				"timeouts": tc.timeouts,
+			})
+			resp := &resource.ReadResponse{
+				State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+			}
+			r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Read diags: %v", capDiagStrings(resp.Diagnostics))
+			}
+			if !fake.ok {
+				t.Fatal("Read ran without a context deadline; timeouts.read is not bound")
+			}
+			if remaining := time.Until(fake.deadline); remaining <= 0 || remaining > tc.want {
+				t.Errorf("Read deadline in %v, want (0, %v]", remaining, tc.want)
+			}
+		})
+	}
+}
+
+func capabilityObjTimeoutsNull(t *testing.T) tftypes.Value {
+	t.Helper()
+	objTyp := capabilityObjType(t)
+	return tftypes.NewValue(objTyp.AttributeTypes["timeouts"], nil)
+}
+
+// -----------------------------------------------------------------------------
+// Read
+// -----------------------------------------------------------------------------
+
+func TestCapabilityRead_Handler_HappyPath(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":           capStrVal(capTestName),
+		"name":         capStrVal(capTestName),
+		"source":       capStrVal(`C:\FoD`),
+		"limit_access": capBoolVal(true),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.lastRead != capTestName {
+		t.Errorf("Read called with %q", fake.lastRead)
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatal("state should NOT be removed on happy read")
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if !m.Installed.ValueBool() || m.DisplayName.ValueString() != "OpenSSH Server" {
+		t.Errorf("computed not refreshed: %+v", m)
+	}
+	if m.Source.ValueString() != `C:\FoD` || !m.LimitAccess.ValueBool() {
+		t.Errorf("configured source/limit_access must survive Read: %+v", m)
+	}
+}
+
+func TestCapabilityRead_Handler_DriftNilRemovesResource(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: nil, readErr: nil}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Error("state should be removed when the capability is gone (nil read)")
+	}
+}
+
+func TestCapabilityRead_Handler_DriftNotPresentRemovesResource(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+		Name: capTestName, InstallState: winclient.CapabilityInstallStateNotPresent,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Error("state should be removed on NotPresent drift so the next plan reinstalls")
+	}
+}
+
+func TestCapabilityRead_Handler_TransitionalStatesKept(t *testing.T) {
+	for _, state := range []winclient.CapabilityInstallState{
+		winclient.CapabilityInstallStateStaged,
+		winclient.CapabilityInstallStateInstallPending,
+		winclient.CapabilityInstallStateUninstallPending,
+	} {
+		t.Run(string(state), func(t *testing.T) {
+			fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+				Name: capTestName, InstallState: state,
+			}}
+			r := &windowsCapabilityResource{client: fake}
+			prior := capabilityState(t, map[string]tftypes.Value{
+				"id":   capStrVal(capTestName),
+				"name": capStrVal(capTestName),
+			})
+			resp := &resource.ReadResponse{
+				State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+			}
+			r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+			}
+			if resp.State.Raw.IsNull() {
+				t.Fatal("transitional states must keep the resource")
+			}
+			m := capabilityModelFromState(t, resp.State)
+			if m.Installed.ValueBool() || m.InstallState.ValueString() != string(state) {
+				t.Errorf("installed/install_state = %v/%q, want false/%q",
+					m.Installed.ValueBool(), m.InstallState.ValueString(), state)
+			}
+		})
+	}
+}
+
+func TestCapabilityRead_Handler_InvalidInstallState(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+		Name: capTestName, InstallState: "Bogus",
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("unknown host install_state must error on Read")
+	}
+}
+
+func TestCapabilityRead_Handler_ClientError(t *testing.T) {
+	fake := &fakeCapabilityClient{
+		readErr: winclient.NewCapabilityError(winclient.CapabilityErrorPermissionDenied, "denied", nil, nil),
+	}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected permission_denied error diag")
+	}
+}
+
+func TestCapabilityRead_Handler_NameFallsBackToID(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id": capStrVal(capTestName),
+		// name intentionally null
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.lastRead != capTestName {
+		t.Errorf("Read should fall back to id, got %q", fake.lastRead)
+	}
+}
+
+func TestCapabilityRead_Handler_NilClient(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for unconfigured client")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Update
+// -----------------------------------------------------------------------------
+
+func TestCapabilityUpdate_Handler_HappyPath(t *testing.T) {
+	fake := &fakeCapabilityClient{updateOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{
+		"name":         capStrVal(capTestName),
+		"source":       capStrVal(`C:\Windows\Logs`),
+		"limit_access": capBoolVal(false),
+	})
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.updateCalls != 1 {
+		t.Fatalf("Update calls = %d, want 1", fake.updateCalls)
+	}
+	in := fake.lastUpdateInput
+	if in.Name != capTestName || in.Source != `C:\Windows\Logs` || in.LimitAccess {
+		t.Errorf("update input not propagated: %+v", in)
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if m.Source.ValueString() != `C:\Windows\Logs` {
+		t.Errorf("state source = %q", m.Source.ValueString())
+	}
+	if !m.Installed.ValueBool() {
+		t.Error("state installed must be true")
+	}
+}
+
+func TestCapabilityUpdate_Handler_RestartWarning(t *testing.T) {
+	st := okCapabilityState()
+	st.RestartPending = true
+	fake := &fakeCapabilityClient{updateOut: st}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("expected reboot warning on update with RestartPending")
+	}
+}
+
+func TestCapabilityUpdate_Handler_NameFallsBackToPrior(t *testing.T) {
+	fake := &fakeCapabilityClient{updateOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	// Plan name null (unknown at apply in real runs): handler must reuse prior.
+	plan := capabilityPlan(t, nil)
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.lastUpdateInput.Name != capTestName {
+		t.Errorf("Update should fall back to prior name, got %q", fake.lastUpdateInput.Name)
+	}
+}
+
+func TestCapabilityUpdate_Handler_ClientError(t *testing.T) {
+	fake := &fakeCapabilityClient{
+		updateErr: winclient.NewCapabilityError(winclient.CapabilityErrorTransitionalState, "busy", nil, nil),
+	}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag from client Update error")
+	}
+	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "transitional_state") {
+		t.Errorf("expected transitional_state kind, got:\n%s", capJoinedDiags(resp.Diagnostics))
+	}
+}
+
+func TestCapabilityUpdate_Handler_NilClient(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for unconfigured client")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Delete
+// -----------------------------------------------------------------------------
+
+func TestCapabilityDelete_Handler_HappyPath(t *testing.T) {
+	fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
+		Name: capTestName, InstallState: winclient.CapabilityInstallStateNotPresent,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.deleteCalls != 1 || fake.lastDelete != capTestName {
+		t.Errorf("Delete calls=%d name=%q", fake.deleteCalls, fake.lastDelete)
+	}
+}
+
+func TestCapabilityDelete_Handler_RestartWarning(t *testing.T) {
+	fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
+		Name: capTestName, InstallState: winclient.CapabilityInstallStateNotPresent,
+		RestartPending: true,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("expected reboot warning on removal with RestartPending")
+	}
+	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "removal") {
+		t.Errorf("warning should name the removal op:\n%s", capJoinedDiags(resp.Diagnostics))
+	}
+}
+
+func TestCapabilityDelete_Handler_NotFoundSwallowed(t *testing.T) {
+	fake := &fakeCapabilityClient{
+		deleteErr: winclient.NewCapabilityError(winclient.CapabilityErrorNotFound, "gone", nil, nil),
+	}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete not_found must be swallowed, got %v", capDiagStrings(resp.Diagnostics))
+	}
+}
+
+func TestCapabilityDelete_Handler_ClientError(t *testing.T) {
+	fake := &fakeCapabilityClient{
+		deleteErr: winclient.NewCapabilityError(winclient.CapabilityErrorRemoveFailed, "cannot remove", nil, nil),
+	}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("remove_failed during Delete must surface as error")
+	}
+}
+
+func TestCapabilityDelete_Handler_NameFallsBackToID(t *testing.T) {
+	fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
+		Name: capTestName, InstallState: winclient.CapabilityInstallStateNotPresent,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id": capStrVal(capTestName),
+		// name intentionally null
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.lastDelete != capTestName {
+		t.Errorf("Delete should fall back to id, got %q", fake.lastDelete)
+	}
+}
+
+func TestCapabilityDelete_Handler_NilClient(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for unconfigured client")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ImportState
+// -----------------------------------------------------------------------------
+
+func TestCapabilityImportState_Handler(t *testing.T) {
+	r := &windowsCapabilityResource{}
+	resp := &resource.ImportStateResponse{State: capabilityState(t, nil)}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: capTestName}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if m.ID.ValueString() != capTestName || m.Name.ValueString() != capTestName {
+		t.Errorf("import state = id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
+	}
+	// Import installs nothing and reads nothing: computed attrs stay null
+	// until the first Read.
+	if !m.DisplayName.IsNull() || !m.InstallState.IsNull() || !m.Installed.IsNull() {
+		t.Errorf("import must set id/name only, got %+v", m)
+	}
+}

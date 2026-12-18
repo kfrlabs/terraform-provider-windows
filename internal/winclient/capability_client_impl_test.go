@@ -1,0 +1,948 @@
+// Package winclient — unit tests for CapabilityClientImpl.
+//
+// These tests stub the package-level seam runCapabilityPowerShell to inject
+// scripted stdout/stderr/err triples. They never open a real SSH connection.
+//
+// Edge cases covered (windows_capability spec v1):
+//
+//	limit_access without source -> invalid_parameter before any PS call
+//	already installed           -> Create/Update script skips Add (host-side)
+//	already absent              -> Delete is a silent no-op success
+//	not_found (unknown name)    -> Read (nil, nil), Create errors, Delete ok
+//	source_missing / download   -> typed kinds with DISM log hints
+//	restart_needed              -> restart_pending via side-channel OR
+//	transitional states         -> typed transitional_state errors on apply/delete
+//	module_missing              -> typed kind, script never exits the session
+//	timeout / transport / bad JSON -> timeout / unknown kinds
+package winclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+func newCapTestClient(t *testing.T) *CapabilityClientImpl {
+	t.Helper()
+	c, err := New(Config{
+		Host:                  "wincap01",
+		Username:              "u",
+		Password:              "p",
+		Timeout:               30 * time.Second,
+		InsecureIgnoreHostKey: BoolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return NewCapabilityClient(c)
+}
+
+// stubCapRun replaces runCapabilityPowerShell for the duration of a test.
+func stubCapRun(fn func(ctx context.Context, c *Client, script string) (string, string, error)) func() {
+	prev := runCapabilityPowerShell
+	runCapabilityPowerShell = fn
+	return func() { runCapabilityPowerShell = prev }
+}
+
+func capOK(t *testing.T, data any) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"ok": true, "data": data})
+	if err != nil {
+		t.Fatalf("marshal ok: %v", err)
+	}
+	return string(b) + "\n"
+}
+
+func capErr(t *testing.T, kind, msg string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"ok":      false,
+		"kind":    kind,
+		"message": msg,
+		"context": map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("marshal err: %v", err)
+	}
+	return string(b) + "\n"
+}
+
+func capData(name, state string) map[string]any {
+	return map[string]any{
+		"name":            name,
+		"display_name":    "Capability " + name,
+		"installed":       state == "Installed",
+		"install_state":   state,
+		"restart_pending": false,
+	}
+}
+
+func capApplyData(name, state string, restartNeeded, restartPending bool) map[string]any {
+	return map[string]any{
+		"capability":      capData(name, state),
+		"restart_needed":  restartNeeded,
+		"restart_pending": restartPending,
+		"online":          true,
+		"removed":         false,
+	}
+}
+
+const capTestName = "OpenSSH.Server~~~~0.0.1.0"
+
+// -----------------------------------------------------------------------------
+// CapabilityError type
+// -----------------------------------------------------------------------------
+
+func TestCapabilityError_ErrorAndUnwrap(t *testing.T) {
+	cause := errors.New("underlying")
+	e := NewCapabilityError(CapabilityErrorTimeout, "install timed out", cause,
+		map[string]string{"name": capTestName})
+	if !errors.Is(e, cause) {
+		t.Error("Unwrap mismatch")
+	}
+	msg := e.Error()
+	if !strings.Contains(msg, "timeout") || !strings.Contains(msg, "install timed out") ||
+		!strings.Contains(msg, "underlying") {
+		t.Errorf("Error() unexpected: %q", msg)
+	}
+	e2 := NewCapabilityError(CapabilityErrorNotFound, "gone", nil, nil)
+	if strings.Contains(e2.Error(), "<nil>") {
+		t.Errorf("no-cause Error leaks <nil>: %q", e2.Error())
+	}
+	if e2.Unwrap() != nil {
+		t.Error("Unwrap() should be nil when no cause")
+	}
+}
+
+func TestCapabilityError_Is_And_IsCapabilityError(t *testing.T) {
+	e := NewCapabilityError(CapabilityErrorNotFound, "x", nil, nil)
+	if !errors.Is(e, ErrCapabilityNotFound) {
+		t.Error("errors.Is(ErrCapabilityNotFound) should match by kind")
+	}
+	if errors.Is(e, ErrCapabilityPermissionDenied) {
+		t.Error("errors.Is across kinds should not match")
+	}
+	if !IsCapabilityError(e, CapabilityErrorNotFound) {
+		t.Error("IsCapabilityError should match")
+	}
+	if IsCapabilityError(errors.New("plain"), CapabilityErrorNotFound) {
+		t.Error("IsCapabilityError on plain error must be false")
+	}
+	if e.Is(errors.New("plain")) {
+		t.Error("Is against non-CapabilityError should be false")
+	}
+}
+
+func TestCapabilityError_Sentinels(t *testing.T) {
+	pairs := []struct {
+		s    *CapabilityError
+		kind CapabilityErrorKind
+	}{
+		{ErrCapabilityNotFound, CapabilityErrorNotFound},
+		{ErrCapabilityPermissionDenied, CapabilityErrorPermissionDenied},
+		{ErrCapabilitySourceMissing, CapabilityErrorSourceMissing},
+		{ErrCapabilityInvalidParameter, CapabilityErrorInvalidParameter},
+		{ErrCapabilityInstallFailed, CapabilityErrorInstallFailed},
+		{ErrCapabilityDownloadFailed, CapabilityErrorDownloadFailed},
+		{ErrCapabilityRemoveFailed, CapabilityErrorRemoveFailed},
+		{ErrCapabilityModuleMissing, CapabilityErrorModuleMissing},
+		{ErrCapabilityTransitionalState, CapabilityErrorTransitionalState},
+		{ErrCapabilityTimeout, CapabilityErrorTimeout},
+		{ErrCapabilityUnknown, CapabilityErrorUnknown},
+	}
+	for _, p := range pairs {
+		if p.s.Kind != string(p.kind) {
+			t.Errorf("sentinel kind = %q, want %q", p.s.Kind, p.kind)
+		}
+		if p.s.Resource != "windows_capability" {
+			t.Errorf("sentinel resource = %q, want windows_capability", p.s.Resource)
+		}
+	}
+}
+
+func TestMapCapabilityKind(t *testing.T) {
+	cases := map[string]CapabilityErrorKind{
+		"not_found":          CapabilityErrorNotFound,
+		"permission_denied":  CapabilityErrorPermissionDenied,
+		"source_missing":     CapabilityErrorSourceMissing,
+		"invalid_parameter":  CapabilityErrorInvalidParameter,
+		"install_failed":     CapabilityErrorInstallFailed,
+		"download_failed":    CapabilityErrorDownloadFailed,
+		"remove_failed":      CapabilityErrorRemoveFailed,
+		"module_missing":     CapabilityErrorModuleMissing,
+		"transitional_state": CapabilityErrorTransitionalState,
+		"timeout":            CapabilityErrorTimeout,
+		"unknown":            CapabilityErrorUnknown,
+		"":                   CapabilityErrorUnknown,
+		"weird_kind":         CapabilityErrorUnknown,
+	}
+	for in, want := range cases {
+		if got := mapCapabilityKind(in); got != want {
+			t.Errorf("mapCapabilityKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNewCapabilityClient_NotNil(t *testing.T) {
+	if newCapTestClient(t) == nil {
+		t.Fatal("NewCapabilityClient must not return nil")
+	}
+}
+
+func TestCapabilityClient_ImplementsInterface(t *testing.T) {
+	var _ CapabilityClient = (*CapabilityClientImpl)(nil)
+}
+
+// -----------------------------------------------------------------------------
+// Pure payload helpers
+// -----------------------------------------------------------------------------
+
+func TestToCapabilityState_Nil(t *testing.T) {
+	if toCapabilityState(nil) != nil {
+		t.Error("toCapabilityState(nil) must return nil")
+	}
+}
+
+func TestToCapabilityState_AllFieldsAndInstalledDerived(t *testing.T) {
+	got := toCapabilityState(&capabilityDataPayload{
+		Name: capTestName, DisplayName: "OpenSSH Server", Installed: true,
+		InstallState: "Installed", RestartPending: true,
+	})
+	if got.Name != capTestName || got.DisplayName != "OpenSSH Server" ||
+		!got.Installed || got.InstallState != CapabilityInstallStateInstalled || !got.RestartPending {
+		t.Errorf("unexpected: %+v", got)
+	}
+	// Payload disagreement: Installed is derived from InstallState.
+	staged := toCapabilityState(&capabilityDataPayload{
+		Name: capTestName, Installed: true, InstallState: "Staged",
+	})
+	if staged.Installed {
+		t.Error("Installed must be false when install_state is Staged, payload aside")
+	}
+	installed := toCapabilityState(&capabilityDataPayload{
+		Name: capTestName, Installed: false, InstallState: "Installed",
+	})
+	if !installed.Installed {
+		t.Error("Installed must be true when install_state is Installed, payload aside")
+	}
+	// Empty install_state keeps the payload Installed value.
+	empty := toCapabilityState(&capabilityDataPayload{Name: capTestName, Installed: true})
+	if !empty.Installed {
+		t.Error("empty install_state must keep payload Installed")
+	}
+}
+
+func TestStateFromCapabilityPayload(t *testing.T) {
+	if stateFromCapabilityPayload(nil, CapabilityInput{Name: capTestName}) != nil {
+		t.Error("nil payload must yield nil state")
+	}
+	if stateFromCapabilityPayload(&capabilityApplyPayload{}, CapabilityInput{Name: capTestName}) != nil {
+		t.Error("payload without capability must yield nil state")
+	}
+	in := CapabilityInput{Name: capTestName, Source: `C:\FoD`, LimitAccess: true}
+	p := &capabilityApplyPayload{
+		Capability:    &capabilityDataPayload{Name: capTestName, InstallState: "Installed"},
+		RestartNeeded: true,
+	}
+	st := stateFromCapabilityPayload(p, in)
+	if st == nil || !st.RestartPending {
+		t.Errorf("restart_needed side-channel must fold into RestartPending: %+v", st)
+	}
+	if st.Source != `C:\FoD` || !st.LimitAccess {
+		t.Errorf("source/limit_access must mirror input: %+v", st)
+	}
+	// restart_pending side-channel alone also folds in.
+	p2 := &capabilityApplyPayload{
+		Capability:     &capabilityDataPayload{Name: capTestName, InstallState: "Installed"},
+		RestartPending: true,
+	}
+	if st2 := stateFromCapabilityPayload(p2, in); st2 == nil || !st2.RestartPending {
+		t.Errorf("restart_pending side-channel must fold in: %+v", st2)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Input validation short-circuits (no PS call)
+// -----------------------------------------------------------------------------
+
+func TestCapabilityRead_EmptyName(t *testing.T) {
+	called := false
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	for _, name := range []string{"", "   "} {
+		if _, err := c.Read(context.Background(), name); !IsCapabilityError(err, CapabilityErrorInvalidParameter) {
+			t.Errorf("name %q: expected invalid_parameter, got %v", name, err)
+		}
+	}
+	if called {
+		t.Error("empty name must fail before any PS call")
+	}
+}
+
+func TestCapabilityCreate_EmptyName(t *testing.T) {
+	called := false
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Create(context.Background(), CapabilityInput{}); !IsCapabilityError(err, CapabilityErrorInvalidParameter) {
+		t.Errorf("expected invalid_parameter, got %v", err)
+	}
+	if called {
+		t.Error("empty name must fail before any PS call")
+	}
+}
+
+func TestCapabilityCreate_LimitAccessWithoutSource(t *testing.T) {
+	called := false
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	for _, op := range []string{"create", "update"} {
+		var err error
+		if op == "create" {
+			_, err = c.Create(context.Background(), CapabilityInput{Name: capTestName, LimitAccess: true})
+		} else {
+			_, err = c.Update(context.Background(), CapabilityInput{Name: capTestName, LimitAccess: true, Source: "  "})
+		}
+		if !IsCapabilityError(err, CapabilityErrorInvalidParameter) {
+			t.Errorf("%s: expected invalid_parameter, got %v", op, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "limit_access") {
+			t.Errorf("%s: error should mention limit_access: %v", op, err)
+		}
+	}
+	if called {
+		t.Error("limit_access without source must fail before any PS call")
+	}
+}
+
+func TestCapabilityDelete_EmptyName(t *testing.T) {
+	c := newCapTestClient(t)
+	if _, err := c.Delete(context.Background(), "  "); !IsCapabilityError(err, CapabilityErrorInvalidParameter) {
+		t.Errorf("expected invalid_parameter, got %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Read
+// -----------------------------------------------------------------------------
+
+func TestCapabilityRead_HappyPath_Installed(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return capOK(t, capData(capTestName, "Installed")), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Read(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if st == nil || st.Name != capTestName || !st.Installed || st.InstallState != CapabilityInstallStateInstalled {
+		t.Errorf("unexpected state: %+v", st)
+	}
+	if !strings.Contains(captured, "'"+capTestName+"'") {
+		t.Errorf("script missing psQuote'd name")
+	}
+	if !strings.Contains(captured, "Read-Capability -Name") {
+		t.Errorf("script must invoke Read-Capability")
+	}
+	if !strings.Contains(captured, "Get-WindowsCapability") {
+		t.Errorf("script must call Get-WindowsCapability")
+	}
+}
+
+func TestCapabilityRead_AllStatesReturned(t *testing.T) {
+	for _, state := range []string{"NotPresent", "Staged", "InstallPending", "UninstallPending"} {
+		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return capOK(t, capData(capTestName, state)), "", nil
+		})
+		c := newCapTestClient(t)
+		st, err := c.Read(context.Background(), capTestName)
+		restore()
+		if err != nil {
+			t.Fatalf("state %s: Read: %v", state, err)
+		}
+		// Winclient Read contract: every catalog-known capability is
+		// returned whatever its State; only the resource removes NotPresent.
+		if st == nil || string(st.InstallState) != state || st.Installed {
+			t.Errorf("state %s: unexpected %+v", state, st)
+		}
+	}
+}
+
+func TestCapabilityRead_NullData_NotFound(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return `{"ok":true,"data":null}` + "\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Read(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("null data must be (nil, nil), got %v", err)
+	}
+	if st != nil {
+		t.Errorf("expected nil state, got %+v", st)
+	}
+}
+
+func TestCapabilityRead_NotFoundViaKind(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "not_found", "No match was found"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Read(context.Background(), capTestName)
+	if err != nil {
+		t.Errorf("not_found should be swallowed by Read, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("expected nil state, got %+v", st)
+	}
+}
+
+func TestCapabilityRead_PermissionDenied(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "permission_denied", "Access is denied"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	_, err := c.Read(context.Background(), capTestName)
+	if !IsCapabilityError(err, CapabilityErrorPermissionDenied) {
+		t.Fatalf("expected permission_denied, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "Local Administrator") {
+		t.Errorf("missing admin hint: %s", err.Error())
+	}
+}
+
+func TestCapabilityRead_ModuleMissing(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "module_missing", "cmdlet not available"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorModuleMissing) {
+		t.Errorf("expected module_missing, got %v", err)
+	}
+}
+
+func TestCapabilityRead_UnknownKind(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "weird_kind", "boom"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown, got %v", err)
+	}
+}
+
+func TestCapabilityRead_TransportError(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "stdout-junk", "stderr-junk", errors.New("ssh: tcp reset")
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown, got %v", err)
+	}
+}
+
+func TestCapabilityRead_Timeout(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "", "", context.Canceled
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.Read(ctx, capTestName)
+	if !IsCapabilityError(err, CapabilityErrorTimeout) {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	if !strings.Contains(err.Error(), capTestName) {
+		t.Errorf("timeout error should reference capability name: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "many minutes") {
+		t.Errorf("timeout error should hint at long installs: %s", err.Error())
+	}
+}
+
+func TestCapabilityRead_NoEnvelope(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "WARNING: no JSON\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("missing envelope should yield unknown, got %v", err)
+	}
+}
+
+func TestCapabilityRead_MalformedJSON(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "{not:valid,json}\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("malformed JSON should yield unknown, got %v", err)
+	}
+}
+
+func TestCapabilityRead_UnparseablePayload(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return `{"ok":true,"data":"not-an-object"}` + "\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown for unparseable payload, got %v", err)
+	}
+}
+
+func TestCapabilityRead_QuoteEscaping(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return capOK(t, capData("Foo'Bar", "Installed")), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Read(context.Background(), "Foo'Bar"); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !strings.Contains(captured, "Foo''Bar") {
+		t.Errorf("single quote in name must be doubled by psQuote")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Create / Update (shared apply path)
+// -----------------------------------------------------------------------------
+
+func TestCapabilityCreate_HappyPath(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return capOK(t, capApplyData(capTestName, "Installed", false, false)), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Create(context.Background(), CapabilityInput{
+		Name: capTestName, Source: `C:\FoD`, LimitAccess: true,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if st == nil || !st.Installed || st.Name != capTestName {
+		t.Errorf("unexpected state: %+v", st)
+	}
+	if st.Source != `C:\FoD` || !st.LimitAccess {
+		t.Errorf("source/limit_access must mirror input: %+v", st)
+	}
+	for _, want := range []string{
+		"Invoke-CapabilityApply -Name '" + capTestName + "'",
+		`-Source 'C:\FoD'`,
+		"-LimitAccess:$true",
+		"Add-WindowsCapability",
+		"Ensure-CapabilityCmdlets",
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("create script missing %q", want)
+		}
+	}
+}
+
+func TestCapabilityCreate_RestartNeededSideChannel(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		// capability.restart_pending=false, restart_needed=true at top level.
+		return capOK(t, capApplyData(capTestName, "Installed", true, false)), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if st == nil || !st.RestartPending {
+		t.Errorf("restart_needed must surface as RestartPending: %+v", st)
+	}
+}
+
+func TestCapabilityCreate_ErrorKinds(t *testing.T) {
+	cases := []struct {
+		kind    string
+		want    CapabilityErrorKind
+		hintSub string
+	}{
+		{"not_found", CapabilityErrorNotFound, ""},
+		{"source_missing", CapabilityErrorSourceMissing, "dism.log"},
+		{"download_failed", CapabilityErrorDownloadFailed, "dism.log"},
+		{"transitional_state", CapabilityErrorTransitionalState, ""},
+		{"permission_denied", CapabilityErrorPermissionDenied, "Local Administrator"},
+		{"install_failed", CapabilityErrorInstallFailed, ""},
+		{"module_missing", CapabilityErrorModuleMissing, ""},
+		{"invalid_parameter", CapabilityErrorInvalidParameter, ""},
+	}
+	for _, tc := range cases {
+		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return capErr(t, tc.kind, "remote failure"), "", nil
+		})
+		c := newCapTestClient(t)
+		_, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+		restore()
+		if !IsCapabilityError(err, tc.want) {
+			t.Errorf("kind %s: expected %s, got %v", tc.kind, tc.want, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "capability create:") {
+			t.Errorf("kind %s: error should carry op prefix, got: %v", tc.kind, err)
+		}
+		if tc.hintSub != "" && !strings.Contains(err.Error(), tc.hintSub) {
+			t.Errorf("kind %s: missing hint %q in: %v", tc.kind, tc.hintSub, err)
+		}
+	}
+}
+
+func TestCapabilityCreate_Timeout(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "", "", context.Canceled
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := c.Create(ctx, CapabilityInput{Name: capTestName})
+	if !IsCapabilityError(err, CapabilityErrorTimeout) {
+		t.Errorf("expected timeout (wrapped), got %v", err)
+	}
+}
+
+func TestCapabilityCreate_TransportError(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "junk", "junk", errors.New("ssh: tcp reset")
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Create(context.Background(), CapabilityInput{Name: capTestName}); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown, got %v", err)
+	}
+}
+
+func TestCapabilityCreate_BadPayload(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return `{"ok":true,"data":42}` + "\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Create(context.Background(), CapabilityInput{Name: capTestName}); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown for bad payload, got %v", err)
+	}
+}
+
+func TestCapabilityCreate_NoCapabilityObject(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capOK(t, map[string]any{"capability": nil, "restart_needed": false}), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	_, err := c.Create(context.Background(), CapabilityInput{Name: capTestName})
+	if !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown for missing capability object, got %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "no capability object") {
+		t.Errorf("error should explain missing object: %v", err)
+	}
+}
+
+func TestCapabilityUpdate_HappyPath(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return capOK(t, capApplyData(capTestName, "Installed", false, true)), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Update(context.Background(), CapabilityInput{Name: capTestName})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if st == nil || !st.RestartPending {
+		t.Errorf("restart side-channel must fold in: %+v", st)
+	}
+	if !strings.Contains(captured, "-LimitAccess:$false") {
+		t.Errorf("limit_access=false must render -LimitAccess:$false")
+	}
+	if !strings.Contains(captured, "Invoke-CapabilityApply") {
+		t.Errorf("update must reuse the apply script")
+	}
+}
+
+func TestCapabilityUpdate_ErrorCarriesOpPrefix(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "install_failed", "add failed"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	_, err := c.Update(context.Background(), CapabilityInput{Name: capTestName})
+	if !IsCapabilityError(err, CapabilityErrorInstallFailed) {
+		t.Errorf("expected install_failed, got %v", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "capability update:") {
+		t.Errorf("update error should carry op prefix, got: %v", err)
+	}
+}
+
+// Script invariants: Add-WindowsCapability must never receive -Restart
+// (the cmdlet has none and the provider never reboots), and no script may
+// exit the shared persistent session.
+func TestCapabilityCreate_NoRestartParam(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		return capOK(t, capApplyData(capTestName, "Installed", true, true)), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Create(context.Background(), CapabilityInput{Name: capTestName, Source: `C:\FoD`, LimitAccess: true}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if strings.Contains(captured, "$params['Restart']") {
+		t.Error("script must not pass -Restart to Add-WindowsCapability")
+	}
+	if strings.Contains(captured, "Remove-WindowsCapability -Restart") || strings.Contains(captured, "Add-WindowsCapability -Restart") {
+		t.Error("script must never pass -Restart to the DISM capability cmdlets")
+	}
+	if !strings.Contains(captured, "RestartNeeded") {
+		t.Error("script must probe RestartNeeded defensively")
+	}
+	if !strings.Contains(captured, "Test-Path") {
+		t.Error("script must verify the source path host-side (Test-Path)")
+	}
+	if !strings.Contains(captured, "transitional_state") {
+		t.Error("script must refuse to race transitional CBS states")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Delete
+// -----------------------------------------------------------------------------
+
+func TestCapabilityDelete_HappyPath(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		d := capApplyData(capTestName, "NotPresent", true, false)
+		d["removed"] = true
+		return capOK(t, d), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateNotPresent {
+		t.Errorf("unexpected post-delete state: %+v", st)
+	}
+	if !st.RestartPending {
+		t.Errorf("restart_needed side-channel must reach the caller: %+v", st)
+	}
+	if !strings.Contains(captured, "Invoke-CapabilityRemove -Name '"+capTestName+"'") {
+		t.Errorf("delete script must invoke Invoke-CapabilityRemove with psQuote'd name")
+	}
+	if !strings.Contains(captured, "Remove-WindowsCapability") {
+		t.Errorf("delete script must call Remove-WindowsCapability")
+	}
+	// The invocation line must not carry install-only switches.
+	idx := strings.Index(captured, "Invoke-CapabilityRemove -Name")
+	line := captured[idx:]
+	if nl := strings.Index(line, "\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	for _, banned := range []string{"-Source", "-LimitAccess", "-Restart"} {
+		if strings.Contains(line, banned) {
+			t.Errorf("delete invocation must not pass %s: %q", banned, line)
+		}
+	}
+}
+
+func TestCapabilityDelete_NotFoundSwallowed(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capErr(t, "not_found", "no such capability"), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("Delete not_found must be a silent no-op, got %v", err)
+	}
+	if st != nil {
+		t.Errorf("expected nil state on not_found delete, got %+v", st)
+	}
+}
+
+func TestCapabilityDelete_NullCapabilitySynthesisesNotPresent(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return capOK(t, map[string]any{
+			"capability":      nil,
+			"restart_needed":  false,
+			"restart_pending": true,
+			"online":          true,
+			"removed":         false,
+		}), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if st == nil || st.Name != capTestName || st.InstallState != CapabilityInstallStateNotPresent {
+		t.Errorf("unexpected synthesised state: %+v", st)
+	}
+	if !st.RestartPending {
+		t.Error("pending-reboot probe must survive synthesis")
+	}
+}
+
+func TestCapabilityDelete_NullDataSynthesisesNotPresent(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return `{"ok":true,"data":null}` + "\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateNotPresent || st.RestartPending {
+		t.Errorf("unexpected synthesised state: %+v", st)
+	}
+}
+
+func TestCapabilityDelete_ErrorKinds(t *testing.T) {
+	cases := []struct {
+		kind string
+		want CapabilityErrorKind
+	}{
+		{"remove_failed", CapabilityErrorRemoveFailed},
+		{"transitional_state", CapabilityErrorTransitionalState},
+		{"permission_denied", CapabilityErrorPermissionDenied},
+		{"module_missing", CapabilityErrorModuleMissing},
+	}
+	for _, tc := range cases {
+		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return capErr(t, tc.kind, "remote failure"), "", nil
+		})
+		c := newCapTestClient(t)
+		_, err := c.Delete(context.Background(), capTestName)
+		restore()
+		if !IsCapabilityError(err, tc.want) {
+			t.Errorf("kind %s: expected %s, got %v", tc.kind, tc.want, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "capability delete:") {
+			t.Errorf("kind %s: error should carry op prefix, got: %v", tc.kind, err)
+		}
+	}
+}
+
+func TestCapabilityDelete_TransportError(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "", "", errors.New("connection refused")
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Delete(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("transport error must map to unknown, got %v", err)
+	}
+}
+
+func TestCapabilityDelete_BadPayload(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return `{"ok":true,"data":"oops"}` + "\n", "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	if _, err := c.Delete(context.Background(), capTestName); !IsCapabilityError(err, CapabilityErrorUnknown) {
+		t.Errorf("expected unknown for bad payload, got %v", err)
+	}
+}
+
+func TestCapabilityDelete_Timeout(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return "", "", context.DeadlineExceeded
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	time.Sleep(2 * time.Millisecond)
+	if _, err := c.Delete(ctx, capTestName); !IsCapabilityError(err, CapabilityErrorTimeout) {
+		t.Errorf("expected timeout, got %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Script invariants (persistent-session safety) across all operations
+// -----------------------------------------------------------------------------
+
+func TestCapabilityScripts_NoExitAndEnvelope(t *testing.T) {
+	var scripts []string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		scripts = append(scripts, script)
+		// Read wants a bare capability object; apply/delete want the
+		// apply payload. Emit the apply payload: Read's unmarshal of it
+		// into capabilityDataPayload yields a zero-ish name but no error,
+		// which is fine for invariant capture.
+		return capOK(t, capApplyData(capTestName, "Installed", false, false)), "", nil
+	})
+	defer restore()
+	c := newCapTestClient(t)
+	_, _ = c.Read(context.Background(), capTestName)
+	_, _ = c.Create(context.Background(), CapabilityInput{Name: capTestName, Source: `C:\FoD`, LimitAccess: true})
+	_, _ = c.Update(context.Background(), CapabilityInput{Name: capTestName})
+	_, _ = c.Delete(context.Background(), capTestName)
+	if len(scripts) != 4 {
+		t.Fatalf("expected 4 captured scripts, got %d", len(scripts))
+	}
+	for i, s := range scripts {
+		lower := strings.ToLower(s)
+		if strings.Contains(lower, "\nexit ") || strings.Contains(lower, "\nexit\n") || strings.HasSuffix(lower, "\nexit") {
+			t.Errorf("script %d must never invoke `exit` (kills the persistent session)", i)
+		}
+		if !strings.Contains(s, "Emit-OK") || !strings.Contains(s, "Emit-Err") {
+			t.Errorf("script %d must embed the Emit-OK/Emit-Err envelope helpers", i)
+		}
+		if !strings.Contains(s, "Ensure-CapabilityCmdlets") {
+			t.Errorf("script %d must guard the DISM cmdlets", i)
+		}
+		if !strings.Contains(s, "Get-WindowsCapability") {
+			t.Errorf("script %d must call Get-WindowsCapability", i)
+		}
+		if !strings.Contains(s, "Classify-Capability") {
+			t.Errorf("script %d must embed Classify-Capability", i)
+		}
+	}
+}
