@@ -12,6 +12,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
@@ -133,7 +134,13 @@ func (d *windowsCapabilityDataSource) Configure(_ context.Context, req datasourc
 // Read fetches the capability state from the remote Windows host via the
 // twin resource's CapabilityClient.Read.
 //
-// STUB (schema-architect): implementation lands in provider-coder step.
+// The twin client succeeds for every catalog-known capability whatever its
+// State (including NotPresent/Staged/pending, with installed=false unless
+// Installed), so callers can gate conditionally on install_state. Only a
+// name absent from the host catalog is an error: the client maps that to
+// (nil, nil) (or a typed not_found error), which this handler surfaces as a
+// hard "Data source not found" diagnostic (mirror windows_feature). A data
+// source never clears state for a missing entity.
 func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsCapabilityDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -149,9 +156,83 @@ func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.R
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
+	if d.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+
+	name := config.Name.ValueString()
 	tflog.Debug(ctx, "windows_capability data source Read", map[string]interface{}{
-		"name": config.Name.ValueString(),
+		"name": name,
 	})
 
-	resp.Diagnostics.AddError("not implemented", "windows_capability data source Read is not implemented yet.")
+	st, err := d.client.Read(ctx, name)
+	if err != nil {
+		if winclient.IsCapabilityError(err, winclient.CapabilityErrorNotFound) {
+			resp.Diagnostics.AddError(
+				fmt.Sprintf("Data source not found: windows_capability %q", name),
+				fmt.Sprintf("No Windows capability named %q was found on the target host. "+
+					"Verify the name with Get-WindowsCapability -Online on the target.", name),
+			)
+			return
+		}
+		addCapabilityDiag(&resp.Diagnostics, "Read windows_capability failed", err)
+		return
+	}
+	if st == nil {
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_capability %q", name),
+			fmt.Sprintf("No Windows capability named %q was found on the target host. "+
+				"Verify the name with Get-WindowsCapability -Online on the target.", name),
+		)
+		return
+	}
+
+	// install_state is pure-Computed with no schema validator (mirror
+	// windows_feature and the twin resource): an unexpected host spelling
+	// must surface as a Read-time error diagnostic, never be persisted.
+	switch st.InstallState {
+	case winclient.CapabilityInstallStateInstalled,
+		winclient.CapabilityInstallStateNotPresent,
+		winclient.CapabilityInstallStateStaged,
+		winclient.CapabilityInstallStateInstallPending,
+		winclient.CapabilityInstallStateUninstallPending:
+	default:
+		resp.Diagnostics.AddError(
+			"Unexpected Windows capability install state",
+			fmt.Sprintf("The host reported install state %q for capability %q; expected one of Installed, NotPresent, Staged, InstallPending, UninstallPending.", string(st.InstallState), st.Name),
+		)
+		return
+	}
+
+	// The host-returned canonical Name wins for both id and name (id ==
+	// name per spec); fall back to the configured name only when the host
+	// returned none. installed is true exactly when install_state is
+	// Installed, derived here as in the twin resource projection.
+	canonical := st.Name
+	if canonical == "" {
+		canonical = name
+	}
+	installed := st.Installed
+	if st.InstallState != "" {
+		installed = st.InstallState == winclient.CapabilityInstallStateInstalled
+	}
+
+	state := windowsCapabilityDataSourceModel{
+		ID:             types.StringValue(canonical),
+		Name:           types.StringValue(canonical),
+		DisplayName:    types.StringValue(st.DisplayName),
+		Installed:      types.BoolValue(installed),
+		InstallState:   types.StringValue(string(st.InstallState)),
+		RestartPending: types.BoolValue(st.RestartPending),
+		Timeouts:       config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_capability data source Read end", map[string]interface{}{
+		"id":            state.ID.ValueString(),
+		"install_state": state.InstallState.ValueString(),
+		"installed":     state.Installed.ValueBool(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
