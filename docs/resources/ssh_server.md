@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Manages the OpenSSH Server (sshd) of a remote Windows machine over SSH/PowerShell.
   Writes the sshd_config global directives (Port, PasswordAuthentication, PubkeyAuthentication, PermitEmptyPasswords, StrictModes), generates missing host keys as SYSTEM, manages per-user authorized_keys with strict ACLs, and owns the sshd service state/startup plus the inbound firewall rule.
-  The configuration is a singleton: the host always has exactly one sshd_config, so creating this resource never provisions anything new — it applies in place, validates every write with sshd -t before (re)starting sshd, and restarts sshd only when the effective config changed. Globals are always written before the first Match block; Match blocks and unknown directives are preserved verbatim.
+  The configuration is a singleton: the host always has exactly one sshd_config, so creating this resource never provisions anything new — it applies in place, validates every write with sshd -t before (re)starting sshd, and restarts sshd only when the effective config changed. Restarts and stops are detached (~5 s delay, launched via CIM Win32_Process.Create so they survive session teardown) so the result is delivered before sshd drops the transport; a restart is reported optimistically and the detached outcome is logged to %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log on the target host. Globals are always written before the first Match block; Match blocks and unknown directives are preserved verbatim.
   Destroy never uninstalls OpenSSH: it removes managed authorized_keys entries and the managed firewall rule, restores Port 22 + pubkey defaults, and leaves sshd running. Changing the port or the in-use auth method drops the provider's own SSH session: the apply completes server-side first, then the client reconnects.
   Import format: the fixed singleton id sshd (e.g. terraform import windows_ssh_server.this sshd).
 ---
@@ -16,7 +16,7 @@ Manages the OpenSSH Server (sshd) of a remote Windows machine over SSH/PowerShel
 
 Writes the `sshd_config` global directives (`Port`, `PasswordAuthentication`, `PubkeyAuthentication`, `PermitEmptyPasswords`, `StrictModes`), generates missing host keys as `SYSTEM`, manages per-user `authorized_keys` with strict ACLs, and owns the `sshd` service state/startup plus the inbound firewall rule.
 
-The configuration is a **singleton**: the host always has exactly one `sshd_config`, so creating this resource never provisions anything new — it applies in place, validates every write with `sshd -t` before (re)starting sshd, and restarts sshd only when the effective config changed. Globals are always written before the first `Match` block; `Match` blocks and unknown directives are preserved verbatim.
+The configuration is a **singleton**: the host always has exactly one `sshd_config`, so creating this resource never provisions anything new — it applies in place, validates every write with `sshd -t` before (re)starting sshd, and restarts sshd only when the effective config changed. Restarts and stops are detached (~5 s delay, launched via CIM `Win32_Process.Create` so they survive session teardown) so the result is delivered before sshd drops the transport; a restart is reported optimistically and the detached outcome is logged to `%SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log` on the target host. Globals are always written before the first `Match` block; `Match` blocks and unknown directives are preserved verbatim.
 
 **Destroy never uninstalls OpenSSH:** it removes managed `authorized_keys` entries and the managed firewall rule, restores `Port 22` + pubkey defaults, and leaves sshd running. **Changing the port or the in-use auth method drops the provider's own SSH session:** the apply completes server-side first, then the client reconnects.
 
@@ -90,14 +90,14 @@ output "ssh_server_config_hash" {
 
 ### Optional
 
-- `authorized_keys` (Map of String) Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); a null (unconfigured) map leaves all key files untouched. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.
+- `authorized_keys` (Map of String) Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); an empty non-null map (`{}`) is authoritative removal of all managed keys and projects to an empty map in state; a null (unconfigured) map leaves all key files untouched. Key content must be printable ASCII (tab and newline allowed) and must not contain lines shaped like the provider's `BEGIN`/`END terraform windows_ssh_server` managed markers. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.
 - `firewall_enabled` (Boolean) Whether the inbound firewall rule for the sshd port is managed.
 - `password_authentication` (Boolean) Whether password authentication is allowed.
 - `permit_empty_passwords` (Boolean) Whether empty passwords are permitted (strongly discouraged).
 - `port` (Number) TCP port sshd listens on (`sshd_config` `Port` directive, mirrored in the firewall rule).
 - `pubkey_authentication` (Boolean) Whether public key authentication is allowed.
 - `service_startup` (String) sshd service startup type. One of `Automatic`, `Manual`, `Disabled`.
-- `service_state` (String) Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults).
+- `service_state` (String) Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). `stopped` is eventually consistent (~5 s): the apply returns before the detached stop lands, so state briefly still reports `running` and converges on the next refresh.
 - `strict_modes` (Boolean) `StrictModes` directive for user key files (does not cover host keys, which are always strict).
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
