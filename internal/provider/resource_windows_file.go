@@ -425,6 +425,17 @@ func (r *windowsFileResource) Delete(ctx context.Context, req resource.DeleteReq
 	}
 }
 
+// effectiveSourceURLSHA256 resolves the digest a provider-side download is
+// verified against: a known config value wins (including known-empty),
+// otherwise the plan value (which may itself be null/unknown/empty). The
+// caller treats null/unknown/"" as empty, fail-closed (#518).
+func effectiveSourceURLSHA256(plan, config *windowsFileModel) types.String {
+	if !config.SourceURLSHA256.IsNull() && !config.SourceURLSHA256.IsUnknown() {
+		return config.SourceURLSHA256
+	}
+	return plan.SourceURLSHA256
+}
+
 // setFile resolves the content and performs the write, then folds the observed
 // state back into the model.
 func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windowsFileModel, op string, diags *diag.Diagnostics) {
@@ -460,6 +471,26 @@ func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windows
 		if !ok {
 			return
 		}
+		// Apply-time backstop for the #204 HTTP gate (#518): the validator
+		// defers an unknown digest to plan, so a digest that stays unknown
+		// through plan (known-after-apply) and resolves empty here must not
+		// be fetched over plaintext HTTP and written unverified. (Digests
+		// known at plan were already gated by the validator.) Resolve from
+		// config when known, else plan, and refuse before any fetch.
+		effectiveDigest := effectiveSourceURLSHA256(plan, config)
+		if strings.HasPrefix(strings.ToLower(plan.SourceURL.ValueString()), "http://") &&
+			(effectiveDigest.IsNull() || effectiveDigest.IsUnknown() || effectiveDigest.ValueString() == "") {
+			diags.AddAttributeError(path.Root("source_url_sha256"),
+				"source_url_sha256 is required for http:// source_url",
+				"A file fetched over plaintext HTTP without a pinned digest can be substituted by "+
+					"anyone on the network path before it is written to the host. "+
+					"Set source_url_sha256 or switch source_url to https://.")
+			return
+		}
+		// Align the plan model with the digest actually verified below, so
+		// Create/Update persist it in state (no unknown values allowed there).
+		// No-op when effectiveDigest is plan-derived (config null/unknown).
+		plan.SourceURLSHA256 = effectiveDigest
 		if plan.SourceURLInsecureSkipVerify.ValueBool() {
 			diags.AddAttributeWarning(path.Root("source_url_insecure_skip_verify"),
 				"TLS verification disabled",
@@ -472,7 +503,7 @@ func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windows
 			diags.AddError(fmt.Sprintf("File %s failed: download error", op), err.Error())
 			return
 		}
-		if want := strings.ToLower(plan.SourceURLSHA256.ValueString()); want != "" {
+		if want := strings.ToLower(effectiveDigest.ValueString()); want != "" {
 			if got := sha256Hex(body); got != want {
 				diags.AddError(fmt.Sprintf("File %s failed: checksum mismatch", op),
 					fmt.Sprintf("source_url_sha256 is %s but the downloaded payload hashes to %s", want, got))

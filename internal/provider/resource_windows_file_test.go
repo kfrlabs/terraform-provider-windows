@@ -7,8 +7,11 @@ package provider
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -244,10 +247,57 @@ func typesStringValue(s string) types.String { return types.StringValue(s) }
 // mirrors legacyPackageSourceValidator posture from issue #175)
 // ---------------------------------------------------------------------------
 
-// fileSourceTestConfig builds a tfsdk.Config driving the cross-field
-// validator. Empty sourceURL/sha256/downloadOn mean null; insecure is always
-// set explicitly since the attribute defaults to false.
-func fileSourceTestConfig(t *testing.T, schemaResp *resource.SchemaResponse, sourceURL, sha256, downloadOn string, insecure bool) tfsdk.Config {
+// fileStringState is a tri-state for validator test configs: null, a known
+// value (possibly ""), or unknown. The zero value is null; see
+// fileStringFromLegacy for the historical "" -> null mapping.
+type fileStringStateKind int
+
+const (
+	fileStringNullKind fileStringStateKind = iota
+	fileStringKnownKind
+	fileStringUnknownKind
+)
+
+type fileStringState struct {
+	kind  fileStringStateKind
+	value string // known value only; may be ""
+}
+
+func fileStringNull() fileStringState { return fileStringState{kind: fileStringNullKind} }
+
+func fileStringKnown(v string) fileStringState {
+	return fileStringState{kind: fileStringKnownKind, value: v}
+}
+
+func fileStringUnknown() fileStringState {
+	return fileStringState{kind: fileStringUnknownKind}
+}
+
+func (s fileStringState) tftypesValue() tftypes.Value {
+	switch s.kind {
+	case fileStringUnknownKind:
+		return tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	case fileStringKnownKind:
+		return tftypes.NewValue(tftypes.String, s.value)
+	default:
+		return tftypes.NewValue(tftypes.String, nil)
+	}
+}
+
+// fileStringFromLegacy preserves the historical string mapping used by
+// fileSourceValidatorDiags: "" means null, any other string is a known value.
+func fileStringFromLegacy(s string) fileStringState {
+	if s == "" {
+		return fileStringNull()
+	}
+	return fileStringKnown(s)
+}
+
+// fileSourceTestConfigStates builds a tfsdk.Config driving the cross-field
+// validator. Empty sourceURL means null; insecure is always set explicitly
+// since the attribute defaults to false. sha256/downloadOn are tri-state so
+// known-empty and unknown are distinguishable from null.
+func fileSourceTestConfigStates(t *testing.T, schemaResp *resource.SchemaResponse, sourceURL string, sha256, downloadOn fileStringState, insecure bool) tfsdk.Config {
 	t.Helper()
 	str := tftypes.String
 	b := tftypes.Bool
@@ -295,10 +345,10 @@ func fileSourceTestConfig(t *testing.T, schemaResp *resource.SchemaResponse, sou
 		"content_wo_version":              tftypes.NewValue(str, nil),
 		"source":                          tftypes.NewValue(str, nil),
 		"source_url":                      strOrNull(sourceURL),
-		"source_url_sha256":               strOrNull(sha256),
+		"source_url_sha256":               sha256.tftypesValue(),
 		"source_url_headers":              tftypes.NewValue(tftypes.Map{ElementType: str}, nil),
 		"source_url_insecure_skip_verify": tftypes.NewValue(b, insecure),
-		"download_on":                     strOrNull(downloadOn),
+		"download_on":                     downloadOn.tftypesValue(),
 		"encoding":                        tftypes.NewValue(str, nil),
 		"overwrite":                       tftypes.NewValue(b, nil),
 		"create_parents":                  tftypes.NewValue(b, nil),
@@ -318,6 +368,12 @@ func fileSourceTestConfig(t *testing.T, schemaResp *resource.SchemaResponse, sou
 
 func fileSourceValidatorDiags(t *testing.T, sourceURL, sha256, downloadOn string, insecure bool) diag.Diagnostics {
 	t.Helper()
+	return fileSourceValidatorDiagsWithStates(t, sourceURL,
+		fileStringFromLegacy(sha256), fileStringFromLegacy(downloadOn), insecure)
+}
+
+func fileSourceValidatorDiagsWithStates(t *testing.T, sourceURL string, sha256, downloadOn fileStringState, insecure bool) diag.Diagnostics {
+	t.Helper()
 	r, ok := NewWindowsFileResource().(*windowsFileResource)
 	if !ok {
 		t.Fatalf("expected *windowsFileResource, got %T", r)
@@ -332,7 +388,7 @@ func fileSourceValidatorDiags(t *testing.T, sourceURL, sha256, downloadOn string
 	}
 	resp := &resource.ValidateConfigResponse{}
 	validator.ValidateResource(context.Background(), resource.ValidateConfigRequest{
-		Config: fileSourceTestConfig(t, schemaResp, sourceURL, sha256, downloadOn, insecure),
+		Config: fileSourceTestConfigStates(t, schemaResp, sourceURL, sha256, downloadOn, insecure),
 	}, resp)
 	return resp.Diagnostics
 }
@@ -1265,5 +1321,117 @@ func TestWindowsFileUpdate_NoopRefreshFileGone(t *testing.T) {
 	}
 	if fc.readCalls != 1 {
 		t.Errorf("vanished file must refresh via Read once, got readCalls=%d", fc.readCalls)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #518 apply-time HTTP backstop (reviewer finding 1)
+// ---------------------------------------------------------------------------
+
+// TestWindowsFileSetFile_HTTPDigestBackstop exercises setFile directly — the
+// seam both Create and Update funnel plan+config into — with the fake client
+// above and a loopback httptest server. A digest unknown through plan
+// (known-after-apply) resolving empty must be refused before any fetch over
+// plaintext HTTP; a config-known digest must be the one verified against.
+func TestWindowsFileSetFile_HTTPDigestBackstop(t *testing.T) {
+	payload := []byte("payload-518")
+	digest := sha256Hex(payload)
+	wrongDigest := sha256Hex([]byte("other-payload"))
+	const httpSummary = "source_url_sha256 is required for http:// source_url"
+
+	cases := []struct {
+		name           string
+		planSHA        types.String
+		configSHA      types.String
+		tls            bool
+		insecure       bool
+		wantErrSub     string // substring expected in some error summary, if set
+		wantHTTPPath   bool   // an error must be on source_url_sha256
+		wantCalls      int32
+		wantSet        int
+		wantPlanDigest string // if set, plan.SourceURLSHA256 must be known and equal this after setFile
+	}{
+		{"plan unknown + config known-empty blocks http before download", types.StringUnknown(), types.StringValue(""), false, false, httpSummary, true, 0, 0, ""},
+		{"config known-empty overrides valid plan digest blocks http before download", types.StringValue(digest), types.StringValue(""), false, false, httpSummary, true, 0, 0, ""},
+		{"plan unknown + config valid digest verifies and proceeds", types.StringUnknown(), types.StringValue(digest), false, false, "", false, 1, 1, digest},
+		{"plan unknown + config wrong digest fails checksum before Set", types.StringUnknown(), types.StringValue(wrongDigest), false, false, "checksum mismatch", false, 1, 0, ""},
+		{"config null falls back to valid plan digest", types.StringValue(digest), types.StringNull(), false, false, "", false, 1, 1, digest},
+		{"https with empty effective digest still proceeds", types.StringUnknown(), types.StringValue(""), true, true, "", false, 1, 1, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				_, _ = w.Write(payload)
+			})
+			var srv *httptest.Server
+			if tc.tls {
+				srv = httptest.NewTLSServer(handler)
+			} else {
+				srv = httptest.NewServer(handler)
+			}
+			t.Cleanup(srv.Close)
+
+			mk := func(sha types.String) windowsFileModel {
+				return windowsFileModel{
+					Path:                        types.StringValue(`C:\Temp\file.bin`),
+					SourceURL:                   types.StringValue(srv.URL),
+					SourceURLSHA256:             sha,
+					SourceURLHeaders:            types.MapNull(types.StringType),
+					SourceURLInsecureSkipVerify: types.BoolValue(tc.insecure),
+					DownloadOn:                  types.StringValue(fileDownloadOnTerraform),
+					Encoding:                    types.StringValue(fileEncodingUTF8),
+					Overwrite:                   types.BoolValue(true),
+					CreateParents:               types.BoolValue(true),
+					Attributes:                  types.SetNull(types.StringType),
+				}
+			}
+			plan, config := mk(tc.planSHA), mk(tc.configSHA)
+			fc := &fakeFileResourceClient{setOut: &winclient.FileState{
+				Path:          `C:\Temp\file.bin`,
+				SHA256:        digest,
+				SizeBytes:     int64(len(payload)),
+				LastWriteTime: "2026-12-19T00:00:00Z",
+			}}
+			r := &windowsFileResource{client: fc}
+			var diags diag.Diagnostics
+			r.setFile(context.Background(), &plan, &config, "Create", &diags)
+
+			if got := diags.HasError(); got != (tc.wantErrSub != "") {
+				t.Errorf("HasError()=%v, want error=%v (diags: %v)", got, tc.wantErrSub != "", fileUpdateDiagStrings(diags))
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("server requests=%d, want %d (blocked case must not fetch)", got, tc.wantCalls)
+			}
+			if fc.setCalls != tc.wantSet {
+				t.Errorf("Set calls=%d, want %d", fc.setCalls, tc.wantSet)
+			}
+			if tc.wantPlanDigest != "" {
+				if plan.SourceURLSHA256.IsUnknown() || plan.SourceURLSHA256.IsNull() {
+					t.Errorf("plan.SourceURLSHA256 must be known after setFile (unknown=%v, null=%v), want verified digest %q",
+						plan.SourceURLSHA256.IsUnknown(), plan.SourceURLSHA256.IsNull(), tc.wantPlanDigest)
+				} else if got := plan.SourceURLSHA256.ValueString(); got != tc.wantPlanDigest {
+					t.Errorf("plan.SourceURLSHA256=%q, want verified digest %q", got, tc.wantPlanDigest)
+				}
+			}
+			if tc.wantErrSub != "" {
+				foundSub, foundPath := false, false
+				for _, d := range diags {
+					if strings.Contains(d.Summary(), tc.wantErrSub) {
+						foundSub = true
+					}
+					if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("source_url_sha256")) {
+						foundPath = true
+					}
+				}
+				if !foundSub {
+					t.Errorf("expected an error containing %q, got: %v", tc.wantErrSub, fileUpdateDiagStrings(diags))
+				}
+				if tc.wantHTTPPath && !foundPath {
+					t.Errorf("expected an error on source_url_sha256, got: %v", fileUpdateDiagStrings(diags))
+				}
+			}
+		})
 	}
 }

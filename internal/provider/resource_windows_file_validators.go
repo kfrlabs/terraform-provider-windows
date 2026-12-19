@@ -120,14 +120,18 @@ func (v fileCrossFieldValidator) ValidateResource(ctx context.Context, req resou
 	}
 
 	// CV-4: the host downloading on its own can only be verified by a pinned digest.
-	if cfg.DownloadOn.ValueString() == fileDownloadOnTarget &&
+	// Unknown values (e.g. var/local/ternary-derived at `terraform validate`
+	// time) defer to plan, where they are known: an unknown string's
+	// ValueString() is "", which would otherwise falsely trip this check (#518).
+	if !cfg.DownloadOn.IsUnknown() && cfg.DownloadOn.ValueString() == fileDownloadOnTarget &&
+		!cfg.SourceURLSHA256.IsUnknown() &&
 		(cfg.SourceURLSHA256.IsNull() || cfg.SourceURLSHA256.ValueString() == "") {
 		resp.Diagnostics.AddAttributeError(path.Root("source_url_sha256"),
 			"source_url_sha256 is required",
 			`download_on = "target" requires source_url_sha256: the provider never sees the payload, so a pinned digest is the only integrity check available.`)
 	}
 
-	if cfg.DownloadOn.ValueString() == fileDownloadOnTarget && cfg.SourceURL.IsNull() {
+	if !cfg.DownloadOn.IsUnknown() && cfg.DownloadOn.ValueString() == fileDownloadOnTarget && cfg.SourceURL.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("download_on"),
 			"download_on requires source_url",
 			`download_on only applies to source_url.`)
@@ -148,9 +152,15 @@ func (v fileCrossFieldValidator) ValidateResource(ctx context.Context, req resou
 	// verification, so a compromised mirror or account can ship a trojaned
 	// payload unnoticed. A pinned digest also keeps plans local.
 	// (An http:// URL without a digest errors below instead of warning;
-	// download_on = "target" without a digest already errored above as CV-4.)
+	// download_on = "target" without a digest already errored above as CV-4,
+	// or deferred to plan when the digest/download_on is unknown.)
 	digestMissing := cfg.SourceURLSHA256.IsNull() || cfg.SourceURLSHA256.IsUnknown() ||
 		cfg.SourceURLSHA256.ValueString() == ""
+	// The HTTP error below only fires on a known-missing digest: an unknown
+	// digest defers to plan, where it is known (#518). digestMissing keeps
+	// counting unknown so the unpinned-URL warning below is unchanged.
+	digestMissingKnown := !cfg.SourceURLSHA256.IsUnknown() &&
+		(cfg.SourceURLSHA256.IsNull() || cfg.SourceURLSHA256.ValueString() == "")
 	urlKnown := !cfg.SourceURL.IsNull() && !cfg.SourceURL.IsUnknown() &&
 		cfg.SourceURL.ValueString() != ""
 	isHTTP := urlKnown && strings.HasPrefix(strings.ToLower(cfg.SourceURL.ValueString()), "http://")
@@ -162,7 +172,7 @@ func (v fileCrossFieldValidator) ValidateResource(ctx context.Context, req resou
 		// is intentional: both rules are violated and each message is
 		// actionable on its own. Unlike legacy_package, there is no early
 		// return here because CV-4 and this gate check distinct conditions.
-		if digestMissing {
+		if digestMissingKnown {
 			resp.Diagnostics.AddAttributeError(path.Root("source_url_sha256"),
 				"source_url_sha256 is required for http:// source_url",
 				"A file fetched over plaintext HTTP without a pinned digest can be substituted by "+
