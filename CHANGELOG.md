@@ -31,6 +31,15 @@ All notable changes to this project will be documented in this file.
   capabilities and `remove_unused_languages` pruning apply in place.
   `reboot_required` reports a pending reboot (the provider never reboots
   automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+- `windows_capability` resource: manages a single Windows Capability
+  (Feature on Demand) via `Get/Add/Remove-WindowsCapability` — installs
+  only if not present, destroy removes only if present. One capability
+  per resource (use `for_each` over a set of names for batch installs);
+  optional on-host `source` payload with `limit_access` (never passed to
+  reads/removes); `install_state`/`installed`/`display_name` observed on
+  read and `restart_pending` plus a reboot-required warning (the provider
+  never reboots automatically). Import by exact capability name (e.g.
+  `OpenSSH.Server~~~~0.0.1.0`).
 
 ### Data Sources
 
@@ -41,6 +50,7 @@ All notable changes to this project will be documented in this file.
 - `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
 - `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
 - `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error).
+- `windows_capability` data source: reads the observed state of a single Windows Capability (Feature on Demand) without managing it — lookup by exact `name` (e.g. `OpenSSH.Server~~~~0.0.1.0`); reports `display_name`, `install_state` and `installed` (true exactly when Installed; NotPresent/Staged/pending states still succeed) plus `restart_pending`; a name absent from the host catalog is a hard read error.
 
 ### Fixed
 

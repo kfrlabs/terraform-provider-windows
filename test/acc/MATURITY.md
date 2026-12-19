@@ -7,7 +7,9 @@ lanes in `.github/testacc-groups.json`, matrix `2612111544`
 campaign `2612112151` (`iis_binding` 10 aggressive cycles, F16+F17 fixed,
 PR pending), replay `2612131324` (`iis_app_pool` lifecycle/idempotence/import,
 6/6 pass, 0 findings), `ssh_server` cycles `2612181735`+`2612181945`
-(2 clean cycles after fix loops, F05–F18 fixed live, 0 open).
+(2 clean cycles after fix loops, F05–F18 fixed live, 0 open), `capability`
+cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
+`feat/windows-capability-2612182145`).
 
 ## Scale
 
@@ -19,11 +21,11 @@ PR pending), replay `2612131324` (`iis_app_pool` lifecycle/idempotence/import,
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (36 resources)
+## Overview (37 resources)
 
-Mature: 34 · Partial: 1 · Standard CI: 1.
+Mature: 35 · Partial: 1 · Standard CI: 1.
 
-### Mature (33)
+### Mature (35)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -61,6 +63,7 @@ Mature: 34 · Partial: 1 · Standard CI: 1.
 | `file` | 11 cycles total, PR #453 merged (F03, commit `c6c59c9`) + PR #477 merged (matrix docs), 3 `regress-*` | #422 ghost DOS names (`NUL.txt`, `COM1`, trailing space) → `validateFinalPathSegment` plan guard, re-verified live on 7 novel spellings. F03 (high) `content_base64` adoption: non-empty plan + silently cleared `archive` bit → `UseStateForUnknown` on `attributes` + `fileUpdateIsNoop` + unknown-marking, re-verified live (bytes intact, `Archive` kept, mtime unbumped, empty re-plan). Regressions: `regress-F01` (hidden/readonly/archive transition with `-Force` controls), `regress-F02` (`content_wo`/encoding gates without secret leak), `regress-F03` (`content_base64` adoption without rewrite). Decisions 2026-12-11: F01 `Hidden not enforced` closed as `scenario_error`/`wontfix` and monitored (origin check without `-Force` is blind under PS 5.1, 4/4 clean replays, green rechecks); F02/F04/F05 confirmed `scenario_error`/`wontfix` (core echoes, authoring bugs). 0 residue. Promoted to Mature (matrix 2612111544). |
 | `language_pack` | PR #513 (resource + twin datasource) + cycles 2612141352 (3 cycles resource-only, F01/F02/F05, 4 `regress-*`) + replay 2612151325 (2 cycles, `STOP_WHEN_CLEAN=2` cycles 1–2, 18 scenarios, 0 findings) | F01 (high) null-plan echo-back → plan-value preservation; F02 (high) 4-tilde FoD names → 3-tilde spelling; F05 (high) `Get-Culture` drift blindness → `LocaleName` registry read. All fixed + re-verified live (rechecks in replay cycles 1–2). Twin datasource (language + 11 live fields + `timeouts`; input mirrors dropped per review) proven live: resource↔data 11-field equality, `not_found` hard error, BCP-47 plan rejection, `timeouts = {}` attribute syntax. F03 wontfix (FoD install E_ACCESSDENIED on 203, raw-reproducible). 0 open, 0 residue, 203 never rebooted. |
 | `ssh_server` | Cycles 2612181735 (cycle 2: regress-F02/F01 + lifecycle/idempotence/import/datasource/drift, 7/7 PASS after fix loops) + 2612181945 (cycle 3: inputs/negative/adversarial/drift + delete-twin, 11/11 PASS after fix loop; `STOP_WHEN_CLEAN=2` cycles 2–3), branch `feat/windows-ssh_server-2612151840`, F05–F08/F12/F14–F18 fixed, `regress-F01`/`F02`/`F16`/`F17`/`F18` | Singleton managing the lab's own SSH transport — connection-safe levers only (port 22/pubkey pinned, sshd never stopped, baseline verified after every scenario). F01/F06 (critical) `administrators_authorized_keys` lockouts → marker-gated strip + strict ACL/`/setowner` repair + real-CRLF joins (literal `\r\n` glue removed) + parenthesized marker emission; F07 detached sshd restart → CIM `Win32_Process.Create` spawn with PID/log-landed proof; F08 config ACL repair after `Move-Item` + trailing-blank trims; F12 `config_hash` plan-modifier removed; F16 empty-map `MapValEmpty` hint projection; F17 ASCII-only `authorized_keys` validation; F18 marker-line rejection + parser guard. Twin datasource (`windows_ssh_server.live`) proven in cycle 2 (hash/id/config equality + ds-only read). All fixes re-verified live. 0 open, 0 residue. |
+| `capability` | Cycles 2612182255 (3 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift; `STOP_WHEN_CLEAN=2` not met consecutively — cycle 2 reset by findings), branch `feat/windows-capability-2612182145`, F05/F06, 2 `regress-*` | Resource + twin datasource (same type name) delivered together. F05 (high) data source fabricated `id=<bogus>, installed=false` for catalog-absent names → hard `Data source not found`; F06 (medium) bogus-name apply misclassified `download_failed`/postcheck → typed `not_found`/`precheck` before Add. Both fixed + re-verified live (`regress-F05`/`regress-F06`). Proven live: installed no-op/idempotence, import + empty plan, in-place source updates, validators, injection inertness, catalog-absent errors, drift surfaces. Real Add/Remove lifecycle NOT live-proven on 203 (CBS `0x80070005` denies even raw elevated `Add-WindowsCapability`; documented env skip, cf. `language_pack` F03). 0 open, 0 residue. |
 
 ### Partial (1) — open findings, no fix
 
