@@ -209,16 +209,21 @@ func TestValidateSSHServerInput(t *testing.T) {
 // Canonical string + config hash
 // ---------------------------------------------------------------------------
 
+// sshServerCanonicalV2Want is the pinned canonical_hash_v2 string for the
+// legacy defaults state (22/yes/yes/no/yes, gap-4 scalars at sshd
+// defaults, every list absent). Field separator \x1f.
+const sshServerCanonicalV2Want = "Port=22\x1fPasswordAuthentication=yes\x1fPubkeyAuthentication=yes\x1fPermitEmptyPasswords=no\x1fStrictModes=yes\x1fListenAddress=<absent>\x1fAddressFamily=any\x1fProtocol=2\x1fKexAlgorithms=<absent>\x1fCiphers=<absent>\x1fMACs=<absent>\x1fHostKeyAlgorithms=<absent>\x1fHostKey=<absent>\x1fAuthenticationMethods=<absent>\x1fLogLevel=INFO\x1fSyslogFacility=AUTH\x1fMaxAuthTries=6\x1fMaxSessions=10\x1fMaxStartups=10:30:100\x1fLoginGraceTime=120\x1fClientAliveInterval=0\x1fClientAliveCountMax=3\x1fSubsystem=<absent>\x1fExtraConfigLines=<absent>\x1fManagedMatchBlocks=<absent>"
+
 func TestSSHServerCanonical_Exact(t *testing.T) {
 	got := sshServerCanonical(22, true, true, false, true)
-	want := "Port=22;PasswordAuthentication=yes;PubkeyAuthentication=yes;PermitEmptyPasswords=no;StrictModes=yes"
+	want := sshServerCanonicalV2Want
 	if got != want {
 		t.Errorf("canonical = %q, want %q", got, want)
 	}
 }
 
 func TestSSHServerConfigHash_PinAndChangeSignal(t *testing.T) {
-	sum := sha256.Sum256([]byte("Port=22;PasswordAuthentication=yes;PubkeyAuthentication=yes;PermitEmptyPasswords=no;StrictModes=yes"))
+	sum := sha256.Sum256([]byte(sshServerCanonicalV2Want))
 	want := hex.EncodeToString(sum[:])
 	if got := sshServerConfigHash(22, true, true, false, true); got != want {
 		t.Errorf("hash = %q, want pinned sha256 %q", got, want)
@@ -273,7 +278,7 @@ func TestStateFromData_NilMaps(t *testing.T) {
 	if st.ConfigHash == "" {
 		t.Error("ConfigHash must be recomputed in Go")
 	}
-	want := sshServerConfigHash(22, false, false, false, false)
+	want := sshServerStateConfigHash(st, nil)
 	if st.ConfigHash != want {
 		t.Errorf("ConfigHash = %q, want %q", st.ConfigHash, want)
 	}
@@ -1655,7 +1660,7 @@ func TestSSHServerDetachedRestart_ScheduledImmediatelyBeforeEmitOK(t *testing.T)
 			t.Fatalf("apply body must contain exactly one Invoke-DetachedSshdRestart invocation line, got %d at lines %v", len(inv), inv)
 		}
 		readback := sshServerLineIndex(body, "$fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)")
-		emit := sshServerLineIndex(body, "Emit-OK @{")
+		emit := sshServerLineIndex(body, "Emit-OK $data")
 		if readback < 0 || emit < 0 {
 			t.Fatalf("apply body markers missing (readback=%d emit=%d)", readback, emit)
 		}

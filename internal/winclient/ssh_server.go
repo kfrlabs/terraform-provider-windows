@@ -50,6 +50,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -102,17 +103,11 @@ type sshServerHostKeyJSON struct {
 }
 
 // sshServerData mirrors the JSON object returned by the read/apply/delete
-// PowerShell scripts.
-//
-// TODO(phase3/provider-coder, issue #520): the PowerShell header/bodies
-// still emit only the delivered #515 fields (found, legacy five,
-// service, firewall, authorized_keys, host_key_fingerprints). The
-// enhanced fields below are parsed when present (absent/null yields the
-// documented effective defaults / empty collections) and become
-// authoritative once the PS parse/render + canonical_hash_v2 land in
-// Phase 3. This scaffolding pass intentionally leaves every PS const
-// byte-identical to preserve delivered F01/F02/F05/F06/F08/F15 behavior
-// and its script-shape tests.
+// PowerShell scripts. The PS parse/render emits the full delivered #515
+// fields plus the enhanced #520 fields (effective gap-4 directives,
+// subsystems, managed/all Match blocks, host keys, paths); absent/null
+// enhanced fields yield the documented effective defaults / empty
+// collections so older payloads still parse.
 type sshServerData struct {
 	Found                bool              `json:"found"`
 	Port                 int64             `json:"port"`
@@ -154,6 +149,7 @@ type sshServerData struct {
 	EffectiveConfig       string                    `json:"effective_config"`
 	HostKeys              []sshServerHostKeyJSON    `json:"host_keys"`
 	HostPublicKeys        []string                  `json:"host_public_keys"`
+	HostKeyPaths          []string                  `json:"host_key_paths"`
 	AuthorizedKeysPaths   map[string]string         `json:"authorized_keys_paths"`
 }
 
@@ -215,27 +211,117 @@ func parseSSHServerYesNo(s string) bool {
 	return tok == "yes" || tok == "true" || tok == "1"
 }
 
-// sshServerCanonical builds the canonical effective-directives string whose
-// SHA256 is the config_hash. The PowerShell header builds the identical
-// string for restart gating, so keep the two formats in sync.
-//
-// TODO(phase3/provider-coder, issue #520): replace with canonical_hash_v2
-// (\x1f field separator, \x1e list separator, \x1d key/value separator;
-// covers gap-4 directives, HostKey lines, subsystems, extra lines and
-// managed Match blocks) in Go and PowerShell together, and update the
-// pinned v1 hash tests. Retained as delivered v1 in this scaffolding
-// pass so delivered behavior/tests stay green and restart gating keeps
-// comparing like-with-like inside one apply.
-func sshServerCanonical(port int64, pw, pub, permit, strict bool) string {
-	return "Port=" + strconv.FormatInt(port, 10) +
-		";PasswordAuthentication=" + sshServerYesNo(pw) +
-		";PubkeyAuthentication=" + sshServerYesNo(pub) +
-		";PermitEmptyPasswords=" + sshServerYesNo(permit) +
-		";StrictModes=" + sshServerYesNo(strict)
+// Canonical_hash_v2 separators (issue #520): field separator \x1f,
+// list-element separator \x1e, key/value separator \x1d. User values are
+// validated printable-ASCII without control characters, so they can
+// never contain these bytes.
+const (
+	sshServerCanonFieldSep = "\x1f"
+	sshServerCanonListSep  = "\x1e"
+	sshServerCanonKV       = "\x1d"
+	sshServerCanonAbsent   = "<absent>"
+)
+
+// sshServerCanonicalV2 builds the canonical_hash_v2 string: effective
+// legacy-five and scalar gap-4 values always present, list fields
+// carrying "<absent>" when no directive line is present, HostKey paths
+// in rendered order, subsystems/extra lines/managed Match blocks in
+// target order. The PowerShell Get-CanonicalHash builds the identical
+// string for restart gating; keep the two formats byte-identical.
+func sshServerCanonicalV2(st *SSHServerState, hostKeyPaths []string) string {
+	csvAbsent := func(list []string) string {
+		if len(list) == 0 {
+			return sshServerCanonAbsent
+		}
+		return strings.Join(list, ",")
+	}
+	joinAbsent := func(list []string, sep string) string {
+		if len(list) == 0 {
+			return sshServerCanonAbsent
+		}
+		return strings.Join(list, sep)
+	}
+	subParts := make([]string, 0, len(st.Subsystems))
+	for _, s := range st.Subsystems {
+		subParts = append(subParts, s.Name+sshServerCanonKV+s.Command)
+	}
+	blockParts := make([]string, 0, len(st.MatchBlocks))
+	for _, b := range st.MatchBlocks {
+		keys := make([]string, 0, len(b.Directives))
+		for k := range b.Directives {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		pairs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			pairs = append(pairs, k+"="+b.Directives[k])
+		}
+		blockParts = append(blockParts, b.Criteria+sshServerCanonKV+strings.Join(pairs, sshServerCanonListSep))
+	}
+	fields := []string{
+		"Port=" + strconv.FormatInt(st.Port, 10),
+		"PasswordAuthentication=" + sshServerYesNo(st.PasswordAuthentication),
+		"PubkeyAuthentication=" + sshServerYesNo(st.PubkeyAuthentication),
+		"PermitEmptyPasswords=" + sshServerYesNo(st.PermitEmptyPasswords),
+		"StrictModes=" + sshServerYesNo(st.StrictModes),
+		"ListenAddress=" + csvAbsent(st.ListenAddresses),
+		"AddressFamily=" + sshServerStringOrDefault(st.AddressFamily, SSHServerDefaultAddressFamily),
+		"Protocol=" + sshServerStringOrDefault(st.Protocol, SSHServerDefaultProtocol),
+		"KexAlgorithms=" + csvAbsent(st.KexAlgorithms),
+		"Ciphers=" + csvAbsent(st.Ciphers),
+		"MACs=" + csvAbsent(st.MACs),
+		"HostKeyAlgorithms=" + csvAbsent(st.HostKeyAlgorithms),
+		"HostKey=" + csvAbsent(hostKeyPaths),
+		"AuthenticationMethods=" + joinAbsent(st.AuthenticationMethods, " "),
+		"LogLevel=" + sshServerStringOrDefault(st.LogLevel, SSHServerDefaultLogLevel),
+		"SyslogFacility=" + sshServerStringOrDefault(st.SyslogFacility, SSHServerDefaultSyslogFacility),
+		"MaxAuthTries=" + strconv.FormatInt(st.MaxAuthTries, 10),
+		"MaxSessions=" + strconv.FormatInt(st.MaxSessions, 10),
+		"MaxStartups=" + sshServerStringOrDefault(st.MaxStartups, SSHServerDefaultMaxStartups),
+		"LoginGraceTime=" + strconv.FormatInt(st.LoginGraceTime, 10),
+		"ClientAliveInterval=" + strconv.FormatInt(st.ClientAliveInterval, 10),
+		"ClientAliveCountMax=" + strconv.FormatInt(st.ClientAliveCountMax, 10),
+		"Subsystem=" + joinAbsent(subParts, sshServerCanonListSep),
+		"ExtraConfigLines=" + joinAbsent(st.ExtraConfigLines, sshServerCanonListSep),
+		"ManagedMatchBlocks=" + joinAbsent(blockParts, sshServerCanonListSep),
+	}
+	return strings.Join(fields, sshServerCanonFieldSep)
 }
 
-// sshServerConfigHash returns the hex SHA256 of the canonical
-// effective-directives string, for drift detection and restart gating.
+// sshServerStateConfigHash returns the hex SHA256 of the canonical_hash_v2
+// string for an observed state plus its rendered HostKey paths.
+func sshServerStateConfigHash(st *SSHServerState, hostKeyPaths []string) string {
+	sum := sha256.Sum256([]byte(sshServerCanonicalV2(st, hostKeyPaths)))
+	return hex.EncodeToString(sum[:])
+}
+
+// sshServerCanonical builds the v2 canonical string for a legacy-only
+// effective state (gap-4 scalars at sshd defaults, lists absent). Kept
+// for the delivered test surface; production hashing goes through
+// sshServerStateConfigHash.
+func sshServerCanonical(port int64, pw, pub, permit, strict bool) string {
+	st := &SSHServerState{
+		Port:                   port,
+		PasswordAuthentication: pw,
+		PubkeyAuthentication:   pub,
+		PermitEmptyPasswords:   permit,
+		StrictModes:            strict,
+		AddressFamily:          SSHServerDefaultAddressFamily,
+		Protocol:               SSHServerDefaultProtocol,
+		LogLevel:               SSHServerDefaultLogLevel,
+		SyslogFacility:         SSHServerDefaultSyslogFacility,
+		MaxAuthTries:           SSHServerDefaultMaxAuthTries,
+		MaxSessions:            SSHServerDefaultMaxSessions,
+		MaxStartups:            SSHServerDefaultMaxStartups,
+		LoginGraceTime:         SSHServerDefaultLoginGraceTime,
+		ClientAliveInterval:    SSHServerDefaultClientAliveInterval,
+		ClientAliveCountMax:    SSHServerDefaultClientAliveCountMax,
+	}
+	return sshServerCanonicalV2(st, nil)
+}
+
+// sshServerConfigHash returns the hex SHA256 of the canonical v2 string
+// for a legacy-only effective state (see sshServerCanonical).
 func sshServerConfigHash(port int64, pw, pub, permit, strict bool) string {
 	sum := sha256.Sum256([]byte(sshServerCanonical(port, pw, pub, permit, strict)))
 	return hex.EncodeToString(sum[:])
@@ -323,7 +409,13 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	} else {
 		st.AuthorizedKeysPaths = d.AuthorizedKeysPaths
 	}
-	st.ConfigHash = sshServerConfigHash(st.Port, st.PasswordAuthentication, st.PubkeyAuthentication, st.PermitEmptyPasswords, st.StrictModes)
+	hkPaths := d.HostKeyPaths
+	if len(hkPaths) == 0 && len(st.HostKeys) > 0 {
+		for _, k := range st.HostKeys {
+			hkPaths = append(hkPaths, k.Path)
+		}
+	}
+	st.ConfigHash = sshServerStateConfigHash(st, hkPaths)
 	return st
 }
 
@@ -851,8 +943,219 @@ function Get-KeygenExePath {
   return $null
 }
 
+function Split-ConfigLine([string]$Line) {
+  # Parses one config line into Keyword/Lower/Value, tolerating both the
+  # space separator and the key=value separator. Returns $null for blank
+  # and comment lines.
+  if ($null -eq $Line) { return $null }
+  $t = $Line.Trim()
+  if ($t -eq '' -or $t.StartsWith('#')) { return $null }
+  if ($t -match '^([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$') {
+    $kw = $Matches[1]
+    $val = $Matches[2]
+    return @{ Keyword = $kw; Lower = $kw.ToLower(); Value = $val.Trim() }
+  }
+  return $null
+}
+
+function Get-MatchDirectiveMaps {
+  # snake_case terraform key <-> canonical sshd keyword for the
+  # match_blocks allowlist (mirrors SSHServerMatchDirectiveNames).
+  $p2s = @{
+    'passwordauthentication' = 'password_authentication'
+    'pubkeyauthentication' = 'pubkey_authentication'
+    'permitemptypasswords' = 'permit_empty_passwords'
+    'kbdinteractiveauthentication' = 'kbd_interactive_authentication'
+    'hostbasedauthentication' = 'hostbased_authentication'
+    'gssapiauthentication' = 'gssapi_authentication'
+    'ignorerhosts' = 'ignore_rhosts'
+    'authenticationmethods' = 'authentication_methods'
+    'authorizedkeysfile' = 'authorized_keys_file'
+    'authorizedprincipalsfile' = 'authorized_principals_file'
+    'banner' = 'banner'
+    'chrootdirectory' = 'chroot_directory'
+    'forcecommand' = 'force_command'
+    'gatewayports' = 'gateway_ports'
+    'loglevel' = 'log_level'
+    'maxauthtries' = 'max_auth_tries'
+    'maxsessions' = 'max_sessions'
+    'permitrootlogin' = 'permit_root_login'
+    'permittunnel' = 'permit_tunnel'
+    'permitopen' = 'permit_open'
+    'permitlisten' = 'permit_listen'
+    'permittty' = 'permit_tty'
+    'allowagentforwarding' = 'allow_agent_forwarding'
+    'allowtcpforwarding' = 'allow_tcp_forwarding'
+    'allowstreamlocalforwarding' = 'allow_stream_local_forwarding'
+    'x11forwarding' = 'x11_forwarding'
+    'x11displayoffset' = 'x11_display_offset'
+    'x11uselocalhost' = 'x11_use_localhost'
+    'acceptenv' = 'accept_env'
+    'ipqos' = 'ip_qos'
+    'permituserrc' = 'permit_user_rc'
+    'streamlocalbindmask' = 'stream_local_bind_mask'
+    'streamlocalbindunmask' = 'stream_local_bind_unmask'
+  }
+  $s2p = @{}
+  foreach ($k in @($p2s.Keys)) {
+    $sn = $p2s[$k]
+    $pc = ''
+    switch ($sn) {
+      'password_authentication' { $pc = 'PasswordAuthentication' }
+      'pubkey_authentication' { $pc = 'PubkeyAuthentication' }
+      'permit_empty_passwords' { $pc = 'PermitEmptyPasswords' }
+      'kbd_interactive_authentication' { $pc = 'KbdInteractiveAuthentication' }
+      'hostbased_authentication' { $pc = 'HostbasedAuthentication' }
+      'gssapi_authentication' { $pc = 'GSSAPIAuthentication' }
+      'ignore_rhosts' { $pc = 'IgnoreRhosts' }
+      'authentication_methods' { $pc = 'AuthenticationMethods' }
+      'authorized_keys_file' { $pc = 'AuthorizedKeysFile' }
+      'authorized_principals_file' { $pc = 'AuthorizedPrincipalsFile' }
+      'banner' { $pc = 'Banner' }
+      'chroot_directory' { $pc = 'ChrootDirectory' }
+      'force_command' { $pc = 'ForceCommand' }
+      'gateway_ports' { $pc = 'GatewayPorts' }
+      'log_level' { $pc = 'LogLevel' }
+      'max_auth_tries' { $pc = 'MaxAuthTries' }
+      'max_sessions' { $pc = 'MaxSessions' }
+      'permit_root_login' { $pc = 'PermitRootLogin' }
+      'permit_tunnel' { $pc = 'PermitTunnel' }
+      'permit_open' { $pc = 'PermitOpen' }
+      'permit_listen' { $pc = 'PermitListen' }
+      'permit_tty' { $pc = 'PermitTTY' }
+      'allow_agent_forwarding' { $pc = 'AllowAgentForwarding' }
+      'allow_tcp_forwarding' { $pc = 'AllowTcpForwarding' }
+      'allow_stream_local_forwarding' { $pc = 'AllowStreamLocalForwarding' }
+      'x11_forwarding' { $pc = 'X11Forwarding' }
+      'x11_display_offset' { $pc = 'X11DisplayOffset' }
+      'x11_use_localhost' { $pc = 'X11UseLocalhost' }
+      'accept_env' { $pc = 'AcceptEnv' }
+      'ip_qos' { $pc = 'IPQoS' }
+      'permit_user_rc' { $pc = 'PermitUserRC' }
+      'stream_local_bind_mask' { $pc = 'StreamLocalBindMask' }
+      'stream_local_bind_unmask' { $pc = 'StreamLocalBindUnmask' }
+    }
+    if ($pc -ne '') { $s2p[$sn] = $pc }
+  }
+  return @{ PascalToSnake = $p2s; SnakeToPascal = $s2p }
+}
+
+function Get-FirstToken([string]$Value) {
+  if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+  $parts = @($Value.Trim() -split '\s+')
+  if ($parts.Count -eq 0) { return '' }
+  return [string]$parts[0]
+}
+
+function ConvertTo-IntOrDefault([string]$Value, [int]$Default) {
+  $tok = Get-FirstToken $Value
+  $n = 0
+  $ok = [int]::TryParse($tok, [ref]$n)
+  if ($ok) { return $n }
+  return $Default
+}
+
+function ConvertTo-TimeSeconds([string]$Value, [int]$Default) {
+  # Converts sshd time formats (bare seconds, s/m/h/d/w suffixes and
+  # composites like 2m or 1h30m) to seconds. Unparsable reads default.
+  $tok = Get-FirstToken $Value
+  if ($tok -eq '') { return $Default }
+  $n = 0
+  $ok = [int]::TryParse($tok, [ref]$n)
+  if ($ok) { return $n }
+  if ($tok -match '^(\d+[smhdw])+$') {
+    $total = 0
+    foreach ($mm in [regex]::Matches($tok, '(\d+)([smhdw])')) {
+      $num = [int]$mm.Groups[1].Value
+      switch ($mm.Groups[2].Value) {
+        's' { $total += $num }
+        'm' { $total += $num * 60 }
+        'h' { $total += $num * 3600 }
+        'd' { $total += $num * 86400 }
+        'w' { $total += $num * 604800 }
+      }
+    }
+    return $total
+  }
+  return $Default
+}
+
+function Normalize-Criteria([string]$Criteria) {
+  if ([string]::IsNullOrWhiteSpace($Criteria)) { return '' }
+  $low = $Criteria.Trim().ToLower()
+  return ($low -replace '\s+', ' ')
+}
+
+function Get-ExtraMarkerLines([string[]]$GlobalLines) {
+  $out = @()
+  $inBlock = $false
+  foreach ($ln in $GlobalLines) {
+    $t = $ln.Trim()
+    if ($t -match '^# BEGIN terraform windows_ssh_server extra_config$') { $inBlock = $true; continue }
+    if ($t -match '^# END terraform windows_ssh_server extra_config$') { $inBlock = $false; continue }
+    if ($inBlock) { $out += $ln }
+  }
+  return @($out)
+}
+
+function Parse-MatchBlocks([string[]]$TailLines) {
+  # Parses every Match block in the tail. Marker-wrapped blocks are
+  # managed. Directives keep known allowlist keywords only (first wins,
+  # snake_case keys); other non-blank lines are kept as UnknownLines so
+  # a re-render of the managed segment preserves out-of-band edits.
+  $blocks = @()
+  $cur = $null
+  $pendingManaged = $false
+  $inSeg = $false
+  $maps = Get-MatchDirectiveMaps
+  $p2s = $maps.PascalToSnake
+  foreach ($ln in $TailLines) {
+    $t = $ln.Trim()
+    if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $pendingManaged = $true; $inSeg = $true; continue }
+    if ($t -match '^# END terraform windows_ssh_server match$') {
+      if ($cur) { if ($inSeg) { $cur.Managed = $true }; $blocks += $cur; $cur = $null }
+      $pendingManaged = $false
+      $inSeg = $false
+      continue
+    }
+    if ($t -match '^Match\b') {
+      if ($cur) { $blocks += $cur }
+      $sp = Split-ConfigLine $ln
+      $crit = ''
+      if ($sp) { $crit = $sp.Value }
+      $cur = @{ Criteria = $crit; Directives = @{}; UnknownLines = @(); Managed = $pendingManaged }
+      continue
+    }
+    if ($cur) {
+      $sp = Split-ConfigLine $ln
+      if ($sp -and $p2s.ContainsKey($sp.Lower)) {
+        $sk = $p2s[$sp.Lower]
+        if (-not $cur.Directives.ContainsKey($sk)) { $cur.Directives[$sk] = $sp.Value }
+      } elseif ($t -ne '') {
+        $cur.UnknownLines += $ln
+      }
+    }
+  }
+  if ($cur) { $blocks += $cur }
+  return @($blocks)
+}
+
+function Get-UnmanagedTailLines([string[]]$TailLines) {
+  # The tail minus every marker-wrapped managed Match segment, verbatim.
+  $out = @()
+  $inSeg = $false
+  foreach ($ln in $TailLines) {
+    $t = $ln.Trim()
+    if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $inSeg = $true; continue }
+    if ($t -match '^# END terraform windows_ssh_server match$') { $inSeg = $false; continue }
+    if (-not $inSeg) { $out += $ln }
+  }
+  return @($out)
+}
+
 function Get-SSHGlobals([string]$CfgPath) {
   $raw = Get-Content -Path $CfgPath -Raw -ErrorAction Stop
+  if ($null -eq $raw) { $raw = '' }
   $lines = @($raw -split "\r?\n")
   $matchIdx = -1
   for ($i = 0; $i -lt $lines.Count; $i++) {
@@ -862,39 +1165,160 @@ function Get-SSHGlobals([string]$CfgPath) {
   $globals = @($lines | Select-Object -First $matchIdx)
   $tail = @()
   if ($matchIdx -lt $lines.Count) { $tail = @($lines | Select-Object -Skip $matchIdx) }
+  # First occurrence wins for singleton directives; every occurrence is
+  # collected for multi-value directives (Port, ListenAddress, HostKey,
+  # Subsystem).
   $vals = @{}
+  $multi = @{}
+  $orig = @{}
   foreach ($ln in $globals) {
-    $t = $ln.Trim()
-    if ($t -eq '' -or $t.StartsWith('#')) { continue }
-    if ($t -match '^(?i)(Port|PasswordAuthentication|PubkeyAuthentication|PermitEmptyPasswords|StrictModes)\s+(.+?)\s*$') {
-      $vals[$Matches[1].ToLower()] = $Matches[2].Trim()
-    }
+    $sp = Split-ConfigLine $ln
+    if (-not $sp) { continue }
+    $lw = $sp.Lower
+    if (-not $vals.ContainsKey($lw)) { $vals[$lw] = $sp.Value; $orig[$lw] = $sp.Keyword }
+    if (-not $multi.ContainsKey($lw)) { $multi[$lw] = @() }
+    $multi[$lw] += $sp.Value
   }
-  return @{ Values = $vals; Globals = $globals; Tail = $tail }
+  $allBlocks = @(Parse-MatchBlocks @($tail))
+  $managedBlocks = @($allBlocks | Where-Object { $_.Managed })
+  $unmanagedTail = @(Get-UnmanagedTailLines @($tail))
+  $extra = @(Get-ExtraMarkerLines @($globals))
+  $effText = $raw.Replace(([string][char]13 + [string][char]10), [string][char]10).Replace([string][char]13, [string][char]10).TrimEnd([char]10)
+  return @{ Values = $vals; Multi = $multi; OrigCase = $orig; Globals = $globals; Tail = $tail; MatchBlocks = $allBlocks; ManagedMatchBlocks = $managedBlocks; UnmanagedTail = $unmanagedTail; ExtraConfigLines = $extra; EffectiveConfig = $effText }
 }
 
-function Get-EffectiveDirectives([hashtable]$Vals) {
-  $port = 22
-  if ($Vals.ContainsKey('port')) {
-    $n = 0
-    if ([int]::TryParse((($Vals['port'] -split '\s+')[0]), [ref]$n)) { $port = $n }
+function Get-EffectiveDirectives([hashtable]$Parsed) {
+  $vals = @{}
+  $multi = @{}
+  if ($Parsed.ContainsKey('Values')) {
+    $vals = $Parsed.Values
+    if ($Parsed.ContainsKey('Multi')) { $multi = $Parsed.Multi }
+  } else {
+    $vals = $Parsed
   }
-  $pw = 'yes'; if ($Vals.ContainsKey('passwordauthentication')) { $pw = (($Vals['passwordauthentication'] -split '\s+')[0]).ToLower() }
-  $pub = 'yes'; if ($Vals.ContainsKey('pubkeyauthentication')) { $pub = (($Vals['pubkeyauthentication'] -split '\s+')[0]).ToLower() }
-  $permit = 'no'; if ($Vals.ContainsKey('permitemptypasswords')) { $permit = (($Vals['permitemptypasswords'] -split '\s+')[0]).ToLower() }
-  $strict = 'yes'; if ($Vals.ContainsKey('strictmodes')) { $strict = (($Vals['strictmodes'] -split '\s+')[0]).ToLower() }
+  $firstVal = { param($k) if ($vals.ContainsKey($k)) { [string]$vals[$k] } else { '' } }
+  $multiVal = { param($k) if ($multi.ContainsKey($k)) { @($multi[$k] | ForEach-Object { [string]$_ }) } else { @() } }
+  $yesVal = { param($v, $dflt) $t = (Get-FirstToken $v).ToLower(); if ($t -eq '') { return $dflt }; return ($t -eq 'yes' -or $t -eq 'true' -or $t -eq '1') }
+  $csvVal = { param($v) if ([string]::IsNullOrWhiteSpace($v)) { return @() }; return @($v -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }) }
+  $port = 22
+  $portList = @(& $multiVal 'port')
+  if ($portList.Count -gt 0) { $port = ConvertTo-IntOrDefault ([string]$portList[0]) 22 }
+  elseif ($vals.ContainsKey('port')) { $port = ConvertTo-IntOrDefault ([string]$vals['port']) 22 }
+  $addrFam = (Get-FirstToken (& $firstVal 'addressfamily')).ToLower()
+  if ($addrFam -eq '') { $addrFam = 'any' }
+  $proto = Get-FirstToken (& $firstVal 'protocol')
+  if ($proto -eq '') { $proto = '2' }
+  $logLvl = (Get-FirstToken (& $firstVal 'loglevel')).ToUpper()
+  if ($logLvl -eq '') { $logLvl = 'INFO' }
+  $syslog = (Get-FirstToken (& $firstVal 'syslogfacility')).ToUpper()
+  if ($syslog -eq '') { $syslog = 'AUTH' }
+  $maxStartups = Get-FirstToken (& $firstVal 'maxstartups')
+  if ($maxStartups -eq '') { $maxStartups = '10:30:100' }
+  $authRaw = & $firstVal 'authenticationmethods'
+  $authList = @()
+  if (-not [string]::IsNullOrWhiteSpace($authRaw)) { $authList = @($authRaw.Trim() -split '\s+' | Where-Object { $_ -ne '' }) }
+  $subs = @()
+  foreach ($sv in @(& $multiVal 'subsystem')) {
+    $nm = ''
+    $cmd = ''
+    if ($sv -match '^(\S+)\s+(.*)$') { $nm = $Matches[1]; $cmd = $Matches[2].Trim() }
+    elseif ($sv.Trim() -ne '') { $nm = $sv.Trim() }
+    if ($nm -ne '') { $subs += @{ Name = $nm; Command = $cmd } }
+  }
+  $presence = @{}
+  foreach ($k in @($vals.Keys)) { $presence[$k] = $true }
+  $extra = @()
+  if ($Parsed.ContainsKey('ExtraConfigLines')) { $extra = @($Parsed.ExtraConfigLines) }
+  $mBlocks = @()
+  if ($Parsed.ContainsKey('ManagedMatchBlocks')) { $mBlocks = @($Parsed.ManagedMatchBlocks) }
+  $aBlocks = @()
+  if ($Parsed.ContainsKey('MatchBlocks')) { $aBlocks = @($Parsed.MatchBlocks) }
   return @{
     Port = $port
-    PasswordAuthentication = ($pw -eq 'yes' -or $pw -eq 'true' -or $pw -eq '1')
-    PubkeyAuthentication = ($pub -eq 'yes' -or $pub -eq 'true' -or $pub -eq '1')
-    PermitEmptyPasswords = ($permit -eq 'yes' -or $permit -eq 'true' -or $permit -eq '1')
-    StrictModes = ($strict -eq 'yes' -or $strict -eq 'true' -or $strict -eq '1')
+    PasswordAuthentication = (& $yesVal (& $firstVal 'passwordauthentication') $true)
+    PubkeyAuthentication = (& $yesVal (& $firstVal 'pubkeyauthentication') $true)
+    PermitEmptyPasswords = (& $yesVal (& $firstVal 'permitemptypasswords') $false)
+    StrictModes = (& $yesVal (& $firstVal 'strictmodes') $true)
+    ListenAddresses = @(& $multiVal 'listenaddress')
+    AddressFamily = $addrFam
+    Protocol = $proto
+    KexAlgorithms = @(& $csvVal (& $firstVal 'kexalgorithms'))
+    Ciphers = @(& $csvVal (& $firstVal 'ciphers'))
+    MACs = @(& $csvVal (& $firstVal 'macs'))
+    HostKeyAlgorithms = @(& $csvVal (& $firstVal 'hostkeyalgorithms'))
+    HostKeys = @(& $multiVal 'hostkey')
+    AuthenticationMethods = @($authList)
+    LogLevel = $logLvl
+    SyslogFacility = $syslog
+    MaxAuthTries = (ConvertTo-IntOrDefault (& $firstVal 'maxauthtries') 6)
+    MaxSessions = (ConvertTo-IntOrDefault (& $firstVal 'maxsessions') 10)
+    MaxStartups = $maxStartups
+    LoginGraceTime = (ConvertTo-TimeSeconds (& $firstVal 'logingracetime') 120)
+    ClientAliveInterval = (ConvertTo-TimeSeconds (& $firstVal 'clientaliveinterval') 0)
+    ClientAliveCountMax = (ConvertTo-IntOrDefault (& $firstVal 'clientalivecountmax') 3)
+    Subsystems = @($subs)
+    ExtraConfigLines = @($extra)
+    MatchBlocks = @($mBlocks)
+    AllMatchBlocks = @($aBlocks)
+    Presence = $presence
   }
 }
 
 function Get-CanonicalHash([hashtable]$Eff) {
+  # Canonical_hash_v2: field separator char 31, list separator char 30,
+  # key/value separator char 29. Byte-identical to the Go builder.
+  $fs = [string][char]31
+  $rs = [string][char]30
+  $us = [string][char]29
   $yn = { param($b) if ($b) { 'yes' } else { 'no' } }
-  $canon = ('Port=' + $Eff.Port + ';PasswordAuthentication=' + (& $yn $Eff.PasswordAuthentication) + ';PubkeyAuthentication=' + (& $yn $Eff.PubkeyAuthentication) + ';PermitEmptyPasswords=' + (& $yn $Eff.PermitEmptyPasswords) + ';StrictModes=' + (& $yn $Eff.StrictModes))
+  $csv = { param($l) $a = @($l); if ($a.Count -eq 0) { return '<absent>' }; return (($a | ForEach-Object { [string]$_ }) -join ',') }
+  $spaced = { param($l) $a = @($l); if ($a.Count -eq 0) { return '<absent>' }; return (($a | ForEach-Object { [string]$_ }) -join ' ') }
+  $subCanon = '<absent>'
+  if (@($Eff.Subsystems).Count -gt 0) {
+    $subCanon = ((@($Eff.Subsystems) | ForEach-Object { $_.Name + $us + $_.Command }) -join $rs)
+  }
+  $extraCanon = '<absent>'
+  if (@($Eff.ExtraConfigLines).Count -gt 0) {
+    $extraCanon = ((@($Eff.ExtraConfigLines) | ForEach-Object { [string]$_ }) -join $rs)
+  }
+  $matchCanon = '<absent>'
+  if (@($Eff.MatchBlocks).Count -gt 0) {
+    $bstrs = @()
+    foreach ($b in @($Eff.MatchBlocks)) {
+      $pairs = @()
+      foreach ($k in (@($b.Directives.Keys) | Sort-Object)) { $pairs += ([string]$k + '=' + [string]$b.Directives[$k]) }
+      $bstrs += ([string]$b.Criteria + $us + ($pairs -join $rs))
+    }
+    $matchCanon = ($bstrs -join $rs)
+  }
+  $fields = @(
+    ('Port=' + $Eff.Port),
+    ('PasswordAuthentication=' + (& $yn $Eff.PasswordAuthentication)),
+    ('PubkeyAuthentication=' + (& $yn $Eff.PubkeyAuthentication)),
+    ('PermitEmptyPasswords=' + (& $yn $Eff.PermitEmptyPasswords)),
+    ('StrictModes=' + (& $yn $Eff.StrictModes)),
+    ('ListenAddress=' + (& $csv $Eff.ListenAddresses)),
+    ('AddressFamily=' + $Eff.AddressFamily),
+    ('Protocol=' + $Eff.Protocol),
+    ('KexAlgorithms=' + (& $csv $Eff.KexAlgorithms)),
+    ('Ciphers=' + (& $csv $Eff.Ciphers)),
+    ('MACs=' + (& $csv $Eff.MACs)),
+    ('HostKeyAlgorithms=' + (& $csv $Eff.HostKeyAlgorithms)),
+    ('HostKey=' + (& $csv $Eff.HostKeys)),
+    ('AuthenticationMethods=' + (& $spaced $Eff.AuthenticationMethods)),
+    ('LogLevel=' + $Eff.LogLevel),
+    ('SyslogFacility=' + $Eff.SyslogFacility),
+    ('MaxAuthTries=' + $Eff.MaxAuthTries),
+    ('MaxSessions=' + $Eff.MaxSessions),
+    ('MaxStartups=' + $Eff.MaxStartups),
+    ('LoginGraceTime=' + $Eff.LoginGraceTime),
+    ('ClientAliveInterval=' + $Eff.ClientAliveInterval),
+    ('ClientAliveCountMax=' + $Eff.ClientAliveCountMax),
+    ('Subsystem=' + $subCanon),
+    ('ExtraConfigLines=' + $extraCanon),
+    ('ManagedMatchBlocks=' + $matchCanon)
+  )
+  $canon = ($fields -join $fs)
   $bytes = [System.Text.Encoding]::UTF8.GetBytes($canon)
   $h = [System.Security.Cryptography.SHA256]::Create()
   return (([System.BitConverter]::ToString($h.ComputeHash($bytes)) -replace '-', '').ToLower())
@@ -946,6 +1370,239 @@ function Get-HostKeyFingerprints([string]$SSHDir, [string]$Keygen) {
     } catch {}
   }
   return $out
+}
+
+function Get-HostKeyInfo([string]$Priv, [string]$Keygen) {
+  if (-not (Test-Path $Priv)) { return $null }
+  $pubPath = $Priv + '.pub'
+  $type = ''
+  $bits = 0
+  $fp = ''
+  $target = $Priv
+  if (Test-Path $pubPath) { $target = $pubPath }
+  try {
+    $line = (& $Keygen -l -f $target 2>$null | Out-String).Trim()
+    if ($line -ne '') {
+      $parts = @($line -split '\s+' | Where-Object { $_ -ne '' })
+      if ($parts.Count -ge 2) {
+        $n = 0
+        $ok = [int]::TryParse([string]$parts[0], [ref]$n)
+        if ($ok) { $bits = $n }
+        $fp = [string]$parts[1]
+      }
+      if ($line -match '\(([^)]+)\)\s*$') {
+        $rawType = $Matches[1]
+        $type = $rawType.ToLower()
+      }
+    }
+  } catch {}
+  if ($type -eq '') {
+    if ($Priv -match 'ed25519') { $type = 'ed25519' }
+    elseif ($Priv -match 'ecdsa') { $type = 'ecdsa' }
+    elseif ($Priv -match 'rsa') { $type = 'rsa' }
+  }
+  $pub = ''
+  if (Test-Path $pubPath) {
+    try {
+      $rawPub = (Get-Content -Path $pubPath -Raw -ErrorAction Stop)
+      if ($null -eq $rawPub) { $rawPub = '' }
+      $pubLines = @($rawPub.Trim() -split '\r?\n')
+      if ($pubLines.Count -gt 0) { $pub = ([string]$pubLines[0]).Trim() }
+    } catch {}
+  }
+  return @{ Type = $type; Bits = $bits; Path = $Priv; Fingerprint = $fp; PublicKey = $pub }
+}
+
+function Get-HostKeyInfos([string]$SSHDir, [string]$Keygen, [string[]]$HostKeyPaths) {
+  $infos = @()
+  if (-not $Keygen) { return @($infos) }
+  $paths = @()
+  if ($HostKeyPaths -and @($HostKeyPaths).Count -gt 0) {
+    $paths = @($HostKeyPaths)
+  } else {
+    foreach ($nm in @('ssh_host_ecdsa_key', 'ssh_host_ed25519_key', 'ssh_host_rsa_key')) {
+      $p = Join-Path $SSHDir $nm
+      if (Test-Path $p) { $paths += $p }
+    }
+  }
+  foreach ($p in $paths) {
+    $info = Get-HostKeyInfo $p $Keygen
+    if ($info) { $infos += $info }
+  }
+  return @($infos)
+}
+
+function Get-AuthorizedKeysPaths([string]$SSHDir, [hashtable]$Keys) {
+  $out = @{}
+  foreach ($u in @($Keys.Keys)) {
+    if (Test-IsAdminUser $u) {
+      $out[$u] = Join-Path $SSHDir 'administrators_authorized_keys'
+    } else {
+      $out[$u] = Join-Path (Join-Path (Get-UserProfileDir $u) '.ssh') 'authorized_keys'
+    }
+  }
+  return $out
+}
+
+function ConvertTo-MatchPayload([object[]]$Blocks) {
+  $out = @()
+  foreach ($b in $Blocks) {
+    $out += @{ criteria = $b.Criteria; directives = $b.Directives }
+  }
+  return @($out)
+}
+
+function Get-ObservedData([hashtable]$Parsed, [string]$SSHDir, [string]$Keygen, [string]$AdminKeys, [string]$FwName) {
+  $eff = Get-EffectiveDirectives $Parsed
+  $info = Get-ServiceInfo
+  $fw = $false
+  if ($info) { $fw = Get-FirewallPresent $FwName $eff.Port }
+  $keys = Read-ManagedKeys $SSHDir $AdminKeys
+  $paths = Get-AuthorizedKeysPaths $SSHDir $keys
+  $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
+  $hostKeyInfos = @(Get-HostKeyInfos $SSHDir $Keygen @($eff.HostKeys))
+  $pubs = @()
+  $hkPayload = @()
+  foreach ($hk in $hostKeyInfos) {
+    $pubs += [string]$hk.PublicKey
+    $hkPayload += @{ type = $hk.Type; bits = $hk.Bits; path = $hk.Path; fingerprint = $hk.Fingerprint; public_key = $hk.PublicKey }
+  }
+  $subs = @()
+  foreach ($s in @($eff.Subsystems)) { $subs += @{ name = $s.Name; command = $s.Command } }
+  $gd = @{}
+  if ($Parsed.ContainsKey('Values')) {
+    foreach ($k in @($Parsed.Values.Keys)) {
+      if ($k -eq 'subsystem') { continue }
+      $disp = $k
+      if ($Parsed.ContainsKey('OrigCase') -and $Parsed.OrigCase.ContainsKey($k)) { $disp = [string]$Parsed.OrigCase[$k] }
+      if ($k -eq 'port' -or $k -eq 'listenaddress' -or $k -eq 'hostkey') {
+        $gd[$disp] = ((@($Parsed.Multi[$k]) | ForEach-Object { [string]$_ }) -join ',')
+      } else {
+        $gd[$disp] = [string]$Parsed.Values[$k]
+      }
+    }
+  }
+  $effText = ''
+  if ($Parsed.ContainsKey('EffectiveConfig')) { $effText = [string]$Parsed.EffectiveConfig }
+  $startup = ''
+  $svcState = 'stopped'
+  if ($info) { $startup = $info.Startup; $svcState = $info.State }
+  return @{
+    found = $true
+    port = $eff.Port
+    password_authentication = $eff.PasswordAuthentication
+    pubkey_authentication = $eff.PubkeyAuthentication
+    permit_empty_passwords = $eff.PermitEmptyPasswords
+    strict_modes = $eff.StrictModes
+    service_startup = $startup
+    service_state = $svcState
+    firewall_enabled = $fw
+    authorized_keys = $keys
+    host_key_fingerprints = @($fps)
+    restarted = $false
+    kex_algorithms = @($eff.KexAlgorithms)
+    ciphers = @($eff.Ciphers)
+    macs = @($eff.MACs)
+    host_key_algorithms = @($eff.HostKeyAlgorithms)
+    authentication_methods = @($eff.AuthenticationMethods)
+    listen_addresses = @($eff.ListenAddresses)
+    address_family = $eff.AddressFamily
+    protocol = $eff.Protocol
+    log_level = $eff.LogLevel
+    syslog_facility = $eff.SyslogFacility
+    max_auth_tries = $eff.MaxAuthTries
+    max_sessions = $eff.MaxSessions
+    max_startups = $eff.MaxStartups
+    login_grace_time = $eff.LoginGraceTime
+    client_alive_interval = $eff.ClientAliveInterval
+    client_alive_count_max = $eff.ClientAliveCountMax
+    subsystems = @($subs)
+    extra_config_lines = @($eff.ExtraConfigLines)
+    match_blocks = @(ConvertTo-MatchPayload @($eff.MatchBlocks))
+    all_match_blocks = @(ConvertTo-MatchPayload @($eff.AllMatchBlocks))
+    global_directives = $gd
+    effective_config = $effText
+    host_keys = @($hkPayload)
+    host_public_keys = @($pubs)
+    host_key_paths = @($eff.HostKeys)
+    authorized_keys_paths = $paths
+  }
+}
+
+function Get-KeptGlobalLines([string[]]$GlobalLines) {
+  # Kept globals: lines that are not managed keywords and not inside the
+  # prior extra_config marker block, in original relative order.
+  $managed = @('port', 'passwordauthentication', 'pubkeyauthentication', 'permitemptypasswords', 'strictmodes', 'listenaddress', 'addressfamily', 'protocol', 'kexalgorithms', 'ciphers', 'macs', 'hostkeyalgorithms', 'hostkey', 'authenticationmethods', 'loglevel', 'syslogfacility', 'maxauthtries', 'maxsessions', 'maxstartups', 'logingracetime', 'clientaliveinterval', 'clientalivecountmax', 'subsystem')
+  $out = @()
+  $inExtra = $false
+  foreach ($ln in $GlobalLines) {
+    $t = $ln.Trim()
+    if ($t -match '^# BEGIN terraform windows_ssh_server extra_config$') { $inExtra = $true; continue }
+    if ($t -match '^# END terraform windows_ssh_server extra_config$') { $inExtra = $false; continue }
+    if ($inExtra) { continue }
+    $sp = Split-ConfigLine $ln
+    if ($sp -and ($managed -contains $sp.Lower)) { continue }
+    $out += $ln
+  }
+  return @($out)
+}
+
+function Build-ManagedGlobalLines([hashtable]$Eff, [hashtable]$Presence) {
+  $yn = { param($b) if ($b) { 'yes' } else { 'no' } }
+  $lines = @(
+    ('Port ' + $Eff.Port),
+    ('PasswordAuthentication ' + (& $yn $Eff.PasswordAuthentication)),
+    ('PubkeyAuthentication ' + (& $yn $Eff.PubkeyAuthentication)),
+    ('PermitEmptyPasswords ' + (& $yn $Eff.PermitEmptyPasswords)),
+    ('StrictModes ' + (& $yn $Eff.StrictModes))
+  )
+  foreach ($la in @($Eff.ListenAddresses)) { $lines += ('ListenAddress ' + [string]$la) }
+  if ($Presence.ContainsKey('addressfamily')) { $lines += ('AddressFamily ' + $Eff.AddressFamily) }
+  if ($Presence.ContainsKey('protocol')) { $lines += ('Protocol ' + $Eff.Protocol) }
+  if (@($Eff.KexAlgorithms).Count -gt 0) { $lines += ('KexAlgorithms ' + ((@($Eff.KexAlgorithms) | ForEach-Object { [string]$_ }) -join ',')) }
+  if (@($Eff.Ciphers).Count -gt 0) { $lines += ('Ciphers ' + ((@($Eff.Ciphers) | ForEach-Object { [string]$_ }) -join ',')) }
+  if (@($Eff.MACs).Count -gt 0) { $lines += ('MACs ' + ((@($Eff.MACs) | ForEach-Object { [string]$_ }) -join ',')) }
+  if (@($Eff.HostKeyAlgorithms).Count -gt 0) { $lines += ('HostKeyAlgorithms ' + ((@($Eff.HostKeyAlgorithms) | ForEach-Object { [string]$_ }) -join ',')) }
+  foreach ($hk in @($Eff.HostKeys)) { $lines += ('HostKey ' + [string]$hk) }
+  if (@($Eff.AuthenticationMethods).Count -gt 0) { $lines += ('AuthenticationMethods ' + ((@($Eff.AuthenticationMethods) | ForEach-Object { [string]$_ }) -join ' ')) }
+  if ($Presence.ContainsKey('loglevel')) { $lines += ('LogLevel ' + $Eff.LogLevel) }
+  if ($Presence.ContainsKey('syslogfacility')) { $lines += ('SyslogFacility ' + $Eff.SyslogFacility) }
+  if ($Presence.ContainsKey('maxauthtries')) { $lines += ('MaxAuthTries ' + $Eff.MaxAuthTries) }
+  if ($Presence.ContainsKey('maxsessions')) { $lines += ('MaxSessions ' + $Eff.MaxSessions) }
+  if ($Presence.ContainsKey('maxstartups')) { $lines += ('MaxStartups ' + $Eff.MaxStartups) }
+  if ($Presence.ContainsKey('logingracetime')) { $lines += ('LoginGraceTime ' + $Eff.LoginGraceTime) }
+  if ($Presence.ContainsKey('clientaliveinterval')) { $lines += ('ClientAliveInterval ' + $Eff.ClientAliveInterval) }
+  if ($Presence.ContainsKey('clientalivecountmax')) { $lines += ('ClientAliveCountMax ' + $Eff.ClientAliveCountMax) }
+  foreach ($s in @($Eff.Subsystems)) { $lines += ('Subsystem ' + $s.Name + ' ' + $s.Command) }
+  return @($lines)
+}
+
+function Render-ManagedMatchLines([object[]]$DesiredBlocks, [object[]]$ExistingManaged) {
+  $maps = Get-MatchDirectiveMaps
+  $s2p = $maps.SnakeToPascal
+  $p2s = $maps.PascalToSnake
+  $lines = @()
+  foreach ($b in $DesiredBlocks) {
+    $lines += '# BEGIN terraform windows_ssh_server match'
+    $lines += ('Match ' + [string]$b.Criteria)
+    $pascales = @()
+    foreach ($sk in @($b.Directives.Keys)) {
+      if ($s2p.ContainsKey($sk)) { $pascales += [string]$s2p[$sk] }
+    }
+    foreach ($pc in ($pascales | Sort-Object)) {
+      $sk2 = $p2s[$pc.ToLower()]
+      $lines += ($pc + ' ' + [string]$b.Directives[$sk2])
+    }
+    $norm = Normalize-Criteria ([string]$b.Criteria)
+    foreach ($ex in $ExistingManaged) {
+      if ((Normalize-Criteria ([string]$ex.Criteria)) -eq $norm) {
+        foreach ($ul in @($ex.UnknownLines)) { $lines += $ul }
+        break
+      }
+    }
+    $lines += '# END terraform windows_ssh_server match'
+  }
+  return @($lines)
 }
 
 function Test-IsAdminUser([string]$User) {
@@ -1142,6 +1799,115 @@ function Invoke-DetachedSshdRestart([switch]$Stop) {
 }
 `
 
+// psSSHServerHostKeyHelpers defines the managed host-key generation
+// helpers used only by the apply body (never the read path, which must
+// carry no write verbs): temp generation in the destination directory,
+// strict SYSTEM ACL repair on the temp private key BEFORE any swap,
+// backup/swap/verify rotation with restore-all-on-failure. ssh-keygen
+// is never pointed at a live path.
+const psSSHServerHostKeyHelpers = `
+function Repair-OneHostKeyAcl([string]$Priv) {
+  if (-not (Test-Path $Priv)) { return }
+  $ownOut = & icacls.exe $Priv /setowner 'SYSTEM' 2>&1
+  if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for host key ' + $Priv + ' (exit ' + $LASTEXITCODE + '): ' + (($ownOut | Out-String).Trim() -replace '\s+', ' ')) }
+  Set-StrictKeyAcl $Priv @()
+}
+
+function Invoke-HostKeyGenerate([string]$Keygen, [string]$Priv, [string]$Type, [object]$Bits) {
+  $parent = Split-Path $Priv
+  if (-not (Test-Path $parent)) {
+    New-Item -Path $parent -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    Set-StrictKeyAcl $parent @()
+  }
+  $tmpPriv = $Priv + '.tfgen-' + [System.Guid]::NewGuid().ToString('N')
+  $kgArgs = @('-t', $Type)
+  if ($Type -ne 'ed25519') {
+    $useBits = 0
+    if ($null -ne $Bits) { $useBits = [int]$Bits }
+    elseif ($Type -eq 'rsa') { $useBits = 3072 }
+    else { $useBits = 256 }
+    $kgArgs += @('-b', [string]$useBits)
+  }
+  $kgArgs += @('-f', $tmpPriv, '-N', '', '-C', '')
+  $genOut = & $Keygen @kgArgs 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    if (Test-Path $tmpPriv) { Remove-Item -Path $tmpPriv -Force -ErrorAction SilentlyContinue }
+    throw ('ssh-keygen generation failed for host key type ' + $Type + ' (exit ' + $LASTEXITCODE + '): ' + (($genOut | Out-String).Trim() -replace '\s+', ' '))
+  }
+  Repair-OneHostKeyAcl $tmpPriv
+  return $tmpPriv
+}
+
+function Ensure-HostKeyFile([string]$Keygen, [string]$Priv, [string]$Type, [object]$Bits) {
+  if (Test-Path $Priv) {
+    Repair-OneHostKeyAcl $Priv
+    if (-not (Test-Path ($Priv + '.pub'))) {
+      try {
+        $pubLine = (& $Keygen -y -f $Priv 2>$null | Out-String).Trim()
+        if ($pubLine -ne '') { Set-Content -Path ($Priv + '.pub') -Value $pubLine -Encoding ascii -Force -ErrorAction Stop }
+      } catch {}
+    }
+    return $false
+  }
+  $tmpPriv = Invoke-HostKeyGenerate $Keygen $Priv $Type $Bits
+  $tmpPub = $tmpPriv + '.pub'
+  Move-Item -Path $tmpPriv -Destination $Priv -Force -ErrorAction Stop
+  Move-Item -Path $tmpPub -Destination ($Priv + '.pub') -Force -ErrorAction Stop
+  Repair-OneHostKeyAcl $Priv
+  return $true
+}
+
+function Invoke-HostKeyRegenerate([string]$Keygen, [string]$Priv, [string]$Type, [object]$Bits, [System.Collections.ArrayList]$Backups) {
+  $tmpPriv = Invoke-HostKeyGenerate $Keygen $Priv $Type $Bits
+  $tmpPub = $tmpPriv + '.pub'
+  $bkPriv = $Priv + '.tfbak-' + [System.Guid]::NewGuid().ToString('N')
+  $bkPub = $bkPriv + '.pub'
+  $existed = Test-Path $Priv
+  if ($existed) {
+    Copy-Item -Path $Priv -Destination $bkPriv -Force -ErrorAction Stop
+    if (Test-Path ($Priv + '.pub')) { Copy-Item -Path ($Priv + '.pub') -Destination $bkPub -Force -ErrorAction Stop }
+  }
+  $rec = @{ Priv = $Priv; Pub = ($Priv + '.pub'); BackupPriv = $bkPriv; BackupPub = $bkPub; Existed = $existed; TmpPriv = $tmpPriv; TmpPub = $tmpPub }
+  [void]$Backups.Add($rec)
+  Move-Item -Path $tmpPriv -Destination $Priv -Force -ErrorAction Stop
+  Move-Item -Path $tmpPub -Destination ($Priv + '.pub') -Force -ErrorAction Stop
+  Repair-OneHostKeyAcl $Priv
+  $verifyOut = & $Keygen -l -f ($Priv + '.pub') 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    throw ('ssh-keygen -l verification failed for regenerated host key ' + $Priv + ' (exit ' + $LASTEXITCODE + '): ' + (($verifyOut | Out-String).Trim() -replace '\s+', ' '))
+  }
+  return $rec
+}
+
+function Restore-HostKeyBackups([System.Collections.ArrayList]$Backups) {
+  foreach ($rec in @($Backups)) {
+    try {
+      if ($rec.Existed) {
+        if (Test-Path $rec.BackupPriv) { Copy-Item -Path $rec.BackupPriv -Destination $rec.Priv -Force -ErrorAction Stop }
+        if (Test-Path $rec.BackupPub) { Copy-Item -Path $rec.BackupPub -Destination $rec.Pub -Force -ErrorAction Stop }
+        Repair-OneHostKeyAcl $rec.Priv
+      } else {
+        if (Test-Path $rec.Priv) { Remove-Item -Path $rec.Priv -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $rec.Pub) { Remove-Item -Path $rec.Pub -Force -ErrorAction SilentlyContinue }
+      }
+    } catch {}
+    try { if (Test-Path $rec.BackupPriv) { Remove-Item -Path $rec.BackupPriv -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.BackupPub) { Remove-Item -Path $rec.BackupPub -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.TmpPriv) { Remove-Item -Path $rec.TmpPriv -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.TmpPub) { Remove-Item -Path $rec.TmpPub -Force -ErrorAction SilentlyContinue } } catch {}
+  }
+}
+
+function Clear-HostKeyBackups([System.Collections.ArrayList]$Backups) {
+  foreach ($rec in @($Backups)) {
+    try { if (Test-Path $rec.BackupPriv) { Remove-Item -Path $rec.BackupPriv -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.BackupPub) { Remove-Item -Path $rec.BackupPub -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.TmpPriv) { Remove-Item -Path $rec.TmpPriv -Force -ErrorAction SilentlyContinue } } catch {}
+    try { if (Test-Path $rec.TmpPub) { Remove-Item -Path $rec.TmpPub -Force -ErrorAction SilentlyContinue } } catch {}
+  }
+}
+`
+
 // ---------------------------------------------------------------------------
 // Read script
 // ---------------------------------------------------------------------------
@@ -1162,26 +1928,10 @@ const psSSHServerReadBody = `
       return
     }
     $parsed = Get-SSHGlobals $CfgPath
-    $eff = Get-EffectiveDirectives $parsed.Values
     $info = Get-ServiceInfo
     if (-not $info) { Emit-OK @{ found = $false }; return }
-    $fw = Get-FirewallPresent $FwName $eff.Port
-    $keys = Read-ManagedKeys $SSHDir $AdminKeys
-    $fps = @(Get-HostKeyFingerprints $SSHDir (Get-KeygenExePath))
-    Emit-OK @{
-      found = $true
-      port = $eff.Port
-      password_authentication = $eff.PasswordAuthentication
-      pubkey_authentication = $eff.PubkeyAuthentication
-      permit_empty_passwords = $eff.PermitEmptyPasswords
-      strict_modes = $eff.StrictModes
-      service_startup = $info.Startup
-      service_state = $info.State
-      firewall_enabled = $fw
-      authorized_keys = $keys
-      host_key_fingerprints = $fps
-      restarted = $false
-    }
+    $data = Get-ObservedData $parsed $SSHDir (Get-KeygenExePath) $AdminKeys $FwName
+    Emit-OK $data
   } catch {
     Emit-Err (Classify-SSHServer $_.Exception.Message) $_.Exception.Message @{}
   }
@@ -1194,7 +1944,13 @@ const psSSHServerReadBody = `
 
 // Placeholders: @@PORT@@ (int literal or $null), @@PW@@/@@PUB@@/@@PERMIT@@/@@STRICT@@
 // ('yes'/'no' PS-quoted or $null), @@STARTUP@@/@@STATE@@ (PS-quoted or $null),
-// @@FW@@ ($true/$false/$null), @@KEYS@@ (PS hashtable literal or $null).
+// @@FW@@ ($true/$false/$null), @@KEYS@@ (PS hashtable literal or $null),
+// @@KEX@@/@@CIPHERS@@/@@MACS@@/@@HKA@@/@@AUTHMETHODS@@/@@LISTEN@@ (PS string
+// array literal or $null; empty array strips), @@ADDRFAM@@/@@PROTO@@/
+// @@LOGLEVEL@@/@@SYSLOG@@/@@MAXSTARTUPS@@ (PS-quoted or $null),
+// @@MAXAUTHTRIES@@/@@MAXSESSIONS@@/@@LOGINGRACE@@/@@CAI@@/@@CACM@@ (int or
+// $null), @@SUBSYSTEMS@@/@@EXTRA@@/@@MATCHBLOCKS@@/@@HOSTKEYS@@ (PS array of
+// hashtables / strings or $null), @@ROTATE@@ ($true/$false).
 const psSSHServerApplyBody = `
 & {
   try {
@@ -1211,43 +1967,153 @@ const psSSHServerApplyBody = `
     $DesiredState = @@STATE@@
     $DesiredFW = @@FW@@
     $DesiredKeys = @@KEYS@@
+    $DesiredKexAlgorithms = @@KEX@@
+    $DesiredCiphers = @@CIPHERS@@
+    $DesiredMACs = @@MACS@@
+    $DesiredHostKeyAlgorithms = @@HKA@@
+    $DesiredAuthenticationMethods = @@AUTHMETHODS@@
+    $DesiredListenAddresses = @@LISTEN@@
+    $DesiredAddressFamily = @@ADDRFAM@@
+    $DesiredProtocol = @@PROTO@@
+    $DesiredLogLevel = @@LOGLEVEL@@
+    $DesiredSyslogFacility = @@SYSLOG@@
+    $DesiredMaxAuthTries = @@MAXAUTHTRIES@@
+    $DesiredMaxSessions = @@MAXSESSIONS@@
+    $DesiredMaxStartups = @@MAXSTARTUPS@@
+    $DesiredLoginGraceTime = @@LOGINGRACE@@
+    $DesiredClientAliveInterval = @@CAI@@
+    $DesiredClientAliveCountMax = @@CACM@@
+    $DesiredSubsystems = @@SUBSYSTEMS@@
+    $DesiredExtraConfigLines = @@EXTRA@@
+    $DesiredMatchBlocks = @@MATCHBLOCKS@@
+    $DesiredHostKeys = @@HOSTKEYS@@
+    $DesiredRotateHostKeys = @@ROTATE@@
 
     $Sshd = Get-SshdExePath
-    if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host.' @{}; return }
+    if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host. Install OpenSSH Server first (e.g. via windows_capability OpenSSH.Server~~~~0.0.1.0); windows_ssh_server never installs or uninstalls OpenSSH.' @{}; return }
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
-    if (-not $svc) { Emit-Err 'not_found' 'OpenSSH Server (sshd service) is not installed on the target host.' @{}; return }
+    if (-not $svc) { Emit-Err 'not_found' 'OpenSSH Server (sshd service) is not installed on the target host. Install OpenSSH Server first (e.g. via windows_capability OpenSSH.Server~~~~0.0.1.0); windows_ssh_server never installs or uninstalls OpenSSH.' @{}; return }
     if (-not (Test-Path $CfgPath)) { Emit-Err 'not_found' ('sshd_config not found at ' + $CfgPath) @{}; return }
 
     $parsed = Get-SSHGlobals $CfgPath
-    $eff = Get-EffectiveDirectives $parsed.Values
+    $curEff = Get-EffectiveDirectives $parsed
+    $eff = @{}
+    foreach ($k in @($curEff.Keys)) { $eff[$k] = $curEff[$k] }
+    $presence = @{}
+    foreach ($k in @($curEff.Presence.Keys)) { $presence[$k] = $curEff.Presence[$k] }
     if ($null -ne $DesiredPort) { $eff.Port = $DesiredPort }
     if ($null -ne $DesiredPW) { $eff.PasswordAuthentication = ($DesiredPW -eq 'yes') }
     if ($null -ne $DesiredPub) { $eff.PubkeyAuthentication = ($DesiredPub -eq 'yes') }
     if ($null -ne $DesiredPermit) { $eff.PermitEmptyPasswords = ($DesiredPermit -eq 'yes') }
     if ($null -ne $DesiredStrict) { $eff.StrictModes = ($DesiredStrict -eq 'yes') }
+    if ($null -ne $DesiredListenAddresses) { $eff.ListenAddresses = @($DesiredListenAddresses) }
+    if ($null -ne $DesiredAddressFamily) { $eff.AddressFamily = $DesiredAddressFamily; $presence['addressfamily'] = $true }
+    if ($null -ne $DesiredProtocol) { $eff.Protocol = $DesiredProtocol; $presence['protocol'] = $true }
+    if ($null -ne $DesiredKexAlgorithms) { $eff.KexAlgorithms = @($DesiredKexAlgorithms) }
+    if ($null -ne $DesiredCiphers) { $eff.Ciphers = @($DesiredCiphers) }
+    if ($null -ne $DesiredMACs) { $eff.MACs = @($DesiredMACs) }
+    if ($null -ne $DesiredHostKeyAlgorithms) { $eff.HostKeyAlgorithms = @($DesiredHostKeyAlgorithms) }
+    if ($null -ne $DesiredAuthenticationMethods) { $eff.AuthenticationMethods = @($DesiredAuthenticationMethods) }
+    if ($null -ne $DesiredLogLevel) { $eff.LogLevel = $DesiredLogLevel; $presence['loglevel'] = $true }
+    if ($null -ne $DesiredSyslogFacility) { $eff.SyslogFacility = $DesiredSyslogFacility; $presence['syslogfacility'] = $true }
+    if ($null -ne $DesiredMaxAuthTries) { $eff.MaxAuthTries = $DesiredMaxAuthTries; $presence['maxauthtries'] = $true }
+    if ($null -ne $DesiredMaxSessions) { $eff.MaxSessions = $DesiredMaxSessions; $presence['maxsessions'] = $true }
+    if ($null -ne $DesiredMaxStartups) { $eff.MaxStartups = $DesiredMaxStartups; $presence['maxstartups'] = $true }
+    if ($null -ne $DesiredLoginGraceTime) { $eff.LoginGraceTime = $DesiredLoginGraceTime; $presence['logingracetime'] = $true }
+    if ($null -ne $DesiredClientAliveInterval) { $eff.ClientAliveInterval = $DesiredClientAliveInterval; $presence['clientaliveinterval'] = $true }
+    if ($null -ne $DesiredClientAliveCountMax) { $eff.ClientAliveCountMax = $DesiredClientAliveCountMax; $presence['clientalivecountmax'] = $true }
+    if ($null -ne $DesiredSubsystems) {
+      $subs = @()
+      foreach ($ds in @($DesiredSubsystems)) { $subs += @{ Name = ([string]$ds.name).Trim(); Command = ([string]$ds.command).Trim() } }
+      $eff.Subsystems = @($subs)
+    }
+    $targetExtra = @($curEff.ExtraConfigLines)
+    if ($null -ne $DesiredExtraConfigLines) { $targetExtra = @($DesiredExtraConfigLines) }
+    $eff.ExtraConfigLines = @($targetExtra)
+    $targetMatch = @($curEff.MatchBlocks)
+    if ($null -ne $DesiredMatchBlocks) {
+      $tm = @()
+      foreach ($db in @($DesiredMatchBlocks)) {
+        $dd = @{}
+        foreach ($dk2 in @($db.directives.Keys)) { $dd[$dk2] = ([string]$db.directives[$dk2]).Trim() }
+        $tm += @{ Criteria = ([string]$db.criteria).Trim(); Directives = $dd }
+      }
+      $targetMatch = @($tm)
+    }
+    $eff.MatchBlocks = @($targetMatch)
+    $resolvedHostKeys = @()
+    if ($null -ne $DesiredHostKeys) {
+      foreach ($dk in @($DesiredHostKeys)) {
+        $pp = [string]$dk.path
+        if ($pp -eq '') { $pp = Join-Path $SSHDir ('ssh_host_' + [string]$dk.type + '_key') }
+        $resolvedHostKeys += @{ Type = [string]$dk.type; Bits = $dk.bits; Path = $pp }
+      }
+      $eff.HostKeys = @($resolvedHostKeys | ForEach-Object { $_.Path })
+    } else {
+      $eff.HostKeys = @($curEff.HostKeys)
+    }
 
-    $oldHash = Get-CanonicalHash (Get-EffectiveDirectives $parsed.Values)
+    $oldHash = Get-CanonicalHash $curEff
     $newHash = Get-CanonicalHash $eff
     $configChanged = ($oldHash -ne $newHash)
     $restarted = $false
 
-    if ($configChanged) {
-      $yn = { param($b) if ($b) { 'yes' } else { 'no' } }
-      $managed = @(
-        ('Port ' + $eff.Port),
-        ('PasswordAuthentication ' + (& $yn $eff.PasswordAuthentication)),
-        ('PubkeyAuthentication ' + (& $yn $eff.PubkeyAuthentication)),
-        ('PermitEmptyPasswords ' + (& $yn $eff.PermitEmptyPasswords)),
-        ('StrictModes ' + (& $yn $eff.StrictModes))
-      )
-      $kept = @()
-      foreach ($ln in $parsed.Globals) {
-        $t = $ln.Trim()
-        if ($t -match '^(?i)(Port|PasswordAuthentication|PubkeyAuthentication|PermitEmptyPasswords|StrictModes)\s+.+$') { continue }
-        $kept += $ln
+    # Host keys BEFORE the config write: declared keys are ensured at
+    # their paths (temp-generate + strict repair before any swap), the
+    # empty-list case keeps the missing-default-key safeguard so the
+    # candidate still validates, and the null case keeps the legacy
+    # ssh-keygen -A behavior. Rotation itself runs after the write.
+    $Keygen = Get-KeygenExePath
+    $fpBefore = ''
+    if ($Keygen) {
+      $fpParts = @()
+      foreach ($rk in @($resolvedHostKeys)) {
+        $inf = Get-HostKeyInfo $rk.Path $Keygen
+        if ($inf) { $fpParts += ($rk.Path + '=' + $inf.Fingerprint) } else { $fpParts += ($rk.Path + '=missing') }
       }
+      $fpParts += @((Get-HostKeyFingerprints $SSHDir $Keygen) | ForEach-Object { [string]$_ })
+      $fpBefore = (($fpParts | Sort-Object) -join ',')
+      if ($null -eq $DesiredHostKeys) {
+        if ($DesiredRotateHostKeys) {
+          foreach ($ht in @('rsa', 'ecdsa', 'ed25519')) {
+            $null = Ensure-HostKeyFile $Keygen (Join-Path $SSHDir ('ssh_host_' + $ht + '_key')) $ht $null
+          }
+        } else {
+          $have = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.EndsWith('.pub') })
+          if ($have.Count -eq 0) {
+            & $Keygen -A 2>&1 | Out-Null
+          }
+          Repair-HostKeyAcls $SSHDir
+        }
+      } elseif (@($resolvedHostKeys).Count -eq 0) {
+        $have = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.EndsWith('.pub') })
+        if ($have.Count -eq 0) {
+          & $Keygen -A 2>&1 | Out-Null
+        }
+        Repair-HostKeyAcls $SSHDir
+      } else {
+        foreach ($rk in @($resolvedHostKeys)) {
+          $null = Ensure-HostKeyFile $Keygen $rk.Path $rk.Type $rk.Bits
+        }
+      }
+    }
+
+    if ($configChanged) {
+      $kept = @(Get-KeptGlobalLines @($parsed.Globals))
+      $managed = @(Build-ManagedGlobalLines $eff $presence)
       $newLines = @($kept + $managed)
-      if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $parsed.Tail) }
+      if (@($targetExtra).Count -gt 0) {
+        $newLines += '# BEGIN terraform windows_ssh_server extra_config'
+        $newLines += @($targetExtra)
+        $newLines += '# END terraform windows_ssh_server extra_config'
+      }
+      $finalTail = @($parsed.Tail)
+      if ($null -ne $DesiredMatchBlocks) {
+        $matchLines = @(Render-ManagedMatchLines @($targetMatch) @($parsed.ManagedMatchBlocks))
+        if (@($matchLines).Count -gt 0) { $newLines += @($matchLines) }
+        $finalTail = @($parsed.UnmanagedTail)
+      }
+      if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $finalTail) }
       # Drop trailing blank lines (F08): Get-SSHGlobals splits the raw
       # file on CRLF, so every trailing CRLF leaves an empty element at
       # the end of the assembled list; preserved verbatim, and with
@@ -1301,13 +2167,63 @@ const psSSHServerApplyBody = `
       }
     }
 
-    $Keygen = Get-KeygenExePath
+    # Rotation / bits+type regeneration after the config write, so a
+    # rejected candidate never rotates keys. Every swap backs up the
+    # live pair first; any failure restores ALL swaps of this apply.
+    $hostKeyBackups = New-Object System.Collections.ArrayList
+    $hostKeyChanged = $false
     if ($Keygen) {
-      $have = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.EndsWith('.pub') })
-      if ($have.Count -eq 0) {
-        & $Keygen -A 2>&1 | Out-Null
+      try {
+        $regenList = @()
+        if ($DesiredRotateHostKeys) {
+          if ($null -ne $DesiredHostKeys) {
+            if (@($resolvedHostKeys).Count -gt 0) { $regenList = @($resolvedHostKeys) }
+          } else {
+            foreach ($ht in @('rsa', 'ecdsa', 'ed25519')) {
+              $regenList += @{ Type = $ht; Bits = $null; Path = (Join-Path $SSHDir ('ssh_host_' + $ht + '_key')) }
+            }
+          }
+        }
+        if ($null -ne $DesiredHostKeys) {
+          foreach ($rk in @($resolvedHostKeys)) {
+            $already = $false
+            foreach ($rg in @($regenList)) { if ($rg.Path -eq $rk.Path) { $already = $true } }
+            if ($already) { continue }
+            $inf = Get-HostKeyInfo $rk.Path $Keygen
+            $need = $false
+            if ($inf) {
+              if ($inf.Type -ne '' -and $inf.Type -ne $rk.Type) { $need = $true }
+              if ($null -ne $rk.Bits -and $inf.Bits -gt 0 -and [int]$rk.Bits -ne $inf.Bits) { $need = $true }
+            }
+            if ($need) { $regenList += $rk }
+          }
+        }
+        foreach ($rg in @($regenList)) {
+          $bitsToUse = $rg.Bits
+          if ($null -eq $bitsToUse) {
+            $inf0 = Get-HostKeyInfo $rg.Path $Keygen
+            if ($inf0 -and $inf0.Bits -gt 0) { $bitsToUse = $inf0.Bits }
+          }
+          $null = Invoke-HostKeyRegenerate $Keygen $rg.Path $rg.Type $bitsToUse $hostKeyBackups
+        }
+        if ($hostKeyBackups.Count -gt 0) {
+          & $Sshd -t 2>&1 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw ('sshd -t rejects the live sshd_config after host key regeneration (exit ' + $LASTEXITCODE + ')') }
+        }
+      } catch {
+        Restore-HostKeyBackups $hostKeyBackups
+        throw
       }
-      Repair-HostKeyAcls $SSHDir
+      Clear-HostKeyBackups $hostKeyBackups
+      if ($null -eq $DesiredHostKeys) { Repair-HostKeyAcls $SSHDir }
+      $fpParts2 = @()
+      foreach ($rk in @($resolvedHostKeys)) {
+        $inf2 = Get-HostKeyInfo $rk.Path $Keygen
+        if ($inf2) { $fpParts2 += ($rk.Path + '=' + $inf2.Fingerprint) } else { $fpParts2 += ($rk.Path + '=missing') }
+      }
+      $fpParts2 += @((Get-HostKeyFingerprints $SSHDir $Keygen) | ForEach-Object { [string]$_ })
+      $fpAfter = (($fpParts2 | Sort-Object) -join ',')
+      $hostKeyChanged = ($fpBefore -ne $fpAfter)
     }
 
     if ($null -ne $DesiredKeys) {
@@ -1499,7 +2415,7 @@ const psSSHServerApplyBody = `
         $stopScheduled = $true
       }
     }
-    if ($configChanged -and -not $stopScheduled) {
+    if (($configChanged -or $hostKeyChanged) -and -not $stopScheduled) {
       $nowStatus = (Get-Service -Name sshd -ErrorAction SilentlyContinue).Status.ToString()
       if ($nowStatus -eq 'Running' -and $DesiredState -ne 'stopped') {
         # Record intent only (R2): launched after the read-back below,
@@ -1511,11 +2427,13 @@ const psSSHServerApplyBody = `
     }
 
     $parsed2 = Get-SSHGlobals $CfgPath
-    $eff2 = Get-EffectiveDirectives $parsed2.Values
+    $eff2 = Get-EffectiveDirectives $parsed2
     $info = Get-ServiceInfo
     $fw = Get-FirewallPresent $FwName $eff2.Port
     $keys = Read-ManagedKeys $SSHDir $AdminKeys
     $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
+    $data = Get-ObservedData $parsed2 $SSHDir $Keygen $AdminKeys $FwName
+    $data['restarted'] = $restarted
     # Dispatch the detached stop/restart only now (R2): launching here,
     # immediately before Emit-OK, starts the 5 s delay at envelope flush.
     # Stop wins over restart: pendingRestart is only set when no stop is
@@ -1525,20 +2443,7 @@ const psSSHServerApplyBody = `
     if ($pendingStop -or $pendingRestart) {
       Invoke-DetachedSshdRestart -Stop:$pendingStop
     }
-    Emit-OK @{
-      found = $true
-      port = $eff2.Port
-      password_authentication = $eff2.PasswordAuthentication
-      pubkey_authentication = $eff2.PubkeyAuthentication
-      permit_empty_passwords = $eff2.PermitEmptyPasswords
-      strict_modes = $eff2.StrictModes
-      service_startup = $info.Startup
-      service_state = $info.State
-      firewall_enabled = $fw
-      authorized_keys = $keys
-      host_key_fingerprints = $fps
-      restarted = $restarted
-    }
+    Emit-OK $data
   } catch {
     Emit-Err (Classify-SSHServer $_.Exception.Message) $_.Exception.Message @{}
   }
@@ -1558,30 +2463,58 @@ const psSSHServerDeleteBody = `
     $FwName = 'Terraform windows_ssh_server sshd'
     $pendingRestart = $false
     $Sshd = Get-SshdExePath
-    if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host.' @{}; return }
+    if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host. Install OpenSSH Server first (e.g. via windows_capability OpenSSH.Server~~~~0.0.1.0); windows_ssh_server never installs or uninstalls OpenSSH.' @{}; return }
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
-    if (-not $svc) { Emit-Err 'not_found' 'OpenSSH Server (sshd service) is not installed on the target host.' @{}; return }
+    if (-not $svc) { Emit-Err 'not_found' 'OpenSSH Server (sshd service) is not installed on the target host. Install OpenSSH Server first (e.g. via windows_capability OpenSSH.Server~~~~0.0.1.0); windows_ssh_server never installs or uninstalls OpenSSH.' @{}; return }
 
     if (Test-Path $CfgPath) {
+      # Safeguard BEFORE the candidate validates: stripping every
+      # HostKey line must still leave default key files for sshd -t.
+      $DelKeygen = Get-KeygenExePath
+      if ($DelKeygen) {
+        $haveKeys = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.EndsWith('.pub') })
+        if ($haveKeys.Count -eq 0) {
+          & $DelKeygen -A 2>&1 | Out-Null
+        }
+        Repair-HostKeyAcls $SSHDir
+      }
       $parsed = Get-SSHGlobals $CfgPath
-      $eff = Get-EffectiveDirectives $parsed.Values
+      $curEff = Get-EffectiveDirectives $parsed
+      $eff = @{}
+      foreach ($k in @($curEff.Keys)) { $eff[$k] = $curEff[$k] }
       $eff.Port = 22
       $eff.PasswordAuthentication = $true
       $eff.PubkeyAuthentication = $true
       $eff.PermitEmptyPasswords = $false
       $eff.StrictModes = $true
-      $oldHash = Get-CanonicalHash (Get-EffectiveDirectives $parsed.Values)
+      $eff.ListenAddresses = @()
+      $eff.AddressFamily = 'any'
+      $eff.Protocol = '2'
+      $eff.KexAlgorithms = @()
+      $eff.Ciphers = @()
+      $eff.MACs = @()
+      $eff.HostKeyAlgorithms = @()
+      $eff.HostKeys = @()
+      $eff.AuthenticationMethods = @()
+      $eff.LogLevel = 'INFO'
+      $eff.SyslogFacility = 'AUTH'
+      $eff.MaxAuthTries = 6
+      $eff.MaxSessions = 10
+      $eff.MaxStartups = '10:30:100'
+      $eff.LoginGraceTime = 120
+      $eff.ClientAliveInterval = 0
+      $eff.ClientAliveCountMax = 3
+      $eff.Subsystems = @()
+      $eff.ExtraConfigLines = @()
+      $eff.MatchBlocks = @()
+      $oldHash = Get-CanonicalHash $curEff
       $newHash = Get-CanonicalHash $eff
       if ($oldHash -ne $newHash) {
         $managed = @('Port 22', 'PasswordAuthentication yes', 'PubkeyAuthentication yes', 'PermitEmptyPasswords no', 'StrictModes yes')
-        $kept = @()
-        foreach ($ln in $parsed.Globals) {
-          $t = $ln.Trim()
-          if ($t -match '^(?i)(Port|PasswordAuthentication|PubkeyAuthentication|PermitEmptyPasswords|StrictModes)\s+.+$') { continue }
-          $kept += $ln
-        }
+        $kept = @(Get-KeptGlobalLines @($parsed.Globals))
         $newLines = @($kept + $managed)
-        if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $parsed.Tail) }
+        $finalTail = @($parsed.UnmanagedTail)
+        if ($parsed.Tail.Count -gt 0) { $newLines = @($newLines + $finalTail) }
         # Drop trailing blank lines (F08, delete twin of the apply
         # site): trailing CRLFs leave empty elements at the end of the
         # assembled list and blanks accumulated per rewrite (live:
@@ -1706,19 +2639,11 @@ const psSSHServerDeleteBody = `
 }
 `
 
-// buildApplyScript renders the apply script for the given input. Nil pointer
-// fields become $null (leave host value untouched); a nil AuthorizedKeys map
-// becomes $null (untouched) while a non-nil map (even empty) is applied.
-//
-// TODO(phase3/provider-coder, issue #520): render the enhanced
-// SSHServerInput surface (gap-4 directives incl. nil-vs-empty presence,
-// host_keys ensure/rotate with temp+strict-ACL+backup/swap, managed
-// Match marker blocks, extra_config marker block, subsystems,
-// host-key-related restart gating and canonical_hash_v2) per
-// config_file_layout. This scaffolding pass extends validation +
-// envelope parsing only; the delivered PS apply/delete bodies are
-// preserved byte-identical and new input fields are validated in Go
-// but not yet rendered remotely.
+// buildApplyScript renders the apply script for the given input. Nil
+// pointer/slice fields become $null (leave the host value untouched);
+// non-nil slices (even empty) render as literal arrays (authoritative;
+// empty strips the directive/segment). Every user-supplied string goes
+// through psQuote.
 func buildApplyScript(input SSHServerInput) string {
 	port := "$null"
 	if input.Port != nil {
@@ -1750,6 +2675,66 @@ func buildApplyScript(input SSHServerInput) string {
 		}
 		keys = "@{" + strings.Join(parts, "; ") + "}"
 	}
+	strPtr := func(s *string) string {
+		if s == nil {
+			return "$null"
+		}
+		return psQuote(*s)
+	}
+	intPtr := func(n *int64) string {
+		if n == nil {
+			return "$null"
+		}
+		return strconv.FormatInt(*n, 10)
+	}
+	strList := func(list []string) string {
+		if list == nil {
+			return "$null"
+		}
+		return psQuoteList(list)
+	}
+	subsystems := "$null"
+	if input.Subsystems != nil {
+		parts := make([]string, 0, len(input.Subsystems))
+		for _, s := range input.Subsystems {
+			parts = append(parts, "@{name = "+psQuote(s.Name)+"; command = "+psQuote(s.Command)+"}")
+		}
+		subsystems = "@(" + strings.Join(parts, ", ") + ")"
+		if len(parts) == 0 {
+			subsystems = "@()"
+		}
+	}
+	matchBlocks := "$null"
+	if input.MatchBlocks != nil {
+		parts := make([]string, 0, len(input.MatchBlocks))
+		for _, b := range input.MatchBlocks {
+			dkeys := make([]string, 0, len(b.Directives))
+			for k := range b.Directives {
+				dkeys = append(dkeys, k)
+			}
+			sort.Strings(dkeys)
+			dparts := make([]string, 0, len(dkeys))
+			for _, k := range dkeys {
+				dparts = append(dparts, psQuote(k)+" = "+psQuote(b.Directives[k]))
+			}
+			parts = append(parts, "@{criteria = "+psQuote(b.Criteria)+"; directives = @{"+strings.Join(dparts, "; ")+"}}")
+		}
+		matchBlocks = "@(" + strings.Join(parts, ", ") + ")"
+		if len(parts) == 0 {
+			matchBlocks = "@()"
+		}
+	}
+	hostKeys := "$null"
+	if input.HostKeys != nil {
+		parts := make([]string, 0, len(input.HostKeys))
+		for _, hk := range input.HostKeys {
+			parts = append(parts, "@{type = "+psQuote(hk.Type)+"; bits = "+intPtr(hk.Bits)+"; path = "+psQuote(hk.Path)+"}")
+		}
+		hostKeys = "@(" + strings.Join(parts, ", ") + ")"
+		if len(parts) == 0 {
+			hostKeys = "@()"
+		}
+	}
 	repl := strings.NewReplacer(
 		"@@PORT@@", port,
 		"@@PW@@", yn(input.PasswordAuthentication),
@@ -1760,8 +2745,29 @@ func buildApplyScript(input SSHServerInput) string {
 		"@@STATE@@", state,
 		"@@FW@@", fw,
 		"@@KEYS@@", keys,
+		"@@KEX@@", strList(input.KexAlgorithms),
+		"@@CIPHERS@@", strList(input.Ciphers),
+		"@@MACS@@", strList(input.MACs),
+		"@@HKA@@", strList(input.HostKeyAlgorithms),
+		"@@AUTHMETHODS@@", strList(input.AuthenticationMethods),
+		"@@LISTEN@@", strList(input.ListenAddresses),
+		"@@ADDRFAM@@", strPtr(input.AddressFamily),
+		"@@PROTO@@", strPtr(input.Protocol),
+		"@@LOGLEVEL@@", strPtr(input.LogLevel),
+		"@@SYSLOG@@", strPtr(input.SyslogFacility),
+		"@@MAXAUTHTRIES@@", intPtr(input.MaxAuthTries),
+		"@@MAXSESSIONS@@", intPtr(input.MaxSessions),
+		"@@MAXSTARTUPS@@", strPtr(input.MaxStartups),
+		"@@LOGINGRACE@@", intPtr(input.LoginGraceTime),
+		"@@CAI@@", intPtr(input.ClientAliveInterval),
+		"@@CACM@@", intPtr(input.ClientAliveCountMax),
+		"@@SUBSYSTEMS@@", subsystems,
+		"@@EXTRA@@", strList(input.ExtraConfigLines),
+		"@@MATCHBLOCKS@@", matchBlocks,
+		"@@HOSTKEYS@@", hostKeys,
+		"@@ROTATE@@", "$"+psBool(input.RotateHostKeys),
 	)
-	return repl.Replace(psSSHServerHeader + psSSHServerDetachedRestart + psSSHServerApplyBody)
+	return repl.Replace(psSSHServerHeader + psSSHServerDetachedRestart + psSSHServerHostKeyHelpers + psSSHServerApplyBody)
 }
 
 // parseState unmarshals envelope data into an SSHServerState.
