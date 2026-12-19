@@ -10,7 +10,8 @@
 //
 //	Metadata     — returns "windows_ssh_server"
 //	Schema       — 37 attributes present, none Required, all computed-only
-//	              (except timeouts), incl. nested sub-attributes (singleton)
+//	              (except timeouts), none Sensitive, incl. nested
+//	              sub-attributes (singleton)
 //	Configure    — nil / wrong-type / valid *winclient.Client
 //	Read happy   — full TF mapping incl id "sshd", multi fingerprints
 //	Read gap5    — effective projection: gap-4 mirrors, subsystems, ALL
@@ -26,6 +27,9 @@
 //	              (Create/Update/Delete) on happy and error paths
 //	Read hk0     — host_keys element with bits=0 / empty path projects
 //	              bits/path as null (shared resource helper rule)
+//	Read hkpub   — host_public_keys is 1:1 with host_keys public_key
+//	              values in order, including a known "" element for an
+//	              empty .pub (flagged delta disposition)
 //	Timeouts     — Read runs under timeouts.read deadline (issue #197)
 package provider
 
@@ -190,9 +194,13 @@ func TestSSHServerDS_Schema_NoRequired(t *testing.T) {
 // TestSSHServerDS_Schema_ComputedOnly pins the gap-5 read-only schema
 // contract beyond NoRequired: every attribute except the framework
 // timeouts block is computed-only (Computed, never Optional, never
-// Required) — including the nested sub-attributes of subsystems,
-// match_blocks and host_keys. A stray Optional would let users set a
-// value on a data source computed from the live host.
+// Required, never Sensitive) — including the nested sub-attributes of
+// subsystems, match_blocks and host_keys. A stray Optional would let
+// users set a value on a data source computed from the live host; a
+// stray Sensitive would contradict the spec (sensitive=false on every
+// attribute — sshd_config and .pub contents hold no credentials).
+// (Plan modifiers have no surface on datasourceschema attributes at
+// all — compile-time guarantee, not testable here.)
 func TestSSHServerDS_Schema_ComputedOnly(t *testing.T) {
 	d := &windowsSSHServerDataSource{}
 	resp := &datasource.SchemaResponse{}
@@ -201,6 +209,7 @@ func TestSSHServerDS_Schema_ComputedOnly(t *testing.T) {
 	type optionalChecker interface{ IsOptional() bool }
 	type computedChecker interface{ IsComputed() bool }
 	type requiredChecker interface{ IsRequired() bool }
+	type sensitiveChecker interface{ IsSensitive() bool }
 
 	assertComputedOnly := func(name string, attr datasourceschema.Attribute) {
 		t.Helper()
@@ -213,6 +222,9 @@ func TestSSHServerDS_Schema_ComputedOnly(t *testing.T) {
 		}
 		if rc, ok := attr.(requiredChecker); ok && rc.IsRequired() {
 			t.Errorf("ssh_server DS attribute %q must not be Required", name)
+		}
+		if sc, ok := attr.(sensitiveChecker); ok && sc.IsSensitive() {
+			t.Errorf("ssh_server DS attribute %q must not be Sensitive (spec: sensitive=false everywhere)", name)
 		}
 	}
 
@@ -748,6 +760,11 @@ func TestSSHServerDS_Read_NoClient(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestSSHServerDS_Read_BoundedByTimeouts(t *testing.T) {
+	// Pin the default value itself (10m, delivered #515/spec), not just
+	// deadline plumbing — the table below compares against the const.
+	if sshServerDSDefaultTimeout != 10*time.Minute {
+		t.Fatalf("sshServerDSDefaultTimeout = %v, want 10m", sshServerDSDefaultTimeout)
+	}
 	ctx := context.Background()
 
 	cases := []struct {
@@ -792,9 +809,10 @@ func TestSSHServerDS_Read_BoundedByTimeouts(t *testing.T) {
 
 // TestSSHServerDS_Read_ReadOnlyNoWriteCalls pins the data source
 // contract: Read issues exactly one client Read and never Create,
-// Update or Delete — on the happy path and on the not_found error
-// path alike. The fake counters are the only observables needed; the
-// production Read has no other client surface to call.
+// Update or Delete — on the happy path and on both error paths (typed
+// not_found and the (nil, nil) branch) alike. The fake counters are
+// the only observables needed; the production Read has no other
+// client surface to call.
 func TestSSHServerDS_Read_ReadOnlyNoWriteCalls(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -810,6 +828,11 @@ func TestSSHServerDS_Read_ReadOnlyNoWriteCalls(t *testing.T) {
 			fake: &fakeSSHServerClient{
 				readErr: winclient.NewSSHServerError(winclient.SSHServerErrorNotFound, "sshd service missing", nil, nil),
 			},
+			wantErr: true,
+		},
+		{
+			name:    "(nil, nil) not-found",
+			fake:    &fakeSSHServerClient{readOut: nil, readErr: nil},
 			wantErr: true,
 		},
 	}
@@ -957,5 +980,60 @@ func TestSSHServerDS_Read_AsWrittenViews(t *testing.T) {
 	}
 	if len(hks) != 1 || hks[0].Bits.IsNull() || hks[0].Bits.ValueInt64() != 256 {
 		t.Errorf("data source must report ed25519 bits as observed (256), got %+v", hks)
+	}
+}
+
+// TestSSHServerDS_Read_HostPublicKeysOneToOneEmptyPublicKey pins the
+// flagged host_public_keys delta disposition: host_public_keys is a
+// 1:1 projection of the discovered host keys' public_key values, in
+// host_keys order — including a known "" element for a discovered key
+// whose .pub contents are empty (the ssh-keygen -l failure shape the
+// winclient reports with an empty fingerprint/public_key). The schema
+// description ("for every discovered host key, in the same order as
+// host_keys") matches this implementation; the data source must not
+// filter the empty element out or substitute null. The sibling
+// host_keys entry likewise carries public_key as a known ""
+// (sshServerHostKeysValueBits always uses StringValue for public_key,
+// unlike bits/path which null on 0/"").
+func TestSSHServerDS_Read_HostPublicKeysOneToOneEmptyPublicKey(t *testing.T) {
+	live := okSSHServerState()
+	live.HostKeys = []winclient.SSHServerHostKey{
+		{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAAed host"},
+		{Type: "rsa", Bits: 3072, Path: `C:\ProgramData\ssh\ssh_host_rsa_key`, Fingerprint: "", PublicKey: ""},
+	}
+	live.HostPublicKeys = []string{"ssh-ed25519 AAAAed host", ""}
+
+	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: live}}
+	cfg := sshServerDSConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerDataSourceModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Get state failed: %v", diags)
+	}
+
+	// 1:1 with host_keys order; the "" element is preserved verbatim
+	// (known list of length 2 — not filtered, not null).
+	got := sshServerDSStringList(t, "host_public_keys", m.HostPublicKeys)
+	sshServerDSElementsEqual(t, "host_public_keys", got, []string{"ssh-ed25519 AAAAed host", ""})
+
+	var hks []windowsSSHServerHostKeyModel
+	if diags := m.HostKeys.ElementsAs(context.Background(), &hks, false); diags.HasError() {
+		t.Fatalf("host_keys decode failed: %v", diags)
+	}
+	if len(hks) != 2 {
+		t.Fatalf("host_keys has %d elements, want 2", len(hks))
+	}
+	if hks[0].PublicKey.ValueString() != got[0] || hks[1].PublicKey.ValueString() != got[1] {
+		t.Errorf("host_public_keys must mirror host_keys public_key 1:1 in order: host_keys=%q/%q host_public_keys=%q/%q",
+			hks[0].PublicKey.ValueString(), hks[1].PublicKey.ValueString(), got[0], got[1])
+	}
+	if hks[1].PublicKey.IsNull() || hks[1].PublicKey.IsUnknown() {
+		t.Errorf("host_keys[1].public_key must be a known empty string, got %v", hks[1].PublicKey)
 	}
 }
