@@ -1301,6 +1301,55 @@ func TestCapabilityDelete_Handler_RestartWarning(t *testing.T) {
 	}
 }
 
+// A returned UninstallPending state is a successful removal: the
+// winclient accepts it only after a successful Remove initiated the
+// uninstall (CBS settling asynchronously), so the destroy succeeds and
+// the resource leaves state — it must not trip the still-installed
+// guard above. The reboot-required warning rides the RestartPending
+// side-channel on the returned state (which the winclient forces true
+// for this state); with the flag set the handler warns, without it the
+// destroy still succeeds silently.
+func TestCapabilityDelete_Handler_UninstallPendingAccepted(t *testing.T) {
+	cases := []struct {
+		name        string
+		restartFlag bool
+		wantWarning bool
+	}{
+		{"UninstallPendingRestartPendingWarns", true, true},
+		{"UninstallPendingNoRestartFlagStillSucceeds", false, false},
+	}
+	for _, tc := range cases {
+		fake := &fakeCapabilityClient{deleteOut: &winclient.CapabilityState{
+			Name:           capTestName,
+			InstallState:   winclient.CapabilityInstallStateUninstallPending,
+			RestartPending: tc.restartFlag,
+		}}
+		r := &windowsCapabilityResource{client: fake}
+		prior := capabilityState(t, map[string]tftypes.Value{
+			"id":   capStrVal(capTestName),
+			"name": capStrVal(capTestName),
+		})
+		resp := &resource.DeleteResponse{}
+		r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("%s: UninstallPending after Delete must be a success, got %v", tc.name, capDiagStrings(resp.Diagnostics))
+			continue
+		}
+		if fake.deleteCalls != 1 || fake.lastDelete != capTestName {
+			t.Errorf("%s: Delete calls=%d name=%q", tc.name, fake.deleteCalls, fake.lastDelete)
+		}
+		if tc.wantWarning && resp.Diagnostics.WarningsCount() == 0 {
+			t.Errorf("%s: expected reboot warning for UninstallPending with RestartPending set", tc.name)
+		}
+		if tc.wantWarning && !strings.Contains(capJoinedDiags(resp.Diagnostics), "removal") {
+			t.Errorf("%s: warning should name the removal op:\n%s", tc.name, capJoinedDiags(resp.Diagnostics))
+		}
+		if !tc.wantWarning && resp.Diagnostics.WarningsCount() != 0 {
+			t.Errorf("%s: no warning expected without the RestartPending side-channel, got:\n%s", tc.name, capJoinedDiags(resp.Diagnostics))
+		}
+	}
+}
+
 func TestCapabilityDelete_Handler_NotFoundSwallowed(t *testing.T) {
 	fake := &fakeCapabilityClient{
 		deleteErr: winclient.NewCapabilityError(winclient.CapabilityErrorNotFound, "gone", nil, nil),

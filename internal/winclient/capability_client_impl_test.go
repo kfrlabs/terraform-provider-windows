@@ -12,11 +12,14 @@
 //	catalog-absent empty Name  -> Read (nil, nil); apply not_found precheck
 //	source_missing / download   -> typed kinds with DISM log hints
 //	restart_needed              -> restart_pending via side-channel OR
-//	transitional states         -> typed transitional_state errors on apply/delete
+//	transitional states         -> typed transitional_state errors on apply;
+//	                             post-remove InstallPending likewise
 //	post-install InstallPending -> transitional_state (Create and Update);
 //	                             Staged only with a pending restart
 //	post-remove Installed/Staged-without-Removed/unexpected state
-//	                             -> remove_failed; Staged+Removed accepted
+//	                             -> remove_failed; Staged+Removed accepted;
+//	                             post-remove/pre-check UninstallPending
+//	                             accepted as a successful removal
 //	module_missing              -> typed kind, script never exits the session
 //	timeout / transport / bad JSON -> timeout / unknown kinds
 package winclient
@@ -1011,20 +1014,89 @@ func TestCapabilityDelete_PostRemoveInstalledRemoveFailed(t *testing.T) {
 	}
 }
 
-// A post-remove pending state is a retryable transitional_state error.
-func TestCapabilityDelete_PostRemovePendingTransitional(t *testing.T) {
-	for _, state := range []string{"InstallPending", "UninstallPending"} {
-		restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-			d := capApplyData(state, false, false)
-			d["removed"] = true
-			return capOK(t, d), "", nil
-		})
-		c := newCapTestClient(t)
-		_, err := c.Delete(context.Background(), capTestName)
-		restore()
-		if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
-			t.Errorf("post-remove %s: expected transitional_state, got %v", state, err)
-		}
+// A post-remove UninstallPending is a successful removal, not a
+// transitional_state error: the Remove cmdlet succeeded and CBS settles
+// the uninstall asynchronously (reported UninstallPending immediately
+// after on GH windows-latest acceptance hosts). Mirrors windows_feature
+// Uninstall / windows_language_pack Delete, which do not fail a
+// pending-removal post-state. RestartPending is forced on the returned
+// state so the provider emits its reboot-required warning even when the
+// payload's own restart flags are false.
+func TestCapabilityDelete_PostRemoveUninstallPendingAccepted(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		d := capApplyData("UninstallPending", false, false)
+		d["removed"] = true
+		return capOK(t, d), "", nil
+	})
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	restore()
+	if err != nil {
+		t.Fatalf("post-remove UninstallPending must be an accepted removal, got %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateUninstallPending || st.Installed {
+		t.Errorf("post-remove UninstallPending: unexpected state %+v", st)
+	}
+	if st == nil || !st.RestartPending {
+		t.Errorf("post-remove UninstallPending: RestartPending must be forced for the provider warning side-channel: %+v", st)
+	}
+	if !strings.Contains(captured, "Removal initiated") {
+		t.Error("delete script must accept the post-remove UninstallPending state host-side")
+	}
+	if !strings.Contains(captured, "'InstallPending'") {
+		t.Error("delete script must still refuse a racing InstallPending host-side")
+	}
+}
+
+// A pre-check UninstallPending on a destroy retry (payload.Removed=false:
+// this call did not initiate the removal, an earlier Remove did) is an
+// idempotent success with RestartPending forced, not a transitional
+// error — the destroy must converge while CBS settles the uninstall the
+// previous attempt started.
+func TestCapabilityDelete_PrecheckUninstallPendingAccepted(t *testing.T) {
+	var captured string
+	restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		captured = script
+		d := capApplyData("UninstallPending", false, false)
+		d["removed"] = false
+		return capOK(t, d), "", nil
+	})
+	c := newCapTestClient(t)
+	st, err := c.Delete(context.Background(), capTestName)
+	restore()
+	if err != nil {
+		t.Fatalf("pre-check UninstallPending retry must be an idempotent success, got %v", err)
+	}
+	if st == nil || st.InstallState != CapabilityInstallStateUninstallPending || st.Installed {
+		t.Errorf("pre-check UninstallPending: unexpected state %+v", st)
+	}
+	if st == nil || !st.RestartPending {
+		t.Errorf("pre-check UninstallPending: RestartPending must be forced for the provider warning side-channel: %+v", st)
+	}
+	if !strings.Contains(captured, "Removal already in flight") {
+		t.Error("delete script must accept a pre-check UninstallPending host-side instead of refusing to race CBS")
+	}
+}
+
+// A post-remove InstallPending remains a retryable transitional_state
+// error (unchanged): an install is racing the removal, so the destroy
+// must fail visibly instead of succeeding while CBS is busy installing.
+func TestCapabilityDelete_PostRemoveInstallPendingTransitional(t *testing.T) {
+	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		d := capApplyData("InstallPending", false, false)
+		d["removed"] = true
+		return capOK(t, d), "", nil
+	})
+	c := newCapTestClient(t)
+	_, err := c.Delete(context.Background(), capTestName)
+	restore()
+	if !IsCapabilityError(err, CapabilityErrorTransitionalState) {
+		t.Errorf("post-remove InstallPending: expected transitional_state, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "capability delete:") {
+		t.Errorf("post-remove InstallPending: error should carry op prefix, got: %v", err)
 	}
 }
 

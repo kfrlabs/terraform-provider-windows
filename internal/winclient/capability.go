@@ -53,11 +53,20 @@ import (
 //     silent no-op success. Removal is verified: a post-remove Installed
 //     state is a remove_failed error (in the PowerShell script, in this
 //     client's Delete, and guarded again in the provider handler), never
-//     a silent success that orphans the capability. Delete returns the
-//     observed state (when non-nil) as the restart side-channel: after a
-//     remove that reports RestartNeeded or leaves a pending-reboot flag,
-//     RestartPending is true so the provider can emit its reboot-required
-//     warning even though the resource leaves state.
+//     a silent success that orphans the capability. A post-remove
+//     UninstallPending state is instead a successful removal: the Remove
+//     cmdlet succeeded and CBS is settling the uninstall asynchronously,
+//     so failing the destroy would leave a dangling resource (mirrors
+//     windows_feature Uninstall and windows_language_pack Delete, which
+//     do not fail a pending-removal post-state); a pre-check
+//     UninstallPending on a destroy retry is likewise an idempotent
+//     success. Both pending-removal acceptances force RestartPending
+//     (see below), while InstallPending remains a transitional_state
+//     error. Delete returns the observed state (when non-nil) as the
+//     restart side-channel: after a remove that reports RestartNeeded
+//     or leaves a pending-reboot flag, RestartPending is true so the
+//     provider can emit its reboot-required warning even though the
+//     resource leaves state.
 type CapabilityClient interface {
 	// Create installs the capability if not already present and returns
 	// the post-install observed state.
@@ -77,7 +86,9 @@ type CapabilityClient interface {
 
 	// Delete removes the capability if present and verifies the removal.
 	// Idempotent: a missing capability is a silent no-op success; a
-	// post-remove Installed state is a remove_failed error.
+	// post-remove Installed state is a remove_failed error; a
+	// post-remove or pre-check UninstallPending state is a successful
+	// removal (settling CBS uninstall) with RestartPending set.
 	Delete(ctx context.Context, name string) (*CapabilityState, error)
 }
 
@@ -565,12 +576,19 @@ func (c *CapabilityClientImpl) apply(ctx context.Context, input CapabilityInput,
 // psCapabilityDeleteBody removes a capability idempotently, verifies the
 // removal with a post-remove Get, and emits the post-remove state plus the
 // restart side-channel. A missing or NotPresent capability is a silent
-// no-op; a transitional state refuses to race CBS. Removal is verified:
-// a post-remove Installed (or otherwise unexpected) state, or a post-check
-// that cannot be performed, is a remove_failed error rather than an
-// unconditional removed=$true, so a destroy can never succeed while the
-// capability is still installed. Never passes -Source, -LimitAccess or
-// -Restart: Remove-WindowsCapability accepts none of them.
+// no-op. InstallPending refuses to race CBS (pre- and post-remove alike).
+// UninstallPending is the exception: a pre-check UninstallPending means a
+// previous Remove already initiated the uninstall (destroy retry), and a
+// post-remove UninstallPending means this call's Remove succeeded and CBS
+// is settling asynchronously — both are accepted as a successful removal
+// with restart_pending=$true instead of a transitional_state error
+// (mirrors windows_feature Uninstall and windows_language_pack Delete,
+// which do not fail a pending-removal state). Removal is otherwise
+// verified: a post-remove Installed (or otherwise unexpected) state, or a
+// post-check that cannot be performed, is a remove_failed error rather
+// than an unconditional removed=$true, so a destroy can never succeed
+// while the capability is still installed. Never passes -Source,
+// -LimitAccess or -Restart: Remove-WindowsCapability accepts none of them.
 const psCapabilityDeleteBody = `
 function Invoke-CapabilityRemove([string]$Name) {
   $cur = $null
@@ -596,7 +614,21 @@ function Invoke-CapabilityRemove([string]$Name) {
     Emit-OK ([ordered]@{ capability = (ConvertTo-CapabilityData $cur $pending0); restart_needed = $false; restart_pending = [bool]$pending0; online = $true; removed = $false })
     return
   }
-  if ($state -eq 'InstallPending' -or $state -eq 'UninstallPending') {
+  if ($state -eq 'UninstallPending') {
+    # Removal already in flight: a previous Remove-WindowsCapability (an
+    # earlier destroy attempt) initiated the uninstall and CBS has not
+    # settled yet. Accept idempotently instead of racing CBS with a
+    # second Remove or failing the destroy retryably forever —
+    # windows_feature Uninstall and windows_language_pack Delete both
+    # treat a pending removal as a successful uninstall. Report
+    # restart_pending=$true so the provider emits its reboot-required
+    # warning even though the resource leaves state; removed=$false
+    # because this call did not initiate the removal. Create/Update
+    # still refuse to install into this state (see the apply script).
+    Emit-OK ([ordered]@{ capability = (ConvertTo-CapabilityData $cur $true); restart_needed = $false; restart_pending = $true; online = $true; removed = $false })
+    return
+  }
+  if ($state -eq 'InstallPending') {
     Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $state + "' (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $state }
     return
   }
@@ -651,16 +683,29 @@ function Invoke-CapabilityRemove([string]$Name) {
       Emit-Err 'remove_failed' ("Remove-WindowsCapability did not remove '" + $Name + "' (post-check State=Installed). Retry the destroy; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
       return
     }
-    if ($postState -eq 'InstallPending' -or $postState -eq 'UninstallPending') {
+    if ($postState -eq 'InstallPending') {
       Emit-Err 'transitional_state' ("Capability '" + $Name + "' is in transitional state '" + $postState + "' after Remove-WindowsCapability (CBS servicing is busy). Wait for the operation to settle or reboot the host out-of-band, then retry.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
       return
     }
-    if ($postState -ne 'NotPresent' -and $postState -ne 'Staged') {
+    if ($postState -eq 'UninstallPending') {
+      # Removal initiated: Remove-WindowsCapability succeeded above and
+      # CBS is settling the uninstall asynchronously, which Get can
+      # legitimately report as UninstallPending immediately after. That
+      # is a successful removal in flight, not a failure — windows_feature
+      # Uninstall and windows_language_pack Delete likewise do not fail
+      # a pending-removal post-state. Force restart_pending so the
+      # provider emits its reboot-required warning via the side-channel,
+      # then fall through to the removed=$true emit below.
+      $pending = $true
+    }
+    if ($postState -ne 'NotPresent' -and $postState -ne 'Staged' -and $postState -ne 'UninstallPending') {
       Emit-Err 'remove_failed' ("Remove-WindowsCapability left '" + $Name + "' in unexpected post-remove state '" + $postState + "'. Check the host state and retry the destroy; see C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.") @{ name = $Name; install_state = $postState; phase = 'postcheck' }
       return
     }
-    # NotPresent (fully removed) or Staged (payload left staged but no
-    # longer installed) both mean the capability is no longer installed.
+    # NotPresent (fully removed), Staged (payload left staged but no
+    # longer installed), or UninstallPending (removal initiated by the
+    # successful Remove above and still settling) all mean the
+    # capability is no longer installed.
   }
   Emit-OK ([ordered]@{
     capability      = (ConvertTo-CapabilityData $post $pending)
@@ -677,12 +722,19 @@ function Invoke-CapabilityRemove([string]$Name) {
 // Idempotent: a NotPresent or unenumerated capability is a silent no-op
 // success. Removal is verified against the returned payload: a
 // post-remove Installed state (payload.Removed set, or still installed on
-// a no-op path) is a remove_failed error, a pending state is a retryable
-// transitional_state error, and an unexpected state is a remove_failed
-// error — a destroy must never succeed while the capability remains.
-// The returned state (when non-nil) carries RestartPending so the
-// provider can emit its reboot-required warning even though the resource
-// leaves state.
+// a no-op path) is a remove_failed error, a post-remove InstallPending
+// state is a retryable transitional_state error, and an unexpected state
+// is a remove_failed error — a destroy must never succeed while the
+// capability remains installed. An UninstallPending state is accepted
+// as a successful removal instead: after a successful Remove it means
+// CBS is settling the uninstall asynchronously (mirrors
+// windows_feature Uninstall and windows_language_pack Delete, which do
+// not fail a pending-removal post-state), and on the pre-check retry
+// path (payload.Removed=false) it means a previous Remove already
+// initiated the uninstall, so accepting it is idempotent. Either way
+// RestartPending is forced true on the returned state so the provider
+// emits its reboot-required warning even though the resource leaves
+// state.
 func (c *CapabilityClientImpl) Delete(ctx context.Context, name string) (*CapabilityState, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, NewCapabilityError(CapabilityErrorInvalidParameter, "capability name is empty", nil, nil)
@@ -709,22 +761,35 @@ func (c *CapabilityClientImpl) Delete(ctx context.Context, name string) (*Capabi
 	// payload claims Removed or not, so a destroy cannot silently orphan
 	// it; a leftover Staged with Removed=false likewise means nothing
 	// was removed, while Staged with Removed=true only leaves the
-	// payload staged and not installed.
+	// payload staged and not installed. UninstallPending is the one
+	// exception to the Removed-agreement rule: it is accepted with
+	// Removed=true (post-remove, CBS settling) and with Removed=false
+	// (pre-check retry, removal already initiated by an earlier
+	// destroy), with RestartPending forced in the switch below.
 	if st != nil {
 		switch {
 		case st.Installed || st.InstallState == CapabilityInstallStateInstalled:
 			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
 				fmt.Sprintf("Remove-WindowsCapability did not remove capability %q (post-remove state is still Installed); retry the destroy and see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log.", name),
 				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
-		case st.InstallState == CapabilityInstallStateInstallPending || st.InstallState == CapabilityInstallStateUninstallPending:
+		case st.InstallState == CapabilityInstallStateInstallPending:
 			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorTransitionalState,
 				fmt.Sprintf("capability %q is in transitional state %q after removal (CBS servicing is busy); wait for the operation to settle or reboot the host out-of-band, then retry.", name, st.InstallState),
 				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
+		case st.InstallState == CapabilityInstallStateUninstallPending:
+			// Accepted removal (defense in depth behind the host-side
+			// post-check and pre-check, which emit this state only after
+			// a successful Remove initiated the uninstall): CBS settles
+			// asynchronously, so the destroy succeeds here instead of
+			// failing retryably and dangling the resource. Force the
+			// restart side-channel so the provider warns even when the
+			// payload's own restart flags are false.
+			st.RestartPending = true
 		case st.InstallState == CapabilityInstallStateStaged && !payload.Removed:
 			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
 				fmt.Sprintf("capability %q is still Staged after Delete without a removal being reported; retry the destroy and see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log.", name),
 				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))
-		case st.InstallState != CapabilityInstallStateNotPresent && st.InstallState != CapabilityInstallStateStaged && st.InstallState != "":
+		case st.InstallState != CapabilityInstallStateNotPresent && st.InstallState != CapabilityInstallStateStaged && st.InstallState != CapabilityInstallStateUninstallPending && st.InstallState != "":
 			return nil, fmt.Errorf("capability delete: %w", NewCapabilityError(CapabilityErrorRemoveFailed,
 				fmt.Sprintf("capability %q is in unexpected state %q after Delete and cannot be confirmed removed; check the host state and retry the destroy.", name, st.InstallState),
 				nil, map[string]string{"name": name, "install_state": string(st.InstallState), "phase": "postcheck"}))

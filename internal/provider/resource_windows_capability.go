@@ -386,10 +386,13 @@ func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.Upd
 // after the delete call is an error so the destroy fails (and the resource
 // stays in state) instead of silently orphaning it — the winclient already
 // errors in that case, this guard is defense in depth for any client that
-// returns the still-installed state without an error. A restart
-// requirement after removal surfaces as a warning diagnostic only (the
-// resource leaves state, so restart_pending cannot persist) and never
-// schedules a reboot.
+// returns the still-installed state without an error. An UninstallPending
+// returned state is by contrast a successful removal (the winclient
+// accepts it only after a successful Remove initiated the uninstall, with
+// RestartPending forced on the state), so it passes this guard and the
+// resource leaves state. A restart requirement after removal surfaces as
+// a warning diagnostic only (the resource leaves state, so
+// restart_pending cannot persist) and never schedules a reboot.
 func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsCapabilityModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)

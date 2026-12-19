@@ -383,7 +383,7 @@ func TestCapabilityDSRead_EmptyHostNameIsNotFound(t *testing.T) {
 		}}
 		d := &windowsCapabilityDataSource{client: fake}
 		resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
-		assertCapabilityDSNotFound(t, resp, capTestName)
+		assertCapabilityDSNotFound(t, resp)
 	}
 }
 
@@ -391,13 +391,13 @@ func TestCapabilityDSRead_EmptyHostNameIsNotFound(t *testing.T) {
 // Read — not found (typed error, wrapped error, nil result)
 // -----------------------------------------------------------------------------
 
-func assertCapabilityDSNotFound(t *testing.T, resp *datasource.ReadResponse, name string) {
+func assertCapabilityDSNotFound(t *testing.T, resp *datasource.ReadResponse) {
 	t.Helper()
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected a not_found error diagnostic")
 	}
 	joined := capJoinedDiags(resp.Diagnostics)
-	wantSummary := fmt.Sprintf("Data source not found: windows_capability %q", name)
+	wantSummary := fmt.Sprintf("Data source not found: windows_capability %q", capTestName)
 	if !strings.Contains(joined, wantSummary) {
 		t.Errorf("diagnostic missing %q, got:\n%s", wantSummary, joined)
 	}
@@ -415,7 +415,7 @@ func TestCapabilityDSRead_NotFoundTypedError(t *testing.T) {
 	}
 	d := &windowsCapabilityDataSource{client: fake}
 	resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
-	assertCapabilityDSNotFound(t, resp, capTestName)
+	assertCapabilityDSNotFound(t, resp)
 }
 
 func TestCapabilityDSRead_NotFoundWrappedError(t *testing.T) {
@@ -425,14 +425,14 @@ func TestCapabilityDSRead_NotFoundWrappedError(t *testing.T) {
 	}
 	d := &windowsCapabilityDataSource{client: fake}
 	resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
-	assertCapabilityDSNotFound(t, resp, capTestName)
+	assertCapabilityDSNotFound(t, resp)
 }
 
 func TestCapabilityDSRead_NotFoundNilResult(t *testing.T) {
 	fake := &fakeCapabilityClient{readOut: nil, readErr: nil}
 	d := &windowsCapabilityDataSource{client: fake}
 	resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
-	assertCapabilityDSNotFound(t, resp, capTestName)
+	assertCapabilityDSNotFound(t, resp)
 }
 
 // -----------------------------------------------------------------------------
