@@ -27,11 +27,13 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -49,9 +51,10 @@ import (
 
 // Framework interface assertions.
 var (
-	_ resource.Resource                = (*windowsSSHServerResource)(nil)
-	_ resource.ResourceWithConfigure   = (*windowsSSHServerResource)(nil)
-	_ resource.ResourceWithImportState = (*windowsSSHServerResource)(nil)
+	_ resource.Resource                     = (*windowsSSHServerResource)(nil)
+	_ resource.ResourceWithConfigure        = (*windowsSSHServerResource)(nil)
+	_ resource.ResourceWithImportState      = (*windowsSSHServerResource)(nil)
+	_ resource.ResourceWithConfigValidators = (*windowsSSHServerResource)(nil)
 )
 
 // NewWindowsSSHServerResource is the constructor registered in provider.go.
@@ -169,6 +172,12 @@ var (
 	sshServerSubsystemNameSchemaRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 	sshServerHostKeyPathSchemaRe   = regexp.MustCompile(`^[A-Za-z]:\\[^\s*?"<>|]+[^\\\s*?"<>|]$`)
 	sshServerPrintableSchemaRe     = regexp.MustCompile(`^[ -~]+$`)
+	// sshServerNoLeadTrailWhitespaceRe rejects leading/trailing
+	// whitespace: the PowerShell apply trims subsystem commands, Match
+	// criteria and Match directive values, so a padded config value
+	// would perpetual-diff against the trimmed state read-back. The
+	// winclient pre-flight enforces the same rule.
+	sshServerNoLeadTrailWhitespaceRe = regexp.MustCompile(`^[^\s](?:.*[^\s])?$`)
 )
 
 // sshServerTimeoutsOpts declares which per-operation timeouts the resource exposes.
@@ -219,8 +228,20 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"`%SystemRoot%\\Temp\\terraform-windows_ssh_server-sshd-restart.log` on the target host. Globals are always written before the first `Match` block; " +
 			"`Match` blocks and unknown directives are preserved verbatim.\n\n" +
 			"**Destroy never uninstalls OpenSSH:** it removes managed `authorized_keys` entries and the managed firewall rule, " +
-			"restores `Port 22` + pubkey defaults, and leaves sshd running. **Changing the port or the in-use auth method drops " +
+			"restores `Port 22` + pubkey defaults, and leaves sshd running. Destroy also strips **every** managed-keyword " +
+			"directive line from `sshd_config` — all advanced (gap-4) directives, **all** `Subsystem` lines and **all** " +
+			"`HostKey` lines — including lines this resource never configured (for example a pre-existing default " +
+			"`Subsystem sftp` line or out-of-band `HostKey` lines), plus the managed `extra_config_lines` and managed " +
+			"`Match` marker blocks; unmanaged `Match` blocks, unknown directives and comments are preserved verbatim. " +
+			"Key files themselves are never deleted: host key files (private and `.pub`) and unmanaged `authorized_keys` " +
+			"material remain on disk as residue for the operator. **Changing the port or the in-use auth method drops " +
 			"the provider's own SSH session:** the apply completes server-side first, then the client reconnects.\n\n" +
+			"**Upgrade notes:** `config_hash` is now computed with the v2 canonical form (covering the advanced directives, " +
+			"`HostKey` lines, subsystems, extra lines and managed `Match` blocks), so its value changes exactly once on " +
+			"upgrade even when `sshd_config` is untouched (computed-only: no replacement, no forced restart; the next plan " +
+			"shows an empty follow-up). Duplicate-directive parsing now follows sshd semantics — **first occurrence wins** " +
+			"for singleton directives (all occurrences are still collected for `Port`/`ListenAddress`/`HostKey`/`Subsystem`) " +
+			"— superseding the former last-wins reading for files that repeat a directive.\n\n" +
 			"**Provisioning is delegated (never installs/uninstalls):** this resource never installs or uninstalls OpenSSH Server. " +
 			"Use `windows_capability` (`name = \"OpenSSH.Server~~~~0.0.1.0\"`) or `windows_feature` to own the capability lifecycle. " +
 			"Bootstrap caveat: the capability must be present *before* this provider can manage the host at all (installed out-of-band " +
@@ -551,10 +572,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 						},
 						"command": schema.StringAttribute{
 							Required:            true,
-							Description:         "Subsystem command path/tokens rendered verbatim after the name (single line).",
-							MarkdownDescription: "Subsystem command path/tokens rendered verbatim after the name (single line).",
+							Description:         "Subsystem command path/tokens rendered verbatim after the name (single line). Must not have leading or trailing whitespace.",
+							MarkdownDescription: "Subsystem command path/tokens rendered verbatim after the name (single line). Must not have leading or trailing whitespace.",
 							Validators: []validator.String{
 								stringvalidator.LengthAtLeast(1),
+								stringvalidator.RegexMatches(sshServerNoLeadTrailWhitespaceRe, "must not have leading or trailing whitespace"),
 							},
 						},
 					},
@@ -581,17 +603,23 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 					Attributes: map[string]schema.Attribute{
 						"criteria": schema.StringAttribute{
 							Required:            true,
-							Description:         "Text after the Match keyword (e.g. \"User alice\", \"Group administrators\", \"Address 10.0.0.0/8\", \"User *,!backup\"). Must not itself start with \"Match\" (keyword is rendered by the provider); normalized duplicate criteria rejected.",
-							MarkdownDescription: "Text after the `Match` keyword (e.g. `\"User alice\"`, `\"Group administrators\"`, `\"Address 10.0.0.0/8\"`, `\"User *,!backup\"`). Must not itself start with `\"Match\"` (keyword is rendered by the provider); normalized duplicate criteria rejected.",
+							Description:         "Text after the Match keyword (e.g. \"User alice\", \"Group administrators\", \"Address 10.0.0.0/8\", \"User *,!backup\"). Must not itself start with \"Match\" (keyword is rendered by the provider) and must not have leading or trailing whitespace; normalized duplicate criteria rejected.",
+							MarkdownDescription: "Text after the `Match` keyword (e.g. `\"User alice\"`, `\"Group administrators\"`, `\"Address 10.0.0.0/8\"`, `\"User *,!backup\"`). Must not itself start with `\"Match\"` (keyword is rendered by the provider) and must not have leading or trailing whitespace; normalized duplicate criteria rejected.",
 							Validators: []validator.String{
 								stringvalidator.LengthAtLeast(1),
+								stringvalidator.RegexMatches(sshServerNoLeadTrailWhitespaceRe, "must not have leading or trailing whitespace"),
 							},
 						},
 						"directives": schema.MapAttribute{
 							Required:            true,
 							ElementType:         types.StringType,
-							Description:         "Map snake_case-directive-key -> value string, through the Match directive allowlist (include is deliberately excluded); rendered as \"<PascalCase> <value>\" lines sorted by PascalCase name. Map must be non-empty; unknown keys rejected pre-flight; sshd -t is the final arbiter.",
-							MarkdownDescription: "Map snake_case-directive-key -> value string, through the Match directive allowlist (`include` is deliberately excluded); rendered as `\"<PascalCase> <value>\"` lines sorted by PascalCase name. Map must be non-empty; unknown keys rejected pre-flight; `sshd -t` is the final arbiter.",
+							Description:         "Map snake_case-directive-key -> value string, through the Match directive allowlist (include is deliberately excluded); rendered as \"<PascalCase> <value>\" lines sorted by PascalCase name. Map must be non-empty; unknown keys rejected pre-flight; values must not have leading or trailing whitespace; sshd -t is the final arbiter.",
+							MarkdownDescription: "Map snake_case-directive-key -> value string, through the Match directive allowlist (`include` is deliberately excluded); rendered as `\"<PascalCase> <value>\"` lines sorted by PascalCase name. Map must be non-empty; unknown keys rejected pre-flight; values must not have leading or trailing whitespace; `sshd -t` is the final arbiter.",
+							Validators: []validator.Map{
+								mapvalidator.ValueStringsAre(
+									stringvalidator.RegexMatches(sshServerNoLeadTrailWhitespaceRe, "must not have leading or trailing whitespace"),
+								),
+							},
 						},
 					},
 				},
@@ -599,8 +627,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"host_keys": schema.ListNestedAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no HostKey lines written, ssh-keygen -A if no keys, ACL repair, fingerprints). [] = strip all HostKey directive lines (files untouched; missing-default-key safeguard on the same apply guarantees sshd -t still passes; state projects [] under empty hint). Non-empty = exactly these HostKey directives in list order, each key ensured at its path. Read-back (null-plan) discovers keys from HostKey directives when present, else from default ssh_host_{rsa,ecdsa,ed25519}_key files. Changing `path` generates/preserves the key at the new path and leaves the old file untouched.",
-				MarkdownDescription: "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no `HostKey` lines written, `ssh-keygen -A` if no keys, ACL repair, fingerprints). `[]` = strip all `HostKey` directive lines (files untouched; missing-default-key safeguard on the same apply guarantees `sshd -t` still passes; state projects `[]` under empty hint). Non-empty = exactly these `HostKey` directives in list order, each key ensured at its path. Read-back (null-plan) discovers keys from `HostKey` directives when present, else from default `ssh_host_{rsa,ecdsa,ed25519}_key` files. Changing `path` generates/preserves the key at the new path and leaves the old file untouched.",
+				Description:         "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no HostKey lines written, ssh-keygen -A if no keys, ACL repair, fingerprints). [] = strip all HostKey directive lines (files untouched; missing-default-key safeguard on the same apply guarantees sshd -t still passes; state projects [] under empty hint). Non-empty = exactly these HostKey directives in list order, each key ensured at its path. Read-back projects only keys backed by HostKey directives in sshd_config: when no HostKey lines exist, discovered default ssh_host_{rsa,ecdsa,ed25519}_key files are NOT adopted into resource state (they remain visible on the data source), so a null host_keys stays null instead of turning authoritative on the next update. Changing `path` generates/preserves the key at the new path and leaves the old file untouched. Duplicate resolved paths (including an explicit path equal to another entry's implicit default path) are rejected.",
+				MarkdownDescription: "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no `HostKey` lines written, `ssh-keygen -A` if no keys, ACL repair, fingerprints). `[]` = strip all `HostKey` directive lines (files untouched; missing-default-key safeguard on the same apply guarantees `sshd -t` still passes; state projects `[]` under empty hint). Non-empty = exactly these `HostKey` directives in list order, each key ensured at its path. Read-back projects only keys backed by `HostKey` directives in `sshd_config`: when no `HostKey` lines exist, discovered default `ssh_host_{rsa,ecdsa,ed25519}_key` files are **NOT** adopted into resource state (they remain visible on the data source), so a null `host_keys` stays null instead of turning authoritative on the next update. Changing `path` generates/preserves the key at the new path and leaves the old file untouched. Duplicate resolved paths (including an explicit path equal to another entry's implicit default path) are rejected.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{
@@ -618,8 +646,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 						"bits": schema.Int64Attribute{
 							Optional:            true,
 							Computed:            true,
-							Description:         "Key size. Null/unknown preserves an existing key's size (computed-filled from ssh-keygen -l) or generates with the provider default (rsa 3072, ecdsa 256). An explicit value differing from the on-disk key regenerates that key. MUST be unset for ed25519 (rejected pre-flight). Schema keeps the generic 1..16384 range; the per-type matrix (rsa 2048..16384, ecdsa 256|384|521, ed25519 null) is enforced winclient-side.",
-							MarkdownDescription: "Key size. Null/unknown preserves an existing key's size (computed-filled from `ssh-keygen -l`) or generates with the provider default (`rsa` 3072, `ecdsa` 256). An explicit value differing from the on-disk key regenerates that key. **MUST be unset for `ed25519`** (rejected pre-flight). Schema keeps the generic `1`..`16384` range; the per-type matrix (`rsa` `2048`..`16384`, `ecdsa` `256`|`384`|`521`, `ed25519` null) is enforced winclient-side.",
+							Description:         "Key size. Null/unknown preserves an existing key's size (computed-filled from ssh-keygen -l) or generates with the provider default (rsa 3072, ecdsa 256). An explicit value differing from the on-disk key regenerates that key. MUST be unset for ed25519 (rejected at config validation and winclient pre-flight); resource state always projects ed25519 bits as null even though ssh-keygen -l reports 256 (the data source reports the observed value). Schema keeps the generic 1..16384 range; the per-type matrix (rsa 2048..16384, ecdsa 256|384|521, ed25519 null) is enforced winclient-side.",
+							MarkdownDescription: "Key size. Null/unknown preserves an existing key's size (computed-filled from `ssh-keygen -l`) or generates with the provider default (`rsa` 3072, `ecdsa` 256). An explicit value differing from the on-disk key regenerates that key. **MUST be unset for `ed25519`** (rejected at config validation and winclient pre-flight); resource state always projects ed25519 bits as null even though `ssh-keygen -l` reports `256` (the data source reports the observed value). Schema keeps the generic `1`..`16384` range; the per-type matrix (`rsa` `2048`..`16384`, `ecdsa` `256`|`384`|`521`, `ed25519` null) is enforced winclient-side.",
 							Validators: []validator.Int64{
 								int64validator.Between(1, 16384),
 							},
@@ -671,6 +699,60 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"timeouts": timeouts.Attributes(ctx, sshServerTimeoutsOpts),
 		},
 	}
+}
+
+// sshServerConfigValidator rejects an explicit ed25519 bits value in
+// configuration at plan time. ssh-keygen -l always reports 256 bits
+// for ed25519 keys, so the resource projection stores ed25519 bits
+// as null and sshServerInputFromPlan drops any state-carried value;
+// only a value actually present in config is an error (the winclient
+// pre-flight enforces the same rule for direct inputs). Unknown
+// config values defer to apply time.
+type sshServerConfigValidator struct{}
+
+// Description returns the validator description.
+func (v sshServerConfigValidator) Description(_ context.Context) string {
+	return "Validates that host_keys bits is unset for ed25519 keys on windows_ssh_server."
+}
+
+// MarkdownDescription returns the validator markdown description.
+func (v sshServerConfigValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+// ValidateResource checks the config host_keys elements for an
+// explicit ed25519 bits value.
+func (v sshServerConfigValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg windowsSSHServerModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if cfg.HostKeys.IsNull() || cfg.HostKeys.IsUnknown() {
+		return
+	}
+	elems := []windowsSSHServerHostKeyModel{}
+	resp.Diagnostics.Append(cfg.HostKeys.ElementsAs(ctx, &elems, true)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for i, e := range elems {
+		if e.Type.IsNull() || e.Type.IsUnknown() || e.Bits.IsNull() || e.Bits.IsUnknown() {
+			continue
+		}
+		if strings.EqualFold(e.Type.ValueString(), winclient.SSHServerHostKeyTypeED25519) {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("host_keys"),
+				"host_keys bits must be unset for ed25519",
+				fmt.Sprintf("host_keys[%d].bits is set for an ed25519 key: ed25519 key size is fixed, so remove `bits` from that element (the winclient also rejects it pre-flight).", i),
+			)
+		}
+	}
+}
+
+// ConfigValidators returns the resource-level config validators.
+func (r *windowsSSHServerResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{sshServerConfigValidator{}}
 }
 
 // Configure stores the provider-level SSH client and creates an
@@ -897,7 +979,18 @@ func sshServerInputFromPlan(ctx context.Context, plan windowsSSHServerModel, dia
 					Type: sshServerKnownString(e.Type),
 					Path: sshServerKnownString(e.Path),
 				}
-				if !e.Bits.IsNull() && !e.Bits.IsUnknown() {
+				// ed25519 key size is fixed: a bits value reaching the
+				// plan from prior state must never be forwarded as an
+				// explicit size, or the winclient pre-flight would
+				// reject every update of a host carrying an ed25519
+				// key. The resource projection stores ed25519 bits as
+				// null; dropping here also covers legacy states that
+				// already hold the ssh-keygen -l value (256). An
+				// explicit config value is still rejected by the
+				// winclient validator (validateSSHServerInput) when
+				// set on the input directly.
+				if !e.Bits.IsNull() && !e.Bits.IsUnknown() &&
+					!strings.EqualFold(hk.Type, winclient.SSHServerHostKeyTypeED25519) {
 					b := e.Bits.ValueInt64()
 					hk.Bits = &b
 				}
@@ -957,7 +1050,9 @@ func sshServerModelFromState(ctx context.Context, st *winclient.SSHServerState, 
 // state on Read, zero model on Import): every Optional+Computed
 // collection follows the empty-observed + empty-hint -> [], +
 // null/unknown-hint -> null rule (host_keys []-hint additionally
-// overrides discovered keys), scalars are default-filled effective
+// overrides discovered keys, and discovered default-file keys with
+// no HostKey lines are never adopted into resource state), scalars
+// are default-filled effective
 // values from the observed state, host_key_regenerate_on_change is
 // projected from the hint (never the host), and authorized_keys_paths
 // is always a known map (empty when none).
@@ -997,6 +1092,21 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 		token = types.StringValue(hint.HostKeyRegenerateOnChange.ValueString())
 	}
 
+	// host_keys resource projection gate: discovered default-file
+	// keys (no HostKey lines in sshd_config) are NOT adopted into
+	// resource state. host_keys=null keeps its documented legacy
+	// semantics (no HostKey lines written); projecting the
+	// discovered defaults would make the next planned-from-state
+	// update forward them as authoritative declarations — a
+	// one-time HostKey rewrite/restart that also trips the
+	// host_key_algorithms cross-check. Directive-backed keys
+	// (HostKeyPaths non-empty) project as before, and a known-empty
+	// hint still projects [] (handled in sshServerHostKeysValue).
+	hostKeysObserved := st.HostKeys
+	if len(st.HostKeyPaths) == 0 && !sshServerHintKnownEmptyList(hint.HostKeys) {
+		hostKeysObserved = nil
+	}
+
 	return windowsSSHServerModel{
 		ID:                        types.StringValue(winclient.SSHServerSingletonID),
 		Port:                      types.Int64Value(st.Port),
@@ -1029,7 +1139,7 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 		Subsystems:                sshServerSubsystemsValue(st.Subsystems, hint.Subsystems, diags),
 		ExtraConfigLines:          sshServerStringListValue(ctx, st.ExtraConfigLines, hint.ExtraConfigLines, diags),
 		MatchBlocks:               sshServerMatchBlocksValue(ctx, st.MatchBlocks, hint.MatchBlocks, diags),
-		HostKeys:                  sshServerHostKeysValue(st.HostKeys, hint.HostKeys, diags),
+		HostKeys:                  sshServerHostKeysValue(hostKeysObserved, hint.HostKeys, diags),
 		HostKeyRegenerateOnChange: token,
 		AuthorizedKeysPaths:       pathsVal,
 	}
@@ -1093,11 +1203,30 @@ func sshServerMatchBlocksValue(ctx context.Context, observed []winclient.SSHServ
 	return v
 }
 
-// sshServerHostKeysValue projects observed host keys. Unlike the other
-// collections, a known-empty hint overrides discovered keys ([]) so an
-// authoritative [] stays [] even though default key files still exist
-// on disk; otherwise empty observed + null hint -> null, non-empty wins.
+// sshServerHostKeysValue projects observed host keys for the
+// RESOURCE. Unlike the other collections, a known-empty hint
+// overrides discovered keys ([]) so an authoritative [] stays []
+// even though default key files still exist on disk; otherwise empty
+// observed + null hint -> null, non-empty wins. Resource projection
+// also suppresses ed25519 bits (see sshServerHostKeysValueBits).
 func sshServerHostKeysValue(observed []winclient.SSHServerHostKey, hint types.List, diags *diag.Diagnostics) types.List {
+	return sshServerHostKeysValueBits(observed, hint, diags, true)
+}
+
+// sshServerDSHostKeysValue projects observed host keys for the DATA
+// SOURCE, which reports bits exactly as ssh-keygen -l reported them
+// (including 256 for ed25519).
+func sshServerDSHostKeysValue(observed []winclient.SSHServerHostKey, hint types.List, diags *diag.Diagnostics) types.List {
+	return sshServerHostKeysValueBits(observed, hint, diags, false)
+}
+
+// sshServerHostKeysValueBits is the shared host-key projection. When
+// suppressED25519Bits is set (resource), an ed25519 key's bits
+// project as null: ssh-keygen -l reports 256, and forwarding that
+// observed size back as an explicit desired size on the next update
+// would trip the winclient "bits must be unset for ed25519"
+// pre-flight, making any host with an ed25519 key unupdatable.
+func sshServerHostKeysValueBits(observed []winclient.SSHServerHostKey, hint types.List, diags *diag.Diagnostics, suppressED25519Bits bool) types.List {
 	elemType := types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}
 	if sshServerHintKnownEmptyList(hint) {
 		v, d := types.ListValue(elemType, []attr.Value{})
@@ -1110,7 +1239,8 @@ func sshServerHostKeysValue(observed []winclient.SSHServerHostKey, hint types.Li
 	vals := make([]attr.Value, 0, len(observed))
 	for _, k := range observed {
 		var bits types.Int64
-		if k.Bits > 0 {
+		suppressBits := suppressED25519Bits && strings.EqualFold(k.Type, winclient.SSHServerHostKeyTypeED25519)
+		if k.Bits > 0 && !suppressBits {
 			bits = types.Int64Value(k.Bits)
 		} else {
 			bits = types.Int64Null()

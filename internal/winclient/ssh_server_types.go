@@ -665,6 +665,15 @@ type SSHServerState struct {
 	// path). Empty when no key files exist.
 	HostKeys []SSHServerHostKey
 
+	// HostKeyPaths is the rendered HostKey directive paths in file
+	// order (the canonical_hash_v2 HostKey field input). It is empty
+	// when sshd_config has no HostKey lines — discovered default key
+	// files in HostKeys are NOT included here, so the Go hash matches
+	// the PowerShell "<absent>" field for legacy (null host_keys)
+	// files, and the provider layer can tell directive-backed keys
+	// apart from default-file discoveries.
+	HostKeyPaths []string
+
 	// HostPublicKeys is the full .pub contents for every discovered
 	// host key, in the same order as HostKeys.
 	HostPublicKeys []string

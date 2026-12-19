@@ -403,13 +403,13 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	} else {
 		st.AuthorizedKeysPaths = d.AuthorizedKeysPaths
 	}
-	hkPaths := d.HostKeyPaths
-	if len(hkPaths) == 0 && len(st.HostKeys) > 0 {
-		for _, k := range st.HostKeys {
-			hkPaths = append(hkPaths, k.Path)
-		}
-	}
-	st.ConfigHash = sshServerStateConfigHash(st, hkPaths)
+	// HostKeyPaths is the rendered HostKey directive list exactly as
+	// emitted (payload-absent and payload-empty both normalize to a
+	// non-nil empty list); discovered default key files are never
+	// folded in, so the Go hash matches the PowerShell twin, which
+	// emits "<absent>" when no HostKey line is present.
+	st.HostKeyPaths = sshServerStringListOrEmpty(d.HostKeyPaths)
+	st.ConfigHash = sshServerStateConfigHash(st, st.HostKeyPaths)
 	return st
 }
 
@@ -615,6 +615,9 @@ func validateSSHServerEnhancedInput(input SSHServerInput) error {
 			if strings.TrimSpace(s.Command) == "" || !sshServerPrintableLine(s.Command, true) {
 				return sshServerInvalidConfig("subsystems[%d].command must be a non-empty printable-ASCII single line", i)
 			}
+			if s.Command != strings.TrimSpace(s.Command) {
+				return sshServerInvalidConfig("subsystems[%d].command must not have leading or trailing whitespace (the rendered line is trimmed on read-back)", i)
+			}
 		}
 	}
 	// Extra config lines.
@@ -645,6 +648,9 @@ func validateSSHServerEnhancedInput(input SSHServerInput) error {
 			if strings.TrimSpace(b.Criteria) == "" || strings.ContainsAny(b.Criteria, "\r\n") || !sshServerPrintableLine(b.Criteria, true) {
 				return sshServerInvalidConfig("match_blocks[%d].criteria must be a non-blank printable-ASCII single line", i)
 			}
+			if b.Criteria != strings.TrimSpace(b.Criteria) {
+				return sshServerInvalidConfig("match_blocks[%d].criteria must not have leading or trailing whitespace (the rendered Match line is trimmed on read-back)", i)
+			}
 			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(b.Criteria)), "match") {
 				fields := strings.Fields(b.Criteria)
 				if len(fields) > 0 && strings.EqualFold(fields[0], "Match") {
@@ -665,6 +671,9 @@ func validateSSHServerEnhancedInput(input SSHServerInput) error {
 				}
 				if strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n") || !sshServerPrintableLine(v, true) {
 					return sshServerInvalidConfig("match_blocks[%d].directives[%q] must be a non-empty printable-ASCII single line", i, k)
+				}
+				if v != strings.TrimSpace(v) {
+					return sshServerInvalidConfig("match_blocks[%d].directives[%q] must not have leading or trailing whitespace (the rendered directive value is trimmed on read-back)", i, k)
 				}
 			}
 		}
@@ -742,12 +751,29 @@ func sshServerLineKeyword(ln string) string {
 	return strings.ToLower(t[:end])
 }
 
+// sshServerDefaultHostKeyPath is the provider-default private-key
+// path for a declared type with no explicit path (the standard
+// %ProgramData%\ssh location the apply script resolves against its
+// actual SSH directory; the script re-checks resolved duplicates
+// against the real directory before ensuring any key).
+func sshServerDefaultHostKeyPath(typ string) string {
+	return `C:\ProgramData\ssh\ssh_host_` + typ + `_key`
+}
+
 // validateSSHServerHostKeys applies the host-key pre-flight rules:
-// type enum, duplicate type/path, bits matrix (ed25519 must be unset),
-// absolute-path shape, plus the HostKeyAlgorithms cross-check.
+// type enum, duplicate type/path (including an explicit path that
+// collides with another entry's implicit default path), bits matrix
+// (ed25519 must be unset), absolute-path shape, plus the
+// HostKeyAlgorithms cross-check.
 func validateSSHServerHostKeys(input SSHServerInput) error {
 	seenTypes := map[string]bool{}
-	seenPaths := map[string]bool{}
+	// resolvedPathKey (lowercase) -> index of the entry that resolved
+	// to it, plus whether that entry used the implicit default path.
+	type resolvedSeen struct {
+		index    int
+		implicit bool
+	}
+	seenResolved := map[string]resolvedSeen{}
 	for i, k := range input.HostKeys {
 		switch k.Type {
 		case SSHServerHostKeyTypeRSA, SSHServerHostKeyTypeECDSA, SSHServerHostKeyTypeED25519:
@@ -786,12 +812,26 @@ func validateSSHServerHostKeys(input SSHServerInput) error {
 					return sshServerInvalidConfig("host_keys[%d].path %q must not contain a \"..\" segment", i, k.Path)
 				}
 			}
-			key := strings.ToLower(k.Path)
-			if seenPaths[key] {
-				return sshServerInvalidConfig("host_keys contains duplicate path %q", k.Path)
-			}
-			seenPaths[key] = true
 		}
+		// Duplicate resolved paths (case-insensitive): an empty path
+		// resolves to the type's default ssh_host_<type>_key file, so
+		// an explicit path equal to another entry's implicit default
+		// (or to any other entry's resolved path) would ensure two
+		// declared keys at one file — the perpetual type-flip/churn
+		// the pre-flight must reject before any ensure/rotation.
+		resolvedPath := k.Path
+		implicit := resolvedPath == ""
+		if implicit {
+			resolvedPath = sshServerDefaultHostKeyPath(k.Type)
+		}
+		resolvedKey := strings.ToLower(resolvedPath)
+		if prev, dup := seenResolved[resolvedKey]; dup {
+			if !implicit && !prev.implicit {
+				return sshServerInvalidConfig("host_keys contains duplicate path %q", resolvedPath)
+			}
+			return sshServerInvalidConfig("host_keys contains duplicate resolved path %q (host_keys[%d] resolves to the same file as host_keys[%d])", resolvedPath, i, prev.index)
+		}
+		seenResolved[resolvedKey] = resolvedSeen{index: i, implicit: implicit}
 	}
 	// host_key_algorithms x host_keys cross-check.
 	if len(input.HostKeyAlgorithms) > 0 && len(input.HostKeys) > 0 {
@@ -1622,8 +1662,20 @@ function Get-UserProfileDir([string]$User) {
   return $cand
 }
 
-function Set-StrictKeyAcl([string]$Path, [string[]]$ExtraUsers) {
-  & icacls.exe $Path /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1 | Out-Null
+function Set-StrictKeyAcl([string]$Path, [string[]]$ExtraUsers, [switch]$ThrowOnFailure) {
+  # Default form stays tolerant (discards the icacls exit code): the
+  # per-user extra grants for authorized_keys files may legitimately
+  # fail for a not-yet-resolvable user without failing the apply.
+  # -ThrowOnFailure is the loud strict variant used for host-key
+  # repair: the grant output is captured and a non-zero exit throws
+  # (mirroring the sshd_config ACL repair), so a loose host key can
+  # never swap in silently. Host-key callers pass no extra users.
+  if ($ThrowOnFailure) {
+    $aclOut = & icacls.exe $Path /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ('icacls strict ACL repair failed for ' + $Path + ' (exit ' + $LASTEXITCODE + '): ' + (($aclOut | Out-String).Trim() -replace '\s+', ' ')) }
+  } else {
+    & icacls.exe $Path /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1 | Out-Null
+  }
   foreach ($u in $ExtraUsers) {
     & icacls.exe $Path /grant:r ($u + ':(R,W)') 2>&1 | Out-Null
   }
@@ -1804,7 +1856,7 @@ function Repair-OneHostKeyAcl([string]$Priv) {
   if (-not (Test-Path $Priv)) { return }
   $ownOut = & icacls.exe $Priv /setowner 'SYSTEM' 2>&1
   if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for host key ' + $Priv + ' (exit ' + $LASTEXITCODE + '): ' + (($ownOut | Out-String).Trim() -replace '\s+', ' ')) }
-  Set-StrictKeyAcl $Priv @()
+  Set-StrictKeyAcl $Priv @() -ThrowOnFailure
 }
 
 function Invoke-HostKeyGenerate([string]$Keygen, [string]$Priv, [string]$Type, [object]$Bits) {
@@ -1859,6 +1911,12 @@ function Invoke-HostKeyRegenerate([string]$Keygen, [string]$Priv, [string]$Type,
   $existed = Test-Path $Priv
   if ($existed) {
     Copy-Item -Path $Priv -Destination $bkPriv -Force -ErrorAction Stop
+    # Repair the backup's ownership/ACLs immediately: the copy
+    # inherits the ssh directory ACLs (e.g. Authenticated Users RX),
+    # and a .tfbak- private-key copy must never sit loose on disk
+    # while the swap proceeds — nor may a failed repair let the
+    # swap happen with an unrepairable backup in place.
+    Repair-OneHostKeyAcl $bkPriv
     if (Test-Path ($Priv + '.pub')) { Copy-Item -Path ($Priv + '.pub') -Destination $bkPub -Force -ErrorAction Stop }
   }
   $rec = @{ Priv = $Priv; Pub = ($Priv + '.pub'); BackupPriv = $bkPriv; BackupPub = $bkPub; Existed = $existed; TmpPriv = $tmpPriv; TmpPub = $tmpPub }
@@ -1874,30 +1932,59 @@ function Invoke-HostKeyRegenerate([string]$Keygen, [string]$Priv, [string]$Type,
 }
 
 function Restore-HostKeyBackups([System.Collections.ArrayList]$Backups) {
+  # A backup is deleted ONLY after its restore copy + ACL repair
+  # succeeded; per-record failures are collected (every record is
+  # still attempted) and thrown together at the end so the caller
+  # surfaces them instead of silently losing the only copy of an
+  # old private key. Backups of failed restores stay in place for
+  # manual recovery; temp (.tfgen-) files are never installed key
+  # material, so they are cleaned up regardless of restore outcome.
+  $failures = @()
   foreach ($rec in @($Backups)) {
+    $restored = $false
     try {
       if ($rec.Existed) {
-        if (Test-Path $rec.BackupPriv) { Copy-Item -Path $rec.BackupPriv -Destination $rec.Priv -Force -ErrorAction Stop }
+        if (Test-Path $rec.BackupPriv) { Copy-Item -Path $rec.BackupPriv -Destination $rec.Priv -Force -ErrorAction Stop } else { throw ('host key backup missing for ' + $rec.Priv + ' (expected at ' + $rec.BackupPriv + ')') }
         if (Test-Path $rec.BackupPub) { Copy-Item -Path $rec.BackupPub -Destination $rec.Pub -Force -ErrorAction Stop }
         Repair-OneHostKeyAcl $rec.Priv
       } else {
-        if (Test-Path $rec.Priv) { Remove-Item -Path $rec.Priv -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $rec.Pub) { Remove-Item -Path $rec.Pub -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $rec.Priv) { Remove-Item -Path $rec.Priv -Force -ErrorAction Stop }
+        if (Test-Path $rec.Pub) { Remove-Item -Path $rec.Pub -Force -ErrorAction Stop }
+        if ((Test-Path $rec.Priv) -or (Test-Path $rec.Pub)) { throw ('failed to remove regenerated host key at ' + $rec.Priv) }
       }
-    } catch {}
-    try { if (Test-Path $rec.BackupPriv) { Remove-Item -Path $rec.BackupPriv -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.BackupPub) { Remove-Item -Path $rec.BackupPub -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.TmpPriv) { Remove-Item -Path $rec.TmpPriv -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.TmpPub) { Remove-Item -Path $rec.TmpPub -Force -ErrorAction SilentlyContinue } } catch {}
+      $restored = $true
+    } catch {
+      $failures += ('restore failed for ' + $rec.Priv + ': ' + $_.Exception.Message)
+    }
+    if ($restored) {
+      foreach ($bp in @($rec.BackupPriv, $rec.BackupPub)) {
+        try {
+          if ($bp -and (Test-Path $bp)) { Remove-Item -Path $bp -Force -ErrorAction Stop }
+          if ($bp -and (Test-Path $bp)) { throw ('backup file still exists after removal: ' + $bp) }
+        } catch { $failures += ('backup cleanup failed for ' + $rec.Priv + ': ' + $_.Exception.Message) }
+      }
+    }
+    foreach ($tp in @($rec.TmpPriv, $rec.TmpPub)) {
+      try {
+        if ($tp -and (Test-Path $tp)) { Remove-Item -Path $tp -Force -ErrorAction Stop }
+        if ($tp -and (Test-Path $tp)) { throw ('temp host key file still exists after removal: ' + $tp) }
+      } catch { $failures += ('temp host key cleanup failed for ' + $rec.Priv + ': ' + $_.Exception.Message) }
+    }
   }
+  if ($failures.Count -gt 0) { throw ('failed to restore host key backups: ' + ($failures -join '; ') + '; backups for failed restores were left in place for manual recovery') }
 }
 
 function Clear-HostKeyBackups([System.Collections.ArrayList]$Backups) {
+  # Loud removal: a .tfbak- private-key copy must never be left
+  # behind silently. Removal errors (and files that still exist
+  # afterwards) throw into the caller's outer catch.
   foreach ($rec in @($Backups)) {
-    try { if (Test-Path $rec.BackupPriv) { Remove-Item -Path $rec.BackupPriv -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.BackupPub) { Remove-Item -Path $rec.BackupPub -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.TmpPriv) { Remove-Item -Path $rec.TmpPriv -Force -ErrorAction SilentlyContinue } } catch {}
-    try { if (Test-Path $rec.TmpPub) { Remove-Item -Path $rec.TmpPub -Force -ErrorAction SilentlyContinue } } catch {}
+    foreach ($bp in @($rec.BackupPriv, $rec.BackupPub, $rec.TmpPriv, $rec.TmpPub)) {
+      if ($bp -and (Test-Path $bp)) {
+        Remove-Item -Path $bp -Force -ErrorAction Stop
+        if (Test-Path $bp) { throw ('failed to remove host key backup file: ' + $bp) }
+      }
+    }
   }
 }
 `
@@ -2041,6 +2128,16 @@ const psSSHServerApplyBody = `
         $pp = [string]$dk.path
         if ($pp -eq '') { $pp = Join-Path $SSHDir ('ssh_host_' + [string]$dk.type + '_key') }
         $resolvedHostKeys += @{ Type = [string]$dk.type; Bits = $dk.bits; Path = $pp }
+      }
+      # Duplicate resolved paths (case-insensitive, incl. an explicit
+      # path colliding with another entry's implicit default) fail
+      # invalid_config here, before any key ensure/rotation: two
+      # declared keys at one file would flip type on every apply.
+      $seenResolvedPaths = @{}
+      foreach ($rk in @($resolvedHostKeys)) {
+        $rkKey = ([string]$rk.Path).ToLower()
+        if ($seenResolvedPaths.ContainsKey($rkKey)) { Emit-Err 'invalid_config' ('host_keys contains duplicate resolved path ' + [string]$rk.Path + ' (validation failed)') @{}; return }
+        $seenResolvedPaths[$rkKey] = $true
       }
       $eff.HostKeys = @($resolvedHostKeys | ForEach-Object { $_.Path })
     } else {

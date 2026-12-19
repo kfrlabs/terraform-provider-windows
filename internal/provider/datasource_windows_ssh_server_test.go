@@ -879,3 +879,83 @@ func TestSSHServerDS_Read_HostKeyZeroBitsAndEmptyPath(t *testing.T) {
 		t.Errorf("host_keys[0] = %+v, want type/public_key preserved", hks[0])
 	}
 }
+
+// TestSSHServerDS_Read_AsWrittenViews pins the corrected datasource
+// descriptions: global_directives keys are exposed exactly as
+// written (no PascalCase canonicalization — a lowercase `port` key
+// stays `port`), Match criteria are trimmed but interior whitespace
+// is preserved as written, and only allowlist Match directives are
+// exposed in directives (a non-allowlist directive in an unmanaged
+// block never reaches the directives map — it stays visible only in
+// effective_config). The same read keeps discovered host keys with
+// their ssh-keygen -l bits (ed25519 = 256) on this surface.
+func TestSSHServerDS_Read_AsWrittenViews(t *testing.T) {
+	live := okSSHServerState()
+	live.AllMatchBlocks = []winclient.SSHServerMatchBlock{
+		{Criteria: "User  alice", Directives: map[string]string{"log_level": "VERBOSE"}},
+	}
+	live.GlobalDirectives = map[string]string{
+		"port":          "2222",
+		"kexalgorithms": "curve25519-sha256",
+		"X-Custom":      "kept",
+	}
+	live.HostKeys = []winclient.SSHServerHostKey{
+		{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAAed"},
+	}
+	live.EffectiveConfig = "port 2222\nMatch User  alice\n\tSomeUnknownDirective value"
+
+	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: live}}
+	cfg := sshServerDSConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerDataSourceModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Get state failed: %v", diags)
+	}
+
+	// Global directives: keys exactly as written, no canonicalization.
+	gd := sshServerDSStringMap(t, "global_directives", m.GlobalDirectives)
+	if gd["port"] != "2222" || gd["kexalgorithms"] != "curve25519-sha256" || gd["X-Custom"] != "kept" {
+		t.Errorf("global_directives must expose keys as written, got %v", gd)
+	}
+	if _, ok := gd["Port"]; ok {
+		t.Errorf("global_directives must not canonicalize `port` to `Port`, got %v", gd)
+	}
+
+	// Match blocks: all blocks surface; criteria interior whitespace
+	// preserved; directives carry only the allowlist key.
+	var blocks []windowsSSHServerMatchBlockModel
+	if diags := m.MatchBlocks.ElementsAs(context.Background(), &blocks, false); diags.HasError() {
+		t.Fatalf("match_blocks decode failed: %v", diags)
+	}
+	if len(blocks) != 1 {
+		t.Fatalf("match_blocks has %d blocks, want 1", len(blocks))
+	}
+	if got := blocks[0].Criteria.ValueString(); got != "User  alice" {
+		t.Errorf("criteria must preserve interior whitespace as written, got %q", got)
+	}
+	dir := map[string]string{}
+	if diags := blocks[0].Directives.ElementsAs(context.Background(), &dir, false); diags.HasError() {
+		t.Fatalf("directives decode failed: %v", diags)
+	}
+	if dir["log_level"] != "VERBOSE" || len(dir) != 1 {
+		t.Errorf("directives must expose only allowlist keys, got %v", dir)
+	}
+	// The non-allowlist directive remains visible in effective_config.
+	if m.EffectiveConfig.ValueString() != live.EffectiveConfig {
+		t.Errorf("effective_config must carry the raw file verbatim, got %q", m.EffectiveConfig.ValueString())
+	}
+
+	// Discovered keys stay visible on the data source with observed bits.
+	var hks []windowsSSHServerHostKeyModel
+	if diags := m.HostKeys.ElementsAs(context.Background(), &hks, false); diags.HasError() {
+		t.Fatalf("host_keys decode failed: %v", diags)
+	}
+	if len(hks) != 1 || hks[0].Bits.IsNull() || hks[0].Bits.ValueInt64() != 256 {
+		t.Errorf("data source must report ed25519 bits as observed (256), got %+v", hks)
+	}
+}

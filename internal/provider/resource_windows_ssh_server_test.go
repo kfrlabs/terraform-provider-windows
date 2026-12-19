@@ -1577,6 +1577,10 @@ func sshServerEnhancedObservedState() *winclient.SSHServerState {
 		{Type: "rsa", Bits: 3072, Path: `C:\ProgramData\ssh\ssh_host_rsa_key`, Fingerprint: "SHA256:rsa", PublicKey: "ssh-rsa AAAArsa"},
 		{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAAed"},
 	}
+	// Directive-backed keys: HostKeyPaths mirrors the rendered
+	// HostKey lines so the resource projection adopts these keys
+	// (default-file discoveries with no HostKey lines stay null).
+	st.HostKeyPaths = []string{`C:\ProgramData\ssh\ssh_host_rsa_key`, `C:\ProgramData\ssh\ssh_host_ed25519_key`}
 	st.AuthorizedKeysPaths = map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
 	return st
 }
@@ -1967,6 +1971,15 @@ func TestWindowsSSHServerResource_EnhancedValidators(t *testing.T) {
 	if runString(t, "command", subsAttrs, types.StringValue("")) != true {
 		t.Error("subsystems.command empty must error (LengthAtLeast 1)")
 	}
+	if runString(t, "command", subsAttrs, types.StringValue(" sftp-server.exe")) != true {
+		t.Error("subsystems.command with leading whitespace must error")
+	}
+	if runString(t, "command", subsAttrs, types.StringValue("sftp-server.exe ")) != true {
+		t.Error("subsystems.command with trailing whitespace must error")
+	}
+	if runString(t, "command", subsAttrs, types.StringValue("sftp-server.exe -l")) != false {
+		t.Error("subsystems.command without edge whitespace must pass")
+	}
 	hkObj, ok := s.Attributes["host_keys"].(schema.ListNestedAttribute)
 	if !ok {
 		t.Fatalf("host_keys: got %T, want ListNestedAttribute", s.Attributes["host_keys"])
@@ -1994,6 +2007,44 @@ func TestWindowsSSHServerResource_EnhancedValidators(t *testing.T) {
 	matchAttrs := matchObj.NestedObject.Attributes
 	if runString(t, "criteria", matchAttrs, types.StringValue("")) != true {
 		t.Error("match_blocks.criteria empty must error (LengthAtLeast 1)")
+	}
+	if runString(t, "criteria", matchAttrs, types.StringValue(" User alice")) != true {
+		t.Error("match_blocks.criteria with leading whitespace must error")
+	}
+	if runString(t, "criteria", matchAttrs, types.StringValue("User alice\t")) != true {
+		t.Error("match_blocks.criteria with trailing whitespace must error")
+	}
+	if runString(t, "criteria", matchAttrs, types.StringValue("User alice")) != false {
+		t.Error("match_blocks.criteria without edge whitespace must pass")
+	}
+	// Match directive values reject edge whitespace at schema level.
+	dirAttr, ok := matchAttrs["directives"].(schema.MapAttribute)
+	if !ok {
+		t.Fatalf("directives: got %T, want MapAttribute", matchAttrs["directives"])
+	}
+	if len(dirAttr.Validators) == 0 {
+		t.Fatal("directives values must carry a whitespace validator")
+	}
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{
+		{"VERBOSE", false}, {" VERBOSE", true}, {"VERBOSE ", true},
+	} {
+		mv, dv := types.MapValueFrom(ctx, types.StringType, map[string]string{"log_level": tc.val})
+		if dv.HasError() {
+			t.Fatalf("directive value map: %v", dv)
+		}
+		resp := &validator.MapResponse{}
+		for _, v := range dirAttr.Validators {
+			v.ValidateMap(ctx, validator.MapRequest{Path: path.Root("directives"), ConfigValue: mv}, resp)
+			if resp.Diagnostics.HasError() {
+				break
+			}
+		}
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("directives log_level=%q: wantErr=%v, got %v (%v)", tc.val, tc.wantErr, resp.Diagnostics.HasError(), resp.Diagnostics)
+		}
 	}
 }
 
@@ -2341,6 +2392,173 @@ func TestSSHServerModelFromStateHints_Enhanced(t *testing.T) {
 			t.Errorf("host key element projection mismatch: %+v", keys[0])
 		}
 	})
+}
+
+// TestSSHServerEd25519Bits_RoundTrip pins the ed25519 bits fix: an
+// observed ed25519 key reports 256 bits from ssh-keygen -l, but the
+// RESOURCE projection must store bits as null, and the resulting
+// model must map back to a winclient input with nil bits, so a
+// planned-from-state update never trips the "bits must be unset for
+// ed25519" pre-flight. rsa bits round-trip untouched. A legacy
+// state-carried 256 (model built by hand, as pre-fix states hold)
+// is likewise dropped on the way into the input, while an explicit
+// config value is rejected by the config validator.
+func TestSSHServerEd25519Bits_RoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := sshServerEnhancedObservedState() // rsa 3072 + ed25519 256, directive-backed
+	var diags diag.Diagnostics
+	m := sshServerModelFromStateHints(ctx, st, windowsSSHServerModel{}, &diags)
+	if diags.HasError() {
+		t.Fatalf("projection diags: %v", diags)
+	}
+	var keys []windowsSSHServerHostKeyModel
+	diags.Append(m.HostKeys.ElementsAs(ctx, &keys, false)...)
+	if diags.HasError() || len(keys) != 2 {
+		t.Fatalf("host_keys decode: %v (%+v)", diags, keys)
+	}
+	byType := map[string]windowsSSHServerHostKeyModel{}
+	for _, k := range keys {
+		byType[k.Type.ValueString()] = k
+	}
+	if got := byType["ed25519"]; !got.Bits.IsNull() {
+		t.Errorf("resource projection must store ed25519 bits as null (observed 256), got %v", got.Bits)
+	}
+	if got := byType["rsa"]; got.Bits.IsNull() || got.Bits.ValueInt64() != 3072 {
+		t.Errorf("rsa bits must round-trip as 3072, got %v", got.Bits)
+	}
+
+	// Model -> input: ed25519 bits nil, rsa bits forwarded.
+	diags = diag.Diagnostics{}
+	in := sshServerInputFromPlan(ctx, m, &diags)
+	if diags.HasError() || len(in.HostKeys) != 2 {
+		t.Fatalf("input diags/len: %v (%+v)", diags, in.HostKeys)
+	}
+	for _, hk := range in.HostKeys {
+		switch hk.Type {
+		case "ed25519":
+			if hk.Bits != nil {
+				t.Errorf("planned-from-state ed25519 input must carry nil bits, got %d", *hk.Bits)
+			}
+		case "rsa":
+			if hk.Bits == nil || *hk.Bits != 3072 {
+				t.Errorf("rsa input bits must forward 3072, got %+v", hk.Bits)
+			}
+		}
+	}
+
+	// Legacy state-carried 256 in a hand-built model is dropped too.
+	legacy := windowsSSHServerModel{
+		HostKeys: sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("ed25519"), Bits: types.Int64Value(256), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringValue("SHA256:ed"), PublicKey: types.StringValue("ssh-ed25519 AAAA")},
+		}),
+	}
+	diags = diag.Diagnostics{}
+	inLegacy := sshServerInputFromPlan(ctx, legacy, &diags)
+	if diags.HasError() || len(inLegacy.HostKeys) != 1 || inLegacy.HostKeys[0].Bits != nil {
+		t.Errorf("legacy state-carried ed25519 bits=256 must drop to nil in input, got %+v (diags %v)", inLegacy.HostKeys, diags)
+	}
+
+	// Explicit config bits on ed25519 are still rejected (config
+	// validator); rsa bits in config pass.
+	hkVal := func(elems []windowsSSHServerHostKeyModel) tftypes.Value {
+		v := sshServerHostKeyModelListVal(t, elems)
+		raw, err := v.ToTerraformValue(ctx)
+		if err != nil {
+			t.Fatalf("host_keys TF value: %v", err)
+		}
+		return raw
+	}
+	cfgFor := func(elems []windowsSSHServerHostKeyModel) tfsdk.Config {
+		return tfsdk.Config{
+			Raw:    sshServerObj(t, map[string]tftypes.Value{"host_keys": hkVal(elems)}),
+			Schema: sshServerTestSchema(ctx),
+		}
+	}
+	v := sshServerConfigValidator{}
+	badResp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfgFor([]windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Value(256), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	})}, badResp)
+	if !badResp.Diagnostics.HasError() {
+		t.Error("explicit ed25519 bits in config must be rejected by the config validator")
+	}
+	okResp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfgFor([]windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	})}, okResp)
+	if okResp.Diagnostics.HasError() {
+		t.Errorf("unset ed25519 bits + rsa bits in config must pass, got %v", okResp.Diagnostics)
+	}
+}
+
+// TestSSHServerHostKeysNullHint_NoAdoption pins the host_keys=null
+// adoption fix: when sshd_config has no HostKey lines (HostKeyPaths
+// empty) the discovered default key files must NOT be projected
+// into resource state — even when the hint is a non-empty prior
+// state (the planned-from-state path) — so the next update sends
+// host_keys as nil (untouched) and cannot trip the
+// host_key_algorithms cross-check. A known-empty hint still
+// projects [], and directive-backed keys (HostKeyPaths non-empty)
+// still project.
+func TestSSHServerHostKeysNullHint_NoAdoption(t *testing.T) {
+	ctx := context.Background()
+	st := sshServerEnhancedObservedState()
+	st.HostKeyPaths = []string{} // no HostKey lines: discovered defaults only
+
+	for _, tc := range []struct {
+		name string
+		hint windowsSSHServerModel
+	}{
+		{"null hint", windowsSSHServerModel{}},
+		{"prior-state adopted hint (planned-from-state)", windowsSSHServerModel{
+			HostKeys: sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+				{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAA")},
+				{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringValue("SHA256:ed"), PublicKey: types.StringValue("ssh-ed25519 AAAA")},
+			}),
+			HostKeyAlgorithms: types.ListValueMust(types.StringType, []attr.Value{types.StringValue("ssh-ed25519")}),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			m := sshServerModelFromStateHints(ctx, st, tc.hint, &diags)
+			if diags.HasError() {
+				t.Fatalf("projection diags: %v", diags)
+			}
+			if !m.HostKeys.IsNull() {
+				t.Fatalf("discovered default keys with no HostKey lines must project null, got %v", m.HostKeys)
+			}
+			// Planned-from-state forwarding: host_keys stays nil
+			// (untouched) even with host_key_algorithms set, so the
+			// winclient cross-check (which only runs for declared
+			// keys) cannot trip on adopted keys.
+			diags = diag.Diagnostics{}
+			in := sshServerInputFromPlan(ctx, m, &diags)
+			if diags.HasError() {
+				t.Fatalf("input diags: %v", diags)
+			}
+			if in.HostKeys != nil {
+				t.Errorf("null-adopted host_keys must forward as nil (untouched), got %+v", in.HostKeys)
+			}
+		})
+	}
+
+	// Known-empty hint still projects [] under no-HostKey-lines.
+	var diags diag.Diagnostics
+	mEmpty := sshServerModelFromStateHints(ctx, st, windowsSSHServerModel{
+		HostKeys: sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{}),
+	}, &diags)
+	if diags.HasError() || mEmpty.HostKeys.IsNull() || len(mEmpty.HostKeys.Elements()) != 0 {
+		t.Errorf("host_keys [] hint must project [] even with no HostKey lines, got %v (diags %v)", mEmpty.HostKeys, diags)
+	}
+
+	// Directive-backed keys still project (HostKeyPaths non-empty).
+	stDir := sshServerEnhancedObservedState()
+	diags = diag.Diagnostics{}
+	mDir := sshServerModelFromStateHints(ctx, stDir, windowsSSHServerModel{}, &diags)
+	if diags.HasError() || mDir.HostKeys.IsNull() || len(mDir.HostKeys.Elements()) != 2 {
+		t.Errorf("directive-backed host keys must project, got %v (diags %v)", mDir.HostKeys, diags)
+	}
 }
 
 // TestAddSSHServerDiag_NotFoundDelegationHint pins gap 1 diagnostics:

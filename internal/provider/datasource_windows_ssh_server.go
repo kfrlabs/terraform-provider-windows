@@ -320,14 +320,14 @@ func (d *windowsSSHServerDataSource) Schema(ctx context.Context, _ datasource.Sc
 			},
 			"match_blocks": datasourceschema.ListNestedAttribute{
 				Computed:            true,
-				Description:         "ALL effective Match blocks in file order (managed marker blocks AND unmanaged blocks): {criteria, directives}. Directive keys are exposed via the match_directive_names table when recognized (snake_case); an unrecognized directive inside any block is exposed under its generic snake_case conversion (PascalCase -> snake) so nothing is hidden. Directives repeated within one block: first occurrence wins. Empty list when the file has no Match blocks.",
-				MarkdownDescription: "**ALL** effective `Match` blocks in file order (managed marker blocks **AND** unmanaged blocks): `{criteria, directives}`. Directive keys are exposed via the `match_directive_names` table when recognized (snake_case); an unrecognized directive inside any block is exposed under its generic snake_case conversion (PascalCase -> snake) so nothing is hidden. Directives repeated within one block: first occurrence wins. Empty list when the file has no `Match` blocks.",
+				Description:         "ALL effective Match blocks in file order (managed marker blocks AND unmanaged blocks): {criteria, directives}. Only directives recognized through the match_directive_names allowlist are exposed in directives (snake_case keys, first occurrence per key wins); a directive inside a block that is not on the allowlist is NOT surfaced in directives — it remains visible verbatim in effective_config. Empty list when the file has no Match blocks.",
+				MarkdownDescription: "**ALL** effective `Match` blocks in file order (managed marker blocks **AND** unmanaged blocks): `{criteria, directives}`. Only directives recognized through the `match_directive_names` allowlist are exposed in `directives` (snake_case keys, first occurrence per key wins); a directive inside a block that is not on the allowlist is **NOT** surfaced in `directives` — it remains visible verbatim in `effective_config`. Empty list when the file has no `Match` blocks.",
 				NestedObject: datasourceschema.NestedAttributeObject{
 					Attributes: map[string]datasourceschema.Attribute{
 						"criteria": datasourceschema.StringAttribute{
 							Computed:            true,
-							Description:         "Criteria text after Match, whitespace-collapsed, as written (case preserved).",
-							MarkdownDescription: "Criteria text after `Match`, whitespace-collapsed, as written (case preserved).",
+							Description:         "Criteria text after Match, trimmed, as written (case and interior whitespace preserved, e.g. a doubled space stays doubled).",
+							MarkdownDescription: "Criteria text after `Match`, trimmed, as written (case and interior whitespace preserved, e.g. a doubled space stays doubled).",
 						},
 						"directives": datasourceschema.MapAttribute{
 							Computed:            true,
@@ -389,8 +389,8 @@ func (d *windowsSSHServerDataSource) Schema(ctx context.Context, _ datasource.Sc
 			"global_directives": datasourceschema.MapAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
-				Description:         "Structured view of ALL global directives above the first Match (first occurrence wins for singletons; Port/ListenAddress/HostKey occurrences joined with \",\" in file order; Subsystem excluded — see subsystems). Keys: canonical PascalCase sshd names for known directives, otherwise the keyword as written trimmed. Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.",
-				MarkdownDescription: "Structured view of **ALL** global directives above the first `Match` (first occurrence wins for singletons; `Port`/`ListenAddress`/`HostKey` occurrences joined with `\",\"` in file order; `Subsystem` excluded — see `subsystems`). Keys: canonical PascalCase sshd names for known directives, otherwise the keyword as written trimmed. Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.",
+				Description:         "Structured view of ALL global directives above the first Match (first occurrence wins for singletons; Port/ListenAddress/HostKey occurrences joined with \",\" in file order; Subsystem excluded — see subsystems). Keys: the directive keyword exactly as written in the file (trimmed), for known and unknown directives alike — names are NOT canonicalized to PascalCase (a lowercase `port` line stays key `port`, and the first occurrence's spelling wins). Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.",
+				MarkdownDescription: "Structured view of **ALL** global directives above the first `Match` (first occurrence wins for singletons; `Port`/`ListenAddress`/`HostKey` occurrences joined with `\",\"` in file order; `Subsystem` excluded — see `subsystems`). Keys: the directive keyword exactly as written in the file (trimmed), for known and unknown directives alike — names are **NOT** canonicalized to PascalCase (a lowercase `port` line stays key `port`, and the first occurrence's spelling wins). Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.",
 			},
 			"effective_config": datasourceschema.StringAttribute{
 				Computed:            true,
@@ -506,7 +506,7 @@ func (d *windowsSSHServerDataSource) Read(ctx context.Context, req datasource.Re
 		sshServerMatchBlocksValue(ctx, st.AllMatchBlocks, types.ListNull(types.ObjectType{AttrTypes: sshServerMatchBlockAttrTypes()}), &resp.Diagnostics),
 		types.ObjectType{AttrTypes: sshServerMatchBlockAttrTypes()}, &resp.Diagnostics)
 	hostKeys := sshServerDSListOrEmpty(
-		sshServerHostKeysValue(st.HostKeys, types.ListNull(types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}), &resp.Diagnostics),
+		sshServerDSHostKeysValue(st.HostKeys, types.ListNull(types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}), &resp.Diagnostics),
 		types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return

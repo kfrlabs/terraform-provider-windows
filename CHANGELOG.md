@@ -62,6 +62,28 @@ All notable changes to this project will be documented in this file.
 - `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error). Full effective view: advanced gap-4 directives, `subsystems`, managed `authorized_keys` with `authorized_keys_paths`, **all** effective `match_blocks` (managed and unmanaged), `global_directives`, raw `effective_config`, discovered `host_keys` and `host_public_keys`.
 - `windows_capability` data source: reads the observed state of a single Windows Capability (Feature on Demand) without managing it — lookup by exact `name` (e.g. `OpenSSH.Server~~~~0.0.1.0`); reports `display_name`, `install_state` and `installed` (true exactly when Installed; NotPresent/Staged/pending states still succeed) plus `restart_pending`; a name absent from the host catalog is a hard read error.
 
+### Changed
+
+- `windows_ssh_server` upgrade notes: `config_hash` is now computed
+  with the v2 canonical form (advanced directives, `HostKey` lines,
+  subsystems, extra lines and managed `Match` blocks included), so
+  its value changes exactly once on upgrade even when `sshd_config`
+  is untouched — computed-only, with no resource replacement and no
+  forced restart (an empty follow-up plan). Duplicate-directive
+  parsing now follows sshd semantics: first occurrence wins for
+  singleton directives (superseding the former last-wins reading),
+  while `Port`/`ListenAddress`/`HostKey`/`Subsystem` still collect
+  every occurrence. Destroy semantics are unchanged in effect but
+  now documented explicitly: `terraform destroy` strips **all**
+  managed-keyword directive lines from `sshd_config` — every
+  advanced directive, every `Subsystem` line (including a
+  pre-existing default `sftp` subsystem this resource never
+  configured) and every `HostKey` line — plus the managed
+  `extra_config_lines`/`Match` marker blocks, restoring the legacy
+  five defaults and leaving sshd running; unmanaged Match blocks,
+  unknown directives and key files themselves are left untouched
+  (host key files remain on disk as residue).
+
 ### Fixed
 
 - Release pipeline: SBOMs are no longer listed in `SHA256SUMS`

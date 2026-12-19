@@ -2375,6 +2375,12 @@ func TestValidateSSHServerInput_EnhancedMatrix(t *testing.T) {
 			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "a"}, {Name: "sftp", Command: "b"}}
 		}, "duplicate name"},
 		{"subsystem blank command", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "  "}} }, "command"},
+		{"subsystem command leading whitespace", func(i *SSHServerInput) {
+			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: " sftp-server.exe"}}
+		}, "leading or trailing whitespace"},
+		{"subsystem command trailing whitespace", func(i *SSHServerInput) {
+			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe "}}
+		}, "leading or trailing whitespace"},
 		{"subsystem command newline", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "a\nb"}} }, "command"},
 		{"subsystem command non-ascii", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "café"}} }, "command"},
 		{"extra blank", func(i *SSHServerInput) { i.ExtraConfigLines = []string{" "} }, "must not be blank"},
@@ -2402,6 +2408,12 @@ func TestValidateSSHServerInput_EnhancedMatrix(t *testing.T) {
 		{"match criteria newline", func(i *SSHServerInput) {
 			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice\nGroup x", Directives: map[string]string{"log_level": "VERBOSE"}}}
 		}, "criteria"},
+		{"match criteria leading whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: " User alice", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "leading or trailing whitespace"},
+		{"match criteria trailing whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice ", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "leading or trailing whitespace"},
 		{"match duplicate normalized criteria", func(i *SSHServerInput) {
 			i.MatchBlocks = []SSHServerMatchBlock{
 				{Criteria: "User  alice", Directives: map[string]string{"log_level": "VERBOSE"}},
@@ -2426,6 +2438,12 @@ func TestValidateSSHServerInput_EnhancedMatrix(t *testing.T) {
 		{"match directive value newline", func(i *SSHServerInput) {
 			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": "a\nb"}}}
 		}, "non-empty printable"},
+		{"match directive value leading whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": " /etc/banner"}}}
+		}, "leading or trailing whitespace"},
+		{"match directive value trailing whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": "/etc/banner\t"}}}
+		}, "leading or trailing whitespace"},
 		{"hostkey bad type", func(i *SSHServerInput) { i.HostKeys = []SSHServerHostKeyInput{{Type: "dsa"}} }, "must be rsa, ecdsa or ed25519"},
 		{"hostkey duplicate type", func(i *SSHServerInput) {
 			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa"}, {Type: "rsa"}}
@@ -2436,6 +2454,18 @@ func TestValidateSSHServerInput_EnhancedMatrix(t *testing.T) {
 				{Type: "ed25519", Path: `c:\SSH\KEY`},
 			}
 		}, "duplicate path"},
+		{"hostkey explicit path collides with earlier implicit default", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "rsa"},
+				{Type: "ecdsa", Path: `C:\ProgramData\ssh\ssh_host_rsa_key`},
+			}
+		}, "duplicate resolved path"},
+		{"hostkey explicit path collides with later implicit default case-insensitive", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "ed25519", Path: `c:\programdata\SSH\ssh_host_RSA_key`},
+				{Type: "rsa"},
+			}
+		}, "duplicate resolved path"},
 		{"hostkey ed25519 bits set", func(i *SSHServerInput) {
 			i.HostKeys = []SSHServerHostKeyInput{{Type: "ed25519", Bits: sshServerTestI64Ptr(256)}}
 		}, "must be unset for ed25519"},
@@ -2628,8 +2658,21 @@ func TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify(t *testing.T) {
 	sshServerAssertOrder(t, repair,
 		"& icacls.exe $Priv /setowner 'SYSTEM'",
 		"if ($LASTEXITCODE -ne 0) { throw",
-		"Set-StrictKeyAcl $Priv @()",
+		"Set-StrictKeyAcl $Priv @() -ThrowOnFailure",
 	)
+	// The strict grant variant must capture icacls output and throw
+	// on a non-zero exit (mirroring the sshd_config repair), while
+	// the default tolerant form stays for authorized_keys user grants.
+	strictDef := sshServerSegment(t, psSSHServerHeader, "function Set-StrictKeyAcl", "function Repair-HostKeyAcls")
+	for _, frag := range []string{
+		"[switch]$ThrowOnFailure",
+		"$aclOut = & icacls.exe $Path /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1",
+		"if ($LASTEXITCODE -ne 0) { throw ('icacls strict ACL repair failed for '",
+	} {
+		if !strings.Contains(strictDef, frag) {
+			t.Errorf("Set-StrictKeyAcl strict variant must contain %q", frag)
+		}
+	}
 	if strings.Contains(repair, "Out-Null") && strings.Contains(repair, "/setowner") &&
 		strings.Contains(repair, "& icacls.exe $Priv /setowner 'SYSTEM' 2>&1 | Out-Null") {
 		t.Error("Repair-OneHostKeyAcl must capture /setowner output for the throw, not discard it via Out-Null")
@@ -2669,6 +2712,7 @@ func TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify(t *testing.T) {
 	sshServerAssertOrder(t, regen,
 		"Invoke-HostKeyGenerate $Keygen $Priv $Type $Bits",
 		"Copy-Item -Path $Priv -Destination $bkPriv",
+		"Repair-OneHostKeyAcl $bkPriv",
 		"[void]$Backups.Add($rec)",
 		"Move-Item -Path $tmpPriv -Destination $Priv",
 		"Move-Item -Path $tmpPub -Destination ($Priv + '.pub')",
@@ -2681,7 +2725,32 @@ func TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify(t *testing.T) {
 		"Copy-Item -Path $rec.BackupPriv -Destination $rec.Priv",
 		"Copy-Item -Path $rec.BackupPub -Destination $rec.Pub",
 		"Repair-OneHostKeyAcl $rec.Priv",
+		"$restored = $true",
+		"if ($restored) {",
+		"failed to restore host key backups",
 	)
+	// Restore must surface per-record failures (no catch {} swallow)
+	// and delete a backup only inside the restored branch.
+	for _, frag := range []string{"$failures += ('restore failed for '", "backups for failed restores were left in place"} {
+		if !strings.Contains(restore, frag) {
+			t.Errorf("Restore-HostKeyBackups must contain %q (loud restore failures)", frag)
+		}
+	}
+	if strings.Contains(restore, "SilentlyContinue") || strings.Contains(restore, "catch {}") {
+		t.Error("Restore-HostKeyBackups must not swallow failures with SilentlyContinue / catch {}")
+	}
+	clearSeg := sshServerSegment(t, helpers, "function Clear-HostKeyBackups", "")
+	for _, frag := range []string{
+		"Remove-Item -Path $bp -Force -ErrorAction Stop",
+		"if (Test-Path $bp) { throw ('failed to remove host key backup file: '",
+	} {
+		if !strings.Contains(clearSeg, frag) {
+			t.Errorf("Clear-HostKeyBackups must contain %q (verified loud removal)", frag)
+		}
+	}
+	if strings.Contains(clearSeg, "SilentlyContinue") || strings.Contains(clearSeg, "catch {}") {
+		t.Error("Clear-HostKeyBackups must not swallow removal failures")
+	}
 }
 
 // TestSSHServerApply_HostKeyFlowOrder pins the apply-body sequencing:
@@ -2703,6 +2772,18 @@ func TestSSHServerApply_HostKeyFlowOrder(t *testing.T) {
 	// The restore call must sit in the rotation catch (before rethrow).
 	if !strings.Contains(body, "Restore-HostKeyBackups $hostKeyBackups\n        throw") {
 		t.Error("rotation failure must restore backups then rethrow (restore-ALL-on-failure)")
+	}
+	// Duplicate resolved host-key paths fail invalid_config after
+	// default-path resolution and before any key ensure/rotation.
+	dupIdx := strings.Index(body, "host_keys contains duplicate resolved path")
+	ensureIdx := strings.Index(body, "Ensure-HostKeyFile $Keygen $rk.Path $rk.Type $rk.Bits")
+	if dupIdx < 0 {
+		t.Error("apply body must reject duplicate resolved host-key paths")
+	} else if ensureIdx >= 0 && dupIdx > ensureIdx {
+		t.Error("duplicate resolved path check must run before host-key ensure")
+	}
+	if !strings.Contains(body, "Emit-Err 'invalid_config'") {
+		t.Error("duplicate resolved path failure must surface as invalid_config")
 	}
 	// Bits/type regeneration decision: explicit bits only, type mismatch wins.
 	for _, frag := range []string{
@@ -2994,8 +3075,10 @@ func TestSSHServerDelegationHints_PS(t *testing.T) {
 // ClientAliveInterval / explicit LoginGraceTime 0); every nil list/map
 // normalizes to a non-nil empty collection (the provider then applies
 // its null-vs-[] hint rules); nil Match directives become empty maps;
-// ConfigHash is recomputed over the HostKey paths (explicit
-// host_key_paths win over discovered HostKeys paths).
+// ConfigHash is recomputed over the rendered HostKey paths exactly as
+// emitted (explicit host_key_paths win; payload-absent and
+// payload-empty both hash as "<absent>" with no discovered-path
+// fallback, matching the PowerShell twin).
 func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
 	st := stateFromData(&sshServerData{Port: 22})
 	if st.AddressFamily != SSHServerDefaultAddressFamily || st.Protocol != SSHServerDefaultProtocol ||
@@ -3010,7 +3093,7 @@ func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
 		"AuthenticationMethods": st.AuthenticationMethods == nil, "ListenAddresses": st.ListenAddresses == nil,
 		"Subsystems": st.Subsystems == nil, "ExtraConfigLines": st.ExtraConfigLines == nil,
 		"MatchBlocks": st.MatchBlocks == nil, "AllMatchBlocks": st.AllMatchBlocks == nil,
-		"HostKeys": st.HostKeys == nil, "HostPublicKeys": st.HostPublicKeys == nil,
+		"HostKeys": st.HostKeys == nil, "HostKeyPaths": st.HostKeyPaths == nil, "HostPublicKeys": st.HostPublicKeys == nil,
 		"HostKeyFingerprints": st.HostKeyFingerprints == nil,
 		"AuthorizedKeys":      st.AuthorizedKeys == nil,
 		"GlobalDirectives":    st.GlobalDirectives == nil,
@@ -3053,9 +3136,23 @@ func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
 	if st3.AuthorizedKeysPaths["alice"] == "" || len(st3.HostKeys) != 1 || st3.HostKeys[0].Bits != 3072 {
 		t.Errorf("host keys / authorized_keys_paths must round-trip, got %+v", st3)
 	}
-	// No explicit host_key_paths: hash falls back to discovered HostKeys paths.
-	if want := sshServerStateConfigHash(st3, []string{`C:\ssh\k`}); st3.ConfigHash != want {
-		t.Errorf("hash must use discovered HostKey paths when host_key_paths absent: %q vs %q", st3.ConfigHash, want)
+	// Payload-absent host_key_paths: the hash uses "<absent>" (the
+	// PowerShell twin emits <absent> when no HostKey line exists);
+	// discovered HostKeys paths are NOT folded in as a fallback.
+	if st3.HostKeyPaths == nil || len(st3.HostKeyPaths) != 0 {
+		t.Errorf("payload-absent host_key_paths must normalize to a non-nil empty list, got %v", st3.HostKeyPaths)
+	}
+	if want := sshServerStateConfigHash(st3, nil); st3.ConfigHash != want {
+		t.Errorf("hash must use <absent> when host_key_paths absent (no discovered-path fallback): %q vs %q", st3.ConfigHash, want)
+	}
+	if st3.ConfigHash == sshServerStateConfigHash(st3, []string{`C:\ssh\k`}) {
+		t.Error("discovered HostKeys paths must not feed the hash when host_key_paths is absent")
+	}
+	// Payload-empty host_key_paths hashes identically to payload-absent.
+	d.HostKeyPaths = []string{}
+	stEmpty := stateFromData(d)
+	if stEmpty.ConfigHash != st3.ConfigHash {
+		t.Errorf("payload-empty host_key_paths must hash like payload-absent (<absent>): %q vs %q", stEmpty.ConfigHash, st3.ConfigHash)
 	}
 	// Explicit host_key_paths win over discovered paths for the hash.
 	d.HostKeyPaths = []string{`C:\custom\altkey`}
@@ -3065,6 +3162,9 @@ func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
 	}
 	if st4.ConfigHash == st3.ConfigHash {
 		t.Error("changing the rendered HostKey paths must change the hash")
+	}
+	if len(st4.HostKeyPaths) != 1 || st4.HostKeyPaths[0] != `C:\custom\altkey` {
+		t.Errorf("explicit host_key_paths must round-trip onto state, got %v", st4.HostKeyPaths)
 	}
 }
 
