@@ -55,6 +55,14 @@ archives:
       - none* # keep zips binary-only; the registry manifest ships alongside, not inside
 
 checksum:
+  # Only the default-ID archives are checksummed. The SBOMs below carry
+  # their own ID ("sbom") so they are published as release artifacts but
+  # stay out of SHA256SUMS: the Terraform Registry accepts only zip and
+  # manifest entries there and rejected v0.5.0 for its .sbom.json lines.
+  # The manifest is unaffected: extra_files are checksummed regardless
+  # of the ids filter.
+  ids:
+    - default
   name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
   algorithm: sha256
   extra_files:
@@ -62,7 +70,8 @@ checksum:
       name_template: "{{ .ProjectName }}_{{ .Version }}_manifest.json"
 
 sboms:
-  - artifacts: archive # SPDX JSON, <archive>.sbom.json; listed in SHA256SUMS
+  - id: sbom
+    artifacts: archive # SPDX JSON, <archive>.sbom.json; not listed in SHA256SUMS (see checksum.ids)
 
 release:
   extra_files:

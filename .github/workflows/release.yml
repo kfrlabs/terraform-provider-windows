@@ -20,7 +20,9 @@
 #
 # Each release also ships an SPDX SBOM per archive (GoReleaser + syft) and a
 # GitHub build provenance attestation (Sigstore) covering every file listed
-# in SHA256SUMS. Verify with:
+# in SHA256SUMS (the archives and the registry manifest; the SBOMs are
+# deliberately excluded from SHA256SUMS, which the Registry restricts to
+# zip and manifest entries). Verify with:
 #   gh attestation verify <file> --repo kfrlabs/terraform-provider-windows
 # GPG signing of the checksums is kept: the Terraform Registry requires it.
 #
@@ -277,8 +279,9 @@ jobs:
         # comes from the gate (push ref or dispatch input).
         run: echo "path=dist/terraform-provider-windows_${TAG#v}_SHA256SUMS" >> "$GITHUB_OUTPUT"
 
-      # SHA256SUMS lists the archives, the registry manifest and the SBOMs,
-      # so a single attestation covers every published file.
+      # SHA256SUMS lists the archives and the registry manifest only (the
+      # SBOMs are excluded: the Registry rejects .sbom.json entries there),
+      # so a single attestation over it covers every checksummed file.
       - name: attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
