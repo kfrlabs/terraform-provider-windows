@@ -77,8 +77,42 @@ var runSSHServerPowerShell = func(ctx context.Context, c *Client, script string)
 // parses the same shape through runEnvelope.
 type sshServerPSResponse = Envelope
 
+// sshServerSubsystemJSON mirrors one subsystem entry in the PS JSON
+// payload.
+type sshServerSubsystemJSON struct {
+	Name    string `json:"name"`
+	Command string `json:"command"`
+}
+
+// sshServerMatchBlockJSON mirrors one Match block in the PS JSON payload
+// (manager view: match_blocks; datasource view: all_match_blocks).
+type sshServerMatchBlockJSON struct {
+	Criteria   string            `json:"criteria"`
+	Directives map[string]string `json:"directives"`
+}
+
+// sshServerHostKeyJSON mirrors one discovered host key in the PS JSON
+// payload.
+type sshServerHostKeyJSON struct {
+	Type        string `json:"type"`
+	Bits        int64  `json:"bits"`
+	Path        string `json:"path"`
+	Fingerprint string `json:"fingerprint"`
+	PublicKey   string `json:"public_key"`
+}
+
 // sshServerData mirrors the JSON object returned by the read/apply/delete
 // PowerShell scripts.
+//
+// TODO(phase3/provider-coder, issue #520): the PowerShell header/bodies
+// still emit only the delivered #515 fields (found, legacy five,
+// service, firewall, authorized_keys, host_key_fingerprints). The
+// enhanced fields below are parsed when present (absent/null yields the
+// documented effective defaults / empty collections) and become
+// authoritative once the PS parse/render + canonical_hash_v2 land in
+// Phase 3. This scaffolding pass intentionally leaves every PS const
+// byte-identical to preserve delivered F01/F02/F05/F06/F08/F15 behavior
+// and its script-shape tests.
 type sshServerData struct {
 	Found                bool              `json:"found"`
 	Port                 int64             `json:"port"`
@@ -92,6 +126,35 @@ type sshServerData struct {
 	AuthorizedKeys       map[string]string `json:"authorized_keys"`
 	HostKeyFingerprints  []string          `json:"host_key_fingerprints"`
 	Restarted            bool              `json:"restarted"`
+
+	// Enhanced fields (issue #520 gaps 2-5). PS emits effective scalar
+	// values always (sshd default when the directive is absent) and
+	// token lists in file order (empty/absent when no directive line).
+	KexAlgorithms         []string                  `json:"kex_algorithms"`
+	Ciphers               []string                  `json:"ciphers"`
+	MACs                  []string                  `json:"macs"`
+	HostKeyAlgorithms     []string                  `json:"host_key_algorithms"`
+	AuthenticationMethods []string                  `json:"authentication_methods"`
+	ListenAddresses       []string                  `json:"listen_addresses"`
+	AddressFamily         string                    `json:"address_family"`
+	Protocol              string                    `json:"protocol"`
+	LogLevel              string                    `json:"log_level"`
+	SyslogFacility        string                    `json:"syslog_facility"`
+	MaxAuthTries          int64                     `json:"max_auth_tries"`
+	MaxSessions           int64                     `json:"max_sessions"`
+	MaxStartups           string                    `json:"max_startups"`
+	LoginGraceTime        int64                     `json:"login_grace_time"`
+	ClientAliveInterval   int64                     `json:"client_alive_interval"`
+	ClientAliveCountMax   int64                     `json:"client_alive_count_max"`
+	Subsystems            []sshServerSubsystemJSON  `json:"subsystems"`
+	ExtraConfigLines      []string                  `json:"extra_config_lines"`
+	MatchBlocks           []sshServerMatchBlockJSON `json:"match_blocks"`
+	AllMatchBlocks        []sshServerMatchBlockJSON `json:"all_match_blocks"`
+	GlobalDirectives      map[string]string         `json:"global_directives"`
+	EffectiveConfig       string                    `json:"effective_config"`
+	HostKeys              []sshServerHostKeyJSON    `json:"host_keys"`
+	HostPublicKeys        []string                  `json:"host_public_keys"`
+	AuthorizedKeysPaths   map[string]string         `json:"authorized_keys_paths"`
 }
 
 // runScript executes a PS script and parses the JSON envelope through the
@@ -155,6 +218,14 @@ func parseSSHServerYesNo(s string) bool {
 // sshServerCanonical builds the canonical effective-directives string whose
 // SHA256 is the config_hash. The PowerShell header builds the identical
 // string for restart gating, so keep the two formats in sync.
+//
+// TODO(phase3/provider-coder, issue #520): replace with canonical_hash_v2
+// (\x1f field separator, \x1e list separator, \x1d key/value separator;
+// covers gap-4 directives, HostKey lines, subsystems, extra lines and
+// managed Match blocks) in Go and PowerShell together, and update the
+// pinned v1 hash tests. Retained as delivered v1 in this scaffolding
+// pass so delivered behavior/tests stay green and restart gating keeps
+// comparing like-with-like inside one apply.
 func sshServerCanonical(port int64, pw, pub, permit, strict bool) string {
 	return "Port=" + strconv.FormatInt(port, 10) +
 		";PasswordAuthentication=" + sshServerYesNo(pw) +
@@ -172,6 +243,15 @@ func sshServerConfigHash(port int64, pw, pub, permit, strict bool) string {
 
 // stateFromData converts parsed script output into an SSHServerState,
 // recomputing ConfigHash in Go so it is stable across calls.
+//
+// Enhanced fields: string scalars default-fill from the sshd built-in
+// when the PS payload omits them (empty string). Int scalars pass
+// through as emitted (Phase 3 PS always emits effective values; 0 is a
+// legitimate effective value for several of them, e.g.
+// ClientAliveInterval and an explicit LoginGraceTime of 0, so Go must
+// not invent defaults on 0). Lists/maps normalize nil -> empty so the
+// provider projection sees a stable "absent" shape and applies its
+// null-vs-[] hint rules on top.
 func stateFromData(d *sshServerData) *SSHServerState {
 	fps := d.HostKeyFingerprints
 	if fps == nil {
@@ -194,8 +274,89 @@ func stateFromData(d *sshServerData) *SSHServerState {
 		AuthorizedKeys:         keys,
 		HostKeyFingerprints:    fps,
 	}
+	st.KexAlgorithms = sshServerStringListOrEmpty(d.KexAlgorithms)
+	st.Ciphers = sshServerStringListOrEmpty(d.Ciphers)
+	st.MACs = sshServerStringListOrEmpty(d.MACs)
+	st.HostKeyAlgorithms = sshServerStringListOrEmpty(d.HostKeyAlgorithms)
+	st.AuthenticationMethods = sshServerStringListOrEmpty(d.AuthenticationMethods)
+	st.ListenAddresses = sshServerStringListOrEmpty(d.ListenAddresses)
+	st.AddressFamily = sshServerStringOrDefault(d.AddressFamily, SSHServerDefaultAddressFamily)
+	st.Protocol = sshServerStringOrDefault(d.Protocol, SSHServerDefaultProtocol)
+	st.LogLevel = sshServerStringOrDefault(d.LogLevel, SSHServerDefaultLogLevel)
+	st.SyslogFacility = sshServerStringOrDefault(d.SyslogFacility, SSHServerDefaultSyslogFacility)
+	st.MaxAuthTries = d.MaxAuthTries
+	st.MaxSessions = d.MaxSessions
+	st.MaxStartups = sshServerStringOrDefault(d.MaxStartups, SSHServerDefaultMaxStartups)
+	st.LoginGraceTime = d.LoginGraceTime
+	st.ClientAliveInterval = d.ClientAliveInterval
+	st.ClientAliveCountMax = d.ClientAliveCountMax
+	for _, s := range d.Subsystems {
+		st.Subsystems = append(st.Subsystems, SSHServerSubsystem{Name: s.Name, Command: s.Command})
+	}
+	if st.Subsystems == nil {
+		st.Subsystems = []SSHServerSubsystem{}
+	}
+	st.ExtraConfigLines = sshServerStringListOrEmpty(d.ExtraConfigLines)
+	st.MatchBlocks = sshServerMatchBlocksFromJSON(d.MatchBlocks)
+	st.AllMatchBlocks = sshServerMatchBlocksFromJSON(d.AllMatchBlocks)
+	if d.GlobalDirectives == nil {
+		st.GlobalDirectives = map[string]string{}
+	} else {
+		st.GlobalDirectives = d.GlobalDirectives
+	}
+	st.EffectiveConfig = d.EffectiveConfig
+	for _, k := range d.HostKeys {
+		st.HostKeys = append(st.HostKeys, SSHServerHostKey{
+			Type:        k.Type,
+			Bits:        k.Bits,
+			Path:        k.Path,
+			Fingerprint: k.Fingerprint,
+			PublicKey:   k.PublicKey,
+		})
+	}
+	if st.HostKeys == nil {
+		st.HostKeys = []SSHServerHostKey{}
+	}
+	st.HostPublicKeys = sshServerStringListOrEmpty(d.HostPublicKeys)
+	if d.AuthorizedKeysPaths == nil {
+		st.AuthorizedKeysPaths = map[string]string{}
+	} else {
+		st.AuthorizedKeysPaths = d.AuthorizedKeysPaths
+	}
 	st.ConfigHash = sshServerConfigHash(st.Port, st.PasswordAuthentication, st.PubkeyAuthentication, st.PermitEmptyPasswords, st.StrictModes)
 	return st
+}
+
+// sshServerStringListOrEmpty normalizes a nil list to a non-nil empty
+// slice (the observed-absent shape; providers apply hint rules above it).
+func sshServerStringListOrEmpty(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+// sshServerStringOrDefault returns def when v is empty (directive absent
+// in the PS payload), else v.
+func sshServerStringOrDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+// sshServerMatchBlocksFromJSON converts PS Match-block entries, ensuring
+// each directives map is non-nil.
+func sshServerMatchBlocksFromJSON(in []sshServerMatchBlockJSON) []SSHServerMatchBlock {
+	out := []SSHServerMatchBlock{}
+	for _, b := range in {
+		dir := b.Directives
+		if dir == nil {
+			dir = map[string]string{}
+		}
+		out = append(out, SSHServerMatchBlock{Criteria: b.Criteria, Directives: dir})
+	}
+	return out
 }
 
 // sshServerMarkerLineRe matches a content line shaped like the provider's
@@ -231,6 +392,338 @@ func validateSSHServerInput(input SSHServerInput) error {
 		}
 		if err := validateSSHServerKeyContent(u, content); err != nil {
 			return err
+		}
+	}
+	if err := validateSSHServerEnhancedInput(input); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Enhanced-spec pre-flight patterns (issue #520). sshd -t remains the
+// final arbiter for values; these reject shapes that can never validate
+// or that would corrupt the marker/parse invariants, before any remote
+// call.
+var (
+	sshServerAlgoTokenRe       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-+@]*$`)
+	sshServerAuthMethodRe      = regexp.MustCompile(`^[a-z][a-z0-9\-]*(,[a-z][a-z0-9\-]*)*$`)
+	sshServerListenTokenRe     = regexp.MustCompile(`^\[?[A-Za-z0-9.:_\-]+\]?(:[0-9]+)?$`)
+	sshServerMaxStartupsRe     = regexp.MustCompile(`^[0-9]+(:[0-9]+(:[0-9]+)?)?$`)
+	sshServerSubsystemNameRe   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	sshServerHostKeyPathRe     = regexp.MustCompile(`^[A-Za-z]:\\[^\s*?"<>|]+[^\\\s*?"<>|]$`)
+	sshServerExtraMatchLineRe  = regexp.MustCompile(`(?i)^\s*Match\b`)
+	sshServerExtraMarkerLineRe = regexp.MustCompile(`(?i)^\s*#\s+(BEGIN|END)\s+terraform\s+windows_ssh_server\b`)
+)
+
+// sshServerHostKeyTypeAlgorithms maps a declared host-key type to the
+// HostKeyAlgorithms tokens that satisfy it (cross-check table).
+var sshServerHostKeyTypeAlgorithms = map[string][]string{
+	SSHServerHostKeyTypeRSA:     {"ssh-rsa", "rsa-sha2-256", "rsa-sha2-512"},
+	SSHServerHostKeyTypeECDSA:   {"ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"},
+	SSHServerHostKeyTypeED25519: {"ssh-ed25519"},
+}
+
+// sshServerInvalidConfig builds an invalid_config SSHServerError.
+func sshServerInvalidConfig(format string, args ...any) error {
+	return NewSSHServerError(SSHServerErrorInvalidConfig, fmt.Sprintf(format, args...), nil, nil)
+}
+
+// sshServerPrintableLine reports whether s is a single printable-ASCII
+// line (0x20-0x7e, tab when allowTab). CR/LF fail.
+func sshServerPrintableLine(s string, allowTab bool) bool {
+	for _, r := range s {
+		if r == '\t' && allowTab {
+			continue
+		}
+		if r < 0x20 || r > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// validateSSHServerEnhancedInput applies the issue-#520 pre-flight rules
+// for the gap-2/3/4 input surface. Nil slices/pointers (untouched) skip
+// validation; authoritative values must be well-formed.
+func validateSSHServerEnhancedInput(input SSHServerInput) error {
+	// Scalar enums.
+	if input.AddressFamily != nil {
+		switch *input.AddressFamily {
+		case SSHServerAddressFamilyAny, SSHServerAddressFamilyInet, SSHServerAddressFamilyInet6:
+		default:
+			return sshServerInvalidConfig("address_family must be any, inet or inet6, got %q", *input.AddressFamily)
+		}
+	}
+	if input.Protocol != nil && *input.Protocol != SSHServerProtocol2 {
+		return sshServerInvalidConfig("protocol must be \"2\" (the only Win32-OpenSSH protocol), got %q", *input.Protocol)
+	}
+	if input.LogLevel != nil {
+		switch *input.LogLevel {
+		case SSHServerLogLevelQuiet, SSHServerLogLevelFatal, SSHServerLogLevelError,
+			SSHServerLogLevelInfo, SSHServerLogLevelVerbose, SSHServerLogLevelDebug,
+			SSHServerLogLevelDebug1, SSHServerLogLevelDebug2, SSHServerLogLevelDebug3:
+		default:
+			return sshServerInvalidConfig("log_level must be one of QUIET|FATAL|ERROR|INFO|VERBOSE|DEBUG|DEBUG1|DEBUG2|DEBUG3, got %q", *input.LogLevel)
+		}
+	}
+	if input.SyslogFacility != nil {
+		switch *input.SyslogFacility {
+		case SSHServerSyslogFacilityAuth, SSHServerSyslogFacilityDaemon, SSHServerSyslogFacilityUser,
+			SSHServerSyslogFacilityLocal0, SSHServerSyslogFacilityLocal1, SSHServerSyslogFacilityLocal2,
+			SSHServerSyslogFacilityLocal3, SSHServerSyslogFacilityLocal4, SSHServerSyslogFacilityLocal5,
+			SSHServerSyslogFacilityLocal6, SSHServerSyslogFacilityLocal7:
+		default:
+			return sshServerInvalidConfig("syslog_facility must be one of AUTH|DAEMON|USER|LOCAL0|LOCAL1|LOCAL2|LOCAL3|LOCAL4|LOCAL5|LOCAL6|LOCAL7, got %q", *input.SyslogFacility)
+		}
+	}
+	// Scalar ranges.
+	if input.MaxAuthTries != nil && (*input.MaxAuthTries < 1 || *input.MaxAuthTries > 1000) {
+		return sshServerInvalidConfig("max_auth_tries must be between 1 and 1000, got %d", *input.MaxAuthTries)
+	}
+	if input.MaxSessions != nil && (*input.MaxSessions < 1 || *input.MaxSessions > 1000) {
+		return sshServerInvalidConfig("max_sessions must be between 1 and 1000, got %d", *input.MaxSessions)
+	}
+	if input.MaxStartups != nil && !sshServerMaxStartupsRe.MatchString(*input.MaxStartups) {
+		return sshServerInvalidConfig("max_startups must match \"<start>:<rate>:<full>\" or a single number, got %q", *input.MaxStartups)
+	}
+	if input.LoginGraceTime != nil && (*input.LoginGraceTime < 0 || *input.LoginGraceTime > 86400) {
+		return sshServerInvalidConfig("login_grace_time must be between 0 and 86400, got %d", *input.LoginGraceTime)
+	}
+	if input.ClientAliveInterval != nil && (*input.ClientAliveInterval < 0 || *input.ClientAliveInterval > 86400) {
+		return sshServerInvalidConfig("client_alive_interval must be between 0 and 86400, got %d", *input.ClientAliveInterval)
+	}
+	if input.ClientAliveCountMax != nil && (*input.ClientAliveCountMax < 0 || *input.ClientAliveCountMax > 1000) {
+		return sshServerInvalidConfig("client_alive_count_max must be between 0 and 1000, got %d", *input.ClientAliveCountMax)
+	}
+	// Algorithm token lists.
+	for _, tc := range []struct {
+		name string
+		list []string
+	}{
+		{"kex_algorithms", input.KexAlgorithms},
+		{"ciphers", input.Ciphers},
+		{"macs", input.MACs},
+		{"host_key_algorithms", input.HostKeyAlgorithms},
+	} {
+		if err := validateSSHServerTokenList(tc.name, tc.list, sshServerAlgoTokenRe, true); err != nil {
+			return err
+		}
+	}
+	if err := validateSSHServerTokenList("authentication_methods", input.AuthenticationMethods, sshServerAuthMethodRe, false); err != nil {
+		return err
+	}
+	if err := validateSSHServerTokenList("listen_addresses", input.ListenAddresses, sshServerListenTokenRe, false); err != nil {
+		return err
+	}
+	// Subsystems.
+	if input.Subsystems != nil {
+		seen := map[string]bool{}
+		for i, s := range input.Subsystems {
+			if !sshServerSubsystemNameRe.MatchString(s.Name) {
+				return sshServerInvalidConfig("subsystems[%d].name %q is invalid (must match ^[A-Za-z0-9_][A-Za-z0-9_.-]*$)", i, s.Name)
+			}
+			if seen[s.Name] {
+				return sshServerInvalidConfig("subsystems contains duplicate name %q", s.Name)
+			}
+			seen[s.Name] = true
+			if strings.TrimSpace(s.Command) == "" || !sshServerPrintableLine(s.Command, true) {
+				return sshServerInvalidConfig("subsystems[%d].command must be a non-empty printable-ASCII single line", i)
+			}
+		}
+	}
+	// Extra config lines.
+	if input.ExtraConfigLines != nil {
+		managed := sshServerManagedKeywordSet()
+		for i, ln := range input.ExtraConfigLines {
+			if strings.TrimSpace(ln) == "" {
+				return sshServerInvalidConfig("extra_config_lines[%d] must not be blank", i)
+			}
+			if strings.ContainsAny(ln, "\r\n") || !sshServerPrintableLine(ln, true) {
+				return sshServerInvalidConfig("extra_config_lines[%d] must be a single printable-ASCII line", i)
+			}
+			if sshServerExtraMatchLineRe.MatchString(ln) {
+				return sshServerInvalidConfig("extra_config_lines[%d] must not be a Match line %q (use match_blocks)", i, ln)
+			}
+			if sshServerExtraMarkerLineRe.MatchString(ln) {
+				return sshServerInvalidConfig("extra_config_lines[%d] must not be marker-shaped %q", i, ln)
+			}
+			if kw := sshServerLineKeyword(ln); kw != "" && managed[kw] {
+				return sshServerInvalidConfig("extra_config_lines[%d] starts with managed keyword %q (use the typed attribute instead)", i, ln)
+			}
+		}
+	}
+	// Match blocks.
+	if input.MatchBlocks != nil {
+		seen := map[string]bool{}
+		for i, b := range input.MatchBlocks {
+			if strings.TrimSpace(b.Criteria) == "" || strings.ContainsAny(b.Criteria, "\r\n") || !sshServerPrintableLine(b.Criteria, true) {
+				return sshServerInvalidConfig("match_blocks[%d].criteria must be a non-blank printable-ASCII single line", i)
+			}
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(b.Criteria)), "match") {
+				fields := strings.Fields(b.Criteria)
+				if len(fields) > 0 && strings.EqualFold(fields[0], "Match") {
+					return sshServerInvalidConfig("match_blocks[%d].criteria must not start with \"Match\" (the provider renders the keyword)", i)
+				}
+			}
+			norm := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(b.Criteria))), " ")
+			if seen[norm] {
+				return sshServerInvalidConfig("match_blocks contains duplicate criteria %q (normalized)", b.Criteria)
+			}
+			seen[norm] = true
+			if len(b.Directives) == 0 {
+				return sshServerInvalidConfig("match_blocks[%d].directives must be non-empty (a Match block that sets nothing is invalid)", i)
+			}
+			for k, v := range b.Directives {
+				if _, ok := SSHServerMatchDirectiveNames[k]; !ok {
+					return sshServerInvalidConfig("match_blocks[%d].directives key %q is not an allowed Match directive (see match_directive_names allowlist)", i, k)
+				}
+				if strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n") || !sshServerPrintableLine(v, true) {
+					return sshServerInvalidConfig("match_blocks[%d].directives[%q] must be a non-empty printable-ASCII single line", i, k)
+				}
+			}
+		}
+	}
+	// Host keys.
+	if input.HostKeys != nil {
+		if err := validateSSHServerHostKeys(input); err != nil {
+			return err
+		}
+	}
+	// Rotation token (provider-side; carried for validation/logging).
+	if t := input.HostKeyRegenerateOnChange; t != "" {
+		if len(t) > 128 {
+			return sshServerInvalidConfig("host_key_regenerate_on_change must be at most 128 characters, got %d", len(t))
+		}
+		if !sshServerPrintableLine(t, false) {
+			return sshServerInvalidConfig("host_key_regenerate_on_change must be printable ASCII without control characters")
+		}
+	}
+	return nil
+}
+
+// validateSSHServerTokenList checks each element against re and rejects
+// duplicates (case-insensitively when ciDupes is true). Nil and empty
+// lists pass (untouched / strip semantics decided by the caller).
+func validateSSHServerTokenList(name string, list []string, re *regexp.Regexp, ciDupes bool) error {
+	if list == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, tok := range list {
+		if len(tok) > 64 {
+			return sshServerInvalidConfig("%s element %q exceeds 64 characters", name, tok)
+		}
+		if !re.MatchString(tok) {
+			return sshServerInvalidConfig("%s element %q is invalid", name, tok)
+		}
+		key := tok
+		if ciDupes {
+			key = strings.ToLower(tok)
+		}
+		if seen[key] {
+			return sshServerInvalidConfig("%s contains duplicate element %q", name, tok)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// sshServerManagedKeywordSet returns the lowercase managed sshd keywords
+// (values of SSHServerManagedGlobalDirectives).
+func sshServerManagedKeywordSet() map[string]bool {
+	set := make(map[string]bool, len(SSHServerManagedGlobalDirectives))
+	for _, kw := range SSHServerManagedGlobalDirectives {
+		set[strings.ToLower(kw)] = true
+	}
+	return set
+}
+
+// sshServerLineKeyword extracts the leading directive keyword (lowercase)
+// from a config line, stopping at whitespace or '='. Returns "" for
+// blank/comment lines.
+func sshServerLineKeyword(ln string) string {
+	t := strings.TrimSpace(ln)
+	if t == "" || strings.HasPrefix(t, "#") {
+		return ""
+	}
+	end := len(t)
+	for i, r := range t {
+		if r == ' ' || r == '\t' || r == '=' {
+			end = i
+			break
+		}
+	}
+	return strings.ToLower(t[:end])
+}
+
+// validateSSHServerHostKeys applies the host-key pre-flight rules:
+// type enum, duplicate type/path, bits matrix (ed25519 must be unset),
+// absolute-path shape, plus the HostKeyAlgorithms cross-check.
+func validateSSHServerHostKeys(input SSHServerInput) error {
+	seenTypes := map[string]bool{}
+	seenPaths := map[string]bool{}
+	for i, k := range input.HostKeys {
+		switch k.Type {
+		case SSHServerHostKeyTypeRSA, SSHServerHostKeyTypeECDSA, SSHServerHostKeyTypeED25519:
+		default:
+			return sshServerInvalidConfig("host_keys[%d].type must be rsa, ecdsa or ed25519, got %q", i, k.Type)
+		}
+		if seenTypes[k.Type] {
+			return sshServerInvalidConfig("host_keys contains duplicate type %q", k.Type)
+		}
+		seenTypes[k.Type] = true
+		if k.Bits != nil {
+			switch k.Type {
+			case SSHServerHostKeyTypeED25519:
+				return sshServerInvalidConfig("host_keys[%d].bits must be unset for ed25519 (key size is fixed)", i)
+			case SSHServerHostKeyTypeRSA:
+				if *k.Bits < 2048 || *k.Bits > 16384 {
+					return sshServerInvalidConfig("host_keys[%d].bits for rsa must be between 2048 and 16384, got %d", i, *k.Bits)
+				}
+			case SSHServerHostKeyTypeECDSA:
+				switch *k.Bits {
+				case 256, 384, 521:
+				default:
+					return sshServerInvalidConfig("host_keys[%d].bits for ecdsa must be 256, 384 or 521, got %d", i, *k.Bits)
+				}
+			}
+		}
+		if k.Path != "" {
+			if !sshServerHostKeyPathRe.MatchString(k.Path) {
+				return sshServerInvalidConfig("host_keys[%d].path %q must be an absolute Windows path (e.g. C:\\ProgramData\\ssh\\ssh_host_rsa_key)", i, k.Path)
+			}
+			if strings.HasSuffix(strings.ToLower(k.Path), ".pub") {
+				return sshServerInvalidConfig("host_keys[%d].path %q must be the private-key path (must not end in .pub)", i, k.Path)
+			}
+			for _, seg := range strings.Split(k.Path, `\`) {
+				if seg == ".." {
+					return sshServerInvalidConfig("host_keys[%d].path %q must not contain a \"..\" segment", i, k.Path)
+				}
+			}
+			key := strings.ToLower(k.Path)
+			if seenPaths[key] {
+				return sshServerInvalidConfig("host_keys contains duplicate path %q", k.Path)
+			}
+			seenPaths[key] = true
+		}
+	}
+	// host_key_algorithms x host_keys cross-check.
+	if len(input.HostKeyAlgorithms) > 0 && len(input.HostKeys) > 0 {
+		offered := map[string]bool{}
+		for _, a := range input.HostKeyAlgorithms {
+			offered[strings.ToLower(a)] = true
+		}
+		for _, k := range input.HostKeys {
+			ok := false
+			for _, want := range sshServerHostKeyTypeAlgorithms[k.Type] {
+				if offered[want] {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return sshServerInvalidConfig("host_key_algorithms does not include any algorithm for declared host key type %q (required: %s)", k.Type, strings.Join(sshServerHostKeyTypeAlgorithms[k.Type], ", "))
+			}
 		}
 	}
 	return nil
@@ -1216,6 +1709,16 @@ const psSSHServerDeleteBody = `
 // buildApplyScript renders the apply script for the given input. Nil pointer
 // fields become $null (leave host value untouched); a nil AuthorizedKeys map
 // becomes $null (untouched) while a non-nil map (even empty) is applied.
+//
+// TODO(phase3/provider-coder, issue #520): render the enhanced
+// SSHServerInput surface (gap-4 directives incl. nil-vs-empty presence,
+// host_keys ensure/rotate with temp+strict-ACL+backup/swap, managed
+// Match marker blocks, extra_config marker block, subsystems,
+// host-key-related restart gating and canonical_hash_v2) per
+// config_file_layout. This scaffolding pass extends validation +
+// envelope parsing only; the delivered PS apply/delete bodies are
+// preserved byte-identical and new input fields are validated in Go
+// but not yet rendered remotely.
 func buildApplyScript(input SSHServerInput) string {
 	port := "$null"
 	if input.Port != nil {
