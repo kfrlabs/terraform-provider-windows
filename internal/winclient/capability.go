@@ -619,8 +619,9 @@ function Invoke-CapabilityRemove([string]$Name) {
     # earlier destroy attempt) initiated the uninstall and CBS has not
     # settled yet. Accept idempotently instead of racing CBS with a
     # second Remove or failing the destroy retryably forever —
-    # windows_feature Uninstall and windows_language_pack Delete both
-    # treat a pending removal as a successful uninstall. Report
+    # windows_language_pack Delete likewise treats a capability that
+    # is no longer Installed (including one whose removal is already
+    # in flight) as a successful no-op removal. Report
     # restart_pending=$true so the provider emits its reboot-required
     # warning even though the resource leaves state; removed=$false
     # because this call did not initiate the removal. Create/Update

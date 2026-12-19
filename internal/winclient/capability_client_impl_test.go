@@ -1042,10 +1042,13 @@ func TestCapabilityDelete_PostRemoveUninstallPendingAccepted(t *testing.T) {
 	if st == nil || !st.RestartPending {
 		t.Errorf("post-remove UninstallPending: RestartPending must be forced for the provider warning side-channel: %+v", st)
 	}
-	if !strings.Contains(captured, "Removal initiated") {
+	if !strings.Contains(captured, "$postState -eq 'UninstallPending'") {
 		t.Error("delete script must accept the post-remove UninstallPending state host-side")
 	}
-	if !strings.Contains(captured, "'InstallPending'") {
+	if !strings.Contains(captured, "$pending = $true") {
+		t.Error("delete script must force restart_pending on a post-remove UninstallPending host-side")
+	}
+	if !strings.Contains(captured, "$postState -eq 'InstallPending'") {
 		t.Error("delete script must still refuse a racing InstallPending host-side")
 	}
 }
@@ -1075,8 +1078,11 @@ func TestCapabilityDelete_PrecheckUninstallPendingAccepted(t *testing.T) {
 	if st == nil || !st.RestartPending {
 		t.Errorf("pre-check UninstallPending: RestartPending must be forced for the provider warning side-channel: %+v", st)
 	}
-	if !strings.Contains(captured, "Removal already in flight") {
+	if !strings.Contains(captured, "$state -eq 'UninstallPending'") {
 		t.Error("delete script must accept a pre-check UninstallPending host-side instead of refusing to race CBS")
+	}
+	if !strings.Contains(captured, "restart_pending = $true; online = $true; removed = $false") {
+		t.Error("delete script must emit restart_pending=$true with removed=$false on the pre-check UninstallPending path")
 	}
 }
 
