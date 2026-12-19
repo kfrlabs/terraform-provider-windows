@@ -42,6 +42,15 @@ All notable changes to this project will be documented in this file.
 - `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
 - `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error).
 
+### Fixed
+
+- Release pipeline: SBOMs are no longer listed in `SHA256SUMS`
+  (dedicated `sbom` ID in `.goreleaser.yml` + `checksum.ids: [default]`).
+  The Terraform Registry accepts only zip and manifest entries in the
+  checksummed set and rejected the v0.5.0 assets for their
+  `.sbom.json` lines, so the version never appeared in the registry.
+  A `release-check` step now fails if SBOMs re-enter `SHA256SUMS`.
+
 ## [0.5.0] - 2026-12-12
 
 ### Security
