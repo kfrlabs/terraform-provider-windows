@@ -1540,3 +1540,1099 @@ func TestWindowsSSHServerResource_TimeoutsDefaultAndCustom(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Enhanced surface (issue #520 gaps 1-5) — Phase 4 coverage
+// ---------------------------------------------------------------------------
+
+// sshServerEnhancedObservedState returns a fully-populated enhanced
+// observed state for projection/hint tests.
+func sshServerEnhancedObservedState() *winclient.SSHServerState {
+	st := okSSHServerState()
+	st.KexAlgorithms = []string{"curve25519-sha256"}
+	st.Ciphers = []string{}
+	st.HostKeyAlgorithms = []string{"ssh-ed25519"}
+	st.AuthenticationMethods = []string{"publickey"}
+	st.ListenAddresses = []string{"10.0.0.5"}
+	st.AddressFamily = "inet"
+	st.Protocol = "2"
+	st.LogLevel = "VERBOSE"
+	st.SyslogFacility = "LOCAL3"
+	st.MaxAuthTries = 3
+	st.MaxSessions = 5
+	st.MaxStartups = "5:30:60"
+	st.LoginGraceTime = 30
+	st.ClientAliveInterval = 15
+	st.ClientAliveCountMax = 2
+	st.Subsystems = []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}}
+	st.ExtraConfigLines = []string{"AcceptEnv LANG"}
+	st.MatchBlocks = []winclient.SSHServerMatchBlock{
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+	}
+	st.AllMatchBlocks = []winclient.SSHServerMatchBlock{
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+		{Criteria: "User bob", Directives: map[string]string{"max_sessions": "2"}},
+	}
+	st.HostKeys = []winclient.SSHServerHostKey{
+		{Type: "rsa", Bits: 3072, Path: `C:\ProgramData\ssh\ssh_host_rsa_key`, Fingerprint: "SHA256:rsa", PublicKey: "ssh-rsa AAAArsa"},
+		{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAAed"},
+	}
+	st.AuthorizedKeysPaths = map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+	return st
+}
+
+// sshServerStringListValTF builds a known (possibly empty) types.List of
+// strings for plan/state overrides via ToTerraformValue.
+func sshServerStringListValTF(t *testing.T, vals []string) tftypes.Value {
+	t.Helper()
+	v, d := types.ListValueFrom(context.Background(), types.StringType, vals)
+	if d.HasError() {
+		t.Fatalf("ListValueFrom: %v", d)
+	}
+	raw, err := v.ToTerraformValue(context.Background())
+	if err != nil {
+		t.Fatalf("ToTerraformValue: %v", err)
+	}
+	return raw
+}
+
+func sshServerSubsystemsListVal(t *testing.T, subs []winclient.SSHServerSubsystem) types.List {
+	t.Helper()
+	elem := types.ObjectType{AttrTypes: sshServerSubsystemAttrTypes()}
+	vals := make([]attr.Value, 0, len(subs))
+	for _, s := range subs {
+		obj, d := types.ObjectValue(sshServerSubsystemAttrTypes(), map[string]attr.Value{
+			"name":    types.StringValue(s.Name),
+			"command": types.StringValue(s.Command),
+		})
+		if d.HasError() {
+			t.Fatalf("ObjectValue subsystem: %v", d)
+		}
+		vals = append(vals, obj)
+	}
+	v, d := types.ListValue(elem, vals)
+	if d.HasError() {
+		t.Fatalf("ListValue subsystems: %v", d)
+	}
+	return v
+}
+
+func sshServerMatchBlocksListVal(t *testing.T, blocks []winclient.SSHServerMatchBlock) types.List {
+	t.Helper()
+	elem := types.ObjectType{AttrTypes: sshServerMatchBlockAttrTypes()}
+	vals := make([]attr.Value, 0, len(blocks))
+	for _, b := range blocks {
+		dir := b.Directives
+		if dir == nil {
+			dir = map[string]string{}
+		}
+		dirVal, d := types.MapValueFrom(context.Background(), types.StringType, dir)
+		if d.HasError() {
+			t.Fatalf("MapValueFrom match directives: %v", d)
+		}
+		obj, d := types.ObjectValue(sshServerMatchBlockAttrTypes(), map[string]attr.Value{
+			"criteria":   types.StringValue(b.Criteria),
+			"directives": dirVal,
+		})
+		if d.HasError() {
+			t.Fatalf("ObjectValue match block: %v", d)
+		}
+		vals = append(vals, obj)
+	}
+	v, d := types.ListValue(elem, vals)
+	if d.HasError() {
+		t.Fatalf("ListValue match blocks: %v", d)
+	}
+	return v
+}
+
+func sshServerHostKeyModelListVal(t *testing.T, keys []windowsSSHServerHostKeyModel) types.List {
+	t.Helper()
+	elem := types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}
+	vals := make([]attr.Value, 0, len(keys))
+	for _, k := range keys {
+		obj, d := types.ObjectValue(sshServerHostKeyAttrTypes(), map[string]attr.Value{
+			"type":        k.Type,
+			"bits":        k.Bits,
+			"path":        k.Path,
+			"fingerprint": k.Fingerprint,
+			"public_key":  k.PublicKey,
+		})
+		if d.HasError() {
+			t.Fatalf("ObjectValue host key: %v", d)
+		}
+		vals = append(vals, obj)
+	}
+	v, d := types.ListValue(elem, vals)
+	if d.HasError() {
+		t.Fatalf("ListValue host keys: %v", d)
+	}
+	return v
+}
+
+// TestWindowsSSHServerResource_SchemaEnhancedSurface pins the enhanced
+// schema shape: every new attribute present with the specced
+// Optional/Computed, nested shapes, validators present, computed-only
+// authorized_keys_paths, delegation + lockout documentation, and the
+// F12 invariants (config_hash no plan modifiers, id UseStateForUnknown).
+func TestWindowsSSHServerResource_SchemaEnhancedSurface(t *testing.T) {
+	s := sshServerTestSchema(context.Background())
+
+	optionalComputed := []string{
+		"kex_algorithms", "ciphers", "macs", "host_key_algorithms",
+		"authentication_methods", "listen_addresses", "address_family",
+		"protocol", "log_level", "syslog_facility", "max_auth_tries",
+		"max_sessions", "max_startups", "login_grace_time",
+		"client_alive_interval", "client_alive_count_max", "subsystems",
+		"extra_config_lines", "match_blocks", "host_keys",
+		"host_key_regenerate_on_change",
+	}
+	for _, name := range optionalComputed {
+		if _, ok := s.Attributes[name]; !ok {
+			t.Errorf("schema missing enhanced attribute %q", name)
+		}
+	}
+	pathsAttr, ok := s.Attributes["authorized_keys_paths"].(schema.MapAttribute)
+	if !ok {
+		t.Fatalf("authorized_keys_paths: got %T, want MapAttribute", s.Attributes["authorized_keys_paths"])
+	}
+	if !pathsAttr.Computed || pathsAttr.Optional || pathsAttr.Required {
+		t.Error("authorized_keys_paths must be computed only")
+	}
+
+	// String-scalar validators.
+	for _, name := range []string{"address_family", "protocol", "log_level", "syslog_facility", "max_startups", "host_key_regenerate_on_change"} {
+		a, ok := s.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want StringAttribute", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.Validators) == 0 {
+			t.Errorf("%s must carry validators", name)
+		}
+	}
+	// Int-scalar validators.
+	for _, name := range []string{"max_auth_tries", "max_sessions", "login_grace_time", "client_alive_interval", "client_alive_count_max"} {
+		a, ok := s.Attributes[name].(schema.Int64Attribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want Int64Attribute", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed || len(a.Validators) == 0 {
+			t.Errorf("%s must be Optional+Computed with a range validator", name)
+		}
+	}
+	// String-list validators.
+	for _, name := range []string{"kex_algorithms", "ciphers", "macs", "host_key_algorithms", "authentication_methods", "listen_addresses", "extra_config_lines"} {
+		a, ok := s.Attributes[name].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want ListAttribute", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed || len(a.Validators) == 0 {
+			t.Errorf("%s must be Optional+Computed with list validators", name)
+		}
+	}
+
+	// Nested shapes.
+	subs, ok := s.Attributes["subsystems"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("subsystems: got %T, want ListNestedAttribute", s.Attributes["subsystems"])
+	}
+	if na, ok := subs.NestedObject.Attributes["name"].(schema.StringAttribute); !ok || !na.Required {
+		t.Error("subsystems.name must be Required")
+	}
+	if ca, ok := subs.NestedObject.Attributes["command"].(schema.StringAttribute); !ok || !ca.Required {
+		t.Error("subsystems.command must be Required")
+	}
+	match, ok := s.Attributes["match_blocks"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("match_blocks: got %T, want ListNestedAttribute", s.Attributes["match_blocks"])
+	}
+	if ca, ok := match.NestedObject.Attributes["criteria"].(schema.StringAttribute); !ok || !ca.Required {
+		t.Error("match_blocks.criteria must be Required")
+	}
+	if da, ok := match.NestedObject.Attributes["directives"].(schema.MapAttribute); !ok || !da.Required {
+		t.Error("match_blocks.directives must be Required Map")
+	}
+	hk, ok := s.Attributes["host_keys"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("host_keys: got %T, want ListNestedAttribute", s.Attributes["host_keys"])
+	}
+	if ta, ok := hk.NestedObject.Attributes["type"].(schema.StringAttribute); !ok || !ta.Required || len(ta.Validators) == 0 {
+		t.Error("host_keys.type must be Required with the rsa|ecdsa|ed25519 validator")
+	}
+	if ba, ok := hk.NestedObject.Attributes["bits"].(schema.Int64Attribute); !ok || !ba.Optional || !ba.Computed || len(ba.Validators) == 0 {
+		t.Error("host_keys.bits must be Optional+Computed with the generic 1..16384 validator (per-type matrix is winclient-side)")
+	}
+	if pa, ok := hk.NestedObject.Attributes["path"].(schema.StringAttribute); !ok || !pa.Optional || !pa.Computed || len(pa.Validators) == 0 {
+		t.Error("host_keys.path must be Optional+Computed with the absolute-path validator")
+	}
+	for _, n := range []string{"fingerprint", "public_key"} {
+		if fa, ok := hk.NestedObject.Attributes[n].(schema.StringAttribute); !ok || !fa.Computed || fa.Optional || fa.Required {
+			t.Errorf("host_keys.%s must be computed only", n)
+		}
+	}
+
+	// Documentation: delegation (gap 1) + lockout hazards (gap 4).
+	for _, frag := range []string{"OpenSSH.Server~~~~0.0.1.0", "windows_capability", "never installs"} {
+		if !strings.Contains(s.MarkdownDescription, frag) {
+			t.Errorf("schema markdown must document delegation (%q missing)", frag)
+		}
+	}
+	for _, name := range []string{"kex_algorithms", "authentication_methods", "listen_addresses"} {
+		a, ok := s.Attributes[name].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want ListAttribute", name, s.Attributes[name])
+		}
+		if !strings.Contains(a.MarkdownDescription, "LOCKOUT HAZARD") {
+			t.Errorf("%s markdown must carry the LOCKOUT HAZARD warning", name)
+		}
+	}
+	if a, ok := s.Attributes["host_key_regenerate_on_change"].(schema.StringAttribute); !ok || !strings.Contains(a.MarkdownDescription, "NOT") {
+		t.Error("rotation token docs must state it is NOT written to sshd_config / NOT host-observed")
+	}
+
+	// F12 invariants preserved on the enhanced schema.
+	hashAttr, ok := s.Attributes["config_hash"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("config_hash: got %T, want StringAttribute", s.Attributes["config_hash"])
+	}
+	if len(hashAttr.PlanModifiers) != 0 {
+		t.Errorf("config_hash must keep no plan modifiers (F12), got %v", hashAttr.PlanModifiers)
+	}
+	idAttr, ok := s.Attributes["id"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("id: got %T, want StringAttribute", s.Attributes["id"])
+	}
+	if len(idAttr.PlanModifiers) != 1 {
+		t.Errorf("id must keep exactly UseStateForUnknown, got %v", idAttr.PlanModifiers)
+	}
+}
+
+// TestWindowsSSHServerResource_EnhancedValidators drives the schema
+// validators for the new surface (enums, ranges, regexes, list
+// uniqueness, token printable/length, nested name/type/bits).
+func TestWindowsSSHServerResource_EnhancedValidators(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+
+	runString := func(t *testing.T, attr string, attrs map[string]schema.Attribute, val types.String) bool {
+		t.Helper()
+		a, ok := attrs[attr].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want StringAttribute", attr, attrs[attr])
+		}
+		resp := &validator.StringResponse{}
+		for _, v := range a.Validators {
+			v.ValidateString(ctx, validator.StringRequest{Path: path.Root(attr), ConfigValue: val}, resp)
+			if resp.Diagnostics.HasError() {
+				break
+			}
+		}
+		return resp.Diagnostics.HasError()
+	}
+	runInt := func(t *testing.T, attr string, attrs map[string]schema.Attribute, val types.Int64) bool {
+		t.Helper()
+		a, ok := attrs[attr].(schema.Int64Attribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want Int64Attribute", attr, attrs[attr])
+		}
+		resp := &validator.Int64Response{}
+		for _, v := range a.Validators {
+			v.ValidateInt64(ctx, validator.Int64Request{Path: path.Root(attr), ConfigValue: val}, resp)
+			if resp.Diagnostics.HasError() {
+				break
+			}
+		}
+		return resp.Diagnostics.HasError()
+	}
+	runList := func(t *testing.T, attr string, val types.List) bool {
+		t.Helper()
+		a, ok := s.Attributes[attr].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s: got %T, want ListAttribute", attr, s.Attributes[attr])
+		}
+		resp := &validator.ListResponse{}
+		for _, v := range a.Validators {
+			v.ValidateList(ctx, validator.ListRequest{Path: path.Root(attr), ConfigValue: val}, resp)
+			if resp.Diagnostics.HasError() {
+				break
+			}
+		}
+		return resp.Diagnostics.HasError()
+	}
+	strList := func(t *testing.T, vals []string) types.List {
+		t.Helper()
+		v, d := types.ListValueFrom(ctx, types.StringType, vals)
+		if d.HasError() {
+			t.Fatalf("ListValueFrom: %v", d)
+		}
+		return v
+	}
+
+	for _, tc := range []struct {
+		attr    string
+		val     string
+		wantErr bool
+	}{
+		{"address_family", "any", false}, {"address_family", "inet6", false},
+		{"address_family", "ANY", true}, {"address_family", "inet4", true},
+		{"protocol", "2", false}, {"protocol", "1", true}, {"protocol", "", true},
+		{"log_level", "INFO", false}, {"log_level", "DEBUG3", false},
+		{"log_level", "info", true}, {"log_level", "TRACE", true},
+		{"syslog_facility", "AUTH", false}, {"syslog_facility", "LOCAL7", false},
+		{"syslog_facility", "LOCAL8", true}, {"syslog_facility", "auth", true},
+		{"max_startups", "10", false}, {"max_startups", "10:30", false}, {"max_startups", "10:30:100", false},
+		{"max_startups", "10:30:100:5", true}, {"max_startups", "10:", true}, {"max_startups", "a:b", true},
+		{"host_key_regenerate_on_change", "v1-rotate", false},
+		{"host_key_regenerate_on_change", "", true},
+		{"host_key_regenerate_on_change", strings.Repeat("v", 129), true},
+		{"host_key_regenerate_on_change", "a\tb", true},
+	} {
+		if got := runString(t, tc.attr, s.Attributes, types.StringValue(tc.val)); got != tc.wantErr {
+			t.Errorf("%s=%q: wantErr=%v, got %v", tc.attr, tc.val, tc.wantErr, got)
+		}
+	}
+	// Null/unknown string config values never error.
+	if runString(t, "log_level", s.Attributes, types.StringNull()) || runString(t, "log_level", s.Attributes, types.StringUnknown()) {
+		t.Error("null/unknown log_level must not error")
+	}
+
+	for _, tc := range []struct {
+		attr    string
+		val     int64
+		wantErr bool
+	}{
+		{"max_auth_tries", 1, false}, {"max_auth_tries", 1000, false}, {"max_auth_tries", 0, true}, {"max_auth_tries", 1001, true},
+		{"max_sessions", 10, false}, {"max_sessions", 0, true},
+		{"login_grace_time", 0, false}, {"login_grace_time", 86400, false}, {"login_grace_time", -1, true}, {"login_grace_time", 86401, true},
+		{"client_alive_interval", 0, false}, {"client_alive_interval", 86401, true},
+		{"client_alive_count_max", 1000, false}, {"client_alive_count_max", 1001, true}, {"client_alive_count_max", -1, true},
+	} {
+		if got := runInt(t, tc.attr, s.Attributes, types.Int64Value(tc.val)); got != tc.wantErr {
+			t.Errorf("%s=%d: wantErr=%v, got %v", tc.attr, tc.val, tc.wantErr, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		attr    string
+		vals    []string
+		wantErr bool
+	}{
+		{"kex_algorithms", []string{"curve25519-sha256"}, false},
+		{"kex_algorithms", []string{"bad token"}, true},
+		{"kex_algorithms", []string{strings.Repeat("a", 65)}, true},
+		{"kex_algorithms", []string{"a1", "a1"}, true},
+		{"ciphers", []string{"aes256-gcm@openssh.com"}, false},
+		{"ciphers", []string{"bad!token"}, true},
+		{"macs", []string{"hmac-sha2-256"}, false},
+		{"macs", []string{"a", "a"}, true},
+		{"host_key_algorithms", []string{"ssh-ed25519"}, false},
+		{"host_key_algorithms", []string{"ssh ed25519"}, true},
+		{"authentication_methods", []string{"publickey"}, false},
+		{"authentication_methods", []string{"publickey,password"}, false},
+		{"authentication_methods", []string{"Publickey"}, true},
+		{"authentication_methods", []string{"publickey", "publickey"}, true},
+		{"listen_addresses", []string{"10.0.0.1:2222"}, false},
+		{"listen_addresses", []string{"[::1]:22"}, false},
+		{"listen_addresses", []string{"bad host"}, true},
+		{"listen_addresses", []string{"h", "h"}, true},
+		{"extra_config_lines", []string{"AcceptEnv LANG"}, false},
+		{"extra_config_lines", []string{""}, true},
+	} {
+		if got := runList(t, tc.attr, strList(t, tc.vals)); got != tc.wantErr {
+			t.Errorf("%s=%q: wantErr=%v, got %v", tc.attr, tc.vals, tc.wantErr, got)
+		}
+	}
+	if runList(t, "kex_algorithms", types.ListNull(types.StringType)) {
+		t.Error("null kex list must not error")
+	}
+	if runList(t, "kex_algorithms", types.ListUnknown(types.StringType)) {
+		t.Error("unknown kex list must not error")
+	}
+
+	// Nested-object validators.
+	subsObj, ok := s.Attributes["subsystems"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("subsystems: got %T, want ListNestedAttribute", s.Attributes["subsystems"])
+	}
+	subsAttrs := subsObj.NestedObject.Attributes
+	if runString(t, "name", subsAttrs, types.StringValue("-bad")) != true {
+		t.Error("subsystems.name=-bad must error (regex)")
+	}
+	if runString(t, "name", subsAttrs, types.StringValue("sftp-server")) != false {
+		t.Error("subsystems.name=sftp-server must pass")
+	}
+	if runString(t, "command", subsAttrs, types.StringValue("")) != true {
+		t.Error("subsystems.command empty must error (LengthAtLeast 1)")
+	}
+	hkObj, ok := s.Attributes["host_keys"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("host_keys: got %T, want ListNestedAttribute", s.Attributes["host_keys"])
+	}
+	hkAttrs := hkObj.NestedObject.Attributes
+	if runString(t, "type", hkAttrs, types.StringValue("dsa")) != true {
+		t.Error("host_keys.type=dsa must error (OneOf)")
+	}
+	if runString(t, "type", hkAttrs, types.StringValue("ecdsa")) != false {
+		t.Error("host_keys.type=ecdsa must pass")
+	}
+	if runString(t, "path", hkAttrs, types.StringValue("relative\\key")) != true {
+		t.Error("host_keys.path relative must error (absolute-path regex)")
+	}
+	if runInt(t, "bits", hkAttrs, types.Int64Value(0)) != true {
+		t.Error("host_keys.bits=0 must error (generic 1..16384)")
+	}
+	if runInt(t, "bits", hkAttrs, types.Int64Value(16384)) != false {
+		t.Error("host_keys.bits=16384 must pass the generic range (per-type matrix is winclient-side)")
+	}
+	matchObj, ok := s.Attributes["match_blocks"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("match_blocks: got %T, want ListNestedAttribute", s.Attributes["match_blocks"])
+	}
+	matchAttrs := matchObj.NestedObject.Attributes
+	if runString(t, "criteria", matchAttrs, types.StringValue("")) != true {
+		t.Error("match_blocks.criteria empty must error (LengthAtLeast 1)")
+	}
+}
+
+// TestSSHServerInputFromPlan_EnhancedNullUnknown pins untouched
+// semantics: null/unknown enhanced plan values map to nil pointers /
+// nil slices (host untouched) for every new field.
+func TestSSHServerInputFromPlan_EnhancedNullUnknown(t *testing.T) {
+	ctx := context.Background()
+	m := windowsSSHServerModel{
+		Port:                      types.Int64Value(2222),
+		PasswordAuth:              types.BoolValue(true),
+		PubkeyAuth:                types.BoolValue(true),
+		PermitEmptyPasswords:      types.BoolValue(false),
+		StrictModes:               types.BoolValue(true),
+		KexAlgorithms:             types.ListNull(types.StringType),
+		Ciphers:                   types.ListUnknown(types.StringType),
+		MACs:                      types.ListNull(types.StringType),
+		HostKeyAlgorithms:         types.ListUnknown(types.StringType),
+		AuthenticationMethods:     types.ListNull(types.StringType),
+		ListenAddresses:           types.ListUnknown(types.StringType),
+		AddressFamily:             types.StringNull(),
+		Protocol:                  types.StringUnknown(),
+		LogLevel:                  types.StringNull(),
+		SyslogFacility:            types.StringUnknown(),
+		MaxAuthTries:              types.Int64Null(),
+		MaxSessions:               types.Int64Unknown(),
+		MaxStartups:               types.StringNull(),
+		LoginGraceTime:            types.Int64Unknown(),
+		ClientAliveInterval:       types.Int64Null(),
+		ClientAliveCountMax:       types.Int64Unknown(),
+		Subsystems:                types.ListNull(types.ObjectType{AttrTypes: sshServerSubsystemAttrTypes()}),
+		ExtraConfigLines:          types.ListUnknown(types.StringType),
+		MatchBlocks:               types.ListNull(types.ObjectType{AttrTypes: sshServerMatchBlockAttrTypes()}),
+		HostKeys:                  types.ListUnknown(types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}),
+		HostKeyRegenerateOnChange: types.StringNull(),
+		AuthorizedKeys:            types.MapNull(types.StringType),
+	}
+	var diags diag.Diagnostics
+	in := sshServerInputFromPlan(ctx, m, &diags)
+	if diags.HasError() {
+		t.Fatalf("diags: %v", diags)
+	}
+	if in.KexAlgorithms != nil || in.Ciphers != nil || in.MACs != nil || in.HostKeyAlgorithms != nil ||
+		in.AuthenticationMethods != nil || in.ListenAddresses != nil || in.ExtraConfigLines != nil {
+		t.Errorf("null/unknown string lists must stay nil (untouched), got %+v", in)
+	}
+	if in.Subsystems != nil || in.MatchBlocks != nil || in.HostKeys != nil {
+		t.Errorf("null/unknown nested lists must stay nil (untouched), got subs=%v match=%v keys=%v", in.Subsystems, in.MatchBlocks, in.HostKeys)
+	}
+	if in.AddressFamily != nil || in.Protocol != nil || in.LogLevel != nil || in.SyslogFacility != nil ||
+		in.MaxAuthTries != nil || in.MaxSessions != nil || in.MaxStartups != nil ||
+		in.LoginGraceTime != nil || in.ClientAliveInterval != nil || in.ClientAliveCountMax != nil {
+		t.Errorf("null/unknown scalars must stay nil pointers (untouched), got %+v", in)
+	}
+	if in.HostKeyRegenerateOnChange != "" || in.RotateHostKeys {
+		t.Errorf("null token must map to empty string + no rotation, got %q/%v", in.HostKeyRegenerateOnChange, in.RotateHostKeys)
+	}
+}
+
+// TestSSHServerInputFromPlan_EnhancedValuesAndEmpty pins value
+// forwarding (including default-equivalent scalars forwarded as
+// non-nil pointers, the documented scalar-removal path) and the
+// known-empty -> non-nil-empty authoritative mapping for every
+// enhanced collection.
+func TestSSHServerInputFromPlan_EnhancedValuesAndEmpty(t *testing.T) {
+	ctx := context.Background()
+	strList := func(vals []string) types.List {
+		v, d := types.ListValueFrom(ctx, types.StringType, vals)
+		if d.HasError() {
+			t.Fatalf("ListValueFrom: %v", d)
+		}
+		return v
+	}
+	m := windowsSSHServerModel{
+		AddressFamily:         types.StringValue("inet"),
+		Protocol:              types.StringValue("2"),
+		LogLevel:              types.StringValue("INFO"), // default-equivalent: removal path
+		SyslogFacility:        types.StringValue("LOCAL3"),
+		MaxAuthTries:          types.Int64Value(3),
+		MaxSessions:           types.Int64Value(5),
+		MaxStartups:           types.StringValue("5:30:60"),
+		LoginGraceTime:        types.Int64Value(0), // explicit 0 must forward as non-nil
+		ClientAliveInterval:   types.Int64Value(15),
+		ClientAliveCountMax:   types.Int64Value(2),
+		KexAlgorithms:         strList([]string{"curve25519-sha256"}),
+		Ciphers:               strList([]string{"aes256-gcm@openssh.com"}),
+		MACs:                  strList([]string{"hmac-sha2-256"}),
+		HostKeyAlgorithms:     strList([]string{"ssh-ed25519"}),
+		AuthenticationMethods: strList([]string{"publickey", "publickey,password"}),
+		ListenAddresses:       strList([]string{"10.0.0.5"}),
+		ExtraConfigLines:      strList([]string{"AcceptEnv LANG"}),
+		Subsystems: sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{
+			{Name: "sftp", Command: "sftp-server.exe"},
+			{Name: "aux", Command: "aux.exe"},
+		}),
+		MatchBlocks: sshServerMatchBlocksListVal(t, []winclient.SSHServerMatchBlock{
+			{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE", "max_auth_tries": "3"}},
+		}),
+		HostKeys: sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ssh\rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+			{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		}),
+		HostKeyRegenerateOnChange: types.StringValue("v2"),
+	}
+	var diags diag.Diagnostics
+	in := sshServerInputFromPlan(ctx, m, &diags)
+	if diags.HasError() {
+		t.Fatalf("diags: %v", diags)
+	}
+	if in.AddressFamily == nil || *in.AddressFamily != "inet" || in.Protocol == nil || *in.Protocol != "2" ||
+		in.LogLevel == nil || *in.LogLevel != "INFO" || in.SyslogFacility == nil || *in.SyslogFacility != "LOCAL3" ||
+		in.MaxStartups == nil || *in.MaxStartups != "5:30:60" {
+		t.Errorf("string scalars not forwarded (INFO must stay non-nil = default-equivalent removal): %+v", in)
+	}
+	if in.MaxAuthTries == nil || *in.MaxAuthTries != 3 || in.MaxSessions == nil || *in.MaxSessions != 5 ||
+		in.LoginGraceTime == nil || *in.LoginGraceTime != 0 || in.ClientAliveInterval == nil || *in.ClientAliveInterval != 15 ||
+		in.ClientAliveCountMax == nil || *in.ClientAliveCountMax != 2 {
+		t.Errorf("int scalars not forwarded (explicit 0 must stay non-nil): %+v", in)
+	}
+	if !reflect.DeepEqual(in.KexAlgorithms, []string{"curve25519-sha256"}) ||
+		!reflect.DeepEqual(in.AuthenticationMethods, []string{"publickey", "publickey,password"}) ||
+		!reflect.DeepEqual(in.ListenAddresses, []string{"10.0.0.5"}) ||
+		!reflect.DeepEqual(in.ExtraConfigLines, []string{"AcceptEnv LANG"}) {
+		t.Errorf("string lists not forwarded: %+v", in)
+	}
+	if len(in.Subsystems) != 2 || in.Subsystems[0].Name != "sftp" || in.Subsystems[1].Command != "aux.exe" {
+		t.Errorf("subsystems not forwarded: %+v", in.Subsystems)
+	}
+	if len(in.MatchBlocks) != 1 || in.MatchBlocks[0].Criteria != "Group administrators" ||
+		in.MatchBlocks[0].Directives["log_level"] != "VERBOSE" {
+		t.Errorf("match_blocks not forwarded: %+v", in.MatchBlocks)
+	}
+	if len(in.HostKeys) != 2 || in.HostKeys[0].Type != "rsa" || in.HostKeys[0].Bits == nil || *in.HostKeys[0].Bits != 3072 ||
+		in.HostKeys[0].Path != `C:\ssh\rsa_key` || in.HostKeys[1].Type != "ed25519" ||
+		in.HostKeys[1].Bits != nil || in.HostKeys[1].Path != "" {
+		t.Errorf("host_keys not forwarded (ed25519 bits/path must stay unset): %+v", in.HostKeys)
+	}
+	if in.HostKeyRegenerateOnChange != "v2" {
+		t.Errorf("rotation token = %q, want v2 (carried for validation; flag derived separately)", in.HostKeyRegenerateOnChange)
+	}
+
+	// Known-empty -> non-nil empty (authoritative strip) for every
+	// enhanced collection, distinct from the nil (untouched) cases above.
+	empty := windowsSSHServerModel{
+		KexAlgorithms:         strList([]string{}),
+		AuthenticationMethods: strList([]string{}),
+		ListenAddresses:       strList([]string{}),
+		ExtraConfigLines:      strList([]string{}),
+		Subsystems:            sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{}),
+		MatchBlocks:           sshServerMatchBlocksListVal(t, []winclient.SSHServerMatchBlock{}),
+		HostKeys:              sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{}),
+	}
+	diags = diag.Diagnostics{}
+	in = sshServerInputFromPlan(ctx, empty, &diags)
+	if diags.HasError() {
+		t.Fatalf("empty diags: %v", diags)
+	}
+	for name, isNil := range map[string]bool{
+		"KexAlgorithms": in.KexAlgorithms == nil, "AuthenticationMethods": in.AuthenticationMethods == nil,
+		"ListenAddresses": in.ListenAddresses == nil, "ExtraConfigLines": in.ExtraConfigLines == nil,
+		"Subsystems": in.Subsystems == nil, "MatchBlocks": in.MatchBlocks == nil, "HostKeys": in.HostKeys == nil,
+	} {
+		if isNil {
+			t.Errorf("known-empty %s must map to a non-nil empty slice (strip semantics)", name)
+		}
+	}
+}
+
+// TestSSHServerShouldRotateHostKeys_Table pins the rotation-flag
+// derivation: Create rotates on any non-null token; Update rotates iff
+// the planned token is non-null and differs from prior state (prior
+// null/unknown counts as a change); token removal never rotates.
+func TestSSHServerShouldRotateHostKeys_Table(t *testing.T) {
+	nul := types.StringNull()
+	unk := types.StringUnknown()
+	v1 := types.StringValue("v1")
+	v2 := types.StringValue("v2")
+	for _, tc := range []struct {
+		name        string
+		plan, prior types.String
+		create      bool
+		want        bool
+	}{
+		{"create token", v1, nul, true, true},
+		{"create no token null", nul, nul, true, false},
+		{"create no token unknown", unk, nul, true, false},
+		{"update same token", v1, v1, false, false},
+		{"update changed token", v2, v1, false, true},
+		{"update prior null", v1, nul, false, true},
+		{"update prior unknown", v1, unk, false, true},
+		{"update token removal null", nul, v1, false, false},
+		{"update token removal unknown", unk, v1, false, false},
+		{"update both null", nul, nul, false, false},
+	} {
+		if got := sshServerShouldRotateHostKeys(tc.plan, tc.prior, tc.create); got != tc.want {
+			t.Errorf("%s: rotate=%v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestSSHServerModelFromStateHints_Enhanced pins the generalized hint
+// projection: non-empty observed always wins; empty observed projects
+// [] only under a known-empty hint (else null); host_keys is the one
+// exception ([] hint overrides discovered keys); scalars come from the
+// host; the rotation token comes from the hint only; the resource
+// Match view is managed-only; authorized_keys_paths is always known.
+func TestSSHServerModelFromStateHints_Enhanced(t *testing.T) {
+	ctx := context.Background()
+	st := sshServerEnhancedObservedState()
+	strList := func(vals []string) types.List {
+		v, d := types.ListValueFrom(ctx, types.StringType, vals)
+		if d.HasError() {
+			t.Fatalf("ListValueFrom: %v", d)
+		}
+		return v
+	}
+
+	t.Run("null hints: observed wins, empty projects null, token null", func(t *testing.T) {
+		var diags diag.Diagnostics
+		m := sshServerModelFromStateHints(ctx, st, windowsSSHServerModel{}, &diags)
+		if diags.HasError() {
+			t.Fatalf("diags: %v", diags)
+		}
+		if m.KexAlgorithms.IsNull() || len(m.KexAlgorithms.Elements()) != 1 {
+			t.Errorf("kex non-empty observed must win, got %v", m.KexAlgorithms)
+		}
+		if !m.Ciphers.IsNull() {
+			t.Errorf("ciphers empty observed + null hint must project null, got %v", m.Ciphers)
+		}
+		if !m.MACs.IsNull() {
+			t.Errorf("macs nil observed + null hint must project null, got %v", m.MACs)
+		}
+		if !m.HostKeyRegenerateOnChange.IsNull() {
+			t.Errorf("zero hint token must project null, got %v", m.HostKeyRegenerateOnChange)
+		}
+		if m.LogLevel.ValueString() != "VERBOSE" || m.AddressFamily.ValueString() != "inet" ||
+			m.MaxAuthTries.ValueInt64() != 3 || m.LoginGraceTime.ValueInt64() != 30 ||
+			m.MaxStartups.ValueString() != "5:30:60" {
+			t.Errorf("scalars must come from observed state: %+v", m)
+		}
+		// Resource Match view = managed only (st.AllMatchBlocks has an extra unmanaged block).
+		var blocks []windowsSSHServerMatchBlockModel
+		diags.Append(m.MatchBlocks.ElementsAs(ctx, &blocks, false)...)
+		if len(blocks) != 1 || blocks[0].Criteria.ValueString() != "Group administrators" {
+			t.Errorf("resource match_blocks must surface MANAGED blocks only, got %+v", blocks)
+		}
+		var subs []windowsSSHServerSubsystemModel
+		diags.Append(m.Subsystems.ElementsAs(ctx, &subs, false)...)
+		if len(subs) != 1 || subs[0].Name.ValueString() != "sftp" {
+			t.Errorf("subsystems must project observed, got %+v", subs)
+		}
+		if m.AuthorizedKeysPaths.IsNull() || len(m.AuthorizedKeysPaths.Elements()) != 1 {
+			t.Errorf("authorized_keys_paths must always be a known map, got %v", m.AuthorizedKeysPaths)
+		}
+		if m.ExtraConfigLines.IsNull() || len(m.ExtraConfigLines.Elements()) != 1 {
+			t.Errorf("extra_config_lines non-empty observed must win, got %v", m.ExtraConfigLines)
+		}
+	})
+
+	t.Run("known-empty hints: empty observed -> [], non-empty observed still wins (except host_keys)", func(t *testing.T) {
+		hint := windowsSSHServerModel{
+			Ciphers:                   strList([]string{}),
+			MACs:                      strList([]string{}),
+			KexAlgorithms:             strList([]string{}),
+			Subsystems:                sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{}),
+			ExtraConfigLines:          strList([]string{}),
+			MatchBlocks:               sshServerMatchBlocksListVal(t, []winclient.SSHServerMatchBlock{}),
+			HostKeyRegenerateOnChange: types.StringValue("v9"),
+			LogLevel:                  types.StringValue("INFO"), // must lose to observed VERBOSE
+		}
+		var diags diag.Diagnostics
+		m := sshServerModelFromStateHints(ctx, st, hint, &diags)
+		if diags.HasError() {
+			t.Fatalf("diags: %v", diags)
+		}
+		if m.Ciphers.IsNull() || len(m.Ciphers.Elements()) != 0 {
+			t.Errorf("ciphers empty observed + empty hint must project [], got %v", m.Ciphers)
+		}
+		if m.MACs.IsNull() || len(m.MACs.Elements()) != 0 {
+			t.Errorf("macs nil observed + empty hint must project [], got %v", m.MACs)
+		}
+		if m.KexAlgorithms.IsNull() || len(m.KexAlgorithms.Elements()) != 1 {
+			t.Errorf("kex non-empty observed must win over empty hint, got %v", m.KexAlgorithms)
+		}
+		if m.Subsystems.IsNull() || len(m.Subsystems.Elements()) != 1 {
+			t.Errorf("subsystems non-empty observed must win over empty hint, got %v", m.Subsystems)
+		}
+		if m.ExtraConfigLines.IsNull() || len(m.ExtraConfigLines.Elements()) != 1 {
+			t.Errorf("extra_config_lines non-empty observed must win over empty hint, got %v", m.ExtraConfigLines)
+		}
+		if m.MatchBlocks.IsNull() || len(m.MatchBlocks.Elements()) != 1 {
+			t.Errorf("match_blocks non-empty observed must win over empty hint, got %v", m.MatchBlocks)
+		}
+		if m.LogLevel.ValueString() != "VERBOSE" {
+			t.Errorf("scalar hint must never override observed state, got %q", m.LogLevel.ValueString())
+		}
+		if m.HostKeyRegenerateOnChange.ValueString() != "v9" {
+			t.Errorf("token must project from the hint (plan/prior), got %q", m.HostKeyRegenerateOnChange.ValueString())
+		}
+	})
+
+	t.Run("host_keys empty hint overrides discovered keys; null/unknown token hints project null", func(t *testing.T) {
+		hint := windowsSSHServerModel{
+			HostKeys:                  sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{}),
+			HostKeyRegenerateOnChange: types.StringUnknown(),
+		}
+		var diags diag.Diagnostics
+		m := sshServerModelFromStateHints(ctx, st, hint, &diags)
+		if diags.HasError() {
+			t.Fatalf("diags: %v", diags)
+		}
+		if m.HostKeys.IsNull() || m.HostKeys.IsUnknown() || len(m.HostKeys.Elements()) != 0 {
+			t.Errorf("host_keys [] hint must override discovered keys (authoritative strip), got %v", m.HostKeys)
+		}
+		if !m.HostKeyRegenerateOnChange.IsNull() {
+			t.Errorf("unknown token hint must project null, got %v", m.HostKeyRegenerateOnChange)
+		}
+		// Null hint + empty observed -> null (not []).
+		stEmpty := sshServerEnhancedObservedState()
+		stEmpty.HostKeys = []winclient.SSHServerHostKey{}
+		diags = diag.Diagnostics{}
+		m2 := sshServerModelFromStateHints(ctx, stEmpty, windowsSSHServerModel{}, &diags)
+		if !m2.HostKeys.IsNull() {
+			t.Errorf("host_keys empty observed + null hint must project null, got %v", m2.HostKeys)
+		}
+	})
+
+	t.Run("host key element projection: bits 0 -> null, empty path -> null, fingerprint/public_key carried", func(t *testing.T) {
+		stk := sshServerEnhancedObservedState()
+		stk.HostKeys = []winclient.SSHServerHostKey{
+			{Type: "ed25519", Bits: 0, Path: "", Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAA"},
+		}
+		var diags diag.Diagnostics
+		m := sshServerModelFromStateHints(ctx, stk, windowsSSHServerModel{}, &diags)
+		if diags.HasError() {
+			t.Fatalf("diags: %v", diags)
+		}
+		var keys []windowsSSHServerHostKeyModel
+		diags.Append(m.HostKeys.ElementsAs(ctx, &keys, false)...)
+		if diags.HasError() || len(keys) != 1 {
+			t.Fatalf("host_keys decode: %v (%+v)", diags, keys)
+		}
+		if keys[0].Type.ValueString() != "ed25519" || !keys[0].Bits.IsNull() || !keys[0].Path.IsNull() ||
+			keys[0].Fingerprint.ValueString() != "SHA256:ed" || keys[0].PublicKey.ValueString() != "ssh-ed25519 AAAA" {
+			t.Errorf("host key element projection mismatch: %+v", keys[0])
+		}
+	})
+}
+
+// TestAddSSHServerDiag_NotFoundDelegationHint pins gap 1 diagnostics:
+// the not_found detail must extend the delivered message with the
+// windows_capability delegation hint on every op.
+func TestAddSSHServerDiag_NotFoundDelegationHint(t *testing.T) {
+	for _, op := range []string{"Create", "Update", "Read", "Delete", "ImportState"} {
+		var diags diag.Diagnostics
+		addSSHServerDiag(&diags, op, winclient.NewSSHServerError(winclient.SSHServerErrorNotFound, "gone", nil, nil))
+		if !diags.HasError() {
+			t.Fatalf("%s: expected error diagnostic", op)
+		}
+		joined := strings.Join(fpDiagSummaries(diags), " ")
+		for _, frag := range []string{"OpenSSH.Server~~~~0.0.1.0", "windows_capability", "never provisions"} {
+			if !strings.Contains(joined, frag) {
+				t.Errorf("%s not_found diagnostic must contain delegation hint %q, got %q", op, frag, joined)
+			}
+		}
+	}
+}
+
+// TestWindowsSSHServerResource_CreateUpdateEnhancedForwarding drives
+// the enhanced plan -> winclient input wiring through Create/Update
+// with the fake client, including rotation-flag derivation and the
+// known-empty (strip) vs null (untouched) distinction end to end.
+func TestWindowsSSHServerResource_CreateUpdateEnhancedForwarding(t *testing.T) {
+	ctx := context.Background()
+	live := sshServerEnhancedObservedState()
+	subsTF, err := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("subsystems TF: %v", err)
+	}
+	hkTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ssh\rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("host_keys TF: %v", err)
+	}
+
+	// Create with token + enhanced values: rotation on, all forwarded.
+	fc := &fakeSSHServerClient{createOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+		"kex_algorithms":                sshServerStringListValTF(t, []string{"curve25519-sha256"}),
+		"log_level":                     tftypes.NewValue(tftypes.String, "VERBOSE"),
+		"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1"),
+		"subsystems":                    subsTF,
+		"host_keys":                     hkTF,
+	})}
+	resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+	r.Create(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.createIn.RotateHostKeys {
+		t.Error("Create with a non-null token must set RotateHostKeys")
+	}
+	if fc.createIn.HostKeyRegenerateOnChange != "v1" {
+		t.Errorf("token = %q, want v1", fc.createIn.HostKeyRegenerateOnChange)
+	}
+	if !reflect.DeepEqual(fc.createIn.KexAlgorithms, []string{"curve25519-sha256"}) ||
+		fc.createIn.LogLevel == nil || *fc.createIn.LogLevel != "VERBOSE" ||
+		len(fc.createIn.Subsystems) != 1 || len(fc.createIn.HostKeys) != 1 ||
+		fc.createIn.HostKeys[0].Bits == nil || *fc.createIn.HostKeys[0].Bits != 3072 {
+		t.Errorf("Create enhanced input not forwarded: %+v", fc.createIn)
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	if m.HostKeyRegenerateOnChange.ValueString() != "v1" {
+		t.Errorf("state token must project from plan, got %q", m.HostKeyRegenerateOnChange.ValueString())
+	}
+
+	// Create without token: no rotation.
+	fc2 := &fakeSSHServerClient{createOut: live}
+	r2 := &windowsSSHServerResource{ssh: fc2}
+	resp2 := &resource.CreateResponse{State: sshServerState(t, nil)}
+	r2.Create(ctx, resource.CreateRequest{Plan: sshServerPlan(t, nil)}, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("Create(no token) diags: %v", fpDiagSummaries(resp2.Diagnostics))
+	}
+	if fc2.createIn.RotateHostKeys {
+		t.Error("Create without a token must not rotate")
+	}
+
+	// Update: token change rotates, known-empty subsystems/extra strip
+	// (non-nil empty), null match_blocks stays untouched (nil).
+	fc3 := &fakeSSHServerClient{updateOut: live}
+	r3 := &windowsSSHServerResource{ssh: fc3}
+	emptySubsTF, err := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("empty subsystems TF: %v", err)
+	}
+	req3 := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v2"),
+			"subsystems":                    emptySubsTF,
+			"extra_config_lines":            sshServerStringListValTF(t, []string{}),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1"),
+		}),
+	}
+	resp3 := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r3.Update(ctx, req3, resp3)
+	if resp3.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp3.Diagnostics))
+	}
+	if !fc3.updateIn.RotateHostKeys {
+		t.Error("Update with changed token (v1 -> v2) must rotate")
+	}
+	if fc3.updateIn.Subsystems == nil || len(fc3.updateIn.Subsystems) != 0 {
+		t.Errorf("known-empty subsystems plan must forward as non-nil empty (strip), got %+v", fc3.updateIn.Subsystems)
+	}
+	if fc3.updateIn.ExtraConfigLines == nil || len(fc3.updateIn.ExtraConfigLines) != 0 {
+		t.Errorf("known-empty extra_config_lines plan must forward as non-nil empty (strip), got %+v", fc3.updateIn.ExtraConfigLines)
+	}
+	if fc3.updateIn.MatchBlocks != nil {
+		t.Errorf("null match_blocks plan must stay nil (untouched), got %+v", fc3.updateIn.MatchBlocks)
+	}
+	if fc3.updateIn.HostKeys != nil {
+		t.Errorf("null host_keys plan must stay nil (legacy behavior), got %+v", fc3.updateIn.HostKeys)
+	}
+
+	// Update with unchanged token: no rotation.
+	fc4 := &fakeSSHServerClient{updateOut: live}
+	r4 := &windowsSSHServerResource{ssh: fc4}
+	req4 := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v2"),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v2"),
+		}),
+	}
+	resp4 := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r4.Update(ctx, req4, resp4)
+	if resp4.Diagnostics.HasError() {
+		t.Fatalf("Update(same token) diags: %v", fpDiagSummaries(resp4.Diagnostics))
+	}
+	if fc4.updateIn.RotateHostKeys {
+		t.Error("Update with unchanged token must not rotate")
+	}
+}
+
+// TestWindowsSSHServerResource_ReadEnhancedHintsPreserved pins Read
+// hint semantics: the token is carried from prior state (never the
+// host), a prior known-empty collection stays [] under empty observed,
+// and non-empty observed collections win over a null prior hint.
+func TestWindowsSSHServerResource_ReadEnhancedHintsPreserved(t *testing.T) {
+	ctx := context.Background()
+	live := sshServerEnhancedObservedState()
+	live.KexAlgorithms = []string{} // empty observed; prior [] hint must keep []
+	fc := &fakeSSHServerClient{readOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	prior := sshServerState(t, map[string]tftypes.Value{
+		"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1"),
+		"kex_algorithms":                sshServerStringListValTF(t, []string{}),
+	})
+	resp := &resource.ReadResponse{State: sshServerState(t, nil)}
+	r.Read(ctx, resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	if m.HostKeyRegenerateOnChange.ValueString() != "v1" {
+		t.Errorf("token must be carried from prior state on Read, got %q", m.HostKeyRegenerateOnChange.ValueString())
+	}
+	if m.KexAlgorithms.IsNull() || len(m.KexAlgorithms.Elements()) != 0 {
+		t.Errorf("prior [] kex hint + empty observed must stay [], got %v", m.KexAlgorithms)
+	}
+	if !m.Ciphers.IsNull() {
+		t.Error("ciphers empty observed + null prior must project null")
+	}
+	if len(m.Subsystems.Elements()) != 1 {
+		t.Errorf("subsystems non-empty observed must win on Read, got %v", m.Subsystems)
+	}
+}
+
+// TestWindowsSSHServerResource_DeleteEnhancedStateClearsOnlyKeys pins
+// provider Delete semantics for enhanced state: the pre-clear Update
+// carries ONLY the cleared authorized_keys (no enhanced fields, no
+// rotation), the winclient Delete (script-pinned defaults-as-removal
+// restore) does the rest, and with no managed keys no Update is sent
+// at all even when enhanced collections are present in state.
+func TestWindowsSSHServerResource_DeleteEnhancedStateClearsOnlyKeys(t *testing.T) {
+	ctx := context.Background()
+	subsTF, err := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("subsystems TF: %v", err)
+	}
+	enhancedState := func(withKeys bool) tfsdk.State {
+		over := map[string]tftypes.Value{
+			"id":                            tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"subsystems":                    subsTF,
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1"),
+			"kex_algorithms":                sshServerStringListValTF(t, []string{"curve25519-sha256"}),
+		}
+		if withKeys {
+			over["authorized_keys"] = sshServerKeysValue(t, map[string]string{"alice": "ssh-ed25519 AAAA alice"})
+		}
+		return sshServerState(t, over)
+	}
+
+	cleared := okSSHServerState()
+	cleared.AuthorizedKeys = map[string]string{}
+	fc := &fakeSSHServerClient{updateOut: cleared}
+	r := &windowsSSHServerResource{ssh: fc}
+	resp := &resource.DeleteResponse{State: sshServerState(t, nil)}
+	r.Delete(ctx, resource.DeleteRequest{State: enhancedState(true)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateCalls != 1 || fc.deleteCalls != 1 {
+		t.Fatalf("want 1 clear-Update + 1 Delete, got %d/%d", fc.updateCalls, fc.deleteCalls)
+	}
+	if len(fc.updateIn.AuthorizedKeys) != 1 || fc.updateIn.AuthorizedKeys["alice"] != "" {
+		t.Errorf("clear map = %+v, want alice->empty only", fc.updateIn.AuthorizedKeys)
+	}
+	if fc.updateIn.KexAlgorithms != nil || fc.updateIn.Subsystems != nil || fc.updateIn.MatchBlocks != nil ||
+		fc.updateIn.HostKeys != nil || fc.updateIn.ExtraConfigLines != nil || fc.updateIn.LogLevel != nil ||
+		fc.updateIn.RotateHostKeys || fc.updateIn.HostKeyRegenerateOnChange != "" {
+		t.Errorf("Delete pre-clear must carry ONLY cleared keys (winclient Delete restores defaults), got %+v", fc.updateIn)
+	}
+
+	fc2 := &fakeSSHServerClient{}
+	r2 := &windowsSSHServerResource{ssh: fc2}
+	resp2 := &resource.DeleteResponse{State: sshServerState(t, nil)}
+	r2.Delete(ctx, resource.DeleteRequest{State: enhancedState(false)}, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("Delete(no keys) diags: %v", fpDiagSummaries(resp2.Diagnostics))
+	}
+	if fc2.updateCalls != 0 || fc2.deleteCalls != 1 {
+		t.Errorf("no managed keys: want 0 Updates + 1 Delete despite enhanced state, got %d/%d", fc2.updateCalls, fc2.deleteCalls)
+	}
+}
+
+// TestWindowsSSHServerResource_ImportEnhancedState pins import "sshd"
+// adoption of the enhanced effective surface: token imports null,
+// discovered host keys/subsystems/extra/managed-Match/scalars/
+// authorized_keys_paths are adopted, unmanaged Match blocks are not.
+func TestWindowsSSHServerResource_ImportEnhancedState(t *testing.T) {
+	ctx := context.Background()
+	live := sshServerEnhancedObservedState()
+	fc := &fakeSSHServerClient{readOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	resp := &resource.ImportStateResponse{State: sshServerState(t, nil)}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: winclient.SSHServerSingletonID}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Import diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	if !m.HostKeyRegenerateOnChange.IsNull() {
+		t.Errorf("token must import as null (first configured token rotates once), got %v", m.HostKeyRegenerateOnChange)
+	}
+	if m.LogLevel.ValueString() != "VERBOSE" || m.MaxAuthTries.ValueInt64() != 3 ||
+		m.KexAlgorithms.IsNull() || len(m.KexAlgorithms.Elements()) != 1 {
+		t.Errorf("imported scalars/lists mismatch: log=%q tries=%d kex=%v", m.LogLevel.ValueString(), m.MaxAuthTries.ValueInt64(), m.KexAlgorithms)
+	}
+	var blocks []windowsSSHServerMatchBlockModel
+	resp.Diagnostics.Append(m.MatchBlocks.ElementsAs(ctx, &blocks, false)...)
+	if len(blocks) != 1 || blocks[0].Criteria.ValueString() != "Group administrators" {
+		t.Errorf("import must adopt MANAGED match blocks only (unmanaged 'User bob' excluded), got %+v", blocks)
+	}
+	var subs []windowsSSHServerSubsystemModel
+	resp.Diagnostics.Append(m.Subsystems.ElementsAs(ctx, &subs, false)...)
+	if len(subs) != 1 || subs[0].Name.ValueString() != "sftp" {
+		t.Errorf("imported subsystems mismatch: %+v", subs)
+	}
+	var keys []windowsSSHServerHostKeyModel
+	resp.Diagnostics.Append(m.HostKeys.ElementsAs(ctx, &keys, false)...)
+	if len(keys) != 2 || keys[0].Type.ValueString() != "rsa" || keys[0].Bits.ValueInt64() != 3072 ||
+		keys[0].Fingerprint.ValueString() != "SHA256:rsa" || keys[1].Type.ValueString() != "ed25519" {
+		t.Errorf("imported host_keys mismatch: %+v", keys)
+	}
+	if m.AuthorizedKeysPaths.IsNull() || len(m.AuthorizedKeysPaths.Elements()) != 1 {
+		t.Errorf("imported authorized_keys_paths must be populated, got %v", m.AuthorizedKeysPaths)
+	}
+	if m.ExtraConfigLines.IsNull() || len(m.ExtraConfigLines.Elements()) != 1 {
+		t.Errorf("imported extra_config_lines mismatch: %v", m.ExtraConfigLines)
+	}
+
+	// Absent sshd on import: delegation hint, not RemoveResource.
+	fc2 := &fakeSSHServerClient{readOut: nil}
+	r2 := &windowsSSHServerResource{ssh: fc2}
+	resp2 := &resource.ImportStateResponse{State: sshServerState(t, nil)}
+	r2.ImportState(ctx, resource.ImportStateRequest{ID: winclient.SSHServerSingletonID}, resp2)
+	if !resp2.Diagnostics.HasError() {
+		t.Fatal("import of absent sshd must error")
+	}
+	if joined := strings.Join(fpDiagSummaries(resp2.Diagnostics), " "); !strings.Contains(joined, "OpenSSH.Server~~~~0.0.1.0") {
+		t.Errorf("absent-import diagnostic must carry the delegation hint, got %q", joined)
+	}
+}
