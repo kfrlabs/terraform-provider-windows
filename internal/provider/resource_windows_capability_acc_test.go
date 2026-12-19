@@ -19,10 +19,25 @@
 // servicing stack (CBS E_ACCESSDENIED) even outside Terraform via raw
 // Add-WindowsCapability. Each install test calls
 // requireCapabilityFoDInstall, which probes a minimal install once per
-// test process through a direct winclient Create/Delete and skips with
+// test process (a transitional-state outcome is not cached, so the next
+// test re-probes and a host that has since settled runs instead of
+// skipping for the rest of the process) through a direct winclient
+// Create/Delete and skips with
 // "host servicing stack denies FoD install" when the stack refuses with
 // permission_denied; any other probe failure is a hard failure so a real
 // bug is never masked as a skip (mirrors the windows_language_pack suite).
+//
+// Transitional-state skip: the suite reuses one capability name on one
+// shared host (mirroring windows_feature's single Telnet-Client and
+// windows_language_pack's single fr-FR), and a destroy can leave that
+// capability UninstallPending in CBS — on the self-target CI runner the
+// default capability is OpenSSH.Server, the very transport sshd runs
+// from, so the removal cannot settle without a reboot and outlives the
+// test. Create correctly refuses to race a transitional state, so each
+// test additionally live-reads the capability and skips with
+// "transitional state" while a previous test's removal is still
+// settling (see .github/testacc-allowed-skips.json). On hosts where the
+// uninstall settles without a reboot the tests run normally.
 package provider
 
 import (
@@ -92,23 +107,52 @@ func accCapabilityClient(t *testing.T) *winclient.CapabilityClientImpl {
 	return c
 }
 
-// capabilityFoDProbeResult is the cached outcome of the once-per-process
-// FoD probe (see the file header).
+// capabilityFoDProbeResult is the outcome of the FoD probe (see the file
+// header). All outcomes are cached for the rest of the test process except
+// a transitional one (transitional=true): that state can settle between
+// tests, so caching it would skip every later test on a host that is by
+// then runnable.
 type capabilityFoDProbeResult struct {
-	runnable bool
-	skipMsg  string
-	fatalErr error
+	runnable     bool
+	skipMsg      string
+	transitional bool
+	fatalErr     error
 }
 
 var (
-	capabilityFoDProbeOnce   sync.Once
+	capabilityFoDProbeMu     sync.Mutex
 	capabilityFoDProbeCached capabilityFoDProbeResult
+	capabilityFoDProbeDone   bool
 )
+
+// capabilityFoDProbe returns the once-per-process FoD probe outcome,
+// probing on first use. A transitional-state outcome is deliberately not
+// stored: the next caller re-probes against live host state instead of
+// replaying the stale skip. The mutex is held across the probe (as
+// sync.Once held its callers), so concurrent callers wait for the single
+// probe and then read the cached result. Success, permission_denied /
+// environmental skip, and fatal outcomes are cached as before.
+func capabilityFoDProbe(name string) capabilityFoDProbeResult {
+	capabilityFoDProbeMu.Lock()
+	defer capabilityFoDProbeMu.Unlock()
+	if capabilityFoDProbeDone {
+		return capabilityFoDProbeCached
+	}
+	res := probeCapabilityFoDInstall(name)
+	if !res.transitional {
+		capabilityFoDProbeCached = res
+		capabilityFoDProbeDone = true
+	}
+	return res
+}
 
 // probeCapabilityFoDInstall reports whether the host servicing stack
 // permits Add-WindowsCapability installs: ReadInstalled means runnable;
 // otherwise a minimal Create + Delete cleanup. A permission_denied refusal
-// is environmental (skip); any other failure is fatal.
+// is environmental (skip), as is a capability already stranded in a
+// transitional CBS state by an earlier test's destroy (its removal has
+// not settled — reboot-gated on the self-target CI host); any other
+// failure is fatal.
 func probeCapabilityFoDInstall(name string) capabilityFoDProbeResult {
 	c, err := newAccCapabilityClient()
 	if err != nil {
@@ -122,6 +166,10 @@ func probeCapabilityFoDInstall(name string) capabilityFoDProbeResult {
 	}
 	if st != nil && st.Installed {
 		return capabilityFoDProbeResult{runnable: true}
+	}
+	if st != nil && (st.InstallState == winclient.CapabilityInstallStateInstallPending ||
+		st.InstallState == winclient.CapabilityInstallStateUninstallPending) {
+		return capabilityFoDProbeResult{skipMsg: fmt.Sprintf("capability %q probe: capability is in transitional state %q (CBS servicing from a previous operation has not settled; reboot or wait for the host to settle, then rerun); skipping", name, st.InstallState), transitional: true}
 	}
 	createCtx, createCancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer createCancel()
@@ -141,15 +189,39 @@ func probeCapabilityFoDInstall(name string) capabilityFoDProbeResult {
 
 func requireCapabilityFoDInstall(t *testing.T, name string) {
 	t.Helper()
-	capabilityFoDProbeOnce.Do(func() {
-		capabilityFoDProbeCached = probeCapabilityFoDInstall(name)
-	})
-	res := capabilityFoDProbeCached
+	res := capabilityFoDProbe(name)
 	if res.fatalErr != nil {
 		t.Fatalf("capability FoD probe failed: %v", res.fatalErr)
 	}
 	if !res.runnable {
 		t.Skipf("%s", res.skipMsg)
+	}
+	// Per-test live check (deliberately NOT cached with the probe): a
+	// previous test's destroy on this shared host may have left the
+	// capability in a transitional CBS state (UninstallPending proven
+	// on the GH windows-latest runner, where the default capability
+	// OpenSSH.Server is the sshd transport and its removal is
+	// reboot-gated). Create correctly refuses transitional states, so
+	// skip this test with the named condition instead of failing the
+	// whole lane on a host state no test here can settle. A read error
+	// is fatal, mirroring the probe, so a real breakage is not masked.
+	// Accepted limitation: this is a single read with no settle poll —
+	// a reboot-gated pending state persists for the lane on the GH
+	// runner, so polling here would only burn minutes per skipped test;
+	// the CheckDestroy poll handles the destroy side instead.
+	c, err := newAccCapabilityClient()
+	if err != nil {
+		t.Fatalf("capability transitional-state check: winclient.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	st, err := c.Read(ctx, name)
+	if err != nil {
+		t.Fatalf("capability transitional-state check read %q: %v", name, err)
+	}
+	if st != nil && (st.InstallState == winclient.CapabilityInstallStateInstallPending ||
+		st.InstallState == winclient.CapabilityInstallStateUninstallPending) {
+		t.Skipf("capability %q is in transitional state %q (CBS servicing from a previous test's destroy on this shared host has not settled; reboot or wait for the host to settle, then rerun); skipping", name, st.InstallState)
 	}
 }
 
@@ -170,25 +242,71 @@ resource "windows_capability" "acc" {
 `, name, source)
 }
 
-// checkAccCapabilityGone verifies the capability is absent after destroy.
-// The winclient Read contract returns NotPresent for catalog-known but
-// uninstalled capabilities, so gone means nil or NotPresent.
+// Bounds for the post-destroy settle poll in checkAccCapabilityGone.
+const (
+	capabilityGonePollInterval = 10 * time.Second
+	capabilityGonePollTimeout  = 2 * time.Minute
+)
+
+// checkAccCapabilityGone verifies the capability is gone after destroy by
+// polling a direct winclient Read for a bounded settle window. When CBS
+// settles within the bound, eventual absence is verified strictly: gone
+// means nil (catalog-absent) or NotPresent (catalog-known, uninstalled).
+// If the bound expires in a pending-removal state, the capability is
+// accepted as gone on the installed-derived rule — the same rule
+// windows_language_pack's CheckDestroy uses (its Read returns nil for
+// anything not Installed, and its CheckDestroy asserts just that). This
+// resource's own Delete applies a related but not identical rule, with
+// one nuance for Staged: Delete accepts a post-remove UninstallPending
+// (forcing restart_pending so the provider warns about the reboot) and
+// accepts Staged only with Removed=true, because its apply payload
+// reports whether a removal actually happened (Staged with
+// Removed=false fails). Read exposes no Removed flag, so this
+// post-destroy check cannot distinguish those two Staged cases and
+// accepts Staged on installed-derived grounds alone (no longer
+// Installed), not as an exact equivalent of Delete's check. A
+// capability that is still Installed — or stranded in InstallPending /
+// an unexpected state — at the deadline still fails, so destroy
+// verification is not weakened to always-pass.
 func checkAccCapabilityGone(name string) resource.TestCheckFunc {
 	return func(*terraform.State) error {
 		c, err := newAccCapabilityClient()
 		if err != nil {
 			return fmt.Errorf("winclient.New: %w", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		st, err := c.Read(ctx, name)
-		if err != nil {
-			return fmt.Errorf("post-destroy read: %w", err)
+		deadline := time.Now().Add(capabilityGonePollTimeout)
+		for {
+			st, err := func() (*winclient.CapabilityState, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				return c.Read(ctx, name)
+			}()
+			if err != nil {
+				return fmt.Errorf("post-destroy read: %w", err)
+			}
+			if st == nil || st.InstallState == winclient.CapabilityInstallStateNotPresent {
+				return nil
+			}
+			if !time.Now().Before(deadline) {
+				switch {
+				case st.Installed:
+					return fmt.Errorf("capability %q still installed after destroy (install_state=%s)", name, st.InstallState)
+				case st.InstallState == winclient.CapabilityInstallStateUninstallPending ||
+					st.InstallState == winclient.CapabilityInstallStateStaged:
+					// Removal initiated and CBS settling (or payload
+					// left staged, no longer installed): accepted
+					// as gone after the bounded poll did not settle.
+					return nil
+				default:
+					return fmt.Errorf("capability %q still present after destroy (install_state=%s)", name, st.InstallState)
+				}
+			}
+			wait := capabilityGonePollInterval
+			if remaining := time.Until(deadline); remaining < wait {
+				wait = remaining
+			}
+			time.Sleep(wait)
 		}
-		if st != nil && st.InstallState != winclient.CapabilityInstallStateNotPresent {
-			return fmt.Errorf("capability %q still present after destroy (install_state=%s)", name, st.InstallState)
-		}
-		return nil
 	}
 }
 
@@ -264,6 +382,7 @@ func TestAccWindowsCapability_ForceNew(t *testing.T) {
 	name := capabilityName()
 	name2 := capabilityName2()
 	requireCapabilityFoDInstall(t, name)
+	requireCapabilityFoDInstall(t, name2)
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,

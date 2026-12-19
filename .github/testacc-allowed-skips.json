@@ -137,6 +137,11 @@
       "comment": "FoD language-capability install is refused by the host servicing stack (CBS E_ACCESSDENIED / Access is denied, raw-reproducible on lab 203 and GH runners via Add-WindowsCapability outside Terraform); the full FoD lifecycle needs a host whose CBS permits language-capability install, so the probe skips instead of failing."
     },
     {
+      "pattern": "^TestAccWindowsCapability_(Basic|UpdateInPlace|ForceNew|Import|Drift|Delete)$",
+      "reasons": ["transitional state", "host servicing stack denies FoD install"],
+      "comment": "The capability suite reuses one name per host; a previous test's destroy leaves it UninstallPending in CBS on the shared GH runner (the default OpenSSH.Server is the sshd transport there, so the removal is reboot-gated and cannot settle mid-lane: quoted CI failures 'Kind: transitional_state, install_state=UninstallPending, operation=create'). Create correctly refuses transitional states, so the per-test live probe skips with this exact needle instead of cascading failures; the first test and both data-source tests already ran live, and on hosts where the uninstall settles without a reboot these tests run; the probe's permission_denied FoD refusal likewise skips with 'host servicing stack denies FoD install' (same needle as the LanguagePack entry above, matching the probe's designed environmental skip). The plan-time LimitAccessWithoutSource test matches no pattern and never skips here."
+    },
+    {
       "pattern": "^TestAccWindowsSSHServerDataSource_NotFound$",
       "reasons": ["sshd installed on target; not_found path covered by unit tests"],
       "comment": "sshd is necessarily installed on every acceptance target (it is the transport), so the NotFound branch is unreachable live; covered by unit tests with a fake client."
