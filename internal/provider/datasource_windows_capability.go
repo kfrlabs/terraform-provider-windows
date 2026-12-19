@@ -13,6 +13,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
@@ -140,7 +141,10 @@ func (d *windowsCapabilityDataSource) Configure(_ context.Context, req datasourc
 // name absent from the host catalog is an error: the client maps that to
 // (nil, nil) (or a typed not_found error), which this handler surfaces as a
 // hard "Data source not found" diagnostic (mirror windows_feature). A data
-// source never clears state for a missing entity.
+// source never clears state for a missing entity. An empty host Name is
+// the same catalog-absent signal (see the st == nil branch below): the
+// configured-name fallback that used to mask it was removed, because an
+// empty host Name must never be echoed back as a fabricated id/name.
 func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsCapabilityDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -179,7 +183,16 @@ func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.R
 		addCapabilityDiag(&resp.Diagnostics, "Read windows_capability failed", err)
 		return
 	}
-	if st == nil {
+	if st == nil || strings.TrimSpace(st.Name) == "" {
+		// Catalog-absent: (nil, nil) from the client, or — defense in
+		// depth for any client implementation — a non-nil state whose
+		// host Name is empty/whitespace. On Server 2025 Get returns
+		// Name=$null/State=NotPresent for a name in no catalog, while a
+		// catalog-known NotPresent capability returns its real Name and
+		// must succeed below with installed=false. The previous
+		// configured-name fallback here fabricated id=<bogus> for the
+		// catalog-absent case, so it was removed: empty host Name =
+		// catalog-absent, hard-error exactly like the nil branch.
 		resp.Diagnostics.AddError(
 			fmt.Sprintf("Data source not found: windows_capability %q", name),
 			fmt.Sprintf("No Windows capability named %q was found on the target host. "+
@@ -206,13 +219,11 @@ func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.R
 	}
 
 	// The host-returned canonical Name wins for both id and name (id ==
-	// name per spec); fall back to the configured name only when the host
-	// returned none. installed is true exactly when install_state is
-	// Installed, derived here as in the twin resource projection.
+	// name per spec), verbatim — no configured-name fallback (an empty
+	// host Name already hard-errored above as catalog-absent).
+	// installed is true exactly when install_state is Installed,
+	// derived here as in the twin resource projection.
 	canonical := st.Name
-	if canonical == "" {
-		canonical = name
-	}
 	installed := st.Installed
 	if st.InstallState != "" {
 		installed = st.InstallState == winclient.CapabilityInstallStateInstalled

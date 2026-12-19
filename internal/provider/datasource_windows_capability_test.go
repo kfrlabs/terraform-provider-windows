@@ -367,21 +367,23 @@ func TestCapabilityDSRead_AllStatesSucceed(t *testing.T) {
 	}
 }
 
-func TestCapabilityDSRead_EmptyHostNameFallsBackToConfigured(t *testing.T) {
-	fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
-		InstallState: winclient.CapabilityInstallStateNotPresent,
-	}}
-	d := &windowsCapabilityDataSource{client: fake}
-	resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
-	}
-	m := capabilityDSModelFromState(t, resp.State)
-	if m.ID.ValueString() != capTestName || m.Name.ValueString() != capTestName {
-		t.Errorf("empty host name must fall back to configured name, got id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
-	}
-	if m.Installed.ValueBool() {
-		t.Error("NotPresent must map to installed=false")
+// F05 regression: the configured-name fallback this test used to pin was
+// removed because an empty host Name is the catalog-absent signal (on
+// Server 2025 Get returns Name=$null/State=NotPresent for a name in no
+// catalog, while a catalog-known NotPresent capability returns its real
+// Name and succeeds — see TestCapabilityDSRead_AllStatesSucceed). Echoing
+// the configured name as id fabricated a successful read for a bogus
+// capability, so an empty/whitespace host Name now hard-errors exactly
+// like the nil-state branch.
+func TestCapabilityDSRead_EmptyHostNameIsNotFound(t *testing.T) {
+	for _, hostName := range []string{"", "   "} {
+		fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+			Name:         hostName,
+			InstallState: winclient.CapabilityInstallStateNotPresent,
+		}}
+		d := &windowsCapabilityDataSource{client: fake}
+		resp := capabilityDSRead(t, d, capabilityDSConfig(t, capTestName))
+		assertCapabilityDSNotFound(t, resp, capTestName)
 	}
 }
 

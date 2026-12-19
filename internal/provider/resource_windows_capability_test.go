@@ -591,17 +591,22 @@ func TestModelFromCapability_StagedInstalledFalse(t *testing.T) {
 	}
 }
 
-func TestModelFromCapability_EmptyNameFallsBackToPrior(t *testing.T) {
+// An empty host Name is the catalog-absent signal (see the data source
+// twin): the projection must error instead of falling back to the prior
+// name and persisting a fabricated capability. A catalog-known
+// capability always carries its real host Name.
+func TestModelFromCapability_EmptyHostNameErrors(t *testing.T) {
 	st := &winclient.CapabilityState{
 		InstallState: winclient.CapabilityInstallStateInstalled,
 	}
 	prior := windowsCapabilityModel{Name: types.StringValue(capTestName)}
-	got, md := modelFromCapability(st, prior)
-	if md.HasError() {
-		t.Fatalf("diags: %v", md)
+	_, md := modelFromCapability(st, prior)
+	if !md.HasError() {
+		t.Fatal("empty host name must error as catalog-absent, not fall back to the prior name")
 	}
-	if got.ID.ValueString() != capTestName || got.Name.ValueString() != capTestName {
-		t.Errorf("empty host name must fall back to prior name: %+v", got)
+	joined := capJoinedDiags(md)
+	if !strings.Contains(joined, "empty") || !strings.Contains(joined, "not found in the host capability catalog") {
+		t.Errorf("diagnostic should explain the empty-Name catalog absence, got:\n%s", joined)
 	}
 }
 
@@ -942,6 +947,33 @@ func TestCapabilityRead_Handler_DriftNotPresentRemovesResource(t *testing.T) {
 	}
 	if !resp.State.Raw.IsNull() {
 		t.Error("state should be removed on NotPresent drift so the next plan reinstalls")
+	}
+}
+
+// Catalog-absent refresh (empty host Name) is distinct from the
+// real-Name NotPresent drift above: the capability is in no host catalog,
+// so refresh removes the resource without persisting anything under the
+// configured name (the winclient normally maps this to (nil, nil); this
+// pins the provider-layer guard for a non-nil empty-Name state). The
+// next apply surfaces the typed not_found pre-check from Create.
+func TestCapabilityRead_Handler_EmptyHostNameRemovesResource(t *testing.T) {
+	fake := &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+		InstallState: winclient.CapabilityInstallStateNotPresent,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Error("state should be removed on an empty host Name (catalog-absent), never kept under the configured name")
 	}
 }
 

@@ -38,7 +38,12 @@ import (
 //     the pending states), so the twin data source (Phase 5.5 of this
 //     delivery, same PR) can gate on InstallState. The resource Read
 //     handler removes the resource when Read returns (nil, nil) or
-//     InstallState is NotPresent.
+//     InstallState is NotPresent. A catalog-known NotPresent capability
+//     returns its real (non-empty) host Name, whereas a name absent from
+//     the catalog comes back with an empty/null Name (Windows Server
+//     2025 Get-WindowsCapability quirk) — that empty Name is the
+//     catalog-absent signal and is mapped to the same (nil, nil)
+//     not-found result, never to a state carrying an empty Name.
 //   - Create/Update are idempotent installs: an already Installed
 //     capability skips Add-WindowsCapability entirely. A post-install
 //     InstallPending/UninstallPending is a retryable transitional_state
@@ -275,7 +280,12 @@ func stateFromCapabilityPayload(p *capabilityApplyPayload, in CapabilityInput) *
 }
 
 // psCapabilityReadBody emits the capability data (or null when the host
-// catalog enumerates no object for the name).
+// catalog enumerates no object for the name). On Windows Server 2025 a
+// catalog-absent name does not return $null or an error: Get returns a
+// non-null object with Name=$null/State=NotPresent, while a catalog-known
+// NotPresent capability (e.g. WMIC~~~~) returns its real Name. An
+// empty/whitespace host Name is therefore the catalog-absent signal and
+// maps to the same Emit-OK $null not-found result as a $null Get.
 const psCapabilityReadBody = `
 function Read-Capability([string]$Name) {
   try {
@@ -286,6 +296,7 @@ function Read-Capability([string]$Name) {
     return
   }
   if (-not $cap) { Emit-OK $null; return }
+  if ([string]::IsNullOrWhiteSpace([string]$cap.Name)) { Emit-OK $null; return }
   $pending = Test-CapabilityRebootPending
   Emit-OK (ConvertTo-CapabilityData $cap $pending)
 }
@@ -293,8 +304,11 @@ function Read-Capability([string]$Name) {
 
 // Read implements CapabilityClient.Read.
 //
-// Returns (nil, nil) only when the host enumerates no object for the name;
-// every catalog-known capability is returned whatever its State.
+// Returns (nil, nil) only when the host enumerates no object for the name
+// (a $null Get result, a typed not_found error, or a non-null payload
+// whose host Name is empty/whitespace — the catalog-absent representation
+// on Windows Server 2025); every catalog-known capability is returned
+// whatever its State, including a real-Name NotPresent.
 func (c *CapabilityClientImpl) Read(ctx context.Context, name string) (*CapabilityState, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, NewCapabilityError(CapabilityErrorInvalidParameter, "capability name is empty", nil, nil)
@@ -314,12 +328,26 @@ func (c *CapabilityClientImpl) Read(ctx context.Context, name string) (*Capabili
 	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
 		return nil, NewCapabilityError(CapabilityErrorUnknown, "failed to parse capability payload", jerr, map[string]string{"name": name})
 	}
+	// Defense in depth behind the host-side check in
+	// psCapabilityReadBody (and the only line of defence when a payload
+	// reaches Go directly): an empty/whitespace host Name means the name
+	// is absent from the host catalog, even when State says NotPresent.
+	// Returning a CapabilityState here would let callers fabricate a
+	// catalog-known NotPresent capability (installed=false under the
+	// configured name) for a name that exists in no catalog. A
+	// catalog-known NotPresent capability carries its real Name and is
+	// returned below unchanged.
+	if strings.TrimSpace(payload.Name) == "" {
+		return nil, nil
+	}
 	return toCapabilityState(&payload), nil
 }
 
 // psCapabilityApplyBody installs a capability idempotently and emits the
 // post-check state plus the restart side-channel. It pre-checks the current
-// State, skips Add when already Installed, refuses to race a transitional
+// State (a $null or empty-Name Get result is a catalog-absent not_found
+// before any Add attempt; the post-check carries the same guard), skips
+// Add when already Installed, refuses to race a transitional
 // CBS operation, guards limit_access/source before Add, and treats an
 // Online=$false result or a NotPresent post-check as an install/download
 // failure (DISM can fail silently). A post-check InstallPending (like
@@ -341,8 +369,15 @@ function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAcce
     Emit-Err (Classify-Capability $msg) $msg @{ name = $Name; phase = 'precheck' }
     return
   }
-  if (-not $cur) {
-    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog. Run 'Get-WindowsCapability -Online' on the target to list valid names.") @{ name = $Name }
+  if (-not $cur -or [string]::IsNullOrWhiteSpace([string]$cur.Name)) {
+    # Catalog-absent: a $null Get, or the empty-Name NotPresent object
+    # Get returns on Server 2025 for a name in no catalog. Checking only
+    # $null let a bogus name reach Add (which silently no-ops) and then
+    # misclassify as download_failed at the post-check. WMIC~~~~ and
+    # other catalog-known NotPresent capabilities carry a real Name and
+    # pass this gate, so their source_missing/download_failed handling
+    # below is unchanged.
+    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog. Run 'Get-WindowsCapability -Online' on the target to list valid names.") @{ name = $Name; phase = 'precheck' }
     return
   }
   $state = [string]$cur.State
@@ -397,8 +432,12 @@ function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAcce
     Emit-Err (Classify-Capability $msg) $msg @{ name = $Name; phase = 'postcheck' }
     return
   }
-  if (-not $post) {
-    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog after install.") @{ name = $Name }
+  if (-not $post -or [string]::IsNullOrWhiteSpace([string]$post.Name)) {
+    # Defense in depth (same empty-Name catalog-absent signal as the
+    # pre-check): must fire before the NotPresent post-check below maps
+    # to download_failed/install_failed, which is reserved for
+    # catalog-known (real-Name) capabilities whose payload did not land.
+    Emit-Err 'not_found' ("Capability '" + $Name + "' was not found in the host capability catalog after install.") @{ name = $Name; phase = 'postcheck' }
     return
   }
   $postState = [string]$post.State
@@ -491,6 +530,17 @@ func (c *CapabilityClientImpl) apply(ctx context.Context, input CapabilityInput,
 	if st == nil {
 		return nil, NewCapabilityError(CapabilityErrorUnknown,
 			"capability apply returned no capability object", nil, map[string]string{"name": input.Name})
+	}
+	// Defense in depth behind the host-side pre/post-check empty-Name
+	// guards: an apply payload whose capability Name is empty is the
+	// catalog-absent representation, so it is a typed not_found — never
+	// the download_failed classification reserved for catalog-known
+	// (real-Name) capabilities whose post-check stays NotPresent, and
+	// never a silent success under the configured name.
+	if strings.TrimSpace(st.Name) == "" {
+		return nil, fmt.Errorf("capability %s: %w", op, NewCapabilityError(CapabilityErrorNotFound,
+			fmt.Sprintf("Capability %q was not found in the host capability catalog. Run 'Get-WindowsCapability -Online' on the target to list valid names.", input.Name),
+			nil, map[string]string{"name": input.Name, "phase": "postcheck"}))
 	}
 	// Defense in depth mirroring the host-side post-check: a transitional
 	// post-install state must fail retryably instead of persisting

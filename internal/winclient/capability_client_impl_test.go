@@ -9,6 +9,7 @@
 //	already installed           -> Create/Update script skips Add (host-side)
 //	already absent              -> Delete is a silent no-op success
 //	not_found (unknown name)    -> Read (nil, nil), Create errors, Delete ok
+//	catalog-absent empty Name  -> Read (nil, nil); apply not_found precheck
 //	source_missing / download   -> typed kinds with DISM log hints
 //	restart_needed              -> restart_pending via side-channel OR
 //	transitional states         -> typed transitional_state errors on apply/delete
@@ -408,6 +409,36 @@ func TestCapabilityRead_NullData_NotFound(t *testing.T) {
 	}
 }
 
+// F05: Get-WindowsCapability for a catalog-absent name returns a non-null
+// object with Name=$null/State=NotPresent (verified live on LAB 203),
+// not $null. An empty/whitespace host Name in the payload is the
+// catalog-absent signal and must map to the same (nil, nil) not-found
+// result as null data — never a CapabilityState with an empty Name that
+// callers could echo back under the configured name. A catalog-known
+// NotPresent capability keeps its real Name and is still returned
+// (TestCapabilityRead_AllStatesReturned).
+func TestCapabilityRead_EmptyHostNamePayload_NotFound(t *testing.T) {
+	for _, hostName := range []string{"", "   "} {
+		var captured string
+		restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+			captured = script
+			return capOK(t, capData(hostName, "NotPresent")), "", nil
+		})
+		c := newCapTestClient(t)
+		st, err := c.Read(context.Background(), capTestName)
+		restore()
+		if err != nil {
+			t.Fatalf("host name %q: empty-name payload must be (nil, nil), got %v", hostName, err)
+		}
+		if st != nil {
+			t.Errorf("host name %q: expected nil state for catalog-absent payload, got %+v", hostName, st)
+		}
+		if !strings.Contains(captured, "[string]::IsNullOrWhiteSpace([string]$cap.Name)") {
+			t.Errorf("host name %q: read script must guard the empty host Name host-side", hostName)
+		}
+	}
+}
+
 func TestCapabilityRead_NotFoundViaKind(t *testing.T) {
 	restore := stubCapRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		return capErr(t, "not_found", "No match was found"), "", nil
@@ -768,6 +799,60 @@ func TestCapabilityCreate_PostInstallPendingTransitional(t *testing.T) {
 		}
 		if !strings.Contains(captured, "after Add-WindowsCapability") {
 			t.Errorf("post-install %s: script must refuse the transitional post-check state", state)
+		}
+	}
+}
+
+// F06: a catalog-absent name must fail as not_found at the apply
+// pre-check, before Add-WindowsCapability is attempted — previously the
+// pre-check only recognised a $null Get, Add silently no-oped on the
+// empty-Name object, and the post-check misclassified the result as
+// download_failed. The script text pins both empty-Name guards and the
+// preserved catalog-known download_failed mapping (real-Name NotPresent
+// post-check with no source, e.g. WMIC~~~~); the Go-side payload below
+// pins the defense-in-depth mapping when an empty-Name apply payload
+// reaches Go directly.
+func TestCapabilityApply_CatalogAbsentEmptyNameNotFound(t *testing.T) {
+	c := newCapTestClient(t)
+	for _, op := range []string{"create", "update"} {
+		var captured string
+		restore := stubCapRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+			captured = script
+			d := capApplyData("NotPresent", false, false)
+			if capObj, ok := d["capability"].(map[string]any); ok {
+				capObj["name"] = ""
+			}
+			return capOK(t, d), "", nil
+		})
+		var err error
+		if op == "create" {
+			_, err = c.Create(context.Background(), CapabilityInput{Name: capTestName})
+		} else {
+			_, err = c.Update(context.Background(), CapabilityInput{Name: capTestName})
+		}
+		restore()
+		if !IsCapabilityError(err, CapabilityErrorNotFound) {
+			t.Errorf("%s: empty-Name apply payload: expected not_found, got %v", op, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "capability "+op+":") {
+			t.Errorf("%s: error should carry op prefix, got: %v", op, err)
+		}
+		if !strings.Contains(err.Error(), "was not found in the host capability catalog") {
+			t.Errorf("%s: error should explain catalog absence, got: %v", op, err)
+		}
+		preIdx := strings.Index(captured, "[string]::IsNullOrWhiteSpace([string]$cur.Name)")
+		addIdx := strings.Index(captured, "Add-WindowsCapability @params")
+		if preIdx < 0 {
+			t.Errorf("%s: apply script must guard the empty pre-check host Name", op)
+		} else if addIdx < 0 || preIdx > addIdx {
+			t.Errorf("%s: empty-Name pre-check guard must precede any Add attempt", op)
+		}
+		if !strings.Contains(captured, "[string]::IsNullOrWhiteSpace([string]$post.Name)") {
+			t.Errorf("%s: apply script must guard the empty post-check host Name", op)
+		}
+		if !strings.Contains(captured, "Windows Update may be unreachable") {
+			t.Errorf("%s: catalog-known download_failed post-check mapping must be preserved", op)
 		}
 	}
 }

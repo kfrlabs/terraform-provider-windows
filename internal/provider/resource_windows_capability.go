@@ -274,9 +274,16 @@ func (r *windowsCapabilityResource) Create(ctx context.Context, req resource.Cre
 }
 
 // Read refreshes Terraform state from the host. Removes the resource when
-// the host no longer enumerates the capability (nil state) or reports
-// NotPresent (drift: removed out-of-band, next plan reinstalls). Transitional
-// states (Staged/InstallPending/UninstallPending) keep the resource with
+// the host no longer enumerates the capability (nil state, or a state
+// whose host Name is empty — the catalog-absent signal) or reports
+// NotPresent under its real host Name (drift: a catalog-known capability
+// removed out-of-band, next plan reinstalls). The two removal cases are
+// deliberately distinguished below: empty host Name means the name is in
+// no catalog at all, so refresh drops the resource (the following apply
+// then surfaces the typed not_found pre-check from Create) instead of
+// persisting a fabricated NotPresent state under the configured name,
+// while a real-Name NotPresent is ordinary drift. Transitional states
+// (Staged/InstallPending/UninstallPending) keep the resource with
 // installed=false so a settling CBS operation stays visible.
 func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsCapabilityModel
@@ -305,7 +312,20 @@ func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadR
 		addCapabilityDiag(&resp.Diagnostics, "Read windows_capability failed", err)
 		return
 	}
-	if st == nil || st.InstallState == winclient.CapabilityInstallStateNotPresent {
+	if st == nil || strings.TrimSpace(st.Name) == "" {
+		// Catalog-absent (the winclient normally maps this to
+		// (nil, nil); the empty-Name arm is defense in depth for any
+		// client implementation): refresh removes the resource so the
+		// next plan can recreate/destroy cleanly and Create surfaces
+		// the not_found pre-check. Never fall through to the projection
+		// below, which would persist the configured name as if the
+		// host had enumerated this capability.
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if st.InstallState == winclient.CapabilityInstallStateNotPresent {
+		// Catalog-known drift: the host returned the capability's real
+		// Name with State=NotPresent (removed out-of-band).
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -417,11 +437,23 @@ func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.Del
 // validated here, not by a schema validator: install_state is
 // pure-Computed, so an unexpected host spelling must surface as a
 // Read-time error diagnostic, never as plan-time schema rejection. The
-// host-returned canonical Name wins for both id and name.
+// host-returned canonical Name wins for both id and name, verbatim: an
+// empty host Name is the catalog-absent signal (the name is in no host
+// catalog, unlike a catalog-known NotPresent capability which returns
+// its real Name), so it errors here instead of falling back to the
+// configured/prior name and persisting a fabricated state. Callers
+// (Create/Read/Update) abort on this diagnostic without setting state.
 func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityModel) (windowsCapabilityModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if st == nil {
 		diags.AddError("Unexpected empty windows_capability state", "The host returned no capability state.")
+		return prior, diags
+	}
+	if strings.TrimSpace(st.Name) == "" {
+		diags.AddError(
+			"Unexpected empty windows_capability name",
+			fmt.Sprintf("The host returned an empty Name for capability %q: an empty/null host Name means the capability was not found in the host capability catalog (it is not a catalog-known capability in state %q). Verify the name with Get-WindowsCapability -Online on the target.", prior.Name.ValueString(), string(st.InstallState)),
+		)
 		return prior, diags
 	}
 	switch st.InstallState {
@@ -437,9 +469,6 @@ func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityM
 		)
 	}
 	name := st.Name
-	if name == "" {
-		name = prior.Name.ValueString()
-	}
 	installed := st.Installed
 	if st.InstallState != "" {
 		installed = st.InstallState == winclient.CapabilityInstallStateInstalled
