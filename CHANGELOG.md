@@ -60,6 +60,13 @@ All notable changes to this project will be documented in this file.
   checksummed set and rejected the v0.5.0 assets for their
   `.sbom.json` lines, so the version never appeared in the registry.
   A `release-check` step now fails if SBOMs re-enter `SHA256SUMS`.
+- `windows_file`: `terraform validate` no longer falsely rejects a
+  variable/local/ternary-derived `source_url_sha256` as missing — the CV-4
+  (`download_on = "target"`) check and the plaintext-HTTP digest gate now
+  defer to plan when the digest (or `download_on`) is unknown; a known
+  missing digest still errors, and at apply a digest still unknown (resolved
+  from config, falling back to plan) is refused before any plaintext-HTTP
+  download is fetched (#518).
 
 ## [0.5.0] - 2026-12-12
 
