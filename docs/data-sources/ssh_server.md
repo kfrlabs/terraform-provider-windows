@@ -4,7 +4,8 @@ page_title: "windows_ssh_server Data Source - windows"
 subcategory: ""
 description: |-
   Reads the OpenSSH Server (sshd) state of a remote Windows machine over SSH/PowerShell without managing it. This is a singleton data source — no lookup keys are required; the single host-wide sshd instance is always returned.
-  Exposes the effective sshd_config global directives (port, password_authentication, pubkey_authentication, permit_empty_passwords, strict_modes) parsed above the first Match block, the sshd service service_startup (Automatic|Manual|Disabled) and service_state (running|stopped), whether the inbound firewall rule for the sshd port exists (firewall_enabled), the SHA256 host_key_fingerprints of the host public keys, and the config_hash (SHA256 of the effective global directives) for drift detection.
+  Exposes the full effective sshd_config: the legacy directives (port, password_authentication, pubkey_authentication, permit_empty_passwords, strict_modes), the advanced gap-4 directives (kex_algorithms, ciphers, macs, host_key_algorithms, authentication_methods, listen_addresses, address_family, protocol, log_level, syslog_facility, max_auth_tries, max_sessions, max_startups, login_grace_time, client_alive_interval, client_alive_count_max), subsystems, managed extra_config_lines, all effective match_blocks (managed and unmanaged — unlike the twin resource, which surfaces managed blocks only), global_directives, the raw effective_config, discovered host_keys and host_public_keys, the SHA256 host_key_fingerprints (whole ssh-keygen -l lines), managed authorized_keys with authorized_keys_paths, the sshd service service_startup (Automatic|Manual|Disabled) and service_state (running|stopped), whether the inbound firewall rule for the sshd port exists (firewall_enabled), and the config_hash (SHA256 of the canonical effective config, shared with the twin resource) for drift detection.
+  Provisioning is delegated: windows_ssh_server never installs or uninstalls OpenSSH Server — use windows_capability (name = "OpenSSH.Server~~~~0.0.1.0") or windows_feature to own the capability lifecycle, and the capability must be present before this provider can connect over SSH at all.
   The Terraform data source ID is the fixed singleton identifier "sshd". Returns a Terraform error when OpenSSH Server is not installed on the target host.
 ---
 
@@ -12,7 +13,9 @@ description: |-
 
 Reads the OpenSSH Server (sshd) state of a remote Windows machine over SSH/PowerShell without managing it. This is a **singleton** data source — no lookup keys are required; the single host-wide sshd instance is always returned.
 
-Exposes the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`) parsed above the first `Match` block, the `sshd` service `service_startup` (`Automatic`|`Manual`|`Disabled`) and `service_state` (`running`|`stopped`), whether the inbound firewall rule for the sshd port exists (`firewall_enabled`), the SHA256 `host_key_fingerprints` of the host public keys, and the `config_hash` (SHA256 of the effective global directives) for drift detection.
+Exposes the full effective `sshd_config`: the legacy directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the advanced gap-4 directives (`kex_algorithms`, `ciphers`, `macs`, `host_key_algorithms`, `authentication_methods`, `listen_addresses`, `address_family`, `protocol`, `log_level`, `syslog_facility`, `max_auth_tries`, `max_sessions`, `max_startups`, `login_grace_time`, `client_alive_interval`, `client_alive_count_max`), `subsystems`, managed `extra_config_lines`, **all** effective `match_blocks` (managed and unmanaged — unlike the twin resource, which surfaces managed blocks only), `global_directives`, the raw `effective_config`, discovered `host_keys` and `host_public_keys`, the SHA256 `host_key_fingerprints` (whole `ssh-keygen -l` lines), managed `authorized_keys` with `authorized_keys_paths`, the `sshd` service `service_startup` (`Automatic`|`Manual`|`Disabled`) and `service_state` (`running`|`stopped`), whether the inbound firewall rule for the sshd port exists (`firewall_enabled`), and the `config_hash` (SHA256 of the canonical effective config, shared with the twin resource) for drift detection.
+
+**Provisioning is delegated:** `windows_ssh_server` never installs or uninstalls OpenSSH Server — use `windows_capability` (`name = "OpenSSH.Server~~~~0.0.1.0"`) or `windows_feature` to own the capability lifecycle, and the capability must be present before this provider can connect over SSH at all.
 
 The Terraform data source ID is the fixed singleton identifier `"sshd"`. Returns a Terraform error when OpenSSH Server is not installed on the target host.
 
@@ -48,6 +51,30 @@ output "service_state" {
 output "config_hash" {
   value = data.windows_ssh_server.current.config_hash
 }
+
+output "effective_config" {
+  value = data.windows_ssh_server.current.effective_config
+}
+
+output "host_keys" {
+  value = data.windows_ssh_server.current.host_keys
+}
+
+output "global_directives" {
+  value = data.windows_ssh_server.current.global_directives
+}
+
+output "match_blocks" {
+  value = data.windows_ssh_server.current.match_blocks
+}
+
+output "authorized_keys_paths" {
+  value = data.windows_ssh_server.current.authorized_keys_paths
+}
+
+output "host_public_keys" {
+  value = data.windows_ssh_server.current.host_public_keys
+}
 ```
 
 <!-- schema generated by tfplugindocs -->
@@ -59,17 +86,42 @@ output "config_hash" {
 
 ### Read-Only
 
-- `config_hash` (String) SHA256 of the effective global `sshd_config` directives.
-- `firewall_enabled` (Boolean) Whether the inbound firewall rule for the sshd port exists.
-- `host_key_fingerprints` (List of String) SHA256 fingerprints of the host public keys.
+- `address_family` (String) Effective `AddressFamily` (default `any` when absent), normalized lowercase.
+- `authentication_methods` (List of String) Effective `AuthenticationMethods` alternatives (one element per space-separated combo); empty list when absent (sshd default semantics).
+- `authorized_keys` (Map of String) Managed per-user `authorized_keys` contents (marker blocks only, identical parse to the resource — unmanaged out-of-band keys are never exposed here). Empty map when none.
+- `authorized_keys_paths` (Map of String) Map username -> absolute `authorized_keys` file path for every user with a managed marker block (admins -> shared `administrators_authorized_keys` path; others -> `<profile>\.ssh\authorized_keys`). Empty map when none.
+- `ciphers` (List of String) Effective `Ciphers` tokens; empty list when absent.
+- `client_alive_count_max` (Number) Effective `ClientAliveCountMax` (default `3`).
+- `client_alive_interval` (Number) Effective `ClientAliveInterval` seconds (default `0`).
+- `config_hash` (String) SHA256 of the effective global `sshd_config` directives (canonical v2 string, computed from the same managed/effective inputs as the twin resource, so resource and datasource hashes agree on an unchanged host).
+- `effective_config` (String) Raw `sshd_config` contents with line endings normalized to LF and trailing newlines trimmed (interior bytes/comments/order/duplicates preserved verbatim). Lossless drift signal; not sensitive (`sshd_config` holds no credentials).
+- `extra_config_lines` (List of String) Lines inside the Terraform-managed `extra_config` marker block; empty list when no marker block exists. Unmarked global lines are **NOT** included here (see `global_directives`/`effective_config`).
+- `firewall_enabled` (Boolean) Whether the inbound firewall rule for the sshd port exists. Whether the managed inbound firewall rule for the effective port exists.
+- `global_directives` (Map of String) Structured view of **ALL** global directives above the first `Match` (first occurrence wins for singletons; `Port`/`ListenAddress`/`HostKey` occurrences joined with `","` in file order; `Subsystem` excluded — see `subsystems`). Keys: canonical PascalCase sshd names for known directives, otherwise the keyword as written trimmed. Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.
+- `host_key_algorithms` (List of String) Effective `HostKeyAlgorithms` tokens; empty list when absent.
+- `host_key_fingerprints` (List of String) SHA256 fingerprints of the host public keys, as whole `ssh-keygen -l` lines for `ssh_host_*_key.pub` files in the ssh directory (empty list when none). Prefer `host_keys[].fingerprint` for managed/custom-path keys.
+- `host_keys` (Attributes List) Discovered host keys in deterministic order: `HostKey`-directive paths in file order when `HostKey` lines exist, else default `ssh_host_{rsa,ecdsa,ed25519}_key` files sorted by path. Each entry reports type, bits and SHA256 fingerprint parsed from `ssh-keygen -l`, the absolute private-key path and the full public key line. Empty list when no key files exist. (see [below for nested schema](#nestedatt--host_keys))
+- `host_public_keys` (List of String) Convenience list of full `.pub` contents for every discovered host key, in the same order as `host_keys`. Empty list when none.
 - `id` (String) Singleton identifier, always `"sshd"`.
-- `password_authentication` (Boolean) Whether password authentication is allowed.
-- `permit_empty_passwords` (Boolean) Whether empty passwords are permitted.
-- `port` (Number) TCP port sshd listens on.
-- `pubkey_authentication` (Boolean) Whether public key authentication is allowed.
+- `kex_algorithms` (List of String) Effective `KexAlgorithms` tokens in file order; empty list when the directive is absent (built-in default applies).
+- `listen_addresses` (List of String) All `ListenAddress` values in file order (multi-value directive); empty list when absent (wildcard default).
+- `log_level` (String) Effective `LogLevel` (default `INFO`), normalized uppercase.
+- `login_grace_time` (Number) Effective `LoginGraceTime` in seconds (default `120`); sshd time formats (`s`/`m`/`h`/`d`/`w` composites) are converted; an unparsable on-disk value falls back to `120` here and stays verbatim in `effective_config`/`global_directives`.
+- `macs` (List of String) Effective `MACs` tokens; empty list when absent.
+- `match_blocks` (Attributes List) **ALL** effective `Match` blocks in file order (managed marker blocks **AND** unmanaged blocks): `{criteria, directives}`. Directive keys are exposed via the `match_directive_names` table when recognized (snake_case); an unrecognized directive inside any block is exposed under its generic snake_case conversion (PascalCase -> snake) so nothing is hidden. Directives repeated within one block: first occurrence wins. Empty list when the file has no `Match` blocks. (see [below for nested schema](#nestedatt--match_blocks))
+- `max_auth_tries` (Number) Effective `MaxAuthTries` (default `6`).
+- `max_sessions` (Number) Effective sshd `MaxSessions` (default `10`). Not the provider client-pool setting.
+- `max_startups` (String) Effective `MaxStartups` verbatim (default `"10:30:100"`).
+- `password_authentication` (Boolean) Whether password authentication is allowed. Effective `PasswordAuthentication` (default `yes` when absent).
+- `permit_empty_passwords` (Boolean) Whether empty passwords are permitted. Effective `PermitEmptyPasswords` (default `no`).
+- `port` (Number) TCP port sshd listens on. Effective `Port` (FIRST `Port` occurrence wins).
+- `protocol` (String) Effective `Protocol` (default `"2"` when absent).
+- `pubkey_authentication` (Boolean) Whether public key authentication is allowed. Effective `PubkeyAuthentication` (default `yes` when absent).
 - `service_startup` (String) sshd service startup type. One of `Automatic`, `Manual`, `Disabled`.
 - `service_state` (String) Current sshd service state. One of `running`, `stopped`.
-- `strict_modes` (Boolean) `StrictModes` directive for user key files.
+- `strict_modes` (Boolean) `StrictModes` directive for user key files. Effective `StrictModes` (default `yes`).
+- `subsystems` (Attributes List) All `Subsystem` directives in file order as `{name, command}`; empty list when none. (see [below for nested schema](#nestedatt--subsystems))
+- `syslog_facility` (String) Effective `SyslogFacility` (default `AUTH`), normalized uppercase.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`
@@ -77,3 +129,33 @@ output "config_hash" {
 Optional:
 
 - `read` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).
+
+
+<a id="nestedatt--host_keys"></a>
+### Nested Schema for `host_keys`
+
+Read-Only:
+
+- `bits` (Number) Bit size as reported by `ssh-keygen -l` (first field).
+- `fingerprint` (String) SHA256 token parsed from `ssh-keygen -l`.
+- `path` (String) Absolute private-key path (`.pub` sibling holds the public key).
+- `public_key` (String) Contents of the `.pub` file (public material, not sensitive).
+- `type` (String) Key type from `ssh-keygen -l` (`rsa`|`ecdsa`|`ed25519`|… as reported, normalized lowercase where mappable).
+
+
+<a id="nestedatt--match_blocks"></a>
+### Nested Schema for `match_blocks`
+
+Read-Only:
+
+- `criteria` (String) Criteria text after `Match`, whitespace-collapsed, as written (case preserved).
+- `directives` (Map of String) Map directive-key -> raw value string (first occurrence per key wins).
+
+
+<a id="nestedatt--subsystems"></a>
+### Nested Schema for `subsystems`
+
+Read-Only:
+
+- `command` (String) Subsystem command remainder verbatim (trimmed).
+- `name` (String) Subsystem name as written in the file.

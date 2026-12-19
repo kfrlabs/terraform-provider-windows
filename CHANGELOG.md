@@ -17,6 +17,16 @@ All notable changes to this project will be documented in this file.
   management, plus the `sshd` service state/startup and the inbound
   firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
   pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
+  Enhanced surface: advanced directives (`kex_algorithms`/`ciphers`/`macs`/
+  `host_key_algorithms`, `authentication_methods`, `listen_addresses`,
+  `address_family`, `protocol`, `log_level`, `syslog_facility`,
+  `max_auth_tries`, `max_sessions`, `max_startups`, `login_grace_time`,
+  `client_alive_interval`, `client_alive_count_max`), `subsystems`, managed
+  `match_blocks`, `extra_config_lines`, managed `host_keys` with
+  `host_key_regenerate_on_change` rotation (strict SYSTEM ACLs before swap),
+  and computed `authorized_keys_paths`. Provisioning is delegated to
+  `windows_capability` (`OpenSSH.Server~~~~0.0.1.0`) — this resource never
+  installs or uninstalls OpenSSH.
 - New `windows_language_pack` resource: installs a Windows language pack
   via Features on Demand capability (`Add-WindowsCapability`) or DISM
   `.cab` (`Add-WindowsPackage`) and configures system/user UI language
@@ -49,7 +59,7 @@ All notable changes to this project will be documented in this file.
 - `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
 - `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
 - `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
-- `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error).
+- `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error). Full effective view: advanced gap-4 directives, `subsystems`, managed `authorized_keys` with `authorized_keys_paths`, **all** effective `match_blocks` (managed and unmanaged), `global_directives`, raw `effective_config`, discovered `host_keys` and `host_public_keys`.
 - `windows_capability` data source: reads the observed state of a single Windows Capability (Feature on Demand) without managing it — lookup by exact `name` (e.g. `OpenSSH.Server~~~~0.0.1.0`); reports `display_name`, `install_state` and `installed` (true exactly when Installed; NotPresent/Staged/pending states still succeed) plus `restart_pending`; a name absent from the host catalog is a hard read error.
 
 ### Fixed
