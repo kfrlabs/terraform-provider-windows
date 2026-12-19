@@ -97,7 +97,7 @@ output "host_public_keys" {
 - `effective_config` (String) Raw `sshd_config` contents with line endings normalized to LF and trailing newlines trimmed (interior bytes/comments/order/duplicates preserved verbatim). Lossless drift signal; not sensitive (`sshd_config` holds no credentials).
 - `extra_config_lines` (List of String) Lines inside the Terraform-managed `extra_config` marker block; empty list when no marker block exists. Unmarked global lines are **NOT** included here (see `global_directives`/`effective_config`).
 - `firewall_enabled` (Boolean) Whether the inbound firewall rule for the sshd port exists. Whether the managed inbound firewall rule for the effective port exists.
-- `global_directives` (Map of String) Structured view of **ALL** global directives above the first `Match` (first occurrence wins for singletons; `Port`/`ListenAddress`/`HostKey` occurrences joined with `","` in file order; `Subsystem` excluded — see `subsystems`). Keys: canonical PascalCase sshd names for known directives, otherwise the keyword as written trimmed. Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.
+- `global_directives` (Map of String) Structured view of **ALL** global directives above the first `Match` (first occurrence wins for singletons; `Port`/`ListenAddress`/`HostKey` occurrences joined with `","` in file order; `Subsystem` excluded — see `subsystems`). Keys: the directive keyword exactly as written in the file (trimmed), for known and unknown directives alike — names are **NOT** canonicalized to PascalCase (a lowercase `port` line stays key `port`, and the first occurrence's spelling wins). Values: remainder trimmed. Comments/blanks skipped. Empty map when the globals section has no directives.
 - `host_key_algorithms` (List of String) Effective `HostKeyAlgorithms` tokens; empty list when absent.
 - `host_key_fingerprints` (List of String) SHA256 fingerprints of the host public keys, as whole `ssh-keygen -l` lines for `ssh_host_*_key.pub` files in the ssh directory (empty list when none). Prefer `host_keys[].fingerprint` for managed/custom-path keys.
 - `host_keys` (Attributes List) Discovered host keys in deterministic order: `HostKey`-directive paths in file order when `HostKey` lines exist, else default `ssh_host_{rsa,ecdsa,ed25519}_key` files sorted by path. Each entry reports type, bits and SHA256 fingerprint parsed from `ssh-keygen -l`, the absolute private-key path and the full public key line. Empty list when no key files exist. (see [below for nested schema](#nestedatt--host_keys))
@@ -108,7 +108,7 @@ output "host_public_keys" {
 - `log_level` (String) Effective `LogLevel` (default `INFO`), normalized uppercase.
 - `login_grace_time` (Number) Effective `LoginGraceTime` in seconds (default `120`); sshd time formats (`s`/`m`/`h`/`d`/`w` composites) are converted; an unparsable on-disk value falls back to `120` here and stays verbatim in `effective_config`/`global_directives`.
 - `macs` (List of String) Effective `MACs` tokens; empty list when absent.
-- `match_blocks` (Attributes List) **ALL** effective `Match` blocks in file order (managed marker blocks **AND** unmanaged blocks): `{criteria, directives}`. Directive keys are exposed via the `match_directive_names` table when recognized (snake_case); an unrecognized directive inside any block is exposed under its generic snake_case conversion (PascalCase -> snake) so nothing is hidden. Directives repeated within one block: first occurrence wins. Empty list when the file has no `Match` blocks. (see [below for nested schema](#nestedatt--match_blocks))
+- `match_blocks` (Attributes List) **ALL** effective `Match` blocks in file order (managed marker blocks **AND** unmanaged blocks): `{criteria, directives}`. Only directives recognized through the `match_directive_names` allowlist are exposed in `directives` (snake_case keys, first occurrence per key wins); a directive inside a block that is not on the allowlist is **NOT** surfaced in `directives` — it remains visible verbatim in `effective_config`. Empty list when the file has no `Match` blocks. (see [below for nested schema](#nestedatt--match_blocks))
 - `max_auth_tries` (Number) Effective `MaxAuthTries` (default `6`).
 - `max_sessions` (Number) Effective sshd `MaxSessions` (default `10`). Not the provider client-pool setting.
 - `max_startups` (String) Effective `MaxStartups` verbatim (default `"10:30:100"`).
@@ -148,7 +148,7 @@ Read-Only:
 
 Read-Only:
 
-- `criteria` (String) Criteria text after `Match`, whitespace-collapsed, as written (case preserved).
+- `criteria` (String) Criteria text after `Match`, trimmed, as written (case and interior whitespace preserved, e.g. a doubled space stays doubled).
 - `directives` (Map of String) Map directive-key -> raw value string (first occurrence per key wins).
 
 
