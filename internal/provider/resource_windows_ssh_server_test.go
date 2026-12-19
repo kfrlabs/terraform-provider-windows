@@ -2492,6 +2492,47 @@ func TestSSHServerEd25519Bits_RoundTrip(t *testing.T) {
 	}
 }
 
+// TestSSHServerConfigValidator_Registered pins the validator WIRING:
+// the ed25519-bits guard only rejects explicit config in real plans
+// if ConfigValidators() returns it, so drive the registered instance
+// (not a hand-built one) against an explicit ed25519 bits config.
+func TestSSHServerConfigValidator_Registered(t *testing.T) {
+	ctx := context.Background()
+	r := &windowsSSHServerResource{}
+	validators := r.ConfigValidators(ctx)
+	if len(validators) != 1 {
+		t.Fatalf("ConfigValidators() = %d validators, want exactly 1 (the ed25519 bits guard)", len(validators))
+	}
+	v, ok := validators[0].(sshServerConfigValidator)
+	if !ok {
+		t.Fatalf("ConfigValidators()[0] = %T, want sshServerConfigValidator", validators[0])
+	}
+	if d := v.Description(ctx); !strings.Contains(d, "ed25519") {
+		t.Errorf("validator Description must name ed25519, got %q", d)
+	}
+	if md := v.MarkdownDescription(ctx); md != v.Description(ctx) {
+		t.Errorf("MarkdownDescription %q must equal Description %q", md, v.Description(ctx))
+	}
+	hkVal := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Value(256), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	})
+	raw, err := hkVal.ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("host_keys TF value: %v", err)
+	}
+	cfg := tfsdk.Config{
+		Raw:    sshServerObj(t, map[string]tftypes.Value{"host_keys": raw}),
+		Schema: sshServerTestSchema(ctx),
+	}
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfg}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Error("registered validator must reject explicit ed25519 bits in config")
+	} else if joined := strings.Join(fpDiagSummaries(resp.Diagnostics), " "); !strings.Contains(joined, "bits must be unset for ed25519") {
+		t.Errorf("registered validator diagnostic must name the ed25519 bits rule, got %q", joined)
+	}
+}
+
 // TestSSHServerHostKeysNullHint_NoAdoption pins the host_keys=null
 // adoption fix: when sshd_config has no HostKey lines (HostKeyPaths
 // empty) the discovered default key files must NOT be projected
