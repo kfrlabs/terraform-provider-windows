@@ -62,7 +62,10 @@ func accSSHServerDSProbe(t *testing.T) {
 
 // TestAccWindowsSSHServerDataSource_Basic reads the singleton data source
 // and verifies the stable shape: fixed id "sshd", the effective sshd_config
-// directives, service state and the drift-detection config hash.
+// directives, service state and the drift-detection config hash, plus the
+// gap-5 effective views (effective_config / global_directives /
+// authorized_keys_paths presence, ALL match_blocks, discovered host_keys)
+// and the gap-4 scalar mirrors, which always carry sshd defaults.
 func TestAccWindowsSSHServerDataSource_Basic(t *testing.T) {
 	testAccSSHServerDSPreCheck(t)
 	accSSHServerDSProbe(t)
@@ -80,6 +83,35 @@ func TestAccWindowsSSHServerDataSource_Basic(t *testing.T) {
 					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "service_state"),
 					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "firewall_enabled"),
 					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "config_hash"),
+					// Gap-4 scalar mirrors: sshd defaults guarantee set values.
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "address_family"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "protocol"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "log_level"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "syslog_facility"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "max_auth_tries"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "max_sessions"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "max_startups"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "login_grace_time"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "client_alive_interval"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "client_alive_count_max"),
+					// Gap-5 effective views: the raw config is never empty on a
+					// real host; collection presence (.#/.%) pins the
+					// known-empty projection even when a clean host has no
+					// Match blocks or managed keys.
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "effective_config"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "global_directives.%"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "authorized_keys_paths.%"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "match_blocks.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "subsystems.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "host_keys.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "host_public_keys.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "extra_config_lines.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "kex_algorithms.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "ciphers.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "macs.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "host_key_algorithms.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "authentication_methods.#"),
+					resource.TestCheckResourceAttrSet("data.windows_ssh_server.test", "listen_addresses.#"),
 				),
 			},
 		},

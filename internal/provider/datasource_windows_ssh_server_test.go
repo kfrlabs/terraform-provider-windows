@@ -9,7 +9,8 @@
 // Edge cases covered:
 //
 //	Metadata     — returns "windows_ssh_server"
-//	Schema       — 37 attributes present, none Required (singleton)
+//	Schema       — 37 attributes present, none Required, all computed-only
+//	              (except timeouts), incl. nested sub-attributes (singleton)
 //	Configure    — nil / wrong-type / valid *winclient.Client
 //	Read happy   — full TF mapping incl id "sshd", multi fingerprints
 //	Read gap5    — effective projection: gap-4 mirrors, subsystems, ALL
@@ -21,6 +22,10 @@
 //	              the windows_capability delegation hint
 //	Read errors  — not_found / permission / invalid_config / transport
 //	Read no cli  — nil client → "Provider not configured"
+//	Read ro      — strictly read-only: one Read call, zero write calls
+//	              (Create/Update/Delete) on happy and error paths
+//	Read hk0     — host_keys element with bits=0 / empty path projects
+//	              bits/path as null (shared resource helper rule)
 //	Timeouts     — Read runs under timeouts.read deadline (issue #197)
 package provider
 
@@ -178,6 +183,51 @@ func TestSSHServerDS_Schema_NoRequired(t *testing.T) {
 		type requiredChecker interface{ IsRequired() bool }
 		if rc, ok := attr.(requiredChecker); ok && rc.IsRequired() {
 			t.Errorf("ssh_server DS attribute %q is Required, but the singleton DS has no lookup keys", k)
+		}
+	}
+}
+
+// TestSSHServerDS_Schema_ComputedOnly pins the gap-5 read-only schema
+// contract beyond NoRequired: every attribute except the framework
+// timeouts block is computed-only (Computed, never Optional, never
+// Required) — including the nested sub-attributes of subsystems,
+// match_blocks and host_keys. A stray Optional would let users set a
+// value on a data source computed from the live host.
+func TestSSHServerDS_Schema_ComputedOnly(t *testing.T) {
+	d := &windowsSSHServerDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+
+	type optionalChecker interface{ IsOptional() bool }
+	type computedChecker interface{ IsComputed() bool }
+	type requiredChecker interface{ IsRequired() bool }
+
+	assertComputedOnly := func(name string, attr datasourceschema.Attribute) {
+		t.Helper()
+		cc, ok := attr.(computedChecker)
+		if !ok || !cc.IsComputed() {
+			t.Errorf("ssh_server DS attribute %q must be Computed", name)
+		}
+		if oc, ok := attr.(optionalChecker); ok && oc.IsOptional() {
+			t.Errorf("ssh_server DS attribute %q must not be Optional (read-only data source)", name)
+		}
+		if rc, ok := attr.(requiredChecker); ok && rc.IsRequired() {
+			t.Errorf("ssh_server DS attribute %q must not be Required", name)
+		}
+	}
+
+	for k, attr := range resp.Schema.Attributes {
+		if k == "timeouts" {
+			// Framework timeouts block: optional by design, no pin.
+			continue
+		}
+		assertComputedOnly(k, attr)
+		// Nested-object attributes carry their own computed-only
+		// sub-attributes; pin those too.
+		if nested, ok := attr.(datasourceschema.ListNestedAttribute); ok {
+			for sub, subAttr := range nested.NestedObject.Attributes {
+				assertComputedOnly(k+"."+sub, subAttr)
+			}
 		}
 	}
 }
@@ -614,6 +664,13 @@ func TestSSHServerDS_Read_NotFoundError(t *testing.T) {
 	if !strings.Contains(resp.Diagnostics[0].Summary(), "not found") {
 		t.Errorf("unexpected summary: %q", resp.Diagnostics[0].Summary())
 	}
+	// Typed not_found errors go through addSSHServerDiag: the detail
+	// must carry the same windows_capability delegation hint as the
+	// (nil, nil) path above.
+	detail := resp.Diagnostics[0].Detail()
+	if !strings.Contains(detail, "windows_capability") || !strings.Contains(detail, "OpenSSH.Server~~~~0.0.1.0") {
+		t.Errorf("typed not_found detail must carry the windows_capability delegation hint, got %q", detail)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -726,5 +783,99 @@ func TestSSHServerDS_Read_BoundedByTimeouts(t *testing.T) {
 				t.Errorf("Read deadline in %v, want (0, %v]", remaining, tc.want)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — strictly read-only: no write calls on the twin client
+// ---------------------------------------------------------------------------
+
+// TestSSHServerDS_Read_ReadOnlyNoWriteCalls pins the data source
+// contract: Read issues exactly one client Read and never Create,
+// Update or Delete — on the happy path and on the not_found error
+// path alike. The fake counters are the only observables needed; the
+// production Read has no other client surface to call.
+func TestSSHServerDS_Read_ReadOnlyNoWriteCalls(t *testing.T) {
+	cases := []struct {
+		name    string
+		fake    *fakeSSHServerClient
+		wantErr bool
+	}{
+		{
+			name: "happy path",
+			fake: &fakeSSHServerClient{readOut: okSSHServerState()},
+		},
+		{
+			name: "not_found error",
+			fake: &fakeSSHServerClient{
+				readErr: winclient.NewSSHServerError(winclient.SSHServerErrorNotFound, "sshd service missing", nil, nil),
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &windowsSSHServerDataSource{ssh: tc.fake}
+			cfg := sshServerDSConfig()
+			resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+			d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+			if tc.wantErr && !resp.Diagnostics.HasError() {
+				t.Fatal("expected error for not_found case")
+			}
+			if !tc.wantErr && resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+			}
+			if tc.fake.readCalls != 1 {
+				t.Errorf("client Read calls = %d, want exactly 1", tc.fake.readCalls)
+			}
+			if tc.fake.createCalls != 0 || tc.fake.updateCalls != 0 || tc.fake.deleteCalls != 0 {
+				t.Errorf("data source must never write: create=%d update=%d delete=%d, want all 0",
+					tc.fake.createCalls, tc.fake.updateCalls, tc.fake.deleteCalls)
+			}
+		})
+	}
+}
+
+// TestSSHServerDS_Read_HostKeyZeroBitsAndEmptyPath pins the shared
+// host-key projection rule on the data source surface: a discovered
+// key whose ssh-keygen -l parse yielded no bits (0) or no path ("")
+// surfaces bits/path as null (not 0 / ""), while type, fingerprint
+// and public_key pass through. The resource pins the same rule via
+// sshServerHostKeysValue; this pins that the data source reuses it.
+func TestSSHServerDS_Read_HostKeyZeroBitsAndEmptyPath(t *testing.T) {
+	live := okSSHServerState()
+	live.HostKeys = []winclient.SSHServerHostKey{
+		{Type: "rsa", Bits: 0, Path: "", Fingerprint: "", PublicKey: "ssh-rsa AAAA host"},
+	}
+	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: live}}
+	cfg := sshServerDSConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerDataSourceModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Get state failed: %v", diags)
+	}
+	hks := []windowsSSHServerHostKeyModel{}
+	if diags := m.HostKeys.ElementsAs(context.Background(), &hks, false); diags.HasError() {
+		t.Fatalf("host_keys decode failed: %v", diags)
+	}
+	if len(hks) != 1 {
+		t.Fatalf("host_keys has %d elements, want 1", len(hks))
+	}
+	if !hks[0].Bits.IsNull() {
+		t.Errorf("host_keys[0].bits = %v, want null for Bits=0", hks[0].Bits)
+	}
+	if !hks[0].Path.IsNull() {
+		t.Errorf("host_keys[0].path = %v, want null for empty Path", hks[0].Path)
+	}
+	if hks[0].Type.ValueString() != "rsa" || hks[0].PublicKey.ValueString() != "ssh-rsa AAAA host" {
+		t.Errorf("host_keys[0] = %+v, want type/public_key preserved", hks[0])
 	}
 }
