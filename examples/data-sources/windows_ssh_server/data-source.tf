@@ -27,3 +27,11 @@ output "service_state" {
 output "config_hash" {
   value = data.windows_ssh_server.current.config_hash
 }
+
+output "effective_config" {
+  value = data.windows_ssh_server.current.effective_config
+}
+
+output "host_keys" {
+  value = data.windows_ssh_server.current.host_keys
+}

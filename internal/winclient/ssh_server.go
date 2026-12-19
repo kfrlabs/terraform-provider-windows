@@ -377,7 +377,7 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	st.ClientAliveInterval = d.ClientAliveInterval
 	st.ClientAliveCountMax = d.ClientAliveCountMax
 	for _, s := range d.Subsystems {
-		st.Subsystems = append(st.Subsystems, SSHServerSubsystem{Name: s.Name, Command: s.Command})
+		st.Subsystems = append(st.Subsystems, SSHServerSubsystem(s))
 	}
 	if st.Subsystems == nil {
 		st.Subsystems = []SSHServerSubsystem{}
@@ -392,13 +392,7 @@ func stateFromData(d *sshServerData) *SSHServerState {
 	}
 	st.EffectiveConfig = d.EffectiveConfig
 	for _, k := range d.HostKeys {
-		st.HostKeys = append(st.HostKeys, SSHServerHostKey{
-			Type:        k.Type,
-			Bits:        k.Bits,
-			Path:        k.Path,
-			Fingerprint: k.Fingerprint,
-			PublicKey:   k.PublicKey,
-		})
+		st.HostKeys = append(st.HostKeys, SSHServerHostKey(k))
 	}
 	if st.HostKeys == nil {
 		st.HostKeys = []SSHServerHostKey{}

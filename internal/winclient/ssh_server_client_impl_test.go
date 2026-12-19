@@ -3058,9 +3058,9 @@ func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
 		t.Errorf("hash must use discovered HostKey paths when host_key_paths absent: %q vs %q", st3.ConfigHash, want)
 	}
 	// Explicit host_key_paths win over discovered paths for the hash.
-	d.HostKeyPaths = []string{`C:\custom\other`}
+	d.HostKeyPaths = []string{`C:\custom\altkey`}
 	st4 := stateFromData(d)
-	if want := sshServerStateConfigHash(st4, []string{`C:\custom\other`}); st4.ConfigHash != want {
+	if want := sshServerStateConfigHash(st4, []string{`C:\custom\altkey`}); st4.ConfigHash != want {
 		t.Errorf("explicit host_key_paths must win for the hash: %q vs %q", st4.ConfigHash, want)
 	}
 	if st4.ConfigHash == st3.ConfigHash {

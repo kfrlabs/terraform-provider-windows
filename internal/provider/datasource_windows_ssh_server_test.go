@@ -9,11 +9,16 @@
 // Edge cases covered:
 //
 //	Metadata     — returns "windows_ssh_server"
-//	Schema       — 12 attributes present, none Required (singleton)
+//	Schema       — 37 attributes present, none Required (singleton)
 //	Configure    — nil / wrong-type / valid *winclient.Client
 //	Read happy   — full TF mapping incl id "sshd", multi fingerprints
+//	Read gap5    — effective projection: gap-4 mirrors, subsystems, ALL
+//	              Match blocks (incl. unmanaged), host_keys/public keys,
+//	              authorized_keys(+paths), global_directives, effective_config
+//	Read empty   — absent collections land as known [] / {} (never null)
 //	Read nil fps — nil HostKeyFingerprints lands as empty (not null) list
-//	Read nil     — (nil, nil) surfaces a not_found Terraform error
+//	Read nil     — (nil, nil) surfaces a not_found Terraform error with
+//	              the windows_capability delegation hint
 //	Read errors  — not_found / permission / invalid_config / transport
 //	Read no cli  — nil client → "Provider not configured"
 //	Timeouts     — Read runs under timeouts.read deadline (issue #197)
@@ -40,6 +45,8 @@ import (
 // ---------------------------------------------------------------------------
 
 func sshServerDSObjType() tftypes.Object {
+	strList := tftypes.List{ElementType: tftypes.String}
+	strMap := tftypes.Map{ElementType: tftypes.String}
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 		"id":                      tftypes.String,
 		"port":                    tftypes.Number,
@@ -50,9 +57,38 @@ func sshServerDSObjType() tftypes.Object {
 		"service_startup":         tftypes.String,
 		"service_state":           tftypes.String,
 		"firewall_enabled":        tftypes.Bool,
-		"host_key_fingerprints":   tftypes.List{ElementType: tftypes.String},
+		"authorized_keys":         strMap,
+		"host_key_fingerprints":   strList,
 		"config_hash":             tftypes.String,
-		"timeouts":                dsTimeoutsObjType(),
+		// Gap-4 mirrors.
+		"kex_algorithms":         strList,
+		"ciphers":                strList,
+		"macs":                   strList,
+		"host_key_algorithms":    strList,
+		"authentication_methods": strList,
+		"listen_addresses":       strList,
+		"address_family":         tftypes.String,
+		"protocol":               tftypes.String,
+		"log_level":              tftypes.String,
+		"syslog_facility":        tftypes.String,
+		"max_auth_tries":         tftypes.Number,
+		"max_sessions":           tftypes.Number,
+		"max_startups":           tftypes.String,
+		"login_grace_time":       tftypes.Number,
+		"client_alive_interval":  tftypes.Number,
+		"client_alive_count_max": tftypes.Number,
+		"subsystems":             tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{"name": tftypes.String, "command": tftypes.String}}},
+		// Gap-3 views.
+		"extra_config_lines": strList,
+		"match_blocks":       tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{"criteria": tftypes.String, "directives": strMap}}},
+		// Gap-2 views.
+		"host_keys":        tftypes.List{ElementType: tftypes.Object{AttributeTypes: map[string]tftypes.Type{"type": tftypes.String, "bits": tftypes.Number, "path": tftypes.String, "fingerprint": tftypes.String, "public_key": tftypes.String}}},
+		"host_public_keys": strList,
+		// Gap-5 views.
+		"authorized_keys_paths": strMap,
+		"global_directives":     strMap,
+		"effective_config":      tftypes.String,
+		"timeouts":              dsTimeoutsObjType(),
 	}}
 }
 
@@ -70,11 +106,14 @@ func sshServerDSConfig() tfsdk.Config {
 		if name == "timeouts" {
 			continue
 		}
-		if name == "host_key_fingerprints" {
+		switch typ.(type) {
+		case tftypes.List:
 			vals[name] = tftypes.NewValue(typ, []tftypes.Value{})
-			continue
+		case tftypes.Map:
+			vals[name] = tftypes.NewValue(typ, map[string]tftypes.Value{})
+		default:
+			vals[name] = tftypes.NewValue(typ, nil)
 		}
-		vals[name] = tftypes.NewValue(typ, nil)
 	}
 	raw := tftypes.NewValue(sshServerDSObjType(), vals)
 	return tfsdk.Config{Schema: schema, Raw: raw}
@@ -110,8 +149,16 @@ func TestSSHServerDS_Schema_Attributes(t *testing.T) {
 	want := []string{
 		"id", "port", "password_authentication", "pubkey_authentication",
 		"permit_empty_passwords", "strict_modes", "service_startup",
-		"service_state", "firewall_enabled", "host_key_fingerprints",
-		"config_hash", "timeouts",
+		"service_state", "firewall_enabled", "authorized_keys",
+		"host_key_fingerprints", "config_hash",
+		"kex_algorithms", "ciphers", "macs", "host_key_algorithms",
+		"authentication_methods", "listen_addresses", "address_family",
+		"protocol", "log_level", "syslog_facility", "max_auth_tries",
+		"max_sessions", "max_startups", "login_grace_time",
+		"client_alive_interval", "client_alive_count_max", "subsystems",
+		"extra_config_lines", "match_blocks", "host_keys", "host_public_keys",
+		"authorized_keys_paths", "global_directives", "effective_config",
+		"timeouts",
 	}
 	for _, k := range want {
 		if _, ok := resp.Schema.Attributes[k]; !ok {
@@ -267,6 +314,267 @@ func TestSSHServerDS_Read_NilFingerprintsEmpty(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Read — gap-5 effective projection (ALL Match blocks, host keys, raw config)
+// ---------------------------------------------------------------------------
+
+// sshServerDSStringList extracts a types.List of strings for assertions.
+func sshServerDSStringList(t *testing.T, name string, v types.List) []string {
+	t.Helper()
+	if v.IsNull() || v.IsUnknown() {
+		t.Fatalf("%s must be a known list, got null/unknown", name)
+	}
+	out := []string{}
+	for _, e := range v.Elements() {
+		s, ok := e.(types.String)
+		if !ok {
+			t.Fatalf("%s element is %T, want types.String", name, e)
+		}
+		out = append(out, s.ValueString())
+	}
+	return out
+}
+
+// sshServerDSStringMap extracts a types.Map of strings for assertions.
+func sshServerDSStringMap(t *testing.T, name string, v types.Map) map[string]string {
+	t.Helper()
+	if v.IsNull() || v.IsUnknown() {
+		t.Fatalf("%s must be a known map, got null/unknown", name)
+	}
+	out := map[string]string{}
+	for k, e := range v.Elements() {
+		s, ok := e.(types.String)
+		if !ok {
+			t.Fatalf("%s[%q] is %T, want types.String", name, k, e)
+		}
+		out[k] = s.ValueString()
+	}
+	return out
+}
+
+func sshServerDSElementsEqual(t *testing.T, name string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s = %v, want %v", name, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("%s[%d] = %q, want %q", name, i, got[i], want[i])
+		}
+	}
+}
+
+// TestSSHServerDS_Read_EffectiveProjection pins the gap-5 datasource
+// view: gap-4 mirrors, subsystems, ALL match blocks (managed +
+// unmanaged, from AllMatchBlocks — not the resource's managed-only
+// MatchBlocks), discovered host_keys/host_public_keys, managed
+// authorized_keys + paths, global_directives and the raw
+// effective_config.
+func TestSSHServerDS_Read_EffectiveProjection(t *testing.T) {
+	live := okSSHServerState()
+	live.KexAlgorithms = []string{"curve25519-sha256", "diffie-hellman-group14-sha256"}
+	live.Ciphers = []string{"aes256-gcm@openssh.com"}
+	live.MACs = []string{"hmac-sha2-256"}
+	live.HostKeyAlgorithms = []string{"ssh-ed25519", "rsa-sha2-512"}
+	live.AuthenticationMethods = []string{"publickey", "publickey,password"}
+	live.ListenAddresses = []string{"10.0.0.5", "10.0.0.6"}
+	live.AddressFamily = "inet"
+	live.Protocol = "2"
+	live.LogLevel = "VERBOSE"
+	live.SyslogFacility = "DAEMON"
+	live.MaxAuthTries = 4
+	live.MaxSessions = 7
+	live.MaxStartups = "5:30:50"
+	live.LoginGraceTime = 90
+	live.ClientAliveInterval = 300
+	live.ClientAliveCountMax = 2
+	live.Subsystems = []winclient.SSHServerSubsystem{
+		{Name: "sftp", Command: `sftp-server.exe`},
+		{Name: "custom", Command: `pwsh -File C:\tools\sub.ps1`},
+	}
+	live.ExtraConfigLines = []string{"X11Forwarding yes"}
+	// Resource view (managed only) has one block; the datasource view
+	// (AllMatchBlocks) additionally carries the unmanaged block.
+	live.MatchBlocks = []winclient.SSHServerMatchBlock{
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+	}
+	live.AllMatchBlocks = []winclient.SSHServerMatchBlock{
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+		{Criteria: "User alice", Directives: map[string]string{"password_authentication": "no", "max_auth_tries": "2"}},
+	}
+	live.GlobalDirectives = map[string]string{"Port": "2222", "KexAlgorithms": "curve25519-sha256", "X-Custom": "kept"}
+	live.EffectiveConfig = "Port 2222\nKexAlgorithms curve25519-sha256\nMatch User alice"
+	live.HostKeys = []winclient.SSHServerHostKey{
+		{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:abc123", PublicKey: "ssh-ed25519 AAAA host"},
+	}
+	live.HostPublicKeys = []string{"ssh-ed25519 AAAA host"}
+	live.AuthorizedKeysPaths = map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+
+	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: live}}
+	cfg := sshServerDSConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerDataSourceModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Get state failed: %v", diags)
+	}
+
+	// Gap-4 mirrors.
+	sshServerDSElementsEqual(t, "kex_algorithms", sshServerDSStringList(t, "kex_algorithms", m.KexAlgorithms), live.KexAlgorithms)
+	sshServerDSElementsEqual(t, "ciphers", sshServerDSStringList(t, "ciphers", m.Ciphers), live.Ciphers)
+	sshServerDSElementsEqual(t, "macs", sshServerDSStringList(t, "macs", m.MACs), live.MACs)
+	sshServerDSElementsEqual(t, "host_key_algorithms", sshServerDSStringList(t, "host_key_algorithms", m.HostKeyAlgorithms), live.HostKeyAlgorithms)
+	sshServerDSElementsEqual(t, "authentication_methods", sshServerDSStringList(t, "authentication_methods", m.AuthenticationMethods), live.AuthenticationMethods)
+	sshServerDSElementsEqual(t, "listen_addresses", sshServerDSStringList(t, "listen_addresses", m.ListenAddresses), live.ListenAddresses)
+	for name, pair := range map[string][2]string{
+		"address_family":  {m.AddressFamily.ValueString(), "inet"},
+		"protocol":        {m.Protocol.ValueString(), "2"},
+		"log_level":       {m.LogLevel.ValueString(), "VERBOSE"},
+		"syslog_facility": {m.SyslogFacility.ValueString(), "DAEMON"},
+		"max_startups":    {m.MaxStartups.ValueString(), "5:30:50"},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %q, want %q", name, pair[0], pair[1])
+		}
+	}
+	for name, pair := range map[string][2]int64{
+		"max_auth_tries":         {m.MaxAuthTries.ValueInt64(), 4},
+		"max_sessions":           {m.MaxSessions.ValueInt64(), 7},
+		"login_grace_time":       {m.LoginGraceTime.ValueInt64(), 90},
+		"client_alive_interval":  {m.ClientAliveInterval.ValueInt64(), 300},
+		"client_alive_count_max": {m.ClientAliveCountMax.ValueInt64(), 2},
+	} {
+		if pair[0] != pair[1] {
+			t.Errorf("%s = %d, want %d", name, pair[0], pair[1])
+		}
+	}
+
+	// Subsystems in file order.
+	subs := []windowsSSHServerSubsystemModel{}
+	if diags := m.Subsystems.ElementsAs(context.Background(), &subs, false); diags.HasError() {
+		t.Fatalf("subsystems decode failed: %v", diags)
+	}
+	if len(subs) != 2 || subs[0].Name.ValueString() != "sftp" || subs[1].Name.ValueString() != "custom" {
+		t.Errorf("subsystems = %+v, want sftp+custom in order", subs)
+	}
+	if len(subs) == 2 && subs[1].Command.ValueString() != `pwsh -File C:\tools\sub.ps1` {
+		t.Errorf("subsystems[1].command = %q", subs[1].Command.ValueString())
+	}
+
+	sshServerDSElementsEqual(t, "extra_config_lines", sshServerDSStringList(t, "extra_config_lines", m.ExtraConfigLines), live.ExtraConfigLines)
+
+	// Match blocks: ALL effective blocks (managed + unmanaged).
+	blocks := []windowsSSHServerMatchBlockModel{}
+	if diags := m.MatchBlocks.ElementsAs(context.Background(), &blocks, false); diags.HasError() {
+		t.Fatalf("match_blocks decode failed: %v", diags)
+	}
+	if len(blocks) != 2 {
+		t.Fatalf("match_blocks has %d blocks, want 2 (managed + unmanaged from AllMatchBlocks)", len(blocks))
+	}
+	if blocks[0].Criteria.ValueString() != "Group administrators" || blocks[1].Criteria.ValueString() != "User alice" {
+		t.Errorf("match_blocks criteria = %q / %q, want managed then unmanaged", blocks[0].Criteria.ValueString(), blocks[1].Criteria.ValueString())
+	}
+	dir := sshServerDSStringMap(t, "match_blocks[1].directives", blocks[1].Directives)
+	if dir["password_authentication"] != "no" || dir["max_auth_tries"] != "2" {
+		t.Errorf("unmanaged match directives = %v", dir)
+	}
+
+	// Discovered host keys + public keys.
+	hks := []windowsSSHServerHostKeyModel{}
+	if diags := m.HostKeys.ElementsAs(context.Background(), &hks, false); diags.HasError() {
+		t.Fatalf("host_keys decode failed: %v", diags)
+	}
+	if len(hks) != 1 {
+		t.Fatalf("host_keys has %d elements, want 1", len(hks))
+	}
+	if hks[0].Type.ValueString() != "ed25519" || hks[0].Bits.ValueInt64() != 256 ||
+		hks[0].Path.ValueString() != `C:\ProgramData\ssh\ssh_host_ed25519_key` ||
+		hks[0].Fingerprint.ValueString() != "SHA256:abc123" ||
+		hks[0].PublicKey.ValueString() != "ssh-ed25519 AAAA host" {
+		t.Errorf("host_keys[0] = %+v", hks[0])
+	}
+	sshServerDSElementsEqual(t, "host_public_keys", sshServerDSStringList(t, "host_public_keys", m.HostPublicKeys), live.HostPublicKeys)
+
+	// Managed authorized_keys + paths, global directives, raw config.
+	ak := sshServerDSStringMap(t, "authorized_keys", m.AuthorizedKeys)
+	if ak["alice"] != "ssh-ed25519 AAAA alice" {
+		t.Errorf("authorized_keys = %v", ak)
+	}
+	akp := sshServerDSStringMap(t, "authorized_keys_paths", m.AuthorizedKeysPaths)
+	if akp["alice"] != `C:\ProgramData\ssh\administrators_authorized_keys` {
+		t.Errorf("authorized_keys_paths = %v", akp)
+	}
+	gd := sshServerDSStringMap(t, "global_directives", m.GlobalDirectives)
+	if gd["Port"] != "2222" || gd["X-Custom"] != "kept" {
+		t.Errorf("global_directives = %v", gd)
+	}
+	if m.EffectiveConfig.ValueString() != live.EffectiveConfig {
+		t.Errorf("effective_config = %q, want %q", m.EffectiveConfig.ValueString(), live.EffectiveConfig)
+	}
+}
+
+// TestSSHServerDS_Read_EmptyProjection pins the absent-collection
+// semantics of the effective read: every list is a known empty list and
+// every map a known empty map (never null), even when the winclient
+// state carries only the delivered #515 surface.
+func TestSSHServerDS_Read_EmptyProjection(t *testing.T) {
+	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: okSSHServerState()}}
+	cfg := sshServerDSConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected errors: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerDataSourceModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Get state failed: %v", diags)
+	}
+	for name, v := range map[string]types.List{
+		"kex_algorithms":         m.KexAlgorithms,
+		"ciphers":                m.Ciphers,
+		"macs":                   m.MACs,
+		"host_key_algorithms":    m.HostKeyAlgorithms,
+		"authentication_methods": m.AuthenticationMethods,
+		"listen_addresses":       m.ListenAddresses,
+		"subsystems":             m.Subsystems,
+		"extra_config_lines":     m.ExtraConfigLines,
+		"match_blocks":           m.MatchBlocks,
+		"host_keys":              m.HostKeys,
+		"host_public_keys":       m.HostPublicKeys,
+	} {
+		if v.IsNull() || v.IsUnknown() {
+			t.Errorf("%s must be a known empty list, got null/unknown", name)
+		} else if len(v.Elements()) != 0 {
+			t.Errorf("%s has %d elements, want 0", name, len(v.Elements()))
+		}
+	}
+	for name, v := range map[string]types.Map{
+		"authorized_keys_paths": m.AuthorizedKeysPaths,
+		"global_directives":     m.GlobalDirectives,
+	} {
+		if v.IsNull() || v.IsUnknown() {
+			t.Errorf("%s must be a known empty map, got null/unknown", name)
+		} else if len(v.Elements()) != 0 {
+			t.Errorf("%s has %d elements, want 0", name, len(v.Elements()))
+		}
+	}
+	// okSSHServerState carries one managed key and no paths.
+	ak := sshServerDSStringMap(t, "authorized_keys", m.AuthorizedKeys)
+	if ak["alice"] != "ssh-ed25519 AAAA alice" {
+		t.Errorf("authorized_keys = %v, want alice from the fake state", ak)
+	}
+	if m.EffectiveConfig.ValueString() != "" {
+		t.Errorf("effective_config = %q, want empty for a state without raw config", m.EffectiveConfig.ValueString())
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Read — not found: missing sshd surfaces a Terraform error
 // ---------------------------------------------------------------------------
 
@@ -282,6 +590,12 @@ func TestSSHServerDS_Read_NilStateNotFound(t *testing.T) {
 	}
 	if !strings.Contains(resp.Diagnostics[0].Summary(), "not found") {
 		t.Errorf("unexpected summary: %q", resp.Diagnostics[0].Summary())
+	}
+	// Gap-1 delegation hint (consistency with the resource): the
+	// detail names windows_capability and never-provisions semantics.
+	detail := resp.Diagnostics[0].Detail()
+	if !strings.Contains(detail, "windows_capability") || !strings.Contains(detail, "OpenSSH.Server~~~~0.0.1.0") {
+		t.Errorf("not_found detail must carry the windows_capability delegation hint, got %q", detail)
 	}
 }
 

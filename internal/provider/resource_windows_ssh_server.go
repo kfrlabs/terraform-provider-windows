@@ -1,8 +1,8 @@
-// Package provider: windows_ssh_server resource implementation (skeleton).
+// Package provider: windows_ssh_server resource implementation.
 //
-// This file contains the TPF schema, model and CRUD + ImportState handler
-// stubs for the windows_ssh_server resource. All SSH interaction will be
-// delegated to winclient.SSHServerClient (internal/winclient).
+// This file contains the TPF schema, model and CRUD + ImportState handlers
+// for the windows_ssh_server resource. All SSH interaction is delegated to
+// winclient.SSHServerClient (internal/winclient).
 //
 // The OpenSSH Server configuration is a singleton: the host always has
 // exactly one sshd_config ($env:ProgramData\ssh\sshd_config), so Create
@@ -13,7 +13,8 @@
 // Port 22 + pubkey defaults, and leaves sshd running). The Terraform
 // resource ID is the fixed string "sshd".
 //
-// Spec alignment: windows_ssh_server spec (issue #494).
+// Spec alignment: windows_ssh_server enhancement spec (issue #520) on the
+// delivered #515 baseline (issue #494).
 // Framework:       terraform-plugin-framework v1.13.0.
 //
 // Singleton teardown: Delete never uninstalls OpenSSH — it removes managed
@@ -1025,10 +1026,10 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 		LoginGraceTime:            types.Int64Value(st.LoginGraceTime),
 		ClientAliveInterval:       types.Int64Value(st.ClientAliveInterval),
 		ClientAliveCountMax:       types.Int64Value(st.ClientAliveCountMax),
-		Subsystems:                sshServerSubsystemsValue(ctx, st.Subsystems, hint.Subsystems, diags),
+		Subsystems:                sshServerSubsystemsValue(st.Subsystems, hint.Subsystems, diags),
 		ExtraConfigLines:          sshServerStringListValue(ctx, st.ExtraConfigLines, hint.ExtraConfigLines, diags),
 		MatchBlocks:               sshServerMatchBlocksValue(ctx, st.MatchBlocks, hint.MatchBlocks, diags),
-		HostKeys:                  sshServerHostKeysValue(ctx, st.HostKeys, hint.HostKeys, diags),
+		HostKeys:                  sshServerHostKeysValue(st.HostKeys, hint.HostKeys, diags),
 		HostKeyRegenerateOnChange: token,
 		AuthorizedKeysPaths:       pathsVal,
 	}
@@ -1036,7 +1037,7 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 
 // sshServerSubsystemsValue projects observed subsystems with the
 // generalized hint rule.
-func sshServerSubsystemsValue(ctx context.Context, observed []winclient.SSHServerSubsystem, hint types.List, diags *diag.Diagnostics) types.List {
+func sshServerSubsystemsValue(observed []winclient.SSHServerSubsystem, hint types.List, diags *diag.Diagnostics) types.List {
 	elemType := types.ObjectType{AttrTypes: sshServerSubsystemAttrTypes()}
 	if len(observed) == 0 {
 		if sshServerHintKnownEmptyList(hint) {
@@ -1096,7 +1097,7 @@ func sshServerMatchBlocksValue(ctx context.Context, observed []winclient.SSHServ
 // collections, a known-empty hint overrides discovered keys ([]) so an
 // authoritative [] stays [] even though default key files still exist
 // on disk; otherwise empty observed + null hint -> null, non-empty wins.
-func sshServerHostKeysValue(ctx context.Context, observed []winclient.SSHServerHostKey, hint types.List, diags *diag.Diagnostics) types.List {
+func sshServerHostKeysValue(observed []winclient.SSHServerHostKey, hint types.List, diags *diag.Diagnostics) types.List {
 	elemType := types.ObjectType{AttrTypes: sshServerHostKeyAttrTypes()}
 	if sshServerHintKnownEmptyList(hint) {
 		v, d := types.ListValue(elemType, []attr.Value{})
