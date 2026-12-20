@@ -675,19 +675,33 @@ func TestDSCPreflight_UsesVersionedModuleSpecification(t *testing.T) {
 	}
 }
 
-func TestDSCRead_MissingResourceReturnsNil(t *testing.T) {
-	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
-		return "{\"ok\":false,\"kind\":\"resource_not_found\",\"message\":\"DSC resource 'R' was not found.\"}\n", "", nil
-	})
-	c := NewDSCResourceClient(newDSCTestClient(t))
-	res, err := c.Read(context.Background(), DSCEnsureInput{
-		ModuleName: "M", ResourceName: "R", Properties: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("Read() = %v, want nil", err)
-	}
-	if res != nil {
-		t.Errorf("Read() = %v, want (nil, nil) for a missing resource", res)
+func TestDSCRead_MissingResourceReturnsTypedError(t *testing.T) {
+	// F04: Read must propagate the typed gone-resource error instead of
+	// (nil, nil) so the data source diagnostic keeps the kind string. The
+	// managed-resource handler maps it to RemoveResource.
+	for _, tc := range []struct {
+		name string
+		kind DSCResourceErrorKind
+		body string
+	}{
+		{"module", DSCResourceErrorModuleNotFound, "{\"ok\":false,\"kind\":\"module_not_found\",\"message\":\"DSC module 'M' is not installed.\"}\n"},
+		{"resource", DSCResourceErrorResourceNotFound, "{\"ok\":false,\"kind\":\"resource_not_found\",\"message\":\"DSC resource 'R' was not found.\"}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+				return tc.body, "", nil
+			})
+			c := NewDSCResourceClient(newDSCTestClient(t))
+			res, err := c.Read(context.Background(), DSCEnsureInput{
+				ModuleName: "M", ResourceName: "R", Properties: map[string]any{},
+			})
+			if !IsDSCResourceError(err, tc.kind) {
+				t.Fatalf("Read() = %v, want %s", err, tc.kind)
+			}
+			if res != nil {
+				t.Errorf("Read() = %v, want nil result with a typed error", res)
+			}
+		})
 	}
 }
 

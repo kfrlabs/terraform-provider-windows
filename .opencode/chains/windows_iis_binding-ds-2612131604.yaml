@@ -1,0 +1,12 @@
+chain: terraform-provider-windows
+resource: windows_iis_binding
+kind: datasource
+branch: kdust/chain/windows_iis_binding-ds-2612131604
+started_at: "2026-12-13T00:00:00Z"
+description: Data source read-only d'un binding IIS reutilisant le winclient existant (GetBinding).
+workers:
+  - win-spec-analyst
+  - schema-architect
+  - provider-coder
+  - test-engineer
+  - quality-gate

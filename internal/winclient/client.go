@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -672,6 +673,46 @@ func (e *replTransportError) Error() string {
 
 func (e *replTransportError) Unwrap() error { return e.err }
 
+// dialFailureContextError decides which context error, if any, a failed
+// TCP dial or SSH handshake should surface so callers can match on
+// context.Canceled / context.DeadlineExceeded (F10).
+//
+// boundIsCtxDeadline records the provenance of the socket deadline that
+// bounded the attempt: it is true only when the ctx deadline was strictly
+// earlier than the cfg.Timeout bound, so the socket deadline was set to
+// the ctx deadline itself. When it is false the error is a pure
+// connect-budget expiry and must stay a plain transport error.
+//
+// When the ctx deadline is the bound, the netpoller socket timer and the
+// context timer are set to the same instant and race: if the socket timer
+// wins, the failure wraps os.ErrDeadlineExceeded (a net i/o timeout does
+// not wrap context.DeadlineExceeded) while ctx.Err() may still be nil
+// because the context timer has not been scheduled yet. Classifying only
+// on ctx.Err() therefore made the timeout-vs-transport outcome a
+// scheduling coin flip. Two further facts, both observable without
+// waiting, prove the ctx deadline had been reached in that race: the
+// socket reported its own deadline expiry (errors.Is(err,
+// os.ErrDeadlineExceeded)) under the ctx-derived bound, or the wall
+// clock at classification time is at/past the bound. Either fact wraps
+// context.DeadlineExceeded deterministically instead of depending on
+// which timer a loaded scheduler ran first. No grace period is added:
+// the check is instantaneous at the failure point.
+//
+// A non-nil ctx.Err() takes precedence as before (explicit cancel, or a
+// deadline that really has been marked by the context): that preserves
+// the existing cancelled-vs-deadline distinction. Errors that arrive
+// before the bound (auth refusal, host-key mismatch, connection
+// refused, EOF) keep the plain wrap and their existing classification.
+func dialFailureContextError(ctx context.Context, err error, bound time.Time, boundIsCtxDeadline bool, now time.Time) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if boundIsCtxDeadline && (errors.Is(err, os.ErrDeadlineExceeded) || !now.Before(bound)) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // dial opens a new SSH connection to the configured host. It returns the
 // client alongside the connection's local address so callers can bind
 // per-session state (e.g. the persistent session's source port for the
@@ -679,7 +720,10 @@ func (e *replTransportError) Unwrap() error { return e.err }
 // probe, instead of a client-global snapshot. The whole connect phase
 // (TCP dial plus SSH handshake and auth) is bounded by the earlier of the
 // configured timeout and the context deadline, and cancelling ctx aborts a
-// stalled handshake promptly.
+// stalled handshake promptly. When the ctx deadline is the earlier bound,
+// a failure at that bound is reported as aborted wrapping the context
+// error (see dialFailureContextError, F10); a cfg-only expiry stays the
+// plain transport wrap.
 //
 // ssh.ClientConfig.Timeout is only honoured by ssh.Dial, not by the
 // NewClientConn used here, and ctx is not consulted after the TCP connect —
@@ -689,8 +733,19 @@ func (e *replTransportError) Unwrap() error { return e.err }
 // timeouts fire, or forever on code paths that dial before racing ctx.
 func (c *Client) dial(ctx context.Context) (*ssh.Client, net.Addr, error) {
 	d := net.Dialer{Timeout: c.cfg.Timeout}
+	// Provenance of the TCP bound, mirroring the handshake bound below:
+	// the same F10 race applies here (DialContext expires at the earlier
+	// of its own timeout and the ctx deadline), so classify at this
+	// stage too instead of leaving a ctx-deadline expiry during connect
+	// to lose the race against the socket timer.
+	dialStart := time.Now()
+	dialCtxDeadline, hasDialCtxDeadline := ctx.Deadline()
+	dialBoundIsCtx := hasDialCtxDeadline && dialCtxDeadline.Before(dialStart.Add(c.cfg.Timeout))
 	conn, err := d.DialContext(ctx, "tcp", c.address)
 	if err != nil {
+		if ctxErr := dialFailureContextError(ctx, err, dialCtxDeadline, dialBoundIsCtx, time.Now()); ctxErr != nil {
+			return nil, nil, fmt.Errorf("winclient: dial aborted (%w): %w", err, ctxErr)
+		}
 		return nil, nil, fmt.Errorf("winclient: dial: %w", err)
 	}
 	// Capture the local address for the caller: the management-path probe
@@ -700,8 +755,10 @@ func (c *Client) dial(ctx context.Context) (*ssh.Client, net.Addr, error) {
 	// Bound every handshake byte by the earlier of the configured timeout
 	// and the context deadline.
 	handshakeDeadline := time.Now().Add(c.cfg.Timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(handshakeDeadline) {
-		handshakeDeadline = ctxDeadline
+	handshakeCtxDeadline, hasHandshakeCtxDeadline := ctx.Deadline()
+	handshakeBoundIsCtx := hasHandshakeCtxDeadline && handshakeCtxDeadline.Before(handshakeDeadline)
+	if handshakeBoundIsCtx {
+		handshakeDeadline = handshakeCtxDeadline
 	}
 	if err := conn.SetDeadline(handshakeDeadline); err != nil {
 		_ = conn.Close()
@@ -724,10 +781,13 @@ func (c *Client) dial(ctx context.Context) (*ssh.Client, net.Addr, error) {
 	sshConn, chans, reqs, err := ssh.NewClientConn(conn, c.address, c.sshCfg)
 	if err != nil {
 		_ = conn.Close()
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			// Surface the context error so callers can match on
-			// context.Canceled/DeadlineExceeded; the handshake failure is
-			// attached for diagnosis.
+		// Surface the context error so callers can match on
+		// context.Canceled/DeadlineExceeded; the handshake failure is
+		// attached for diagnosis. dialFailureContextError (F10) makes the
+		// ctx-deadline case deterministic even when the socket deadline
+		// fired before the context timer was scheduled; a cfg-only
+		// expiry (handshakeBoundIsCtx == false) keeps the plain wrap.
+		if ctxErr := dialFailureContextError(ctx, err, handshakeDeadline, handshakeBoundIsCtx, time.Now()); ctxErr != nil {
 			return nil, nil, fmt.Errorf("winclient: ssh handshake aborted (%w): %w", err, ctxErr)
 		}
 		return nil, nil, fmt.Errorf("winclient: ssh handshake: %w", err)

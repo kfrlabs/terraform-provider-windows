@@ -1,0 +1,544 @@
+// Package provider: windows_capability resource implementation.
+//
+// Manages a single Windows Capability (Feature on Demand) on a remote host
+// via SSH and PowerShell using the DISM cmdlets
+// Get/Add/Remove-WindowsCapability, distinct from windows_feature server
+// roles. Create installs the capability only if not present; destroy
+// removes it only if present.
+//
+// Spec alignment: windows_capability spec v1 (issue #500). One capability
+// per resource: batch installs use for_each = toset([...]) instead of a
+// batch attribute, and absence is managed by destroying the resource (no
+// desired-state attribute).
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+
+	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
+)
+
+// capabilityDefaultTimeout is the fallback per-operation timeout when the
+// user does not provide a `timeouts {}` block. Installing a Feature on
+// Demand payload can take many minutes (mirrors windows_feature and
+// windows_language_pack), so the default is generous.
+const capabilityDefaultTimeout = 30 * time.Minute
+
+// Framework interface assertions.
+var (
+	_ resource.Resource                     = (*windowsCapabilityResource)(nil)
+	_ resource.ResourceWithConfigure        = (*windowsCapabilityResource)(nil)
+	_ resource.ResourceWithImportState      = (*windowsCapabilityResource)(nil)
+	_ resource.ResourceWithConfigValidators = (*windowsCapabilityResource)(nil)
+)
+
+// NewWindowsCapabilityResource is the constructor registered in provider.go.
+func NewWindowsCapabilityResource() resource.Resource {
+	return &windowsCapabilityResource{}
+}
+
+// windowsCapabilityResource is the TPF resource type for windows_capability.
+type windowsCapabilityResource struct {
+	client winclient.CapabilityClient
+}
+
+// windowsCapabilityModel is the Terraform state/plan model for the
+// windows_capability resource. One instance manages a single capability.
+type windowsCapabilityModel struct {
+	ID             types.String   `tfsdk:"id"`
+	Name           types.String   `tfsdk:"name"`
+	Source         types.String   `tfsdk:"source"`
+	LimitAccess    types.Bool     `tfsdk:"limit_access"`
+	DisplayName    types.String   `tfsdk:"display_name"`
+	Installed      types.Bool     `tfsdk:"installed"`
+	InstallState   types.String   `tfsdk:"install_state"`
+	RestartPending types.Bool     `tfsdk:"restart_pending"`
+	Timeouts       timeouts.Value `tfsdk:"timeouts"`
+}
+
+// capabilityNameRegex is the spec validation for the capability name:
+// exact catalog names (usually Name~~~~Version); the version segment is
+// not enforced because the host catalog is authoritative.
+var capabilityNameRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,511}$`)
+
+// Metadata sets the resource type name ("windows_capability").
+func (r *windowsCapabilityResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_capability"
+}
+
+// Schema returns the full TPF schema for windows_capability.
+func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "Manages a single Windows Capability (Feature on Demand) on a " +
+			"remote host via SSH and PowerShell using the DISM cmdlets " +
+			"`Get/Add/Remove-WindowsCapability`, distinct from `windows_feature` server " +
+			"roles. Create installs the capability only if not present; destroy removes " +
+			"it only if present. Manage one capability per resource (use `for_each` " +
+			"over a set of names for batch installs).",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:    true,
+				Description: "Resource identifier; equals the host-returned canonical capability name.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"name": schema.StringAttribute{
+				Required:    true,
+				Description: "Exact capability name as enumerated by Get-WindowsCapability, usually Name~~~~Version (e.g. OpenSSH.Server~~~~0.0.1.0, Rsat.Dns.Tools~~~~0.0.1.0, Language.Basic~~~fr-FR~0.0.1.0). Wildcards, whitespace and empty names are rejected; the version segment is not enforced because the host catalog is authoritative. On Read, id and name are set from the host-returned Name (canonical casing wins). **ForceNew:** changing `name` destroys the old capability and creates a new one.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(capabilityNameRegex,
+						"name must be an exact capability name matching ^[A-Za-z0-9][A-Za-z0-9._~-]{0,511}$ (no wildcards or whitespace)."),
+				},
+			},
+			"source": schema.StringAttribute{
+				Optional:    true,
+				Description: "Optional path on the target host (local folder, mounted ISO root, WIM file or UNC share) holding the FoD payload, passed as -Source to Add-WindowsCapability only. Empty means DISM default locations / Windows Update (unless limit_access). Existence is verified host-side at apply time (Test-Path); no plan-time path regex because relative and UNC sources are valid.",
+			},
+			"limit_access": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "When true, pass -LimitAccess to Add-WindowsCapability so DISM does not contact Windows Update. Default false. Requires `source` to be set (plan-time cross-field validation error, plus an apply-time guard). Only applies to install; it is never passed to Remove-WindowsCapability or reads.",
+			},
+			"display_name": schema.StringAttribute{
+				Computed:    true,
+				Description: "Human-readable DisplayName reported by Get-WindowsCapability for the capability.",
+			},
+			"installed": schema.BoolAttribute{
+				Computed:    true,
+				Description: "True exactly when install_state is Installed.",
+			},
+			"install_state": schema.StringAttribute{
+				// Pure-Computed: no schema Validators (mirror
+				// windows_feature). The value comes from the host
+				// (Get-WindowsCapability); an unexpected host spelling
+				// must surface as a Read-time error diagnostic, never as
+				// plan-time schema rejection.
+				Computed:    true,
+				Description: "Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending.",
+			},
+			"restart_pending": schema.BoolAttribute{
+				Computed:    true,
+				Description: "True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically.",
+			},
+
+			// Per-operation timeouts (terraform-plugin-framework-timeouts).
+			// Added per provider convention (mirrors windows_feature /
+			// windows_language_pack); not a spec attribute.
+			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+				Create: true,
+				Read:   true,
+				Update: true,
+				Delete: true,
+			}),
+		},
+	}
+}
+
+// Configure extracts the shared *winclient.Client from provider data and
+// constructs the CapabilityClient.
+func (r *windowsCapabilityResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	c := configuredClient(req.ProviderData, &resp.Diagnostics)
+	if c == nil {
+		return
+	}
+	r.client = winclient.NewCapabilityClient(c)
+}
+
+// capabilityConfigValidator enforces the limit_access/source cross-field
+// rule at plan time: -LimitAccess without a -Source path would leave DISM
+// with no payload location at all. The winclient re-checks the same rule
+// at apply time before any Add call.
+type capabilityConfigValidator struct{}
+
+func (v capabilityConfigValidator) Description(_ context.Context) string {
+	return "Validates that limit_access requires source on windows_capability."
+}
+
+func (v capabilityConfigValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v capabilityConfigValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var cfg windowsCapabilityModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Unknown values cannot be validated yet: defer to apply time.
+	if cfg.LimitAccess.IsUnknown() || cfg.Source.IsUnknown() {
+		return
+	}
+
+	if !cfg.LimitAccess.IsNull() && cfg.LimitAccess.ValueBool() {
+		if cfg.Source.IsNull() || strings.TrimSpace(cfg.Source.ValueString()) == "" {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("limit_access"),
+				"limit_access requires source",
+				"limit_access=true prevents DISM from contacting Windows Update, so `source` must name the Features on Demand payload location on the target host.",
+			)
+		}
+	}
+}
+
+// ConfigValidators returns the resource-level cross-field validators.
+func (r *windowsCapabilityResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
+	return []resource.ConfigValidator{capabilityConfigValidator{}}
+}
+
+// ImportState lets `terraform import windows_capability.foo OpenSSH.Server~~~~0.0.1.0`
+// work. It sets id and name only (mirror windows_feature) and installs
+// nothing; the first Read populates the computed attributes.
+func (r *windowsCapabilityResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), req.ID)...)
+}
+
+// capabilityInputFromModel projects the desired-state fields of a plan
+// model onto a winclient.CapabilityInput. Null/unknown source and
+// limit_access degrade to the zero values (empty / false), matching the
+// schema defaults.
+func capabilityInputFromModel(m windowsCapabilityModel) winclient.CapabilityInput {
+	in := winclient.CapabilityInput{Name: m.Name.ValueString()}
+	if !m.Source.IsNull() && !m.Source.IsUnknown() {
+		in.Source = m.Source.ValueString()
+	}
+	if !m.LimitAccess.IsNull() && !m.LimitAccess.IsUnknown() {
+		in.LimitAccess = m.LimitAccess.ValueBool()
+	}
+	return in
+}
+
+// Create installs the capability idempotently and persists the observed
+// state. A restart requirement surfaces as restart_pending plus a warning
+// diagnostic; the provider never reboots the host automatically.
+func (r *windowsCapabilityResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan windowsCapabilityModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	createTimeout, diags := plan.Timeouts.Create(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	in := capabilityInputFromModel(plan)
+	tflog.Debug(ctx, "windows_capability Create", map[string]interface{}{
+		"name":         in.Name,
+		"source":       in.Source,
+		"limit_access": in.LimitAccess,
+	})
+	st, err := r.client.Create(ctx, in)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Create windows_capability failed", err)
+		return
+	}
+	final, md := modelFromCapability(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "install")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Read refreshes Terraform state from the host. Removes the resource when
+// the host no longer enumerates the capability (nil state, or a state
+// whose host Name is empty — the catalog-absent signal) or reports
+// NotPresent under its real host Name (drift: a catalog-known capability
+// removed out-of-band, next plan reinstalls). The two removal cases are
+// deliberately distinguished below: empty host Name means the name is in
+// no catalog at all, so refresh drops the resource (the following apply
+// then surfaces the typed not_found pre-check from Create) instead of
+// persisting a fabricated NotPresent state under the configured name,
+// while a real-Name NotPresent is ordinary drift. Transitional states
+// (Staged/InstallPending/UninstallPending) keep the resource with
+// installed=false so a settling CBS operation stays visible.
+func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state windowsCapabilityModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	readTimeout, diags := state.Timeouts.Read(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Read", map[string]interface{}{"name": name})
+	st, err := r.client.Read(ctx, name)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Read windows_capability failed", err)
+		return
+	}
+	if st == nil || strings.TrimSpace(st.Name) == "" {
+		// Catalog-absent (the winclient normally maps this to
+		// (nil, nil); the empty-Name arm is defense in depth for any
+		// client implementation): refresh removes the resource so the
+		// next plan can recreate/destroy cleanly and Create surfaces
+		// the not_found pre-check. Never fall through to the projection
+		// below, which would persist the configured name as if the
+		// host had enumerated this capability.
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	if st.InstallState == winclient.CapabilityInstallStateNotPresent {
+		// Catalog-known drift: the host returned the capability's real
+		// Name with State=NotPresent (removed out-of-band).
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	final, md := modelFromCapability(st, state)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Update applies in-place convergence. Name is ForceNew, so only
+// source/limit_access changes reach Update; the winclient re-runs the
+// idempotent install (a no-op when the capability is already installed).
+func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, prior windowsCapabilityModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	updateTimeout, diags := plan.Timeouts.Update(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	in := capabilityInputFromModel(plan)
+	if in.Name == "" {
+		in.Name = prior.Name.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Update", map[string]interface{}{
+		"name":         in.Name,
+		"source":       in.Source,
+		"limit_access": in.LimitAccess,
+	})
+	st, err := r.client.Update(ctx, in)
+	if err != nil {
+		addCapabilityDiag(&resp.Diagnostics, "Update windows_capability failed", err)
+		return
+	}
+	final, md := modelFromCapability(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "update")
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Delete removes the capability idempotently and verifies the removal. A
+// vanished capability is a success; a capability that is still Installed
+// after the delete call is an error so the destroy fails (and the resource
+// stays in state) instead of silently orphaning it — the winclient already
+// errors in that case, this guard is defense in depth for any client that
+// returns the still-installed state without an error. An UninstallPending
+// returned state is by contrast a successful removal (the winclient
+// accepts it only after a successful Remove initiated the uninstall, with
+// RestartPending forced on the state), so it passes this guard and the
+// resource leaves state. A restart requirement after removal surfaces as
+// a warning diagnostic only (the resource leaves state, so
+// restart_pending cannot persist) and never schedules a reboot.
+func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state windowsCapabilityModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, capabilityDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+	if r.client == nil {
+		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		return
+	}
+	name := state.Name.ValueString()
+	if name == "" {
+		name = state.ID.ValueString()
+	}
+	tflog.Debug(ctx, "windows_capability Delete", map[string]interface{}{"name": name})
+	st, err := r.client.Delete(ctx, name)
+	if err != nil {
+		if winclient.IsCapabilityError(err, winclient.CapabilityErrorNotFound) {
+			return // already gone
+		}
+		addCapabilityDiag(&resp.Diagnostics, "Delete windows_capability failed", err)
+		return
+	}
+	if st != nil && (st.Installed || st.InstallState == winclient.CapabilityInstallStateInstalled) {
+		resp.Diagnostics.AddError(
+			"Delete windows_capability failed",
+			fmt.Sprintf("Capability %q is still installed after removal (install_state=%s): the destroy did not remove it. Retry the destroy; see C:\\Windows\\Logs\\DISM\\dism.log and C:\\Windows\\Logs\\CBS\\CBS.log on the target host.", name, string(st.InstallState)),
+		)
+		return
+	}
+	addCapabilityRestartWarning(&resp.Diagnostics, st, "removal")
+}
+
+// modelFromCapability projects a winclient.CapabilityState onto a
+// windowsCapabilityModel, preserving the configured source/limit_access
+// (and timeouts) from the prior plan/state: Get-WindowsCapability reports
+// neither, mirroring windows_feature. The host-reported InstallState is
+// validated here, not by a schema validator: install_state is
+// pure-Computed, so an unexpected host spelling must surface as a
+// Read-time error diagnostic, never as plan-time schema rejection. The
+// host-returned canonical Name wins for both id and name, verbatim: an
+// empty host Name is the catalog-absent signal (the name is in no host
+// catalog, unlike a catalog-known NotPresent capability which returns
+// its real Name), so it errors here instead of falling back to the
+// configured/prior name and persisting a fabricated state. Callers
+// (Create/Read/Update) abort on this diagnostic without setting state.
+func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityModel) (windowsCapabilityModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if st == nil {
+		diags.AddError("Unexpected empty windows_capability state", "The host returned no capability state.")
+		return prior, diags
+	}
+	if strings.TrimSpace(st.Name) == "" {
+		diags.AddError(
+			"Unexpected empty windows_capability name",
+			fmt.Sprintf("The host returned an empty Name for capability %q: an empty/null host Name means the capability was not found in the host capability catalog (it is not a catalog-known capability in state %q). Verify the name with Get-WindowsCapability -Online on the target.", prior.Name.ValueString(), string(st.InstallState)),
+		)
+		return prior, diags
+	}
+	switch st.InstallState {
+	case winclient.CapabilityInstallStateInstalled,
+		winclient.CapabilityInstallStateNotPresent,
+		winclient.CapabilityInstallStateStaged,
+		winclient.CapabilityInstallStateInstallPending,
+		winclient.CapabilityInstallStateUninstallPending:
+	default:
+		diags.AddError(
+			"Unexpected Windows capability install state",
+			fmt.Sprintf("The host reported install state %q for capability %q; expected one of Installed, NotPresent, Staged, InstallPending, UninstallPending.", string(st.InstallState), st.Name),
+		)
+	}
+	name := st.Name
+	installed := st.Installed
+	if st.InstallState != "" {
+		installed = st.InstallState == winclient.CapabilityInstallStateInstalled
+	}
+	out := windowsCapabilityModel{
+		ID:             types.StringValue(name),
+		Name:           types.StringValue(name),
+		DisplayName:    types.StringValue(st.DisplayName),
+		Installed:      types.BoolValue(installed),
+		InstallState:   types.StringValue(string(st.InstallState)),
+		RestartPending: types.BoolValue(st.RestartPending),
+		// Preserve the user-configured source/limit_access and timeouts
+		// across the projection (Set overwrites the full state object).
+		Source:   prior.Source,
+		Timeouts: prior.Timeouts,
+	}
+	if out.Source.IsUnknown() {
+		out.Source = types.StringNull()
+	}
+	switch {
+	case !prior.LimitAccess.IsNull() && !prior.LimitAccess.IsUnknown():
+		out.LimitAccess = prior.LimitAccess
+	default:
+		out.LimitAccess = types.BoolValue(st.LimitAccess)
+	}
+	return out, diags
+}
+
+// addCapabilityRestartWarning emits the reboot-required warning when the
+// observed state reports a pending restart. The provider never schedules
+// a reboot (Add-/Remove-WindowsCapability have no -Restart parameter);
+// the operator reboots the host out-of-band.
+func addCapabilityRestartWarning(diags *diag.Diagnostics, st *winclient.CapabilityState, op string) {
+	if st == nil || !st.RestartPending {
+		return
+	}
+	diags.AddWarning(
+		"Reboot required",
+		fmt.Sprintf("windows_capability %s of capability %q requires a host reboot (RestartNeeded reported or a pending-reboot OS flag is set). Reboot the target host out-of-band to complete the operation; the provider never reboots automatically.", op, st.Name),
+	)
+}
+
+// addCapabilityDiag converts a winclient.CapabilityError into a TPF
+// diagnostic.
+func addCapabilityDiag(diags *diag.Diagnostics, summary string, err error) {
+	var ce *winclient.CapabilityError
+	if errors.As(err, &ce) {
+		detail := ce.Message
+		if len(ce.Context) > 0 {
+			keys := make([]string, 0, len(ce.Context))
+			for k := range ce.Context {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			detail += "\n\nContext:"
+			for _, k := range keys {
+				detail += fmt.Sprintf("\n  %s = %s", k, ce.Context[k])
+			}
+		}
+		if ce.Cause != nil {
+			detail += "\n\nCause: " + ce.Cause.Error()
+		}
+		if ce.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", ce.Kind)
+		}
+		diags.AddError(summary, detail)
+		return
+	}
+	diags.AddError(summary, err.Error())
+}

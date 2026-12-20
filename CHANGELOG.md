@@ -4,6 +4,167 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- `windows_ssh_server` resource: manages the OpenSSH Server (sshd)
+  singleton in place — `sshd_config` global directives (`Port`,
+  `PasswordAuthentication`, `PubkeyAuthentication`,
+  `PermitEmptyPasswords`, `StrictModes`) with atomic temp-file writes,
+  `sshd -t` validation and restart only on effective config change,
+  host key generation with strict ACLs, per-user `authorized_keys`
+  management, plus the `sshd` service state/startup and the inbound
+  firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
+  pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
+  Enhanced surface: advanced directives (`kex_algorithms`/`ciphers`/`macs`/
+  `host_key_algorithms`, `authentication_methods`, `listen_addresses`,
+  `address_family`, `protocol`, `log_level`, `syslog_facility`,
+  `max_auth_tries`, `max_sessions`, `max_startups`, `login_grace_time`,
+  `client_alive_interval`, `client_alive_count_max`), `subsystems`, managed
+  `match_blocks`, `extra_config_lines`, managed `host_keys` with
+  `host_key_regenerate_on_change` rotation (strict SYSTEM ACLs before swap),
+  and computed `authorized_keys_paths`. Provisioning is delegated to
+  `windows_capability` (`OpenSSH.Server~~~~0.0.1.0`) — this resource never
+  installs or uninstalls OpenSSH.
+- New `windows_language_pack` resource: installs a Windows language pack
+  via Features on Demand capability (`Add-WindowsCapability`) or DISM
+  `.cab` (`Add-WindowsPackage`) and configures system/user UI language
+  (`Set-WinSystemLocale` / `Set-WinUserLanguageList` /
+  `Set-WinUILanguageOverride`), input methods and regional format
+  (`Set-Culture`) with reboot tracking. One resource instance manages a
+  single BCP-47 language tag (`language` is Required + ForceNew, the
+  Terraform ID); multi-language setups use one instance per tag
+  (`for_each` / `count`). `type` (`LanguagePack` / `LanguageInterfacePack`
+  / `FeatureOnDemand`) and `install_via_capability` are ForceNew; UI,
+  input-method, regional-format, optional Speech/Handwriting/OCR
+  capabilities and `remove_unused_languages` pruning apply in place.
+  `reboot_required` reports a pending reboot (the provider never reboots
+  automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+- `windows_capability` resource: manages a single Windows Capability
+  (Feature on Demand) via `Get/Add/Remove-WindowsCapability` — installs
+  only if not present, destroy removes only if present. One capability
+  per resource (use `for_each` over a set of names for batch installs);
+  optional on-host `source` payload with `limit_access` (never passed to
+  reads/removes); `install_state`/`installed`/`display_name` observed on
+  read and `restart_pending` plus a reboot-required warning (the provider
+  never reboots automatically). Import by exact capability name (e.g.
+  `OpenSSH.Server~~~~0.0.1.0`).
+- `windows_pagefile` resource (#498): manages the Windows virtual-memory
+  pagefile pending configuration singleton on the target host — the
+  registry `PagingFiles` value plus the `Win32_ComputerSystem`
+  `AutomaticManagedPagefile` flag (flag written first, then the registry
+  value, with best-effort rollback and post-write verification). Either
+  `automatic_managed = true` lets Windows manage sizes for all drives, or
+  `volumes` lists per-drive entries (`drive_letter`, `initial_size_mb`,
+  `maximum_size_mb` — the `0`/`0` pair is the system-managed sentinel and
+  custom sizes are at least 2 MB — or `no_pagefile = true` assertions).
+  Drift compares the pending configuration only; `active_volumes` projects
+  the `Win32_PageFileUsage` runtime state and `reboot_required` reports a
+  pending reboot with a warning diagnostic (the provider never reboots the
+  host). The resource ID is the host MachineGuid; delete is state-only
+  unless `restore_on_destroy` re-applies the snapshot captured at creation
+  (or import) time. Import by any non-empty ID (the live pending
+  configuration is adopted). `timeouts` default to 10m.
+
+### Data Sources
+
+#### Added
+
+- `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
+- `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
+- `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
+- `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
+- `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error). Full effective view: advanced gap-4 directives, `subsystems`, managed `authorized_keys` with `authorized_keys_paths`, **all** effective `match_blocks` (managed and unmanaged), `global_directives`, raw `effective_config`, discovered `host_keys` and `host_public_keys`.
+- `windows_capability` data source: reads the observed state of a single Windows Capability (Feature on Demand) without managing it — lookup by exact `name` (e.g. `OpenSSH.Server~~~~0.0.1.0`); reports `display_name`, `install_state` and `installed` (true exactly when Installed; NotPresent/Staged/pending states still succeed) plus `restart_pending`; a name absent from the host catalog is a hard read error.
+- `windows_pagefile` data source: singleton read-only view of the Windows pagefile pending configuration without managing it — no lookup keys; reports the pending `automatic_managed` mode, the per-volume `volumes` (`no_pagefile` always `false`: drives absent from the pending registry value are never synthesised as assertions), `total_initial_size_mb`/`total_maximum_size_mb` (zero in automatic mode), the runtime `active_volumes` and `reboot_required` when pending changes still need a reboot to take effect. The Terraform ID is the host MachineGuid; `timeouts.read` defaults to 10m like the twin resource.
+
+### Changed
+
+- `windows_ssh_server` upgrade notes: `config_hash` is now computed
+  with the v2 canonical form (advanced directives, `HostKey` lines,
+  subsystems, extra lines and managed `Match` blocks included), so
+  its value changes exactly once on upgrade even when `sshd_config`
+  is untouched — computed-only, with no resource replacement and no
+  forced restart (an empty follow-up plan). Duplicate-directive
+  parsing now follows sshd semantics: first occurrence wins for
+  singleton directives (superseding the former last-wins reading),
+  while `Port`/`ListenAddress`/`HostKey`/`Subsystem` still collect
+  every occurrence. Destroy semantics are unchanged in effect but
+  now documented explicitly: `terraform destroy` strips **all**
+  managed-keyword directive lines from `sshd_config` — every
+  advanced directive, every `Subsystem` line (including a
+  pre-existing default `sftp` subsystem this resource never
+  configured) and every `HostKey` line — plus the managed
+  `extra_config_lines`/`Match` marker blocks, restoring the legacy
+  five defaults and leaving sshd running; unmanaged Match blocks,
+  unknown directives and key files themselves are left untouched
+  (host key files remain on disk as residue).
+
+### Fixed
+
+- Release pipeline: SBOMs are no longer listed in `SHA256SUMS`
+  (dedicated `sbom` ID in `.goreleaser.yml` + `checksum.ids: [default]`).
+  The Terraform Registry accepts only zip and manifest entries in the
+  checksummed set and rejected the v0.5.0 assets for their
+  `.sbom.json` lines, so the version never appeared in the registry.
+  A `release-check` step now fails if SBOMs re-enter `SHA256SUMS`.
+- `windows_file`: `terraform validate` no longer falsely rejects a
+  variable/local/ternary-derived `source_url_sha256` as missing — the CV-4
+  (`download_on = "target"`) check and the plaintext-HTTP digest gate now
+  defer to plan when the digest (or `download_on`) is unknown; a known
+  missing digest still errors, and at apply a digest still unknown (resolved
+  from config, falling back to plan) is refused before any plaintext-HTTP
+  download is fetched (#518).
+- `windows_ssh_server`: detached sshd restarts/stops are now verified
+  before the apply returns success, and managed host-key ACLs are
+  purge-then-verified by SID. Previously a restart-triggering apply
+  reported `service_state=running` from the pre-restart read-back even
+  when the detached restart failed to bring sshd back (false success
+  over a dead sshd, the sole management channel), and a rotated host
+  key could swap in carrying an extra explicit ACE that sshd refuses.
+  Applies that restart sshd now wait (bounded, context-aware; 120 s
+  restart / 60 s stop budgets) for sshd to verifiably return — a fresh
+  authenticated read, or a capture-only banner/host-key-fingerprint
+  proof that never relaxes host-key verification — and fail loudly
+  with no state persisted if sshd does not return within the budget
+  (behavior change: such applies now error instead of exiting 0);
+  `stopped` is likewise verified before success instead of being
+  eventually consistent. Host-key repair now removes every
+  non-allowlisted ACE and re-reads the ACL, requiring owner SYSTEM
+  (`S-1-5-18`) and FullControl ACEs for SYSTEM and Administrators
+  (`S-1-5-32-544`) only, throwing before any swap/restart on residue.
+- `windows_ssh_server`: omitting previously configured lists (gap-4,
+  `host_keys`, `subsystems`, `match_blocks`) now plans empty (prior
+  state preserved via `UseStateForUnknown` plus a `ModifyPlan` rescue
+  of the computed trio) instead of a perpetual known-after-apply diff
+  on `host_key_fingerprints`/`config_hash`/`authorized_keys_paths`
+  that made the follow-up plan exit 2. The rescue compares
+  `host_keys` on type/bits/path only, restores nested
+  fingerprint/public_key from prior state, and resets copied
+  bits/path to unknown on a cross-type retype so a retyped key never
+  inherits a stale fingerprint; real changes still plan and apply
+  normally, and `config_hash` is never planned from prior state on a
+  real change.
+- `windows_ssh_server`: three acceptance-driven fixes. Managed
+  `match_blocks` read-back no longer drops the first block (the
+  globals/tail split now starts at the first managed-match
+  `# BEGIN` marker, and kept globals strip match markers, so
+  rewrites and destroy leave no orphan `Match` segments; files
+  already contaminated by the old bug keep their orphan blocks as
+  unmanaged tail — restore such an `sshd_config` out-of-band once).
+  Every `sshd -t` validation (candidate, live recheck, delete
+  candidate) is now time-bounded (30 s, process killed on expiry):
+  a candidate that makes `sshd -t` hang fails loudly as
+  `invalid_config` naming the timeout with the live config
+  untouched, instead of hanging the apply and orphaning remote
+  processes. `host_key_fingerprints` (both twins) now returns bare
+  SHA256 fingerprint tokens instead of whole `ssh-keygen -l`
+  lines (behavior change: elements lose the bits/comment/`(TYPE)`
+  parts; consumers needing those use
+  `host_keys[].type`/`bits`/`path`/`public_key`, and comment-only
+  `.pub` changes no longer churn the computed list).
+
 ## [0.5.0] - 2026-12-12
 
 ### Security

@@ -372,6 +372,27 @@ func psParseRegistry() []psParseBuilder {
 				psQuote(s), psBool(false), psBool(false))
 			return psFeatureHeader + "\n" + psFeatureUninstallBody + "\n" + call + "\n", nil
 		}},
+		{Name: "psLanguagePackReadBody", Render: func(s string) (string, error) {
+			return psLanguagePackHeader + "\n" + psLanguagePackReadBody + "\nRead-LanguagePack -Tag " + psQuote(s) + "\n", nil
+		}},
+		{Name: "psLanguagePackApplyBody", Render: func(s string) (string, error) {
+			in := LanguagePackInput{Language: s, Type: s, Source: s, InstallViaCapability: true, SetAsUserUILanguage: false, SetAsSystemUILanguage: false, User: s, InputMethod: s, AddInputMethod: true, RegionalFormat: s}
+			return psLanguagePackHeader + "\n" + psLanguagePackApplyBody + "\n" + applyCall(in, false) + "\n", nil
+		}},
+		{Name: "psLanguagePackDeleteBody", Render: func(s string) (string, error) {
+			return psLanguagePackHeader + "\n" + psLanguagePackDeleteBody + "\nRemove-LanguagePack -Tag " + psQuote(s) + "\n", nil
+		}},
+		{Name: "psCapabilityReadBody", Render: func(s string) (string, error) {
+			return psCapabilityHeader + "\n" + psCapabilityReadBody + "\nif (Ensure-CapabilityCmdlets) { Read-Capability -Name " + psQuote(s) + " }\n", nil
+		}},
+		{Name: "psCapabilityApplyBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("if (Ensure-CapabilityCmdlets) { Invoke-CapabilityApply -Name %s -Source %s -LimitAccess:$%s }",
+				psQuote(s), psQuote(s), psBool(false))
+			return psCapabilityHeader + "\n" + psCapabilityApplyBody + "\n" + call + "\n", nil
+		}},
+		{Name: "psCapabilityDeleteBody", Render: func(s string) (string, error) {
+			return psCapabilityHeader + "\n" + psCapabilityDeleteBody + "\nif (Ensure-CapabilityCmdlets) { Invoke-CapabilityRemove -Name " + psQuote(s) + " }\n", nil
+		}},
 		{Name: "psDirectoryCreateBody", Render: func(s string) (string, error) {
 			attrs, err := NormaliseDirectoryAttributes([]string{"readonly"})
 			if err != nil {
@@ -423,6 +444,60 @@ func psParseRegistry() []psParseBuilder {
 				"@@NAME@@", psQuote(s),
 			)
 			return psEnvVarHeader + "\n" + repl.Replace(psEnvVarDeleteBody), nil
+		}},
+		{Name: "buildApplyScript", Render: func(s string) (string, error) {
+			return buildApplyScript(SSHServerInput{
+				Port:                   psParseI64Ptr(2222),
+				PasswordAuthentication: BoolPtr(false),
+				PubkeyAuthentication:   BoolPtr(true),
+				PermitEmptyPasswords:   BoolPtr(false),
+				StrictModes:            BoolPtr(true),
+				ServiceStartup:         s,
+				ServiceState:           s,
+				FirewallEnabled:        BoolPtr(true),
+				AuthorizedKeys:         map[string]string{s: s},
+			}), nil
+		}},
+		{Name: "psSSHServerReadBody", Unseeded: true, Render: func(string) (string, error) {
+			return psSSHServerHeader + "\n" + psSSHServerReadBody, nil
+		}},
+		{Name: "psSSHServerApplyBody", Render: func(s string) (string, error) {
+			repl := strings.NewReplacer(
+				"@@PORT@@", "2222",
+				"@@PW@@", psQuote("yes"),
+				"@@PUB@@", psQuote("yes"),
+				"@@PERMIT@@", psQuote("no"),
+				"@@STRICT@@", psQuote("yes"),
+				"@@STARTUP@@", psQuote(s),
+				"@@STATE@@", psQuote(s),
+				"@@FW@@", "$true",
+				"@@KEYS@@", "@{"+psQuote(s)+" = "+psQuote(s)+"}",
+				"@@KEX@@", "$null",
+				"@@CIPHERS@@", "$null",
+				"@@MACS@@", "$null",
+				"@@HKA@@", "$null",
+				"@@AUTHMETHODS@@", "$null",
+				"@@LISTEN@@", "$null",
+				"@@ADDRFAM@@", "$null",
+				"@@PROTO@@", "$null",
+				"@@LOGLEVEL@@", "$null",
+				"@@SYSLOG@@", "$null",
+				"@@MAXAUTHTRIES@@", "$null",
+				"@@MAXSESSIONS@@", "$null",
+				"@@MAXSTARTUPS@@", "$null",
+				"@@LOGINGRACE@@", "$null",
+				"@@CAI@@", "$null",
+				"@@CACM@@", "$null",
+				"@@SUBSYSTEMS@@", "$null",
+				"@@EXTRA@@", "$null",
+				"@@MATCHBLOCKS@@", "$null",
+				"@@HOSTKEYS@@", "$null",
+				"@@ROTATE@@", "$false",
+			)
+			return psSSHServerHeader + "\n" + repl.Replace(psSSHServerApplyBody), nil
+		}},
+		{Name: "psSSHServerDeleteBody", Unseeded: true, Render: func(string) (string, error) {
+			return psSSHServerHeader + "\n" + psSSHServerDeleteBody, nil
 		}},
 		{Name: "psRegistryValueSetBody", Render: func(s string) (string, error) {
 			repl := strings.NewReplacer(
@@ -710,6 +785,29 @@ func psParseRegistry() []psParseBuilder {
 				"@@LOCALPORT@@", "0",
 			).Replace(mgmtPathPSBody), nil
 		}},
+		{Name: "psPagefileSetBody", Render: func(s string) (string, error) {
+			// Production-exact substitution shape: the desired flag as
+			// $true/$false, the formatted PagingFiles entries via
+			// psQuoteList, and the preflight hashtable literals via
+			// psQuote — here the seed stands in for the entry and the
+			// preflight letter/canonical so it must survive only inside
+			// single-quoted literals.
+			preflight := "@(@{ letter = " + psQuote(s) + "; canonical = " + psQuote(s) + "; initial = 1024; maximum = 2048 })"
+			repl := strings.NewReplacer(
+				"@@DESIRED_AUTO@@", "$false",
+				"@@DESIRED_ENTRIES@@", psQuoteList([]string{s}),
+				"@@PREFLIGHT@@", preflight,
+			)
+			return psPagefileHeader + "\n" + repl.Replace(psPagefileSetBody), nil
+		}},
+		{Name: "psPagefilePreflightBody", Render: func(s string) (string, error) {
+			// Read-only pre-flight body: only the @@PREFLIGHT@@
+			// hashtable literal is substituted (via psQuote), exactly
+			// as preflightPagefileVolumes renders it in production.
+			preflight := "@(@{ letter = " + psQuote(s) + "; canonical = " + psQuote(s) + "; initial = 1024; maximum = 2048 })"
+			repl := strings.NewReplacer("@@PREFLIGHT@@", preflight)
+			return psPagefileHeader + "\n" + repl.Replace(psPagefilePreflightBody), nil
+		}},
 
 		// *Header consts (shared envelope prelude included by construction).
 		{Name: "psEnvelopePrelude", Unseeded: true, Render: psParseOk(psEnvelopePrelude)},
@@ -720,6 +818,8 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psDirectoryHeader", Unseeded: true, Render: psParseOk(psDirectoryHeader)},
 		{Name: "psDomainMembershipHeader", Unseeded: true, Render: psParseOk(psDomainMembershipHeader)},
 		{Name: "psFeatureHeader", Unseeded: true, Render: psParseOk(psFeatureHeader)},
+		{Name: "psLanguagePackHeader", Unseeded: true, Render: psParseOk(psLanguagePackHeader)},
+		{Name: "psCapabilityHeader", Unseeded: true, Render: psParseOk(psCapabilityHeader)},
 		{Name: "psOSInfoHeader", Unseeded: true, Render: psParseOk(psOSInfoHeader)},
 		{Name: "psSmbShareHeader", Unseeded: true, Render: psParseOk(psSmbShareHeader)},
 		{Name: "psNTPHeader", Unseeded: true, Render: psParseOk(psNTPHeader)},
@@ -729,6 +829,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "lgPsHeader", Unseeded: true, Render: psParseOk(lgPsHeader)},
 		{Name: "luPsHeader", Unseeded: true, Render: psParseOk(luPsHeader)},
 		{Name: "psEnvVarHeader", Unseeded: true, Render: psParseOk(psEnvVarHeader)},
+		{Name: "psSSHServerHeader", Unseeded: true, Render: psParseOk(psSSHServerHeader)},
 		{Name: "psRegistryValueHeader", Unseeded: true, Render: psParseOk(psRegistryValueHeader)},
 		{Name: "psFileHeader", Unseeded: true, Render: psParseOk(psFileHeader)},
 		{Name: "psFileACLHeader", Unseeded: true, Render: psParseOk(psFileACLHeader)},
@@ -748,6 +849,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psStorageHeader", Unseeded: true, Render: psParseOk(psStorageHeader)},
 		{Name: "wpHeader", Unseeded: true, Render: psParseOk(wpHeader)},
 		{Name: "dscPsHeader", Unseeded: true, Render: psParseOk(dscPsHeader)},
+		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
 
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses
@@ -851,6 +953,10 @@ try {
 		}},
 		{Name: "representative/timezone_read", Unseeded: true, Render: func(string) (string, error) {
 			return psTimezoneHeader + "\ntry { $s = Read-TimezoneState; Emit-OK $s } catch { Emit-Err (Classify-Timezone $_) $_.Exception.Message @{} }", nil
+		}},
+		{Name: "representative/pagefile_read", Unseeded: true, Render: func(string) (string, error) {
+			// Production-exact copy of PagefileClientImpl.readState script.
+			return psPagefileHeader + "\ntry { $s = Read-PagefileState; Emit-OK $s } catch { Emit-Err (Classify-Pagefile $_.Exception.Message) $_.Exception.Message @{} }", nil
 		}},
 		{Name: "representative/local_group_create", Render: func(s string) (string, error) {
 			qName, qDesc := psQuote(s), psQuote(s)

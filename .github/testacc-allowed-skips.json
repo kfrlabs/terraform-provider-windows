@@ -112,6 +112,11 @@
       "comment": "Partition tests attach a throwaway VHDX via diskpart and require opt-in WINDOWS_ACC_STORAGE=1, which is unset in CI, so the skip is expected."
     },
     {
+      "pattern": "^TestAccWindowsPartitionDataSource",
+      "reasons": ["WINDOWS_ACC_STORAGE"],
+      "comment": "Partition datasource tests share the storage gate (throwaway VHDX via diskpart, opt-in WINDOWS_ACC_STORAGE=1 unset in CI, skip expected)."
+    },
+    {
       "pattern": "^TestAccWindowsVolume_",
       "reasons": ["WINDOWS_ACC_STORAGE"],
       "comment": "Volume tests attach a throwaway VHDX via diskpart and require opt-in WINDOWS_ACC_STORAGE=1, which is unset in CI, so the skip is expected."
@@ -125,6 +130,21 @@
       "pattern": "^TestAccWindowsPowerPlan",
       "reasons": ["unsupported", "immutable"],
       "comment": "Power plans are unavailable where the target shares the host power policy (lab container): the mutability probe skips instead of failing, naming the typed unsupported kind or the immutable condition. The InvalidPlan plan-time test matches the pattern but never skips."
+    },
+    {
+      "pattern": "^TestAccWindowsLanguagePack_",
+      "reasons": ["host servicing stack denies FoD install"],
+      "comment": "FoD language-capability install is refused by the host servicing stack (CBS E_ACCESSDENIED / Access is denied, raw-reproducible on lab 203 and GH runners via Add-WindowsCapability outside Terraform); the full FoD lifecycle needs a host whose CBS permits language-capability install, so the probe skips instead of failing."
+    },
+    {
+      "pattern": "^TestAccWindowsCapability_(Basic|UpdateInPlace|ForceNew|Import|Drift|Delete)$",
+      "reasons": ["transitional state", "host servicing stack denies FoD install"],
+      "comment": "The capability suite reuses one name per host; a previous test's destroy leaves it UninstallPending in CBS on the shared GH runner (the default OpenSSH.Server is the sshd transport there, so the removal is reboot-gated and cannot settle mid-lane: quoted CI failures 'Kind: transitional_state, install_state=UninstallPending, operation=create'). Create correctly refuses transitional states, so the per-test live probe skips with this exact needle instead of cascading failures; the first test and both data-source tests already ran live, and on hosts where the uninstall settles without a reboot these tests run; the probe's permission_denied FoD refusal likewise skips with 'host servicing stack denies FoD install' (same needle as the LanguagePack entry above, matching the probe's designed environmental skip). The plan-time LimitAccessWithoutSource test matches no pattern and never skips here."
+    },
+    {
+      "pattern": "^TestAccWindowsSSHServerDataSource_NotFound$",
+      "reasons": ["sshd installed on target; not_found path covered by unit tests"],
+      "comment": "sshd is necessarily installed on every acceptance target (it is the transport), so the NotFound branch is unreachable live; covered by unit tests with a fake client."
     }
   ]
 }

@@ -129,6 +129,7 @@ summary_path: <work/acc/<r>/cycles-<TS>/SUMMARY.md>
 provider_bugs_found: [<ids>]
 provider_bugs_fixed: [<ids>]
 provider_bugs_open: [<ids>]
+maturity: {level: <Mature|Partial|unchanged>, commit: <sha or empty>}
 pr_url: <PR URL or empty>
 leftovers: [<objects left on 203>]
 ```

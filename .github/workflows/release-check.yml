@@ -74,3 +74,18 @@ jobs:
         with:
           version: v2
           args: release --snapshot --clean --skip=sign
+
+      # The Terraform Registry accepts only zip and manifest entries in
+      # SHA256SUMS and rejected v0.5.0 for its .sbom.json lines: fail
+      # here if SBOMs ever leak back into the checksummed set.
+      - name: snapshot SHA256SUMS excludes SBOMs
+        run: |
+          sums=$(ls dist/*_SHA256SUMS)
+          echo "== $sums =="
+          cat "$sums"
+          if grep -q '\.sbom\.json' "$sums"; then
+            echo "::error::SHA256SUMS contains .sbom.json entries; the Terraform Registry rejects them (see sboms/checksum.ids in .goreleaser.yml)"
+            exit 1
+          fi
+          grep -q '_manifest\.json' "$sums" || { echo "::error::SHA256SUMS is missing the registry manifest entry"; exit 1; }
+          grep -q '\.zip$' "$sums" || { echo "::error::SHA256SUMS contains no archive entries"; exit 1; }
