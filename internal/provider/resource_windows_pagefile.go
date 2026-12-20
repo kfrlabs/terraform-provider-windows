@@ -654,12 +654,6 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	var prior windowsPagefileModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	_ = prior
 
 	updateTimeout, diags := plan.Timeouts.Update(ctx, pagefileDefaultTimeout)
 	resp.Diagnostics.Append(diags...)
