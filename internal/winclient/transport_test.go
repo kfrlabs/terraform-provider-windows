@@ -1438,6 +1438,13 @@ func TestDialStalledHandshakeBoundedByTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "handshake") {
 		t.Errorf("expected a handshake error, got: %v", err)
 	}
+	// F10 constraint: a cfg-timeout-only expiry (background ctx, no ctx
+	// deadline) is a pure connect-budget expiry and must NOT be
+	// reclassified as an operation timeout, even though the socket
+	// failure wraps os.ErrDeadlineExceeded under the hood.
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Errorf("cfg-only handshake expiry must stay a plain transport error, got context error: %v", err)
+	}
 	// The 2s connect budget must bound the call: fail fast is wrong (the
 	// budget was not honoured), hanging past a generous margin is wrong.
 	if elapsed < 500*time.Millisecond {
@@ -1476,6 +1483,152 @@ func TestDialStalledHandshakeAbortedByContextCancel(t *testing.T) {
 		t.Errorf("dial took %v to honour cancellation (5m configured timeout)", elapsed)
 	}
 	t.Logf("dial aborted after %v: %v", elapsed, err)
+}
+
+// F10 (acc-cycle 2612201206): when the ctx deadline is the bound that
+// fired during the handshake, the classification must be deterministic.
+// Pre-fix, dial set the socket deadline to the ctx deadline and sampled
+// only ctx.Err(): if the netpoller timer won, the failure wrapped
+// os.ErrDeadlineExceeded with ctx.Err() still nil and dial returned the
+// plain wrap, which runEnvelope classified as transport (Kind unknown)
+// instead of timeout — observed 2 of 4 live attempts. The cases below
+// pin dialFailureContextError with a fixed clock (no scheduling race),
+// including the exact pre-fix losing shape: ctx-derived bound, socket
+// i/o timeout, ctx.Err() still nil.
+func TestDialFailureContextErrorClassification(t *testing.T) {
+	base := time.Now()
+	bound := base.Add(100 * time.Millisecond)
+	osTimeout := fmt.Errorf("ssh: handshake failed: write tcp 127.0.0.1:1->127.0.0.1:2: %w", os.ErrDeadlineExceeded)
+	authFailure := errors.New("ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password], no supported methods remain")
+	refused := errors.New("dial tcp 127.0.0.1:22: connect: connection refused")
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	expiredCtx, cancelExpired := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancelExpired()
+	time.Sleep(10 * time.Millisecond)
+	if expiredCtx.Err() == nil {
+		t.Fatal("test setup: context must be expired")
+	}
+
+	tests := []struct {
+		name        string
+		ctx         context.Context
+		err         error
+		bound       time.Time
+		boundIsCtx  bool
+		now         time.Time
+		want        error // nil = plain transport classification
+		wantNotHint error
+	}{
+		{
+			name: "socket deadline won race, ctx not yet marked done",
+			ctx:  context.Background(), err: osTimeout, bound: bound, boundIsCtx: true,
+			now: base.Add(50 * time.Millisecond), want: context.DeadlineExceeded,
+		},
+		{
+			name: "now at ctx-derived bound, generic handshake error",
+			ctx:  context.Background(), err: errors.New("ssh: handshake failed: EOF"), bound: bound, boundIsCtx: true,
+			now: bound, want: context.DeadlineExceeded,
+		},
+		{
+			name: "now past ctx-derived bound, generic handshake error",
+			ctx:  context.Background(), err: errors.New("ssh: handshake failed: EOF"), bound: bound, boundIsCtx: true,
+			now: base.Add(150 * time.Millisecond), want: context.DeadlineExceeded,
+		},
+		{
+			name: "explicit cancel keeps ctx error",
+			ctx:  cancelledCtx, err: errors.New("ssh: handshake failed: read tcp: use of closed network connection"),
+			bound: bound, boundIsCtx: false, now: base, want: context.Canceled, wantNotHint: context.DeadlineExceeded,
+		},
+		{
+			name: "expired ctx keeps ctx error",
+			ctx:  expiredCtx, err: errors.New("ssh: handshake failed: EOF"),
+			bound: bound, boundIsCtx: false, now: base, want: context.DeadlineExceeded,
+		},
+		{
+			name: "cfg-only socket deadline stays plain",
+			ctx:  context.Background(), err: osTimeout, bound: bound, boundIsCtx: false,
+			now: base.Add(150 * time.Millisecond), want: nil, wantNotHint: context.DeadlineExceeded,
+		},
+		{
+			name: "cfg-only bound passed with live ctx stays plain",
+			ctx:  context.Background(), err: errors.New("ssh: handshake failed: EOF"), bound: bound, boundIsCtx: false,
+			now: base.Add(150 * time.Millisecond), want: nil, wantNotHint: context.DeadlineExceeded,
+		},
+		{
+			name: "auth failure before ctx deadline stays plain",
+			ctx:  context.Background(), err: authFailure, bound: bound, boundIsCtx: true,
+			now: base.Add(50 * time.Millisecond), want: nil, wantNotHint: context.DeadlineExceeded,
+		},
+		{
+			name: "connection refused before ctx deadline stays plain",
+			ctx:  context.Background(), err: refused, bound: bound, boundIsCtx: true,
+			now: base.Add(50 * time.Millisecond), want: nil, wantNotHint: context.DeadlineExceeded,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dialFailureContextError(tc.ctx, tc.err, tc.bound, tc.boundIsCtx, tc.now)
+			if tc.want == nil {
+				if got != nil {
+					t.Errorf("got %v, want nil (plain transport classification)", got)
+				}
+				return
+			}
+			if !errors.Is(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+			if tc.wantNotHint != nil && errors.Is(got, tc.wantNotHint) {
+				t.Errorf("got %v, must not also match %v", got, tc.wantNotHint)
+			}
+		})
+	}
+}
+
+// F10 live shape at unit scale: a SHORT ctx timeout against a LONG cfg
+// timeout, dialling the silent listener, repeated. Every iteration must
+// classify as context.DeadlineExceeded. A single-shot assertion passes
+// ~half the time pre-fix (socket timer vs context timer race), so the
+// repetition is the point; post-fix the translation at the dial site
+// (and, for the 1ms shape, possibly at the TCP stage dial enters first)
+// makes every iteration deterministic. 100ms keeps the TCP connect on
+// loopback comfortably inside the window so the handshake stage is the
+// one exercised; 1ms mirrors the regress-F10 live config where either
+// connect stage may be the one the deadline lands in.
+func TestDialStalledHandshakeCtxDeadlineClassifiesTimeoutRepeatedly(t *testing.T) {
+	_, port := startSilentListener(t)
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: port, Username: "tester",
+		Password: "secret", InsecureIgnoreHostKey: BoolPtr(true), Timeout: 5 * time.Minute,
+	})
+
+	for _, timeout := range []time.Duration{100 * time.Millisecond, time.Millisecond} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			for i := 0; i < 20; i++ {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				start := time.Now()
+				_, _, err := c.dial(ctx)
+				elapsed := time.Since(start)
+				cancel()
+				if err == nil {
+					t.Fatalf("iteration %d: expected an error with a %s ctx timeout, got nil", i, timeout)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("iteration %d: expected context.DeadlineExceeded, got: %v", i, err)
+				}
+				if errors.Is(err, context.Canceled) {
+					t.Errorf("iteration %d: deadline expiry must not classify as canceled: %v", i, err)
+				}
+				// The ctx bound, not the 5m cfg timeout, must bound the
+				// call. Generous ceiling: any value near it means the
+				// cfg budget leaked through.
+				if elapsed > 10*time.Second {
+					t.Errorf("iteration %d: dial took %v with a %s ctx timeout (5m cfg timeout)", i, elapsed, timeout)
+				}
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
