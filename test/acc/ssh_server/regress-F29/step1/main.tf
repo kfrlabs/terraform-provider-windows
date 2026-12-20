@@ -11,7 +11,7 @@ resource "windows_ssh_server" "this" {
   service_state           = "running"
   firewall_enabled        = true
 
-  kex_algorithms = ["ecdh-sha2-nistp384", "curve25519-sha256@libssh.org"]
+  kex_algorithms      = ["ecdh-sha2-nistp384", "curve25519-sha256@libssh.org"]
   ciphers             = ["aes256-gcm@openssh.com"]
   macs                = ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com"]
   host_key_algorithms = ["rsa-sha2-512", "ssh-ed25519"]

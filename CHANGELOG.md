@@ -117,6 +117,18 @@ All notable changes to this project will be documented in this file.
   non-allowlisted ACE and re-reads the ACL, requiring owner SYSTEM
   (`S-1-5-18`) and FullControl ACEs for SYSTEM and Administrators
   (`S-1-5-32-544`) only, throwing before any swap/restart on residue.
+- `windows_ssh_server`: omitting previously configured lists (gap-4,
+  `host_keys`, `subsystems`, `match_blocks`) now plans empty (prior
+  state preserved via `UseStateForUnknown` plus a `ModifyPlan` rescue
+  of the computed trio) instead of a perpetual known-after-apply diff
+  on `host_key_fingerprints`/`config_hash`/`authorized_keys_paths`
+  that made the follow-up plan exit 2. The rescue compares
+  `host_keys` on type/bits/path only, restores nested
+  fingerprint/public_key from prior state, and resets copied
+  bits/path to unknown on a cross-type retype so a retyped key never
+  inherits a stale fingerprint; real changes still plan and apply
+  normally, and `config_hash` is never planned from prior state on a
+  real change.
 - `windows_ssh_server`: three acceptance-driven fixes. Managed
   `match_blocks` read-back no longer drops the first block (the
   globals/tail split now starts at the first managed-match

@@ -730,7 +730,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 	}
 
 	// String scalar: log_level omitted (null config, unknown planned).
-	logAttr := s.Attributes["log_level"].(schema.StringAttribute)
+	logAttr, ok := s.Attributes["log_level"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("log_level: expected schema.StringAttribute, got %T", s.Attributes["log_level"])
+	}
 	gotLog := applyString("log_level", logAttr.PlanModifiers,
 		types.StringUnknown(), types.StringNull(), types.StringValue("VERBOSE"), priorState)
 	if gotLog.IsUnknown() || gotLog.ValueString() != "VERBOSE" {
@@ -750,7 +753,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 	}
 
 	// Int64 scalar: port omitted.
-	portAttr := s.Attributes["port"].(schema.Int64Attribute)
+	portAttr, ok := s.Attributes["port"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("port: expected schema.Int64Attribute, got %T", s.Attributes["port"])
+	}
 	gotPort := applyInt64("port", portAttr.PlanModifiers,
 		types.Int64Unknown(), types.Int64Null(), types.Int64Value(2222), priorState)
 	if gotPort.IsUnknown() || gotPort.ValueInt64() != 2222 {
@@ -759,7 +765,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 
 	// Bool scalar: strict_modes omitted (prior false is a known value
 	// and must stay known-false, not unknown).
-	strictAttr := s.Attributes["strict_modes"].(schema.BoolAttribute)
+	strictAttr, ok := s.Attributes["strict_modes"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("strict_modes: expected schema.BoolAttribute, got %T", s.Attributes["strict_modes"])
+	}
 	gotStrict := applyBool("strict_modes", strictAttr.PlanModifiers,
 		types.BoolUnknown(), types.BoolNull(), types.BoolValue(false), priorState)
 	if gotStrict.IsUnknown() || gotStrict.ValueBool() {
@@ -767,7 +776,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 	}
 
 	// String list: kex_algorithms omitted (the scenario-05 shape).
-	kexAttr := s.Attributes["kex_algorithms"].(schema.ListAttribute)
+	kexAttr, ok := s.Attributes["kex_algorithms"].(schema.ListAttribute)
+	if !ok {
+		t.Fatalf("kex_algorithms: expected schema.ListAttribute, got %T", s.Attributes["kex_algorithms"])
+	}
 	kexState := strList([]string{"curve25519-sha256@libssh.org", "ecdh-sha2-nistp384"})
 	gotKex := applyList("kex_algorithms", kexAttr.PlanModifiers,
 		types.ListUnknown(types.StringType), types.ListNull(types.StringType), kexState, priorState)
@@ -789,7 +801,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 	}
 
 	// Map: authorized_keys omitted.
-	keysAttr := s.Attributes["authorized_keys"].(schema.MapAttribute)
+	keysAttr, ok := s.Attributes["authorized_keys"].(schema.MapAttribute)
+	if !ok {
+		t.Fatalf("authorized_keys: expected schema.MapAttribute, got %T", s.Attributes["authorized_keys"])
+	}
 	keysState, d := types.MapValueFrom(ctx, types.StringType, map[string]string{"alice": "ssh-ed25519 AAAA alice"})
 	if d.HasError() {
 		t.Fatalf("MapValueFrom: %v", d)
@@ -802,7 +817,10 @@ func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
 	}
 
 	// Nested list: subsystems omitted.
-	subsAttr := s.Attributes["subsystems"].(schema.ListNestedAttribute)
+	subsAttr, ok := s.Attributes["subsystems"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("subsystems: expected schema.ListNestedAttribute, got %T", s.Attributes["subsystems"])
+	}
 	subsState := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}})
 	subsElem := types.ObjectType{AttrTypes: sshServerSubsystemAttrTypes()}
 	gotSubs := applyList("subsystems", subsAttr.PlanModifiers,
@@ -826,7 +844,10 @@ func TestWindowsSSHServerResource_TokenRemovalPlansPriorToken(t *testing.T) {
 	priorState := sshServerState(t, map[string]tftypes.Value{
 		"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
 	})
-	tokenAttr := s.Attributes["host_key_regenerate_on_change"].(schema.StringAttribute)
+	tokenAttr, ok := s.Attributes["host_key_regenerate_on_change"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("host_key_regenerate_on_change: expected schema.StringAttribute, got %T", s.Attributes["host_key_regenerate_on_change"])
+	}
 	applyToken := func(planned, cfg, stateVal types.String) types.String {
 		t.Helper()
 		out := planned
@@ -916,9 +937,18 @@ func TestWindowsSSHServerResource_HostKeysNestedBitsPathSetToOmit(t *testing.T) 
 	})
 	createState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(sshServerObjType(), nil)}
 
-	hkAttr := s.Attributes["host_keys"].(schema.ListNestedAttribute)
-	bitsAttr := hkAttr.NestedObject.Attributes["bits"].(schema.Int64Attribute)
-	pathAttr := hkAttr.NestedObject.Attributes["path"].(schema.StringAttribute)
+	hkAttr, ok := s.Attributes["host_keys"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("host_keys: expected schema.ListNestedAttribute, got %T", s.Attributes["host_keys"])
+	}
+	bitsAttr, ok := hkAttr.NestedObject.Attributes["bits"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("host_keys.bits: expected schema.Int64Attribute, got %T", hkAttr.NestedObject.Attributes["bits"])
+	}
+	pathAttr, ok := hkAttr.NestedObject.Attributes["path"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("host_keys.path: expected schema.StringAttribute, got %T", hkAttr.NestedObject.Attributes["path"])
+	}
 
 	applyBits := func(planned, cfg, stateVal types.Int64, st tfsdk.State) types.Int64 {
 		t.Helper()
