@@ -34,6 +34,10 @@
 //     grandchild logs its outcome to the absolute path
 //     %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log
 //     (valid in both user and SYSTEM contexts; $env:TEMP is not).
+//     The envelope carries detached_action=restart|stop|none and the Go
+//     layer verifies the detached action actually landed (bounded,
+//     ctx-aware poll in ssh_server_verify.go, F23a) before reporting
+//     success — an OK envelope alone is never proof sshd returned.
 //
 // Security invariants:
 //   - User-supplied values (directives, keys, usernames) are interpolated
@@ -53,16 +57,44 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SSHServerClientImpl is the PowerShell/SSH-backed SSHServerClient.
 type SSHServerClientImpl struct {
 	c *Client
+
+	// Post-detached-action verification seams (F23a; see
+	// ssh_server_verify.go). Production defaults are set by
+	// NewSSHServerClient; unit tests override them with tiny durations
+	// and fake probes so no test sleeps real seconds. A zero duration
+	// or nil func falls back to the production default at verify time,
+	// so a directly-constructed impl (no New) still verifies with the
+	// production bounds.
+	verifyFuse         time.Duration
+	verifyTimeout      time.Duration
+	verifyStopTimeout  time.Duration
+	verifyInterval     time.Duration
+	verifyProbeTimeout time.Duration
+	verifyReadTimeout  time.Duration
+	verifyNow          func() time.Time
+	verifySleep        func(ctx context.Context, d time.Duration) error
+	verifyRead         func(ctx context.Context) (*SSHServerState, error)
+	verifyBannerProbe  func(ctx context.Context, addr string, timeout time.Duration) (sshServerBannerProbeResult, error)
+	verifyDrainIdle    func()
 }
 
 // NewSSHServerClient constructs an SSHServerClientImpl wrapping the given SSH Client.
 func NewSSHServerClient(c *Client) *SSHServerClientImpl {
-	return &SSHServerClientImpl{c: c}
+	return &SSHServerClientImpl{
+		c:                  c,
+		verifyFuse:         sshServerVerifyFuseDefault,
+		verifyTimeout:      sshServerVerifyTimeoutDefault,
+		verifyStopTimeout:  sshServerVerifyStopTimeoutDefault,
+		verifyInterval:     sshServerVerifyIntervalDefault,
+		verifyProbeTimeout: sshServerVerifyProbeTimeoutDefault,
+		verifyReadTimeout:  sshServerVerifyReadTimeoutDefault,
+	}
 }
 
 // runSSHServerPowerShell is the hook used to execute PowerShell scripts on
@@ -121,6 +153,11 @@ type sshServerData struct {
 	AuthorizedKeys       map[string]string `json:"authorized_keys"`
 	HostKeyFingerprints  []string          `json:"host_key_fingerprints"`
 	Restarted            bool              `json:"restarted"`
+	// DetachedAction is the explicit detached grandchild intent emitted
+	// by the apply script (F23a): "restart", "stop" or "none". The
+	// legacy Restarted bool is retained for payload compatibility and
+	// used only as a fallback when DetachedAction is absent/unknown.
+	DetachedAction string `json:"detached_action"`
 
 	// Enhanced fields (issue #520 gaps 2-5). PS emits effective scalar
 	// values always (sshd default when the directive is absent) and
@@ -1682,6 +1719,15 @@ function Set-StrictKeyAcl([string]$Path, [string[]]$ExtraUsers, [switch]$ThrowOn
 }
 
 function Repair-HostKeyAcls([string]$SSHDir) {
+  # Tolerant legacy bulk repair (F23b secondary note): best-effort only.
+  # It stays tolerant deliberately because its call sites are the legacy
+  # null/empty host_keys safeguard (ssh-keygen -A just generated the
+  # keys) and Delete teardown, where a loud failure on a pre-existing
+  # key sshd already refuses/skips must not block teardown. The strict
+  # verified path is Repair-OneHostKeyAcl (purge-then-verify by SID),
+  # used for every managed generation/rotation/ensure/restore site;
+  # the bulk path never runs on the mono-rotation path. icacls exit
+  # codes are discarded here by design (legacy behavior preserved).
   $privs = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.EndsWith('.pub') })
   foreach ($k in $privs) {
     try { & icacls.exe $k.FullName /setowner 'SYSTEM' 2>&1 | Out-Null } catch {}
@@ -1808,18 +1854,26 @@ function Read-ManagedKeys([string]$SSHDir, [string]$AdminKeys) {
 //     the transport. Callers invoke the helper only immediately before
 //     Emit-OK (R2), so no remaining script work can burn the fuse.
 //
-// restarted=true is envelope-only: nothing in the Go layer consumes it,
-// and the same-script read-back already reflects the validated on-disk
-// config regardless of whether the detached restart later succeeds. The
-// grandchild appends one line per run to the ABSOLUTE log path
+// The envelope carries the detached intent explicitly as
+// detached_action=restart|stop|none (F23a; the legacy restarted bool is
+// still emitted), and the Go layer CONSUMES it: after an OK envelope
+// with detached_action=restart (or stop), Create/Update/Delete verify
+// in ssh_server_verify.go that sshd actually returned (T1 fresh
+// authenticated post-restart read, T2 capture-only banner/host-key
+// fingerprint tier) — or, for stop, that it no longer answers — before
+// reporting success. A verification failure is a loud SSHServerError
+// and no state is persisted, instead of the pre-F23 false success that
+// returned the same-script pre-restart read-back (which reflects the
+// validated on-disk config regardless of whether the detached action
+// later succeeds). The grandchild appends one line per run to the
+// ABSOLUTE log path
 // %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log
 // (Join-Path $env:SystemRoot 'Temp\...') recording success or the failure
 // message; unhandled grandchild errors (escaping the inner try/catch)
 // go to the matching .err file. SystemRoot\Temp is valid in both user
 // and SYSTEM contexts, unlike $env:TEMP which is context-dependent.
-// That log is the only signal of a detached failure (LOW 2, tempered
-// per R6). Operators can inspect that log (or the System event log sshd
-// writes to) when the service does not converge on the next refresh.
+// That log remains the operator diagnostic pointer named in the loud
+// verification error.
 //
 // It lives in its own const (composed only into the apply/delete scripts,
 // never read) so the read path carries no service-control code at all.
@@ -1857,6 +1911,54 @@ function Repair-OneHostKeyAcl([string]$Priv) {
   $ownOut = & icacls.exe $Priv /setowner 'SYSTEM' 2>&1
   if ($LASTEXITCODE -ne 0) { throw ('icacls /setowner SYSTEM failed for host key ' + $Priv + ' (exit ' + $LASTEXITCODE + '): ' + (($ownOut | Out-String).Trim() -replace '\s+', ' ')) }
   Set-StrictKeyAcl $Priv @() -ThrowOnFailure
+  # F23b purge-then-verify: /inheritance:r + /grant:r replace only the
+  # two named principals and do NOT purge an explicit ACE of another
+  # principal (e.g. a creator-owner ACE materialized on the temp key),
+  # and an icacls exit code of 0 therefore never proved the final ACL
+  # was strict — sshd refused the rotated RSA key on the wire while
+  # every repair exited 0. Enumerate the final ACL by SID, purge every
+  # non-allowlisted ACE (/remove:g, /remove:d for Deny), then re-read
+  # and VERIFY: owner SYSTEM (S-1-5-18) and Allow FullControl ACEs for
+  # SYSTEM (S-1-5-18) + Administrators (S-1-5-32-544) only, nothing
+  # inherited. Any residue throws naming path + offending SID + rights
+  # BEFORE any swap/restart can see the key (rotation catch restores
+  # backups; the old sshd keeps running on the old keys).
+  $allowed = @{'S-1-5-18' = $true; 'S-1-5-32-544' = $true}
+  $aclNow = Get-Acl -Path $Priv
+  $purged = @{}
+  foreach ($ace in @($aclNow.Access)) {
+    $sid = ''
+    try { $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$ace.IdentityReference.Value }
+    $isDeny = ([string]$ace.AccessControlType -eq 'Deny')
+    if ($allowed.ContainsKey($sid) -and -not $isDeny) { continue }
+    $purgeKey = $sid + '|' + [string]$ace.AccessControlType
+    if ($purged.ContainsKey($purgeKey)) { continue }
+    $purged[$purgeKey] = $true
+    $opt = '/remove:g'
+    if ($isDeny) { $opt = '/remove:d' }
+    $purgeArg = $sid
+    if ($sid -like 'S-1-*') { $purgeArg = '*' + $sid }
+    $purgeOut = & icacls.exe $Priv $opt $purgeArg 2>&1
+    if ($LASTEXITCODE -ne 0) { throw ('icacls ' + $opt + ' for non-allowlisted host key ACE failed for ' + $Priv + ' (SID ' + $sid + '): ' + (($purgeOut | Out-String).Trim() -replace '\s+', ' ')) }
+  }
+  $aclFinal = Get-Acl -Path $Priv
+  $ownerSid = ''
+  try { $ownerSid = ([System.Security.Principal.NTAccount]$aclFinal.Owner).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $ownerSid = [string]$aclFinal.Owner }
+  if ($ownerSid -ne 'S-1-5-18') { throw ('host key ACL verification failed for ' + $Priv + ': owner ' + $ownerSid + ' is not SYSTEM (S-1-5-18)') }
+  $seenSystem = $false
+  $seenAdmins = $false
+  $bad = @()
+  foreach ($ace in @($aclFinal.Access)) {
+    $sid = ''
+    try { $sid = $ace.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $sid = [string]$ace.IdentityReference.Value }
+    if ($sid -eq 'S-1-5-18') { $seenSystem = $true }
+    if ($sid -eq 'S-1-5-32-544') { $seenAdmins = $true }
+    if ((-not $allowed.ContainsKey($sid)) -or ([string]$ace.AccessControlType -ne 'Allow') -or ([string]$ace.FileSystemRights -ne 'FullControl') -or $ace.IsInherited) {
+      $bad += ($sid + ':' + [string]$ace.AccessControlType + ':' + [string]$ace.FileSystemRights)
+    }
+  }
+  if ($bad.Count -gt 0) { throw ('host key ACL verification failed for ' + $Priv + ': non-allowlisted ACE(s) remain after purge: ' + ($bad -join '; ') + ' (allowed: SYSTEM S-1-5-18 and Administrators S-1-5-32-544 with FullControl only)') }
+  if (-not $seenSystem -or -not $seenAdmins) { throw ('host key ACL verification failed for ' + $Priv + ': missing required SYSTEM (S-1-5-18) and/or Administrators (S-1-5-32-544) FullControl ACE') }
 }
 
 function Invoke-HostKeyGenerate([string]$Keygen, [string]$Priv, [string]$Type, [object]$Bits) {
@@ -2498,9 +2600,10 @@ const psSSHServerApplyBody = `
         # work. An inline Stop-Service would kill this managed session
         # before Emit-OK (same transport-kill as restart, F02). The stop
         # lands ~5 s after that launch; the state re-read below still
-        # observes 'running', which converges on the next refresh.
-        # Eventual consistency (LOW 3): service_state=stopped shows a ~5 s
-        # spurious diff (state says running until the detached stop lands).
+        # observes 'running' (pre-stop read-back). That is no longer
+        # silently persisted: the envelope carries detached_action=stop
+        # and the Go layer verifies the stop landed (bounded inverse
+        # poll, F23a) before returning success, then reports stopped.
         # Never Stop-Service inline here — always via the detached helper.
         $pendingStop = $true
         $stopScheduled = $true
@@ -2525,6 +2628,13 @@ const psSSHServerApplyBody = `
     $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
     $data = Get-ObservedData $parsed2 $SSHDir $Keygen $AdminKeys $FwName
     $data['restarted'] = $restarted
+    # F23a: surface the detached intent explicitly (stop was previously
+    # indistinguishable from none: $restarted stays $false for a stop).
+    # The Go layer consumes detached_action and verifies the detached
+    # restart/stop actually landed before reporting success.
+    $detachedAction = 'none'
+    if ($pendingStop) { $detachedAction = 'stop' } elseif ($pendingRestart) { $detachedAction = 'restart' }
+    $data['detached_action'] = $detachedAction
     # Dispatch the detached stop/restart only now (R2): launching here,
     # immediately before Emit-OK, starts the 5 s delay at envelope flush.
     # Stop wins over restart: pendingRestart is only set when no stop is
@@ -2715,6 +2825,13 @@ const psSSHServerDeleteBody = `
     $cur = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if ($cur -and $cur.Status -ne 'Running') { Start-Service -Name sshd -ErrorAction Stop }
 
+    # F23a: surface the detached intent in the envelope (delete
+    # previously emitted only @{deleted=$true}); the Go layer consumes
+    # detached_action and verifies the restart landed before success.
+    # Computed before the dispatch so only the closing brace stands
+    # between the invocation and Emit-OK (R2 schedule pin).
+    $detachedAction = 'none'
+    if ($pendingRestart) { $detachedAction = 'restart' }
     # Dispatch the detached restart only now (R2): launching here,
     # immediately before Emit-OK, starts the 5 s delay at envelope flush.
     # A launch failure throws (-ErrorAction Stop in the helper) into the
@@ -2723,7 +2840,7 @@ const psSSHServerDeleteBody = `
       Invoke-DetachedSshdRestart
     }
 
-    Emit-OK @{ deleted = $true }
+    Emit-OK @{ deleted = $true; detached_action = $detachedAction }
   } catch {
     Emit-Err (Classify-SSHServer $_.Exception.Message) $_.Exception.Message @{}
   }
@@ -2861,14 +2978,14 @@ func buildApplyScript(input SSHServerInput) string {
 	return repl.Replace(psSSHServerHeader + psSSHServerDetachedRestart + psSSHServerHostKeyHelpers + psSSHServerApplyBody)
 }
 
-// parseState unmarshals envelope data into an SSHServerState.
-func parseSSHServerState(resp *sshServerPSResponse) (*SSHServerState, error) {
+// parseSSHServerData unmarshals envelope data into sshServerData.
+func parseSSHServerData(resp *sshServerPSResponse) (*sshServerData, error) {
 	var data sshServerData
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, NewSSHServerError(SSHServerErrorUnknown,
 			"failed to parse sshd response data", err, nil)
 	}
-	return stateFromData(&data), nil
+	return &data, nil
 }
 
 // Create writes the sshd configuration atomically (temp file + `sshd -t`
@@ -2880,14 +2997,17 @@ func parseSSHServerState(resp *sshServerPSResponse) (*SSHServerState, error) {
 //
 // The restart is detached (queued ~5 s out via Invoke-DetachedSshdRestart,
 // launched immediately before Emit-OK) so the result envelope is delivered
-// before sshd drops the transport. restarted=true is envelope-only — the
-// Go layer does not consume it and the read-back already reflects the
-// on-disk config — so the detached grandchild's outcome line in
-// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
-// if the detached restart later fails.
-// Requesting service_state=stopped is eventually consistent: the returned
-// state still says running until the detached stop lands (~5 s) and
-// converges on the next refresh.
+// before sshd drops the transport. The envelope carries
+// detached_action=restart|stop|none (F23a) and this method CONSUMES it:
+// for restart/stop it verifies the detached action actually landed
+// (bounded, ctx-aware tiered poll in ssh_server_verify.go; first probe
+// only after the 5 s fuse plus margin, parked sessions drained) before
+// returning success, and a restart returns the post-restart fresh
+// read-back state (T1) instead of the pre-restart envelope state. If
+// sshd never returns (or never stops), Create fails loudly with an
+// SSHServerError naming the restart-log path and persists no state
+// (the provider returns on error before State.Set). detached_action=
+// none (no-op applies) skips verification entirely.
 //
 // Godoc: SSHServerClient.Create implementation.
 func (s *SSHServerClientImpl) Create(ctx context.Context, input SSHServerInput) (*SSHServerState, error) {
@@ -2898,9 +3018,17 @@ func (s *SSHServerClientImpl) Create(ctx context.Context, input SSHServerInput) 
 	if err != nil {
 		return nil, fmt.Errorf("ssh_server create: %w", err)
 	}
-	st, err := parseSSHServerState(resp)
+	data, err := parseSSHServerData(resp)
 	if err != nil {
 		return nil, fmt.Errorf("ssh_server create: %w", err)
+	}
+	st := stateFromData(data)
+	if action := detachedActionOf(data); action != sshServerDetachedActionNone {
+		verified, verr := s.verifyDetachedAction(ctx, "create", action, st)
+		if verr != nil {
+			return nil, fmt.Errorf("ssh_server create: %w", verr)
+		}
+		return verified, nil
 	}
 	return st, nil
 }
@@ -2931,16 +3059,17 @@ func (s *SSHServerClientImpl) Read(ctx context.Context) (*SSHServerState, error)
 // the effective config changed. The restart is detached (queued ~5 s out
 // via Invoke-DetachedSshdRestart, launched immediately before Emit-OK) so
 // the result envelope is delivered before sshd drops the transport.
-// restarted=true is envelope-only (not consumed by the Go layer; the
-// read-back already reflects the on-disk config), so the detached
-// grandchild's outcome line in
-// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
-// if the detached restart later fails. Port/auth changes may drop the
-// provider's own SSH session:
-// the apply completes server-side first, then the client reconnects with the
-// new endpoint/credentials. Requesting service_state=stopped is eventually
-// consistent: the returned state still says running until the detached stop
-// lands (~5 s) and converges on the next refresh; never stop sshd inline.
+// The envelope carries detached_action=restart|stop|none (F23a) and this
+// method CONSUMES it exactly like Create: restart/stop are verified
+// (bounded, ctx-aware tiered poll in ssh_server_verify.go) before
+// success is reported, a restart returns the post-restart fresh
+// read-back, and a stop that does not land fails loudly instead of
+// persisting a false running state. Port/auth changes may drop the
+// provider's own SSH session: the apply completes server-side first,
+// then the client reconnects with the new endpoint/credentials (for a
+// port change the authenticated tier is skipped by design and the
+// banner/fingerprint tier proves sshd returned on the new port — see
+// ssh_server_verify.go); never stop sshd inline.
 //
 // Godoc: SSHServerClient.Update implementation.
 func (s *SSHServerClientImpl) Update(ctx context.Context, input SSHServerInput) (*SSHServerState, error) {
@@ -2951,9 +3080,17 @@ func (s *SSHServerClientImpl) Update(ctx context.Context, input SSHServerInput) 
 	if err != nil {
 		return nil, fmt.Errorf("ssh_server update: %w", err)
 	}
-	st, err := parseSSHServerState(resp)
+	data, err := parseSSHServerData(resp)
 	if err != nil {
 		return nil, fmt.Errorf("ssh_server update: %w", err)
+	}
+	st := stateFromData(data)
+	if action := detachedActionOf(data); action != sshServerDetachedActionNone {
+		verified, verr := s.verifyDetachedAction(ctx, "update", action, st)
+		if verr != nil {
+			return nil, fmt.Errorf("ssh_server update: %w", verr)
+		}
+		return verified, nil
 	}
 	return st, nil
 }
@@ -2969,14 +3106,29 @@ func (s *SSHServerClientImpl) Update(ctx context.Context, input SSHServerInput) 
 // untouched); every admin-file rewrite is followed by a SYSTEM +
 // Administrators ACL repair so StrictModes=yes keeps accepting admin keys.
 // The post-restore restart is detached, launched immediately before
-// Emit-OK, and envelope-only like Update's; its outcome line in
-// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log is the only signal
-// if the detached restart later fails.
+// Emit-OK, and the delete envelope carries
+// detached_action=restart|none (F23a, previously only {deleted=true}).
+// Delete CONSUMES it: a restart is verified (bounded, ctx-aware tiered
+// poll in ssh_server_verify.go) before success is reported, and a
+// restart that never lands fails Delete loudly naming the
+// %SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.log path
+// instead of reporting teardown over a dead sshd.
 //
 // Godoc: SSHServerClient.Delete implementation.
 func (s *SSHServerClientImpl) Delete(ctx context.Context) error {
-	if _, err := s.runScript(ctx, "delete", psSSHServerHeader+psSSHServerDetachedRestart+psSSHServerDeleteBody); err != nil {
+	resp, err := s.runScript(ctx, "delete", psSSHServerHeader+psSSHServerDetachedRestart+psSSHServerDeleteBody)
+	if err != nil {
 		return fmt.Errorf("ssh_server delete: %w", err)
+	}
+	var delData sshServerDeleteData
+	if err := json.Unmarshal(resp.Data, &delData); err != nil {
+		return fmt.Errorf("ssh_server delete: %w", NewSSHServerError(SSHServerErrorUnknown,
+			"failed to parse sshd delete response data", err, nil))
+	}
+	if action := detachedActionOfDeleteData(&delData); action != sshServerDetachedActionNone {
+		if _, verr := s.verifyDetachedAction(ctx, "delete", action, nil); verr != nil {
+			return fmt.Errorf("ssh_server delete: %w", verr)
+		}
 	}
 	return nil
 }

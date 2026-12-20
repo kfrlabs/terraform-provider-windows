@@ -1559,9 +1559,10 @@ func TestSSHServerDetachedRestart_LogsOutcome(t *testing.T) {
 // TestSSHServerApply_StopIsDetached pins LOW 3: the DesiredState=stopped
 // branch must stay routed through the detached helper (never an inline
 // Stop-Service, which would kill the managed session before Emit-OK).
-// The stop lands ~5 s after the call returns, so service_state=stopped is
-// eventually consistent (returned state still says running until the
-// detached stop lands; converges on the next refresh).
+// The stop lands ~5 s after launch; since F23a the envelope carries
+// detached_action=stop and the Go layer verifies the stop landed
+// (bounded inverse poll) before returning success, reporting stopped —
+// no longer eventually consistent.
 func TestSSHServerApply_StopIsDetached(t *testing.T) {
 	script := sshServerFullApplyScript()
 	if !strings.Contains(script, "Invoke-DetachedSshdRestart -Stop") {
@@ -1689,7 +1690,7 @@ func TestSSHServerDetachedRestart_ScheduledImmediatelyBeforeEmitOK(t *testing.T)
 		}
 		fwRemoval := sshServerLineIndex(body, "Remove-NetFirewallRule -DisplayName $FwName")
 		startSvc := sshServerLineIndex(body, "$cur = Get-Service -Name sshd")
-		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true }")
+		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true; detached_action = $detachedAction }")
 		if fwRemoval < 0 || startSvc < 0 || emit < 0 {
 			t.Fatalf("delete body markers missing (fwRemoval=%d startSvc=%d emit=%d)", fwRemoval, startSvc, emit)
 		}
@@ -2660,6 +2661,37 @@ func TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify(t *testing.T) {
 		"if ($LASTEXITCODE -ne 0) { throw",
 		"Set-StrictKeyAcl $Priv @() -ThrowOnFailure",
 	)
+	// F23b purge-then-verify (after the strict grant): enumerate the
+	// final ACL by SID, purge non-allowlisted ACEs (/remove:g, Deny via
+	// /remove:d), then re-read and verify owner SYSTEM (S-1-5-18) +
+	// SYSTEM/Administrators FullControl-only, throwing with the
+	// offending SID/rights named. An extra explicit ACE (the rotated
+	// RSA adminlocalecritel:(M) case) must be purged or fail loudly —
+	// never pass on the icacls exit code alone.
+	sshServerAssertOrder(t, repair,
+		"Set-StrictKeyAcl $Priv @() -ThrowOnFailure",
+		"Get-Acl -Path $Priv",
+		"'/remove:g'",
+		"$aclFinal = Get-Acl -Path $Priv",
+		"host key ACL verification failed for ",
+	)
+	for _, frag := range []string{
+		"$allowed = @{'S-1-5-18' = $true; 'S-1-5-32-544' = $true}",
+		".Translate([System.Security.Principal.SecurityIdentifier]).Value",
+		"$opt = '/remove:d'",
+		"& icacls.exe $Priv $opt $purgeArg 2>&1",
+		"if ($LASTEXITCODE -ne 0) { throw ('icacls ' + $opt + ' for non-allowlisted host key ACE failed for '",
+		"if ($ownerSid -ne 'S-1-5-18') { throw ('host key ACL verification failed for '",
+		"[string]$ace.FileSystemRights -ne 'FullControl'",
+		"[string]$ace.AccessControlType -ne 'Allow'",
+		"-or $ace.IsInherited",
+		"non-allowlisted ACE(s) remain after purge: ",
+		"missing required SYSTEM (S-1-5-18) and/or Administrators (S-1-5-32-544) FullControl ACE",
+	} {
+		if !strings.Contains(repair, frag) {
+			t.Errorf("Repair-OneHostKeyAcl purge-then-verify must contain %q (F23b)", frag)
+		}
+	}
 	// The strict grant variant must capture icacls output and throw
 	// on a non-zero exit (mirroring the sshd_config repair), while
 	// the default tolerant form stays for authorized_keys user grants.

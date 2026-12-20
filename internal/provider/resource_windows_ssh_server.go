@@ -224,7 +224,7 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"The configuration is a **singleton**: the host always has exactly one `sshd_config`, so creating this resource " +
 			"never provisions anything new — it applies in place, validates every write with `sshd -t` before (re)starting sshd, " +
 			"and restarts sshd only when the effective config changed. Restarts and stops are detached (~5 s delay, launched via CIM `Win32_Process.Create` so they survive session teardown) so the result " +
-			"is delivered before sshd drops the transport; a restart is reported optimistically and the detached outcome is logged to " +
+			"is delivered before sshd drops the transport; the apply then verifies the detached restart/stop actually landed (bounded post-restart check; a restart that never returns fails loudly and persists no state) and the detached outcome is logged to " +
 			"`%SystemRoot%\\Temp\\terraform-windows_ssh_server-sshd-restart.log` on the target host. Globals are always written before the first `Match` block; " +
 			"`Match` blocks and unknown directives are preserved verbatim.\n\n" +
 			"**Destroy never uninstalls OpenSSH:** it removes managed `authorized_keys` entries and the managed firewall rule, " +
@@ -311,8 +311,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"service_state": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). stopped is eventually consistent (~5 s): the apply returns before the detached stop lands, so state briefly still reports running and converges on the next refresh.",
-				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). `stopped` is eventually consistent (~5 s): the apply returns before the detached stop lands, so state briefly still reports `running` and converges on the next refresh.",
+				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). stopped is verified before the apply returns: the detached stop is launched just before the result envelope and the client waits (bounded, context-aware) until sshd no longer answers, then reports stopped; a stop that does not land fails the apply loudly and persists no state.",
+				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). `stopped` is verified before the apply returns: the detached stop is launched just before the result envelope and the client waits (bounded, context-aware) until sshd no longer answers, then reports `stopped`; a stop that does not land fails the apply loudly and persists no state.",
 				Validators: []validator.String{
 					stringvalidator.OneOf(
 						winclient.SSHServerStateRunning,

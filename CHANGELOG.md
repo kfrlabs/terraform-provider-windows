@@ -99,6 +99,24 @@ All notable changes to this project will be documented in this file.
   missing digest still errors, and at apply a digest still unknown (resolved
   from config, falling back to plan) is refused before any plaintext-HTTP
   download is fetched (#518).
+- `windows_ssh_server`: detached sshd restarts/stops are now verified
+  before the apply returns success, and managed host-key ACLs are
+  purge-then-verified by SID. Previously a restart-triggering apply
+  reported `service_state=running` from the pre-restart read-back even
+  when the detached restart failed to bring sshd back (false success
+  over a dead sshd, the sole management channel), and a rotated host
+  key could swap in carrying an extra explicit ACE that sshd refuses.
+  Applies that restart sshd now wait (bounded, context-aware; 120 s
+  restart / 60 s stop budgets) for sshd to verifiably return — a fresh
+  authenticated read, or a capture-only banner/host-key-fingerprint
+  proof that never relaxes host-key verification — and fail loudly
+  with no state persisted if sshd does not return within the budget
+  (behavior change: such applies now error instead of exiting 0);
+  `stopped` is likewise verified before success instead of being
+  eventually consistent. Host-key repair now removes every
+  non-allowlisted ACE and re-reads the ACL, requiring owner SYSTEM
+  (`S-1-5-18`) and FullControl ACEs for SYSTEM and Administrators
+  (`S-1-5-32-544`) only, throwing before any swap/restart on residue.
 
 ## [0.5.0] - 2026-12-12
 
