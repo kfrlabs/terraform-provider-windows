@@ -50,6 +50,22 @@ All notable changes to this project will be documented in this file.
   read and `restart_pending` plus a reboot-required warning (the provider
   never reboots automatically). Import by exact capability name (e.g.
   `OpenSSH.Server~~~~0.0.1.0`).
+- `windows_pagefile` resource (#498): manages the Windows virtual-memory
+  pagefile pending configuration singleton on the target host — the
+  registry `PagingFiles` value plus the `Win32_ComputerSystem`
+  `AutomaticManagedPagefile` flag (flag written first, then the registry
+  value, with best-effort rollback and post-write verification). Either
+  `automatic_managed = true` lets Windows manage sizes for all drives, or
+  `volumes` lists per-drive entries (`drive_letter`, `initial_size_mb`,
+  `maximum_size_mb` — the `0`/`0` pair is the system-managed sentinel and
+  custom sizes are at least 2 MB — or `no_pagefile = true` assertions).
+  Drift compares the pending configuration only; `active_volumes` projects
+  the `Win32_PageFileUsage` runtime state and `reboot_required` reports a
+  pending reboot with a warning diagnostic (the provider never reboots the
+  host). The resource ID is the host MachineGuid; delete is state-only
+  unless `restore_on_destroy` re-applies the snapshot captured at creation
+  (or import) time. Import by any non-empty ID (the live pending
+  configuration is adopted). `timeouts` default to 10m.
 
 ### Data Sources
 
