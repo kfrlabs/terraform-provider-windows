@@ -420,6 +420,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewWindowsNetIPAddressResource,
 		NewWindowsNetRouteResource,
 		NewWindowsNTPResource,
+		NewWindowsPagefileResource,
 		NewWindowsPartitionResource,
 		NewWindowsPowerPlanResource,
 		NewWindowsRegistryValueResource,
