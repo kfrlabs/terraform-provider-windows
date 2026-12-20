@@ -60,6 +60,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsPagefileResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsPagefileResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsPagefileResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsPagefileResource)(nil)
 )
 
 // NewWindowsPagefileResource is the constructor registered in provider.go.
@@ -141,14 +142,50 @@ var (
 // for this Optional+Computed attribute:
 //
 //   - Unconfigured (config null) with a known prior state: reuse the
-//     prior state value (UseStateForUnknown semantics). Without this the
-//     computed list becomes unknown on every update — in automatic mode
-//     the projected empty list would never settle.
+//     prior state value (UseStateForUnknown semantics) — unless the
+//     planned automatic_managed mode is true, in which case the planned
+//     volumes are the empty list regardless of prior state (F03: a
+//     custom -> automatic flip that omits volumes must not resurrect the
+//     prior custom entries, which would fail apply with
+//     automatic_managed_conflict). Without the reuse the computed list
+//     becomes unknown on every update — in automatic mode the projected
+//     empty list would never settle.
 //   - Known planned list: sort the elements by canonical drive letter
-//     and canonicalise each drive_letter spelling (C:). State always
-//     projects volumes canonically sorted, so an unsorted or
-//     non-canonical-spelling configuration would otherwise produce a
-//     perpetual diff (and an inconsistent-result error).
+//     and try up to three sorted candidates through the same
+//     pagefileVolumesCandidateAllowed guard, canonical first (F02;
+//     the partitionGPTTypeCanonicalizeModifier /
+//     volumeFileSystemCanonicalizeModifier guard pattern): (1) the
+//     sorted list with canonical drive_letter spelling (C:); (2) the
+//     sorted list borrowing the prior-state drive_letter spelling at
+//     each landing index when the canonical letters match there (the
+//     element's own spelling otherwise); (3) the sorted list with each
+//     element's configured spelling preserved (a mere reorder). The
+//     first admitted candidate is assigned; when none is admitted the
+//     planned value — equal to config — is left untouched. Core
+//     forbids a planned leaf that disagrees with its non-null config
+//     leaf unless it exactly matches prior state at the same path, so
+//     on create (null/unknown prior state, or a prior list with no
+//     element at that index) or on a genuine change no candidate can
+//     rewrite a leaf to a non-matching value, and the guard checks
+//     every leaf at every index, so a sort that would land a resized
+//     element on a mismatching index is left untouched too, not just
+//     spelling rewrites. Why candidate (2) is needed: on create with
+//     an unsorted non-canonical config ([d, c]) every candidate is
+//     rejected and planned stays equal to config, but the state
+//     projection sorts while preserving the configured spellings
+//     (pagefileVolumesToListValue spelling map), recording [c, d].
+//     The canonical candidate [C:, D:] then matches neither config
+//     (leaf0 "d") nor prior state (leaf0 "c") at any index, so
+//     candidate (1) alone would leave planned [d, c] != state [c, d]
+//     forever — a perpetual reorder diff as Update re-projects the
+//     same sorted state. Candidate (2) rebuilds [c, d] by borrowing
+//     the prior spelling at each landing index, exactly equals prior
+//     state, and is admitted whole-list, so (with ModifyPlan) the
+//     second plan goes empty. On update where the canonical
+//     candidate already matches prior state — config "c" vs state
+//     "C:", or a mere reorder of otherwise unchanged volumes against
+//     canonical state — candidate (1) is still assigned first and
+//     the plan goes empty exactly as before.
 //
 // Elements whose drive letter is unknown, null or invalid are left
 // untouched: validation/apply surface the real problem, and a partially
@@ -165,12 +202,64 @@ func (m windowsPagefileVolumesPlanModifier) MarkdownDescription(ctx context.Cont
 	return m.Description(ctx)
 }
 
+// pagefilePlannedAutomaticManaged resolves the planned
+// automatic_managed sibling for the volumes plan modifier from
+// req.Config, falling back to req.Plan. The second result reports
+// whether a value was decidable at all: a null value means
+// "unconfigured" (the schema default false applies), an unknown value
+// means the mode cannot be judged yet. When neither config nor plan
+// carries a readable value (bare unit-test requests), it reports
+// undecidable so the caller leaves the planned value untouched — the
+// framework always populates both live. The schema guard mirrors the
+// iis_site precedent: bare requests without a schema keep working.
+func pagefilePlannedAutomaticManaged(ctx context.Context, req planmodifier.ListRequest) (types.Bool, bool) {
+	if req.Config.Schema != nil {
+		var automatic types.Bool
+		if diags := req.Config.GetAttribute(ctx, path.Root("automatic_managed"), &automatic); !diags.HasError() {
+			return automatic, true
+		}
+	}
+	if req.Plan.Schema != nil {
+		var automatic types.Bool
+		if diags := req.Plan.GetAttribute(ctx, path.Root("automatic_managed"), &automatic); !diags.HasError() {
+			return automatic, true
+		}
+	}
+	return types.BoolUnknown(), false
+}
+
 // PlanModifyList implements planmodifier.List.
-func (windowsPagefileVolumesPlanModifier) PlanModifyList(_ context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+func (windowsPagefileVolumesPlanModifier) PlanModifyList(ctx context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
 	if req.ConfigValue.IsNull() && !req.StateValue.IsNull() && !req.StateValue.IsUnknown() &&
 		(req.PlanValue.IsUnknown() || req.PlanValue.IsNull()) {
-		resp.PlanValue = req.StateValue
-		return
+		automatic, decided := pagefilePlannedAutomaticManaged(ctx, req)
+		switch {
+		case !decided || automatic.IsUnknown():
+			// Mode undecidable (unknown variable) or no readable
+			// config/plan (bare request): leave the planned value
+			// untouched instead of guessing a mode.
+			return
+		case !automatic.IsNull() && automatic.ValueBool():
+			// Automatic mode (F03): volumes must plan empty
+			// regardless of prior state. Reusing the prior
+			// custom entries here planned automatic_managed=true
+			// with volumes=[...], which apply then rejected with
+			// automatic_managed_conflict; the config validator
+			// already accepts null volumes as the documented
+			// automatic-mode spelling.
+			empty, diags := types.ListValue(pagefileVolumeElementObjectType(), []attr.Value{})
+			resp.Diagnostics.Append(diags...)
+			if diags.HasError() {
+				return
+			}
+			resp.PlanValue = empty
+			return
+		default:
+			// Custom mode (or null automatic_managed taking the
+			// schema default false): reuse prior state volumes.
+			resp.PlanValue = req.StateValue
+			return
+		}
 	}
 	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
 		return
@@ -180,15 +269,18 @@ func (windowsPagefileVolumesPlanModifier) PlanModifyList(_ context.Context, req 
 		return
 	}
 	type entry struct {
-		canonical string
-		value     types.Object
+		canonical    string
+		plannedObj   types.Object
+		canonicalObj types.Object
 	}
 	entries := make([]entry, 0, len(elems))
+	plannedObjs := make([]types.Object, 0, len(elems))
 	for _, elem := range elems {
 		obj, ok := elem.(types.Object)
 		if !ok || obj.IsUnknown() || obj.IsNull() {
 			return
 		}
+		plannedObjs = append(plannedObjs, obj)
 		attrs := obj.Attributes()
 		drive, ok := attrs["drive_letter"].(types.String)
 		if !ok || drive.IsUnknown() || drive.IsNull() {
@@ -198,27 +290,194 @@ func (windowsPagefileVolumesPlanModifier) PlanModifyList(_ context.Context, req 
 		if err != nil {
 			return
 		}
-		newAttrs := make(map[string]attr.Value, len(attrs))
-		for k, v := range attrs {
-			newAttrs[k] = v
+		newObj, built := pagefileVolumeWithDriveLetter(obj, canonical)
+		if !built {
+			return
 		}
-		newAttrs["drive_letter"] = types.StringValue(canonical)
-		newObj, diags := types.ObjectValue(pagefileVolumeElementAttrTypes(), newAttrs)
+		entries = append(entries, entry{canonical: canonical, plannedObj: obj, canonicalObj: newObj})
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].canonical < entries[j].canonical })
+
+	configElems, configValid, configOK := pagefileVolumeObjectElements(req.ConfigValue)
+	if !configOK || len(configElems) != len(entries) {
+		// No decodable configured list of matching length (bare
+		// request, or a null/unknown config list): the
+		// pre-modifier planned elements are the config-derived
+		// baseline core compares against.
+		configElems = plannedObjs
+		configValid = make([]bool, len(plannedObjs))
+		for i := range configValid {
+			configValid[i] = true
+		}
+	}
+	stateElems, stateValid, stateOK := pagefileVolumeObjectElements(req.StateValue)
+	if !stateOK {
+		stateElems, stateValid = nil, nil
+	}
+
+	// F02 guard: only assign a sorted candidate when every planned
+	// leaf at every index either equals its config leaf or exactly
+	// matches prior state (see pagefileVolumesCandidateAllowed), so
+	// no assigned leaf can trip core's "Provider produced invalid
+	// plan" check. Candidates are tried canonical first (preserving
+	// the established update convergence config "c" vs state "C:"),
+	// then the prior-spelling candidate, then the
+	// spelling-preserved reorder. The prior-spelling candidate is
+	// what makes a create with an unsorted non-canonical config
+	// ([d, c]) converge on the second plan: the projection sorts
+	// preserving spellings ([c, d]), and borrowing the prior
+	// spelling at each landing index rebuilds exactly that list,
+	// while the canonical candidate's leaf0 ("C:") matches neither
+	// config ("d") nor prior state ("c"). On create there is no
+	// prior state, so a non-canonical spelling ("c") admits only
+	// a candidate equal to config, and an unsorted config admits
+	// nothing — the planned value stays equal to config instead
+	// of crashing.
+	canonicalCandidate := make([]types.Object, len(entries))
+	priorSpellingCandidate := make([]types.Object, len(entries))
+	preservedCandidate := make([]types.Object, len(entries))
+	for i, e := range entries {
+		canonicalCandidate[i] = e.canonicalObj
+		preservedCandidate[i] = e.plannedObj
+		priorSpellingCandidate[i] = e.plannedObj
+		if i < len(stateElems) && i < len(stateValid) && stateValid[i] &&
+			!stateElems[i].IsNull() && !stateElems[i].IsUnknown() {
+			if priorDrive, ok := stateElems[i].Attributes()["drive_letter"].(types.String); ok &&
+				!priorDrive.IsNull() && !priorDrive.IsUnknown() {
+				if priorCanonical, err := winclient.NormalizePagefileDriveLetter(priorDrive.ValueString()); err == nil &&
+					priorCanonical == e.canonical {
+					if borrowed, built := pagefileVolumeWithDriveLetter(e.plannedObj, priorDrive.ValueString()); built {
+						priorSpellingCandidate[i] = borrowed
+					}
+				}
+			}
+		}
+	}
+	for _, candidate := range [][]types.Object{canonicalCandidate, priorSpellingCandidate, preservedCandidate} {
+		if !pagefileVolumesCandidateAllowed(candidate, configElems, stateElems, configValid, stateValid) {
+			continue
+		}
+		vals := make([]attr.Value, len(candidate))
+		for i, obj := range candidate {
+			vals[i] = obj
+		}
+		newList, diags := types.ListValue(pagefileVolumeElementObjectType(), vals)
 		if diags.HasError() {
 			return
 		}
-		entries = append(entries, entry{canonical: canonical, value: newObj})
-	}
-	sort.SliceStable(entries, func(i, j int) bool { return entries[i].canonical < entries[j].canonical })
-	vals := make([]attr.Value, 0, len(entries))
-	for _, e := range entries {
-		vals = append(vals, e.value)
-	}
-	newList, diags := types.ListValue(pagefileVolumeElementObjectType(), vals)
-	if diags.HasError() {
+		resp.PlanValue = newList
 		return
 	}
-	resp.PlanValue = newList
+}
+
+// pagefileVolumeWithDriveLetter returns obj with its drive_letter leaf
+// replaced by spelling. The second result is false when the rebuilt
+// object cannot be constructed (callers treat that as leave-untouched).
+func pagefileVolumeWithDriveLetter(obj types.Object, spelling string) (types.Object, bool) {
+	attrs := obj.Attributes()
+	newAttrs := make(map[string]attr.Value, len(attrs)+1)
+	for k, v := range attrs {
+		newAttrs[k] = v
+	}
+	newAttrs["drive_letter"] = types.StringValue(spelling)
+	newObj, diags := types.ObjectValue(pagefileVolumeElementAttrTypes(), newAttrs)
+	if diags.HasError() {
+		return types.Object{}, false
+	}
+	return newObj, true
+}
+
+// pagefileVolumeObjectElements decodes a volumes list value into its
+// object elements. The third result is false when the list itself is
+// null/unknown or holds a non-object element; per-element validity
+// (known, non-null) is reported separately so one unknown element
+// does not poison the remaining indexes.
+func pagefileVolumeObjectElements(v types.List) ([]types.Object, []bool, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, nil, false
+	}
+	elems := v.Elements()
+	objs := make([]types.Object, len(elems))
+	valid := make([]bool, len(elems))
+	for i, elem := range elems {
+		obj, ok := elem.(types.Object)
+		if !ok {
+			return nil, nil, false
+		}
+		objs[i] = obj
+		valid[i] = !obj.IsUnknown() && !obj.IsNull()
+	}
+	return objs, valid, true
+}
+
+// pagefileVolumesCandidateAllowed reports whether assigning candidate
+// (a sorted volumes list: canonical-spelling, prior-spelling or
+// spelling-preserved) as the planned value satisfies Terraform core's
+// planned-vs-config rule
+// (objchange.AssertPlanValid): either the candidate as a whole
+// exactly equals the prior-state list (core's whole-value exemption
+// for the volumes attribute, which also covers null size leaves of
+// no_pagefile elements that the per-leaf rule cannot exempt), or
+// every planned leaf exactly equals the config leaf at the same
+// index, or exactly equals the prior-state leaf at the same index
+// when both config and state leaves are non-null — with the sole
+// exception of a null-config computed leaf (no_pagefile,
+// Optional+Computed), which core allows a default to fill. Any
+// other leaf (a canonicalised spelling with no matching prior leaf,
+// a sorted element landing on an index whose config/prior leaves
+// differ, a genuine change) makes the candidate inadmissible, and
+// the caller leaves the planned value untouched. A nil/empty state
+// side (create, or a prior automatic empty list) therefore only
+// admits a candidate that is already leaf-for-leaf equal to config.
+func pagefileVolumesCandidateAllowed(candidate, configElems, stateElems []types.Object, configValid, stateValid []bool) bool {
+	if len(candidate) == len(stateElems) && len(candidate) > 0 {
+		matchesPrior := true
+		for i := range candidate {
+			if !stateValid[i] || !candidate[i].Equal(stateElems[i]) {
+				matchesPrior = false
+				break
+			}
+		}
+		if matchesPrior {
+			return true
+		}
+	}
+	leaves := []string{"drive_letter", "initial_size_mb", "maximum_size_mb", "no_pagefile"}
+	for i, candObj := range candidate {
+		if i >= len(configElems) || !configValid[i] {
+			return false
+		}
+		candAttrs := candObj.Attributes()
+		cfgAttrs := configElems[i].Attributes()
+		var stateAttrs map[string]attr.Value
+		stateOK := i < len(stateElems) && stateValid[i]
+		if stateOK {
+			stateAttrs = stateElems[i].Attributes()
+		}
+		for _, leaf := range leaves {
+			cand, ok := candAttrs[leaf]
+			if !ok {
+				return false
+			}
+			cfg, ok := cfgAttrs[leaf]
+			if !ok {
+				return false
+			}
+			if cand.Equal(cfg) {
+				continue
+			}
+			if leaf == "no_pagefile" && cfg.IsNull() {
+				continue
+			}
+			if stateOK {
+				if st, ok := stateAttrs[leaf]; ok && !st.IsNull() && !cfg.IsNull() && cand.Equal(st) {
+					continue
+				}
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // windowsPagefileVolumesPlanModifierFunc returns the volumes plan modifier.
@@ -287,8 +546,8 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 					Attributes: map[string]schema.Attribute{
 						"drive_letter": schema.StringAttribute{
 							Required:            true,
-							Description:         "Volume drive letter, e.g. C:. Accepted spellings are a single letter A-Z with an optional colon, case-insensitive (C, c:, C:). Canonical state spelling is the upper-case letter plus colon (C:).",
-							MarkdownDescription: "Volume drive letter, e.g. `C:`. Accepted spellings are a single letter `A`-`Z` with an optional colon, case-insensitive (`C`, `c:`, `C:`). Canonical state spelling is the upper-case letter plus colon (`C:`).",
+							Description:         "Volume drive letter, e.g. C:. Accepted spellings are a single letter A-Z with an optional colon, case-insensitive (C, c:, C:). The configured spelling is preserved in state; the canonical upper-case letter plus colon (C:) is used on import and by the data source, which have no configured spelling to preserve.",
+							MarkdownDescription: "Volume drive letter, e.g. `C:`. Accepted spellings are a single letter `A`-`Z` with an optional colon, case-insensitive (`C`, `c:`, `C:`). The configured spelling is preserved in state; the canonical upper-case letter plus colon (`C:`) is used on import and by the data source, which have no configured spelling to preserve.",
 							Validators: []validator.String{
 								stringvalidator.RegexMatches(pagefileDriveLetterRegex, pagefileDriveLetterRegexDesc),
 							},
@@ -378,6 +637,78 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 			// indefinitely.
 			"timeouts": timeouts.Attributes(ctx, pagefileTimeoutsOpts),
 		},
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — rescue computed-only outputs when nothing changed (F02)
+// ---------------------------------------------------------------------------
+
+// ModifyPlan restores the computed-only outputs (total_initial_size_mb,
+// total_maximum_size_mb, reboot_required, active_volumes) from prior
+// state when — and only when — every user-configurable planned value
+// already equals prior state (F02).
+//
+// Mechanism: framework v1.19 PlanResourceChange applies defaults, marks
+// computed attributes with null config unknown
+// (MarkComputedNilsAsUnknown) when the proposed plan differs from prior
+// state, then runs attribute plan modifiers, then this resource-level
+// ModifyPlan. A non-canonical drive_letter spelling ("c") makes the
+// proposed plan differ from the canonical state ("C:"), so the four
+// computed-only attributes are marked unknown before the volumes
+// modifier canonicalises the planned list back to equality — leaving a
+// perpetual update-in-place whose only hunks are the four attributes
+// flipping to "(known after apply)". Resource-level ModifyPlan runs
+// last and sees the post-canonicalisation plan: if no user-configurable
+// attribute differs from state, the next apply is a no-op (empty plan),
+// so planning the refreshed state values is sound and the plan goes
+// empty. On any genuine change (volumes, automatic_managed,
+// restore_on_destroy or timeouts) the outputs stay unknown so apply
+// can return fresh values.
+//
+// Blanket UseStateForUnknown on the four attributes is deliberately NOT
+// used: the framework documents that modifier for values known to
+// remain the same after an update, but totals/reboot_required/
+// active_volumes legitimately change on a genuine update (resize,
+// mode flip, usage drift) — pinning the prior values would make core
+// reject the fresh apply values as inconsistent (windows_ssh_server
+// F12, windows_hostname F01/F02, windows_scheduled_task precedents).
+// Restore copies the *refreshed* prior state (Read has already run),
+// so computed attributes still refresh from the live host on every
+// plan; only the spurious unknown-marking is cancelled. Timeouts are
+// part of the gate (unlike the ssh_server trio): a timeouts-only
+// change runs Update, whose fresh read-back of active_volumes usage
+// may legitimately differ from the pinned prior values.
+func (r *windowsPagefileResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsPagefileModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.AutomaticManaged.Equal(state.AutomaticManaged) ||
+		!plan.Volumes.Equal(state.Volumes) ||
+		!plan.RestoreOnDestroy.Equal(state.RestoreOnDestroy) ||
+		!plan.Timeouts.Equal(state.Timeouts) {
+		return // genuine change (or unknown planned value): outputs stay unknown
+	}
+	// Rescue each computed-only output from prior state only when the
+	// state value itself is known (a broken/import-intermediate state
+	// must not plan nulls over the framework-proposed unknowns).
+	if !state.TotalInitialSizeMB.IsNull() && !state.TotalInitialSizeMB.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("total_initial_size_mb"), state.TotalInitialSizeMB)...)
+	}
+	if !state.TotalMaximumSizeMB.IsNull() && !state.TotalMaximumSizeMB.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("total_maximum_size_mb"), state.TotalMaximumSizeMB)...)
+	}
+	if !state.RebootRequired.IsNull() && !state.RebootRequired.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("reboot_required"), state.RebootRequired)...)
+	}
+	if !state.ActiveVolumes.IsNull() && !state.ActiveVolumes.IsUnknown() {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("active_volumes"), state.ActiveVolumes)...)
 	}
 }
 

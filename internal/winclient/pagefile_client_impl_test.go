@@ -314,6 +314,41 @@ func TestParsePagingFilesValue(t *testing.T) {
 			want:     []PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 0, MaximumSizeMB: 0}},
 		},
 		{
+			name:     "unsized automatic-managed sentinel parses as 0/0 on the system drive",
+			values:   []string{`?:\pagefile.sys`},
+			sysDrive: `C:\`,
+			want:     []PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 0, MaximumSizeMB: 0}},
+		},
+		{
+			name:     "unsized automatic-managed sentinel is case-insensitive",
+			values:   []string{`?:\PAGEFILE.SYS`},
+			sysDrive: `c:\`,
+			want:     []PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 0, MaximumSizeMB: 0}},
+		},
+		{
+			name:     "unsized automatic-managed sentinel without system drive is an error",
+			values:   []string{`?:\pagefile.sys`},
+			sysDrive: "",
+			wantErr:  true,
+		},
+		{
+			name:    "concrete-drive single-field entry is an error",
+			values:  []string{`C:\pagefile.sys`},
+			wantErr: true,
+		},
+		{
+			name:     "wildcard with a single size is an error",
+			values:   []string{`?:\pagefile.sys 1024`},
+			sysDrive: `C:\`,
+			wantErr:  true,
+		},
+		{
+			name:     "single-field wildcard with a different filename is an error",
+			values:   []string{`?:\other.sys`},
+			sysDrive: `C:\`,
+			wantErr:  true,
+		},
+		{
 			name:   "lower-case path canonicalised",
 			values: []string{`c:\pagefile.sys 1024 2048`},
 			want:   []PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
@@ -781,6 +816,54 @@ func TestPagefileRead_AutomaticProjectsEmpty(t *testing.T) {
 	}
 }
 
+func TestPagefileRead_AutomaticWildcardSentinelProjectsEmpty(t *testing.T) {
+	// The stock Windows automatic-managed pending state: a single unsized
+	// "?:\pagefile.sys" PagingFiles entry with no sizes (regress-F01). The
+	// reader must accept it and project it away, exactly like a sized
+	// vestigial entry. The base payload carries a non-temp active
+	// pagefile, so no reboot is pending.
+	var calls []pfCall
+	defer stubPagefileRun(&calls, func(string) (string, string, error) {
+		return pfOK(t, pfPayload(map[string]any{
+			"automatic_managed": true,
+			"paging_files":      []string{`?:\pagefile.sys`},
+		})), "", nil
+	})()
+
+	st, err := NewPagefileClient(newPagefileTestClient(t)).Read(context.Background())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !st.AutomaticManaged {
+		t.Error("AutomaticManaged must be true")
+	}
+	if len(st.Volumes) != 0 || st.TotalInitialSizeMB != 0 || st.TotalMaximumSizeMB != 0 {
+		t.Errorf("automatic sentinel projection = volumes %v totals %d/%d, want empty/0/0",
+			st.Volumes, st.TotalInitialSizeMB, st.TotalMaximumSizeMB)
+	}
+	if st.RebootRequired {
+		t.Error("automatic mode with an active pagefile must not require reboot")
+	}
+}
+
+func TestPagefileRead_AutomaticMalformedPagingFilesIsError(t *testing.T) {
+	// Automatic projection discards vestigial entries, but a genuinely
+	// malformed entry must still fail rather than be silently masked: only
+	// the documented sentinel (and well-formed entries) are tolerated.
+	var calls []pfCall
+	defer stubPagefileRun(&calls, func(string) (string, string, error) {
+		return pfOK(t, pfPayload(map[string]any{
+			"automatic_managed": true,
+			"paging_files":      []string{`C:\pagefile.sys not-a-number 2048`},
+		})), "", nil
+	})()
+
+	_, err := NewPagefileClient(newPagefileTestClient(t)).Read(context.Background())
+	if !errors.Is(err, ErrPagefileUnknown) {
+		t.Errorf("malformed PagingFiles entry in automatic mode must surface ErrPagefileUnknown, got %v", err)
+	}
+}
+
 func TestPagefileRead_AutomaticTempOnlyRequiresReboot(t *testing.T) {
 	// Automatic mode: only a non-temp active pagefile counts as
 	// "Windows is managing a pagefile". A TempPageFile alone means no
@@ -1071,6 +1154,47 @@ func TestPagefileSet_IdempotentAutomaticAndNoPagefile(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPagefileSet_FromAutomaticWildcardSentinelToCustom(t *testing.T) {
+	// A stock automatic-managed host (unsized "?:\pagefile.sys" sentinel)
+	// must be readable by the pre-set read so a custom Set can proceed to
+	// the write script instead of dying on the parse (regress-F01).
+	var calls []pfCall
+	defer stubPagefileRun(&calls, func(script string) (string, string, error) {
+		if pfIsSetScript(script) {
+			return pfOK(t, pfPayload(nil)), "", nil
+		}
+		return pfOK(t, pfPayload(map[string]any{
+			"automatic_managed": true,
+			"paging_files":      []string{`?:\pagefile.sys`},
+		})), "", nil
+	})()
+
+	st, err := NewPagefileClient(newPagefileTestClient(t)).Set(context.Background(), PagefileInput{
+		Volumes: []PagefileVolumeInput{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
+	})
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if st.AutomaticManaged {
+		t.Error("AutomaticManaged must be false after switching to custom")
+	}
+	if !st.Changed {
+		t.Error("switching from automatic to custom must report Changed=true")
+	}
+	if len(st.Volumes) != 1 || st.Volumes[0].DriveLetter != "C:" || st.Volumes[0].InitialSizeMB != 1024 || st.Volumes[0].MaximumSizeMB != 2048 {
+		t.Errorf("volumes = %+v, want single sized C: 1024/2048", st.Volumes)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected pre-set read + write script, got %d calls", len(calls))
+	}
+	if pfIsSetScript(calls[0].script) {
+		t.Error("first call must be the pre-set read, not the write script")
+	}
+	if !pfIsSetScript(calls[1].script) {
+		t.Error("second call must be the write script")
+	}
 }
 
 func TestPagefileSet_IdempotentPreflightErrorSurfaces(t *testing.T) {

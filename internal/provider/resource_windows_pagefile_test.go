@@ -19,10 +19,20 @@
 //	                           sizes, no_pagefile+sizes, mixed 0/non-zero,
 //	                           duplicate canonical letters; unknown
 //	                           automatic/volumes/element attributes defer
-//	Volumes plan modifier    — canonical sort + spelling, UseState for
-//	                           unconfigured volumes (unknown and null
-//	                           plans), invalid/null/unknown elements and
-//	                           empty lists left untouched
+//	Volumes plan modifier    — canonical sort + spelling guarded to
+//	                           prior-state-matching leaves (F02 create
+//	                           path leaves config untouched), UseState
+//	                           for unconfigured volumes (unknown and
+//	                           null plans), invalid/null/unknown
+//	                           elements and empty lists left untouched,
+//	                           custom -> automatic switch plans empty
+//	                           (F03), config/plan/bare automatic
+//	                           resolution
+//	ModifyPlan (F02)         — computed-only outputs rescued from
+//	                           state only when nothing else changed
+//	                           ("c" vs "C:" convergence, no blanket
+//	                           UseStateForUnknown), genuine changes
+//	                           and null plan/state left untouched
 //	Create (happy)           — snapshot captured when restore_on_destroy,
 //	                           Set input forwarded, computed mapped,
 //	                           reboot warning emitted iff reboot_required,
@@ -222,6 +232,26 @@ func pfActiveListType() tftypes.List {
 	return tftypes.List{ElementType: pfActiveElemObjType()}
 }
 
+type pfActiveSpec struct {
+	drive     string
+	allocated int64
+	current   int64
+	peak      int64
+}
+
+func pfActiveValue(actives []pfActiveSpec) tftypes.Value {
+	vals := make([]tftypes.Value, 0, len(actives))
+	for _, a := range actives {
+		vals = append(vals, tftypes.NewValue(pfActiveElemObjType(), map[string]tftypes.Value{
+			"drive_letter":      tftypes.NewValue(tftypes.String, a.drive),
+			"allocated_size_mb": tftypes.NewValue(tftypes.Number, a.allocated),
+			"current_usage_mb":  tftypes.NewValue(tftypes.Number, a.current),
+			"peak_usage_mb":     tftypes.NewValue(tftypes.Number, a.peak),
+		}))
+	}
+	return tftypes.NewValue(pfActiveListType(), vals)
+}
+
 func pfObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 		"id":                    tftypes.String,
@@ -396,6 +426,16 @@ func TestWindowsPagefileResource_Schema(t *testing.T) {
 	for _, n := range []string{"total_initial_size_mb", "total_maximum_size_mb", "reboot_required"} {
 		if !isComputedOnlyAttr(s.Attributes[n]) {
 			t.Errorf("%s must be computed-only, got %T", n, s.Attributes[n])
+		}
+	}
+	// F02: the four computed-only outputs must NOT carry blanket
+	// UseStateForUnknown plan modifiers — their values legitimately
+	// change on a genuine update, so pinning prior state would trip
+	// core's inconsistent-result check at apply. The gated
+	// resource-level ModifyPlan rescue replaces them (see ModifyPlan).
+	for _, n := range []string{"total_initial_size_mb", "total_maximum_size_mb", "reboot_required", "active_volumes"} {
+		if mods := planModifiersOf(s.Attributes[n]); len(mods) != 0 {
+			t.Errorf("%s must not carry blanket plan modifiers (gated ModifyPlan rescue instead), got %v", n, mods)
 		}
 	}
 	actAttr, ok := s.Attributes["active_volumes"].(schema.ListNestedAttribute)
@@ -817,7 +857,30 @@ func pfTypesVolumesList(elems ...types.Object) types.List {
 	return types.ListValueMust(pagefileVolumeElementObjectType(), vals)
 }
 
+// pfBoolTF renders a types.Bool as a tftypes value for pfConfig/pfPlan
+// overrides (null and unknown included).
+func pfBoolTF(b types.Bool) tftypes.Value {
+	if b.IsUnknown() {
+		return tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	}
+	if b.IsNull() {
+		return tftypes.NewValue(tftypes.Bool, nil)
+	}
+	return tftypes.NewValue(tftypes.Bool, b.ValueBool())
+}
+
+// pfApplyVolumesModifier drives the volumes plan modifier with the
+// custom-mode (automatic_managed=false) config/plan the framework
+// would supply by default.
 func pfApplyVolumesModifier(t *testing.T, planned, cfg, stateVal types.List) types.List {
+	t.Helper()
+	return pfApplyVolumesModifierAuto(t, planned, cfg, stateVal, types.BoolValue(false), types.BoolValue(false))
+}
+
+// pfApplyVolumesModifierAuto is pfApplyVolumesModifier with explicit
+// config/plan automatic_managed values (F03 mode-switch cases). The
+// prior state is the custom-mode pfState default.
+func pfApplyVolumesModifierAuto(t *testing.T, planned, cfg, stateVal types.List, autoCfg, autoPlan types.Bool) types.List {
 	t.Helper()
 	s := windowsPagefileSchemaDefinition(context.Background())
 	volAttr, ok := s.Attributes["volumes"].(schema.ListNestedAttribute)
@@ -832,6 +895,8 @@ func pfApplyVolumesModifier(t *testing.T, planned, cfg, stateVal types.List) typ
 			PlanValue:   planned,
 			StateValue:  stateVal,
 			State:       pfState(t, nil),
+			Config:      pfConfig(t, map[string]tftypes.Value{"automatic_managed": pfBoolTF(autoCfg)}),
+			Plan:        pfPlan(t, map[string]tftypes.Value{"automatic_managed": pfBoolTF(autoPlan)}),
 		}, resp)
 		if resp.Diagnostics.HasError() {
 			t.Fatalf("volumes plan modifier diagnostics: %v", resp.Diagnostics)
@@ -847,7 +912,19 @@ func TestWindowsPagefileVolumesPlanModifier_SortsAndCanonicalises(t *testing.T) 
 		pfTypesVolume(types.StringValue("E:"), types.Int64Null(), types.Int64Null(), types.BoolValue(true)),
 		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
 	)
-	got := pfApplyVolumesModifier(t, planned, planned, pfTypesVolumesList())
+	// Prior state is the sorted canonical list: the F02 guard only
+	// admits the sorted/canonical candidate when it matches prior
+	// state leaf-for-leaf at each index (a genuine reorder of
+	// otherwise unchanged volumes). With no prior state (create) the
+	// same candidate would violate core's planned-vs-config rule and
+	// is left untouched — see
+	// TestWindowsPagefileVolumesPlanModifier_CreateLeavesConfigUntouched.
+	prior := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("D:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("E:"), types.Int64Null(), types.Int64Null(), types.BoolValue(true)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, prior)
 	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
 	if len(vols) != 3 {
 		t.Fatalf("volumes = %+v, want 3 elements", vols)
@@ -912,13 +989,309 @@ func TestWindowsPagefileVolumesPlanModifier_SortsWithUnknownSizes(t *testing.T) 
 		pfTypesVolume(types.StringValue("d"), types.Int64Unknown(), types.Int64Value(1024), types.BoolValue(false)),
 		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
 	)
-	got := pfApplyVolumesModifier(t, planned, planned, pfTypesVolumesList())
+	// Prior state matches the sorted candidate leaf-for-leaf
+	// (including the unknown D: initial size), so the F02 guard
+	// admits the sort exactly as for known sizes.
+	prior := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("D:"), types.Int64Unknown(), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, prior)
 	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
 	if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "C:" || vols[1].DriveLetter.ValueString() != "D:" {
 		t.Fatalf("volumes = %+v, want sorted canonical C:,D: despite the unknown size", vols)
 	}
 	if !vols[1].InitialSizeMB.IsUnknown() {
 		t.Errorf("D: initial size = %v, want unknown preserved", vols[1].InitialSizeMB)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_CreateLeavesConfigUntouched
+// pins the F02 create path: with no prior state to match (null or
+// unknown StateValue on create, or an empty prior automatic list),
+// the modifier must not canonicalise "c" to "C:" nor sort an
+// unsorted list. Terraform core rejects any planned leaf that
+// differs from its config leaf without an exactly equal prior-state
+// leaf ("Provider produced invalid plan: planned C: does not match
+// config c"), and there is no prior state on create. The configured
+// spelling/order therefore stays planned (equal to config); the
+// Create state projection preserves the configured spelling (see
+// TestWindowsPagefileResource_CreatePreservesDriveSpelling), so the
+// next plan converges empty.
+func TestWindowsPagefileVolumesPlanModifier_CreateLeavesConfigUntouched(t *testing.T) {
+	elemType := pagefileVolumeElementObjectType()
+	lowerC := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	unsortedLower := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	unsortedCanonical := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("D:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	cases := []struct {
+		name    string
+		planned types.List
+		state   types.List
+	}{
+		{"create null state lowercase c", lowerC, types.ListNull(elemType)},
+		{"create unknown state lowercase c", lowerC, types.ListUnknown(elemType)},
+		{"empty prior state lowercase c", lowerC, pfTypesVolumesList()},
+		{"create unsorted lowercase", unsortedLower, types.ListNull(elemType)},
+		{"create unsorted canonical", unsortedCanonical, types.ListNull(elemType)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pfApplyVolumesModifier(t, tc.planned, tc.planned, tc.state)
+			if !got.Equal(tc.planned) {
+				t.Errorf("create plan = %v, want untouched config %v (planned must equal config)", got, tc.planned)
+			}
+		})
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_GenuineChangeNotRewritten
+// pins the other half of the F02 guard: a candidate leaf that
+// matches neither config nor prior state at its index is never
+// planned. A new drive letter is not rewritten to the prior
+// canonical letter, and a resize combined with a reorder is left
+// entirely untouched even though the sorted drive letters alone
+// would match prior state (the size leaf at the landing index
+// matches neither config nor prior — core would reject it). A
+// resize at the same index with a lowercase spelling still
+// canonicalises, because its drive leaf exactly matches prior
+// state and its size leaves equal config.
+func TestWindowsPagefileVolumesPlanModifier_GenuineChangeNotRewritten(t *testing.T) {
+	priorC := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	newDrive := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, newDrive, newDrive, priorC)
+	if !got.Equal(newDrive) {
+		t.Errorf("new-drive plan = %v, want untouched config %v", got, newDrive)
+	}
+
+	priorCD := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("D:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	reorderResize := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(999), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got = pfApplyVolumesModifier(t, reorderResize, reorderResize, priorCD)
+	if !got.Equal(reorderResize) {
+		t.Errorf("reorder+resize plan = %v, want untouched config %v", got, reorderResize)
+	}
+
+	resizeLower := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(2048), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got = pfApplyVolumesModifier(t, resizeLower, resizeLower, priorC)
+	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
+	if len(vols) != 1 || vols[0].DriveLetter.ValueString() != "C:" ||
+		vols[0].InitialSizeMB.ValueInt64() != 2048 || vols[0].MaximumSizeMB.ValueInt64() != 2048 {
+		t.Errorf("same-index resize plan = %+v, want canonical C: 2048/2048 (drive leaf matches prior, sizes equal config)", vols)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_ReorderedUpdateStillSorts
+// pins the preserved update behaviour: a merely reordered,
+// non-canonical-spelling config whose sorted/canonical candidate
+// exactly matches prior state is sorted back to prior order, so
+// (with ModifyPlan) the plan is empty rather than a reorder diff.
+func TestWindowsPagefileVolumesPlanModifier_ReorderedUpdateStillSorts(t *testing.T) {
+	prior := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("D:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	planned := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, prior)
+	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
+	if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "C:" || vols[1].DriveLetter.ValueString() != "D:" {
+		t.Fatalf("volumes = %+v, want sorted canonical C:,D: matching prior state", vols)
+	}
+	if vols[0].InitialSizeMB.ValueInt64() != 1024 || vols[0].MaximumSizeMB.ValueInt64() != 2048 ||
+		vols[1].InitialSizeMB.ValueInt64() != 512 || vols[1].MaximumSizeMB.ValueInt64() != 1024 {
+		t.Errorf("sizes = %+v, want per-drive sizes preserved through the sort", vols)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges
+// pins the chained F02 review trace end to end: a create with an
+// unsorted, non-canonical config ([d, c]) leaves the plan equal to
+// config, the Create state projection then sorts preserving the
+// configured spellings ([c, d]), and the second modifier pass
+// (config [d, c] vs that prior state) must rebuild the prior state
+// exactly via the prior-spelling fallback — the canonical candidate
+// [C:, D:] matches neither config leaf0 ("d") nor prior leaf0 ("c"),
+// so without the fallback the reorder diff would repeat forever.
+func TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges(t *testing.T) {
+	configList := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+
+	// Create pass: no prior state, so nothing may be rewritten.
+	gotCreate := pfApplyVolumesModifier(t, configList, configList, types.ListNull(pagefileVolumeElementObjectType()))
+	if !gotCreate.Equal(configList) {
+		t.Fatalf("create plan = %v, want untouched config %v", gotCreate, configList)
+	}
+
+	// Create projection, exactly as Create builds it from the plan:
+	// the live host reports canonical letters, the projection sorts
+	// by canonical letter and preserves the configured spellings.
+	live := &winclient.PagefileState{
+		MachineID: pfTestMachineID,
+		Volumes: []winclient.PagefileVolume{
+			{DriveLetter: "D:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048},
+		},
+	}
+	projected, diags := pagefileStateToModel(live, windowsPagefileModel{Volumes: gotCreate})
+	if diags.HasError() {
+		t.Fatalf("create projection diagnostics: %v", diags)
+	}
+	projVols := pfModelVolumes(t, projected)
+	if len(projVols) != 2 || projVols[0].DriveLetter.ValueString() != "c" ||
+		projVols[0].InitialSizeMB.ValueInt64() != 1024 || projVols[0].MaximumSizeMB.ValueInt64() != 2048 ||
+		projVols[1].DriveLetter.ValueString() != "d" ||
+		projVols[1].InitialSizeMB.ValueInt64() != 512 || projVols[1].MaximumSizeMB.ValueInt64() != 1024 {
+		t.Fatalf("projected state volumes = %+v, want sorted spelling-preserved [c 1024/2048, d 512/1024]", projVols)
+	}
+
+	// Second plan: the modifier must converge planned == prior state
+	// (and stay stable when the same pass runs again).
+	gotSecond := pfApplyVolumesModifier(t, configList, configList, projected.Volumes)
+	if !gotSecond.Equal(projected.Volumes) {
+		t.Errorf("second-pass plan = %v, want prior state %v (spelling-preserved sorted fallback)", gotSecond, projected.Volumes)
+	}
+	gotThird := pfApplyVolumesModifier(t, configList, configList, projected.Volumes)
+	if !gotThird.Equal(projected.Volumes) {
+		t.Errorf("third-pass plan = %v, want prior state %v (stable, no perpetual reorder diff)", gotThird, projected.Volumes)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_SpellingPreservedFallback
+// pins the candidates behind the canonical one: the prior-spelling
+// candidate borrows the prior drive_letter spelling at each landing
+// index when the canonical letters match, so a config whose spelling
+// or order differs from a non-canonical prior state still plans
+// exactly the prior state when nothing semantically changed; a
+// genuine reorder+resize against such a prior state is still left
+// untouched (every fallback goes through the same guard).
+func TestWindowsPagefileVolumesPlanModifier_SpellingPreservedFallback(t *testing.T) {
+	t.Run("prior spelling borrowed over upper-case unsorted config", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("D:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		)
+		got := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !got.Equal(prior) {
+			t.Errorf("plan = %v, want prior state %v via prior-spelling fallback", got, prior)
+		}
+	})
+
+	t.Run("single spelling-only change borrows prior spelling", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		got := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !got.Equal(prior) {
+			t.Errorf("plan = %v, want prior state %v via prior-spelling fallback", got, prior)
+		}
+	})
+
+	t.Run("genuine reorder resize against lower-case prior rejected", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("d"), types.Int64Value(999), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		)
+		got := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !got.Equal(configList) {
+			t.Errorf("plan = %v, want untouched config %v (genuine change must not be rewritten to prior)", got, configList)
+		}
+	})
+
+	t.Run("new drive against lower-case prior leaves config", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		got := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !got.Equal(configList) {
+			t.Errorf("plan = %v, want untouched config %v", got, configList)
+		}
+	})
+}
+
+// TestWindowsPagefileVolumesPlanModifier_NullNoPagefileConfigException
+// pins the computed-null exception in the F02 guard at modifier level:
+// config drive_letter "c" with no_pagefile unset (null in raw config),
+// planned no_pagefile filled to false by the schema default, prior
+// state canonical "C:" — the canonical candidate is admitted (drive
+// leaf via prior state, no_pagefile leaf via the null-config
+// exception).
+func TestWindowsPagefileVolumesPlanModifier_NullNoPagefileConfigException(t *testing.T) {
+	planned := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	cfg := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolNull()),
+	)
+	prior := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, cfg, prior)
+	if !got.Equal(prior) {
+		t.Errorf("plan = %v, want prior state %v (null no_pagefile config leaf must not block admission)", got, prior)
+	}
+}
+
+// TestPagefileVolumesCandidateAllowed_NullNoPagefileException isolates
+// the guard exception directly: candidate no_pagefile=false against a
+// null config leaf is admitted even when the prior leaf differs (true),
+// because core allows a computed default to fill a null config leaf —
+// while the same candidate against a non-null config leaf (true) is
+// rejected.
+func TestPagefileVolumesCandidateAllowed_NullNoPagefileException(t *testing.T) {
+	candidate := []types.Object{
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	}
+	configNull := []types.Object{
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolNull()),
+	}
+	stateTrue := []types.Object{
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(true)),
+	}
+	if !pagefileVolumesCandidateAllowed(candidate, configNull, stateTrue, []bool{true}, []bool{true}) {
+		t.Error("candidate with no_pagefile=false vs null config leaf must be admitted via the computed-null exception")
+	}
+	configTrue := []types.Object{
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(true)),
+	}
+	if pagefileVolumesCandidateAllowed(candidate, configTrue, stateTrue, []bool{true}, []bool{true}) {
+		t.Error("candidate with no_pagefile=false vs non-null config leaf true must be rejected")
 	}
 }
 
@@ -999,6 +1372,315 @@ func TestWindowsPagefileVolumesPlanModifier_NullPlanReusesStateAndEmptyStaysEmpt
 	gotEmpty := pfApplyVolumesModifier(t, pfTypesVolumesList(), pfTypesVolumesList(), knownState)
 	if gotEmpty.IsNull() || gotEmpty.IsUnknown() || len(gotEmpty.Elements()) != 0 {
 		t.Errorf("empty planned volumes = %v, want the empty list", gotEmpty)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_AutomaticSwitchPlansEmpty pins
+// F03: flipping custom -> automatic by omitting volumes (config null,
+// planned unknown, prior state a non-empty custom list) must plan the
+// empty list when automatic_managed is true — reusing the prior custom
+// entries planned automatic_managed=true with volumes=[...], which
+// apply then rejected with automatic_managed_conflict. Custom mode
+// still reuses prior state, a null automatic_managed takes the schema
+// default false (reuse), and an unknown automatic_managed leaves the
+// planned value untouched.
+func TestWindowsPagefileVolumesPlanModifier_AutomaticSwitchPlansEmpty(t *testing.T) {
+	priorCustom := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	cfgNull := types.ListNull(pagefileVolumeElementObjectType())
+	plannedUnknown := types.ListUnknown(pagefileVolumeElementObjectType())
+
+	// Custom -> automatic: known true in config (and plan) plans the
+	// typed empty list regardless of the prior custom state.
+	got := pfApplyVolumesModifierAuto(t, plannedUnknown, cfgNull, priorCustom, types.BoolValue(true), types.BoolValue(true))
+	if got.IsNull() || got.IsUnknown() || len(got.Elements()) != 0 {
+		t.Errorf("custom->automatic unconfigured volumes = %v, want the known empty list", got)
+	}
+
+	// Custom mode still reuses the prior state volumes.
+	gotCustom := pfApplyVolumesModifierAuto(t, plannedUnknown, cfgNull, priorCustom, types.BoolValue(false), types.BoolValue(false))
+	if !gotCustom.Equal(priorCustom) {
+		t.Errorf("custom unconfigured volumes = %v, want prior state %v", gotCustom, priorCustom)
+	}
+
+	// Null automatic_managed in config takes the schema default false:
+	// reuse prior state (the plan-side default false agrees).
+	gotNullAuto := pfApplyVolumesModifierAuto(t, plannedUnknown, cfgNull, priorCustom, types.BoolNull(), types.BoolValue(false))
+	if !gotNullAuto.Equal(priorCustom) {
+		t.Errorf("null automatic_managed unconfigured volumes = %v, want prior state %v", gotNullAuto, priorCustom)
+	}
+
+	// Unknown automatic_managed (e.g. from a not-yet-known variable):
+	// undecidable, so the planned value is left untouched.
+	gotUnknown := pfApplyVolumesModifierAuto(t, plannedUnknown, cfgNull, priorCustom, types.BoolUnknown(), types.BoolUnknown())
+	if !gotUnknown.IsUnknown() {
+		t.Errorf("unknown automatic_managed unconfigured volumes = %v, want unknown preserved", gotUnknown)
+	}
+
+	// Already-automatic state stays the known empty list.
+	gotAuto := pfApplyVolumesModifierAuto(t, plannedUnknown, cfgNull, pfTypesVolumesList(), types.BoolValue(true), types.BoolValue(true))
+	if gotAuto.IsNull() || gotAuto.IsUnknown() || len(gotAuto.Elements()) != 0 {
+		t.Errorf("already-automatic unconfigured volumes = %v, want the known empty list", gotAuto)
+	}
+}
+
+// TestWindowsPagefileVolumesPlanModifier_AutomaticPlanFallback pins the
+// sibling-resolution fallbacks behind F03: when the config carries no
+// readable automatic_managed (bare request, no config schema), the
+// plan value decides; when neither config nor plan is readable the
+// planned value is left untouched rather than guessed.
+func TestWindowsPagefileVolumesPlanModifier_AutomaticPlanFallback(t *testing.T) {
+	priorCustom := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	cfgNull := types.ListNull(pagefileVolumeElementObjectType())
+	plannedUnknown := types.ListUnknown(pagefileVolumeElementObjectType())
+	mod := windowsPagefileVolumesPlanModifierFunc()
+	ctx := context.Background()
+
+	run := func(req planmodifier.ListRequest) types.List {
+		t.Helper()
+		resp := &planmodifier.ListResponse{PlanValue: req.PlanValue}
+		mod.PlanModifyList(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("volumes plan modifier diagnostics: %v", resp.Diagnostics)
+		}
+		return resp.PlanValue
+	}
+
+	// No config schema, plan automatic_managed=true: plan decides.
+	got := run(planmodifier.ListRequest{
+		Path:        path.Root("volumes"),
+		ConfigValue: cfgNull,
+		PlanValue:   plannedUnknown,
+		StateValue:  priorCustom,
+		State:       pfState(t, nil),
+		Plan:        pfPlan(t, map[string]tftypes.Value{"automatic_managed": tftypes.NewValue(tftypes.Bool, true)}),
+	})
+	if got.IsNull() || got.IsUnknown() || len(got.Elements()) != 0 {
+		t.Errorf("plan-fallback automatic volumes = %v, want the known empty list", got)
+	}
+
+	// Neither config nor plan readable: untouched unknown.
+	gotBare := run(planmodifier.ListRequest{
+		Path:        path.Root("volumes"),
+		ConfigValue: cfgNull,
+		PlanValue:   plannedUnknown,
+		StateValue:  priorCustom,
+		State:       pfState(t, nil),
+	})
+	if !gotBare.IsUnknown() {
+		t.Errorf("bare-request unconfigured volumes = %v, want unknown preserved", gotBare)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — computed-only rescue when nothing changed (F02)
+// ---------------------------------------------------------------------------
+
+// pfRunModifyPlan drives resource ModifyPlan with the given plan/state
+// overrides (config is the pfConfig default object) and returns the
+// resulting plan model, mirroring the ssh_server ModifyPlan harness.
+func pfRunModifyPlan(t *testing.T, planOver, stateOver map[string]tftypes.Value) windowsPagefileModel {
+	t.Helper()
+	ctx := context.Background()
+	plan := pfPlan(t, planOver)
+	state := pfState(t, stateOver)
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+	r := &windowsPagefileResource{}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Config: pfConfig(t, nil),
+		Plan:   tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()},
+		State:  state,
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsPagefileModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	return got
+}
+
+// pfComputedUnknownOver returns the framework-proposed unknown values
+// for the four computed-only attributes (config null + proposed plan
+// differing from prior state, pre-rescue shape).
+func pfComputedUnknownOver() map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"total_initial_size_mb": pfUnknownVal(tftypes.Number),
+		"total_maximum_size_mb": pfUnknownVal(tftypes.Number),
+		"reboot_required":       pfUnknownVal(tftypes.Bool),
+		"active_volumes":        pfUnknownVal(pfActiveListType()),
+	}
+}
+
+func pfAssertComputedUnknown(t *testing.T, m windowsPagefileModel) {
+	t.Helper()
+	if !m.TotalInitialSizeMB.IsUnknown() || !m.TotalMaximumSizeMB.IsUnknown() ||
+		!m.RebootRequired.IsUnknown() || !m.ActiveVolumes.IsUnknown() {
+		t.Errorf("computed outputs = totals %v/%v reboot %v active %v, want all unknown (no rescue)",
+			m.TotalInitialSizeMB, m.TotalMaximumSizeMB, m.RebootRequired, m.ActiveVolumes)
+	}
+}
+
+// pfCustomStateOver is the canonical custom-mode prior state for the
+// ModifyPlan cases: C: 1024/1024 with matching totals and one active
+// volume.
+func pfCustomStateOver() map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"id":                    pfStrVal(pfTestMachineID),
+		"volumes":               pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(1024)}}),
+		"total_initial_size_mb": pfNumVal(1024),
+		"total_maximum_size_mb": pfNumVal(1024),
+		"reboot_required":       pfBoolVal(false),
+		"active_volumes":        pfActiveValue([]pfActiveSpec{{drive: "C:", allocated: 1024, current: 10, peak: 20}}),
+	}
+}
+
+// TestWindowsPagefileModifyPlan_CanonicalSpellingConverges pins F02
+// end to end at the modifier level: config drive_letter "c" against
+// canonical state "C:" is canonicalised by the volumes attribute
+// modifier to a plan equal to prior state, and ModifyPlan then rescues
+// the four computed-only outputs the framework marked unknown before
+// that modifier ran — so the plan is empty instead of a perpetual
+// update-in-place.
+func TestWindowsPagefileModifyPlan_CanonicalSpellingConverges(t *testing.T) {
+	stateList := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	configList := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(1024), types.BoolValue(false)),
+	)
+	canonical := pfApplyVolumesModifier(t, configList, configList, stateList)
+	if !canonical.Equal(stateList) {
+		t.Fatalf("canonicalised planned volumes = %v, want prior state %v", canonical, stateList)
+	}
+
+	planOver := pfComputedUnknownOver()
+	planOver["id"] = pfStrVal(pfTestMachineID)
+	planOver["volumes"] = pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(1024)}})
+
+	got := pfRunModifyPlan(t, planOver, pfCustomStateOver())
+	if got.TotalInitialSizeMB.IsUnknown() || got.TotalInitialSizeMB.ValueInt64() != 1024 ||
+		got.TotalMaximumSizeMB.IsUnknown() || got.TotalMaximumSizeMB.ValueInt64() != 1024 {
+		t.Errorf("totals after ModifyPlan = %v/%v, want rescued state 1024/1024", got.TotalInitialSizeMB, got.TotalMaximumSizeMB)
+	}
+	if got.RebootRequired.IsUnknown() || got.RebootRequired.ValueBool() {
+		t.Errorf("reboot_required after ModifyPlan = %v, want rescued state false", got.RebootRequired)
+	}
+	var actives []windowsPagefileActiveVolumeModel
+	if diags := got.ActiveVolumes.ElementsAs(context.Background(), &actives, false); diags.HasError() {
+		t.Fatalf("active_volumes decode: %v", diags)
+	}
+	if len(actives) != 1 || actives[0].DriveLetter.ValueString() != "C:" ||
+		actives[0].AllocatedSizeMB.ValueInt64() != 1024 || actives[0].CurrentUsageMB.ValueInt64() != 10 {
+		t.Errorf("active_volumes after ModifyPlan = %+v, want rescued state C: 1024/10", actives)
+	}
+}
+
+// TestWindowsPagefileModifyPlan_NoRescueOnGenuineChange pins the F02
+// gate: any genuine user-configurable change (resize, mode flip,
+// restore flip, timeouts change, unknown planned volumes) leaves the
+// computed outputs unknown so apply returns fresh values — blanket
+// prior-state pinning here would trip core's inconsistent-result
+// check (see the ModifyPlan implementation comment).
+func TestWindowsPagefileModifyPlan_NoRescueOnGenuineChange(t *testing.T) {
+	basePlan := func() map[string]tftypes.Value {
+		over := pfComputedUnknownOver()
+		over["id"] = pfStrVal(pfTestMachineID)
+		over["volumes"] = pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(1024)}})
+		return over
+	}
+
+	t.Run("resize", func(t *testing.T) {
+		over := basePlan()
+		over["volumes"] = pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(2048), maximum: pfI64p(2048)}})
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, over, pfCustomStateOver()))
+	})
+
+	t.Run("custom to automatic flip", func(t *testing.T) {
+		over := basePlan()
+		over["automatic_managed"] = pfBoolVal(true)
+		over["volumes"] = pfVolumesValue([]pfVolSpec{})
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, over, pfCustomStateOver()))
+	})
+
+	t.Run("automatic to custom flip", func(t *testing.T) {
+		stateOver := pfCustomStateOver()
+		stateOver["automatic_managed"] = pfBoolVal(true)
+		stateOver["volumes"] = pfVolumesValue([]pfVolSpec{})
+		stateOver["total_initial_size_mb"] = pfNumVal(0)
+		stateOver["total_maximum_size_mb"] = pfNumVal(0)
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, basePlan(), stateOver))
+	})
+
+	t.Run("restore_on_destroy flip", func(t *testing.T) {
+		over := basePlan()
+		over["restore_on_destroy"] = pfBoolVal(true)
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, over, pfCustomStateOver()))
+	})
+
+	t.Run("timeouts change", func(t *testing.T) {
+		over := basePlan()
+		timeoutAttrs := map[string]tftypes.Type{
+			"create": tftypes.String, "read": tftypes.String,
+			"update": tftypes.String, "delete": tftypes.String,
+		}
+		over["timeouts"] = tftypes.NewValue(tftypes.Object{AttributeTypes: timeoutAttrs}, map[string]tftypes.Value{
+			"create": pfStrVal("5m"),
+			"read":   pfNullVal(tftypes.String),
+			"update": pfNullVal(tftypes.String),
+			"delete": pfNullVal(tftypes.String),
+		})
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, over, pfCustomStateOver()))
+	})
+
+	t.Run("unknown planned volumes", func(t *testing.T) {
+		over := basePlan()
+		over["volumes"] = pfUnknownVolumesValue()
+		pfAssertComputedUnknown(t, pfRunModifyPlan(t, over, pfCustomStateOver()))
+	})
+}
+
+// TestWindowsPagefileModifyPlan_NullPlanOrStateNoop pins create
+// (null prior state: outputs stay unknown for apply to fill) and
+// destroy (null plan stays null) pass-through.
+func TestWindowsPagefileModifyPlan_NullPlanOrStateNoop(t *testing.T) {
+	ctx := context.Background()
+	s := windowsPagefileSchemaDefinition(ctx)
+	r := &windowsPagefileResource{}
+
+	planOver := pfComputedUnknownOver()
+	planOver["id"] = pfStrVal(pfTestMachineID)
+	fullPlan := pfPlan(t, planOver)
+	fullState := pfState(t, pfCustomStateOver())
+	nullPlan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(pfObjType(), nil)}
+	nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(pfObjType(), nil)}
+
+	// Create: null prior state — ModifyPlan must not touch the plan.
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Config: pfConfig(t, nil),
+		Plan:   tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()},
+		State:  nullState,
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	if !resp.Plan.Raw.Equal(fullPlan.Raw) {
+		t.Errorf("create ModifyPlan must leave the plan untouched, got %v want %v", resp.Plan.Raw, fullPlan.Raw)
+	}
+
+	// Destroy: null plan stays null.
+	respDestroy := &resource.ModifyPlanResponse{Plan: nullPlan}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: nullPlan, State: fullState}, respDestroy)
+	if respDestroy.Diagnostics.HasError() {
+		t.Fatalf("destroy ModifyPlan diagnostics: %v", respDestroy.Diagnostics)
+	}
+	if !respDestroy.Plan.Raw.IsNull() {
+		t.Errorf("destroy ModifyPlan must leave the null plan untouched, got %v", respDestroy.Plan.Raw)
 	}
 }
 

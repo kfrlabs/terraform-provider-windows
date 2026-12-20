@@ -623,17 +623,44 @@ func driveLetterFromPath(path, systemDrive string) (string, bool) {
 	return "", false
 }
 
+// isPagefileAutomaticSentinel reports whether a single PagingFiles field
+// is the unsized wildcard entry Windows writes for automatic-managed
+// pagefiles ("?:\pagefile.sys", the "?" meaning the system drive). The
+// comparison is case-insensitive: Windows stores the canonical lower-case
+// spelling, but the registry value is case-preserving text and a
+// hand-edited copy must not become a spurious parse failure.
+func isPagefileAutomaticSentinel(field string) bool {
+	return strings.EqualFold(field, `?:\pagefile.sys`)
+}
+
 // ParsePagingFilesValue parses raw PagingFiles registry entries
 // ("<L>:\pagefile.sys <initial> <maximum>") into pending volumes sorted
 // canonically by drive letter. Parsing is lenient about letter case,
 // extra whitespace, 0/0 system-managed pairs and a "?" wildcard drive
-// (resolved via systemDrive). Empty entries are ignored, so a missing or
-// empty registry value parses to an empty list.
+// (resolved via systemDrive). The single unsized wildcard entry Windows
+// writes in automatic-managed mode ("?:\pagefile.sys") parses as the 0/0
+// system-managed volume on the system drive - the same projection as its
+// sized "?:\pagefile.sys 0 0" spelling - so a stock automatic-managed
+// host is readable before any mutation (pagefilePayloadToState then
+// projects it away in automatic mode). A single-field entry with a
+// concrete drive, and every other malformed shape, remains an error.
+// Empty entries are ignored, so a missing or empty registry value parses
+// to an empty list.
 func ParsePagingFilesValue(values []string, systemDrive string) ([]PagefileVolume, error) {
 	byLetter := make(map[string]PagefileVolume)
 	for _, raw := range values {
 		fields := strings.Fields(strings.TrimSpace(raw))
 		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) == 1 && isPagefileAutomaticSentinel(fields[0]) {
+			letter, ok := driveLetterFromPath(fields[0], systemDrive)
+			if !ok {
+				return nil, NewPagefileError(PagefileErrorUnknown,
+					fmt.Sprintf("cannot resolve the system drive for the automatic-managed PagingFiles entry %q", raw), nil,
+					map[string]string{"entry": raw, "system_drive": systemDrive})
+			}
+			byLetter[letter] = PagefileVolume{DriveLetter: letter, InitialSizeMB: 0, MaximumSizeMB: 0}
 			continue
 		}
 		if len(fields) != 3 {
