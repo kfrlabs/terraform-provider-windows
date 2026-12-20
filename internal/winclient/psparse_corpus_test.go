@@ -785,6 +785,29 @@ func psParseRegistry() []psParseBuilder {
 				"@@LOCALPORT@@", "0",
 			).Replace(mgmtPathPSBody), nil
 		}},
+		{Name: "psPagefileSetBody", Render: func(s string) (string, error) {
+			// Production-exact substitution shape: the desired flag as
+			// $true/$false, the formatted PagingFiles entries via
+			// psQuoteList, and the preflight hashtable literals via
+			// psQuote — here the seed stands in for the entry and the
+			// preflight letter/canonical so it must survive only inside
+			// single-quoted literals.
+			preflight := "@(@{ letter = " + psQuote(s) + "; canonical = " + psQuote(s) + "; initial = 1024; maximum = 2048 })"
+			repl := strings.NewReplacer(
+				"@@DESIRED_AUTO@@", "$false",
+				"@@DESIRED_ENTRIES@@", psQuoteList([]string{s}),
+				"@@PREFLIGHT@@", preflight,
+			)
+			return psPagefileHeader + "\n" + repl.Replace(psPagefileSetBody), nil
+		}},
+		{Name: "psPagefilePreflightBody", Render: func(s string) (string, error) {
+			// Read-only pre-flight body: only the @@PREFLIGHT@@
+			// hashtable literal is substituted (via psQuote), exactly
+			// as preflightPagefileVolumes renders it in production.
+			preflight := "@(@{ letter = " + psQuote(s) + "; canonical = " + psQuote(s) + "; initial = 1024; maximum = 2048 })"
+			repl := strings.NewReplacer("@@PREFLIGHT@@", preflight)
+			return psPagefileHeader + "\n" + repl.Replace(psPagefilePreflightBody), nil
+		}},
 
 		// *Header consts (shared envelope prelude included by construction).
 		{Name: "psEnvelopePrelude", Unseeded: true, Render: psParseOk(psEnvelopePrelude)},
@@ -826,6 +849,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psStorageHeader", Unseeded: true, Render: psParseOk(psStorageHeader)},
 		{Name: "wpHeader", Unseeded: true, Render: psParseOk(wpHeader)},
 		{Name: "dscPsHeader", Unseeded: true, Render: psParseOk(dscPsHeader)},
+		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
 
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses
@@ -929,6 +953,10 @@ try {
 		}},
 		{Name: "representative/timezone_read", Unseeded: true, Render: func(string) (string, error) {
 			return psTimezoneHeader + "\ntry { $s = Read-TimezoneState; Emit-OK $s } catch { Emit-Err (Classify-Timezone $_) $_.Exception.Message @{} }", nil
+		}},
+		{Name: "representative/pagefile_read", Unseeded: true, Render: func(string) (string, error) {
+			// Production-exact copy of PagefileClientImpl.readState script.
+			return psPagefileHeader + "\ntry { $s = Read-PagefileState; Emit-OK $s } catch { Emit-Err (Classify-Pagefile $_.Exception.Message) $_.Exception.Message @{} }", nil
 		}},
 		{Name: "representative/local_group_create", Render: func(s string) (string, error) {
 			qName, qDesc := psQuote(s), psQuote(s)

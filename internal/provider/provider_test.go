@@ -66,11 +66,11 @@ func TestProvider_Schema(t *testing.T) {
 
 func TestProvider_ResourcesAndDataSources(t *testing.T) {
 	p := &windowsProvider{}
-	if got := len(p.Resources(context.Background())); got != 37 {
-		t.Errorf("Resources len = %d, want 37 (certificate + directory + disk + dns_client + domain_membership + dsc_resource + service + smb_share + feature + firewall_profile + hostname + iis_app_pool + iis_binding + iis_site + language_pack + local_group + local_group_member + local_user + ntp + registry_value + registry_key + environment_variable + eventlog + scheduled_task + firewall_rule + winget_package + legacy_package + file + file_acl + net_ip_address + net_route + partition + power_plan + timezone + volume + ssh_server + capability)", got)
+	if got := len(p.Resources(context.Background())); got != 38 {
+		t.Errorf("Resources len = %d, want 38 (certificate + directory + disk + dns_client + domain_membership + dsc_resource + service + smb_share + feature + firewall_profile + hostname + iis_app_pool + iis_binding + iis_site + language_pack + local_group + local_group_member + local_user + ntp + pagefile + registry_value + registry_key + environment_variable + eventlog + scheduled_task + firewall_rule + winget_package + legacy_package + file + file_acl + net_ip_address + net_route + partition + power_plan + timezone + volume + ssh_server + capability)", got)
 	}
-	if got := len(p.DataSources(context.Background())); got != 42 {
-		t.Errorf("DataSources len = %d, want 42 (certificate + directory + disk + dns_client + domain_membership + dsc_resource + feature + file + file_acl + firewall_profile + hostname + iis_app_pool + iis_binding + iis_site + installed_software + language_pack + legacy_package + local_group + local_group_member + local_groups + local_user + local_users + ntp + registry_value + registry_key + service + smb_share + ssh_server + environment_variable + eventlog + scheduled_task + firewall_rule + winget_package + net_ip_address + net_route + network_adapters + os_info + partition + power_plan + timezone + volume + capability)", got)
+	if got := len(p.DataSources(context.Background())); got != 43 {
+		t.Errorf("DataSources len = %d, want 43 (certificate + directory + disk + dns_client + domain_membership + dsc_resource + feature + file + file_acl + firewall_profile + hostname + iis_app_pool + iis_binding + iis_site + installed_software + language_pack + legacy_package + local_group + local_group_member + local_groups + local_user + local_users + ntp + pagefile + registry_value + registry_key + service + smb_share + ssh_server + environment_variable + eventlog + scheduled_task + firewall_rule + winget_package + net_ip_address + net_route + network_adapters + os_info + partition + power_plan + timezone + volume + capability)", got)
 	}
 }
 
