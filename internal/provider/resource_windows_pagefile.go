@@ -171,14 +171,17 @@ var (
 //     element on a mismatching index is left untouched too, not just
 //     spelling rewrites. Why candidate (2) is needed: on create with
 //     an unsorted non-canonical config ([d, c]) every candidate is
-//     rejected and planned stays equal to config, but the state
-//     projection sorts while preserving the configured spellings
-//     (pagefileVolumesToListValue spelling map), recording [c, d].
-//     The canonical candidate [C:, D:] then matches neither config
-//     (leaf0 "d") nor prior state (leaf0 "c") at any index, so
-//     candidate (1) alone would leave planned [d, c] != state [c, d]
-//     forever — a perpetual reorder diff as Update re-projects the
-//     same sorted state. Candidate (2) rebuilds [c, d] by borrowing
+//     rejected and planned stays equal to config, and the Create
+//     projection records that planned order verbatim (F09:
+//     pagefileStateToModelPlannedOrder), preserving the configured
+//     spellings, so applied state equals planned state and core
+//     accepts the apply. The next refresh (Read) then sorts the
+//     state to [c, d]. The canonical candidate [C:, D:] then
+//     matches neither config (leaf0 "d") nor prior state (leaf0
+//     "c") at any index, so candidate (1) alone would leave planned
+//     [d, c] != state [c, d] forever — a perpetual reorder diff as
+//     Update re-projects the same sorted state. Candidate (2)
+//     rebuilds [c, d] by borrowing
 //     the prior spelling at each landing index, exactly equals prior
 //     state, and is admitted whole-list, so (with ModifyPlan) the
 //     second plan goes empty. On update where the canonical
@@ -324,15 +327,18 @@ func (windowsPagefileVolumesPlanModifier) PlanModifyList(ctx context.Context, re
 	// then the prior-spelling candidate, then the
 	// spelling-preserved reorder. The prior-spelling candidate is
 	// what makes a create with an unsorted non-canonical config
-	// ([d, c]) converge on the second plan: the projection sorts
-	// preserving spellings ([c, d]), and borrowing the prior
-	// spelling at each landing index rebuilds exactly that list,
-	// while the canonical candidate's leaf0 ("C:") matches neither
-	// config ("d") nor prior state ("c"). On create there is no
-	// prior state, so a non-canonical spelling ("c") admits only
-	// a candidate equal to config, and an unsorted config admits
-	// nothing — the planned value stays equal to config instead
-	// of crashing.
+	// ([d, c]) converge on the second plan: the Create projection
+	// records the planned order ([d, c], F09), the next refresh
+	// sorts it preserving spellings ([c, d]), and borrowing the
+	// prior spelling at each landing index rebuilds exactly that
+	// refreshed list, while the canonical candidate's leaf0 ("C:")
+	// matches neither config ("d") nor prior state ("c"). On
+	// create there is no prior state, so a non-canonical spelling
+	// ("c") admits only a candidate equal to config, and an
+	// unsorted config admits nothing — the planned value stays
+	// equal to config, and the Create/Update projection orders the
+	// applied state by that planned value (F09) so applied equals
+	// planned and core accepts the apply.
 	canonicalCandidate := make([]types.Object, len(entries))
 	priorSpellingCandidate := make([]types.Object, len(entries))
 	preservedCandidate := make([]types.Object, len(entries))
@@ -540,8 +546,8 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:            true,
 				Computed:            true,
 				PlanModifiers:       []planmodifier.List{windowsPagefileVolumesPlanModifierFunc()},
-				Description:         "Authoritative per-volume pending configuration in custom mode (automatic_managed=false), as a ListNestedAttribute sorted canonically by drive letter. Each element asserts the complete pending state for that drive: sized volumes become PagingFiles entries, no_pagefile=true elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or automatic_managed=true); setting an explicit list replaces the whole PagingFiles value.",
-				MarkdownDescription: "Authoritative per-volume pending configuration in custom mode (`automatic_managed=false`), sorted canonically by drive letter. Each element asserts the complete pending state for that drive: sized volumes become `PagingFiles` entries, `no_pagefile=true` elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or `automatic_managed=true`); setting an explicit list replaces the whole `PagingFiles` value.",
+				Description:         "Authoritative per-volume pending configuration in custom mode (automatic_managed=false), as a ListNestedAttribute. Refreshed state and import are sorted canonically by drive letter; immediately after an apply the volumes follow the planned (configuration) order until the next refresh sorts them. Each element asserts the complete pending state for that drive: sized volumes become PagingFiles entries, no_pagefile=true elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or automatic_managed=true); setting an explicit list replaces the whole PagingFiles value.",
+				MarkdownDescription: "Authoritative per-volume pending configuration in custom mode (`automatic_managed=false`). Refreshed state and import are sorted canonically by drive letter; immediately after an apply the volumes follow the planned (configuration) order until the next refresh sorts them. Each element asserts the complete pending state for that drive: sized volumes become `PagingFiles` entries, `no_pagefile=true` elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or `automatic_managed=true`); setting an explicit list replaces the whole `PagingFiles` value.",
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"drive_letter": schema.StringAttribute{
@@ -915,7 +921,11 @@ func (r *windowsPagefileResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 
-	final, projDiags := pagefileStateToModel(state, plan)
+	// F09: applied state must equal the planned value element-for-
+	// element (order and spelling) or core rejects the apply as
+	// inconsistent, so Create projects in planned order; the next
+	// refresh (Read) sorts state canonically.
+	final, projDiags := pagefileStateToModelPlannedOrder(state, plan)
 	resp.Diagnostics.Append(projDiags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -1039,7 +1049,10 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 
-	final, projDiags := pagefileStateToModel(state, plan)
+	// F09: as in Create, applied state must equal the planned value
+	// element-for-element; project in planned order (Read sorts on
+	// the next refresh).
+	final, projDiags := pagefileStateToModelPlannedOrder(state, plan)
 	resp.Diagnostics.Append(projDiags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -1411,17 +1424,50 @@ func pagefileActiveVolumesToListValue(actives []winclient.PagefileActiveVolume) 
 }
 
 // pagefileStateToModel projects an observed PagefileState into a Terraform
-// model. The pending configuration is authoritative: in automatic mode
-// volumes project as an empty list with zero totals regardless of any
-// vestigial registry entries, and otherwise the state volumes are the
-// live pending entries merged with managed no_pagefile elements from the
-// prior plan/state (absent drives only, so an out-of-band entry on such a
-// drive surfaces as drift instead of being hidden). The configured
-// drive-letter spelling is preserved when it canonicalises to the observed
-// letter. Totals are recomputed from the sized pending entries
-// (0/0 and no_pagefile contribute 0). restore_on_destroy intent and the
-// user-configured timeouts are preserved from the prior model.
+// model in canonical sorted order. It backs the refresh (Read) and
+// import paths, which have no planned value constraining the applied
+// order: refreshed and imported state is sorted canonically by drive
+// letter (spelling preserved from the prior state when present).
 func pagefileStateToModel(state *winclient.PagefileState, prior windowsPagefileModel) (windowsPagefileModel, diag.Diagnostics) {
+	return pagefileProjectStateToModel(state, prior, false)
+}
+
+// pagefileStateToModelPlannedOrder projects an observed PagefileState
+// into a Terraform model ordered by the planned volumes (F09). It
+// backs Create and Update: Terraform core requires the applied value
+// to equal the planned value element-for-element (order, spelling,
+// sizes), and the plan modifier may legitimately leave the planned
+// list in configuration order (an unsorted create, or a
+// reorder+resize update, where no sorted candidate is admissible
+// under core's planned-vs-config rule). Projecting the sorted
+// read-back there made core reject the apply as inconsistent even
+// though the host write had landed. Ordering by plan — sized values
+// taken from the read-back keyed by canonical letter, spellings from
+// the plan, managed no_pagefile elements at their planned position,
+// any read-back element absent from the plan appended sorted — makes
+// applied equal planned whenever the read-back matches the plan
+// set-wise; the next refresh (Read) sorts state canonically and the
+// plan modifier converges an unchanged configuration to that sorted
+// state via the whole-list prior exemption.
+func pagefileStateToModelPlannedOrder(state *winclient.PagefileState, plan windowsPagefileModel) (windowsPagefileModel, diag.Diagnostics) {
+	return pagefileProjectStateToModel(state, plan, true)
+}
+
+// pagefileProjectStateToModel is the shared implementation behind
+// pagefileStateToModel (plannedOrder=false: canonical sorted order)
+// and pagefileStateToModelPlannedOrder (plannedOrder=true: planned
+// volumes order). The pending configuration is authoritative: in
+// automatic mode volumes project as an empty list with zero totals
+// regardless of any vestigial registry entries, and otherwise the
+// state volumes are the live pending entries merged with managed
+// no_pagefile elements from the prior plan/state (absent drives only,
+// so an out-of-band entry on such a drive surfaces as drift instead
+// of being hidden). The configured drive-letter spelling is preserved
+// when it canonicalises to the observed letter. Totals are recomputed
+// from the sized pending entries (0/0 and no_pagefile contribute 0).
+// restore_on_destroy intent and the user-configured timeouts are
+// preserved from the prior model.
+func pagefileProjectStateToModel(state *winclient.PagefileState, prior windowsPagefileModel, plannedOrder bool) (windowsPagefileModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if state == nil || strings.TrimSpace(state.MachineID) == "" {
 		diags.AddError(
@@ -1469,9 +1515,13 @@ func pagefileStateToModel(state *winclient.PagefileState, prior windowsPagefileM
 			present[canonical] = true
 			volumes = append(volumes, winclient.PagefileVolume{DriveLetter: canonical, NoPagefile: true})
 		}
-		sort.SliceStable(volumes, func(i, j int) bool {
-			return pagefileCanonicalLetter(volumes[i].DriveLetter) < pagefileCanonicalLetter(volumes[j].DriveLetter)
-		})
+		if plannedOrder {
+			pagefileOrderVolumesByPlan(volumes, priorVolumes)
+		} else {
+			sort.SliceStable(volumes, func(i, j int) bool {
+				return pagefileCanonicalLetter(volumes[i].DriveLetter) < pagefileCanonicalLetter(volumes[j].DriveLetter)
+			})
+		}
 		totalInitial, totalMaximum = winclient.ComputePagefileTotals(pending)
 	}
 
@@ -1498,6 +1548,48 @@ func pagefileStateToModel(state *winclient.PagefileState, prior windowsPagefileM
 		RestoreOnDestroy:   restore,
 		Timeouts:           prior.Timeouts,
 	}, diags
+}
+
+// pagefileOrderVolumesByPlan sorts volumes in place into the order of
+// the planned volumes list, keyed by canonical drive letter (F09).
+// Elements whose canonical letter appears in the plan take that
+// element's planned position (first occurrence wins for a duplicate
+// letter, which validation rejects anyway); read-back elements absent
+// from the plan — out-of-band drift the sorted projection surfaces —
+// are appended after all planned positions in canonical sorted order.
+// With no decodable plan elements every volume is an "extra" and the
+// result is the canonical sorted order, identical to the refresh
+// projection. Element values themselves are untouched: sized values
+// come from the read-back, spellings are applied later by
+// pagefileVolumesToListValue from the plan-derived spelling map.
+func pagefileOrderVolumesByPlan(volumes []winclient.PagefileVolume, plan []windowsPagefileVolumeModel) {
+	plannedIndex := make(map[string]int, len(plan))
+	for i, e := range plan {
+		if e.DriveLetter.IsNull() || e.DriveLetter.IsUnknown() {
+			continue
+		}
+		canonical := pagefileCanonicalLetter(e.DriveLetter.ValueString())
+		if _, ok := plannedIndex[canonical]; !ok {
+			plannedIndex[canonical] = i
+		}
+	}
+	extraIndex := len(plan)
+	sort.SliceStable(volumes, func(i, j int) bool {
+		ci := pagefileCanonicalLetter(volumes[i].DriveLetter)
+		cj := pagefileCanonicalLetter(volumes[j].DriveLetter)
+		ii, iok := plannedIndex[ci]
+		if !iok {
+			ii = extraIndex
+		}
+		jj, jok := plannedIndex[cj]
+		if !jok {
+			jj = extraIndex
+		}
+		if ii != jj {
+			return ii < jj
+		}
+		return ci < cj
+	})
 }
 
 // ---------------------------------------------------------------------------

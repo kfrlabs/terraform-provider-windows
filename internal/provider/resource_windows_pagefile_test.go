@@ -28,6 +28,11 @@
 //	                           custom -> automatic switch plans empty
 //	                           (F03), config/plan/bare automatic
 //	                           resolution
+//	F09 (apply order)        — Create/Update applied volumes equal
+//	                           the planned value element-for-element
+//	                           (unsorted create, reorder+resize,
+//	                           spelling preserved); refresh, import
+//	                           and the data source stay sorted
 //	ModifyPlan (F02)         — computed-only outputs rescued from
 //	                           state only when nothing else changed
 //	                           ("c" vs "C:" convergence, no blanket
@@ -1087,6 +1092,24 @@ func TestWindowsPagefileVolumesPlanModifier_GenuineChangeNotRewritten(t *testing
 	if !got.Equal(reorderResize) {
 		t.Errorf("reorder+resize plan = %v, want untouched config %v", got, reorderResize)
 	}
+	// F09: the apply projection for that untouched plan must equal
+	// the planned value exactly (the live read-back is sorted
+	// canonical [C:, D:]; ordering by plan yields [d 999/1024,
+	// c 1024/2048] == planned, or core rejects the apply).
+	liveReorder := &winclient.PagefileState{
+		MachineID: pfTestMachineID,
+		Volumes: []winclient.PagefileVolume{
+			{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048},
+			{DriveLetter: "D:", InitialSizeMB: 999, MaximumSizeMB: 1024},
+		},
+	}
+	applied, projDiags := pagefileStateToModelPlannedOrder(liveReorder, windowsPagefileModel{Volumes: got})
+	if projDiags.HasError() {
+		t.Fatalf("reorder+resize projection diagnostics: %v", projDiags)
+	}
+	if !applied.Volumes.Equal(got) {
+		t.Errorf("reorder+resize applied = %v, want exactly the planned value %v (core consistency, F09)", applied.Volumes, got)
+	}
 
 	resizeLower := pfTypesVolumesList(
 		pfTypesVolume(types.StringValue("c"), types.Int64Value(2048), types.Int64Value(2048), types.BoolValue(false)),
@@ -1125,12 +1148,14 @@ func TestWindowsPagefileVolumesPlanModifier_ReorderedUpdateStillSorts(t *testing
 }
 
 // TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges
-// pins the chained F02 review trace end to end: a create with an
+// pins the chained F02+F09 trace end to end: a create with an
 // unsorted, non-canonical config ([d, c]) leaves the plan equal to
-// config, the Create state projection then sorts preserving the
-// configured spellings ([c, d]), and the second modifier pass
-// (config [d, c] vs that prior state) must rebuild the prior state
-// exactly via the prior-spelling fallback — the canonical candidate
+// config, the Create projection must then equal the PLANNED value
+// exactly ([d, c] — F09: applied must equal planned or core rejects
+// the apply as inconsistent), the intervening Read refresh sorts
+// state to [c, d], and the second modifier pass (config [d, c] vs
+// that refreshed prior state) must rebuild the prior state exactly
+// via the prior-spelling fallback — the canonical candidate
 // [C:, D:] matches neither config leaf0 ("d") nor prior leaf0 ("c"),
 // so without the fallback the reorder diff would repeat forever.
 func TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges(t *testing.T) {
@@ -1145,9 +1170,11 @@ func TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges(
 		t.Fatalf("create plan = %v, want untouched config %v", gotCreate, configList)
 	}
 
-	// Create projection, exactly as Create builds it from the plan:
-	// the live host reports canonical letters, the projection sorts
-	// by canonical letter and preserves the configured spellings.
+	// Create projection, exactly as Create builds it from the plan
+	// (F09 planned-order projection): the live host reports sorted
+	// canonical letters, but applied state must equal the planned
+	// value element-for-element, preserving the configured
+	// spellings and the planned order [d, c].
 	live := &winclient.PagefileState{
 		MachineID: pfTestMachineID,
 		Volumes: []winclient.PagefileVolume{
@@ -1155,27 +1182,459 @@ func TestWindowsPagefileVolumesPlanModifier_CreateProjectionSecondPassConverges(
 			{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048},
 		},
 	}
-	projected, diags := pagefileStateToModel(live, windowsPagefileModel{Volumes: gotCreate})
+	projected, diags := pagefileStateToModelPlannedOrder(live, windowsPagefileModel{Volumes: gotCreate})
 	if diags.HasError() {
 		t.Fatalf("create projection diagnostics: %v", diags)
 	}
+	if !projected.Volumes.Equal(gotCreate) {
+		t.Fatalf("applied state = %v, want exactly the planned value %v (core consistency, F09)", projected.Volumes, gotCreate)
+	}
 	projVols := pfModelVolumes(t, projected)
-	if len(projVols) != 2 || projVols[0].DriveLetter.ValueString() != "c" ||
-		projVols[0].InitialSizeMB.ValueInt64() != 1024 || projVols[0].MaximumSizeMB.ValueInt64() != 2048 ||
-		projVols[1].DriveLetter.ValueString() != "d" ||
-		projVols[1].InitialSizeMB.ValueInt64() != 512 || projVols[1].MaximumSizeMB.ValueInt64() != 1024 {
-		t.Fatalf("projected state volumes = %+v, want sorted spelling-preserved [c 1024/2048, d 512/1024]", projVols)
+	if len(projVols) != 2 || projVols[0].DriveLetter.ValueString() != "d" ||
+		projVols[0].InitialSizeMB.ValueInt64() != 512 || projVols[0].MaximumSizeMB.ValueInt64() != 1024 ||
+		projVols[1].DriveLetter.ValueString() != "c" ||
+		projVols[1].InitialSizeMB.ValueInt64() != 1024 || projVols[1].MaximumSizeMB.ValueInt64() != 2048 {
+		t.Fatalf("projected state volumes = %+v, want planned-order spelling-preserved [d 512/1024, c 1024/2048]", projVols)
 	}
 
-	// Second plan: the modifier must converge planned == prior state
-	// (and stay stable when the same pass runs again).
-	gotSecond := pfApplyVolumesModifier(t, configList, configList, projected.Volumes)
-	if !gotSecond.Equal(projected.Volumes) {
-		t.Errorf("second-pass plan = %v, want prior state %v (spelling-preserved sorted fallback)", gotSecond, projected.Volumes)
+	// Intervening refresh: Read sorts state canonically, preserving
+	// the spellings recorded by the apply.
+	refreshed, diags := pagefileStateToModel(live, projected)
+	if diags.HasError() {
+		t.Fatalf("refresh projection diagnostics: %v", diags)
 	}
-	gotThird := pfApplyVolumesModifier(t, configList, configList, projected.Volumes)
-	if !gotThird.Equal(projected.Volumes) {
-		t.Errorf("third-pass plan = %v, want prior state %v (stable, no perpetual reorder diff)", gotThird, projected.Volumes)
+	refVols := pfModelVolumes(t, refreshed)
+	if len(refVols) != 2 || refVols[0].DriveLetter.ValueString() != "c" ||
+		refVols[0].InitialSizeMB.ValueInt64() != 1024 || refVols[0].MaximumSizeMB.ValueInt64() != 2048 ||
+		refVols[1].DriveLetter.ValueString() != "d" ||
+		refVols[1].InitialSizeMB.ValueInt64() != 512 || refVols[1].MaximumSizeMB.ValueInt64() != 1024 {
+		t.Fatalf("refreshed state volumes = %+v, want sorted spelling-preserved [c 1024/2048, d 512/1024]", refVols)
+	}
+
+	// Second plan: the modifier must converge planned == refreshed
+	// prior state (and stay stable when the same pass runs again).
+	gotSecond := pfApplyVolumesModifier(t, configList, configList, refreshed.Volumes)
+	if !gotSecond.Equal(refreshed.Volumes) {
+		t.Errorf("second-pass plan = %v, want refreshed prior state %v (spelling-preserved sorted fallback)", gotSecond, refreshed.Volumes)
+	}
+	gotThird := pfApplyVolumesModifier(t, configList, configList, refreshed.Volumes)
+	if !gotThird.Equal(refreshed.Volumes) {
+		t.Errorf("third-pass plan = %v, want refreshed prior state %v (stable, no perpetual reorder diff)", gotThird, refreshed.Volumes)
+	}
+}
+
+// TestWindowsPagefileVolumesF09_AppliedEqualsPlanned chains
+// modifier -> apply projection -> core-consistency assertion
+// (applied volumes Equal planned volumes element-for-element) for
+// every F09 arm, using the exact live repro shapes. The cycle-1 F02
+// tests chained modifier->projection->modifier without this
+// assertion and shipped F09: the sorted projection mismatched the
+// config-order plan and core rejected the apply even though the host
+// write had landed. Refresh convergence is asserted separately by
+// simulating the intervening sorted Read.
+func TestWindowsPagefileVolumesF09_AppliedEqualsPlanned(t *testing.T) {
+	elemType := pagefileVolumeElementObjectType()
+
+	// assertAppliedEqualsPlanned projects live (the sorted canonical
+	// read-back a successful Set returns) through the Create/Update
+	// planned-order projection and asserts applied == planned.
+	assertAppliedEqualsPlanned := func(t *testing.T, live *winclient.PagefileState, planned types.List) windowsPagefileModel {
+		t.Helper()
+		applied, diags := pagefileStateToModelPlannedOrder(live, windowsPagefileModel{Volumes: planned})
+		if diags.HasError() {
+			t.Fatalf("apply projection diagnostics: %v", diags)
+		}
+		if !applied.Volumes.Equal(planned) {
+			t.Fatalf("applied volumes = %v, want exactly the planned value %v (core consistency, F09)", applied.Volumes, planned)
+		}
+		return applied
+	}
+	// assertRefreshConverges simulates the next plan's refresh: Read
+	// sorts the applied state, and the modifier must then plan
+	// exactly that refreshed state for the unchanged configuration.
+	assertRefreshConverges := func(t *testing.T, live *winclient.PagefileState, applied windowsPagefileModel, configList types.List) windowsPagefileModel {
+		t.Helper()
+		refreshed, diags := pagefileStateToModel(live, applied)
+		if diags.HasError() {
+			t.Fatalf("refresh projection diagnostics: %v", diags)
+		}
+		second := pfApplyVolumesModifier(t, configList, configList, refreshed.Volumes)
+		if !second.Equal(refreshed.Volumes) {
+			t.Fatalf("second-pass plan = %v, want refreshed prior state %v (no perpetual reorder diff)", second, refreshed.Volumes)
+		}
+		return refreshed
+	}
+
+	t.Run("create unsorted canonical E,C (minimal repro)", func(t *testing.T) {
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, types.ListNull(elemType))
+		if !planned.Equal(configList) {
+			t.Fatalf("create plan = %v, want untouched config %v", planned, configList)
+		}
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			},
+		}
+		applied := assertAppliedEqualsPlanned(t, live, planned)
+		assertRefreshConverges(t, live, applied, configList)
+	})
+
+	t.Run("create unsorted noncanonical e:,c (scenario 02)", func(t *testing.T) {
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("e:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(768), types.Int64Value(1536), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, types.ListNull(elemType))
+		if !planned.Equal(configList) {
+			t.Fatalf("create plan = %v, want untouched config %v", planned, configList)
+		}
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 768, MaximumSizeMB: 1536},
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			},
+		}
+		applied := assertAppliedEqualsPlanned(t, live, planned)
+		refreshed := assertRefreshConverges(t, live, applied, configList)
+		if vols := pfModelVolumes(t, refreshed); len(vols) != 2 ||
+			vols[0].DriveLetter.ValueString() != "c" || vols[1].DriveLetter.ValueString() != "e:" {
+			t.Fatalf("refreshed volumes = %+v, want sorted spelling-preserved [c, e:]", vols)
+		}
+	})
+
+	t.Run("update reorder only sorts to prior", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("D:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("d"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("c"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !planned.Equal(prior) {
+			t.Fatalf("reorder-only plan = %v, want prior state %v (whole-list exemption)", planned, prior)
+		}
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				{DriveLetter: "D:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			},
+		}
+		assertAppliedEqualsPlanned(t, live, planned)
+	})
+
+	t.Run("update reorder+resize E,C (scenario 11)", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(768), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !planned.Equal(configList) {
+			t.Fatalf("reorder+resize plan = %v, want untouched config %v", planned, configList)
+		}
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 768},
+			},
+		}
+		applied := assertAppliedEqualsPlanned(t, live, planned)
+		assertRefreshConverges(t, live, applied, configList)
+	})
+
+	t.Run("update resize only sorted config", func(t *testing.T) {
+		prior := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+		)
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(768), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, prior)
+		if !planned.Equal(configList) {
+			t.Fatalf("resize-only plan = %v, want config %v", planned, configList)
+		}
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 768},
+			},
+		}
+		assertAppliedEqualsPlanned(t, live, planned)
+	})
+
+	t.Run("create unsorted with no_pagefile element", func(t *testing.T) {
+		configList := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("D:"), types.Int64Null(), types.Int64Null(), types.BoolValue(true)),
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifier(t, configList, configList, types.ListNull(elemType))
+		if !planned.Equal(configList) {
+			t.Fatalf("create plan = %v, want untouched config %v", planned, configList)
+		}
+		// The live read-back carries only the sized C: entry; the
+		// merged no_pagefile element must take its planned position
+		// (index 0), not the sorted position the old projection used.
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			},
+		}
+		assertAppliedEqualsPlanned(t, live, planned)
+	})
+
+	t.Run("planned-order extras appended sorted", func(t *testing.T) {
+		// A read-back element absent from the plan (out-of-band drift)
+		// is appended after the planned positions in sorted order, so
+		// drift still surfaces instead of being hidden.
+		planned := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+		)
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "D:", InitialSizeMB: 512, MaximumSizeMB: 512},
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			},
+		}
+		applied, diags := pagefileStateToModelPlannedOrder(live, windowsPagefileModel{Volumes: planned})
+		if diags.HasError() {
+			t.Fatalf("projection diagnostics: %v", diags)
+		}
+		vols := pfModelVolumes(t, applied)
+		if len(vols) != 3 || vols[0].DriveLetter.ValueString() != "E:" ||
+			vols[1].DriveLetter.ValueString() != "C:" || vols[2].DriveLetter.ValueString() != "D:" {
+			t.Fatalf("volumes = %+v, want planned E: first, then sorted extras [C:, D:]", vols)
+		}
+	})
+
+	t.Run("automatic switch plans and applies empty", func(t *testing.T) {
+		priorCustom := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		)
+		planned := pfApplyVolumesModifierAuto(t, types.ListUnknown(elemType), types.ListNull(elemType), priorCustom, types.BoolValue(true), types.BoolValue(true))
+		if planned.IsNull() || planned.IsUnknown() || len(planned.Elements()) != 0 {
+			t.Fatalf("automatic-switch plan = %v, want the known empty list", planned)
+		}
+		assertAppliedEqualsPlanned(t, okPagefileAutomaticState(), planned)
+	})
+
+	t.Run("import stays sorted", func(t *testing.T) {
+		live := &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			},
+		}
+		imported, diags := pagefileStateToModel(live, windowsPagefileModel{})
+		if diags.HasError() {
+			t.Fatalf("import projection diagnostics: %v", diags)
+		}
+		want := pfTypesVolumesList(
+			pfTypesVolume(types.StringValue("C:"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+			pfTypesVolume(types.StringValue("E:"), types.Int64Value(256), types.Int64Value(512), types.BoolValue(false)),
+		)
+		if !imported.Volumes.Equal(want) {
+			t.Fatalf("imported volumes = %v, want sorted canonical %v", imported.Volumes, want)
+		}
+	})
+
+	t.Run("datasource stays sorted", func(t *testing.T) {
+		fake := &fakePagefileClient{readOut: &winclient.PagefileState{
+			MachineID: pfTestMachineID,
+			Volumes: []winclient.PagefileVolume{
+				{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+				{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			},
+		}}
+		d := &windowsPagefileDataSource{client: fake}
+		resp := pfDSDoRead(t, d, pfDSConfig(t))
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("datasource Read diags: %s", pfDiagText(resp.Diagnostics))
+		}
+		vols := pfDSVolumes(t, pfDSModel(t, resp))
+		if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "C:" || vols[1].DriveLetter.ValueString() != "E:" {
+			t.Fatalf("datasource volumes = %+v, want sorted canonical [C:, E:]", vols)
+		}
+	})
+}
+
+// TestWindowsPagefileResource_F09CreateUpdateAppliedEqualsPlanned
+// drives the real Create/Update handlers with a fake client whose
+// Set returns the sorted canonical read-back, and asserts the state
+// each handler writes equals the planned volumes value presented to
+// it — the handler-level core-consistency check for the F09 arms
+// (including the exact live repro shapes). The projection-level
+// wiring alone would not prove Create/Update use the planned-order
+// projection.
+func TestWindowsPagefileResource_F09CreateUpdateAppliedEqualsPlanned(t *testing.T) {
+	sized := func(drive string, initial, maximum int64) pfVolSpec {
+		return pfVolSpec{drive: drive, initial: pfI64p(initial), maximum: pfI64p(maximum)}
+	}
+	liveCustom := func(vols ...winclient.PagefileVolume) *winclient.PagefileState {
+		return &winclient.PagefileState{MachineID: pfTestMachineID, Volumes: vols}
+	}
+	for _, tc := range []struct {
+		name      string
+		update    bool
+		planAuto  bool
+		planVols  []pfVolSpec
+		priorVols []pfVolSpec
+		setOut    *winclient.PagefileState
+	}{
+		{
+			name:     "create unsorted canonical E,C",
+			planVols: []pfVolSpec{sized("E:", 256, 512), sized("C:", 512, 1024)},
+			setOut: liveCustom(
+				winclient.PagefileVolume{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				winclient.PagefileVolume{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			),
+		},
+		{
+			name:     "create unsorted noncanonical e:,c",
+			planVols: []pfVolSpec{sized("e:", 256, 512), sized("c", 768, 1536)},
+			setOut: liveCustom(
+				winclient.PagefileVolume{DriveLetter: "C:", InitialSizeMB: 768, MaximumSizeMB: 1536},
+				winclient.PagefileVolume{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			),
+		},
+		{
+			name:      "update reorder only planned sorted prior",
+			update:    true,
+			planVols:  []pfVolSpec{sized("C:", 512, 1024), sized("D:", 256, 512)},
+			priorVols: []pfVolSpec{sized("C:", 512, 1024), sized("D:", 256, 512)},
+			setOut: liveCustom(
+				winclient.PagefileVolume{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				winclient.PagefileVolume{DriveLetter: "D:", InitialSizeMB: 256, MaximumSizeMB: 512},
+			),
+		},
+		{
+			name:      "update reorder+resize E,C",
+			update:    true,
+			planVols:  []pfVolSpec{sized("E:", 256, 768), sized("C:", 512, 1024)},
+			priorVols: []pfVolSpec{sized("C:", 512, 1024), sized("E:", 256, 512)},
+			setOut: liveCustom(
+				winclient.PagefileVolume{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				winclient.PagefileVolume{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 768},
+			),
+		},
+		{
+			name:      "update resize only sorted config",
+			update:    true,
+			planVols:  []pfVolSpec{sized("C:", 512, 1024), sized("E:", 256, 768)},
+			priorVols: []pfVolSpec{sized("C:", 512, 1024), sized("E:", 256, 512)},
+			setOut: liveCustom(
+				winclient.PagefileVolume{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+				winclient.PagefileVolume{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 768},
+			),
+		},
+		{
+			name:      "update automatic switch empty volumes",
+			update:    true,
+			planAuto:  true,
+			planVols:  nil,
+			priorVols: []pfVolSpec{sized("C:", 512, 1024)},
+			setOut:    okPagefileAutomaticState(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			over := map[string]tftypes.Value{"volumes": pfVolumesValue(tc.planVols)}
+			if tc.planAuto {
+				over["automatic_managed"] = tftypes.NewValue(tftypes.Bool, true)
+			}
+			plan := pfPlan(t, over)
+			var plannedModel windowsPagefileModel
+			if diags := plan.Get(context.Background(), &plannedModel); diags.HasError() {
+				t.Fatalf("planned model decode: %v", diags)
+			}
+			fc := &fakePagefileClient{setOut: tc.setOut}
+			r := &windowsPagefileResource{pagefile: fc}
+			resp := &resource.CreateResponse{State: pfState(t, nil)}
+			var respUpdate *resource.UpdateResponse
+			if tc.update {
+				respUpdate = &resource.UpdateResponse{State: pfState(t, nil)}
+				r.Update(context.Background(), resource.UpdateRequest{
+					Plan: plan,
+					State: pfState(t, map[string]tftypes.Value{
+						"volumes": pfVolumesValue(tc.priorVols),
+					}),
+				}, respUpdate)
+				if respUpdate.Diagnostics.HasError() {
+					t.Fatalf("Update diags: %s", pfDiagText(respUpdate.Diagnostics))
+				}
+			} else {
+				r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+				}
+			}
+			if fc.setCalls != 1 {
+				t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+			}
+			var m windowsPagefileModel
+			appliedState := resp.State
+			if tc.update {
+				appliedState = respUpdate.State
+			}
+			if diags := appliedState.Get(context.Background(), &m); diags.HasError() {
+				t.Fatalf("applied state decode: %v", diags)
+			}
+			if !m.Volumes.Equal(plannedModel.Volumes) {
+				t.Fatalf("applied volumes = %v, want exactly the planned value %v (core consistency, F09)", m.Volumes, plannedModel.Volumes)
+			}
+		})
+	}
+}
+
+// TestWindowsPagefileResource_ReadSortsUnsortedAppliedState pins the
+// refresh half of F09: a state recorded in planned (unsorted) order by
+// a Create/Update apply is sorted canonically by the next Read, which
+// is what lets the plan modifier converge the unchanged configuration
+// to the refreshed state on the following plan.
+func TestWindowsPagefileResource_ReadSortsUnsortedAppliedState(t *testing.T) {
+	fc := &fakePagefileClient{readOut: &winclient.PagefileState{
+		MachineID: pfTestMachineID,
+		Volumes: []winclient.PagefileVolume{
+			{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 1024},
+			{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 512},
+		},
+	}}
+	r := &windowsPagefileResource{pagefile: fc}
+	prior := pfState(t, map[string]tftypes.Value{
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "E:", initial: pfI64p(256), maximum: pfI64p(512)},
+			{drive: "C:", initial: pfI64p(512), maximum: pfI64p(1024)},
+		}),
+	})
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "C:" || vols[1].DriveLetter.ValueString() != "E:" {
+		t.Fatalf("refreshed volumes = %+v, want sorted canonical [C:, E:]", vols)
 	}
 }
 
