@@ -102,7 +102,7 @@ output "total_maximum_size_mb" {
 - `automatic_managed` (Boolean) Desired mode. `true` lets Windows manage the pagefile size for all drives (`Win32_ComputerSystem AutomaticManagedPagefile`); `volumes` must then be unset or empty. `false` (the default) selects custom per-volume configuration and requires a non-empty `volumes` list. State always reflects the actual pending flag read back from the host.
 - `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing pending configuration (automatic flag and `PagingFiles` entries) captured into private state at Create or import time. Default: `false`: destroy makes no remote change.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
-- `volumes` (Attributes List) Authoritative per-volume pending configuration in custom mode (`automatic_managed=false`), sorted canonically by drive letter. Each element asserts the complete pending state for that drive: sized volumes become `PagingFiles` entries, `no_pagefile=true` elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or `automatic_managed=true`); setting an explicit list replaces the whole `PagingFiles` value. (see [below for nested schema](#nestedatt--volumes))
+- `volumes` (Attributes List) Authoritative per-volume pending configuration in custom mode (`automatic_managed=false`). Refreshed state and import are sorted canonically by drive letter; immediately after an apply the volumes follow the planned (configuration) order until the next refresh sorts them. Each element asserts the complete pending state for that drive: sized volumes become `PagingFiles` entries, `no_pagefile=true` elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or `automatic_managed=true`); setting an explicit list replaces the whole `PagingFiles` value. (see [below for nested schema](#nestedatt--volumes))
 
 ### Read-Only
 
@@ -128,7 +128,7 @@ Optional:
 
 Required:
 
-- `drive_letter` (String) Volume drive letter, e.g. `C:`. Accepted spellings are a single letter `A`-`Z` with an optional colon, case-insensitive (`C`, `c:`, `C:`). Canonical state spelling is the upper-case letter plus colon (`C:`).
+- `drive_letter` (String) Volume drive letter, e.g. `C:`. Accepted spellings are a single letter `A`-`Z` with an optional colon, case-insensitive (`C`, `c:`, `C:`). The configured spelling is preserved in state; the canonical upper-case letter plus colon (`C:`) is used on import and by the data source, which have no configured spelling to preserve.
 
 Optional:
 
