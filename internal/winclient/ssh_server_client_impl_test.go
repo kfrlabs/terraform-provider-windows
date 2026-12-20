@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -209,16 +210,21 @@ func TestValidateSSHServerInput(t *testing.T) {
 // Canonical string + config hash
 // ---------------------------------------------------------------------------
 
+// sshServerCanonicalV2Want is the pinned canonical_hash_v2 string for the
+// legacy defaults state (22/yes/yes/no/yes, gap-4 scalars at sshd
+// defaults, every list absent). Field separator \x1f.
+const sshServerCanonicalV2Want = "Port=22\x1fPasswordAuthentication=yes\x1fPubkeyAuthentication=yes\x1fPermitEmptyPasswords=no\x1fStrictModes=yes\x1fListenAddress=<absent>\x1fAddressFamily=any\x1fProtocol=2\x1fKexAlgorithms=<absent>\x1fCiphers=<absent>\x1fMACs=<absent>\x1fHostKeyAlgorithms=<absent>\x1fHostKey=<absent>\x1fAuthenticationMethods=<absent>\x1fLogLevel=INFO\x1fSyslogFacility=AUTH\x1fMaxAuthTries=6\x1fMaxSessions=10\x1fMaxStartups=10:30:100\x1fLoginGraceTime=120\x1fClientAliveInterval=0\x1fClientAliveCountMax=3\x1fSubsystem=<absent>\x1fExtraConfigLines=<absent>\x1fManagedMatchBlocks=<absent>"
+
 func TestSSHServerCanonical_Exact(t *testing.T) {
 	got := sshServerCanonical(22, true, true, false, true)
-	want := "Port=22;PasswordAuthentication=yes;PubkeyAuthentication=yes;PermitEmptyPasswords=no;StrictModes=yes"
+	want := sshServerCanonicalV2Want
 	if got != want {
 		t.Errorf("canonical = %q, want %q", got, want)
 	}
 }
 
 func TestSSHServerConfigHash_PinAndChangeSignal(t *testing.T) {
-	sum := sha256.Sum256([]byte("Port=22;PasswordAuthentication=yes;PubkeyAuthentication=yes;PermitEmptyPasswords=no;StrictModes=yes"))
+	sum := sha256.Sum256([]byte(sshServerCanonicalV2Want))
 	want := hex.EncodeToString(sum[:])
 	if got := sshServerConfigHash(22, true, true, false, true); got != want {
 		t.Errorf("hash = %q, want pinned sha256 %q", got, want)
@@ -273,7 +279,7 @@ func TestStateFromData_NilMaps(t *testing.T) {
 	if st.ConfigHash == "" {
 		t.Error("ConfigHash must be recomputed in Go")
 	}
-	want := sshServerConfigHash(22, false, false, false, false)
+	want := sshServerStateConfigHash(st, nil)
 	if st.ConfigHash != want {
 		t.Errorf("ConfigHash = %q, want %q", st.ConfigHash, want)
 	}
@@ -1393,7 +1399,7 @@ func TestSSHServerConfigInstall_AclRepairAfterMoveItem(t *testing.T) {
 		var boundaryDesc string
 		var boundaryIdx int
 		if name == "apply" {
-			rel := strings.Index(body[moveIdx:], "& $Sshd -t 2>&1 | Out-Null")
+			rel := strings.Index(body[moveIdx:], "Invoke-SshdValidate $Sshd '-t' 'live recheck after write'")
 			boundaryIdx = moveIdx + rel
 			boundaryDesc = "the post-install sshd -t read-back"
 			dispatchIdx := strings.Index(body, "Invoke-DetachedSshdRestart -Stop:$pendingStop")
@@ -1553,9 +1559,10 @@ func TestSSHServerDetachedRestart_LogsOutcome(t *testing.T) {
 // TestSSHServerApply_StopIsDetached pins LOW 3: the DesiredState=stopped
 // branch must stay routed through the detached helper (never an inline
 // Stop-Service, which would kill the managed session before Emit-OK).
-// The stop lands ~5 s after the call returns, so service_state=stopped is
-// eventually consistent (returned state still says running until the
-// detached stop lands; converges on the next refresh).
+// The stop lands ~5 s after launch; since F23a the envelope carries
+// detached_action=stop and the Go layer verifies the stop landed
+// (bounded inverse poll) before returning success, reporting stopped —
+// no longer eventually consistent.
 func TestSSHServerApply_StopIsDetached(t *testing.T) {
 	script := sshServerFullApplyScript()
 	if !strings.Contains(script, "Invoke-DetachedSshdRestart -Stop") {
@@ -1655,7 +1662,7 @@ func TestSSHServerDetachedRestart_ScheduledImmediatelyBeforeEmitOK(t *testing.T)
 			t.Fatalf("apply body must contain exactly one Invoke-DetachedSshdRestart invocation line, got %d at lines %v", len(inv), inv)
 		}
 		readback := sshServerLineIndex(body, "$fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)")
-		emit := sshServerLineIndex(body, "Emit-OK @{")
+		emit := sshServerLineIndex(body, "Emit-OK $data")
 		if readback < 0 || emit < 0 {
 			t.Fatalf("apply body markers missing (readback=%d emit=%d)", readback, emit)
 		}
@@ -1683,7 +1690,7 @@ func TestSSHServerDetachedRestart_ScheduledImmediatelyBeforeEmitOK(t *testing.T)
 		}
 		fwRemoval := sshServerLineIndex(body, "Remove-NetFirewallRule -DisplayName $FwName")
 		startSvc := sshServerLineIndex(body, "$cur = Get-Service -Name sshd")
-		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true }")
+		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true; detached_action = $detachedAction }")
 		if fwRemoval < 0 || startSvc < 0 || emit < 0 {
 			t.Fatalf("delete body markers missing (fwRemoval=%d startSvc=%d emit=%d)", fwRemoval, startSvc, emit)
 		}
@@ -2044,5 +2051,1527 @@ func TestSSHServerKeyAssembly_TrimsTrailingBlanks(t *testing.T) {
 	}
 	if delResidueIdx <= delJoinIdx || delJoinIdx < 0 {
 		t.Errorf("delete residue computation (offset %d) must stay intact after the trimmed join (offset %d, F15 mirror)", delResidueIdx, delJoinIdx)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced surface (issue #520 gaps 2-5) — Phase 4 coverage
+// ---------------------------------------------------------------------------
+
+// sshServerTestStrPtr / sshServerTestI64Ptr are local pointer helpers for
+// the enhanced-validation matrix (distinct names: the psparse corpus test
+// file in this package defines its own psParse* helpers).
+func sshServerTestStrPtr(s string) *string { return &s }
+func sshServerTestI64Ptr(v int64) *int64   { return &v }
+
+// sshServerEnhancedState returns a fully-populated enhanced observed state
+// (every gap-4 field non-default) shared by the canonical-v2 and
+// stateFromData pins.
+func sshServerEnhancedState() *SSHServerState {
+	return &SSHServerState{
+		ID:                     SSHServerSingletonID,
+		Port:                   2222,
+		PasswordAuthentication: true,
+		PubkeyAuthentication:   false,
+		PermitEmptyPasswords:   false,
+		StrictModes:            true,
+		ServiceStartup:         SSHServerStartupAutomatic,
+		ServiceState:           SSHServerStateRunning,
+		FirewallEnabled:        true,
+		AuthorizedKeys:         map[string]string{"alice": "ssh-ed25519 AAAA alice"},
+		HostKeyFingerprints:    []string{"SHA256:abc123 (ED25519)"},
+		ListenAddresses:        []string{"10.0.0.5", "192.168.1.5:2222"},
+		AddressFamily:          SSHServerAddressFamilyInet6,
+		Protocol:               SSHServerProtocol2,
+		KexAlgorithms:          []string{"curve25519-sha256", "diffie-hellman-group14-sha256"},
+		Ciphers:                []string{"aes256-gcm@openssh.com"},
+		MACs:                   []string{"hmac-sha2-256"},
+		HostKeyAlgorithms:      []string{"ssh-ed25519", "rsa-sha2-512"},
+		AuthenticationMethods:  []string{"publickey,password", "keyboard-interactive"},
+		LogLevel:               SSHServerLogLevelDebug1,
+		SyslogFacility:         SSHServerSyslogFacilityLocal3,
+		MaxAuthTries:           3,
+		MaxSessions:            4,
+		MaxStartups:            "5:30:60",
+		LoginGraceTime:         30,
+		ClientAliveInterval:    15,
+		ClientAliveCountMax:    2,
+		Subsystems: []SSHServerSubsystem{
+			{Name: "sftp", Command: `C:\Windows\System32\OpenSSH\sftp-server.exe`},
+			{Name: "testsub", Command: "cmd /c run"},
+		},
+		ExtraConfigLines: []string{"AcceptEnv LANG", "FooDirective bar"},
+		MatchBlocks: []SSHServerMatchBlock{
+			{Criteria: "Group administrators", Directives: map[string]string{"max_auth_tries": "3", "log_level": "VERBOSE"}},
+			{Criteria: "User alice", Directives: map[string]string{"password_authentication": "no"}},
+		},
+		HostKeys: []SSHServerHostKey{
+			{Type: "rsa", Bits: 3072, Path: `C:\ProgramData\ssh\ssh_host_rsa_key`, Fingerprint: "SHA256:rsa", PublicKey: "ssh-rsa AAAArsa"},
+			{Type: "ed25519", Bits: 256, Path: `C:\ProgramData\ssh\ssh_host_ed25519_key`, Fingerprint: "SHA256:ed", PublicKey: "ssh-ed25519 AAAAed"},
+		},
+	}
+}
+
+func sshServerEnhancedHostKeyPaths() []string {
+	return []string{`C:\ProgramData\ssh\ssh_host_rsa_key`, `C:\ProgramData\ssh\ssh_host_ed25519_key`}
+}
+
+// TestSSHServerCanonicalV2_EnhancedPin pins the full canonical_hash_v2
+// string for a fully-populated enhanced state (spec: field separator
+// \x1f, list separator \x1e, key/value separator \x1d, lists csv/space
+// joined in rendered order, subsystems as name\x1dcommand, Match pairs
+// sorted by directive key). This supersedes the delivered v1 pin (see
+// TestSSHServerCanonical_Exact, kept for the legacy-compat helper) — the
+// v2 VALUE differs by design once for every existing state.
+func TestSSHServerCanonicalV2_EnhancedPin(t *testing.T) {
+	st := sshServerEnhancedState()
+	want := "Port=2222\x1f" +
+		"PasswordAuthentication=yes\x1f" +
+		"PubkeyAuthentication=no\x1f" +
+		"PermitEmptyPasswords=no\x1f" +
+		"StrictModes=yes\x1f" +
+		"ListenAddress=10.0.0.5,192.168.1.5:2222\x1f" +
+		"AddressFamily=inet6\x1f" +
+		"Protocol=2\x1f" +
+		"KexAlgorithms=curve25519-sha256,diffie-hellman-group14-sha256\x1f" +
+		"Ciphers=aes256-gcm@openssh.com\x1f" +
+		"MACs=hmac-sha2-256\x1f" +
+		"HostKeyAlgorithms=ssh-ed25519,rsa-sha2-512\x1f" +
+		"HostKey=C:\\ProgramData\\ssh\\ssh_host_rsa_key,C:\\ProgramData\\ssh\\ssh_host_ed25519_key\x1f" +
+		"AuthenticationMethods=publickey,password keyboard-interactive\x1f" +
+		"LogLevel=DEBUG1\x1f" +
+		"SyslogFacility=LOCAL3\x1f" +
+		"MaxAuthTries=3\x1f" +
+		"MaxSessions=4\x1f" +
+		"MaxStartups=5:30:60\x1f" +
+		"LoginGraceTime=30\x1f" +
+		"ClientAliveInterval=15\x1f" +
+		"ClientAliveCountMax=2\x1f" +
+		"Subsystem=sftp\x1dC:\\Windows\\System32\\OpenSSH\\sftp-server.exe\x1etestsub\x1dcmd /c run\x1f" +
+		"ExtraConfigLines=AcceptEnv LANG\x1eFooDirective bar\x1f" +
+		"ManagedMatchBlocks=Group administrators\x1dlog_level=VERBOSE\x1emax_auth_tries=3\x1eUser alice\x1dpassword_authentication=no"
+	if got := sshServerCanonicalV2(st, sshServerEnhancedHostKeyPaths()); got != want {
+		t.Errorf("canonical v2 mismatch:\n got %q\nwant %q", got, want)
+	}
+	sum := sha256.Sum256([]byte(want))
+	wantHash := hex.EncodeToString(sum[:])
+	if got := sshServerStateConfigHash(st, sshServerEnhancedHostKeyPaths()); got != wantHash {
+		t.Errorf("config hash v2 = %q, want sha256 pin %q", got, wantHash)
+	}
+
+	// Determinism: Match directives are a Go map; the builder sorts keys,
+	// so repeated hashing must be stable.
+	base := sshServerStateConfigHash(st, sshServerEnhancedHostKeyPaths())
+	for i := 0; i < 25; i++ {
+		if got := sshServerStateConfigHash(st, sshServerEnhancedHostKeyPaths()); got != base {
+			t.Fatalf("iteration %d: hash unstable across map ordering: %q vs %q", i, got, base)
+		}
+	}
+
+	// Change signal: every enhanced field participates in the hash.
+	mutations := []struct {
+		name string
+		mut  func(s *SSHServerState, paths *[]string)
+	}{
+		{"port", func(s *SSHServerState, _ *[]string) { s.Port = 22 }},
+		{"listen_addresses cleared", func(s *SSHServerState, _ *[]string) { s.ListenAddresses = nil }},
+		{"address_family", func(s *SSHServerState, _ *[]string) { s.AddressFamily = "any" }},
+		{"kex appended", func(s *SSHServerState, _ *[]string) {
+			s.KexAlgorithms = append(s.KexAlgorithms, "mlkem768x25519-sha256")
+		}},
+		{"ciphers cleared", func(s *SSHServerState, _ *[]string) { s.Ciphers = nil }},
+		{"authentication_methods", func(s *SSHServerState, _ *[]string) { s.AuthenticationMethods = []string{"publickey"} }},
+		{"log_level", func(s *SSHServerState, _ *[]string) { s.LogLevel = "INFO" }},
+		{"max_startups", func(s *SSHServerState, _ *[]string) { s.MaxStartups = "10:30:100" }},
+		{"login_grace_time", func(s *SSHServerState, _ *[]string) { s.LoginGraceTime = 120 }},
+		{"subsystem command", func(s *SSHServerState, _ *[]string) { s.Subsystems[1].Command = "cmd /c other" }},
+		{"extra line appended", func(s *SSHServerState, _ *[]string) {
+			s.ExtraConfigLines = append(s.ExtraConfigLines, "BarDirective baz")
+		}},
+		{"match directive value", func(s *SSHServerState, _ *[]string) { s.MatchBlocks[0].Directives["log_level"] = "ERROR" }},
+		{"hostkey paths swapped", func(s *SSHServerState, p *[]string) { *p = []string{(*p)[1], (*p)[0]} }},
+		{"client_alive_count_max", func(s *SSHServerState, _ *[]string) { s.ClientAliveCountMax = 3 }},
+	}
+	for _, m := range mutations {
+		clone := *st
+		clone.Subsystems = append([]SSHServerSubsystem{}, st.Subsystems...)
+		clone.MatchBlocks = make([]SSHServerMatchBlock, len(st.MatchBlocks))
+		for i, b := range st.MatchBlocks {
+			d := make(map[string]string, len(b.Directives))
+			for k, v := range b.Directives {
+				d[k] = v
+			}
+			clone.MatchBlocks[i] = SSHServerMatchBlock{Criteria: b.Criteria, Directives: d}
+		}
+		paths := sshServerEnhancedHostKeyPaths()
+		m.mut(&clone, &paths)
+		if got := sshServerStateConfigHash(&clone, paths); got == base {
+			t.Errorf("mutation %q must change the v2 hash", m.name)
+		}
+	}
+
+	// Default-equivalence stability (spec: scalar removal = set the sshd
+	// default; canonical hash is default-based so no rewrite loop):
+	// an empty string scalar canonicalizes to its sshd default, and an
+	// empty-but-non-nil list canonicalizes to <absent> exactly like nil.
+	clone := *st
+	clone.AddressFamily = ""
+	clone.LogLevel = ""
+	clone.MaxStartups = ""
+	clone.ListenAddresses = []string{}
+	if got := sshServerCanonicalV2(&clone, sshServerEnhancedHostKeyPaths()); !strings.Contains(got, "AddressFamily=any\x1f") ||
+		!strings.Contains(got, "LogLevel=INFO\x1f") || !strings.Contains(got, "MaxStartups=10:30:100\x1f") ||
+		!strings.Contains(got, "ListenAddress=<absent>\x1f") {
+		t.Errorf("empty scalars must canonicalize to sshd defaults and empty lists to <absent>, got %q", got)
+	}
+	// Nil vs empty host-key paths both mean <absent>.
+	if a, b := sshServerStateConfigHash(st, nil), sshServerStateConfigHash(st, []string{}); a != b {
+		t.Errorf("nil and empty HostKey paths must hash identically (%q vs %q)", a, b)
+	}
+}
+
+// TestSSHServerCanonicalV2_PSHeaderTwinShape pins the PowerShell twin of
+// canonical_hash_v2 (Get-CanonicalHash in the shared header) to the Go
+// builder: same separators (chars 31/30/29), same <absent> sentinel, and
+// the same field-label ORDER as the Go canonical string. Go unit tests
+// cannot execute PowerShell, so this asserts the byte-identical claim as
+// far as string shape allows (the psparse corpus additionally parses the
+// header); live equality is proven by acceptance (apply write-gating
+// compares the two hashes server-side on every apply).
+func TestSSHServerCanonicalV2_PSHeaderTwinShape(t *testing.T) {
+	header := psSSHServerHeader
+	start := strings.Index(header, "function Get-CanonicalHash")
+	end := strings.Index(header, "function Get-ServiceInfo")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("Get-CanonicalHash segment not locatable (start=%d end=%d)", start, end)
+	}
+	seg := header[start:end]
+	for _, frag := range []string{
+		"$fs = [string][char]31",
+		"$rs = [string][char]30",
+		"$us = [string][char]29",
+		"return '<absent>'",
+		"-join ','",
+		"-join ' '",
+		"$_.Name + $us + $_.Command", // subsystem name\x1dcommand
+		"[string]$b.Criteria + $us + ($pairs -join $rs)",
+		"($fields -join $fs)",
+		"Sort-Object", // Match directive pairs sorted by key
+	} {
+		if !strings.Contains(seg, frag) {
+			t.Errorf("PS Get-CanonicalHash must contain %q (byte-identical twin of the Go v2 builder)", frag)
+		}
+	}
+	// Field order: PS labels and Go canonical field names must agree.
+	goCanon := sshServerCanonicalV2(sshServerEnhancedState(), sshServerEnhancedHostKeyPaths())
+	var goFields []string
+	for _, f := range strings.Split(goCanon, "\x1f") {
+		goFields = append(goFields, strings.SplitN(f, "=", 2)[0])
+	}
+	cursor := 0
+	for _, name := range goFields {
+		lbl := "'" + name + "='"
+		rel := strings.Index(seg[cursor:], lbl)
+		if rel < 0 {
+			t.Fatalf("PS Get-CanonicalHash field %q missing or out of order after offset %d (Go field order: %v)", name, cursor, goFields)
+		}
+		cursor += rel + len(lbl)
+	}
+}
+
+// TestSSHServerManagedTables pins the spec's managed-global-directive and
+// Match-allowlist tables exactly (snake_case -> canonical keyword), since
+// render stripping, reverse parsing, Delete strip set and extra-line
+// rejection all derive from them.
+func TestSSHServerManagedTables(t *testing.T) {
+	wantGlobals := map[string]string{
+		"port": "Port", "password_authentication": "PasswordAuthentication",
+		"pubkey_authentication": "PubkeyAuthentication", "permit_empty_passwords": "PermitEmptyPasswords",
+		"strict_modes": "StrictModes", "listen_addresses": "ListenAddress",
+		"address_family": "AddressFamily", "protocol": "Protocol",
+		"kex_algorithms": "KexAlgorithms", "ciphers": "Ciphers", "macs": "MACs",
+		"host_key_algorithms": "HostKeyAlgorithms", "host_keys": "HostKey",
+		"authentication_methods": "AuthenticationMethods", "log_level": "LogLevel",
+		"syslog_facility": "SyslogFacility", "max_auth_tries": "MaxAuthTries",
+		"max_sessions": "MaxSessions", "max_startups": "MaxStartups",
+		"login_grace_time": "LoginGraceTime", "client_alive_interval": "ClientAliveInterval",
+		"client_alive_count_max": "ClientAliveCountMax", "subsystems": "Subsystem",
+	}
+	if !reflect.DeepEqual(SSHServerManagedGlobalDirectives, wantGlobals) {
+		t.Errorf("managed global directives table drifted:\n got %+v\nwant %+v", SSHServerManagedGlobalDirectives, wantGlobals)
+	}
+	if len(SSHServerMatchDirectiveNames) != 33 {
+		t.Errorf("match directive allowlist must have 33 entries, got %d", len(SSHServerMatchDirectiveNames))
+	}
+	for snake, pascal := range map[string]string{
+		"password_authentication": "PasswordAuthentication", "kbd_interactive_authentication": "KbdInteractiveAuthentication",
+		"authorized_keys_file": "AuthorizedKeysFile", "force_command": "ForceCommand",
+		"permit_root_login": "PermitRootLogin", "allow_tcp_forwarding": "AllowTcpForwarding",
+		"x11_forwarding": "X11Forwarding", "accept_env": "AcceptEnv", "ip_qos": "IPQoS",
+		"stream_local_bind_unmask": "StreamLocalBindUnmask",
+	} {
+		if got := SSHServerMatchDirectiveNames[snake]; got != pascal {
+			t.Errorf("match directive %q = %q, want %q", snake, got, pascal)
+		}
+	}
+	if _, ok := SSHServerMatchDirectiveNames["include"]; ok {
+		t.Error("`include` must stay excluded from the Match allowlist (spec)")
+	}
+}
+
+// TestValidateSSHServerInput_EnhancedMatrix is the winclient pre-flight
+// matrix for gaps 2-4: every case must fail with invalid_config BEFORE
+// any remote call (the Create/Update short-circuit tests pin the
+// no-transport half). Valid controls pin the acceptance edges of each
+// validator so the matrix cannot over-reject.
+func TestValidateSSHServerInput_EnhancedMatrix(t *testing.T) {
+	long65 := strings.Repeat("a", 65)
+	token129 := strings.Repeat("v", 129)
+	cases := []struct {
+		name    string
+		mod     func(*SSHServerInput)
+		wantErr string // substring of the error; "" = must be valid
+	}{
+		{"address_family uppercase", func(i *SSHServerInput) { i.AddressFamily = sshServerTestStrPtr("ANY") }, "address_family"},
+		{"address_family unknown", func(i *SSHServerInput) { i.AddressFamily = sshServerTestStrPtr("inet4") }, "address_family"},
+		{"protocol 1", func(i *SSHServerInput) { i.Protocol = sshServerTestStrPtr("1") }, "protocol"},
+		{"protocol empty ptr", func(i *SSHServerInput) { i.Protocol = sshServerTestStrPtr("") }, "protocol"},
+		{"log_level lowercase", func(i *SSHServerInput) { i.LogLevel = sshServerTestStrPtr("info") }, "log_level"},
+		{"log_level unknown", func(i *SSHServerInput) { i.LogLevel = sshServerTestStrPtr("TRACE") }, "log_level"},
+		{"syslog_facility LOCAL8", func(i *SSHServerInput) { i.SyslogFacility = sshServerTestStrPtr("LOCAL8") }, "syslog_facility"},
+		{"syslog_facility lowercase", func(i *SSHServerInput) { i.SyslogFacility = sshServerTestStrPtr("auth") }, "syslog_facility"},
+		{"max_auth_tries 0", func(i *SSHServerInput) { i.MaxAuthTries = sshServerTestI64Ptr(0) }, "max_auth_tries"},
+		{"max_auth_tries 1001", func(i *SSHServerInput) { i.MaxAuthTries = sshServerTestI64Ptr(1001) }, "max_auth_tries"},
+		{"max_sessions 0", func(i *SSHServerInput) { i.MaxSessions = sshServerTestI64Ptr(0) }, "max_sessions"},
+		{"max_sessions negative", func(i *SSHServerInput) { i.MaxSessions = sshServerTestI64Ptr(-1) }, "max_sessions"},
+		{"login_grace_time negative", func(i *SSHServerInput) { i.LoginGraceTime = sshServerTestI64Ptr(-1) }, "login_grace_time"},
+		{"login_grace_time 86401", func(i *SSHServerInput) { i.LoginGraceTime = sshServerTestI64Ptr(86401) }, "login_grace_time"},
+		{"client_alive_interval 86401", func(i *SSHServerInput) { i.ClientAliveInterval = sshServerTestI64Ptr(86401) }, "client_alive_interval"},
+		{"client_alive_count_max 1001", func(i *SSHServerInput) { i.ClientAliveCountMax = sshServerTestI64Ptr(1001) }, "client_alive_count_max"},
+		{"max_startups four fields", func(i *SSHServerInput) { i.MaxStartups = sshServerTestStrPtr("10:30:100:5") }, "max_startups"},
+		{"max_startups alpha", func(i *SSHServerInput) { i.MaxStartups = sshServerTestStrPtr("10:abc") }, "max_startups"},
+		{"max_startups trailing colon", func(i *SSHServerInput) { i.MaxStartups = sshServerTestStrPtr("10:") }, "max_startups"},
+		{"kex bad token space", func(i *SSHServerInput) { i.KexAlgorithms = []string{"bad token"} }, "kex_algorithms"},
+		{"kex bad token slash", func(i *SSHServerInput) { i.KexAlgorithms = []string{"a/b"} }, "kex_algorithms"},
+		{"kex leading dash", func(i *SSHServerInput) { i.KexAlgorithms = []string{"-bad"} }, "kex_algorithms"},
+		{"kex token too long", func(i *SSHServerInput) { i.KexAlgorithms = []string{long65} }, "exceeds 64"},
+		{"kex duplicate case-insensitive", func(i *SSHServerInput) {
+			i.KexAlgorithms = []string{"Curve25519-SHA256", "curve25519-sha256"}
+		}, "duplicate"},
+		{"ciphers duplicate", func(i *SSHServerInput) { i.Ciphers = []string{"aes256-gcm@openssh.com", "aes256-gcm@openssh.com"} }, "duplicate"},
+		{"macs bad char", func(i *SSHServerInput) { i.MACs = []string{"hmac!"} }, "macs"},
+		{"host_key_algorithms bad token", func(i *SSHServerInput) { i.HostKeyAlgorithms = []string{"ssh ed25519"} }, "host_key_algorithms"},
+		{"auth_methods uppercase", func(i *SSHServerInput) { i.AuthenticationMethods = []string{"Publickey"} }, "authentication_methods"},
+		{"auth_methods trailing comma", func(i *SSHServerInput) { i.AuthenticationMethods = []string{"publickey,"} }, "authentication_methods"},
+		{"auth_methods empty combo", func(i *SSHServerInput) { i.AuthenticationMethods = []string{"publickey,,password"} }, "authentication_methods"},
+		{"auth_methods duplicate", func(i *SSHServerInput) { i.AuthenticationMethods = []string{"publickey", "publickey"} }, "duplicate"},
+		{"auth_methods empty element", func(i *SSHServerInput) { i.AuthenticationMethods = []string{""} }, "authentication_methods"},
+		{"listen bad token", func(i *SSHServerInput) { i.ListenAddresses = []string{"bad host!"} }, "listen_addresses"},
+		{"listen slash", func(i *SSHServerInput) { i.ListenAddresses = []string{"host/path"} }, "listen_addresses"},
+		{"listen duplicate", func(i *SSHServerInput) { i.ListenAddresses = []string{"10.0.0.1", "10.0.0.1"} }, "duplicate"},
+		{"listen empty element", func(i *SSHServerInput) { i.ListenAddresses = []string{""} }, "listen_addresses"},
+		{"subsystem bad name", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "-x", Command: "run"}} }, "subsystems[0].name"},
+		{"subsystem name with space", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "a b", Command: "run"}} }, "subsystems[0].name"},
+		{"subsystem duplicate name", func(i *SSHServerInput) {
+			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "a"}, {Name: "sftp", Command: "b"}}
+		}, "duplicate name"},
+		{"subsystem blank command", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "  "}} }, "command"},
+		{"subsystem command leading whitespace", func(i *SSHServerInput) {
+			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: " sftp-server.exe"}}
+		}, "leading or trailing whitespace"},
+		{"subsystem command trailing whitespace", func(i *SSHServerInput) {
+			i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe "}}
+		}, "leading or trailing whitespace"},
+		{"subsystem command newline", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "a\nb"}} }, "command"},
+		{"subsystem command non-ascii", func(i *SSHServerInput) { i.Subsystems = []SSHServerSubsystem{{Name: "sftp", Command: "café"}} }, "command"},
+		{"extra blank", func(i *SSHServerInput) { i.ExtraConfigLines = []string{" "} }, "must not be blank"},
+		{"extra Match line", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"Match User alice"} }, "Match line"},
+		{"extra match lowercase", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"  match all"} }, "Match line"},
+		{"extra marker extra_config", func(i *SSHServerInput) {
+			i.ExtraConfigLines = []string{"# BEGIN terraform windows_ssh_server extra_config"}
+		}, "marker-shaped"},
+		{"extra marker user", func(i *SSHServerInput) {
+			i.ExtraConfigLines = []string{"# END terraform windows_ssh_server user:alice"}
+		}, "marker-shaped"},
+		{"extra managed Port", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"Port 22"} }, "managed keyword"},
+		{"extra managed kex equals form", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"KexAlgorithms=curve25519-sha256"} }, "managed keyword"},
+		{"extra managed Subsystem", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"Subsystem sftp x"} }, "managed keyword"},
+		{"extra managed HostKey", func(i *SSHServerInput) { i.ExtraConfigLines = []string{`HostKey C:\ssh\key`} }, "managed keyword"},
+		{"extra managed lowercase login grace", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"logingracetime 30"} }, "managed keyword"},
+		{"extra embedded newline", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"FooBar a\nBaz"} }, "single printable-ASCII"},
+		{"extra non-ascii", func(i *SSHServerInput) { i.ExtraConfigLines = []string{"FooBar café"} }, "single printable-ASCII"},
+		{"match criteria blank", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: " ", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "criteria"},
+		{"match criteria starts with Match keyword", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "Match User alice", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "must not start with"},
+		{"match criteria newline", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice\nGroup x", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "criteria"},
+		{"match criteria leading whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: " User alice", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "leading or trailing whitespace"},
+		{"match criteria trailing whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice ", Directives: map[string]string{"log_level": "VERBOSE"}}}
+		}, "leading or trailing whitespace"},
+		{"match duplicate normalized criteria", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{
+				{Criteria: "User  alice", Directives: map[string]string{"log_level": "VERBOSE"}},
+				{Criteria: "user alice", Directives: map[string]string{"log_level": "ERROR"}},
+			}
+		}, "duplicate criteria"},
+		{"match empty directives", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{}}}
+		}, "non-empty"},
+		{"match nil directives", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice"}}
+		}, "non-empty"},
+		{"match unknown directive include", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"include": "/etc/x"}}}
+		}, "not an allowed Match directive"},
+		{"match unknown directive key", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"foo_bar": "x"}}}
+		}, "not an allowed Match directive"},
+		{"match directive value blank", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"log_level": " "}}}
+		}, "non-empty printable"},
+		{"match directive value newline", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": "a\nb"}}}
+		}, "non-empty printable"},
+		{"match directive value leading whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": " /etc/banner"}}}
+		}, "leading or trailing whitespace"},
+		{"match directive value trailing whitespace", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "User alice", Directives: map[string]string{"banner": "/etc/banner\t"}}}
+		}, "leading or trailing whitespace"},
+		{"hostkey bad type", func(i *SSHServerInput) { i.HostKeys = []SSHServerHostKeyInput{{Type: "dsa"}} }, "must be rsa, ecdsa or ed25519"},
+		{"hostkey duplicate type", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa"}, {Type: "rsa"}}
+		}, "duplicate type"},
+		{"hostkey duplicate path case-insensitive", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "rsa", Path: `C:\ssh\key`},
+				{Type: "ed25519", Path: `c:\SSH\KEY`},
+			}
+		}, "duplicate path"},
+		{"hostkey explicit path collides with earlier implicit default", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "rsa"},
+				{Type: "ecdsa", Path: `C:\ProgramData\ssh\ssh_host_rsa_key`},
+			}
+		}, "duplicate resolved path"},
+		{"hostkey explicit path collides with later implicit default case-insensitive", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "ed25519", Path: `c:\programdata\SSH\ssh_host_RSA_key`},
+				{Type: "rsa"},
+			}
+		}, "duplicate resolved path"},
+		{"hostkey ed25519 bits set", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "ed25519", Bits: sshServerTestI64Ptr(256)}}
+		}, "must be unset for ed25519"},
+		{"hostkey rsa bits too small", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Bits: sshServerTestI64Ptr(2047)}}
+		}, "rsa must be between 2048 and 16384"},
+		{"hostkey rsa bits too large", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Bits: sshServerTestI64Ptr(16385)}}
+		}, "rsa must be between 2048 and 16384"},
+		{"hostkey ecdsa bits 224", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "ecdsa", Bits: sshServerTestI64Ptr(224)}}
+		}, "ecdsa must be 256, 384 or 521"},
+		{"hostkey ecdsa bits 1024", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "ecdsa", Bits: sshServerTestI64Ptr(1024)}}
+		}, "ecdsa must be 256, 384 or 521"},
+		{"hostkey relative path", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: "ssh_host_rsa_key"}}
+		}, "absolute Windows path"},
+		{"hostkey forward-slash path", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: "C:/ssh/key"}}
+		}, "absolute Windows path"},
+		{"hostkey UNC path", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: `\\host\share\key`}}
+		}, "absolute Windows path"},
+		{"hostkey pub path", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: `C:\ssh\key.pub`}}
+		}, "must not end in .pub"},
+		{"hostkey dotdot segment", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: `C:\ssh\..\key`}}
+		}, `".." segment`},
+		{"hostkey wildcard path", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: `C:\ssh\*key`}}
+		}, "absolute Windows path"},
+		{"hostkey trailing separator", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{{Type: "rsa", Path: `C:\ssh\`}}
+		}, "absolute Windows path"},
+		{"rotation token too long", func(i *SSHServerInput) { i.HostKeyRegenerateOnChange = token129 }, "at most 128"},
+		{"rotation token tab", func(i *SSHServerInput) { i.HostKeyRegenerateOnChange = "a\tb" }, "printable ASCII"},
+		{"rotation token non-ascii", func(i *SSHServerInput) { i.HostKeyRegenerateOnChange = "café" }, "printable ASCII"},
+		// Valid acceptance edges (wantErr == "").
+		{"valid scalars at range edges", func(i *SSHServerInput) {
+			i.AddressFamily = sshServerTestStrPtr("inet")
+			i.Protocol = sshServerTestStrPtr("2")
+			i.LogLevel = sshServerTestStrPtr("DEBUG3")
+			i.SyslogFacility = sshServerTestStrPtr("LOCAL7")
+			i.MaxAuthTries = sshServerTestI64Ptr(1)
+			i.MaxSessions = sshServerTestI64Ptr(1000)
+			i.LoginGraceTime = sshServerTestI64Ptr(0)
+			i.ClientAliveInterval = sshServerTestI64Ptr(86400)
+			i.ClientAliveCountMax = sshServerTestI64Ptr(0)
+			i.MaxStartups = sshServerTestStrPtr("10")
+		}, ""},
+		{"valid lists", func(i *SSHServerInput) {
+			i.KexAlgorithms = []string{"curve25519-sha256", "diffie-hellman-group14-sha256"}
+			i.AuthenticationMethods = []string{"publickey,password", "keyboard-interactive"}
+			i.ListenAddresses = []string{"10.0.0.5", "[::1]:2222", "host.example:22"}
+		}, ""},
+		{"valid empty authoritative lists", func(i *SSHServerInput) {
+			i.KexAlgorithms = []string{}
+			i.AuthenticationMethods = []string{}
+			i.ListenAddresses = []string{}
+			i.Subsystems = []SSHServerSubsystem{}
+			i.ExtraConfigLines = []string{}
+			i.MatchBlocks = []SSHServerMatchBlock{}
+			i.HostKeys = []SSHServerHostKeyInput{}
+		}, ""},
+		{"valid extra unmanaged lines incl key=value and comment", func(i *SSHServerInput) {
+			i.ExtraConfigLines = []string{"AcceptEnv LANG", "FooDirective=value", "# a comment", "UnmanagedDirective something"}
+		}, ""},
+		{"valid match block", func(i *SSHServerInput) {
+			i.MatchBlocks = []SSHServerMatchBlock{{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE", "max_auth_tries": "3"}}}
+		}, ""},
+		{"valid hostkeys full matrix", func(i *SSHServerInput) {
+			i.HostKeys = []SSHServerHostKeyInput{
+				{Type: "rsa", Bits: sshServerTestI64Ptr(3072), Path: `C:\ProgramData\ssh\ssh_host_rsa_key`},
+				{Type: "ecdsa", Bits: sshServerTestI64Ptr(521)},
+				{Type: "ed25519"},
+			}
+		}, ""},
+		{"valid rotation token 128 chars", func(i *SSHServerInput) {
+			i.HostKeyRegenerateOnChange = strings.Repeat("v", 128)
+		}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := SSHServerInput{}
+			tc.mod(&in)
+			err := validateSSHServerInput(in)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("expected valid, got %v", err)
+				}
+				return
+			}
+			if !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+				t.Fatalf("expected invalid_config, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error %q must mention %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestValidateSSHServerHostKeyAlgorithmsCrossCheck pins the
+// host_key_algorithms x host_keys pre-flight (spec gap 2/4): only when
+// BOTH are authoritative non-empty must every declared type map into the
+// offered algorithm list.
+func TestValidateSSHServerHostKeyAlgorithmsCrossCheck(t *testing.T) {
+	cases := []struct {
+		name    string
+		hka     []string
+		keys    []SSHServerHostKeyInput
+		wantErr string // declared type that must be named; "" = valid
+	}{
+		{"ed25519-only list rejects rsa", []string{"ssh-ed25519"}, []SSHServerHostKeyInput{{Type: "rsa"}}, "rsa"},
+		{"rsa-sha2 list rejects ecdsa", []string{"rsa-sha2-256"}, []SSHServerHostKeyInput{{Type: "ecdsa"}}, "ecdsa"},
+		{"ssh-rsa list rejects ed25519", []string{"ssh-rsa"}, []SSHServerHostKeyInput{{Type: "ed25519"}}, "ed25519"},
+		{"superset covers all types", []string{"rsa-sha2-512", "ecdsa-sha2-nistp384", "ssh-ed25519"},
+			[]SSHServerHostKeyInput{{Type: "rsa"}, {Type: "ecdsa"}, {Type: "ed25519"}}, ""},
+		{"any rsa alias satisfies rsa", []string{"ssh-rsa"}, []SSHServerHostKeyInput{{Type: "rsa"}}, ""},
+		{"any ecdsa curve satisfies ecdsa", []string{"ecdsa-sha2-nistp521"}, []SSHServerHostKeyInput{{Type: "ecdsa"}}, ""},
+		{"null host_key_algorithms skips check", nil, []SSHServerHostKeyInput{{Type: "rsa"}}, ""},
+		{"empty host_key_algorithms skips check", []string{}, []SSHServerHostKeyInput{{Type: "rsa"}}, ""},
+		{"null host_keys skips check", []string{"ssh-ed25519"}, nil, ""},
+		{"empty host_keys skips check", []string{"ssh-ed25519"}, []SSHServerHostKeyInput{}, ""},
+		{"offered tokens compared case-insensitively", []string{"SSH-ED25519"}, []SSHServerHostKeyInput{{Type: "ed25519"}}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateSSHServerInput(SSHServerInput{HostKeyAlgorithms: tc.hka, HostKeys: tc.keys})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("expected valid, got %v", err)
+				}
+				return
+			}
+			if !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+				t.Fatalf("expected invalid_config, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "host_key_algorithms does not include") ||
+				!strings.Contains(err.Error(), `"`+tc.wantErr+`"`) {
+				t.Errorf("error must name the uncovered declared type %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}
+
+// sshServerAssertOrder fails unless every fragment occurs in body at a
+// strictly increasing offset (each searched from the previous hit).
+func sshServerAssertOrder(t *testing.T, body string, frags ...string) {
+	t.Helper()
+	cursor := 0
+	for _, frag := range frags {
+		rel := strings.Index(body[cursor:], frag)
+		if rel < 0 {
+			t.Errorf("fragment %q not found in order after offset %d", frag, cursor)
+			return
+		}
+		cursor += rel + len(frag)
+	}
+}
+
+// sshServerSegment returns body[startFrag:endFrag] (endFrag may be "").
+func sshServerSegment(t *testing.T, body, startFrag, endFrag string) string {
+	t.Helper()
+	start := strings.Index(body, startFrag)
+	if start < 0 {
+		t.Fatalf("segment start %q not found", startFrag)
+	}
+	seg := body[start:]
+	if endFrag != "" {
+		if rel := strings.Index(seg, endFrag); rel >= 0 {
+			seg = seg[:rel]
+		}
+	}
+	return seg
+}
+
+// TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify pins gap 2's
+// generation safety chain in the PS helpers: ssh-keygen writes only a
+// temp path, the temp private key gets SYSTEM ownership + strict ACLs
+// BEFORE any swap, rotation backs up the live pair before swapping,
+// re-repairs + verifies with ssh-keygen -l after, and the restore path
+// copies backups back with ACL repair (restore-ALL on failure).
+func TestSSHServerHostKeyHelpers_TempACLBackupSwapVerify(t *testing.T) {
+	helpers := psSSHServerHostKeyHelpers
+
+	repair := sshServerSegment(t, helpers, "function Repair-OneHostKeyAcl", "function Invoke-HostKeyGenerate")
+	sshServerAssertOrder(t, repair,
+		"& icacls.exe $Priv /setowner 'SYSTEM'",
+		"if ($LASTEXITCODE -ne 0) { throw",
+		"Set-StrictKeyAcl $Priv @() -ThrowOnFailure",
+	)
+	// F23b purge-then-verify (after the strict grant): enumerate the
+	// final ACL by SID, purge non-allowlisted ACEs (/remove:g, Deny via
+	// /remove:d), then re-read and verify owner SYSTEM (S-1-5-18) +
+	// SYSTEM/Administrators FullControl-only, throwing with the
+	// offending SID/rights named. An extra explicit ACE (the rotated
+	// RSA adminlocalecritel:(M) case) must be purged or fail loudly —
+	// never pass on the icacls exit code alone.
+	sshServerAssertOrder(t, repair,
+		"Set-StrictKeyAcl $Priv @() -ThrowOnFailure",
+		"Get-Acl -Path $Priv",
+		"'/remove:g'",
+		"$aclFinal = Get-Acl -Path $Priv",
+		"host key ACL verification failed for ",
+	)
+	for _, frag := range []string{
+		"$allowed = @{'S-1-5-18' = $true; 'S-1-5-32-544' = $true}",
+		".Translate([System.Security.Principal.SecurityIdentifier]).Value",
+		"$opt = '/remove:d'",
+		"& icacls.exe $Priv $opt $purgeArg 2>&1",
+		"if ($LASTEXITCODE -ne 0) { throw ('icacls ' + $opt + ' for non-allowlisted host key ACE failed for '",
+		"if ($ownerSid -ne 'S-1-5-18') { throw ('host key ACL verification failed for '",
+		"[string]$ace.FileSystemRights -ne 'FullControl'",
+		"[string]$ace.AccessControlType -ne 'Allow'",
+		"-or $ace.IsInherited",
+		"non-allowlisted ACE(s) remain after purge: ",
+		"missing required SYSTEM (S-1-5-18) and/or Administrators (S-1-5-32-544) FullControl ACE",
+	} {
+		if !strings.Contains(repair, frag) {
+			t.Errorf("Repair-OneHostKeyAcl purge-then-verify must contain %q (F23b)", frag)
+		}
+	}
+	// The strict grant variant must capture icacls output and throw
+	// on a non-zero exit (mirroring the sshd_config repair), while
+	// the default tolerant form stays for authorized_keys user grants.
+	strictDef := sshServerSegment(t, psSSHServerHeader, "function Set-StrictKeyAcl", "function Repair-HostKeyAcls")
+	for _, frag := range []string{
+		"[switch]$ThrowOnFailure",
+		"$aclOut = & icacls.exe $Path /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1",
+		"if ($LASTEXITCODE -ne 0) { throw ('icacls strict ACL repair failed for '",
+	} {
+		if !strings.Contains(strictDef, frag) {
+			t.Errorf("Set-StrictKeyAcl strict variant must contain %q", frag)
+		}
+	}
+	if strings.Contains(repair, "Out-Null") && strings.Contains(repair, "/setowner") &&
+		strings.Contains(repair, "& icacls.exe $Priv /setowner 'SYSTEM' 2>&1 | Out-Null") {
+		t.Error("Repair-OneHostKeyAcl must capture /setowner output for the throw, not discard it via Out-Null")
+	}
+
+	gen := sshServerSegment(t, helpers, "function Invoke-HostKeyGenerate", "function Ensure-HostKeyFile")
+	sshServerAssertOrder(t, gen,
+		"$tmpPriv = $Priv + '.tfgen-'",
+		"$kgArgs += @('-f', $tmpPriv, '-N', '', '-C', '')",
+		"& $Keygen @kgArgs",
+		"Repair-OneHostKeyAcl $tmpPriv",
+	)
+	if strings.Contains(helpers, "'-f', $Priv") {
+		t.Error("ssh-keygen must never be pointed at a live host-key path (temp-generate only)")
+	}
+	// Default bits: rsa 3072, ecdsa 256; ed25519 never gets -b.
+	for _, frag := range []string{
+		"if ($Type -ne 'ed25519')",
+		"elseif ($Type -eq 'rsa') { $useBits = 3072 }",
+		"else { $useBits = 256 }",
+	} {
+		if !strings.Contains(gen, frag) {
+			t.Errorf("Invoke-HostKeyGenerate must contain %q (documented default bits)", frag)
+		}
+	}
+
+	ensure := sshServerSegment(t, helpers, "function Ensure-HostKeyFile", "function Invoke-HostKeyRegenerate")
+	sshServerAssertOrder(t, ensure,
+		"if (Test-Path $Priv)",
+		"Repair-OneHostKeyAcl $Priv",
+		"Invoke-HostKeyGenerate $Keygen $Priv $Type $Bits",
+		"Move-Item -Path $tmpPriv -Destination $Priv",
+		"Repair-OneHostKeyAcl $Priv",
+	)
+
+	regen := sshServerSegment(t, helpers, "function Invoke-HostKeyRegenerate", "function Restore-HostKeyBackups")
+	sshServerAssertOrder(t, regen,
+		"Invoke-HostKeyGenerate $Keygen $Priv $Type $Bits",
+		"Copy-Item -Path $Priv -Destination $bkPriv",
+		"Repair-OneHostKeyAcl $bkPriv",
+		"[void]$Backups.Add($rec)",
+		"Move-Item -Path $tmpPriv -Destination $Priv",
+		"Move-Item -Path $tmpPub -Destination ($Priv + '.pub')",
+		"Repair-OneHostKeyAcl $Priv",
+		"& $Keygen -l -f ($Priv + '.pub')",
+	)
+
+	restore := sshServerSegment(t, helpers, "function Restore-HostKeyBackups", "function Clear-HostKeyBackups")
+	sshServerAssertOrder(t, restore,
+		"Copy-Item -Path $rec.BackupPriv -Destination $rec.Priv",
+		"Copy-Item -Path $rec.BackupPub -Destination $rec.Pub",
+		"Repair-OneHostKeyAcl $rec.Priv",
+		"$restored = $true",
+		"if ($restored) {",
+		"failed to restore host key backups",
+	)
+	// Restore must surface per-record failures (no catch {} swallow)
+	// and delete a backup only inside the restored branch.
+	for _, frag := range []string{"$failures += ('restore failed for '", "backups for failed restores were left in place"} {
+		if !strings.Contains(restore, frag) {
+			t.Errorf("Restore-HostKeyBackups must contain %q (loud restore failures)", frag)
+		}
+	}
+	if strings.Contains(restore, "SilentlyContinue") || strings.Contains(restore, "catch {}") {
+		t.Error("Restore-HostKeyBackups must not swallow failures with SilentlyContinue / catch {}")
+	}
+	clearSeg := sshServerSegment(t, helpers, "function Clear-HostKeyBackups", "")
+	for _, frag := range []string{
+		"Remove-Item -Path $bp -Force -ErrorAction Stop",
+		"if (Test-Path $bp) { throw ('failed to remove host key backup file: '",
+	} {
+		if !strings.Contains(clearSeg, frag) {
+			t.Errorf("Clear-HostKeyBackups must contain %q (verified loud removal)", frag)
+		}
+	}
+	if strings.Contains(clearSeg, "SilentlyContinue") || strings.Contains(clearSeg, "catch {}") {
+		t.Error("Clear-HostKeyBackups must not swallow removal failures")
+	}
+}
+
+// TestSSHServerApply_HostKeyFlowOrder pins the apply-body sequencing:
+// declared keys are ensured at their paths BEFORE the candidate config
+// is written (so sshd -t never sees a missing/loose key), rotation /
+// bits+type regeneration runs AFTER the write (a rejected candidate
+// never rotates), and any rotation failure restores ALL backups of the
+// apply. The legacy ssh-keygen -A path fires only when no key exists.
+func TestSSHServerApply_HostKeyFlowOrder(t *testing.T) {
+	body := psSSHServerApplyBody
+	sshServerAssertOrder(t, body,
+		"Ensure-HostKeyFile $Keygen $rk.Path $rk.Type $rk.Bits",
+		"if ($configChanged) {",
+		"Move-Item -Path $tmp -Destination $CfgPath",
+		"Invoke-HostKeyRegenerate $Keygen $rg.Path $rg.Type $bitsToUse $hostKeyBackups",
+		"Restore-HostKeyBackups $hostKeyBackups",
+		"Clear-HostKeyBackups $hostKeyBackups",
+	)
+	// The restore call must sit in the rotation catch (before rethrow).
+	if !strings.Contains(body, "Restore-HostKeyBackups $hostKeyBackups\n        throw") {
+		t.Error("rotation failure must restore backups then rethrow (restore-ALL-on-failure)")
+	}
+	// Duplicate resolved host-key paths fail invalid_config after
+	// default-path resolution and before any key ensure/rotation.
+	dupIdx := strings.Index(body, "host_keys contains duplicate resolved path")
+	ensureIdx := strings.Index(body, "Ensure-HostKeyFile $Keygen $rk.Path $rk.Type $rk.Bits")
+	if dupIdx < 0 {
+		t.Error("apply body must reject duplicate resolved host-key paths")
+	} else if ensureIdx >= 0 && dupIdx > ensureIdx {
+		t.Error("duplicate resolved path check must run before host-key ensure")
+	}
+	if !strings.Contains(body, "Emit-Err 'invalid_config'") {
+		t.Error("duplicate resolved path failure must surface as invalid_config")
+	}
+	// Bits/type regeneration decision: explicit bits only, type mismatch wins.
+	for _, frag := range []string{
+		"if ($inf.Type -ne '' -and $inf.Type -ne $rk.Type) { $need = $true }",
+		"if ($null -ne $rk.Bits -and $inf.Bits -gt 0 -and [int]$rk.Bits -ne $inf.Bits) { $need = $true }",
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("apply bits/type regeneration must contain %q", frag)
+		}
+	}
+	// Legacy -A only runs when no ssh_host_*_key exists, at exactly the
+	// null-host_keys and empty-host_keys branches of the apply body.
+	if got := strings.Count(body, "& $Keygen -A"); got != 2 {
+		t.Errorf("apply must keep exactly two legacy ssh-keygen -A safeguard sites (null + empty host_keys), got %d", got)
+	}
+	if got := strings.Count(body, "if ($have.Count -eq 0)"); got != 2 {
+		t.Errorf("legacy -A must be gated on 'no key files exist' at both sites, got %d gates", got)
+	}
+	// Rotation token with null host_keys rotates the default rsa/ecdsa/ed25519 set.
+	if !strings.Contains(body, "foreach ($ht in @('rsa', 'ecdsa', 'ed25519'))") {
+		t.Error("null host_keys + rotation token must target the default rsa/ecdsa/ed25519 set")
+	}
+	// The apply script carries the host-key helpers; the read script must not.
+	if !strings.Contains(buildApplyScript(SSHServerInput{}), "function Invoke-HostKeyGenerate") {
+		t.Error("composed apply script must include the host-key temp-generate helpers")
+	}
+	read := psSSHServerHeader + psSSHServerReadBody
+	for _, frag := range []string{"Invoke-HostKeyGenerate", "Invoke-HostKeyRegenerate", "Restore-HostKeyBackups", "Ensure-HostKeyFile"} {
+		if strings.Contains(read, frag) {
+			t.Errorf("read script must not carry host-key write helpers, found %q", frag)
+		}
+	}
+}
+
+// TestSSHServerBuildManagedGlobals_OrderPresenceAndDefaults pins gap 4
+// rendering: legacy five always first; gap-4 lines in the spec's fixed
+// order; scalar lines presence-gated (so setting a scalar to its sshd
+// default renders an equal-value line that the default-based canonical
+// hash treats as unchanged — removal without a rewrite loop); list
+// lines rendered only when non-empty (empty = strip).
+func TestSSHServerBuildManagedGlobals_OrderPresenceAndDefaults(t *testing.T) {
+	seg := sshServerSegment(t, psSSHServerHeader, "function Build-ManagedGlobalLines", "function Render-ManagedMatchLines")
+	sshServerAssertOrder(t, seg,
+		"('Port ' + $Eff.Port)",
+		"('PasswordAuthentication ' + (& $yn $Eff.PasswordAuthentication))",
+		"('PubkeyAuthentication ' + (& $yn $Eff.PubkeyAuthentication))",
+		"('PermitEmptyPasswords ' + (& $yn $Eff.PermitEmptyPasswords))",
+		"('StrictModes ' + (& $yn $Eff.StrictModes))",
+		"foreach ($la in @($Eff.ListenAddresses)) { $lines += ('ListenAddress ' + [string]$la) }",
+		"if ($Presence.ContainsKey('addressfamily')) { $lines += ('AddressFamily ' + $Eff.AddressFamily) }",
+		"if ($Presence.ContainsKey('protocol')) { $lines += ('Protocol ' + $Eff.Protocol) }",
+		"KexAlgorithms ' + ((@($Eff.KexAlgorithms)",
+		"Ciphers ' + ((@($Eff.Ciphers)",
+		"MACs ' + ((@($Eff.MACs)",
+		"HostKeyAlgorithms ' + ((@($Eff.HostKeyAlgorithms)",
+		"foreach ($hk in @($Eff.HostKeys)) { $lines += ('HostKey ' + [string]$hk) }",
+		"AuthenticationMethods ' + ((@($Eff.AuthenticationMethods)",
+		"if ($Presence.ContainsKey('loglevel')) { $lines += ('LogLevel ' + $Eff.LogLevel) }",
+		"if ($Presence.ContainsKey('syslogfacility')) { $lines += ('SyslogFacility ' + $Eff.SyslogFacility) }",
+		"if ($Presence.ContainsKey('maxauthtries')) { $lines += ('MaxAuthTries ' + $Eff.MaxAuthTries) }",
+		"if ($Presence.ContainsKey('maxsessions')) { $lines += ('MaxSessions ' + $Eff.MaxSessions) }",
+		"if ($Presence.ContainsKey('maxstartups')) { $lines += ('MaxStartups ' + $Eff.MaxStartups) }",
+		"if ($Presence.ContainsKey('logingracetime')) { $lines += ('LoginGraceTime ' + $Eff.LoginGraceTime) }",
+		"if ($Presence.ContainsKey('clientaliveinterval')) { $lines += ('ClientAliveInterval ' + $Eff.ClientAliveInterval) }",
+		"if ($Presence.ContainsKey('clientalivecountmax')) { $lines += ('ClientAliveCountMax ' + $Eff.ClientAliveCountMax) }",
+		"foreach ($s in @($Eff.Subsystems)) { $lines += ('Subsystem ' + $s.Name + ' ' + $s.Command) }",
+	)
+	// Every scalar render is presence-gated exactly once; every list
+	// render is count-gated (empty strips the directive line).
+	for _, kw := range []string{"addressfamily", "protocol", "loglevel", "syslogfacility", "maxauthtries", "maxsessions", "maxstartups", "logingracetime", "clientaliveinterval", "clientalivecountmax"} {
+		if got := strings.Count(seg, "if ($Presence.ContainsKey('"+kw+"'))"); got != 1 {
+			t.Errorf("scalar %s render must be presence-gated exactly once, got %d", kw, got)
+		}
+	}
+	for _, kw := range []string{"KexAlgorithms", "Ciphers", "MACs", "HostKeyAlgorithms", "AuthenticationMethods"} {
+		if got := strings.Count(seg, "@($Eff."+kw+").Count -gt 0"); got != 1 {
+			t.Errorf("list %s render must be count-gated exactly once (empty strips), got %d", kw, got)
+		}
+	}
+	// Apply body: a non-null desired scalar sets presence (renders even
+	// when set to the sshd default); null desired leaves file presence.
+	for _, kw := range []string{"addressfamily", "protocol", "loglevel", "syslogfacility", "maxauthtries", "maxsessions", "maxstartups", "logingracetime", "clientaliveinterval", "clientalivecountmax"} {
+		if got := strings.Count(psSSHServerApplyBody, "$presence['"+kw+"'] = $true"); got != 1 {
+			t.Errorf("apply must set presence for desired %s exactly once, got %d", kw, got)
+		}
+	}
+}
+
+// TestSSHServerApply_MatchExtraRenderOrder pins the rendered file layout
+// (spec config_file_layout): kept globals, legacy+gap4 managed lines,
+// extra_config marker block, managed Match marker blocks (sorted
+// directives, unknown in-block lines preserved), then the unmanaged
+// tail verbatim — and that a null match_blocks plan never re-renders
+// the tail (original managed blocks stay verbatim inside it).
+func TestSSHServerApply_MatchExtraRenderOrder(t *testing.T) {
+	body := psSSHServerApplyBody
+	sshServerAssertOrder(t, body,
+		"$kept = @(Get-KeptGlobalLines @($parsed.Globals))",
+		"$newLines = @($kept + $managed)",
+		"if (@($targetExtra).Count -gt 0) {",
+		"$newLines += '# BEGIN terraform windows_ssh_server extra_config'",
+		"$newLines += '# END terraform windows_ssh_server extra_config'",
+		"$finalTail = @($parsed.Tail)",
+		"if ($null -ne $DesiredMatchBlocks) {",
+		"$matchLines = @(Render-ManagedMatchLines @($targetMatch) @($parsed.ManagedMatchBlocks))",
+		"$newLines += @($matchLines)",
+		"$finalTail = @($parsed.UnmanagedTail)",
+		"$newLines = @($newLines + $finalTail)",
+	)
+	render := sshServerSegment(t, psSSHServerHeader, "function Render-ManagedMatchLines", "function Test-IsAdminUser")
+	sshServerAssertOrder(t, render,
+		"$lines += '# BEGIN terraform windows_ssh_server match'",
+		"$lines += ('Match ' + [string]$b.Criteria)",
+		"foreach ($pc in ($pascales | Sort-Object))",
+		"foreach ($ul in @($ex.UnknownLines)) { $lines += $ul }",
+		"$lines += '# END terraform windows_ssh_server match'",
+	)
+	// Kept-lines helper strips the whole managed keyword set and skips
+	// the prior extra_config marker block (re-rendered from target).
+	kept := sshServerSegment(t, psSSHServerHeader, "function Get-KeptGlobalLines", "function Build-ManagedGlobalLines")
+	for _, kw := range []string{"'port'", "'kexalgorithms'", "'hostkey'", "'subsystem'", "'clientalivecountmax'"} {
+		if !strings.Contains(kept, kw) {
+			t.Errorf("Get-KeptGlobalLines managed set must strip %s", kw)
+		}
+	}
+	if !strings.Contains(kept, "if ($inExtra) { continue }") {
+		t.Error("Get-KeptGlobalLines must skip lines inside the prior extra_config marker block")
+	}
+	// Unmanaged tail = tail minus marker-wrapped managed segments, verbatim.
+	tail := sshServerSegment(t, psSSHServerHeader, "function Get-UnmanagedTailLines", "function Get-SSHGlobals")
+	if !strings.Contains(tail, "$inSeg = $true") || !strings.Contains(tail, "if (-not $inSeg) { $out += $ln }") {
+		t.Error("Get-UnmanagedTailLines must exclude marker segments and keep every other line verbatim")
+	}
+}
+
+// TestSSHServerGlobals_BoundaryAtMatchBeginMarker pins the F35 fix:
+// the globals/tail boundary in Get-SSHGlobals is the first line that
+// is either a Match line OR a managed-match BEGIN marker (matching
+// BEGIN alone stranded block 1's BEGIN in Globals, so block 1 parsed
+// as unmanaged and dropped out of read-back, orphans accumulating on
+// every rewrite); Get-KeptGlobalLines strips match markers and any
+// in-segment lines; Parse-MatchBlocks resets its pending-managed
+// state at END so back-to-back segments each parse as managed; and
+// Delete strips all well-formed managed segments through the same
+// kept-globals + unmanaged-tail path.
+func TestSSHServerGlobals_BoundaryAtMatchBeginMarker(t *testing.T) {
+	globals := sshServerSegment(t, psSSHServerHeader, "function Get-SSHGlobals", "function Get-EffectiveDirectives")
+	sshServerAssertOrder(t, globals,
+		`if ($lines[$i] -match '^\s*Match\b' -or $lines[$i] -match '^\s*# BEGIN terraform windows_ssh_server match\s*$') { $matchIdx = $i; break }`,
+		"$allBlocks = @(Parse-MatchBlocks @($tail))",
+		"$unmanagedTail = @(Get-UnmanagedTailLines @($tail))",
+		"$extra = @(Get-ExtraMarkerLines @($globals))",
+	)
+	kept := sshServerSegment(t, psSSHServerHeader, "function Get-KeptGlobalLines", "function Build-ManagedGlobalLines")
+	for _, frag := range []string{
+		`if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $inMatch = $true; continue }`,
+		`if ($t -match '^# END terraform windows_ssh_server match$') { $inMatch = $false; continue }`,
+		"if ($inMatch) { continue }",
+	} {
+		if !strings.Contains(kept, frag) {
+			t.Errorf("Get-KeptGlobalLines must strip match markers/in-segment lines (F35), missing %q", frag)
+		}
+	}
+	parse := sshServerSegment(t, psSSHServerHeader, "function Parse-MatchBlocks", "function Get-UnmanagedTailLines")
+	sshServerAssertOrder(t, parse,
+		`if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $pendingManaged = $true; $inSeg = $true; continue }`,
+		`if ($t -match '^# END terraform windows_ssh_server match$') {`,
+		"$pendingManaged = $false",
+		"$inSeg = $false",
+	)
+	// Delete (and apply) rewrite from kept globals + unmanaged tail;
+	// with the BEGIN boundary every well-formed managed segment sits
+	// in the tail and is excluded from traversal, so Delete strips
+	// blocks 1..n alike with no Delete-specific rewrite.
+	for name, body := range map[string]string{"apply": psSSHServerApplyBody, "delete": psSSHServerDeleteBody} {
+		for _, frag := range []string{
+			"$kept = @(Get-KeptGlobalLines @($parsed.Globals))",
+			"$finalTail = @($parsed.UnmanagedTail)",
+		} {
+			if !strings.Contains(body, frag) {
+				t.Errorf("%s body must rewrite via %q (F35)", name, frag)
+			}
+		}
+	}
+}
+
+// TestSSHServerSshdValidate_BoundedAllSites pins the F36 fix: every
+// sshd -t validation (apply candidate, apply live recheck, apply
+// post-regeneration recheck, delete candidate) runs through the
+// bounded Invoke-SshdValidate helper (Process.WaitForExit timeout,
+// default 30s, taskkill /T + Kill on expiry, loud timeout throw),
+// never as a bare native invocation that hangs the persistent
+// session forever. The timeout message must classify invalid_config
+// via the header classifier row (extracted like the F08/F18 pins,
+// case-insensitive like PS -match) with no real-time sleep.
+func TestSSHServerSshdValidate_BoundedAllSites(t *testing.T) {
+	helper := sshServerSegment(t, psSSHServerHeader, "function Invoke-SshdValidate", "function Get-KeygenExePath")
+	for _, frag := range []string{
+		"function Invoke-SshdValidate([string]$Exe, [string]$Arguments, [string]$Label, [int]$TimeoutSeconds = 30) {",
+		"$exited = $proc.WaitForExit($TimeoutSeconds * 1000)",
+		"& taskkill.exe /PID $pidValue /T /F",
+		"$proc.Kill()",
+		"throw ('sshd -t validation timed out after ' + $TimeoutSeconds + ' seconds (' + $Label + '); validation process killed.')",
+	} {
+		if !strings.Contains(helper, frag) {
+			t.Errorf("Invoke-SshdValidate must contain %q (F36)", frag)
+		}
+	}
+	if got := strings.Count(psSSHServerApplyBody, "Invoke-SshdValidate $Sshd"); got != 3 {
+		t.Errorf("apply must bound candidate + live + post-regeneration validations (3 sites), got %d", got)
+	}
+	if got := strings.Count(psSSHServerDeleteBody, "Invoke-SshdValidate $Sshd"); got != 1 {
+		t.Errorf("delete must bound its candidate validation (1 site), got %d", got)
+	}
+	for name, script := range map[string]string{"header": psSSHServerHeader, "apply": psSSHServerApplyBody, "delete": psSSHServerDeleteBody} {
+		if strings.Contains(script, "& $Sshd -t") {
+			t.Errorf("%s script must not contain a bare unbounded sshd -t invocation (F36)", name)
+		}
+	}
+	if !strings.Contains(psSSHServerApplyBody, "'candidate validation; live config untouched'") {
+		t.Error("apply candidate validation must name the untouched live config on timeout (F36)")
+	}
+	if !strings.Contains(psSSHServerDeleteBody, "'candidate validation of restored config; live config untouched'") {
+		t.Error("delete candidate validation must name the untouched live config on timeout (F36)")
+	}
+	// The timeout throw lands before Move-Item, inside the try whose
+	// catch removes the temp candidate.
+	sshServerAssertOrder(t, psSSHServerApplyBody,
+		"Invoke-SshdValidate $Sshd ('-t -f",
+		"Move-Item -Path $tmp -Destination $CfgPath",
+	)
+	// Classifier half: the timeout message matches the invalid_config
+	// row, so the outer catch surfaces a loud invalid_config (never a
+	// silent hang, never an orphaned validation child).
+	var pat string
+	for _, ln := range strings.Split(psSSHServerHeader, "\n") {
+		if !strings.Contains(ln, "'invalid_config'") {
+			continue
+		}
+		start := strings.Index(ln, "'")
+		end := strings.Index(ln, "', 'invalid_config'")
+		if start < 0 || end < 0 || end <= start {
+			t.Fatalf("cannot extract invalid_config pattern from classifier row: %q", ln)
+		}
+		pat = ln[start+1 : end]
+		break
+	}
+	if pat == "" {
+		t.Fatal("invalid_config classifier row not found in psSSHServerHeader")
+	}
+	re := regexp.MustCompile("(?i)" + pat)
+	timeoutMsg := "sshd -t validation timed out after 30 seconds (candidate validation; live config untouched); validation process killed."
+	if !re.MatchString(timeoutMsg) {
+		t.Errorf("timeout message must match the invalid_config classifier pattern %q: %q (F36)", pat, timeoutMsg)
+	}
+}
+
+// TestSSHServerSshdValidateTimeout_MapsInvalidConfig is the Go-side
+// seam twin of the bounded-validation pin: an invalid_config
+// envelope carrying the timeout message surfaces as a loud
+// SSHServerErrorInvalidConfig naming the timeout and the untouched
+// live config, on Create/Update/Delete alike, with no hang and no
+// sleep (the stub answers instantly).
+func TestSSHServerSshdValidateTimeout_MapsInvalidConfig(t *testing.T) {
+	const msg = "sshd -t validation timed out after 30 seconds (candidate validation; live config untouched); validation process killed."
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerErr(t, "invalid_config", msg), "", nil
+	})
+	defer restore()
+	s := sshServerClient(t)
+	ctx := context.Background()
+	ops := map[string]func() error{
+		"create": func() error { _, err := s.Create(ctx, SSHServerInput{}); return err },
+		"update": func() error { _, err := s.Update(ctx, SSHServerInput{}); return err },
+		"delete": func() error { return s.Delete(ctx) },
+	}
+	for name, op := range ops {
+		err := op()
+		if !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+			t.Errorf("%s: expected invalid_config, got %v", name, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "live config untouched") {
+			t.Errorf("%s: error must name the timeout and the untouched live config, got %v", name, err)
+		}
+	}
+}
+
+// TestSSHServerHostKeyFingerprints_TokenProjection pins the F37 fix:
+// Get-HostKeyFingerprints projects the SHA256 token (parts[1], same
+// parse as Get-HostKeyInfo) instead of the whole ssh-keygen -l line,
+// so .pub comment-only drift no longer churns host_key_fingerprints.
+// Unparseable lines are skipped (parts>=2 guard), never appended
+// whole.
+func TestSSHServerHostKeyFingerprints_TokenProjection(t *testing.T) {
+	fps := sshServerSegment(t, psSSHServerHeader, "function Get-HostKeyFingerprints", "function Get-HostKeyInfo")
+	for _, frag := range []string{
+		`$parts = @($line -split '\s+' | Where-Object { $_ -ne '' })`,
+		"if ($parts.Count -ge 2) { $out += [string]$parts[1] }",
+	} {
+		if !strings.Contains(fps, frag) {
+			t.Errorf("Get-HostKeyFingerprints must project the SHA256 token, missing %q (F37)", frag)
+		}
+	}
+	if strings.Contains(fps, "$out += $line") {
+		t.Error("Get-HostKeyFingerprints must not append whole ssh-keygen -l lines (F37)")
+	}
+}
+
+// TestSSHServerParse_FirstWinsMultiCollect pins the superseding parse
+// semantics (spec baseline): first occurrence wins for singletons, all
+// occurrences are collected for multi-value directives, `key=value` is
+// accepted, LoginGraceTime formats convert to seconds, and Match
+// directives keep first-wins + unknown lines.
+func TestSSHServerParse_FirstWinsMultiCollect(t *testing.T) {
+	header := psSSHServerHeader
+	split := sshServerSegment(t, header, "function Split-ConfigLine", "function Get-MatchDirectiveMaps")
+	if !strings.Contains(split, `'^([A-Za-z][A-Za-z0-9]*)\s*(?:=\s*|\s+)(.*)$'`) {
+		t.Error("Split-ConfigLine must accept both space and key=value separators")
+	}
+	globals := sshServerSegment(t, header, "function Get-SSHGlobals", "function Get-EffectiveDirectives")
+	sshServerAssertOrder(t, globals,
+		"if (-not $vals.ContainsKey($lw)) { $vals[$lw] = $sp.Value",
+		"$multi[$lw] += $sp.Value",
+	)
+	eff := sshServerSegment(t, header, "function Get-EffectiveDirectives", "function Get-CanonicalHash")
+	for _, frag := range []string{
+		"$portList[0]", // Port = FIRST occurrence
+		"$port = ConvertTo-IntOrDefault ([string]$portList[0]) 22",
+		"@(& $multiVal 'listenaddress')", // multi-collect
+		"@(& $multiVal 'hostkey')",       // multi-collect
+		"$multiVal 'subsystem'",
+		"@(& $csvVal (& $firstVal 'kexalgorithms'))", // singleton: first wins
+		"(ConvertTo-TimeSeconds (& $firstVal 'logingracetime') 120)",
+		"(ConvertTo-TimeSeconds (& $firstVal 'clientaliveinterval') 0)",
+		"if ($Parsed.ContainsKey('ExtraConfigLines'))",
+		"if ($Parsed.ContainsKey('ManagedMatchBlocks'))",
+	} {
+		if !strings.Contains(eff, frag) {
+			t.Errorf("Get-EffectiveDirectives must contain %q", frag)
+		}
+	}
+	conv := sshServerSegment(t, header, "function ConvertTo-TimeSeconds", "function Normalize-Criteria")
+	for _, frag := range []string{
+		`'^(\d+[smhdw])+$'`,
+		"'s' { $total += $num }",
+		"'m' { $total += $num * 60 }",
+		"'h' { $total += $num * 3600 }",
+		"'d' { $total += $num * 86400 }",
+		"'w' { $total += $num * 604800 }",
+	} {
+		if !strings.Contains(conv, frag) {
+			t.Errorf("ConvertTo-TimeSeconds must contain %q (120 / 120s / 2m / 1h30m -> seconds)", frag)
+		}
+	}
+	match := sshServerSegment(t, header, "function Parse-MatchBlocks", "function Get-UnmanagedTailLines")
+	if !strings.Contains(match, "if (-not $cur.Directives.ContainsKey($sk)) { $cur.Directives[$sk] = $sp.Value }") {
+		t.Error("Parse-MatchBlocks directives must be first-wins")
+	}
+	if !strings.Contains(match, "$cur.UnknownLines += $ln") {
+		t.Error("Parse-MatchBlocks must keep unknown in-block lines verbatim")
+	}
+}
+
+// TestSSHServerRestartGating_HashOrHostKeyChangeOnly pins idempotency
+// gating: the apply writes only when the v2 hash changes, and schedules
+// the detached restart only when the file was rewritten OR the host-key
+// fingerprint set changed during this apply (rotation/bits regen), sshd
+// is running, and no stop is being scheduled. Exactly one
+// `$pendingRestart = $true` site may exist per body. Delete mirrors:
+// defaults-as-removal effective set, hashed write gate, unmanaged tail
+// preserved, key files never deleted.
+func TestSSHServerRestartGating_HashOrHostKeyChangeOnly(t *testing.T) {
+	body := psSSHServerApplyBody
+	for frag, want := range map[string]int{
+		"$configChanged = ($oldHash -ne $newHash)":                             1,
+		"if ($configChanged) {":                                                1,
+		"$hostKeyChanged = ($fpBefore -ne $fpAfter)":                           1,
+		"if (($configChanged -or $hostKeyChanged) -and -not $stopScheduled) {": 1,
+		"if ($nowStatus -eq 'Running' -and $DesiredState -ne 'stopped') {":     1,
+		"$pendingRestart = $true":                                              1,
+		"$pendingStop = $true":                                                 1,
+	} {
+		if got := strings.Count(body, frag); got != want {
+			t.Errorf("apply body fragment %q occurs %d times, want %d", frag, got, want)
+		}
+	}
+
+	del := psSSHServerDeleteBody
+	for _, frag := range []string{
+		"$eff.Port = 22",
+		"$eff.PasswordAuthentication = $true",
+		"$eff.PubkeyAuthentication = $true",
+		"$eff.PermitEmptyPasswords = $false",
+		"$eff.StrictModes = $true",
+		"$eff.ListenAddresses = @()",
+		"$eff.AddressFamily = 'any'",
+		"$eff.Protocol = '2'",
+		"$eff.KexAlgorithms = @()",
+		"$eff.Ciphers = @()",
+		"$eff.MACs = @()",
+		"$eff.HostKeyAlgorithms = @()",
+		"$eff.HostKeys = @()",
+		"$eff.AuthenticationMethods = @()",
+		"$eff.LogLevel = 'INFO'",
+		"$eff.SyslogFacility = 'AUTH'",
+		"$eff.MaxAuthTries = 6",
+		"$eff.MaxSessions = 10",
+		"$eff.MaxStartups = '10:30:100'",
+		"$eff.LoginGraceTime = 120",
+		"$eff.ClientAliveInterval = 0",
+		"$eff.ClientAliveCountMax = 3",
+		"$eff.Subsystems = @()",
+		"$eff.ExtraConfigLines = @()",
+		"$eff.MatchBlocks = @()",
+		"$managed = @('Port 22', 'PasswordAuthentication yes', 'PubkeyAuthentication yes', 'PermitEmptyPasswords no', 'StrictModes yes')",
+		"if ($oldHash -ne $newHash) {",
+		"$finalTail = @($parsed.UnmanagedTail)",
+		"Invoke-DetachedSshdRestart",
+	} {
+		if !strings.Contains(del, frag) {
+			t.Errorf("delete body must contain %q (defaults-as-removal restore set)", frag)
+		}
+	}
+	// Delete safeguard: default keys ensured BEFORE the candidate write.
+	sshServerAssertOrder(t, del,
+		"& $DelKeygen -A",
+		"Repair-HostKeyAcls $SSHDir",
+		"$tmp = Join-Path $SSHDir ('sshd_config.terraform.'",
+	)
+	if got := strings.Count(del, "$pendingRestart = $true"); got != 1 {
+		t.Errorf("delete must set pendingRestart at exactly one gated site, got %d", got)
+	}
+	// Delete never deletes host-key files and never temp-rotates keys.
+	for _, frag := range []string{"Remove-Item -Path $Priv", "Invoke-HostKeyRegenerate", "Uninstall"} {
+		if strings.Contains(del, frag) {
+			t.Errorf("delete must never contain %q (key files stay, never uninstalls)", frag)
+		}
+	}
+}
+
+// TestSSHServerDelegationHints_PS pins gap 1 at the script layer: both
+// apply and delete not_found messages name the delegation target
+// (windows_capability OpenSSH.Server~~~~0.0.1.0) — the resource never
+// installs OpenSSH.
+func TestSSHServerDelegationHints_PS(t *testing.T) {
+	for name, body := range map[string]string{"apply": psSSHServerApplyBody, "delete": psSSHServerDeleteBody} {
+		if got := strings.Count(body, "OpenSSH.Server~~~~0.0.1.0"); got != 2 {
+			t.Errorf("%s body must carry the windows_capability delegation hint at both not_found sites (exe + service), got %d", name, got)
+		}
+		for _, frag := range []string{"windows_capability", "never installs or uninstalls OpenSSH", "'not_found'"} {
+			if !strings.Contains(body, frag) {
+				t.Errorf("%s body not_found message must contain %q", name, frag)
+			}
+		}
+	}
+}
+
+// TestStateFromData_EnhancedDefaultsAndNilCollections pins the Go-side
+// mapping: string scalars default-fill from sshd built-ins when the PS
+// payload omits them; int scalars pass through exactly as emitted (the
+// PS parse always emits effective ints — 0 is legitimate for
+// ClientAliveInterval / explicit LoginGraceTime 0); every nil list/map
+// normalizes to a non-nil empty collection (the provider then applies
+// its null-vs-[] hint rules); nil Match directives become empty maps;
+// ConfigHash is recomputed over the rendered HostKey paths exactly as
+// emitted (explicit host_key_paths win; payload-absent and
+// payload-empty both hash as "<absent>" with no discovered-path
+// fallback, matching the PowerShell twin).
+func TestStateFromData_EnhancedDefaultsAndNilCollections(t *testing.T) {
+	st := stateFromData(&sshServerData{Port: 22})
+	if st.AddressFamily != SSHServerDefaultAddressFamily || st.Protocol != SSHServerDefaultProtocol ||
+		st.LogLevel != SSHServerDefaultLogLevel || st.SyslogFacility != SSHServerDefaultSyslogFacility ||
+		st.MaxStartups != SSHServerDefaultMaxStartups {
+		t.Errorf("string scalars must default-fill, got %q/%q/%q/%q/%q",
+			st.AddressFamily, st.Protocol, st.LogLevel, st.SyslogFacility, st.MaxStartups)
+	}
+	for name, isNil := range map[string]bool{
+		"KexAlgorithms": st.KexAlgorithms == nil, "Ciphers": st.Ciphers == nil,
+		"MACs": st.MACs == nil, "HostKeyAlgorithms": st.HostKeyAlgorithms == nil,
+		"AuthenticationMethods": st.AuthenticationMethods == nil, "ListenAddresses": st.ListenAddresses == nil,
+		"Subsystems": st.Subsystems == nil, "ExtraConfigLines": st.ExtraConfigLines == nil,
+		"MatchBlocks": st.MatchBlocks == nil, "AllMatchBlocks": st.AllMatchBlocks == nil,
+		"HostKeys": st.HostKeys == nil, "HostKeyPaths": st.HostKeyPaths == nil, "HostPublicKeys": st.HostPublicKeys == nil,
+		"HostKeyFingerprints": st.HostKeyFingerprints == nil,
+		"AuthorizedKeys":      st.AuthorizedKeys == nil,
+		"GlobalDirectives":    st.GlobalDirectives == nil,
+		"AuthorizedKeysPaths": st.AuthorizedKeysPaths == nil,
+	} {
+		if isNil {
+			t.Errorf("%s must be non-nil empty after stateFromData (nil->empty normalization)", name)
+		}
+	}
+	// Int scalars pass through as emitted (no invented Go-side defaults).
+	st2 := stateFromData(&sshServerData{Port: 22, MaxAuthTries: 0, LoginGraceTime: 0, ClientAliveInterval: 0})
+	if st2.MaxAuthTries != 0 || st2.LoginGraceTime != 0 || st2.ClientAliveInterval != 0 {
+		t.Errorf("int scalars must pass through as emitted (PS supplies effective values), got %+v", st2)
+	}
+
+	// Full enhanced round-trip through the JSON mirror structs.
+	d := &sshServerData{
+		Found: true, Port: 2222, PasswordAuth: true, PubkeyAuth: true, StrictModes: true,
+		ServiceStartup: "Automatic", ServiceState: "running", FirewallEnabled: true,
+		KexAlgorithms: []string{"curve25519-sha256"}, AddressFamily: "inet6", Protocol: "2",
+		LogLevel: "VERBOSE", SyslogFacility: "USER", MaxAuthTries: 3, MaxSessions: 5,
+		MaxStartups: "5:30:60", LoginGraceTime: 30, ClientAliveInterval: 15, ClientAliveCountMax: 2,
+		Subsystems:          []sshServerSubsystemJSON{{Name: "sftp", Command: "sftp-server"}},
+		ExtraConfigLines:    []string{"AcceptEnv LANG"},
+		MatchBlocks:         []sshServerMatchBlockJSON{{Criteria: "User alice", Directives: nil}},
+		AllMatchBlocks:      []sshServerMatchBlockJSON{{Criteria: "User alice", Directives: map[string]string{"log_level": "VERBOSE"}}},
+		GlobalDirectives:    map[string]string{"Port": "2222"},
+		EffectiveConfig:     "Port 2222\nMatch User alice",
+		HostKeys:            []sshServerHostKeyJSON{{Type: "rsa", Bits: 3072, Path: `C:\ssh\k`, Fingerprint: "SHA256:x", PublicKey: "ssh-rsa AAAA"}},
+		HostPublicKeys:      []string{"ssh-rsa AAAA"},
+		AuthorizedKeysPaths: map[string]string{"alice": `C:\Users\alice\.ssh\authorized_keys`},
+	}
+	st3 := stateFromData(d)
+	if len(st3.MatchBlocks) != 1 || st3.MatchBlocks[0].Directives == nil || len(st3.MatchBlocks[0].Directives) != 0 {
+		t.Errorf("nil Match directives must normalize to an empty map, got %+v", st3.MatchBlocks)
+	}
+	if st3.EffectiveConfig != "Port 2222\nMatch User alice" || st3.GlobalDirectives["Port"] != "2222" {
+		t.Errorf("datasource views (effective_config/global_directives) must round-trip, got %+v", st3)
+	}
+	if st3.AuthorizedKeysPaths["alice"] == "" || len(st3.HostKeys) != 1 || st3.HostKeys[0].Bits != 3072 {
+		t.Errorf("host keys / authorized_keys_paths must round-trip, got %+v", st3)
+	}
+	// Payload-absent host_key_paths: the hash uses "<absent>" (the
+	// PowerShell twin emits <absent> when no HostKey line exists);
+	// discovered HostKeys paths are NOT folded in as a fallback.
+	if st3.HostKeyPaths == nil || len(st3.HostKeyPaths) != 0 {
+		t.Errorf("payload-absent host_key_paths must normalize to a non-nil empty list, got %v", st3.HostKeyPaths)
+	}
+	if want := sshServerStateConfigHash(st3, nil); st3.ConfigHash != want {
+		t.Errorf("hash must use <absent> when host_key_paths absent (no discovered-path fallback): %q vs %q", st3.ConfigHash, want)
+	}
+	if st3.ConfigHash == sshServerStateConfigHash(st3, []string{`C:\ssh\k`}) {
+		t.Error("discovered HostKeys paths must not feed the hash when host_key_paths is absent")
+	}
+	// Payload-empty host_key_paths hashes identically to payload-absent.
+	d.HostKeyPaths = []string{}
+	stEmpty := stateFromData(d)
+	if stEmpty.ConfigHash != st3.ConfigHash {
+		t.Errorf("payload-empty host_key_paths must hash like payload-absent (<absent>): %q vs %q", stEmpty.ConfigHash, st3.ConfigHash)
+	}
+	// Explicit host_key_paths win over discovered paths for the hash.
+	d.HostKeyPaths = []string{`C:\custom\altkey`}
+	st4 := stateFromData(d)
+	if want := sshServerStateConfigHash(st4, []string{`C:\custom\altkey`}); st4.ConfigHash != want {
+		t.Errorf("explicit host_key_paths must win for the hash: %q vs %q", st4.ConfigHash, want)
+	}
+	if st4.ConfigHash == st3.ConfigHash {
+		t.Error("changing the rendered HostKey paths must change the hash")
+	}
+	if len(st4.HostKeyPaths) != 1 || st4.HostKeyPaths[0] != `C:\custom\altkey` {
+		t.Errorf("explicit host_key_paths must round-trip onto state, got %v", st4.HostKeyPaths)
+	}
+}
+
+// TestSSHServerRead_EnhancedPayload pins the envelope parse of the full
+// gap-4/5 payload (fake transport), including ConfigHash recomputation
+// in Go over the enhanced effective set.
+func TestSSHServerRead_EnhancedPayload(t *testing.T) {
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerOK(t, sshServerPayload(map[string]any{
+			"kex_algorithms":         []string{"curve25519-sha256"},
+			"ciphers":                []string{"aes256-gcm@openssh.com"},
+			"macs":                   []string{"hmac-sha2-256"},
+			"host_key_algorithms":    []string{"ssh-ed25519"},
+			"authentication_methods": []string{"publickey", "publickey,password"},
+			"listen_addresses":       []string{"10.0.0.5"},
+			"address_family":         "inet",
+			"protocol":               "2",
+			"log_level":              "VERBOSE",
+			"syslog_facility":        "LOCAL1",
+			"max_auth_tries":         3,
+			"max_sessions":           5,
+			"max_startups":           "5:30:60",
+			"login_grace_time":       30,
+			"client_alive_interval":  15,
+			"client_alive_count_max": 2,
+			"subsystems":             []map[string]any{{"name": "sftp", "command": "sftp-server"}},
+			"extra_config_lines":     []string{"AcceptEnv LANG"},
+			"match_blocks":           []map[string]any{{"criteria": "User alice", "directives": map[string]string{"log_level": "VERBOSE"}}},
+			"all_match_blocks":       []map[string]any{{"criteria": "Group admins", "directives": map[string]string{"max_sessions": "2"}}},
+			"global_directives":      map[string]string{"Port": "2222"},
+			"effective_config":       "Port 2222",
+			"host_keys":              []map[string]any{{"type": "ed25519", "bits": 256, "path": `C:\ProgramData\ssh\ssh_host_ed25519_key`, "fingerprint": "SHA256:ed", "public_key": "ssh-ed25519 AAAA"}},
+			"host_public_keys":       []string{"ssh-ed25519 AAAA"},
+			"host_key_paths":         []string{`C:\ProgramData\ssh\ssh_host_ed25519_key`},
+			"authorized_keys_paths":  map[string]string{"alice": `C:\ssh\administrators_authorized_keys`},
+		})), "", nil
+	})
+	defer restore()
+	s := sshServerClient(t)
+	st, err := s.Read(context.Background())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if !reflect.DeepEqual(st.KexAlgorithms, []string{"curve25519-sha256"}) ||
+		!reflect.DeepEqual(st.AuthenticationMethods, []string{"publickey", "publickey,password"}) ||
+		st.AddressFamily != "inet" || st.LogLevel != "VERBOSE" || st.SyslogFacility != "LOCAL1" ||
+		st.MaxAuthTries != 3 || st.MaxSessions != 5 || st.MaxStartups != "5:30:60" ||
+		st.LoginGraceTime != 30 || st.ClientAliveInterval != 15 || st.ClientAliveCountMax != 2 {
+		t.Errorf("enhanced scalars/lists not mapped: %+v", st)
+	}
+	if len(st.Subsystems) != 1 || st.Subsystems[0].Name != "sftp" ||
+		len(st.MatchBlocks) != 1 || st.MatchBlocks[0].Criteria != "User alice" ||
+		len(st.AllMatchBlocks) != 1 || !reflect.DeepEqual(st.ListenAddresses, []string{"10.0.0.5"}) {
+		t.Errorf("subsystems/match blocks not mapped: %+v", st)
+	}
+	if len(st.HostKeys) != 1 || st.HostKeys[0].Fingerprint != "SHA256:ed" ||
+		st.AuthorizedKeysPaths["alice"] == "" || st.EffectiveConfig != "Port 2222" {
+		t.Errorf("host keys / paths / effective_config not mapped: %+v", st)
+	}
+	if want := sshServerStateConfigHash(st, []string{`C:\ProgramData\ssh\ssh_host_ed25519_key`}); st.ConfigHash != want {
+		t.Errorf("ConfigHash must be recomputed in Go over the enhanced set: %q vs %q", st.ConfigHash, want)
+	}
+	if st.ConfigHash == sshServerConfigHash(st.Port, st.PasswordAuthentication, st.PubkeyAuthentication, st.PermitEmptyPasswords, st.StrictModes) {
+		t.Error("enhanced ConfigHash must differ from the legacy-only v1-style hash (v2 superseding pin)")
+	}
+}
+
+// TestSSHServerRead_MalformedEnhancedField pins envelope robustness for
+// the new payload fields: a wrong-typed enhanced field (string where a
+// list belongs) surfaces unknown, never a partial state.
+func TestSSHServerRead_MalformedEnhancedField(t *testing.T) {
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerOK(t, sshServerPayload(map[string]any{
+			"kex_algorithms": "curve25519-sha256",
+		})), "", nil
+	})
+	defer restore()
+	s := sshServerClient(t)
+	st, err := s.Read(context.Background())
+	if err == nil || st != nil {
+		t.Fatalf("malformed enhanced field must error with nil state, got st=%+v err=%v", st, err)
+	}
+	if !IsSSHServerError(err, SSHServerErrorUnknown) {
+		t.Errorf("malformed enhanced field must surface unknown, got %v", err)
+	}
+}
+
+// TestSSHServerCreateUpdate_EnhancedValidationShortCircuits pins that
+// enhanced pre-flight failures never reach the transport, on both ops.
+func TestSSHServerCreateUpdate_EnhancedValidationShortCircuits(t *testing.T) {
+	calls := 0
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		calls++
+		return sshServerOK(t, sshServerPayload(nil)), "", nil
+	})
+	defer restore()
+	s := sshServerClient(t)
+
+	_, err := s.Create(context.Background(), SSHServerInput{
+		HostKeys: []SSHServerHostKeyInput{{Type: "ed25519", Bits: sshServerTestI64Ptr(256)}},
+	})
+	if !IsSSHServerError(err, SSHServerErrorInvalidConfig) || !strings.Contains(err.Error(), "ssh_server create") {
+		t.Errorf("create ed25519-bits must be invalid_config with op prefix, got %v", err)
+	}
+	_, err = s.Update(context.Background(), SSHServerInput{
+		ExtraConfigLines: []string{"Match User alice"},
+	})
+	if !IsSSHServerError(err, SSHServerErrorInvalidConfig) || !strings.Contains(err.Error(), "ssh_server update") {
+		t.Errorf("update extra Match line must be invalid_config with op prefix, got %v", err)
+	}
+	if calls != 0 {
+		t.Errorf("enhanced validation must short-circuit before any SSH call, got %d calls", calls)
+	}
+}
+
+// TestBuildApplyScript_EnhancedNilEmptyAndQuoting pins the rendering
+// contract for the new placeholders: nil -> $null (untouched), known
+// empty -> @() (authoritative strip), values psQuote'd (single quotes
+// doubled) for criteria/commands/paths/tokens, Match directives sorted
+// by key, host-key bits null-vs-literal, rotation flag always literal.
+func TestBuildApplyScript_EnhancedNilEmptyAndQuoting(t *testing.T) {
+	nilScript := buildApplyScript(SSHServerInput{})
+	for _, frag := range []string{
+		"$DesiredKexAlgorithms = $null", "$DesiredCiphers = $null", "$DesiredMACs = $null",
+		"$DesiredHostKeyAlgorithms = $null", "$DesiredAuthenticationMethods = $null",
+		"$DesiredListenAddresses = $null", "$DesiredAddressFamily = $null", "$DesiredProtocol = $null",
+		"$DesiredLogLevel = $null", "$DesiredSyslogFacility = $null", "$DesiredMaxAuthTries = $null",
+		"$DesiredMaxSessions = $null", "$DesiredMaxStartups = $null", "$DesiredLoginGraceTime = $null",
+		"$DesiredClientAliveInterval = $null", "$DesiredClientAliveCountMax = $null",
+		"$DesiredSubsystems = $null", "$DesiredExtraConfigLines = $null",
+		"$DesiredMatchBlocks = $null", "$DesiredHostKeys = $null",
+		"$DesiredRotateHostKeys = $false",
+	} {
+		if !strings.Contains(nilScript, frag) {
+			t.Errorf("nil enhanced input must render %q", frag)
+		}
+	}
+
+	emptyScript := buildApplyScript(SSHServerInput{
+		KexAlgorithms: []string{}, AuthenticationMethods: []string{}, ListenAddresses: []string{},
+		Subsystems: []SSHServerSubsystem{}, ExtraConfigLines: []string{},
+		MatchBlocks: []SSHServerMatchBlock{}, HostKeys: []SSHServerHostKeyInput{},
+	})
+	for _, frag := range []string{
+		"$DesiredKexAlgorithms = @()", "$DesiredAuthenticationMethods = @()",
+		"$DesiredListenAddresses = @()", "$DesiredSubsystems = @()",
+		"$DesiredExtraConfigLines = @()", "$DesiredMatchBlocks = @()", "$DesiredHostKeys = @()",
+	} {
+		if !strings.Contains(emptyScript, frag) {
+			t.Errorf("known-empty enhanced input must render authoritative %q (strip, not $null)", frag)
+		}
+	}
+	if strings.Contains(emptyScript, "@@") {
+		t.Error("empty enhanced script must not leave placeholders")
+	}
+
+	script := buildApplyScript(SSHServerInput{
+		KexAlgorithms:    []string{"curve25519-sha256", "diffie-hellman-group14-sha256"},
+		LogLevel:         sshServerTestStrPtr("VERBOSE"),
+		MaxAuthTries:     sshServerTestI64Ptr(3),
+		LoginGraceTime:   sshServerTestI64Ptr(0),
+		Subsystems:       []SSHServerSubsystem{{Name: "sftp", Command: "run'evil"}},
+		ExtraConfigLines: []string{"AcceptEnv O'VAR"},
+		MatchBlocks: []SSHServerMatchBlock{{Criteria: "User o'brien", Directives: map[string]string{
+			"max_auth_tries": "3", "log_level": "VERBOSE",
+		}}},
+		HostKeys: []SSHServerHostKeyInput{
+			{Type: "rsa", Bits: sshServerTestI64Ptr(3072), Path: `C:\ssh\o'key`},
+			{Type: "ed25519"},
+		},
+		RotateHostKeys: true,
+	})
+	for _, frag := range []string{
+		"$DesiredKexAlgorithms = @('curve25519-sha256','diffie-hellman-group14-sha256')",
+		"$DesiredLogLevel = 'VERBOSE'",
+		"$DesiredMaxAuthTries = 3",
+		"$DesiredLoginGraceTime = 0",
+		"$DesiredRotateHostKeys = $true",
+		"command = 'run''evil'",
+		"'AcceptEnv O''VAR'",
+		"criteria = 'User o''brien'",
+		"type = 'rsa'; bits = 3072; path = 'C:\\ssh\\o''key'",
+		"type = 'ed25519'; bits = $null; path = ''",
+	} {
+		if !strings.Contains(script, frag) {
+			t.Errorf("enhanced apply script must contain psQuote'd %q", frag)
+		}
+	}
+	if strings.Contains(script, "'run'evil'") || strings.Contains(script, "'User o'brien'") {
+		t.Error("unescaped single quotes must never leak into the script (injection)")
+	}
+	// Match directives render sorted by snake_case key (log_level < max_auth_tries).
+	li := strings.Index(script, "'log_level' = 'VERBOSE'")
+	mi := strings.Index(script, "'max_auth_tries' = '3'")
+	if li < 0 || mi < 0 || li > mi {
+		t.Errorf("match directives must render sorted by key (log_level@%d, max_auth_tries@%d)", li, mi)
+	}
+	if strings.Contains(script, "@@") {
+		t.Error("set enhanced script must not leave placeholders")
+	}
+	if sshServerExitRe.MatchString(script) {
+		t.Error("enhanced apply script must not contain a bare `exit`")
 	}
 }
