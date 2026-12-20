@@ -10,7 +10,9 @@
 //	Schema                — port range validator, startup/state OneOf,
 //	                        authorized_keys Optional+Computed, fingerprints/
 //	                        config_hash computed-only (config_hash carries
-//	                        NO UseStateForUnknown — F12), id singleton
+//	                        NO UseStateForUnknown — F12), id singleton,
+//	                        every other Optional+Computed attribute carries
+//	                        exactly UseStateForUnknown (F29 set->omit)
 //	Input mapping         — null/unknown plan values stay unmanaged (nil);
 //	                        MapValEmpty -> non-nil empty map (F16)
 //	Model mapping         — empty observed + null hint projects to null,
@@ -29,6 +31,15 @@
 //	Delete (not_found)    — idempotent, no diagnostic
 //	Delete (clear fails)  — diagnostic, Delete not called
 //	Delete (no client)    — "Provider not configured" diagnostic
+//	ModifyPlan (F29)      — computed-only trio rescued from state only
+//	                        when every non-trio field equals prior state
+//	                        (host_keys compared on type/bits/path, with
+//	                        fingerprint/public_key restored from state);
+//	                        cross-type host_keys index copies of
+//	                        bits/path reset to unknown on retype/reorder;
+//	                        a real change or an unknown planned field
+//	                        leaves the trio unknown (F12); create/destroy
+//	                        untouched
 //	ImportState (happy)   — only "sshd" accepted, live state adopted
 //	ImportState (bad id)  — diagnostic error
 //	ImportState (absent)  — diagnostic error, not RemoveResource
@@ -47,6 +58,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -420,6 +435,575 @@ func TestWindowsSSHServerResource_ConfigHashStaysUnknownOnHashInputUpdate(t *tes
 	}
 }
 
+// TestWindowsSSHServerResource_OptionalComputedAttrsUseStateForUnknown
+// pins F29: every Optional+Computed attribute must carry exactly
+// UseStateForUnknown (per-type plan modifier), so removing a previously
+// set attribute from config (set->omit) plans the prior state value
+// instead of "(known after apply)" for every omitted attribute (live
+// repro: scenario 05 step2, where the whole resource diffed on omission).
+// The computed-only trio — config_hash (F12: a stale planned hash makes
+// Terraform core reject the fresh apply hash), host_key_fingerprints and
+// authorized_keys_paths — must carry NO plan modifiers. Nested host_keys
+// bits/path are Optional+Computed inside elements and carry the same
+// modifier; their computed-only siblings fingerprint/public_key carry
+// none.
+func TestWindowsSSHServerResource_OptionalComputedAttrsUseStateForUnknown(t *testing.T) {
+	s := sshServerTestSchema(context.Background())
+	pinned := map[string]bool{}
+
+	for _, name := range []string{
+		"service_startup", "service_state", "address_family", "protocol",
+		"log_level", "syslog_facility", "max_startups", "host_key_regenerate_on_change",
+	} {
+		a, ok := s.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.StringAttribute, got %T", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
+			t.Errorf("%s must carry exactly UseStateForUnknown, got %v", name, a.PlanModifiers)
+		}
+		pinned[name] = true
+	}
+	for _, name := range []string{
+		"password_authentication", "pubkey_authentication",
+		"permit_empty_passwords", "strict_modes", "firewall_enabled",
+	} {
+		a, ok := s.Attributes[name].(schema.BoolAttribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.BoolAttribute, got %T", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], boolplanmodifier.UseStateForUnknown()) {
+			t.Errorf("%s must carry exactly UseStateForUnknown, got %v", name, a.PlanModifiers)
+		}
+		pinned[name] = true
+	}
+	for _, name := range []string{
+		"port", "max_auth_tries", "max_sessions", "login_grace_time",
+		"client_alive_interval", "client_alive_count_max",
+	} {
+		a, ok := s.Attributes[name].(schema.Int64Attribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.Int64Attribute, got %T", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], int64planmodifier.UseStateForUnknown()) {
+			t.Errorf("%s must carry exactly UseStateForUnknown, got %v", name, a.PlanModifiers)
+		}
+		pinned[name] = true
+	}
+	{
+		a, ok := s.Attributes["authorized_keys"].(schema.MapAttribute)
+		if !ok {
+			t.Fatalf("authorized_keys: expected schema.MapAttribute, got %T", s.Attributes["authorized_keys"])
+		}
+		if !a.Optional || !a.Computed {
+			t.Error("authorized_keys must be Optional+Computed")
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], mapplanmodifier.UseStateForUnknown()) {
+			t.Errorf("authorized_keys must carry exactly UseStateForUnknown, got %v", a.PlanModifiers)
+		}
+		pinned["authorized_keys"] = true
+	}
+	for _, name := range []string{
+		"kex_algorithms", "ciphers", "macs", "host_key_algorithms",
+		"authentication_methods", "listen_addresses", "extra_config_lines",
+	} {
+		a, ok := s.Attributes[name].(schema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.ListAttribute, got %T", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], listplanmodifier.UseStateForUnknown()) {
+			t.Errorf("%s must carry exactly UseStateForUnknown, got %v", name, a.PlanModifiers)
+		}
+		pinned[name] = true
+	}
+	for _, name := range []string{"subsystems", "match_blocks", "host_keys"} {
+		a, ok := s.Attributes[name].(schema.ListNestedAttribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.ListNestedAttribute, got %T", name, s.Attributes[name])
+		}
+		if !a.Optional || !a.Computed {
+			t.Errorf("%s must be Optional+Computed", name)
+		}
+		if len(a.PlanModifiers) != 1 || !reflect.DeepEqual(a.PlanModifiers[0], listplanmodifier.UseStateForUnknown()) {
+			t.Errorf("%s must carry exactly UseStateForUnknown, got %v", name, a.PlanModifiers)
+		}
+		pinned[name] = true
+	}
+
+	// Computed-only trio: no plan modifiers (config_hash per F12 above,
+	// re-pinned here alongside its siblings).
+	fpAttr, ok := s.Attributes["host_key_fingerprints"].(schema.ListAttribute)
+	if !ok {
+		t.Fatalf("host_key_fingerprints: expected schema.ListAttribute, got %T", s.Attributes["host_key_fingerprints"])
+	}
+	if !fpAttr.Computed || fpAttr.Optional || len(fpAttr.PlanModifiers) != 0 {
+		t.Errorf("host_key_fingerprints must be computed-only with no plan modifiers, got %+v", fpAttr)
+	}
+	pathsAttr, ok := s.Attributes["authorized_keys_paths"].(schema.MapAttribute)
+	if !ok {
+		t.Fatalf("authorized_keys_paths: expected schema.MapAttribute, got %T", s.Attributes["authorized_keys_paths"])
+	}
+	if !pathsAttr.Computed || pathsAttr.Optional || len(pathsAttr.PlanModifiers) != 0 {
+		t.Errorf("authorized_keys_paths must be computed-only with no plan modifiers, got %+v", pathsAttr)
+	}
+	hashAttr, ok := s.Attributes["config_hash"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("config_hash: expected schema.StringAttribute, got %T", s.Attributes["config_hash"])
+	}
+	if !hashAttr.Computed || hashAttr.Optional || len(hashAttr.PlanModifiers) != 0 {
+		t.Errorf("config_hash must be computed-only with no plan modifiers (F12), got %+v", hashAttr)
+	}
+
+	// Nested host_keys: bits/path Optional+Computed with exactly
+	// UseStateForUnknown; fingerprint/public_key computed-only, none.
+	hkAttr, ok := s.Attributes["host_keys"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("host_keys: expected schema.ListNestedAttribute, got %T", s.Attributes["host_keys"])
+	}
+	bitsAttr, ok := hkAttr.NestedObject.Attributes["bits"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("host_keys.bits: expected schema.Int64Attribute, got %T", hkAttr.NestedObject.Attributes["bits"])
+	}
+	if !bitsAttr.Optional || !bitsAttr.Computed {
+		t.Error("host_keys.bits must be Optional+Computed")
+	}
+	if len(bitsAttr.PlanModifiers) != 1 || !reflect.DeepEqual(bitsAttr.PlanModifiers[0], int64planmodifier.UseStateForUnknown()) {
+		t.Errorf("host_keys.bits must carry exactly UseStateForUnknown, got %v", bitsAttr.PlanModifiers)
+	}
+	hkPathAttr, ok := hkAttr.NestedObject.Attributes["path"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("host_keys.path: expected schema.StringAttribute, got %T", hkAttr.NestedObject.Attributes["path"])
+	}
+	if !hkPathAttr.Optional || !hkPathAttr.Computed {
+		t.Error("host_keys.path must be Optional+Computed")
+	}
+	if len(hkPathAttr.PlanModifiers) != 1 || !reflect.DeepEqual(hkPathAttr.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
+		t.Errorf("host_keys.path must carry exactly UseStateForUnknown, got %v", hkPathAttr.PlanModifiers)
+	}
+	for _, name := range []string{"fingerprint", "public_key"} {
+		a, ok := hkAttr.NestedObject.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("host_keys.%s: expected schema.StringAttribute, got %T", name, hkAttr.NestedObject.Attributes[name])
+		}
+		if !a.Computed || a.Optional || len(a.PlanModifiers) != 0 {
+			t.Errorf("host_keys.%s must be computed-only with no plan modifiers, got %+v", name, a)
+		}
+	}
+
+	// Sweep: any other top-level Optional+Computed attribute must be
+	// pinned above (a future attribute added without UseStateForUnknown
+	// reintroduces F29). timeouts is framework-generated, not a data
+	// attribute.
+	isOptionalComputed := func(attr schema.Attribute) bool {
+		switch a := attr.(type) {
+		case schema.StringAttribute:
+			return a.Optional && a.Computed
+		case schema.BoolAttribute:
+			return a.Optional && a.Computed
+		case schema.Int64Attribute:
+			return a.Optional && a.Computed
+		case schema.ListAttribute:
+			return a.Optional && a.Computed
+		case schema.MapAttribute:
+			return a.Optional && a.Computed
+		case schema.ListNestedAttribute:
+			return a.Optional && a.Computed
+		default:
+			return false
+		}
+	}
+	for name, attr := range s.Attributes {
+		if name == "timeouts" {
+			continue
+		}
+		if isOptionalComputed(attr) && !pinned[name] {
+			t.Errorf("Optional+Computed attribute %q is not pinned with UseStateForUnknown (F29): add it to this test and the schema", name)
+		}
+	}
+}
+
+// TestWindowsSSHServerResource_SetToOmitPlansPriorState drives the
+// actual schema plan-modifier chains for representative attributes
+// (string/int64/bool scalar, string list, map, nested list): an unknown
+// planned value with a null (omitted) config and a known prior state
+// must yield the prior state value — the F29 set->omit contract that
+// makes the follow-up plan empty. A known config value (including a
+// known-empty list, the []-strip semantics) is never rewritten, and on
+// create (null prior-state Raw) the planned value stays unknown.
+func TestWindowsSSHServerResource_SetToOmitPlansPriorState(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+	priorState := sshServerState(t, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+	})
+	createState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(sshServerObjType(), nil)}
+
+	applyString := func(attr string, mods []planmodifier.String, planned, cfg, stateVal types.String, st tfsdk.State) types.String {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.StringResponse{PlanValue: planned}
+			mod.PlanModifyString(ctx, planmodifier.StringRequest{
+				Path: path.Root(attr), State: st, ConfigValue: cfg, PlanValue: planned, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+	applyInt64 := func(attr string, mods []planmodifier.Int64, planned, cfg, stateVal types.Int64, st tfsdk.State) types.Int64 {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.Int64Response{PlanValue: planned}
+			mod.PlanModifyInt64(ctx, planmodifier.Int64Request{
+				Path: path.Root(attr), State: st, ConfigValue: cfg, PlanValue: planned, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+	applyBool := func(attr string, mods []planmodifier.Bool, planned, cfg, stateVal types.Bool, st tfsdk.State) types.Bool {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.BoolResponse{PlanValue: planned}
+			mod.PlanModifyBool(ctx, planmodifier.BoolRequest{
+				Path: path.Root(attr), State: st, ConfigValue: cfg, PlanValue: planned, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+	applyList := func(attr string, mods []planmodifier.List, planned, cfg, stateVal types.List, st tfsdk.State) types.List {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.ListResponse{PlanValue: planned}
+			mod.PlanModifyList(ctx, planmodifier.ListRequest{
+				Path: path.Root(attr), State: st, ConfigValue: cfg, PlanValue: planned, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+	applyMap := func(attr string, mods []planmodifier.Map, planned, cfg, stateVal types.Map, st tfsdk.State) types.Map {
+		t.Helper()
+		for _, mod := range mods {
+			resp := &planmodifier.MapResponse{PlanValue: planned}
+			mod.PlanModifyMap(ctx, planmodifier.MapRequest{
+				Path: path.Root(attr), State: st, ConfigValue: cfg, PlanValue: planned, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s modifier diagnostics: %v", attr, resp.Diagnostics)
+			}
+			planned = resp.PlanValue
+		}
+		return planned
+	}
+	strList := func(vals []string) types.List {
+		t.Helper()
+		v, d := types.ListValueFrom(ctx, types.StringType, vals)
+		if d.HasError() {
+			t.Fatalf("ListValueFrom: %v", d)
+		}
+		return v
+	}
+
+	// String scalar: log_level omitted (null config, unknown planned).
+	logAttr := s.Attributes["log_level"].(schema.StringAttribute)
+	gotLog := applyString("log_level", logAttr.PlanModifiers,
+		types.StringUnknown(), types.StringNull(), types.StringValue("VERBOSE"), priorState)
+	if gotLog.IsUnknown() || gotLog.ValueString() != "VERBOSE" {
+		t.Errorf("log_level set->omit planned = %v, want prior state VERBOSE", gotLog)
+	}
+	// Known config is never rewritten.
+	gotLogKnown := applyString("log_level", logAttr.PlanModifiers,
+		types.StringValue("INFO"), types.StringValue("INFO"), types.StringValue("VERBOSE"), priorState)
+	if gotLogKnown.ValueString() != "INFO" {
+		t.Errorf("log_level known config planned = %v, want INFO (config never rewritten)", gotLogKnown)
+	}
+	// Create (null prior-state Raw) leaves the planned value unknown.
+	gotLogCreate := applyString("log_level", logAttr.PlanModifiers,
+		types.StringUnknown(), types.StringNull(), types.StringUnknown(), createState)
+	if !gotLogCreate.IsUnknown() {
+		t.Errorf("log_level on create planned = %v, want unknown", gotLogCreate)
+	}
+
+	// Int64 scalar: port omitted.
+	portAttr := s.Attributes["port"].(schema.Int64Attribute)
+	gotPort := applyInt64("port", portAttr.PlanModifiers,
+		types.Int64Unknown(), types.Int64Null(), types.Int64Value(2222), priorState)
+	if gotPort.IsUnknown() || gotPort.ValueInt64() != 2222 {
+		t.Errorf("port set->omit planned = %v, want prior state 2222", gotPort)
+	}
+
+	// Bool scalar: strict_modes omitted (prior false is a known value
+	// and must stay known-false, not unknown).
+	strictAttr := s.Attributes["strict_modes"].(schema.BoolAttribute)
+	gotStrict := applyBool("strict_modes", strictAttr.PlanModifiers,
+		types.BoolUnknown(), types.BoolNull(), types.BoolValue(false), priorState)
+	if gotStrict.IsUnknown() || gotStrict.ValueBool() {
+		t.Errorf("strict_modes set->omit planned = %v, want prior state false", gotStrict)
+	}
+
+	// String list: kex_algorithms omitted (the scenario-05 shape).
+	kexAttr := s.Attributes["kex_algorithms"].(schema.ListAttribute)
+	kexState := strList([]string{"curve25519-sha256@libssh.org", "ecdh-sha2-nistp384"})
+	gotKex := applyList("kex_algorithms", kexAttr.PlanModifiers,
+		types.ListUnknown(types.StringType), types.ListNull(types.StringType), kexState, priorState)
+	var gotKexVals []string
+	if diags := gotKex.ElementsAs(ctx, &gotKexVals, false); diags.HasError() || !reflect.DeepEqual(gotKexVals, []string{"curve25519-sha256@libssh.org", "ecdh-sha2-nistp384"}) {
+		t.Errorf("kex_algorithms set->omit planned = %v, want prior state list", gotKexVals)
+	}
+	// Known-empty config ([] strips) is never rewritten to prior state.
+	gotKexEmpty := applyList("kex_algorithms", kexAttr.PlanModifiers,
+		strList([]string{}), strList([]string{}), kexState, priorState)
+	if gotKexEmpty.IsUnknown() || gotKexEmpty.IsNull() || len(gotKexEmpty.Elements()) != 0 {
+		t.Errorf("kex_algorithms known-empty planned = %v, want known empty list ([] semantics)", gotKexEmpty)
+	}
+	// Create leaves a string list unknown.
+	gotKexCreate := applyList("kex_algorithms", kexAttr.PlanModifiers,
+		types.ListUnknown(types.StringType), types.ListNull(types.StringType), types.ListUnknown(types.StringType), createState)
+	if !gotKexCreate.IsUnknown() {
+		t.Errorf("kex_algorithms on create planned = %v, want unknown", gotKexCreate)
+	}
+
+	// Map: authorized_keys omitted.
+	keysAttr := s.Attributes["authorized_keys"].(schema.MapAttribute)
+	keysState, d := types.MapValueFrom(ctx, types.StringType, map[string]string{"alice": "ssh-ed25519 AAAA alice"})
+	if d.HasError() {
+		t.Fatalf("MapValueFrom: %v", d)
+	}
+	gotKeys := applyMap("authorized_keys", keysAttr.PlanModifiers,
+		types.MapUnknown(types.StringType), types.MapNull(types.StringType), keysState, priorState)
+	gotKeysMap := map[string]string{}
+	if diags := gotKeys.ElementsAs(ctx, &gotKeysMap, false); diags.HasError() || gotKeysMap["alice"] != "ssh-ed25519 AAAA alice" {
+		t.Errorf("authorized_keys set->omit planned = %v, want prior state map", gotKeysMap)
+	}
+
+	// Nested list: subsystems omitted.
+	subsAttr := s.Attributes["subsystems"].(schema.ListNestedAttribute)
+	subsState := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}})
+	subsElem := types.ObjectType{AttrTypes: sshServerSubsystemAttrTypes()}
+	gotSubs := applyList("subsystems", subsAttr.PlanModifiers,
+		types.ListUnknown(subsElem), types.ListNull(subsElem), subsState, priorState)
+	var gotSubsVals []windowsSSHServerSubsystemModel
+	if diags := gotSubs.ElementsAs(ctx, &gotSubsVals, true); diags.HasError() || len(gotSubsVals) != 1 ||
+		gotSubsVals[0].Name.ValueString() != "sftp" || gotSubsVals[0].Command.ValueString() != "sftp-server.exe" {
+		t.Errorf("subsystems set->omit planned = %+v, want prior state entry", gotSubsVals)
+	}
+}
+
+// TestWindowsSSHServerResource_TokenRemovalPlansPriorToken pins the
+// F29 token semantics for host_key_regenerate_on_change: omitting the
+// token from config plans the prior token (UseStateForUnknown), so
+// removal never rotates and the token is retained invisibly in state;
+// re-setting the same token does not rotate, a different known token
+// is never rewritten by the modifier and does rotate.
+func TestWindowsSSHServerResource_TokenRemovalPlansPriorToken(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+	priorState := sshServerState(t, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+	})
+	tokenAttr := s.Attributes["host_key_regenerate_on_change"].(schema.StringAttribute)
+	applyToken := func(planned, cfg, stateVal types.String) types.String {
+		t.Helper()
+		out := planned
+		for _, mod := range tokenAttr.PlanModifiers {
+			resp := &planmodifier.StringResponse{PlanValue: out}
+			mod.PlanModifyString(ctx, planmodifier.StringRequest{
+				Path: path.Root("host_key_regenerate_on_change"), State: priorState,
+				ConfigValue: cfg, PlanValue: out, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("token modifier diagnostics: %v", resp.Diagnostics)
+			}
+			out = resp.PlanValue
+		}
+		return out
+	}
+
+	// Removal: unknown planned + null config -> prior token, no rotation.
+	plannedOmit := applyToken(types.StringUnknown(), types.StringNull(), types.StringValue("v1-rotate"))
+	if plannedOmit.IsUnknown() || plannedOmit.ValueString() != "v1-rotate" {
+		t.Fatalf("token removal planned = %v, want prior token v1-rotate", plannedOmit)
+	}
+	if sshServerShouldRotateHostKeys(plannedOmit, types.StringValue("v1-rotate"), false) {
+		t.Error("token removal (planned == prior after modifier) must not rotate")
+	}
+	// Different token: known config never rewritten, rotation fires.
+	plannedChange := applyToken(types.StringValue("v2-rotate"), types.StringValue("v2-rotate"), types.StringValue("v1-rotate"))
+	if plannedChange.ValueString() != "v2-rotate" {
+		t.Errorf("token change planned = %v, want v2-rotate (config never rewritten)", plannedChange)
+	}
+	if !sshServerShouldRotateHostKeys(plannedChange, types.StringValue("v1-rotate"), false) {
+		t.Error("changed token must rotate")
+	}
+
+	// Handler seam: an Update whose plan token is the prior token
+	// (the post-modifier omission outcome) alongside an unrelated
+	// change must not rotate and must retain the token in state.
+	live := okSSHServerState()
+	fc := &fakeSSHServerClient{updateOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	req := resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1-rotate"),
+			"strict_modes":                  tftypes.NewValue(tftypes.Bool, false),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"host_key_regenerate_on_change": tftypes.NewValue(tftypes.String, "v1-rotate"),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r.Update(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateIn.RotateHostKeys {
+		t.Error("Update with token == prior state (omission outcome) must not rotate")
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.HostKeyRegenerateOnChange.ValueString() != "v1-rotate" {
+		t.Errorf("token must be retained in state after omission, got %q", m.HostKeyRegenerateOnChange.ValueString())
+	}
+}
+
+// TestWindowsSSHServerResource_HostKeysNestedBitsPathSetToOmit pins
+// the nested half of F29: inside a declared host_keys element,
+// omitting bits/path (null config, unknown planned) plans the prior
+// element values, so a bits/path set->omit transition does not diff.
+// The ed25519 case is the exception that proves the rule: its state
+// bits are projected null, so omission plans known-null (never an
+// explicit 256 that sshServerInputFromPlan would have to drop). Known
+// config values are never rewritten, and on create both stay unknown.
+// The state-carried values then forward through sshServerInputFromPlan
+// exactly as an explicit config value would (rsa bits/path preserved,
+// ed25519 bits/path unset). This pins the same-index, same-type copy
+// only: when the element type at an index changed (retype/reorder),
+// ModifyPlan resets the copied bits/path back to unknown — see
+// TestWindowsSSHServerResource_ModifyPlan_RetypeResetsCopiedBitsPath.
+func TestWindowsSSHServerResource_HostKeysNestedBitsPathSetToOmit(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+	priorState := sshServerState(t, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+	})
+	createState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(sshServerObjType(), nil)}
+
+	hkAttr := s.Attributes["host_keys"].(schema.ListNestedAttribute)
+	bitsAttr := hkAttr.NestedObject.Attributes["bits"].(schema.Int64Attribute)
+	pathAttr := hkAttr.NestedObject.Attributes["path"].(schema.StringAttribute)
+
+	applyBits := func(planned, cfg, stateVal types.Int64, st tfsdk.State) types.Int64 {
+		t.Helper()
+		out := planned
+		for _, mod := range bitsAttr.PlanModifiers {
+			resp := &planmodifier.Int64Response{PlanValue: out}
+			mod.PlanModifyInt64(ctx, planmodifier.Int64Request{
+				Path: path.Root("host_keys").AtListIndex(0).AtName("bits"), State: st,
+				ConfigValue: cfg, PlanValue: out, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("bits modifier diagnostics: %v", resp.Diagnostics)
+			}
+			out = resp.PlanValue
+		}
+		return out
+	}
+	applyPath := func(planned, cfg, stateVal types.String, st tfsdk.State) types.String {
+		t.Helper()
+		out := planned
+		for _, mod := range pathAttr.PlanModifiers {
+			resp := &planmodifier.StringResponse{PlanValue: out}
+			mod.PlanModifyString(ctx, planmodifier.StringRequest{
+				Path: path.Root("host_keys").AtListIndex(0).AtName("path"), State: st,
+				ConfigValue: cfg, PlanValue: out, StateValue: stateVal,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("path modifier diagnostics: %v", resp.Diagnostics)
+			}
+			out = resp.PlanValue
+		}
+		return out
+	}
+
+	// RSA element: bits/path set in state, omitted from config.
+	plannedBits := applyBits(types.Int64Unknown(), types.Int64Null(), types.Int64Value(3072), priorState)
+	if plannedBits.IsUnknown() || plannedBits.ValueInt64() != 3072 {
+		t.Errorf("host_keys.bits set->omit planned = %v, want prior state 3072", plannedBits)
+	}
+	plannedPath := applyPath(types.StringUnknown(), types.StringNull(),
+		types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), priorState)
+	if plannedPath.IsUnknown() || plannedPath.ValueString() != `C:\ProgramData\ssh\ssh_host_rsa_key` {
+		t.Errorf("host_keys.path set->omit planned = %v, want prior state path", plannedPath)
+	}
+	// Ed25519 element: state bits project null, so omission plans
+	// known-null (UseStateForUnknown copies the null state value).
+	plannedEDBits := applyBits(types.Int64Unknown(), types.Int64Null(), types.Int64Null(), priorState)
+	if plannedEDBits.IsUnknown() || !plannedEDBits.IsNull() {
+		t.Errorf("host_keys.bits (ed25519) set->omit planned = %v, want known null", plannedEDBits)
+	}
+	// Known config never rewritten.
+	plannedBitsKnown := applyBits(types.Int64Value(2048), types.Int64Value(2048), types.Int64Value(3072), priorState)
+	if plannedBitsKnown.ValueInt64() != 2048 {
+		t.Errorf("host_keys.bits known config planned = %v, want 2048 (config never rewritten)", plannedBitsKnown)
+	}
+	// Create (null prior-state Raw) leaves nested values unknown so
+	// apply can fill the provider-default size / default path.
+	if got := applyBits(types.Int64Unknown(), types.Int64Null(), types.Int64Unknown(), createState); !got.IsUnknown() {
+		t.Errorf("host_keys.bits on create planned = %v, want unknown", got)
+	}
+	if got := applyPath(types.StringUnknown(), types.StringNull(), types.StringUnknown(), createState); !got.IsUnknown() {
+		t.Errorf("host_keys.path on create planned = %v, want unknown", got)
+	}
+
+	// Input consequence: the state-carried (post-omission) plan values
+	// forward as explicit desired values for rsa, while the ed25519
+	// null bits stay unset (the sshServerInputFromPlan drop).
+	m := windowsSSHServerModel{
+		HostKeys: sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("rsa"), Bits: plannedBits, Path: plannedPath, Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+			{Type: types.StringValue("ed25519"), Bits: plannedEDBits, Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		}),
+	}
+	var diags diag.Diagnostics
+	in := sshServerInputFromPlan(ctx, m, &diags)
+	if diags.HasError() {
+		t.Fatalf("input diags: %v", diags)
+	}
+	if len(in.HostKeys) != 2 || in.HostKeys[0].Bits == nil || *in.HostKeys[0].Bits != 3072 ||
+		in.HostKeys[0].Path != `C:\ProgramData\ssh\ssh_host_rsa_key` ||
+		in.HostKeys[1].Type != "ed25519" || in.HostKeys[1].Bits != nil || in.HostKeys[1].Path != "" {
+		t.Errorf("state-carried host_keys must forward (rsa preserved, ed25519 unset), got %+v", in.HostKeys)
+	}
+}
+
 // TestWindowsSSHServerResource_UpdateStrictModesFlipReturnsFreshConfigHash
 // pins the apply side of F12: an update flipping a hash input
 // (strict_modes false -> true) whose planned config_hash is unknown must
@@ -470,6 +1054,559 @@ func TestWindowsSSHServerResource_UpdateStrictModesFlipReturnsFreshConfigHash(t 
 	if m.ID.ValueString() != winclient.SSHServerSingletonID {
 		t.Errorf("id must stay the singleton, got %q", m.ID.ValueString())
 	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — computed-only trio rescue (F29 residual, F12-safe)
+// ---------------------------------------------------------------------------
+
+// sshServerRunModifyPlan drives ModifyPlan with the given plan/state
+// overrides and returns the resulting plan model. The config is the
+// all-null default object (every attribute omitted), matching the
+// set->omit shapes these cases pin.
+func sshServerRunModifyPlan(t *testing.T, planOver, stateOver map[string]tftypes.Value) windowsSSHServerModel {
+	t.Helper()
+	return sshServerRunModifyPlanWithConfig(t, planOver, stateOver, nil)
+}
+
+// sshServerRunModifyPlanWithConfig is sshServerRunModifyPlan with an
+// explicit config override map (for example a declared host_keys
+// element with omitted bits/path on a retype).
+func sshServerRunModifyPlanWithConfig(t *testing.T, planOver, stateOver, configOver map[string]tftypes.Value) windowsSSHServerModel {
+	t.Helper()
+	ctx := context.Background()
+	plan := sshServerPlan(t, planOver)
+	state := sshServerState(t, stateOver)
+	config := tfsdk.Config{Schema: plan.Schema, Raw: sshServerObj(t, configOver)}
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+	r := &windowsSSHServerResource{}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Config: config,
+		Plan:   tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()},
+		State:  state,
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsSSHServerModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	return got
+}
+
+// sshServerTrioUnknownTF returns the framework-proposed unknown trio
+// values (computed-only attributes with null config on update).
+func sshServerTrioUnknownTF() (hash, fingerprints, paths tftypes.Value) {
+	return tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+		tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue),
+		tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, tftypes.UnknownValue)
+}
+
+func sshServerAssertTrioUnknown(t *testing.T, got windowsSSHServerModel) {
+	t.Helper()
+	if !got.ConfigHash.IsUnknown() {
+		t.Errorf("config_hash = %v, want unknown (no rescue)", got.ConfigHash)
+	}
+	if !got.HostKeyFingerprints.IsUnknown() {
+		t.Errorf("host_key_fingerprints = %v, want unknown (no rescue)", got.HostKeyFingerprints)
+	}
+	if !got.AuthorizedKeysPaths.IsUnknown() {
+		t.Errorf("authorized_keys_paths = %v, want unknown (no rescue)", got.AuthorizedKeysPaths)
+	}
+}
+
+func sshServerAssertTrioRescued(t *testing.T, got windowsSSHServerModel, wantHash string, wantFPs []string, wantPaths map[string]string) {
+	t.Helper()
+	ctx := context.Background()
+	if got.ConfigHash.IsUnknown() || got.ConfigHash.IsNull() || got.ConfigHash.ValueString() != wantHash {
+		t.Errorf("config_hash = %v, want rescued state hash %q", got.ConfigHash, wantHash)
+	}
+	var fps []string
+	if d := got.HostKeyFingerprints.ElementsAs(ctx, &fps, false); d.HasError() || !reflect.DeepEqual(fps, wantFPs) {
+		t.Errorf("host_key_fingerprints = %v (%v), want rescued state %v", fps, d, wantFPs)
+	}
+	paths := map[string]string{}
+	if d := got.AuthorizedKeysPaths.ElementsAs(ctx, &paths, false); d.HasError() || !reflect.DeepEqual(paths, wantPaths) {
+		t.Errorf("authorized_keys_paths = %v (%v), want rescued state %v", paths, d, wantPaths)
+	}
+}
+
+// sshServerDecodedHostKeys decodes the host_keys elements of a
+// ModifyPlan result model for assertions (unknown element fields
+// decode via allowUnknown=true).
+func sshServerDecodedHostKeys(t *testing.T, m windowsSSHServerModel) []windowsSSHServerHostKeyModel {
+	t.Helper()
+	if m.HostKeys.IsNull() || m.HostKeys.IsUnknown() {
+		t.Fatalf("host_keys = %v, want a known list", m.HostKeys)
+	}
+	elems := []windowsSSHServerHostKeyModel{}
+	if d := m.HostKeys.ElementsAs(context.Background(), &elems, true); d.HasError() {
+		t.Fatalf("host_keys decode: %v", d)
+	}
+	return elems
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_RescuesTrioWhenNothingChanged
+// pins F29 (a): the subsystems-omission shape — every non-trio planned
+// value already equals prior state (subsystems [{sftp}] known, as
+// UseStateForUnknown rescued it) while the computed-only trio is
+// unknown — ModifyPlan must plan the state trio so the follow-up plan
+// is empty instead of a perpetual trio-only update.
+func TestWindowsSSHServerResource_ModifyPlan_RescuesTrioWhenNothingChanged(t *testing.T) {
+	ctx := context.Background()
+	const wantHash = "934501e7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	wantFPs := []string{"SHA256:abc123 (ED25519)"}
+	wantPaths := map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+	subsTF, err := sshServerSubsystemsListVal(t, []winclient.SSHServerSubsystem{{Name: "sftp", Command: "sftp-server.exe"}}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("subsystems TF: %v", err)
+	}
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlan(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"subsystems":            subsTF,
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"subsystems":            subsTF,
+			"config_hash":           tftypes.NewValue(tftypes.String, wantHash),
+			"host_key_fingerprints": sshServerStringListValTF(t, wantFPs),
+			"authorized_keys_paths": sshServerKeysValue(t, wantPaths),
+		},
+	)
+	sshServerAssertTrioRescued(t, got, wantHash, wantFPs, wantPaths)
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_NoRescueOnStrictModesFlip
+// pins F29 (b) / F12: a real hash-input change (strict_modes flip)
+// must leave the trio unknown so apply can return the fresh
+// config_hash — rescuing the prior hash here is exactly the
+// inconsistent-plan failure F12 forbids.
+func TestWindowsSSHServerResource_ModifyPlan_NoRescueOnStrictModesFlip(t *testing.T) {
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlan(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"strict_modes":          tftypes.NewValue(tftypes.Bool, true),
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"strict_modes":          tftypes.NewValue(tftypes.Bool, false),
+			"config_hash":           tftypes.NewValue(tftypes.String, "priorhash"),
+			"host_key_fingerprints": sshServerStringListValTF(t, []string{"SHA256:abc123 (ED25519)"}),
+			"authorized_keys_paths": sshServerKeysValue(t, map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}),
+		},
+	)
+	sshServerAssertTrioUnknown(t, got)
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_NullPlanOrStateNoop pins
+// F29 (c): create (null state Raw) and destroy (null plan Raw) pass
+// through untouched — on create the trio stays unknown for apply to
+// fill, on destroy the null plan stays null.
+func TestWindowsSSHServerResource_ModifyPlan_NullPlanOrStateNoop(t *testing.T) {
+	ctx := context.Background()
+	s := sshServerTestSchema(ctx)
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+	fullPlan := sshServerPlan(t, map[string]tftypes.Value{
+		"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+		"config_hash":           unkHash,
+		"host_key_fingerprints": unkFPs,
+		"authorized_keys_paths": unkPaths,
+	})
+	fullState := sshServerState(t, map[string]tftypes.Value{
+		"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+		"config_hash":           tftypes.NewValue(tftypes.String, "priorhash"),
+		"host_key_fingerprints": sshServerStringListValTF(t, []string{"SHA256:abc123 (ED25519)"}),
+		"authorized_keys_paths": sshServerKeysValue(t, map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}),
+	})
+	nullPlan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(sshServerObjType(), nil)}
+	nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(sshServerObjType(), nil)}
+	r := &windowsSSHServerResource{}
+
+	// Create: null prior state — trio must stay unknown.
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: fullPlan.Schema, Raw: fullPlan.Raw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: fullPlan.Schema, Raw: fullPlan.Raw.Copy()},
+		State: nullState,
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("create ModifyPlan diagnostics: %v", resp.Diagnostics)
+	}
+	var got windowsSSHServerModel
+	if d := resp.Plan.Get(ctx, &got); d.HasError() {
+		t.Fatalf("create plan Get: %v", d)
+	}
+	sshServerAssertTrioUnknown(t, got)
+
+	// Destroy: null plan — plan must stay untouched (no diagnostics).
+	respDestroy := &resource.ModifyPlanResponse{Plan: nullPlan}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: nullPlan, State: fullState}, respDestroy)
+	if respDestroy.Diagnostics.HasError() {
+		t.Fatalf("destroy ModifyPlan diagnostics: %v", respDestroy.Diagnostics)
+	}
+	if !respDestroy.Plan.Raw.IsNull() {
+		t.Error("destroy ModifyPlan must leave the null plan untouched")
+	}
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_RescuesTrioOnHostKeysRepeat
+// pins F29 (d): repeating the declared host_keys verbatim (bits/path
+// resolved to the state values, fingerprint/public_key known) equals
+// prior state, so the trio rescue is allowed.
+func TestWindowsSSHServerResource_ModifyPlan_RescuesTrioOnHostKeysRepeat(t *testing.T) {
+	ctx := context.Background()
+	const wantHash = "deadbeefcafe"
+	wantFPs := []string{"SHA256:rsa", "SHA256:ed"}
+	wantPaths := map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+	hkTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAArsa")},
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringValue("SHA256:ed"), PublicKey: types.StringValue("ssh-ed25519 AAAAed")},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("host_keys TF: %v", err)
+	}
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlan(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             hkTF,
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             hkTF,
+			"config_hash":           tftypes.NewValue(tftypes.String, wantHash),
+			"host_key_fingerprints": sshServerStringListValTF(t, wantFPs),
+			"authorized_keys_paths": sshServerKeysValue(t, wantPaths),
+		},
+	)
+	sshServerAssertTrioRescued(t, got, wantHash, wantFPs, wantPaths)
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_RescuesDeclaredHostKeysUnknownFingerprints
+// pins F29 Attempt 3 (Blocking 1): a declared host_keys list whose
+// (type, bits, path) elements equal prior state but whose
+// computed-only fingerprint/public_key are unknown in the plan
+// (framework MarkComputedNilsAsUnknown on a subsystems/match_blocks
+// omission) must still rescue — the gate compares only
+// (type, bits, path), and ModifyPlan restores each element's
+// fingerprint/public_key from state alongside the trio. The config
+// omits bits/path at both indexes (same-type omission), so the known
+// planned bits/path (the nested-modifier copies, including the
+// ed25519 known-null bits) must survive untouched.
+func TestWindowsSSHServerResource_ModifyPlan_RescuesDeclaredHostKeysUnknownFingerprints(t *testing.T) {
+	ctx := context.Background()
+	const wantHash = "deadbeefcafe99"
+	wantFPs := []string{"SHA256:rsa", "SHA256:ed"}
+	wantPaths := map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+	stateTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAArsa")},
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringValue("SHA256:ed"), PublicKey: types.StringValue("ssh-ed25519 AAAAed")},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("state host_keys TF: %v", err)
+	}
+	planTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("plan host_keys TF: %v", err)
+	}
+	cfgTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("config host_keys TF: %v", err)
+	}
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlanWithConfig(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             planTF,
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             stateTF,
+			"config_hash":           tftypes.NewValue(tftypes.String, wantHash),
+			"host_key_fingerprints": sshServerStringListValTF(t, wantFPs),
+			"authorized_keys_paths": sshServerKeysValue(t, wantPaths),
+		},
+		map[string]tftypes.Value{
+			"id":        tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys": cfgTF,
+		},
+	)
+	sshServerAssertTrioRescued(t, got, wantHash, wantFPs, wantPaths)
+	keys := sshServerDecodedHostKeys(t, got)
+	if len(keys) != 2 {
+		t.Fatalf("host_keys decoded = %+v, want 2 elements", keys)
+	}
+	if keys[0].Type.ValueString() != "rsa" || keys[0].Bits.ValueInt64() != 3072 ||
+		keys[0].Path.ValueString() != `C:\ProgramData\ssh\ssh_host_rsa_key` ||
+		keys[0].Fingerprint.ValueString() != "SHA256:rsa" ||
+		keys[0].PublicKey.ValueString() != "ssh-rsa AAAArsa" {
+		t.Errorf("rsa element after rescue = %+v, want state bits/path/fingerprint/public_key restored", keys[0])
+	}
+	if keys[1].Type.ValueString() != "ed25519" || !keys[1].Bits.IsNull() || keys[1].Bits.IsUnknown() ||
+		keys[1].Path.ValueString() != `C:\ProgramData\ssh\ssh_host_ed25519_key` ||
+		keys[1].Fingerprint.ValueString() != "SHA256:ed" ||
+		keys[1].PublicKey.ValueString() != "ssh-ed25519 AAAAed" {
+		t.Errorf("ed25519 element after rescue = %+v, want known-null bits and state path/fingerprint/public_key restored", keys[1])
+	}
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_DeclaredHostKeysUnknownBitsNoRescue
+// pins the Blocking 1 boundary: an unknown planned bits value counts
+// as changed even when type/path match and only fingerprint/
+// public_key differ beyond it — no trio rescue and no fingerprint
+// restoration.
+func TestWindowsSSHServerResource_ModifyPlan_DeclaredHostKeysUnknownBitsNoRescue(t *testing.T) {
+	ctx := context.Background()
+	stateTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAArsa")},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("state host_keys TF: %v", err)
+	}
+	planTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Unknown(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("plan host_keys TF: %v", err)
+	}
+	cfgTF, err := sshServerHostKeyModelListVal(t, []windowsSSHServerHostKeyModel{
+		{Type: types.StringValue("rsa"), Bits: types.Int64Unknown(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("config host_keys TF: %v", err)
+	}
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlanWithConfig(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             planTF,
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys":             stateTF,
+			"config_hash":           tftypes.NewValue(tftypes.String, "priorhash"),
+			"host_key_fingerprints": sshServerStringListValTF(t, []string{"SHA256:rsa"}),
+			"authorized_keys_paths": sshServerKeysValue(t, map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}),
+		},
+		map[string]tftypes.Value{
+			"id":        tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"host_keys": cfgTF,
+		},
+	)
+	sshServerAssertTrioUnknown(t, got)
+	keys := sshServerDecodedHostKeys(t, got)
+	if len(keys) != 1 || !keys[0].Bits.IsUnknown() || !keys[0].Fingerprint.IsUnknown() || !keys[0].PublicKey.IsUnknown() {
+		t.Errorf("unknown-bits element after ModifyPlan = %+v, want bits/fingerprint/public_key still unknown (no rescue)", keys)
+	}
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_RescuesTrioOnMatchBlocksOmission
+// pins the match_blocks twin of the subsystems-omission case: the
+// planned match_blocks (rescued to prior state by
+// UseStateForUnknown) equal state while the trio is unknown, so
+// ModifyPlan must rescue the trio.
+func TestWindowsSSHServerResource_ModifyPlan_RescuesTrioOnMatchBlocksOmission(t *testing.T) {
+	ctx := context.Background()
+	const wantHash = "abcdef0123456789"
+	wantFPs := []string{"SHA256:abc123 (ED25519)"}
+	wantPaths := map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}
+	mbTF, err := sshServerMatchBlocksListVal(t, []winclient.SSHServerMatchBlock{
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+	}).ToTerraformValue(ctx)
+	if err != nil {
+		t.Fatalf("match_blocks TF: %v", err)
+	}
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlan(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"match_blocks":          mbTF,
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"match_blocks":          mbTF,
+			"config_hash":           tftypes.NewValue(tftypes.String, wantHash),
+			"host_key_fingerprints": sshServerStringListValTF(t, wantFPs),
+			"authorized_keys_paths": sshServerKeysValue(t, wantPaths),
+		},
+	)
+	sshServerAssertTrioRescued(t, got, wantHash, wantFPs, wantPaths)
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_RetypeResetsCopiedBitsPath
+// pins F29 Attempt 3 (Blocking 2): the nested bits/path
+// UseStateForUnknown modifiers copy prior values by index even when
+// the element type changed, so ModifyPlan must reset the copied
+// bits/path back to unknown when the same-index type differs from
+// state and the config bits/path is omitted — the winclient input
+// then drops them (per-type defaults) and no trio/fingerprint rescue
+// fires. Covers the rsa(3072)->ecdsa retype and a two-element
+// reorder whose indexes both cross types.
+func TestWindowsSSHServerResource_ModifyPlan_RetypeResetsCopiedBitsPath(t *testing.T) {
+	ctx := context.Background()
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+	stateTrio := map[string]tftypes.Value{
+		"config_hash":           tftypes.NewValue(tftypes.String, "priorhash"),
+		"host_key_fingerprints": sshServerStringListValTF(t, []string{"SHA256:rsa", "SHA256:ed"}),
+		"authorized_keys_paths": sshServerKeysValue(t, map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}),
+	}
+	toTF := func(t *testing.T, elems []windowsSSHServerHostKeyModel) tftypes.Value {
+		t.Helper()
+		raw, err := sshServerHostKeyModelListVal(t, elems).ToTerraformValue(ctx)
+		if err != nil {
+			t.Fatalf("host_keys TF: %v", err)
+		}
+		return raw
+	}
+
+	// Retype: rsa bits/path copied by the nested modifiers onto an
+	// ecdsa element whose config omits bits/path.
+	{
+		stateTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAArsa")},
+		})
+		planTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("ecdsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		})
+		cfgTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("ecdsa"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		})
+		stateOver := map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID), "host_keys": stateTF}
+		for k, v := range stateTrio {
+			stateOver[k] = v
+		}
+		got := sshServerRunModifyPlanWithConfig(t,
+			map[string]tftypes.Value{
+				"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+				"host_keys":             planTF,
+				"config_hash":           unkHash,
+				"host_key_fingerprints": unkFPs,
+				"authorized_keys_paths": unkPaths,
+			},
+			stateOver,
+			map[string]tftypes.Value{
+				"id":        tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+				"host_keys": cfgTF,
+			},
+		)
+		sshServerAssertTrioUnknown(t, got)
+		keys := sshServerDecodedHostKeys(t, got)
+		if len(keys) != 1 || keys[0].Type.ValueString() != "ecdsa" ||
+			!keys[0].Bits.IsUnknown() || !keys[0].Path.IsUnknown() ||
+			!keys[0].Fingerprint.IsUnknown() || !keys[0].PublicKey.IsUnknown() {
+			t.Errorf("retyped element after ModifyPlan = %+v, want type ecdsa with bits/path/fingerprint/public_key unknown (copied rsa values reset, no rescue)", keys)
+		}
+		var diags diag.Diagnostics
+		in := sshServerInputFromPlan(ctx, got, &diags)
+		if diags.HasError() {
+			t.Fatalf("retype input diags: %v", diags)
+		}
+		if len(in.HostKeys) != 1 || in.HostKeys[0].Type != "ecdsa" || in.HostKeys[0].Bits != nil || in.HostKeys[0].Path != "" {
+			t.Errorf("retyped element must forward without copied bits/path (per-type defaults), got %+v", in.HostKeys)
+		}
+	}
+
+	// Reorder: both indexes cross types, so both copied bits/path
+	// pairs reset to unknown.
+	{
+		stateTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("rsa"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringValue("SHA256:rsa"), PublicKey: types.StringValue("ssh-rsa AAAArsa")},
+			{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringValue("SHA256:ed"), PublicKey: types.StringValue("ssh-ed25519 AAAAed")},
+		})
+		planTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("ed25519"), Bits: types.Int64Value(3072), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_rsa_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+			{Type: types.StringValue("rsa"), Bits: types.Int64Null(), Path: types.StringValue(`C:\ProgramData\ssh\ssh_host_ed25519_key`), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		})
+		cfgTF := toTF(t, []windowsSSHServerHostKeyModel{
+			{Type: types.StringValue("ed25519"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+			{Type: types.StringValue("rsa"), Bits: types.Int64Null(), Path: types.StringNull(), Fingerprint: types.StringUnknown(), PublicKey: types.StringUnknown()},
+		})
+		stateOver := map[string]tftypes.Value{"id": tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID), "host_keys": stateTF}
+		for k, v := range stateTrio {
+			stateOver[k] = v
+		}
+		got := sshServerRunModifyPlanWithConfig(t,
+			map[string]tftypes.Value{
+				"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+				"host_keys":             planTF,
+				"config_hash":           unkHash,
+				"host_key_fingerprints": unkFPs,
+				"authorized_keys_paths": unkPaths,
+			},
+			stateOver,
+			map[string]tftypes.Value{
+				"id":        tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+				"host_keys": cfgTF,
+			},
+		)
+		sshServerAssertTrioUnknown(t, got)
+		keys := sshServerDecodedHostKeys(t, got)
+		if len(keys) != 2 ||
+			keys[0].Type.ValueString() != "ed25519" || !keys[0].Bits.IsUnknown() || !keys[0].Path.IsUnknown() ||
+			keys[1].Type.ValueString() != "rsa" || !keys[1].Bits.IsUnknown() || !keys[1].Path.IsUnknown() ||
+			!keys[0].Fingerprint.IsUnknown() || !keys[1].Fingerprint.IsUnknown() {
+			t.Errorf("reordered elements after ModifyPlan = %+v, want both bits/path unknown (cross-type copies reset, no rescue)", keys)
+		}
+	}
+}
+
+// TestWindowsSSHServerResource_ModifyPlan_NoRescueOnUnknownField pins
+// F29 (e): an unknown planned non-trio value counts as changed (its
+// resolved value is not yet known to equal state), so the trio must
+// stay unknown.
+func TestWindowsSSHServerResource_ModifyPlan_NoRescueOnUnknownField(t *testing.T) {
+	unkHash, unkFPs, unkPaths := sshServerTrioUnknownTF()
+
+	got := sshServerRunModifyPlan(t,
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"log_level":             tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"config_hash":           unkHash,
+			"host_key_fingerprints": unkFPs,
+			"authorized_keys_paths": unkPaths,
+		},
+		map[string]tftypes.Value{
+			"id":                    tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"log_level":             tftypes.NewValue(tftypes.String, "VERBOSE"),
+			"config_hash":           tftypes.NewValue(tftypes.String, "priorhash"),
+			"host_key_fingerprints": sshServerStringListValTF(t, []string{"SHA256:abc123 (ED25519)"}),
+			"authorized_keys_paths": sshServerKeysValue(t, map[string]string{"alice": `C:\ProgramData\ssh\administrators_authorized_keys`}),
+		},
+	)
+	sshServerAssertTrioUnknown(t, got)
 }
 
 func TestWindowsSSHServerResource_PortValidator(t *testing.T) {

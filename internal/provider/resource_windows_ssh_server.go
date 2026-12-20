@@ -40,6 +40,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -55,6 +59,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsSSHServerResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsSSHServerResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsSSHServerResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsSSHServerResource)(nil)
 )
 
 // NewWindowsSSHServerResource is the constructor registered in provider.go.
@@ -263,8 +268,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"port": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "TCP port sshd listens on (sshd_config Port directive, mirrored in the firewall rule).",
 				MarkdownDescription: "TCP port sshd listens on (`sshd_config` `Port` directive, mirrored in the firewall rule).",
 				Validators: []validator.Int64{
@@ -272,32 +280,47 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"password_authentication": schema.BoolAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Whether password authentication is allowed.",
 				MarkdownDescription: "Whether password authentication is allowed.",
 			},
 			"pubkey_authentication": schema.BoolAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Whether public key authentication is allowed.",
 				MarkdownDescription: "Whether public key authentication is allowed.",
 			},
 			"permit_empty_passwords": schema.BoolAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Whether empty passwords are permitted (strongly discouraged).",
 				MarkdownDescription: "Whether empty passwords are permitted (strongly discouraged).",
 			},
 			"strict_modes": schema.BoolAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "StrictModes directive for user key files (does not cover host keys, which are always strict).",
 				MarkdownDescription: "`StrictModes` directive for user key files (does not cover host keys, which are always strict).",
 			},
 			"service_startup": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "sshd service startup type. One of Automatic, Manual, Disabled.",
 				MarkdownDescription: "sshd service startup type. One of `Automatic`, `Manual`, `Disabled`.",
 				Validators: []validator.String{
@@ -309,8 +332,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"service_state": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Desired sshd service state. One of running, stopped. Converged on Create/Update only: destroy (Delete) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). stopped is verified before the apply returns: the detached stop is launched just before the result envelope and the client waits (bounded, context-aware) until sshd no longer answers, then reports stopped; a stop that does not land fails the apply loudly and persists no state.",
 				MarkdownDescription: "Desired sshd service state. One of `running`, `stopped`. Converged on Create/Update only: destroy (`Delete`) always leaves sshd running and starts it if stopped (singleton teardown restores defaults). `stopped` is verified before the apply returns: the detached stop is launched just before the result envelope and the client waits (bounded, context-aware) until sshd no longer answers, then reports `stopped`; a stop that does not land fails the apply loudly and persists no state.",
 				Validators: []validator.String{
@@ -321,14 +347,20 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"firewall_enabled": schema.BoolAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Whether the inbound firewall rule for the sshd port is managed.",
 				MarkdownDescription: "Whether the inbound firewall rule for the sshd port is managed.",
 			},
 			"authorized_keys": schema.MapAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Map{
+					mapplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "Map of Windows username to newline-separated authorized public keys. Authoritative when set: every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); an empty non-null map ({}) is authoritative removal of all managed keys and projects to an empty map in state; a null (unconfigured) map leaves all key files untouched. Key content must be printable ASCII (tab and newline allowed) and must not contain lines shaped like the provider's BEGIN/END terraform windows_ssh_server managed markers. Keys the host holds outside Terraform-managed BEGIN/END marker blocks are never imported into state and never deleted.",
 				MarkdownDescription: "Map of Windows username to newline-separated authorized public keys. **Authoritative when set:** every username present in the prior state but absent from the plan is removed (Update sends an explicit empty entry); an empty non-null map (`{}`) is authoritative removal of all managed keys and projects to an empty map in state; a null (unconfigured) map leaves all key files untouched. Key content must be printable ASCII (tab and newline allowed) and must not contain lines shaped like the provider's `BEGIN`/`END terraform windows_ssh_server` managed markers. Keys the host holds outside Terraform-managed `BEGIN`/`END` marker blocks are never imported into state and never deleted.",
@@ -358,8 +390,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			// Lists are Optional+Computed with absent=null semantics:
 			// null plan preserves the file, [] strips the directive.
 			"kex_algorithms": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "KexAlgorithms directive, rendered comma-joined on one line. Null plan preserves file presence; [] strips the directive (sshd built-in default resumes). LOCKOUT HAZARD: narrowing below the Go SSH client's supported kex set severs the provider transport — only apply client-compatible lists.",
 				MarkdownDescription: "`KexAlgorithms` directive, rendered comma-joined on one line. Null plan preserves file presence; `[]` strips the directive (sshd built-in default resumes). **LOCKOUT HAZARD:** narrowing below the Go SSH client's supported kex set severs the provider transport — only apply client-compatible lists.",
@@ -372,8 +407,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"ciphers": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "Ciphers directive, comma-joined. Same null/[] semantics and client-compatibility lockout hazard as kex_algorithms.",
 				MarkdownDescription: "`Ciphers` directive, comma-joined. Same null/`[]` semantics and client-compatibility lockout hazard as `kex_algorithms`.",
@@ -386,8 +424,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"macs": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "MACs directive, comma-joined. Same null/[] semantics and client-compatibility lockout hazard as kex_algorithms.",
 				MarkdownDescription: "`MACs` directive, comma-joined. Same null/`[]` semantics and client-compatibility lockout hazard as `kex_algorithms`.",
@@ -400,8 +441,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"host_key_algorithms": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "HostKeyAlgorithms directive, comma-joined. Same null/[] semantics. Pre-flight cross-check: when set non-empty AND host_keys authoritative non-empty, every declared key type must map into this list (rsa -> ssh-rsa|rsa-sha2-256|rsa-sha2-512; ecdsa -> ecdsa-sha2-nistp256|384|521; ed25519 -> ssh-ed25519) else invalid_config before any write.",
 				MarkdownDescription: "`HostKeyAlgorithms` directive, comma-joined. Same null/`[]` semantics. Pre-flight cross-check: when set non-empty AND `host_keys` authoritative non-empty, every declared key type must map into this list (`rsa` -> `ssh-rsa`|`rsa-sha2-256`|`rsa-sha2-512`; `ecdsa` -> `ecdsa-sha2-nistp256`|`384`|`521`; `ed25519` -> `ssh-ed25519`) else `invalid_config` before any write.",
@@ -414,8 +458,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"authentication_methods": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "AuthenticationMethods directive; each element is one space-separated alternative (comma-joined method combo inside an element, e.g. \"publickey,password\"), elements rendered space-joined. Null preserves; [] strips (sshd default semantics resume). LOCKOUT HAZARD: excluding the method the provider connection uses (password vs publickey) permanently severs management until out-of-band repair.",
 				MarkdownDescription: "`AuthenticationMethods` directive; each element is one space-separated alternative (comma-joined method combo inside an element, e.g. `\"publickey,password\"`), elements rendered space-joined. Null preserves; `[]` strips (sshd default semantics resume). **LOCKOUT HAZARD:** excluding the method the provider connection uses (password vs publickey) permanently severs management until out-of-band repair.",
@@ -427,8 +474,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"listen_addresses": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "ListenAddress directives, one line per element in order (multi-value, first-wins rule does NOT apply). Null preserves; [] strips all (wildcard default resumes). LOCKOUT HAZARD: pinning to loopback or a different interface severs the provider transport; the firewall rule still follows `port` only.",
 				MarkdownDescription: "`ListenAddress` directives, one line per element in order (multi-value, first-wins rule does NOT apply). Null preserves; `[]` strips all (wildcard default resumes). **LOCKOUT HAZARD:** pinning to loopback or a different interface severs the provider transport; the firewall rule still follows `port` only.",
@@ -440,8 +490,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"address_family": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "AddressFamily directive. Effective default \"any\" when absent; removal = set \"any\" (hash-equal, no rewrite). Read normalized to lowercase.",
 				MarkdownDescription: "`AddressFamily` directive. Effective default `\"any\"` when absent; removal = set `\"any\"` (hash-equal, no rewrite). Read normalized to lowercase.",
 				Validators: []validator.String{
@@ -453,8 +506,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"protocol": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Protocol directive. Only \"2\" is supported by Win32-OpenSSH. Effective default \"2\" when absent; removal = set \"2\". If the target sshd build rejects the (deprecated) keyword, sshd -t fails the apply cleanly (invalid_config, live file untouched).",
 				MarkdownDescription: "`Protocol` directive. Only `\"2\"` is supported by Win32-OpenSSH. Effective default `\"2\"` when absent; removal = set `\"2\"`. If the target sshd build rejects the (deprecated) keyword, `sshd -t` fails the apply cleanly (`invalid_config`, live file untouched).",
 				Validators: []validator.String{
@@ -462,8 +518,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"log_level": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "LogLevel directive. Effective default INFO when absent; removal = set INFO. Read normalized uppercase.",
 				MarkdownDescription: "`LogLevel` directive. Effective default `INFO` when absent; removal = set `INFO`. Read normalized uppercase.",
 				Validators: []validator.String{
@@ -481,8 +540,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"syslog_facility": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "SyslogFacility directive. Effective default AUTH when absent; removal = set AUTH. Read normalized uppercase. (Windows sshd primarily logs to the Event Log; the directive is still rendered/validated for parity.)",
 				MarkdownDescription: "`SyslogFacility` directive. Effective default `AUTH` when absent; removal = set `AUTH`. Read normalized uppercase. (Windows sshd primarily logs to the Event Log; the directive is still rendered/validated for parity.)",
 				Validators: []validator.String{
@@ -502,8 +564,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"max_auth_tries": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "MaxAuthTries directive. Effective default 6 when absent; removal = set 6.",
 				MarkdownDescription: "`MaxAuthTries` directive. Effective default `6` when absent; removal = set `6`.",
 				Validators: []validator.Int64{
@@ -511,8 +576,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"max_sessions": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "sshd MaxSessions directive (concurrent sessions per connection). Effective default 10 when absent; removal = set 10. NOT the provider-level `max_sessions` client-pool setting. Very low values (1-2) interact with the provider's pooled concurrent sessions: apply still works serially but parallelism stalls.",
 				MarkdownDescription: "sshd `MaxSessions` directive (concurrent sessions per connection). Effective default `10` when absent; removal = set `10`. **NOT** the provider-level `max_sessions` client-pool setting. Very low values (`1`-`2`) interact with the provider's pooled concurrent sessions: apply still works serially but parallelism stalls.",
 				Validators: []validator.Int64{
@@ -520,8 +588,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"max_startups": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "MaxStartups directive verbatim (\"<start>:<rate>:<full>\" or a single number). Effective default \"10:30:100\" when absent; removal = set \"10:30:100\". HAZARD: tiny start/full values make sshd randomly drop new connections before auth, which can lock out the provider under load.",
 				MarkdownDescription: "`MaxStartups` directive verbatim (`\"<start>:<rate>:<full>\"` or a single number). Effective default `\"10:30:100\"` when absent; removal = set `\"10:30:100\"`. **HAZARD:** tiny start/full values make sshd randomly drop new connections before auth, which can lock out the provider under load.",
 				Validators: []validator.String{
@@ -529,8 +600,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"login_grace_time": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "LoginGraceTime in SECONDS (rendered as a bare integer). Effective default 120 when absent; removal = set 120. Read converts sshd time formats (bare seconds, s/m/h/d/w suffixes, composites like 2m, 1h30m) to seconds.",
 				MarkdownDescription: "`LoginGraceTime` in SECONDS (rendered as a bare integer). Effective default `120` when absent; removal = set `120`. Read converts sshd time formats (bare seconds, `s`/`m`/`h`/`d`/`w` suffixes, composites like `2m`, `1h30m`) to seconds.",
 				Validators: []validator.Int64{
@@ -538,8 +612,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"client_alive_interval": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "ClientAliveInterval seconds (0 disables client-alive messages, sshd default). Removal = set 0.",
 				MarkdownDescription: "`ClientAliveInterval` seconds (`0` disables client-alive messages, sshd default). Removal = set `0`.",
 				Validators: []validator.Int64{
@@ -547,8 +624,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"client_alive_count_max": schema.Int64Attribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.UseStateForUnknown(),
+				},
 				Description:         "ClientAliveCountMax. Effective default 3 when absent; removal = set 3.",
 				MarkdownDescription: "`ClientAliveCountMax`. Effective default `3` when absent; removal = set `3`.",
 				Validators: []validator.Int64{
@@ -556,8 +636,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"subsystems": schema.ListNestedAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Subsystem directives as a ListNestedAttribute in file/plan order: {name, command}. Null plan preserves all existing Subsystem lines; [] strips ALL Subsystem lines (including a pre-existing default sftp line — documented; re-add explicitly if sftp is needed); non-empty replaces the whole set. Extra_config_lines may not contain Subsystem lines (managed keyword). Read-back preserves file order; duplicate names rejected.",
 				MarkdownDescription: "`Subsystem` directives as a ListNestedAttribute in file/plan order: `{name, command}`. Null plan preserves all existing `Subsystem` lines; `[]` strips **ALL** `Subsystem` lines (including a pre-existing default `sftp` line — documented; re-add explicitly if `sftp` is needed); non-empty replaces the whole set. `extra_config_lines` may not contain `Subsystem` lines (managed keyword). Read-back preserves file order; duplicate names rejected.",
 				NestedObject: schema.NestedAttributeObject{
@@ -583,8 +666,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"extra_config_lines": schema.ListAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				ElementType:         types.StringType,
 				Description:         "Escape hatch: raw sshd_config global lines managed inside a marker block (# BEGIN/END terraform windows_ssh_server extra_config) placed after managed globals, before the first Match. Null plan leaves any existing marker block untouched; [] strips the marker block (state projects [] under empty hint); non-empty authoritative. Read-back surfaces marker-block lines only (never unmarked lines). Lines must not be Match lines, marker-shaped, blank, or start with a managed keyword (use the typed attributes); sshd -t is the final arbiter.",
 				MarkdownDescription: "Escape hatch: raw `sshd_config` global lines managed inside a marker block (`# BEGIN`/`END terraform windows_ssh_server extra_config`) placed after managed globals, before the first `Match`. Null plan leaves any existing marker block untouched; `[]` strips the marker block (state projects `[]` under empty hint); non-empty authoritative. Read-back surfaces marker-block lines only (never unmarked lines). Lines must not be `Match` lines, marker-shaped, blank, or start with a managed keyword (use the typed attributes); `sshd -t` is the final arbiter.",
@@ -595,8 +681,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"match_blocks": schema.ListNestedAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Managed Match blocks as ListNestedAttribute in plan order: {criteria, directives}. Null plan leaves managed+unmanaged tail untouched; [] strips marker-wrapped managed blocks only (unmanaged preserved verbatim); non-empty replaces the whole managed segment (rendered before the unmanaged tail). Resource read-back surfaces MANAGED (marker) blocks only. Identity = criteria after trim + whitespace-collapse, compared case-insensitively.",
 				MarkdownDescription: "Managed `Match` blocks as ListNestedAttribute in plan order: `{criteria, directives}`. Null plan leaves managed+unmanaged tail untouched; `[]` strips marker-wrapped managed blocks only (unmanaged preserved verbatim); non-empty replaces the whole managed segment (rendered before the unmanaged tail). Resource read-back surfaces **MANAGED** (marker) blocks only. Identity = criteria after trim + whitespace-collapse, compared case-insensitively.",
 				NestedObject: schema.NestedAttributeObject{
@@ -625,8 +714,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"host_keys": schema.ListNestedAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.List{
+					listplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no HostKey lines written, ssh-keygen -A if no keys, ACL repair, fingerprints). [] = strip all HostKey directive lines (files untouched; missing-default-key safeguard on the same apply guarantees sshd -t still passes; state projects [] under empty hint). Non-empty = exactly these HostKey directives in list order, each key ensured at its path. Read-back projects only keys backed by HostKey directives in sshd_config: when no HostKey lines exist, discovered default ssh_host_{rsa,ecdsa,ed25519}_key files are NOT adopted into resource state (they remain visible on the data source), so a null host_keys stays null instead of turning authoritative on the next update. Changing `path` generates/preserves the key at the new path and leaves the old file untouched. Duplicate resolved paths (including an explicit path equal to another entry's implicit default path) are rejected.",
 				MarkdownDescription: "Host keys as ListNestedAttribute, authoritative when set. Null = legacy behavior (no `HostKey` lines written, `ssh-keygen -A` if no keys, ACL repair, fingerprints). `[]` = strip all `HostKey` directive lines (files untouched; missing-default-key safeguard on the same apply guarantees `sshd -t` still passes; state projects `[]` under empty hint). Non-empty = exactly these `HostKey` directives in list order, each key ensured at its path. Read-back projects only keys backed by `HostKey` directives in `sshd_config`: when no `HostKey` lines exist, discovered default `ssh_host_{rsa,ecdsa,ed25519}_key` files are **NOT** adopted into resource state (they remain visible on the data source), so a null `host_keys` stays null instead of turning authoritative on the next update. Changing `path` generates/preserves the key at the new path and leaves the old file untouched. Duplicate resolved paths (including an explicit path equal to another entry's implicit default path) are rejected.",
 				NestedObject: schema.NestedAttributeObject{
@@ -644,8 +736,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 							},
 						},
 						"bits": schema.Int64Attribute{
-							Optional:            true,
-							Computed:            true,
+							Optional: true,
+							Computed: true,
+							PlanModifiers: []planmodifier.Int64{
+								int64planmodifier.UseStateForUnknown(),
+							},
 							Description:         "Key size. Null/unknown preserves an existing key's size (computed-filled from ssh-keygen -l) or generates with the provider default (rsa 3072, ecdsa 256). An explicit value differing from the on-disk key regenerates that key. MUST be unset for ed25519 (rejected at config validation and winclient pre-flight); resource state always projects ed25519 bits as null even though ssh-keygen -l reports 256 (the data source reports the observed value). Schema keeps the generic 1..16384 range; the per-type matrix (rsa 2048..16384, ecdsa 256|384|521, ed25519 null) is enforced winclient-side.",
 							MarkdownDescription: "Key size. Null/unknown preserves an existing key's size (computed-filled from `ssh-keygen -l`) or generates with the provider default (`rsa` 3072, `ecdsa` 256). An explicit value differing from the on-disk key regenerates that key. **MUST be unset for `ed25519`** (rejected at config validation and winclient pre-flight); resource state always projects ed25519 bits as null even though `ssh-keygen -l` reports `256` (the data source reports the observed value). Schema keeps the generic `1`..`16384` range; the per-type matrix (`rsa` `2048`..`16384`, `ecdsa` `256`|`384`|`521`, `ed25519` null) is enforced winclient-side.",
 							Validators: []validator.Int64{
@@ -653,8 +748,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 							},
 						},
 						"path": schema.StringAttribute{
-							Optional:            true,
-							Computed:            true,
+							Optional: true,
+							Computed: true,
+							PlanModifiers: []planmodifier.String{
+								stringplanmodifier.UseStateForUnknown(),
+							},
 							Description:         "Absolute Windows private-key path (public key is path + \".pub\"). Default when unset: %ProgramData%\\ssh\\ssh_host_<type>_key. Parent directory is created if missing (strict ACLs when created). Must not end in .pub; no \"..\" segment; no wildcards.",
 							MarkdownDescription: "Absolute Windows private-key path (public key is `path + \".pub\"`). Default when unset: `%ProgramData%\\ssh\\ssh_host_<type>_key`. Parent directory is created if missing (strict ACLs when created). Must not end in `.pub`; no `\"..\"` segment; no wildcards.",
 							Validators: []validator.String{
@@ -675,8 +773,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 			},
 			"host_key_regenerate_on_change": schema.StringAttribute{
-				Optional:            true,
-				Computed:            true,
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				Description:         "Rotation token (NOT written to sshd_config, NOT host-observed; projected from plan/prior state, null on import). Changing the value vs prior state rotates every managed key (declared host_keys, or the default rsa/ecdsa/ed25519 set when host_keys is null); unchanged value = no rotation, no restart, fingerprint stable. On Create, any non-null token rotates pre-existing keys once. Removing the token from config never rotates. Printable ASCII, length 1..128 when set.",
 				MarkdownDescription: "Rotation token (**NOT** written to `sshd_config`, **NOT** host-observed; projected from plan/prior state, null on import). Changing the value vs prior state rotates every managed key (declared `host_keys`, or the default `rsa`/`ecdsa`/`ed25519` set when `host_keys` is null); unchanged value = no rotation, no restart, fingerprint stable. On Create, any non-null token rotates pre-existing keys once. Removing the token from config never rotates. Printable ASCII, length `1`..`128` when set.",
 				Validators: []validator.String{
@@ -753,6 +854,205 @@ func (v sshServerConfigValidator) ValidateResource(ctx context.Context, req reso
 // ConfigValidators returns the resource-level config validators.
 func (r *windowsSSHServerResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{sshServerConfigValidator{}}
+}
+
+// sshServerHostKeyElems decodes a known host_keys list into element
+// models. Null/unknown lists report known=false (their elements cannot
+// be compared index-wise). Unknown element fields (for example the
+// computed-only fingerprint/public_key marked unknown by the
+// framework on update) decode as unknown values via allowUnknown.
+func sshServerHostKeyElems(ctx context.Context, v types.List, diags *diag.Diagnostics) ([]windowsSSHServerHostKeyModel, bool) {
+	if v.IsNull() || v.IsUnknown() {
+		return nil, false
+	}
+	elems := []windowsSSHServerHostKeyModel{}
+	diags.Append(v.ElementsAs(ctx, &elems, true)...)
+	if diags.HasError() {
+		return nil, false
+	}
+	return elems, true
+}
+
+// sshServerHostKeysUnchanged reports whether the planned host_keys
+// list is unchanged from prior state for the ModifyPlan trio rescue
+// (F29): elements are compared at every index on (type, bits, path)
+// only. The computed-only fingerprint/public_key fields are excluded
+// on purpose — the framework marks them unknown on update whenever
+// another list omission trips MarkComputedNilsAsUnknown, so an
+// equality check including them would never hold for a declared
+// host_keys element and the rescue would never fire. Unknown planned
+// bits/path (or type) count as changed via Equal, so a genuinely
+// undecided value still blocks the rescue. A null list only matches a
+// null list, and an unknown list never matches.
+func sshServerHostKeysUnchanged(planElems, stateElems []windowsSSHServerHostKeyModel, plan, state types.List) bool {
+	if plan.IsUnknown() || state.IsUnknown() {
+		return false
+	}
+	if plan.IsNull() || state.IsNull() {
+		return plan.IsNull() && state.IsNull()
+	}
+	if len(planElems) != len(stateElems) {
+		return false
+	}
+	for i := range planElems {
+		if !planElems[i].Type.Equal(stateElems[i].Type) ||
+			!planElems[i].Bits.Equal(stateElems[i].Bits) ||
+			!planElems[i].Path.Equal(stateElems[i].Path) {
+			return false
+		}
+	}
+	return true
+}
+
+// ModifyPlan rescues the computed-only trio (host_key_fingerprints,
+// config_hash, authorized_keys_paths) from prior state when — and only
+// when — every other planned attribute already equals prior state
+// (F29 residual).
+//
+// Mechanism: omitting a previously set nested list (subsystems,
+// match_blocks, host_keys) makes Terraform core propose null for it
+// (its elements carry Required fields), which trips the framework's
+// MarkComputedNilsAsUnknown and marks every computed attribute without
+// a config value unknown. UseStateForUnknown then rescues every
+// Optional+Computed attribute to its prior value, but the trio —
+// deliberately modifier-free per F12 — stays unknown, leaving a
+// perpetual trio-only update plan. Resource-level ModifyPlan runs
+// after all schema attribute modifiers, so it sees the post-rescue
+// plan: if no non-trio, non-timeouts/id field differs from state
+// (unknown planned values count as changed), the next apply is a
+// no-op whose fresh trio must equal the state trio, so planning the
+// state trio is sound and the plan goes empty. On any real change
+// the trio stays unknown (F12-safe: apply may return a fresh
+// config_hash without an inconsistent-plan rejection).
+//
+// Host_keys handling (F29 Attempts 2-3): the rescue gate compares
+// host_keys elements on (type, bits, path) only (see
+// sshServerHostKeysUnchanged) and, when the gate passes, restores each
+// element's fingerprint/public_key from prior state alongside the
+// trio — deliberately here in ModifyPlan, never via plan modifiers on
+// those computed-only fields, so a retyped key cannot inherit a stale
+// fingerprint. The nested bits/path UseStateForUnknown modifiers copy
+// prior values index-wise regardless of the sibling type; when the
+// element type at an index changed versus state and the config
+// bits/path for that index is null or unknown (omitted), ModifyPlan
+// resets the copied planned bits/path back to unknown so
+// sshServerInputFromPlan drops them and the per-type defaults apply.
+// Same-type omission keeps the copied prior values (including the
+// known-null ed25519 bits), and create keeps unknown values.
+func (r *windowsSSHServerResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsSSHServerModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	planKeys, planKeysKnown := sshServerHostKeyElems(ctx, plan.HostKeys, &resp.Diagnostics)
+	stateKeys, stateKeysKnown := sshServerHostKeyElems(ctx, state.HostKeys, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Retype/reorder correction: the nested bits/path
+	// UseStateForUnknown modifiers copy prior values by index even
+	// when the sibling type at that index changed (for example an
+	// rsa element retyped to ecdsa would inherit the rsa bits 3072,
+	// which the winclient rejects for ecdsa — a phantom invalid
+	// apply for a previously valid config). When the planned type at
+	// an index differs from the state type there and the config
+	// bits/path is not a known configured value (null = omitted, or
+	// unknown = undecided), reset the planned bits/path to unknown
+	// so sshServerInputFromPlan drops them and the per-type defaults
+	// (rsa 3072, ecdsa 256, default path) apply instead. Same-type
+	// indexes keep the copied prior values untouched. This runs
+	// before the rescue gate, so a reset index also reads as changed
+	// there and can never trigger the trio/fingerprint rescue.
+	if planKeysKnown && stateKeysKnown && !req.Config.Raw.IsNull() {
+		var cfg windowsSSHServerModel
+		resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if !cfg.HostKeys.IsNull() && !cfg.HostKeys.IsUnknown() {
+			cfgKeys, cfgKeysKnown := sshServerHostKeyElems(ctx, cfg.HostKeys, &resp.Diagnostics)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if cfgKeysKnown {
+				for i := 0; i < len(planKeys) && i < len(stateKeys) && i < len(cfgKeys); i++ {
+					if planKeys[i].Type.IsNull() || planKeys[i].Type.IsUnknown() ||
+						stateKeys[i].Type.IsNull() || stateKeys[i].Type.IsUnknown() {
+						continue
+					}
+					if planKeys[i].Type.Equal(stateKeys[i].Type) {
+						continue // same-type omission: keep the copied prior bits/path
+					}
+					if cfgKeys[i].Bits.IsNull() || cfgKeys[i].Bits.IsUnknown() {
+						planKeys[i].Bits = types.Int64Unknown()
+						resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("host_keys").AtListIndex(i).AtName("bits"), types.Int64Unknown())...)
+					}
+					if cfgKeys[i].Path.IsNull() || cfgKeys[i].Path.IsUnknown() {
+						planKeys[i].Path = types.StringUnknown()
+						resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("host_keys").AtListIndex(i).AtName("path"), types.StringUnknown())...)
+					}
+				}
+				if resp.Diagnostics.HasError() {
+					return
+				}
+			}
+		}
+	}
+	if !plan.Port.Equal(state.Port) ||
+		!plan.PasswordAuth.Equal(state.PasswordAuth) ||
+		!plan.PubkeyAuth.Equal(state.PubkeyAuth) ||
+		!plan.PermitEmptyPasswords.Equal(state.PermitEmptyPasswords) ||
+		!plan.StrictModes.Equal(state.StrictModes) ||
+		!plan.ServiceStartup.Equal(state.ServiceStartup) ||
+		!plan.ServiceState.Equal(state.ServiceState) ||
+		!plan.FirewallEnabled.Equal(state.FirewallEnabled) ||
+		!plan.AuthorizedKeys.Equal(state.AuthorizedKeys) ||
+		!plan.KexAlgorithms.Equal(state.KexAlgorithms) ||
+		!plan.Ciphers.Equal(state.Ciphers) ||
+		!plan.MACs.Equal(state.MACs) ||
+		!plan.HostKeyAlgorithms.Equal(state.HostKeyAlgorithms) ||
+		!plan.AuthenticationMethods.Equal(state.AuthenticationMethods) ||
+		!plan.ListenAddresses.Equal(state.ListenAddresses) ||
+		!plan.AddressFamily.Equal(state.AddressFamily) ||
+		!plan.Protocol.Equal(state.Protocol) ||
+		!plan.LogLevel.Equal(state.LogLevel) ||
+		!plan.SyslogFacility.Equal(state.SyslogFacility) ||
+		!plan.MaxAuthTries.Equal(state.MaxAuthTries) ||
+		!plan.MaxSessions.Equal(state.MaxSessions) ||
+		!plan.MaxStartups.Equal(state.MaxStartups) ||
+		!plan.LoginGraceTime.Equal(state.LoginGraceTime) ||
+		!plan.ClientAliveInterval.Equal(state.ClientAliveInterval) ||
+		!plan.ClientAliveCountMax.Equal(state.ClientAliveCountMax) ||
+		!plan.Subsystems.Equal(state.Subsystems) ||
+		!plan.ExtraConfigLines.Equal(state.ExtraConfigLines) ||
+		!plan.MatchBlocks.Equal(state.MatchBlocks) ||
+		!sshServerHostKeysUnchanged(planKeys, stateKeys, plan.HostKeys, state.HostKeys) ||
+		!plan.HostKeyRegenerateOnChange.Equal(state.HostKeyRegenerateOnChange) {
+		return // a real change (or an unknown planned value): trio stays unknown (F12)
+	}
+	// Restore the nested computed-only fingerprint/public_key from
+	// prior state (the gate above proved type/bits/path unchanged at
+	// every index, so the key material cannot have changed and the
+	// next apply — a no-op — must re-read these exact values).
+	// Without this, a declared host_keys element keeps unknown
+	// fingerprint/public_key in the plan and the update stays
+	// perpetual even though the trio was rescued.
+	if planKeysKnown && stateKeysKnown {
+		for i := range stateKeys {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("host_keys").AtListIndex(i).AtName("fingerprint"), stateKeys[i].Fingerprint)...)
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("host_keys").AtListIndex(i).AtName("public_key"), stateKeys[i].PublicKey)...)
+		}
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("host_key_fingerprints"), state.HostKeyFingerprints)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("config_hash"), state.ConfigHash)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("authorized_keys_paths"), state.AuthorizedKeysPaths)...)
 }
 
 // Configure stores the provider-level SSH client and creates an
