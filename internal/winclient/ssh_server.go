@@ -990,7 +990,7 @@ function Classify-SSHServer([string]$Msg) {
   return (Classify-ByPatterns $Msg @(
     @('Access is denied|UnauthorizedAccess|PermissionDenied|OpenError|requires elevation|icacls.*denied|Set-Acl.*denied', 'permission_denied'),
     @('service was not found|service does not exist|sshd service.*not installed|sshd_config not found|OpenSSH.*not installed|Cannot find.*sshd', 'not_found'),
-    @('Bad configuration|Invalid configuration|Directive.*bad|Missing privilege|sshd -t|validation failed|port.*between|startup.*Automatic|state.*running', 'invalid_config')
+    @('Bad configuration|Invalid configuration|Directive.*bad|Missing privilege|sshd -t.*timed out|sshd -t|validation timed out|validation failed|port.*between|startup.*Automatic|state.*running', 'invalid_config')
   ))
 }
 
@@ -1002,6 +1002,49 @@ function Get-SshdExePath {
   $cand = Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe'
   if (Test-Path $cand) { return $cand }
   return $null
+}
+
+function Invoke-SshdValidate([string]$Exe, [string]$Arguments, [string]$Label, [int]$TimeoutSeconds = 30) {
+  # Bounded sshd -t validation (F36): a hostile candidate can make
+  # sshd.exe block forever at ~0 CPU inside this persistent session,
+  # and a bare native invocation has no kill path — Go-side ctx
+  # expiry only drops the SSH session and orphans the remote pwsh +
+  # sshd children. Run the validation as a child process with a hard
+  # wait bound (Process.WaitForExit with a timeout, which works in
+  # both Windows PowerShell 5.1 and PowerShell 7; Start-Process
+  # -Timeout is 7-only). On expiry kill the process tree (taskkill
+  # /T /F first, then Process.Kill) and throw naming the timeout, so
+  # the caller catch removes the temp candidate and the outer
+  # classifier surfaces invalid_config ('sshd -t' pattern row). The
+  # bound is a parameter (default 30) so script-pin tests can assert
+  # it without sleeping. Stdout/stderr are drained asynchronously
+  # and discarded, matching the former Out-Null behavior without
+  # risking a pipe-fill deadlock. Returns the validation exit code.
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Exe
+  $psi.Arguments = $Arguments
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  $null = $proc.Start()
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  $exited = $proc.WaitForExit($TimeoutSeconds * 1000)
+  if (-not $exited) {
+    $pidValue = $proc.Id
+    try { & taskkill.exe /PID $pidValue /T /F 2>&1 | Out-Null } catch {}
+    try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+    try { $null = $proc.WaitForExit(5000) } catch {}
+    try { $proc.Dispose() } catch {}
+    throw ('sshd -t validation timed out after ' + $TimeoutSeconds + ' seconds (' + $Label + '); validation process killed.')
+  }
+  $code = $proc.ExitCode
+  try { $null = $outTask.Result; $null = $errTask.Result } catch {}
+  try { $proc.Dispose() } catch {}
+  return $code
 }
 
 function Get-KeygenExePath {
@@ -1230,7 +1273,14 @@ function Get-SSHGlobals([string]$CfgPath) {
   $lines = @($raw -split "\r?\n")
   $matchIdx = -1
   for ($i = 0; $i -lt $lines.Count; $i++) {
-    if ($lines[$i] -match '^\s*Match\b') { $matchIdx = $i; break }
+    # F35: the globals/tail boundary is the first Match line OR the
+    # first managed-match BEGIN marker, whichever comes first. The
+    # BEGIN precedes segment 1's Match line, so splitting at Match
+    # alone stranded segment 1's BEGIN in Globals and its Match line
+    # parsed as unmanaged (block 1 dropped from read-back, orphans
+    # accumulated per rewrite). The extra_config BEGIN is NOT a
+    # boundary: it stays in Globals for Get-ExtraMarkerLines.
+    if ($lines[$i] -match '^\s*Match\b' -or $lines[$i] -match '^\s*# BEGIN terraform windows_ssh_server match\s*$') { $matchIdx = $i; break }
   }
   if ($matchIdx -lt 0) { $matchIdx = $lines.Count }
   $globals = @($lines | Select-Object -First $matchIdx)
@@ -1431,13 +1481,23 @@ function Get-FirewallPresent([string]$FwName, [int]$Port) {
 }
 
 function Get-HostKeyFingerprints([string]$SSHDir, [string]$Keygen) {
+  # F37: project the SHA256 token only (parts[1], same parse as
+  # Get-HostKeyInfo) instead of the whole ssh-keygen -l line. The
+  # whole line carries the .pub comment, which is not key material:
+  # comment-only drift churned host_key_fingerprints on both twins
+  # while host_keys[].fingerprint (already a token) stayed stable.
+  # Unparseable lines (fewer than 2 fields) are skipped, matching
+  # the Get-HostKeyInfo parts>=2 guard.
   $out = @()
   if (-not $Keygen) { return $out }
   $pubs = @(Get-ChildItem -Path $SSHDir -Filter 'ssh_host_*_key.pub' -ErrorAction SilentlyContinue)
   foreach ($p in $pubs) {
     try {
       $line = (& $Keygen -l -f $p.FullName 2>$null | Out-String).Trim()
-      if ($line -ne '') { $out += $line }
+      if ($line -ne '') {
+        $parts = @($line -split '\s+' | Where-Object { $_ -ne '' })
+        if ($parts.Count -ge 2) { $out += [string]$parts[1] }
+      }
     } catch {}
   }
   return $out
@@ -1606,11 +1666,19 @@ function Get-KeptGlobalLines([string[]]$GlobalLines) {
   $managed = @('port', 'passwordauthentication', 'pubkeyauthentication', 'permitemptypasswords', 'strictmodes', 'listenaddress', 'addressfamily', 'protocol', 'kexalgorithms', 'ciphers', 'macs', 'hostkeyalgorithms', 'hostkey', 'authenticationmethods', 'loglevel', 'syslogfacility', 'maxauthtries', 'maxsessions', 'maxstartups', 'logingracetime', 'clientaliveinterval', 'clientalivecountmax', 'subsystem')
   $out = @()
   $inExtra = $false
+  $inMatch = $false
   foreach ($ln in $GlobalLines) {
     $t = $ln.Trim()
     if ($t -match '^# BEGIN terraform windows_ssh_server extra_config$') { $inExtra = $true; continue }
     if ($t -match '^# END terraform windows_ssh_server extra_config$') { $inExtra = $false; continue }
     if ($inExtra) { continue }
+    # F35 defense-in-depth: never carry managed Match markers — or any
+    # line inside a managed Match segment — into kept globals, so a
+    # rewrite/Delete can never re-emit stray BEGIN lines. A stray END
+    # with no open segment is likewise stripped.
+    if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $inMatch = $true; continue }
+    if ($t -match '^# END terraform windows_ssh_server match$') { $inMatch = $false; continue }
+    if ($inMatch) { continue }
     $sp = Split-ConfigLine $ln
     if ($sp -and ($managed -contains $sp.Lower)) { continue }
     $out += $ln
@@ -2326,10 +2394,13 @@ const psSSHServerApplyBody = `
       $tmp = Join-Path $SSHDir ('sshd_config.terraform.' + [System.Guid]::NewGuid().ToString('N'))
       try {
         Set-Content -Path $tmp -Value $newContent -Encoding ascii -Force -ErrorAction Stop
-        & $Sshd -t -f $tmp 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        # F36: bounded validation — a hostile candidate must fail
+        # loudly (invalid_config, temp removed by the catch below,
+        # live config untouched) instead of hanging the session.
+        $valCode = Invoke-SshdValidate $Sshd ('-t -f "' + $tmp + '"') 'candidate validation; live config untouched'
+        if ($valCode -ne 0) {
           Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
-          Emit-Err 'invalid_config' ('sshd -t rejected the new sshd_config (exit ' + $LASTEXITCODE + '); live config untouched.') @{}
+          Emit-Err 'invalid_config' ('sshd -t rejected the new sshd_config (exit ' + $valCode + '); live config untouched.') @{}
           return
         }
         Move-Item -Path $tmp -Destination $CfgPath -Force -ErrorAction Stop
@@ -2353,9 +2424,9 @@ const psSSHServerApplyBody = `
       # Set-Content-rewritten key files whose owner flips.
       $cfgAclOut = & icacls.exe $CfgPath /inheritance:r /grant:r 'SYSTEM:(F)' /grant:r 'Administrators:(F)' 2>&1
       if ($LASTEXITCODE -ne 0) { throw ('icacls ACL repair failed for sshd_config (exit ' + $LASTEXITCODE + '): ' + (($cfgAclOut | Out-String).Trim() -replace '\s+', ' ')) }
-      & $Sshd -t 2>&1 | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        Emit-Err 'invalid_config' ('sshd -t rejects the live sshd_config after write (exit ' + $LASTEXITCODE + ').') @{}
+      $valCode = Invoke-SshdValidate $Sshd '-t' 'live recheck after write'
+      if ($valCode -ne 0) {
+        Emit-Err 'invalid_config' ('sshd -t rejects the live sshd_config after write (exit ' + $valCode + ').') @{}
         return
       }
     }
@@ -2400,8 +2471,8 @@ const psSSHServerApplyBody = `
           $null = Invoke-HostKeyRegenerate $Keygen $rg.Path $rg.Type $bitsToUse $hostKeyBackups
         }
         if ($hostKeyBackups.Count -gt 0) {
-          & $Sshd -t 2>&1 | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw ('sshd -t rejects the live sshd_config after host key regeneration (exit ' + $LASTEXITCODE + ')') }
+          $valCode = Invoke-SshdValidate $Sshd '-t' 'live recheck after host key regeneration'
+          if ($valCode -ne 0) { throw ('sshd -t rejects the live sshd_config after host key regeneration (exit ' + $valCode + ')') }
         }
       } catch {
         Restore-HostKeyBackups $hostKeyBackups
@@ -2732,10 +2803,11 @@ const psSSHServerDeleteBody = `
         $tmp = Join-Path $SSHDir ('sshd_config.terraform.' + [System.Guid]::NewGuid().ToString('N'))
         try {
           Set-Content -Path $tmp -Value $newContent -Encoding ascii -Force -ErrorAction Stop
-          & $Sshd -t -f $tmp 2>&1 | Out-Null
-          if ($LASTEXITCODE -ne 0) {
+          # F36: bounded validation (Delete twin of the apply site).
+          $valCode = Invoke-SshdValidate $Sshd ('-t -f "' + $tmp + '"') 'candidate validation of restored config; live config untouched'
+          if ($valCode -ne 0) {
             Remove-Item -Path $tmp -Force -ErrorAction SilentlyContinue
-            Emit-Err 'invalid_config' ('sshd -t rejected the restored sshd_config (exit ' + $LASTEXITCODE + ').') @{}
+            Emit-Err 'invalid_config' ('sshd -t rejected the restored sshd_config (exit ' + $valCode + ').') @{}
             return
           }
           Move-Item -Path $tmp -Destination $CfgPath -Force -ErrorAction Stop

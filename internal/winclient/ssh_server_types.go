@@ -554,8 +554,11 @@ type SSHServerState struct {
 	// authorized public keys.
 	AuthorizedKeys map[string]string
 
-	// HostKeyFingerprints holds the SHA256 fingerprints of the host
-	// public keys, as reported by ssh-keygen.
+	// HostKeyFingerprints holds the SHA256 fingerprint tokens of the
+	// host public keys (e.g. "SHA256:..."), as parsed from
+	// ssh-keygen -l output. Tokens only — never whole -l lines — so
+	// the list changes iff the key material changes (F37); .pub
+	// comment-only drift does not churn it.
 	HostKeyFingerprints []string
 
 	// ConfigHash is the SHA256 of the effective global sshd_config

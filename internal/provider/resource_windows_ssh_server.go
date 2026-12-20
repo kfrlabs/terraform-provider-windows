@@ -368,8 +368,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			"host_key_fingerprints": schema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
-				Description:         "SHA256 fingerprints of the host public keys, as reported by ssh-keygen.",
-				MarkdownDescription: "SHA256 fingerprints of the host public keys, as reported by `ssh-keygen`.",
+				Description:         "SHA256 fingerprint tokens of the host public keys (e.g. \"SHA256:...\"), parsed from ssh-keygen -l output. Changes iff the key material changes; .pub comment-only changes do not affect it.",
+				MarkdownDescription: "SHA256 fingerprint tokens of the host public keys (e.g. `\"SHA256:...\"`), parsed from `ssh-keygen -l` output. Changes iff the key material changes; `.pub` comment-only changes do not affect it.",
 			},
 			"config_hash": schema.StringAttribute{
 				Computed:            true,

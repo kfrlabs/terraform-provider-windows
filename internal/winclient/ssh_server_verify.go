@@ -561,9 +561,9 @@ func isSSHServerHostKeyVerificationError(err error) bool {
 }
 
 // sshServerExpectedFingerprints collects the normalized SHA256
-// fingerprint tokens the envelope proves are on disk (whole
-// ssh-keygen -l lines in host_key_fingerprints plus per-key
-// fingerprints).
+// fingerprint tokens the envelope proves are on disk (bare tokens
+// in host_key_fingerprints since F37, plus per-key fingerprints;
+// legacy whole ssh-keygen -l lines are still token-normalized).
 func sshServerExpectedFingerprints(st *SSHServerState) map[string]bool {
 	out := map[string]bool{}
 	if st == nil {

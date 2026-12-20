@@ -3881,6 +3881,128 @@ func TestWindowsSSHServerResource_CreateUpdateEnhancedForwarding(t *testing.T) {
 	}
 }
 
+// TestWindowsSSHServerResource_CreateUpdateMatchBlocksProjection
+// pins the provider half of F35: with the fake client returning the
+// observed managed blocks, Create with 1 block and Update with 2
+// blocks must project state equal to the plan — never null (1-block
+// inconsistent-result) and never missing element 0 (2-block update
+// dropping the first block). The PS parse half is pinned in
+// winclient (TestSSHServerGlobals_BoundaryAtMatchBeginMarker); these
+// fake-client legs guard the projection with the exact F35 shapes.
+func TestWindowsSSHServerResource_CreateUpdateMatchBlocksProjection(t *testing.T) {
+	ctx := context.Background()
+	blocks1 := []winclient.SSHServerMatchBlock{
+		{Criteria: "User tfacc-match", Directives: map[string]string{"log_level": "VERBOSE", "max_auth_tries": "9"}},
+	}
+	blocks2 := []winclient.SSHServerMatchBlock{
+		blocks1[0],
+		{Criteria: "Group administrators", Directives: map[string]string{"log_level": "VERBOSE"}},
+	}
+	toTF := func(blocks []winclient.SSHServerMatchBlock) tftypes.Value {
+		t.Helper()
+		raw, err := sshServerMatchBlocksListVal(t, blocks).ToTerraformValue(ctx)
+		if err != nil {
+			t.Fatalf("match_blocks TF: %v", err)
+		}
+		return raw
+	}
+	assertBlocks := func(t *testing.T, m windowsSSHServerModel, want []winclient.SSHServerMatchBlock) {
+		t.Helper()
+		if m.MatchBlocks.IsNull() {
+			t.Fatalf("match_blocks must not project null for %d observed block(s) (F35)", len(want))
+		}
+		var got []windowsSSHServerMatchBlockModel
+		if d := m.MatchBlocks.ElementsAs(ctx, &got, false); d.HasError() {
+			t.Fatalf("match_blocks decode: %v", d)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("match_blocks = %d block(s), want %d: %+v", len(got), len(want), got)
+		}
+		for i, w := range want {
+			if got[i].Criteria.ValueString() != w.Criteria {
+				t.Errorf("match_blocks[%d].criteria = %q, want %q (element order must be preserved)", i, got[i].Criteria.ValueString(), w.Criteria)
+			}
+			var dirs map[string]string
+			if d := got[i].Directives.ElementsAs(ctx, &dirs, false); d.HasError() {
+				t.Fatalf("match_blocks[%d].directives decode: %v", i, d)
+			}
+			if !reflect.DeepEqual(dirs, w.Directives) {
+				t.Errorf("match_blocks[%d].directives = %v, want %v", i, dirs, w.Directives)
+			}
+		}
+	}
+
+	// Create with exactly 1 block (the original F35 repro shape).
+	live1 := okSSHServerState()
+	live1.MatchBlocks = blocks1
+	fc := &fakeSSHServerClient{createOut: live1}
+	r := &windowsSSHServerResource{ssh: fc}
+	resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+	r.Create(ctx, resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+		"match_blocks": toTF(blocks1),
+	})}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if len(fc.createIn.MatchBlocks) != 1 {
+		t.Fatalf("Create must forward 1 match block, got %+v", fc.createIn.MatchBlocks)
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	assertBlocks(t, m, blocks1)
+
+	// Update to 2 blocks (the F35 step2 shape: element 0 must survive).
+	live2 := okSSHServerState()
+	live2.MatchBlocks = blocks2
+	fc2 := &fakeSSHServerClient{updateOut: live2}
+	r2 := &windowsSSHServerResource{ssh: fc2}
+	resp2 := &resource.UpdateResponse{State: sshServerState(t, nil)}
+	r2.Update(ctx, resource.UpdateRequest{
+		Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"match_blocks": toTF(blocks2),
+		}),
+		State: sshServerState(t, map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, winclient.SSHServerSingletonID),
+			"match_blocks": toTF(blocks1),
+		}),
+	}, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp2.Diagnostics))
+	}
+	if len(fc2.updateIn.MatchBlocks) != 2 {
+		t.Fatalf("Update must forward 2 match blocks, got %+v", fc2.updateIn.MatchBlocks)
+	}
+	var m2 windowsSSHServerModel
+	resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+	assertBlocks(t, m2, blocks2)
+}
+
+// TestWindowsSSHServerResource_CreateFingerprintsSurfaceTokens pins
+// the provider half of F37: host_key_fingerprints surfaces the bare
+// SHA256 tokens the winclient now returns (never whole ssh-keygen -l
+// lines), so .pub comment-only drift cannot churn the computed list.
+func TestWindowsSSHServerResource_CreateFingerprintsSurfaceTokens(t *testing.T) {
+	ctx := context.Background()
+	live := okSSHServerState()
+	live.HostKeyFingerprints = []string{"SHA256:rsaToken", "SHA256:edToken"}
+	fc := &fakeSSHServerClient{createOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+	r.Create(ctx, resource.CreateRequest{Plan: sshServerPlan(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+	var fps []string
+	if d := m.HostKeyFingerprints.ElementsAs(ctx, &fps, false); d.HasError() {
+		t.Fatalf("host_key_fingerprints decode: %v", d)
+	}
+	if !reflect.DeepEqual(fps, live.HostKeyFingerprints) {
+		t.Errorf("host_key_fingerprints = %v, want bare tokens %v (F37)", fps, live.HostKeyFingerprints)
+	}
+}
+
 // TestWindowsSSHServerResource_ReadEnhancedHintsPreserved pins Read
 // hint semantics: the token is carried from prior state (never the
 // host), a prior known-empty collection stays [] under empty observed,

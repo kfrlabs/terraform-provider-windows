@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -734,6 +735,39 @@ func TestSSHServerBannerRecorder_BannerLine(t *testing.T) {
 	}
 	if tok := sshServerFingerprintToken("no fingerprint here"); tok != "" {
 		t.Errorf("empty token=%q, want \"\"", tok)
+	}
+}
+
+// TestSSHServerFingerprintToken_CommentDriftStable pins the F37
+// token semantics on the Go side: whole ssh-keygen -l lines that
+// differ only in the .pub comment (bits/token/(TYPE) identical)
+// normalize to the same token as the bare token itself, so comment
+// drift neither churns host_key_fingerprints nor changes the F23
+// expected-fingerprint set. Legacy whole-line envelopes stay
+// tolerated (defense in depth) alongside the new token shape.
+func TestSSHServerFingerprintToken_CommentDriftStable(t *testing.T) {
+	const before = "256 SHA256:fHEuXampleToken system@WIN-EXAMPLE (ED25519)"
+	const drifted = "256 SHA256:fHEuXampleToken tfacc-2612200339-03drift (ED25519)"
+	const token = "SHA256:fHEuXampleToken"
+	for _, s := range []string{before, drifted, token} {
+		if tok := sshServerFingerprintToken(s); tok != token {
+			t.Errorf("sshServerFingerprintToken(%q) = %q, want %q", s, tok, token)
+		}
+	}
+	want := map[string]bool{token: true}
+	for name, st := range map[string]*SSHServerState{
+		"token":      {HostKeyFingerprints: []string{token}},
+		"whole-line": {HostKeyFingerprints: []string{drifted}},
+		"per-key":    {HostKeys: []SSHServerHostKey{{Fingerprint: token}}},
+	} {
+		if got := sshServerExpectedFingerprints(st); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: expected fingerprints = %v, want %v", name, got, want)
+		}
+	}
+	// A real key-material change must still produce a different set.
+	changed := sshServerExpectedFingerprints(&SSHServerState{HostKeyFingerprints: []string{"SHA256:OtherToken"}})
+	if reflect.DeepEqual(changed, want) {
+		t.Error("a different SHA256 token must not normalize to the same expected set")
 	}
 }
 

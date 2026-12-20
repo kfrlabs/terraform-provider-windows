@@ -132,7 +132,7 @@ func (d *windowsSSHServerDataSource) Schema(ctx context.Context, _ datasource.Sc
 			"`max_startups`, `login_grace_time`, `client_alive_interval`, `client_alive_count_max`), `subsystems`, " +
 			"managed `extra_config_lines`, **all** effective `match_blocks` (managed and unmanaged — unlike the twin " +
 			"resource, which surfaces managed blocks only), `global_directives`, the raw `effective_config`, discovered " +
-			"`host_keys` and `host_public_keys`, the SHA256 `host_key_fingerprints` (whole `ssh-keygen -l` lines), " +
+			"`host_keys` and `host_public_keys`, the SHA256 `host_key_fingerprints` (fingerprint tokens, changes iff the key material changes), " +
 			"managed `authorized_keys` with `authorized_keys_paths`, the `sshd` service `service_startup` " +
 			"(`Automatic`|`Manual`|`Disabled`) and `service_state` (`running`|`stopped`), whether the inbound firewall " +
 			"rule for the sshd port exists (`firewall_enabled`), and the `config_hash` (SHA256 of the canonical " +
@@ -197,8 +197,8 @@ func (d *windowsSSHServerDataSource) Schema(ctx context.Context, _ datasource.Sc
 			"host_key_fingerprints": datasourceschema.ListAttribute{
 				Computed:            true,
 				ElementType:         types.StringType,
-				Description:         "SHA256 fingerprints of the host public keys, as whole ssh-keygen -l lines for ssh_host_*_key.pub files in the ssh directory (empty list when none). Prefer host_keys[].fingerprint for managed/custom-path keys.",
-				MarkdownDescription: "SHA256 fingerprints of the host public keys, as whole `ssh-keygen -l` lines for `ssh_host_*_key.pub` files in the ssh directory (empty list when none). Prefer `host_keys[].fingerprint` for managed/custom-path keys.",
+				Description:         "SHA256 fingerprint tokens of the host public keys (e.g. \"SHA256:...\"), parsed from ssh-keygen -l output for ssh_host_*_key.pub files in the ssh directory (empty list when none). Changes iff the key material changes; .pub comment-only changes do not affect it. Prefer host_keys[].fingerprint for managed/custom-path keys.",
+				MarkdownDescription: "SHA256 fingerprint tokens of the host public keys (e.g. `\"SHA256:...\"`), parsed from `ssh-keygen -l` output for `ssh_host_*_key.pub` files in the ssh directory (empty list when none). Changes iff the key material changes; `.pub` comment-only changes do not affect it. Prefer `host_keys[].fingerprint` for managed/custom-path keys.",
 			},
 			"config_hash": datasourceschema.StringAttribute{
 				Computed:            true,

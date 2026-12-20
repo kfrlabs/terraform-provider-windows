@@ -1399,7 +1399,7 @@ func TestSSHServerConfigInstall_AclRepairAfterMoveItem(t *testing.T) {
 		var boundaryDesc string
 		var boundaryIdx int
 		if name == "apply" {
-			rel := strings.Index(body[moveIdx:], "& $Sshd -t 2>&1 | Out-Null")
+			rel := strings.Index(body[moveIdx:], "Invoke-SshdValidate $Sshd '-t' 'live recheck after write'")
 			boundaryIdx = moveIdx + rel
 			boundaryDesc = "the post-install sshd -t read-back"
 			dispatchIdx := strings.Index(body, "Invoke-DetachedSshdRestart -Stop:$pendingStop")
@@ -2948,6 +2948,180 @@ func TestSSHServerApply_MatchExtraRenderOrder(t *testing.T) {
 	tail := sshServerSegment(t, psSSHServerHeader, "function Get-UnmanagedTailLines", "function Get-SSHGlobals")
 	if !strings.Contains(tail, "$inSeg = $true") || !strings.Contains(tail, "if (-not $inSeg) { $out += $ln }") {
 		t.Error("Get-UnmanagedTailLines must exclude marker segments and keep every other line verbatim")
+	}
+}
+
+// TestSSHServerGlobals_BoundaryAtMatchBeginMarker pins the F35 fix:
+// the globals/tail boundary in Get-SSHGlobals is the first line that
+// is either a Match line OR a managed-match BEGIN marker (matching
+// BEGIN alone stranded block 1's BEGIN in Globals, so block 1 parsed
+// as unmanaged and dropped out of read-back, orphans accumulating on
+// every rewrite); Get-KeptGlobalLines strips match markers and any
+// in-segment lines; Parse-MatchBlocks resets its pending-managed
+// state at END so back-to-back segments each parse as managed; and
+// Delete strips all well-formed managed segments through the same
+// kept-globals + unmanaged-tail path.
+func TestSSHServerGlobals_BoundaryAtMatchBeginMarker(t *testing.T) {
+	globals := sshServerSegment(t, psSSHServerHeader, "function Get-SSHGlobals", "function Get-EffectiveDirectives")
+	sshServerAssertOrder(t, globals,
+		`if ($lines[$i] -match '^\s*Match\b' -or $lines[$i] -match '^\s*# BEGIN terraform windows_ssh_server match\s*$') { $matchIdx = $i; break }`,
+		"$allBlocks = @(Parse-MatchBlocks @($tail))",
+		"$unmanagedTail = @(Get-UnmanagedTailLines @($tail))",
+		"$extra = @(Get-ExtraMarkerLines @($globals))",
+	)
+	kept := sshServerSegment(t, psSSHServerHeader, "function Get-KeptGlobalLines", "function Build-ManagedGlobalLines")
+	for _, frag := range []string{
+		`if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $inMatch = $true; continue }`,
+		`if ($t -match '^# END terraform windows_ssh_server match$') { $inMatch = $false; continue }`,
+		"if ($inMatch) { continue }",
+	} {
+		if !strings.Contains(kept, frag) {
+			t.Errorf("Get-KeptGlobalLines must strip match markers/in-segment lines (F35), missing %q", frag)
+		}
+	}
+	parse := sshServerSegment(t, psSSHServerHeader, "function Parse-MatchBlocks", "function Get-UnmanagedTailLines")
+	sshServerAssertOrder(t, parse,
+		`if ($t -match '^# BEGIN terraform windows_ssh_server match$') { $pendingManaged = $true; $inSeg = $true; continue }`,
+		`if ($t -match '^# END terraform windows_ssh_server match$') {`,
+		"$pendingManaged = $false",
+		"$inSeg = $false",
+	)
+	// Delete (and apply) rewrite from kept globals + unmanaged tail;
+	// with the BEGIN boundary every well-formed managed segment sits
+	// in the tail and is excluded from traversal, so Delete strips
+	// blocks 1..n alike with no Delete-specific rewrite.
+	for name, body := range map[string]string{"apply": psSSHServerApplyBody, "delete": psSSHServerDeleteBody} {
+		for _, frag := range []string{
+			"$kept = @(Get-KeptGlobalLines @($parsed.Globals))",
+			"$finalTail = @($parsed.UnmanagedTail)",
+		} {
+			if !strings.Contains(body, frag) {
+				t.Errorf("%s body must rewrite via %q (F35)", name, frag)
+			}
+		}
+	}
+}
+
+// TestSSHServerSshdValidate_BoundedAllSites pins the F36 fix: every
+// sshd -t validation (apply candidate, apply live recheck, apply
+// post-regeneration recheck, delete candidate) runs through the
+// bounded Invoke-SshdValidate helper (Process.WaitForExit timeout,
+// default 30s, taskkill /T + Kill on expiry, loud timeout throw),
+// never as a bare native invocation that hangs the persistent
+// session forever. The timeout message must classify invalid_config
+// via the header classifier row (extracted like the F08/F18 pins,
+// case-insensitive like PS -match) with no real-time sleep.
+func TestSSHServerSshdValidate_BoundedAllSites(t *testing.T) {
+	helper := sshServerSegment(t, psSSHServerHeader, "function Invoke-SshdValidate", "function Get-KeygenExePath")
+	for _, frag := range []string{
+		"function Invoke-SshdValidate([string]$Exe, [string]$Arguments, [string]$Label, [int]$TimeoutSeconds = 30) {",
+		"$exited = $proc.WaitForExit($TimeoutSeconds * 1000)",
+		"& taskkill.exe /PID $pidValue /T /F",
+		"$proc.Kill()",
+		"throw ('sshd -t validation timed out after ' + $TimeoutSeconds + ' seconds (' + $Label + '); validation process killed.')",
+	} {
+		if !strings.Contains(helper, frag) {
+			t.Errorf("Invoke-SshdValidate must contain %q (F36)", frag)
+		}
+	}
+	if got := strings.Count(psSSHServerApplyBody, "Invoke-SshdValidate $Sshd"); got != 3 {
+		t.Errorf("apply must bound candidate + live + post-regeneration validations (3 sites), got %d", got)
+	}
+	if got := strings.Count(psSSHServerDeleteBody, "Invoke-SshdValidate $Sshd"); got != 1 {
+		t.Errorf("delete must bound its candidate validation (1 site), got %d", got)
+	}
+	for name, script := range map[string]string{"header": psSSHServerHeader, "apply": psSSHServerApplyBody, "delete": psSSHServerDeleteBody} {
+		if strings.Contains(script, "& $Sshd -t") {
+			t.Errorf("%s script must not contain a bare unbounded sshd -t invocation (F36)", name)
+		}
+	}
+	if !strings.Contains(psSSHServerApplyBody, "'candidate validation; live config untouched'") {
+		t.Error("apply candidate validation must name the untouched live config on timeout (F36)")
+	}
+	if !strings.Contains(psSSHServerDeleteBody, "'candidate validation of restored config; live config untouched'") {
+		t.Error("delete candidate validation must name the untouched live config on timeout (F36)")
+	}
+	// The timeout throw lands before Move-Item, inside the try whose
+	// catch removes the temp candidate.
+	sshServerAssertOrder(t, psSSHServerApplyBody,
+		"Invoke-SshdValidate $Sshd ('-t -f",
+		"Move-Item -Path $tmp -Destination $CfgPath",
+	)
+	// Classifier half: the timeout message matches the invalid_config
+	// row, so the outer catch surfaces a loud invalid_config (never a
+	// silent hang, never an orphaned validation child).
+	var pat string
+	for _, ln := range strings.Split(psSSHServerHeader, "\n") {
+		if !strings.Contains(ln, "'invalid_config'") {
+			continue
+		}
+		start := strings.Index(ln, "'")
+		end := strings.Index(ln, "', 'invalid_config'")
+		if start < 0 || end < 0 || end <= start {
+			t.Fatalf("cannot extract invalid_config pattern from classifier row: %q", ln)
+		}
+		pat = ln[start+1 : end]
+		break
+	}
+	if pat == "" {
+		t.Fatal("invalid_config classifier row not found in psSSHServerHeader")
+	}
+	re := regexp.MustCompile("(?i)" + pat)
+	timeoutMsg := "sshd -t validation timed out after 30 seconds (candidate validation; live config untouched); validation process killed."
+	if !re.MatchString(timeoutMsg) {
+		t.Errorf("timeout message must match the invalid_config classifier pattern %q: %q (F36)", pat, timeoutMsg)
+	}
+}
+
+// TestSSHServerSshdValidateTimeout_MapsInvalidConfig is the Go-side
+// seam twin of the bounded-validation pin: an invalid_config
+// envelope carrying the timeout message surfaces as a loud
+// SSHServerErrorInvalidConfig naming the timeout and the untouched
+// live config, on Create/Update/Delete alike, with no hang and no
+// sleep (the stub answers instantly).
+func TestSSHServerSshdValidateTimeout_MapsInvalidConfig(t *testing.T) {
+	const msg = "sshd -t validation timed out after 30 seconds (candidate validation; live config untouched); validation process killed."
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerErr(t, "invalid_config", msg), "", nil
+	})
+	defer restore()
+	s := sshServerClient(t)
+	ctx := context.Background()
+	ops := map[string]func() error{
+		"create": func() error { _, err := s.Create(ctx, SSHServerInput{}); return err },
+		"update": func() error { _, err := s.Update(ctx, SSHServerInput{}); return err },
+		"delete": func() error { return s.Delete(ctx) },
+	}
+	for name, op := range ops {
+		err := op()
+		if !IsSSHServerError(err, SSHServerErrorInvalidConfig) {
+			t.Errorf("%s: expected invalid_config, got %v", name, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "timed out") || !strings.Contains(err.Error(), "live config untouched") {
+			t.Errorf("%s: error must name the timeout and the untouched live config, got %v", name, err)
+		}
+	}
+}
+
+// TestSSHServerHostKeyFingerprints_TokenProjection pins the F37 fix:
+// Get-HostKeyFingerprints projects the SHA256 token (parts[1], same
+// parse as Get-HostKeyInfo) instead of the whole ssh-keygen -l line,
+// so .pub comment-only drift no longer churns host_key_fingerprints.
+// Unparseable lines are skipped (parts>=2 guard), never appended
+// whole.
+func TestSSHServerHostKeyFingerprints_TokenProjection(t *testing.T) {
+	fps := sshServerSegment(t, psSSHServerHeader, "function Get-HostKeyFingerprints", "function Get-HostKeyInfo")
+	for _, frag := range []string{
+		`$parts = @($line -split '\s+' | Where-Object { $_ -ne '' })`,
+		"if ($parts.Count -ge 2) { $out += [string]$parts[1] }",
+	} {
+		if !strings.Contains(fps, frag) {
+			t.Errorf("Get-HostKeyFingerprints must project the SHA256 token, missing %q (F37)", frag)
+		}
+	}
+	if strings.Contains(fps, "$out += $line") {
+		t.Error("Get-HostKeyFingerprints must not append whole ssh-keygen -l lines (F37)")
 	}
 }
 

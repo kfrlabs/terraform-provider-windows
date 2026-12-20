@@ -290,7 +290,7 @@ func TestSSHServerDS_Configure_Valid(t *testing.T) {
 
 func TestSSHServerDS_Read_HappyPath(t *testing.T) {
 	live := okSSHServerState()
-	live.HostKeyFingerprints = []string{"SHA256:abc123 (ED25519)", "SHA256:def456 (RSA)"}
+	live.HostKeyFingerprints = []string{"SHA256:abc123", "SHA256:def456"}
 	d := &windowsSSHServerDataSource{ssh: &fakeSSHServerClient{readOut: live}}
 	cfg := sshServerDSConfig()
 	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
@@ -338,7 +338,7 @@ func TestSSHServerDS_Read_HappyPath(t *testing.T) {
 	if len(fps) != 2 {
 		t.Fatalf("host_key_fingerprints has %d elements, want 2", len(fps))
 	}
-	for i, want := range []string{"SHA256:abc123 (ED25519)", "SHA256:def456 (RSA)"} {
+	for i, want := range []string{"SHA256:abc123", "SHA256:def456"} {
 		s, ok := fps[i].(types.String)
 		if !ok || s.ValueString() != want {
 			t.Errorf("host_key_fingerprints[%d] = %v, want %q", i, fps[i], want)

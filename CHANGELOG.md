@@ -117,6 +117,24 @@ All notable changes to this project will be documented in this file.
   non-allowlisted ACE and re-reads the ACL, requiring owner SYSTEM
   (`S-1-5-18`) and FullControl ACEs for SYSTEM and Administrators
   (`S-1-5-32-544`) only, throwing before any swap/restart on residue.
+- `windows_ssh_server`: three acceptance-driven fixes. Managed
+  `match_blocks` read-back no longer drops the first block (the
+  globals/tail split now starts at the first managed-match
+  `# BEGIN` marker, and kept globals strip match markers, so
+  rewrites and destroy leave no orphan `Match` segments; files
+  already contaminated by the old bug keep their orphan blocks as
+  unmanaged tail — restore such an `sshd_config` out-of-band once).
+  Every `sshd -t` validation (candidate, live recheck, delete
+  candidate) is now time-bounded (30 s, process killed on expiry):
+  a candidate that makes `sshd -t` hang fails loudly as
+  `invalid_config` naming the timeout with the live config
+  untouched, instead of hanging the apply and orphaning remote
+  processes. `host_key_fingerprints` (both twins) now returns bare
+  SHA256 fingerprint tokens instead of whole `ssh-keygen -l`
+  lines (behavior change: elements lose the bits/comment/`(TYPE)`
+  parts; consumers needing those use
+  `host_keys[].type`/`bits`/`path`/`public_key`, and comment-only
+  `.pub` changes no longer churn the computed list).
 
 ## [0.5.0] - 2026-12-12
 
