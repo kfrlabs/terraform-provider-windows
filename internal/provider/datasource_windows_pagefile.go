@@ -13,11 +13,16 @@ package provider
 
 import (
 	"context"
+	"sort"
+	"strings"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -144,7 +149,7 @@ func (d *windowsPagefileDataSource) Schema(ctx context.Context, _ datasource.Sch
 			},
 			"reboot_required": datasourceschema.BoolAttribute{
 				Computed:            true,
-				Description:         "True when the pending configuration differs from the active runtime pagefile state (pending letter set vs Win32_PageFileUsage, allocated sizes outside the pending range), i.e. a reboot is needed for the pending configuration to take effect. Computed with the same semantics as the twin resource (see its reboot_semantics).",
+				Description:         "True when the pending configuration differs from the active runtime pagefile state (pending letter set vs Win32_PageFileUsage, allocated sizes outside the pending range), i.e. a reboot is needed for the pending configuration to take effect. Computed with the same semantics as the twin resource.",
 				MarkdownDescription: "True when the pending configuration differs from the active runtime pagefile state (pending letter set vs `Win32_PageFileUsage`, allocated sizes outside the pending range), i.e. a reboot is needed for the pending configuration to take effect. Computed with the same semantics as the twin resource.",
 			},
 			"active_volumes": datasourceschema.ListNestedAttribute{
@@ -197,7 +202,13 @@ func (d *windowsPagefileDataSource) Configure(_ context.Context, req datasource.
 }
 
 // Read fetches the current pagefile configuration from the remote
-// Windows host via the twin resource's PagefileClient.Read.
+// Windows host via the twin resource's PagefileClient.Read. The
+// pagefile configuration is a singleton, so there are no lookup keys:
+// the read always targets the one configuration of the configured host
+// and synthesises the Terraform ID from the host MachineGuid. A data
+// source never clears state when the entity is missing — the singleton
+// always exists on a Windows host, so any failure (transport, access,
+// WMI, or an unreadable MachineGuid) surfaces as an error diagnostic.
 func (d *windowsPagefileDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsPagefileDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -210,8 +221,118 @@ func (d *windowsPagefileDataSource) Read(ctx context.Context, req datasource.Rea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	_, cancel := context.WithTimeout(ctx, readTimeout)
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	resp.Diagnostics.AddError("not implemented", "windows_pagefile data source Read is not implemented yet.")
+	if d.client == nil {
+		resp.Diagnostics.AddError("Provider not configured",
+			"windows_pagefile data source Read needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry.")
+		return
+	}
+
+	tflog.Debug(ctx, "windows_pagefile data source Read start")
+
+	live, err := d.client.Read(ctx)
+	if err != nil {
+		addPagefileDiag(&resp.Diagnostics, "Read windows_pagefile data source failed", err)
+		return
+	}
+
+	final, projDiags := pagefileDataSourceStateToModel(live, config.Timeouts)
+	resp.Diagnostics.Append(projDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Debug(ctx, "windows_pagefile data source Read end", map[string]interface{}{
+		"automatic_managed": final.AutomaticManaged.ValueBool(),
+		"id":                final.ID.ValueString(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// pagefileDataSourceStateToModel projects an observed PagefileState
+// (from the twin resource's PagefileClient.Read) onto the data source
+// model, mirroring the resource Read projection without any managed
+// state: only the pending configuration is projected (no_pagefile
+// assertions are never synthesised for absent drives and are always
+// false here), automatic mode projects an empty volumes list with
+// zero totals regardless of any vestigial registry entries, totals
+// are recomputed from the sized pending entries (0/0 system-managed
+// entries contribute 0), and active_volumes / reboot_required pass
+// through from the client state. The Terraform ID is the host
+// MachineGuid; a nil state or an unreadable MachineGuid is an error,
+// never a placeholder ID (windows_timezone data source precedent).
+func pagefileDataSourceStateToModel(state *winclient.PagefileState, timeouts dstimeouts.Value) (windowsPagefileDataSourceModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if state == nil || strings.TrimSpace(state.MachineID) == "" {
+		diags.AddError(
+			"Read windows_pagefile data source failed",
+			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
+		)
+		return windowsPagefileDataSourceModel{}, diags
+	}
+
+	var volumes []winclient.PagefileVolume
+	var totalInitial, totalMaximum int64
+	if !state.AutomaticManaged {
+		pending := append([]winclient.PagefileVolume(nil), state.Volumes...)
+		sort.SliceStable(pending, func(i, j int) bool {
+			return pagefileCanonicalLetter(pending[i].DriveLetter) < pagefileCanonicalLetter(pending[j].DriveLetter)
+		})
+		for i := range pending {
+			pending[i].NoPagefile = false
+		}
+		volumes = pending
+		totalInitial, totalMaximum = winclient.ComputePagefileTotals(pending)
+	}
+
+	volumesList, d := pagefileDataSourceVolumesToListValue(volumes)
+	diags.Append(d...)
+	activeList, d := pagefileActiveVolumesToListValue(state.ActiveVolumes)
+	diags.Append(d...)
+	if diags.HasError() {
+		return windowsPagefileDataSourceModel{}, diags
+	}
+
+	return windowsPagefileDataSourceModel{
+		ID:                 types.StringValue(strings.TrimSpace(state.MachineID)),
+		AutomaticManaged:   types.BoolValue(state.AutomaticManaged),
+		Volumes:            volumesList,
+		TotalInitialSizeMB: types.Int64Value(totalInitial),
+		TotalMaximumSizeMB: types.Int64Value(totalMaximum),
+		RebootRequired:     types.BoolValue(state.RebootRequired),
+		ActiveVolumes:      activeList,
+		Timeouts:           timeouts,
+	}, diags
+}
+
+// pagefileDataSourceVolumesToListValue projects pending volumes onto a
+// Terraform list value (empty list, never null). Unlike the resource
+// projection, no_pagefile is always false here: listed volumes are
+// exactly the drives present in the pending registry value, so no
+// null-size no_pagefile elements are ever synthesised.
+func pagefileDataSourceVolumesToListValue(volumes []winclient.PagefileVolume) (types.List, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	elemType := pagefileVolumeElementObjectType()
+	if len(volumes) == 0 {
+		lv, d := types.ListValue(elemType, []attr.Value{})
+		diags.Append(d...)
+		return lv, diags
+	}
+	vals := make([]attr.Value, 0, len(volumes))
+	for _, v := range volumes {
+		obj, d := types.ObjectValue(pagefileVolumeElementAttrTypes(), map[string]attr.Value{
+			"drive_letter":    types.StringValue(pagefileCanonicalLetter(v.DriveLetter)),
+			"initial_size_mb": types.Int64Value(v.InitialSizeMB),
+			"maximum_size_mb": types.Int64Value(v.MaximumSizeMB),
+			"no_pagefile":     types.BoolValue(false),
+		})
+		diags.Append(d...)
+		vals = append(vals, obj)
+	}
+	lv, d := types.ListValue(elemType, vals)
+	diags.Append(d...)
+	return lv, diags
 }
