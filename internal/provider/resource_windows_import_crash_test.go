@@ -116,6 +116,7 @@ func TestAdversarialImportStateUnconfiguredClientErrors(t *testing.T) {
 		"windows_power_plan":         `current`,
 		"windows_scheduled_task":     `\Microsoft\Windows\Test`,
 		"windows_smb_share":          `testshare`,
+		"windows_pagefile":           `current`,
 		"windows_timezone":           `current`,
 		"windows_volume":             `C:`,
 	}

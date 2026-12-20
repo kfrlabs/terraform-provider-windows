@@ -1,0 +1,1600 @@
+// Package provider — unit tests for the windows_pagefile resource.
+//
+// These tests exercise the schema, validators, model projection and CRUD
+// handlers without SSH. A fakePagefileClient is injected into
+// windowsPagefileResource.pagefile.
+//
+// Edge cases covered:
+//
+//	Metadata                 — returns "windows_pagefile"
+//	Schema                   — id computed-only, automatic_managed
+//	                           Optional+Computed, volumes Optional+Computed
+//	                           ListNested (drive_letter Required + regex,
+//	                           sizes range-validated, no_pagefile default),
+//	                           totals/reboot computed-only, active_volumes
+//	                           computed-only, restore default, timeouts 10m
+//	Drive-letter validator   — C/c:/C accepted, CC/1:/empty rejected
+//	ConfigValidator matrix   — volumes forbidden in automatic mode,
+//	                           required non-empty in custom mode, missing
+//	                           sizes, no_pagefile+sizes, mixed 0/non-zero,
+//	                           duplicate canonical letters
+//	Create (happy)           — snapshot captured when restore_on_destroy,
+//	                           Set input forwarded, computed mapped,
+//	                           reboot warning emitted iff reboot_required,
+//	                           transient warnings surfaced
+//	Create (automatic)       — volumes projected empty, totals zero
+//	Create (no_pagefile)     — managed no_pagefile row merged into state,
+//	                           totals exclude it; out-of-band entry on such
+//	                           a drive surfaces instead of being hidden
+//	Create (spelling)        — configured drive-letter spelling preserved
+//	Create (errors)          — pre-read failure, Set failure (kind in
+//	                           diagnostic), invalid input never reaches
+//	                           Set, missing MachineGuid
+//	Read                     — drift refresh, machine change updates id
+//	                           (never removed), automatic projection,
+//	                           spelling preserved, errors
+//	Update                   — in-place Set funnel, snapshot untouched,
+//	                           errors, invalid input
+//	Delete                   — default no-op, restore re-applies snapshot
+//	                           (custom and automatic), missing/corrupt/
+//	                           invalid/machine-mismatched snapshot warns
+//	                           and leaves the host untouched, restore
+//	                           read/Set failures error
+//	ImportState              — any ID accepted/ignored, live config
+//	                           adopted, snapshot captured, restore=false,
+//	                           empty ID and unconfigured client error
+//	Configure                — nil ProviderData tolerated, wrong type
+//	                           diagnostic, valid client wired
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
+)
+
+// ---------------------------------------------------------------------------
+// fakePagefileClient
+// ---------------------------------------------------------------------------
+
+type fakePagefileClient struct {
+	readOut  *winclient.PagefileState
+	readErr  error
+	readCall int
+
+	setIn    winclient.PagefileInput
+	setCalls int
+	setOut   *winclient.PagefileState
+	setErr   error
+}
+
+func (f *fakePagefileClient) Read(_ context.Context) (*winclient.PagefileState, error) {
+	f.readCall++
+	return f.readOut, f.readErr
+}
+
+func (f *fakePagefileClient) Set(_ context.Context, in winclient.PagefileInput) (*winclient.PagefileState, error) {
+	f.setIn = in
+	f.setCalls++
+	return f.setOut, f.setErr
+}
+
+const pfTestMachineID = "11111111-2222-3333-4444-555555555555"
+
+func okPagefileState() *winclient.PagefileState {
+	return &winclient.PagefileState{
+		MachineID:          pfTestMachineID,
+		AutomaticManaged:   false,
+		Volumes:            []winclient.PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
+		ActiveVolumes:      []winclient.PagefileActiveVolume{{DriveLetter: "C:", AllocatedSizeMB: 1024, CurrentUsageMB: 10, PeakUsageMB: 20}},
+		TotalInitialSizeMB: 1024,
+		TotalMaximumSizeMB: 2048,
+		RebootRequired:     false,
+	}
+}
+
+func okPagefileAutomaticState() *winclient.PagefileState {
+	return &winclient.PagefileState{
+		MachineID:        pfTestMachineID,
+		AutomaticManaged: true,
+		Volumes:          []winclient.PagefileVolume{},
+		ActiveVolumes:    []winclient.PagefileActiveVolume{{DriveLetter: "C:", AllocatedSizeMB: 4096, CurrentUsageMB: 10, PeakUsageMB: 20}},
+		RebootRequired:   false,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// tftypes helpers for the windows_pagefile schema
+// ---------------------------------------------------------------------------
+
+type pfVolSpec struct {
+	drive   string
+	initial *int64
+	maximum *int64
+	noPage  bool
+}
+
+func pfI64p(v int64) *int64 { return &v }
+
+func pfVolumeElemObjType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"drive_letter":    tftypes.String,
+		"initial_size_mb": tftypes.Number,
+		"maximum_size_mb": tftypes.Number,
+		"no_pagefile":     tftypes.Bool,
+	}}
+}
+
+func pfVolumesListType() tftypes.List {
+	return tftypes.List{ElementType: pfVolumeElemObjType()}
+}
+
+func pfVolumesValue(vols []pfVolSpec) tftypes.Value {
+	vals := make([]tftypes.Value, 0, len(vols))
+	for _, v := range vols {
+		initial := tftypes.NewValue(tftypes.Number, nil)
+		if v.initial != nil {
+			initial = tftypes.NewValue(tftypes.Number, *v.initial)
+		}
+		maximum := tftypes.NewValue(tftypes.Number, nil)
+		if v.maximum != nil {
+			maximum = tftypes.NewValue(tftypes.Number, *v.maximum)
+		}
+		vals = append(vals, tftypes.NewValue(pfVolumeElemObjType(), map[string]tftypes.Value{
+			"drive_letter":    tftypes.NewValue(tftypes.String, v.drive),
+			"initial_size_mb": initial,
+			"maximum_size_mb": maximum,
+			"no_pagefile":     tftypes.NewValue(tftypes.Bool, v.noPage),
+		}))
+	}
+	return tftypes.NewValue(pfVolumesListType(), vals)
+}
+
+func pfNullVolumesValue() tftypes.Value {
+	return tftypes.NewValue(pfVolumesListType(), nil)
+}
+
+func pfUnknownVolumesValue() tftypes.Value {
+	return tftypes.NewValue(pfVolumesListType(), tftypes.UnknownValue)
+}
+
+func pfActiveElemObjType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"drive_letter":      tftypes.String,
+		"allocated_size_mb": tftypes.Number,
+		"current_usage_mb":  tftypes.Number,
+		"peak_usage_mb":     tftypes.Number,
+	}}
+}
+
+func pfActiveListType() tftypes.List {
+	return tftypes.List{ElementType: pfActiveElemObjType()}
+}
+
+func pfEmptyActiveValue() tftypes.Value {
+	return tftypes.NewValue(pfActiveListType(), []tftypes.Value{})
+}
+
+func pfObjType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"id":                    tftypes.String,
+		"automatic_managed":     tftypes.Bool,
+		"volumes":               pfVolumesListType(),
+		"total_initial_size_mb": tftypes.Number,
+		"total_maximum_size_mb": tftypes.Number,
+		"reboot_required":       tftypes.Bool,
+		"active_volumes":        pfActiveListType(),
+		"restore_on_destroy":    tftypes.Bool,
+		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+			"create": tftypes.String,
+			"read":   tftypes.String,
+			"update": tftypes.String,
+			"delete": tftypes.String,
+		}},
+	}}
+}
+
+func pfNullTimeoutsValue() tftypes.Value {
+	return tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"create": tftypes.String,
+		"read":   tftypes.String,
+		"update": tftypes.String,
+		"delete": tftypes.String,
+	}}, nil)
+}
+
+func pfObjBase() map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"id":                tftypes.NewValue(tftypes.String, nil),
+		"automatic_managed": tftypes.NewValue(tftypes.Bool, false),
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048)},
+		}),
+		"total_initial_size_mb": tftypes.NewValue(tftypes.Number, nil),
+		"total_maximum_size_mb": tftypes.NewValue(tftypes.Number, nil),
+		"reboot_required":       tftypes.NewValue(tftypes.Bool, nil),
+		"active_volumes":        tftypes.NewValue(pfActiveListType(), nil),
+		"restore_on_destroy":    tftypes.NewValue(tftypes.Bool, false),
+		"timeouts":              pfNullTimeoutsValue(),
+	}
+}
+
+func pfObj(overrides map[string]tftypes.Value) tftypes.Value {
+	base := pfObjBase()
+	for k, v := range overrides {
+		base[k] = v
+	}
+	return tftypes.NewValue(pfObjType(), base)
+}
+
+func pfState(t *testing.T, overrides map[string]tftypes.Value) tfsdk.State {
+	t.Helper()
+	s := windowsPagefileSchemaDefinition(context.Background())
+	return tfsdk.State{Raw: pfObj(overrides), Schema: s}
+}
+
+func pfPlan(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Plan {
+	t.Helper()
+	s := windowsPagefileSchemaDefinition(context.Background())
+	return tfsdk.Plan{Raw: pfObj(overrides), Schema: s}
+}
+
+func pfConfig(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Config {
+	t.Helper()
+	s := windowsPagefileSchemaDefinition(context.Background())
+	return tfsdk.Config{Raw: pfObj(overrides), Schema: s}
+}
+
+func pfModelVolumes(t *testing.T, m windowsPagefileModel) []windowsPagefileVolumeModel {
+	t.Helper()
+	if m.Volumes.IsNull() || m.Volumes.IsUnknown() {
+		t.Fatalf("volumes must be a known list, got null=%v unknown=%v", m.Volumes.IsNull(), m.Volumes.IsUnknown())
+	}
+	var elems []windowsPagefileVolumeModel
+	if diags := m.Volumes.ElementsAs(context.Background(), &elems, false); diags.HasError() {
+		t.Fatalf("volumes ElementsAs: %v", diags)
+	}
+	return elems
+}
+
+func pfMarshalSnapshot(t *testing.T, st *winclient.PagefileState) []byte {
+	t.Helper()
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	return raw
+}
+
+func pfDiagText(d diag.Diagnostics) string {
+	var sb strings.Builder
+	for _, x := range d {
+		sb.WriteString(x.Summary())
+		sb.WriteString(": ")
+		sb.WriteString(x.Detail())
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+// ---------------------------------------------------------------------------
+// Metadata / Schema / Configure
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_Metadata(t *testing.T) {
+	r := &windowsPagefileResource{}
+	resp := &resource.MetadataResponse{}
+	r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "windows"}, resp)
+	if resp.TypeName != "windows_pagefile" {
+		t.Errorf("TypeName = %q, want windows_pagefile", resp.TypeName)
+	}
+}
+
+func TestWindowsPagefileResource_Schema(t *testing.T) {
+	s := windowsPagefileSchemaDefinition(context.Background())
+	for _, name := range []string{
+		"id", "automatic_managed", "volumes", "total_initial_size_mb",
+		"total_maximum_size_mb", "reboot_required", "active_volumes",
+		"restore_on_destroy", "timeouts",
+	} {
+		if _, ok := s.Attributes[name]; !ok {
+			t.Errorf("schema missing attribute %q", name)
+		}
+	}
+
+	idAttr, ok := s.Attributes["id"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", s.Attributes["id"])
+	}
+	if !idAttr.Computed || idAttr.Optional || idAttr.Required {
+		t.Error("id must be computed only")
+	}
+
+	autoAttr, ok := s.Attributes["automatic_managed"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("expected schema.BoolAttribute, got %T", s.Attributes["automatic_managed"])
+	}
+	if !autoAttr.Optional || !autoAttr.Computed {
+		t.Error("automatic_managed must be Optional+Computed")
+	}
+
+	volAttr, ok := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("expected schema.ListNestedAttribute, got %T", s.Attributes["volumes"])
+	}
+	if !volAttr.Optional || !volAttr.Computed {
+		t.Error("volumes must be Optional+Computed")
+	}
+	driveAttr, ok := volAttr.NestedObject.Attributes["drive_letter"].(schema.StringAttribute)
+	if !ok || !driveAttr.Required || len(driveAttr.Validators) == 0 {
+		t.Errorf("volumes[].drive_letter must be Required with validators, got %T required=%v validators=%d",
+			volAttr.NestedObject.Attributes["drive_letter"], driveAttr.Required, len(driveAttr.Validators))
+	}
+	for _, n := range []string{"initial_size_mb", "maximum_size_mb"} {
+		ia, ok := volAttr.NestedObject.Attributes[n].(schema.Int64Attribute)
+		if !ok || !ia.Optional || len(ia.Validators) == 0 {
+			t.Errorf("volumes[].%s must be Optional with validators", n)
+		}
+	}
+	npAttr, ok := volAttr.NestedObject.Attributes["no_pagefile"].(schema.BoolAttribute)
+	if !ok || !npAttr.Optional || !npAttr.Computed {
+		t.Error("volumes[].no_pagefile must be Optional+Computed")
+	}
+
+	for _, n := range []string{"total_initial_size_mb", "total_maximum_size_mb", "reboot_required"} {
+		if !isComputedOnlyAttr(s.Attributes[n]) {
+			t.Errorf("%s must be computed-only, got %T", n, s.Attributes[n])
+		}
+	}
+	actAttr, ok := s.Attributes["active_volumes"].(schema.ListNestedAttribute)
+	if !ok || !actAttr.Computed || actAttr.Optional || actAttr.Required {
+		t.Errorf("active_volumes must be computed-only ListNestedAttribute, got %T", s.Attributes["active_volumes"])
+	} else {
+		for _, n := range []string{"drive_letter", "allocated_size_mb", "current_usage_mb", "peak_usage_mb"} {
+			na, present := actAttr.NestedObject.Attributes[n]
+			if !present || !isComputedOnlyAttr(na) {
+				t.Errorf("active_volumes[].%s must be computed-only", n)
+			}
+		}
+	}
+	restoreAttr, ok := s.Attributes["restore_on_destroy"].(schema.BoolAttribute)
+	if !ok || !restoreAttr.Optional || !restoreAttr.Computed {
+		t.Error("restore_on_destroy must be Optional+Computed")
+	}
+	// No attribute is ForceNew: no RequiresReplace plan modifier anywhere.
+	for name, a := range s.Attributes {
+		for _, pm := range planModifiersOf(a) {
+			if strings.Contains(fmt.Sprintf("%T", pm), "RequiresReplace") {
+				t.Errorf("attribute %q must update in place (found RequiresReplace)", name)
+			}
+		}
+	}
+	if pagefileDefaultTimeout != 10*time.Minute {
+		t.Errorf("pagefileDefaultTimeout = %v, want 10m", pagefileDefaultTimeout)
+	}
+}
+
+// planModifiersOf extracts plan modifiers from the attribute kinds the
+// pagefile schema uses.
+func planModifiersOf(a schema.Attribute) []any {
+	var out []any
+	switch at := a.(type) {
+	case schema.StringAttribute:
+		for _, pm := range at.PlanModifiers {
+			out = append(out, pm)
+		}
+	case schema.BoolAttribute:
+		for _, pm := range at.PlanModifiers {
+			out = append(out, pm)
+		}
+	case schema.Int64Attribute:
+		for _, pm := range at.PlanModifiers {
+			out = append(out, pm)
+		}
+	case schema.ListNestedAttribute:
+		for _, pm := range at.PlanModifiers {
+			out = append(out, pm)
+		}
+	}
+	return out
+}
+
+func TestWindowsPagefileResource_ConfigValidatorsPresent(t *testing.T) {
+	r := &windowsPagefileResource{}
+	if got := len(r.ConfigValidators(context.Background())); got != 1 {
+		t.Fatalf("ConfigValidators len = %d, want 1", got)
+	}
+	v := r.ConfigValidators(context.Background())[0]
+	if v.Description(context.Background()) == "" {
+		t.Error("validator description must not be empty")
+	}
+}
+
+func TestWindowsPagefileResource_Configure(t *testing.T) {
+	t.Run("nil provider data is tolerated", func(t *testing.T) {
+		r := &windowsPagefileResource{}
+		resp := &resource.ConfigureResponse{}
+		r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: nil}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("nil ProviderData must not diag, got %v", resp.Diagnostics)
+		}
+		if r.pagefile != nil {
+			t.Error("nil ProviderData must leave the client unset")
+		}
+	})
+	t.Run("wrong provider data type errors", func(t *testing.T) {
+		r := &windowsPagefileResource{}
+		resp := &resource.ConfigureResponse{}
+		r.Configure(context.Background(), resource.ConfigureRequest{ProviderData: 42}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("wrong ProviderData type must error")
+		}
+		if !strings.Contains(pfDiagText(resp.Diagnostics), "Unexpected provider data type") {
+			t.Errorf("diagnostic must name the type problem, got %v", resp.Diagnostics)
+		}
+	})
+}
+
+func TestWindowsPagefileResource_DriveLetterValidator(t *testing.T) {
+	s := windowsPagefileSchemaDefinition(context.Background())
+	volAttr := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	driveAttr := volAttr.NestedObject.Attributes["drive_letter"].(schema.StringAttribute)
+	if len(driveAttr.Validators) == 0 {
+		t.Fatal("drive_letter must carry the regex validator")
+	}
+	for _, tc := range []struct {
+		val     types.String
+		wantErr bool
+	}{
+		{types.StringValue("C"), false},
+		{types.StringValue("c"), false},
+		{types.StringValue("C:"), false},
+		{types.StringValue("c:"), false},
+		{types.StringValue("Z"), false},
+		{types.StringValue("CC"), true},
+		{types.StringValue("1:"), true},
+		{types.StringValue(""), true},
+		{types.StringValue("C::"), true},
+		{types.StringValue(`C:\pagefile.sys`), true},
+		{types.StringNull(), false},
+		{types.StringUnknown(), false},
+	} {
+		var resp validator.StringResponse
+		for _, v := range driveAttr.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				Path: path.Root("drive_letter"), ConfigValue: tc.val,
+			}, &resp)
+		}
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("drive_letter %v: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
+		}
+	}
+}
+
+func TestWindowsPagefileResource_SizeValidators(t *testing.T) {
+	s := windowsPagefileSchemaDefinition(context.Background())
+	volAttr := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	for _, name := range []string{"initial_size_mb", "maximum_size_mb"} {
+		ia := volAttr.NestedObject.Attributes[name].(schema.Int64Attribute)
+		if len(ia.Validators) == 0 {
+			t.Fatalf("%s must carry the range validator", name)
+		}
+		// Ensure the bounds really are [0, PagefileMaxSizeMB] by probing
+		// the edges (int64validator.Between semantics).
+		for _, tc := range []struct {
+			val     types.Int64
+			wantErr bool
+		}{
+			{types.Int64Value(-1), true},
+			{types.Int64Value(0), false},
+			{types.Int64Value(2), false},
+			{types.Int64Value(winclient.PagefileMaxSizeMB), false},
+			{types.Int64Value(winclient.PagefileMaxSizeMB + 1), true},
+			{types.Int64Null(), false},
+			{types.Int64Unknown(), false},
+		} {
+			var resp validator.Int64Response
+			for _, v := range ia.Validators {
+				v.ValidateInt64(context.Background(), validator.Int64Request{
+					Path: path.Root(name), ConfigValue: tc.val,
+				}, &resp)
+			}
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Errorf("%s %v: wantErr=%v, got %v", name, tc.val, tc.wantErr, resp.Diagnostics)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ConfigValidator matrix
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileConfigValidator_Matrix(t *testing.T) {
+	v := windowsPagefileConfigValidator{}
+	sized := pfVolSpec{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048)}
+	for _, tc := range []struct {
+		name     string
+		over     map[string]tftypes.Value
+		wantErr  bool
+		wantPath string
+	}{
+		{
+			name: "automatic with null volumes is valid",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, true),
+				"volumes":           pfNullVolumesValue(),
+			},
+		},
+		{
+			name: "automatic with empty volumes is valid",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, true),
+				"volumes":           pfVolumesValue(nil),
+			},
+		},
+		{
+			name: "automatic with volumes is forbidden",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, true),
+				"volumes":           pfVolumesValue([]pfVolSpec{sized}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "custom with null volumes is missing",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, false),
+				"volumes":           pfNullVolumesValue(),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "null automatic defaults to custom and requires volumes",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, nil),
+				"volumes":           pfNullVolumesValue(),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "custom with empty volumes is missing",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, false),
+				"volumes":           pfVolumesValue(nil),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "custom sized is valid",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, false),
+				"volumes":           pfVolumesValue([]pfVolSpec{sized}),
+			},
+		},
+		{
+			name: "custom 0/0 system-managed is valid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(0), maximum: pfI64p(0)}}),
+			},
+		},
+		{
+			name: "custom no_pagefile only is valid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "D:", noPage: true}}),
+			},
+		},
+		{
+			name: "sized volume without sizes is missing sizes",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:"}}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "no_pagefile with sizes is invalid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048), noPage: true}}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "mixed 0 and non-zero is invalid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(0), maximum: pfI64p(2048)}}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "maximum below initial is invalid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(2048), maximum: pfI64p(1024)}}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "duplicate canonical letters are invalid",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValue([]pfVolSpec{
+					{drive: "C", initial: pfI64p(1024), maximum: pfI64p(2048)},
+					{drive: "c:", initial: pfI64p(512), maximum: pfI64p(512)},
+				}),
+			},
+			wantErr:  true,
+			wantPath: "volumes",
+		},
+		{
+			name: "unknown automatic defers validation",
+			over: map[string]tftypes.Value{
+				"automatic_managed": tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+				"volumes":           pfNullVolumesValue(),
+			},
+		},
+		{
+			name: "unknown volumes defers validation",
+			over: map[string]tftypes.Value{
+				"volumes": pfUnknownVolumesValue(),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := pfConfig(t, tc.over)
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), resource.ValidateConfigRequest{Config: cfg}, resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Fatalf("wantErr=%v, got %v (%s)", tc.wantErr, resp.Diagnostics.HasError(), pfDiagText(resp.Diagnostics))
+			}
+			if tc.wantErr && tc.wantPath != "" {
+				found := false
+				for _, d := range resp.Diagnostics.Errors() {
+					if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().String() == tc.wantPath {
+						found = true
+					}
+				}
+				if !found {
+					t.Errorf("expected an error on path %q, got %s", tc.wantPath, pfDiagText(resp.Diagnostics))
+				}
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_CreateHappyWithRestoreAndRebootWarning(t *testing.T) {
+	live := okPagefileState()
+	live.RebootRequired = true
+	live.Warnings = []string{"maximum_size_mb exceeds free space (warning only)"}
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.CreateRequest{Plan: pfPlan(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+	}
+	if fc.setIn.AutomaticManaged || len(fc.setIn.Volumes) != 1 ||
+		fc.setIn.Volumes[0].DriveLetter != "C:" || fc.setIn.Volumes[0].InitialSizeMB != 1024 || fc.setIn.Volumes[0].MaximumSizeMB != 2048 {
+		t.Errorf("Set input = %+v", fc.setIn)
+	}
+	raw, diags := resp.Private.GetKey(context.Background(), pagefilePrivateKey)
+	if diags.HasError() || len(raw) == 0 {
+		t.Fatalf("expected snapshot in private state, diags=%v len=%d", diags, len(raw))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %s", pfDiagText(resp.Diagnostics))
+	}
+	if m.ID.ValueString() != pfTestMachineID {
+		t.Errorf("id = %q, want machine %q", m.ID.ValueString(), pfTestMachineID)
+	}
+	if m.AutomaticManaged.ValueBool() {
+		t.Error("automatic_managed must be false")
+	}
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 1 || vols[0].DriveLetter.ValueString() != "C:" ||
+		vols[0].InitialSizeMB.ValueInt64() != 1024 || vols[0].MaximumSizeMB.ValueInt64() != 2048 ||
+		vols[0].NoPagefile.ValueBool() {
+		t.Errorf("volumes = %+v", vols)
+	}
+	if m.TotalInitialSizeMB.ValueInt64() != 1024 || m.TotalMaximumSizeMB.ValueInt64() != 2048 {
+		t.Errorf("totals = %d/%d, want 1024/2048", m.TotalInitialSizeMB.ValueInt64(), m.TotalMaximumSizeMB.ValueInt64())
+	}
+	if !m.RebootRequired.ValueBool() {
+		t.Error("reboot_required must be true")
+	}
+	if !m.RestoreOnDestroy.ValueBool() {
+		t.Error("restore_on_destroy intent must be preserved")
+	}
+	// Reboot warning + transient state warning, never errors.
+	text := pfDiagText(resp.Diagnostics)
+	if resp.Diagnostics.WarningsCount() < 2 || !strings.Contains(text, "require a reboot") {
+		t.Errorf("expected reboot + state warnings, got %q", text)
+	}
+}
+
+func TestWindowsPagefileResource_CreateNoRestoreSkipsSnapshotAndQuietStateHasNoWarning(t *testing.T) {
+	live := okPagefileState() // RebootRequired false, no warnings
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Create(context.Background(), resource.CreateRequest{Plan: pfPlan(t, nil)}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), pagefilePrivateKey); len(raw) != 0 {
+		t.Error("restore disabled: no snapshot expected in private state")
+	}
+	if resp.Diagnostics.WarningsCount() != 0 {
+		t.Errorf("quiet state must not warn, got %s", pfDiagText(resp.Diagnostics))
+	}
+}
+
+func TestWindowsPagefileResource_CreateAutomatic(t *testing.T) {
+	live := okPagefileAutomaticState()
+	// Vestigial pending entries in the fake state must still project to an
+	// empty volumes list with zero totals in automatic mode.
+	live.Volumes = []winclient.PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 0, MaximumSizeMB: 0}}
+	live.TotalInitialSizeMB = 999
+	fc := &fakePagefileClient{setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	plan := pfPlan(t, map[string]tftypes.Value{
+		"automatic_managed": tftypes.NewValue(tftypes.Bool, true),
+		"volumes":           pfNullVolumesValue(),
+	})
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if !fc.setIn.AutomaticManaged || len(fc.setIn.Volumes) != 0 {
+		t.Errorf("Set input = %+v, want automatic with no volumes", fc.setIn)
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %s", pfDiagText(resp.Diagnostics))
+	}
+	if vols := pfModelVolumes(t, m); len(vols) != 0 {
+		t.Errorf("automatic volumes must project empty, got %+v", vols)
+	}
+	if m.TotalInitialSizeMB.ValueInt64() != 0 || m.TotalMaximumSizeMB.ValueInt64() != 0 {
+		t.Errorf("automatic totals must be zero, got %d/%d", m.TotalInitialSizeMB.ValueInt64(), m.TotalMaximumSizeMB.ValueInt64())
+	}
+}
+
+func TestWindowsPagefileResource_CreateMergesNoPagefile(t *testing.T) {
+	live := okPagefileState() // pending: only C, as the client reports
+	fc := &fakePagefileClient{setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	plan := pfPlan(t, map[string]tftypes.Value{
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048)},
+			{drive: "D:", noPage: true},
+		}),
+	})
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 2 {
+		t.Fatalf("volumes = %+v, want merged C sized + D no_pagefile", vols)
+	}
+	if vols[1].DriveLetter.ValueString() != "D:" || !vols[1].NoPagefile.ValueBool() ||
+		!vols[1].InitialSizeMB.IsNull() || !vols[1].MaximumSizeMB.IsNull() {
+		t.Errorf("no_pagefile element = %+v, want D: true with null sizes", vols[1])
+	}
+	if m.TotalInitialSizeMB.ValueInt64() != 1024 || m.TotalMaximumSizeMB.ValueInt64() != 2048 {
+		t.Errorf("totals must exclude no_pagefile, got %d/%d", m.TotalInitialSizeMB.ValueInt64(), m.TotalMaximumSizeMB.ValueInt64())
+	}
+}
+
+func TestWindowsPagefileResource_CreateNoPagefileDriftSurfaces(t *testing.T) {
+	// The host unexpectedly has a pending entry on the no_pagefile drive:
+	// the sized entry must surface in state (drift), not be hidden by the
+	// managed no_pagefile assertion.
+	live := okPagefileState()
+	live.Volumes = append(live.Volumes, winclient.PagefileVolume{DriveLetter: "D:", InitialSizeMB: 512, MaximumSizeMB: 512})
+	fc := &fakePagefileClient{setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	plan := pfPlan(t, map[string]tftypes.Value{
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048)},
+			{drive: "D:", noPage: true},
+		}),
+	})
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 2 || vols[1].NoPagefile.ValueBool() || vols[1].InitialSizeMB.ValueInt64() != 512 {
+		t.Errorf("volumes = %+v, want out-of-band D entry to surface as sized", vols)
+	}
+}
+
+func TestWindowsPagefileResource_CreatePreservesDriveSpelling(t *testing.T) {
+	fc := &fakePagefileClient{setOut: okPagefileState()} // live canonical C:
+	r := &windowsPagefileResource{pagefile: fc}
+
+	plan := pfPlan(t, map[string]tftypes.Value{
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "c", initial: pfI64p(1024), maximum: pfI64p(2048)},
+		}),
+	})
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 1 || vols[0].DriveLetter.ValueString() != "c" {
+		t.Errorf("drive spelling = %+v, want configured spelling %q preserved", vols, "c")
+	}
+}
+
+func TestWindowsPagefileResource_CreatePreReadError(t *testing.T) {
+	fc := &fakePagefileClient{
+		readErr: winclient.NewPagefileError(winclient.PagefileErrorAccessDenied, "denied", nil, nil),
+		setOut:  okPagefileState(),
+	}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	plan := pfPlan(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic when the snapshot pre-read fails")
+	}
+	if fc.setCalls != 0 {
+		t.Error("snapshot failure must abort before Set")
+	}
+}
+
+func TestWindowsPagefileResource_CreateSetErrorCarriesKind(t *testing.T) {
+	fc := &fakePagefileClient{
+		setErr: winclient.NewPagefileError(winclient.PagefileErrorVolumeNotFound, "no such volume", nil, map[string]string{"drive_letter": "D:"}),
+	}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: pfPlan(t, nil)}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic when Set fails")
+	}
+	text := pfDiagText(resp.Diagnostics)
+	if !strings.Contains(text, "volume_not_found") || !strings.Contains(text, "drive_letter=D:") {
+		t.Errorf("diagnostic must carry kind and context, got %q", text)
+	}
+}
+
+func TestWindowsPagefileResource_CreateInvalidInputNeverCallsSet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		plan tfsdk.Plan
+	}{
+		{"custom without volumes", pfPlan(t, map[string]tftypes.Value{"volumes": pfNullVolumesValue()})},
+		{"automatic with volumes", pfPlan(t, map[string]tftypes.Value{
+			"automatic_managed": tftypes.NewValue(tftypes.Bool, true),
+		})},
+		{"sized without sizes", pfPlan(t, map[string]tftypes.Value{
+			"volumes": pfVolumesValue([]pfVolSpec{{drive: "C:"}}),
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakePagefileClient{setOut: okPagefileState()}
+			r := &windowsPagefileResource{pagefile: fc}
+			resp := &resource.CreateResponse{State: pfState(t, nil)}
+			r.Create(context.Background(), resource.CreateRequest{Plan: tc.plan}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("expected error diagnostic for invalid input")
+			}
+			if fc.setCalls != 0 {
+				t.Error("invalid input must never reach Set")
+			}
+		})
+	}
+}
+
+func TestWindowsPagefileResource_CreateMissingMachineIDErrors(t *testing.T) {
+	live := okPagefileState()
+	live.MachineID = " "
+	fc := &fakePagefileClient{setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.CreateResponse{State: pfState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: pfPlan(t, nil)}, resp)
+	if !resp.Diagnostics.HasError() || !strings.Contains(pfDiagText(resp.Diagnostics), "MachineGuid") {
+		t.Fatalf("missing MachineGuid must error with a MachineGuid hint, got %s", pfDiagText(resp.Diagnostics))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_ReadHappyRefreshesDrift(t *testing.T) {
+	live := okPagefileState()
+	live.Volumes = []winclient.PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 4096, MaximumSizeMB: 4096}}
+	live.TotalInitialSizeMB = 1 // stale: projection must recompute
+	live.TotalMaximumSizeMB = 1
+	live.RebootRequired = true
+	fc := &fakePagefileClient{readOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	prior := pfState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.ReadRequest{State: prior}
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %s", pfDiagText(resp.Diagnostics))
+	}
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 1 || vols[0].InitialSizeMB.ValueInt64() != 4096 {
+		t.Errorf("volumes = %+v, want drifted live sizes", vols)
+	}
+	if m.TotalInitialSizeMB.ValueInt64() != 4096 || m.TotalMaximumSizeMB.ValueInt64() != 4096 {
+		t.Errorf("totals must be recomputed from pending, got %d/%d", m.TotalInitialSizeMB.ValueInt64(), m.TotalMaximumSizeMB.ValueInt64())
+	}
+	if !m.RebootRequired.ValueBool() {
+		t.Error("reboot_required must refresh from live state")
+	}
+	if !m.RestoreOnDestroy.ValueBool() {
+		t.Error("restore_on_destroy intent must be preserved on Read")
+	}
+	if len(pfModelVolumes(t, m)) > 0 && m.ActiveVolumes.IsNull() {
+		t.Error("active_volumes must be projected")
+	}
+	var actives []windowsPagefileActiveVolumeModel
+	if diags := m.ActiveVolumes.ElementsAs(context.Background(), &actives, false); diags.HasError() || len(actives) != 1 ||
+		actives[0].DriveLetter.ValueString() != "C:" || actives[0].AllocatedSizeMB.ValueInt64() != 1024 {
+		t.Errorf("active_volumes = %+v diags=%v", actives, diags)
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("Read with reboot_required must emit the reboot warning")
+	}
+}
+
+func TestWindowsPagefileResource_ReadMachineChangeUpdatesID(t *testing.T) {
+	live := okPagefileState()
+	live.MachineID = "99999999-2222-3333-4444-555555555555"
+	fc := &fakePagefileClient{readOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: pfState(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if m.ID.ValueString() != live.MachineID {
+		t.Errorf("id = %q, want refreshed live machine %q (never removed)", m.ID.ValueString(), live.MachineID)
+	}
+}
+
+func TestWindowsPagefileResource_ReadAutomaticProjectsEmpty(t *testing.T) {
+	live := okPagefileAutomaticState()
+	live.Volumes = []winclient.PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 512, MaximumSizeMB: 512}}
+	fc := &fakePagefileClient{readOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: pfState(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if !m.AutomaticManaged.ValueBool() || len(pfModelVolumes(t, m)) != 0 {
+		t.Errorf("automatic read = auto %v volumes %+v, want true/empty", m.AutomaticManaged.ValueBool(), pfModelVolumes(t, m))
+	}
+}
+
+func TestWindowsPagefileResource_ReadPreservesSpellingAndMergesNoPagefile(t *testing.T) {
+	fc := &fakePagefileClient{readOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	prior := pfState(t, map[string]tftypes.Value{
+		"volumes": pfVolumesValue([]pfVolSpec{
+			{drive: "c:", initial: pfI64p(1024), maximum: pfI64p(2048)},
+			{drive: "d", noPage: true},
+		}),
+	})
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	vols := pfModelVolumes(t, m)
+	if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "c:" {
+		t.Fatalf("volumes = %+v, want configured spelling preserved + merged no_pagefile", vols)
+	}
+	// The merged no_pagefile row also preserves the configured spelling
+	// ("d" here), so a case/colon-only config spelling never diffs.
+	if vols[1].DriveLetter.ValueString() != "d" || !vols[1].NoPagefile.ValueBool() {
+		t.Errorf("merged no_pagefile element = %+v, want configured spelling %q preserved", vols[1], "d")
+	}
+}
+
+func TestWindowsPagefileResource_ReadError(t *testing.T) {
+	fc := &fakePagefileClient{readErr: winclient.NewPagefileError(winclient.PagefileErrorTimeout, "slow", nil, nil)}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.ReadResponse{State: pfState(t, nil)}
+	r.Read(context.Background(), resource.ReadRequest{State: pfState(t, nil)}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic when Read fails (singleton is never silently removed)")
+	}
+	if !strings.Contains(pfDiagText(resp.Diagnostics), "timeout") {
+		t.Errorf("diagnostic must carry the kind, got %s", pfDiagText(resp.Diagnostics))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_UpdateHappy(t *testing.T) {
+	live := okPagefileState()
+	live.Volumes = []winclient.PagefileVolume{{DriveLetter: "D:", InitialSizeMB: 512, MaximumSizeMB: 1024}}
+	live.TotalInitialSizeMB = 512
+	live.TotalMaximumSizeMB = 1024
+	live.RebootRequired = true
+	fc := &fakePagefileClient{setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.UpdateRequest{
+		Plan: pfPlan(t, map[string]tftypes.Value{
+			"volumes": pfVolumesValue([]pfVolSpec{{drive: "D:", initial: pfI64p(512), maximum: pfI64p(1024)}}),
+		}),
+		State: pfState(t, nil),
+	}
+	resp := &resource.UpdateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 || len(fc.setIn.Volumes) != 1 || fc.setIn.Volumes[0].DriveLetter != "D:" {
+		t.Errorf("Set input = %+v calls=%d", fc.setIn, fc.setCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), pagefilePrivateKey); len(raw) != 0 {
+		t.Error("Update must not overwrite the Create-time restore snapshot")
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if vols := pfModelVolumes(t, m); len(vols) != 1 || vols[0].DriveLetter.ValueString() != "D:" {
+		t.Errorf("volumes = %+v", vols)
+	}
+	if !m.RebootRequired.ValueBool() || resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("changed update with reboot_required must warn")
+	}
+}
+
+func TestWindowsPagefileResource_UpdateErrorAndInvalid(t *testing.T) {
+	t.Run("set error", func(t *testing.T) {
+		fc := &fakePagefileClient{setErr: winclient.NewPagefileError(winclient.PagefileErrorAccessDenied, "denied", nil, nil)}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.UpdateResponse{State: pfState(t, nil)}
+		r.Update(context.Background(), resource.UpdateRequest{Plan: pfPlan(t, nil), State: pfState(t, nil)}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("expected error diagnostic when Set fails")
+		}
+	})
+	t.Run("invalid input never reaches Set", func(t *testing.T) {
+		fc := &fakePagefileClient{setOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.UpdateResponse{State: pfState(t, nil)}
+		plan := pfPlan(t, map[string]tftypes.Value{"volumes": pfNullVolumesValue()})
+		r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: pfState(t, nil)}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("expected error diagnostic for invalid update input")
+		}
+		if fc.setCalls != 0 {
+			t.Error("invalid update must never reach Set")
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_DeleteDefaultIsNoop(t *testing.T) {
+	fc := &fakePagefileClient{setOut: okPagefileState(), readOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), resource.DeleteRequest{State: pfState(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 || fc.readCall != 0 {
+		t.Errorf("default destroy must make no remote change, got sets=%d reads=%d", fc.setCalls, fc.readCall)
+	}
+}
+
+func pfDeleteReqWithSnapshot(t *testing.T, snap *winclient.PagefileState) resource.DeleteRequest {
+	t.Helper()
+	req := resource.DeleteRequest{State: pfState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), pagefilePrivateKey, pfMarshalSnapshot(t, snap)); diags.HasError() {
+		t.Fatalf("SetKey: %v", diags)
+	}
+	return req
+}
+
+func TestWindowsPagefileResource_DeleteRestoreCustom(t *testing.T) {
+	snap := okPagefileState()
+	restored := okPagefileState()
+	restored.RebootRequired = true
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: restored}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("restore destroy must re-apply the snapshot, got %d Set calls", fc.setCalls)
+	}
+	if fc.readCall != 1 {
+		t.Errorf("restore must verify the live MachineGuid first, reads=%d", fc.readCall)
+	}
+	if fc.setIn.AutomaticManaged || len(fc.setIn.Volumes) != 1 ||
+		fc.setIn.Volumes[0].DriveLetter != "C:" || fc.setIn.Volumes[0].InitialSizeMB != 1024 {
+		t.Errorf("restore Set input = %+v, want snapshot verbatim", fc.setIn)
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Error("restore that sets reboot_required must warn")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreAutomaticSnapshot(t *testing.T) {
+	snap := okPagefileAutomaticState()
+	fc := &fakePagefileClient{readOut: okPagefileAutomaticState(), setOut: okPagefileAutomaticState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if !fc.setIn.AutomaticManaged || len(fc.setIn.Volumes) != 0 {
+		t.Errorf("automatic restore input = %+v, want automatic with no volumes", fc.setIn)
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreMissingSnapshotWarns(t *testing.T) {
+	fc := &fakePagefileClient{setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	// No snapshot seeded (Private unallocated): warn, host untouched.
+	req := resource.DeleteRequest{State: pfState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("missing snapshot must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() == 0 {
+		t.Fatal("missing snapshot must warn")
+	}
+	if fc.setCalls != 0 {
+		t.Error("missing snapshot: host must be left untouched")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreCorruptSnapshotWarns(t *testing.T) {
+	fc := &fakePagefileClient{setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.DeleteRequest{State: pfState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), pagefilePrivateKey, []byte(`"corrupt"`)); diags.HasError() {
+		t.Fatalf("seed corrupt snapshot: %v", diags)
+	}
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("corrupt snapshot must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() == 0 || fc.setCalls != 0 {
+		t.Errorf("corrupt snapshot must warn and leave host untouched, warnings=%d sets=%d", resp.Diagnostics.WarningsCount(), fc.setCalls)
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreMachineMismatchWarns(t *testing.T) {
+	snap := okPagefileState()
+	snap.MachineID = "aaaaaaaa-0000-0000-0000-000000000000"
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("machine mismatch must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if !strings.Contains(pfDiagText(resp.Diagnostics), "machine mismatch") {
+		t.Errorf("expected machine-mismatch warning, got %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Error("snapshot must never be replayed onto a different machine")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreInvalidSnapshotWarns(t *testing.T) {
+	// Snapshot with matching machine but an invalid pending configuration
+	// (custom mode with no volumes) must warn and leave the host untouched.
+	snap := &winclient.PagefileState{MachineID: pfTestMachineID, AutomaticManaged: false}
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("invalid snapshot must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Error("invalid snapshot: host must be left untouched")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreFailures(t *testing.T) {
+	t.Run("live read failure errors", func(t *testing.T) {
+		fc := &fakePagefileClient{readErr: winclient.NewPagefileError(winclient.PagefileErrorWMI, "cimbroken", nil, nil), setOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.DeleteResponse{State: pfState(t, nil)}
+		r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, okPagefileState()), resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("live-read failure before restore must error")
+		}
+		if fc.setCalls != 0 {
+			t.Error("restore must not proceed after a failed live read")
+		}
+	})
+	t.Run("restore set failure errors", func(t *testing.T) {
+		fc := &fakePagefileClient{readOut: okPagefileState(), setErr: winclient.NewPagefileError(winclient.PagefileErrorAccessDenied, "denied", nil, nil)}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.DeleteResponse{State: pfState(t, nil)}
+		r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, okPagefileState()), resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("restore failure must surface an error diagnostic")
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// ImportState
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileResource_ImportState(t *testing.T) {
+	live := okPagefileState()
+	fc := &fakePagefileClient{readOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: "current"}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Import diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %s", pfDiagText(resp.Diagnostics))
+	}
+	if m.ID.ValueString() != pfTestMachineID {
+		t.Errorf("id = %q, want live machine %q (import ID ignored)", m.ID.ValueString(), pfTestMachineID)
+	}
+	if vols := pfModelVolumes(t, m); len(vols) != 1 || vols[0].DriveLetter.ValueString() != "C:" {
+		t.Errorf("imported volumes = %+v, want live pending adopted", vols)
+	}
+	if m.RestoreOnDestroy.ValueBool() {
+		t.Error("imported restore_on_destroy must start false")
+	}
+	if raw, diags := resp.Private.GetKey(context.Background(), pagefilePrivateKey); diags.HasError() || len(raw) == 0 {
+		t.Errorf("import must capture the snapshot for a later restore, diags=%v len=%d", diags, len(raw))
+	}
+}
+
+func TestWindowsPagefileResource_ImportStateAutomaticAndMachineGuidID(t *testing.T) {
+	fc := &fakePagefileClient{readOut: okPagefileAutomaticState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	// The MachineGuid itself is also accepted (and ignored) as an ID.
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: pfTestMachineID}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Import diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	var m windowsPagefileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if !m.AutomaticManaged.ValueBool() || len(pfModelVolumes(t, m)) != 0 {
+		t.Errorf("automatic import = auto %v volumes %+v", m.AutomaticManaged.ValueBool(), pfModelVolumes(t, m))
+	}
+}
+
+func TestWindowsPagefileResource_ImportStateEmptyID(t *testing.T) {
+	r := &windowsPagefileResource{pagefile: &fakePagefileClient{}}
+	for _, id := range []string{"", "   "} {
+		resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp)
+		r.ImportState(context.Background(), resource.ImportStateRequest{ID: id}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("import ID %q must error", id)
+		}
+	}
+}
+
+func TestWindowsPagefileResource_ImportStateErrors(t *testing.T) {
+	t.Run("read failure", func(t *testing.T) {
+		fc := &fakePagefileClient{readErr: winclient.NewPagefileError(winclient.PagefileErrorWMI, "broken", nil, nil)}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp)
+		r.ImportState(context.Background(), resource.ImportStateRequest{ID: "current"}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("read failure during import must error")
+		}
+	})
+	t.Run("unconfigured client", func(t *testing.T) {
+		r := &windowsPagefileResource{}
+		resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp)
+		r.ImportState(context.Background(), resource.ImportStateRequest{ID: "current"}, resp)
+		if !resp.Diagnostics.HasError() || !strings.Contains(pfDiagText(resp.Diagnostics), "Provider not configured") {
+			t.Fatalf("unconfigured import must report Provider not configured, got %s", pfDiagText(resp.Diagnostics))
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+func TestPagefileStateToModel_NilAndMissingMachine(t *testing.T) {
+	if _, diags := pagefileStateToModel(nil, windowsPagefileModel{}); !diags.HasError() {
+		t.Error("nil state must error")
+	}
+	bad := okPagefileState()
+	bad.MachineID = ""
+	if _, diags := pagefileStateToModel(bad, windowsPagefileModel{}); !diags.HasError() ||
+		!strings.Contains(pfDiagText(diags), "MachineGuid") {
+		t.Errorf("missing MachineGuid must error with hint, got %s", pfDiagText(diags))
+	}
+}
+
+func TestPagefileHelpers(t *testing.T) {
+	// Canonical letter with invalid fallback.
+	if got := pagefileCanonicalLetter("c"); got != "C:" {
+		t.Errorf("canonical(c) = %q, want C:", got)
+	}
+	if got := pagefileCanonicalLetter("cc:"); got != "CC" {
+		t.Errorf("canonical fallback(cc:) = %q, want CC", got)
+	}
+	if got := pagefileCanonicalLetter("  d  "); got != "D" {
+		// TrimSpace then upper-case (no colon to trim): "D".
+		t.Errorf("canonical fallback('  d  ') = %q, want D", got)
+	}
+
+	// Snapshot -> input: automatic drops volumes, custom copies verbatim.
+	in := pagefileSnapshotToInput(&winclient.PagefileState{
+		AutomaticManaged: true,
+		Volumes:          []winclient.PagefileVolume{{DriveLetter: "C:", InitialSizeMB: 1, MaximumSizeMB: 1}},
+	})
+	if !in.AutomaticManaged || len(in.Volumes) != 0 {
+		t.Errorf("automatic snapshot input = %+v", in)
+	}
+	in = pagefileSnapshotToInput(okPagefileState())
+	if len(in.Volumes) != 1 || in.Volumes[0].DriveLetter != "C:" || in.Volumes[0].InitialSizeMB != 1024 {
+		t.Errorf("custom snapshot input = %+v", in)
+	}
+
+	// Null timeouts carry the schema attribute types (State.Set must not
+	// reject the zero value on import).
+	nt := pagefileNullTimeouts()
+	if !nt.IsNull() {
+		t.Error("pagefileNullTimeouts must be a typed null")
+	}
+
+	// Warnings: reboot warning only when required; state warnings skip
+	// blanks and are never errors.
+	var quiet diag.Diagnostics
+	maybeWarnPagefileReboot(&quiet, &winclient.PagefileState{RebootRequired: false})
+	maybeWarnPagefileReboot(&quiet, nil)
+	addPagefileStateWarnings(&quiet, nil)
+	addPagefileStateWarnings(&quiet, &winclient.PagefileState{Warnings: []string{" ", ""}})
+	if quiet.HasError() || quiet.WarningsCount() != 0 {
+		t.Errorf("quiet warnings = %v", quiet)
+	}
+	var loud diag.Diagnostics
+	maybeWarnPagefileReboot(&loud, &winclient.PagefileState{RebootRequired: true})
+	addPagefileStateWarnings(&loud, &winclient.PagefileState{Warnings: []string{"free space low"}})
+	if loud.HasError() || loud.WarningsCount() != 2 {
+		t.Errorf("loud warnings = %v", loud)
+	}
+
+	// Generic (non-PagefileError) diagnostic conversion.
+	var generic diag.Diagnostics
+	addPagefileDiag(&generic, "Summary", fmt.Errorf("plain failure"))
+	if !generic.HasError() || !strings.Contains(pfDiagText(generic), "plain failure") {
+		t.Errorf("generic diag = %s", pfDiagText(generic))
+	}
+
+	// Imported attr types used by the list projections.
+	if got := pagefileVolumeElementAttrTypes()["drive_letter"]; got != types.StringType {
+		t.Errorf("volume element attr types = %v", pagefileVolumeElementAttrTypes())
+	}
+	if got := pagefileActiveVolumeElementAttrTypes()["allocated_size_mb"]; got != types.Int64Type {
+		t.Errorf("active element attr types = %v", pagefileActiveVolumeElementAttrTypes())
+	}
+
+	// Prior volumes: null/unknown prior yields nothing to merge.
+	if got := pagefilePriorVolumes(windowsPagefileModel{Volumes: types.ListNull(pagefileVolumeElementObjectType())}); got != nil {
+		t.Errorf("null prior volumes = %v, want nil", got)
+	}
+	if got := pagefilePriorVolumes(windowsPagefileModel{}); got != nil {
+		// Zero model Volumes is null-ish with no elements; must be nil.
+		t.Errorf("zero prior volumes = %v, want nil", got)
+	}
+}
+
+func TestPagefileSnapshotRoundTripHelpers(t *testing.T) {
+	ctx := context.Background()
+	var captured []byte
+	setKey := func(_ context.Context, _ string, v []byte) diag.Diagnostics {
+		captured = append(captured, v...)
+		return nil
+	}
+	if err := setPagefileSnapshot(ctx, setKey, okPagefileState()); err != nil {
+		t.Fatalf("setPagefileSnapshot: %v", err)
+	}
+	getKey := func(_ context.Context, _ string) ([]byte, diag.Diagnostics) { return captured, nil }
+	snap, ok := getPagefileSnapshot(ctx, getKey)
+	if !ok || snap == nil || snap.MachineID != pfTestMachineID {
+		t.Fatalf("snapshot round trip = %+v ok=%v", snap, ok)
+	}
+	// Missing snapshot: empty bytes -> nil,true.
+	snap, ok = getPagefileSnapshot(ctx, func(_ context.Context, _ string) ([]byte, diag.Diagnostics) { return nil, nil })
+	if !ok || snap != nil {
+		t.Errorf("missing snapshot = %+v ok=%v, want nil/true", snap, ok)
+	}
+	// Corrupt snapshot: !ok.
+	_, ok = getPagefileSnapshot(ctx, func(_ context.Context, _ string) ([]byte, diag.Diagnostics) {
+		return []byte(`"corrupt"`), nil
+	})
+	if ok {
+		t.Error("corrupt snapshot must report !ok")
+	}
+	// GetKey diagnostics: !ok.
+	_, ok = getPagefileSnapshot(ctx, func(_ context.Context, _ string) ([]byte, diag.Diagnostics) {
+		var d diag.Diagnostics
+		d.AddError("boom", "boom")
+		return nil, d
+	})
+	if ok {
+		t.Error("getKey error must report !ok")
+	}
+	// SetKey diagnostics surface as an error.
+	errSetKey := func(_ context.Context, _ string, _ []byte) diag.Diagnostics {
+		var d diag.Diagnostics
+		d.AddError("boom", "boom")
+		return d
+	}
+	if err := setPagefileSnapshot(ctx, errSetKey, okPagefileState()); err == nil {
+		t.Error("setPagefileSnapshot must surface SetKey diagnostics as error")
+	}
+}
+
+func TestPagefileModelToInput_UnknownVolumesAndNullAutomatic(t *testing.T) {
+	// Null automatic + unknown volumes: automatic=false, no volumes ->
+	// validation error from ValidatePagefileInput, surfaced as diag.
+	m := windowsPagefileModel{
+		AutomaticManaged: types.BoolNull(),
+		Volumes:          types.ListUnknown(pagefileVolumeElementObjectType()),
+	}
+	if _, diags := pagefileModelToInput(context.Background(), m); !diags.HasError() {
+		t.Error("unknown volumes in custom mode must error (empty volumes)")
+	}
+	// Unknown automatic is treated as false (schema default).
+	m2 := windowsPagefileModel{
+		AutomaticManaged: types.BoolUnknown(),
+		Volumes: types.ListValueMust(pagefileVolumeElementObjectType(), []attr.Value{
+			types.ObjectValueMust(pagefileVolumeElementAttrTypes(), map[string]attr.Value{
+				"drive_letter":    types.StringValue("C:"),
+				"initial_size_mb": types.Int64Null(),
+				"maximum_size_mb": types.Int64Null(),
+				"no_pagefile":     types.BoolValue(true),
+			}),
+		}),
+	}
+	in, diags := pagefileModelToInput(context.Background(), m2)
+	if diags.HasError() {
+		t.Fatalf("no_pagefile input diags: %s", pfDiagText(diags))
+	}
+	if in.AutomaticManaged || len(in.Volumes) != 1 || !in.Volumes[0].NoPagefile {
+		t.Errorf("input = %+v", in)
+	}
+}
+
+var _ attr.Type
