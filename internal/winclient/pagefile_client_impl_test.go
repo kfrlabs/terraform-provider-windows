@@ -17,7 +17,8 @@
 //	Set                — idempotent no-write path with read-only pre-flight
 //	                     (incl. automatic mode and no_pagefile assertions;
 //	                     preflight errors/warnings surface, writes stay
-//	                     zero), flag-before-registry write
+//	                     zero; malformed/transport preflight failures are
+//	                     errors), flag-before-registry write
 //	                     order, psQuote interpolation, Get-Volume pre-flight,
 //	                     verification mismatch -> wmi_error, all-no_pagefile
 //	                     warning injection, transient warnings, remote kind
@@ -780,6 +781,55 @@ func TestPagefileRead_AutomaticProjectsEmpty(t *testing.T) {
 	}
 }
 
+func TestPagefileRead_AutomaticTempOnlyRequiresReboot(t *testing.T) {
+	// Automatic mode: only a non-temp active pagefile counts as
+	// "Windows is managing a pagefile". A TempPageFile alone means no
+	// permanent pagefile is active yet, so reboot_required stays true
+	// (the spec temp-exclusion rule for the automatic branch).
+	for _, tc := range []struct {
+		name   string
+		active []map[string]any
+		want   bool
+	}{
+		{
+			name:   "temp pagefile only",
+			active: []map[string]any{pfActive(`C:\pagefile.sys`, 4096, true)},
+			want:   true,
+		},
+		{
+			name: "temp plus non-temp",
+			active: []map[string]any{
+				pfActive(`C:\pagefile.sys`, 4096, true),
+				pfActive(`D:\pagefile.sys`, 512, false),
+			},
+			want: false,
+		},
+		{
+			name:   "no active pagefile at all",
+			active: []map[string]any{},
+			want:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []pfCall
+			restore := stubPagefileRun(&calls, func(string) (string, string, error) {
+				return pfOK(t, pfPayload(map[string]any{
+					"automatic_managed": true,
+					"active_volumes":    tc.active,
+				})), "", nil
+			})
+			st, err := NewPagefileClient(newPagefileTestClient(t)).Read(context.Background())
+			restore()
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if st.RebootRequired != tc.want {
+				t.Errorf("RebootRequired = %v, want %v (temp entries excluded in automatic mode)", st.RebootRequired, tc.want)
+			}
+		})
+	}
+}
+
 func TestPagefileRead_RebootRequiredWhenPendingDivergesFromActive(t *testing.T) {
 	var calls []pfCall
 	defer stubPagefileRun(&calls, func(string) (string, string, error) {
@@ -1056,6 +1106,74 @@ func TestPagefileSet_IdempotentPreflightErrorSurfaces(t *testing.T) {
 				t.Error("idempotent preflight failure must not run the write script")
 			}
 		}
+	}
+}
+
+func TestPagefileSet_IdempotentPreflightMalformedAndTransportErrors(t *testing.T) {
+	// A malformed or failed read-only pre-flight on the idempotent path
+	// must surface an error (never silently accept the configuration)
+	// and must still perform zero writes.
+	t.Run("malformed preflight payload", func(t *testing.T) {
+		var calls []pfCall
+		defer stubPagefileRun(&calls, func(script string) (string, string, error) {
+			if pfIsPreflightScript(script) {
+				return pfOK(t, "a-string-not-a-payload"), "", nil
+			}
+			return pfOK(t, pfPayload(nil)), "", nil
+		})()
+		_, err := NewPagefileClient(newPagefileTestClient(t)).Set(context.Background(), PagefileInput{
+			Volumes: []PagefileVolumeInput{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
+		})
+		if !errors.Is(err, ErrPagefileUnknown) {
+			t.Fatalf("expected ErrPagefileUnknown, got %v", err)
+		}
+		if len(calls) != 2 {
+			t.Errorf("expected pre-set read + preflight, got %d calls", len(calls))
+		}
+		for _, c := range calls {
+			if pfIsSetScript(c.script) {
+				t.Error("malformed preflight must not run the write script")
+			}
+		}
+	})
+	t.Run("preflight transport failure", func(t *testing.T) {
+		var calls []pfCall
+		defer stubPagefileRun(&calls, func(script string) (string, string, error) {
+			if pfIsPreflightScript(script) {
+				return "", "boom", fmt.Errorf("dial tcp: connection refused")
+			}
+			return pfOK(t, pfPayload(nil)), "", nil
+		})()
+		_, err := NewPagefileClient(newPagefileTestClient(t)).Set(context.Background(), PagefileInput{
+			Volumes: []PagefileVolumeInput{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
+		})
+		if !errors.Is(err, ErrPagefileUnknown) {
+			t.Fatalf("expected ErrPagefileUnknown, got %v", err)
+		}
+		for _, c := range calls {
+			if pfIsSetScript(c.script) {
+				t.Error("failed preflight must not run the write script")
+			}
+		}
+	})
+}
+
+func TestMergePagefileWarningsSkipsBlanksAndDuplicates(t *testing.T) {
+	got := mergePagefileWarnings(
+		[]string{"alpha", " "},
+		[]string{"beta", "alpha", "", "beta", "gamma"},
+	)
+	want := []string{"alpha", " ", "beta", "gamma"}
+	if len(got) != len(want) {
+		t.Fatalf("merged = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("merged[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+	if got := mergePagefileWarnings(nil, nil); len(got) != 0 {
+		t.Errorf("nil merge = %v, want empty", got)
 	}
 }
 

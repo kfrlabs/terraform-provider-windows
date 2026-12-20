@@ -17,7 +17,12 @@
 //	ConfigValidator matrix   — volumes forbidden in automatic mode,
 //	                           required non-empty in custom mode, missing
 //	                           sizes, no_pagefile+sizes, mixed 0/non-zero,
-//	                           duplicate canonical letters
+//	                           duplicate canonical letters; unknown
+//	                           automatic/volumes/element attributes defer
+//	Volumes plan modifier    — canonical sort + spelling, UseState for
+//	                           unconfigured volumes (unknown and null
+//	                           plans), invalid/null/unknown elements and
+//	                           empty lists left untouched
 //	Create (happy)           — snapshot captured when restore_on_destroy,
 //	                           Set input forwarded, computed mapped,
 //	                           reboot warning emitted iff reboot_required,
@@ -758,6 +763,39 @@ func TestWindowsPagefileConfigValidator_Matrix(t *testing.T) {
 	}
 }
 
+func TestWindowsPagefileConfigValidator_UnknownOrNullElementDefers(t *testing.T) {
+	// A wholly unknown (or null) volumes element cannot be judged yet:
+	// the nested size/letter rules defer instead of raising spurious
+	// errors at validate time.
+	v := windowsPagefileConfigValidator{}
+	for _, tc := range []struct {
+		name string
+		vols tftypes.Value
+	}{
+		{
+			name: "unknown object element",
+			vols: tftypes.NewValue(pfVolumesListType(), []tftypes.Value{
+				tftypes.NewValue(pfVolumeElemObjType(), tftypes.UnknownValue),
+			}),
+		},
+		{
+			name: "null object element",
+			vols: tftypes.NewValue(pfVolumesListType(), []tftypes.Value{
+				tftypes.NewValue(pfVolumeElemObjType(), nil),
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := pfConfig(t, map[string]tftypes.Value{"volumes": tc.vols})
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), resource.ValidateConfigRequest{Config: cfg}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unknown/null element must defer validation, got %s", pfDiagText(resp.Diagnostics))
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // volumes plan modifier (canonical sort + UseState when unconfigured)
 // ---------------------------------------------------------------------------
@@ -881,6 +919,86 @@ func TestWindowsPagefileVolumesPlanModifier_SortsWithUnknownSizes(t *testing.T) 
 	}
 	if !vols[1].InitialSizeMB.IsUnknown() {
 		t.Errorf("D: initial size = %v, want unknown preserved", vols[1].InitialSizeMB)
+	}
+}
+
+func TestWindowsPagefileVolumesPlanModifier_InvalidOrNullElementsLeftUntouched(t *testing.T) {
+	// Elements that cannot be canonicalised (invalid or null drive
+	// letter, null/unknown object) must be left exactly as planned:
+	// validation/apply surfaces the real problem instead of a sorted
+	// or half-canonicalised list masking it.
+	cases := []struct {
+		name    string
+		planned types.List
+	}{
+		{
+			name: "invalid drive letter",
+			planned: pfTypesVolumesList(
+				pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+				pfTypesVolume(types.StringValue("CC"), types.Int64Value(1), types.Int64Value(2), types.BoolValue(false)),
+			),
+		},
+		{
+			name: "null drive letter",
+			planned: pfTypesVolumesList(
+				pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+				pfTypesVolume(types.StringNull(), types.Int64Value(1), types.Int64Value(2), types.BoolValue(false)),
+			),
+		},
+		{
+			name: "null object element",
+			planned: pfTypesVolumesList(
+				pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+				types.ObjectNull(pagefileVolumeElementAttrTypes()),
+			),
+		},
+		{
+			name: "unknown object element",
+			planned: pfTypesVolumesList(
+				pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+				types.ObjectUnknown(pagefileVolumeElementAttrTypes()),
+			),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pfApplyVolumesModifier(t, tc.planned, tc.planned, pfTypesVolumesList())
+			if !got.Equal(tc.planned) {
+				t.Errorf("plan must be left untouched, got %v want %v", got, tc.planned)
+			}
+		})
+	}
+}
+
+func TestWindowsPagefileVolumesPlanModifier_NullPlanReusesStateAndEmptyStaysEmpty(t *testing.T) {
+	mod := windowsPagefileVolumesPlanModifierFunc()
+	if mod.Description(context.Background()) == "" || mod.MarkdownDescription(context.Background()) == "" {
+		t.Error("plan modifier descriptions must not be empty")
+	}
+	elemType := pagefileVolumeElementObjectType()
+	knownState := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	cfgNull := types.ListNull(elemType)
+
+	// Unconfigured volumes with a null (not just unknown) planned value
+	// also reuse the known prior state.
+	got := pfApplyVolumesModifier(t, types.ListNull(elemType), cfgNull, knownState)
+	if !got.Equal(knownState) {
+		t.Errorf("null plan with known state = %v, want the prior state %v", got, knownState)
+	}
+
+	// Unconfigured volumes with a null prior state stay unknown: there
+	// is nothing to reuse (Create path).
+	gotCreate := pfApplyVolumesModifier(t, types.ListUnknown(elemType), cfgNull, types.ListNull(elemType))
+	if !gotCreate.IsUnknown() {
+		t.Errorf("null state on create = %v, want unknown preserved", gotCreate)
+	}
+
+	// An explicitly empty planned list stays empty (no elements to sort).
+	gotEmpty := pfApplyVolumesModifier(t, pfTypesVolumesList(), pfTypesVolumesList(), knownState)
+	if gotEmpty.IsNull() || gotEmpty.IsUnknown() || len(gotEmpty.Elements()) != 0 {
+		t.Errorf("empty planned volumes = %v, want the empty list", gotEmpty)
 	}
 }
 
@@ -1481,6 +1599,36 @@ func TestWindowsPagefileResource_UpdateSnapshotCaptureFailureAbortsBeforeSet(t *
 	}
 }
 
+func TestWindowsPagefileResource_UpdateRestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy flipped true -> false: the snapshot captured
+	// earlier is not carried forward and no pre-update read happens, so
+	// a later destroy is a plain state removal.
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  pfPlan(t, nil), // restore_on_destroy defaults to false
+		State: pfState(t, nil),
+	}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), pagefilePrivateKey, pfMarshalSnapshot(t, okPagefileState())); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.readCall != 0 || fc.setCalls != 1 {
+		t.Errorf("restore disabled: reads=%d sets=%d, want 0/1", fc.readCall, fc.setCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), pagefilePrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Delete
 // ---------------------------------------------------------------------------
@@ -1634,6 +1782,27 @@ func TestWindowsPagefileResource_DeleteRestoreEmptyMachineIDWarns(t *testing.T) 
 	}
 	if fc.setCalls != 0 {
 		t.Error("snapshot with empty MachineID must never be replayed")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreWhitespaceMachineIDWarns(t *testing.T) {
+	// A whitespace-only snapshot MachineID is as unusable as an empty
+	// one: the guard trims before comparing, so it must warn and skip.
+	snap := okPagefileState()
+	snap.MachineID = "   "
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("whitespace snapshot MachineID must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if !strings.Contains(pfDiagText(resp.Diagnostics), "machine mismatch") {
+		t.Errorf("expected machine-mismatch warning, got %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Error("snapshot with whitespace MachineID must never be replayed")
 	}
 }
 
