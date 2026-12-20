@@ -800,6 +800,14 @@ func psParseRegistry() []psParseBuilder {
 			)
 			return psPagefileHeader + "\n" + repl.Replace(psPagefileSetBody), nil
 		}},
+		{Name: "psPagefilePreflightBody", Render: func(s string) (string, error) {
+			// Read-only pre-flight body: only the @@PREFLIGHT@@
+			// hashtable literal is substituted (via psQuote), exactly
+			// as preflightPagefileVolumes renders it in production.
+			preflight := "@(@{ letter = " + psQuote(s) + "; canonical = " + psQuote(s) + "; initial = 1024; maximum = 2048 })"
+			repl := strings.NewReplacer("@@PREFLIGHT@@", preflight)
+			return psPagefileHeader + "\n" + repl.Replace(psPagefilePreflightBody), nil
+		}},
 
 		// *Header consts (shared envelope prelude included by construction).
 		{Name: "psEnvelopePrelude", Unseeded: true, Render: psParseOk(psEnvelopePrelude)},

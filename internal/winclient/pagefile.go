@@ -290,6 +290,108 @@ const psPagefileSetBody = `
 }
 `
 
+// psPagefilePreflightBody is the read-only pre-flight script body run on
+// the idempotent Set path. Placeholder (substituted in Go, user values
+// only via psQuote): @@PREFLIGHT@@ (hashtable literal of sized volumes).
+// It mirrors the pre-flight loop of psPagefileSetBody — Get-Volume
+// existence/size checks plus free-space and crash-dump warnings — but
+// performs NO writes: it only reads the current state (for the system
+// drive and installed RAM) and the volumes, then emits the collected
+// warnings. Running it on the idempotent path means a volume that was
+// removed (or shrank) after the pending configuration was written still
+// surfaces volume_not_found / size_exceeds_volume instead of being
+// silently accepted, while writes stay at zero.
+const psPagefilePreflightBody = `
+& {
+  $warnings = @()
+  try {
+    $Preflight = @@PREFLIGHT@@
+    $before = Read-PagefileState
+    $sysCanonical = ''
+    $sd = [string]$before.system_drive
+    if ($sd.Length -ge 1) { $sysCanonical = ($sd.Substring(0, 1).ToUpperInvariant() + ':') }
+    $totalRamMb = [int64]$before.total_visible_memory_mb
+    foreach ($vol in $Preflight) {
+      $volObj = $null
+      try { $volObj = Get-Volume -DriveLetter $vol.letter -ErrorAction Stop } catch {
+        Emit-Err 'volume_not_found' ('No formatted volume with drive letter {0} exists on the host (volume_not_found).' -f $vol.canonical) @{ drive_letter = $vol.canonical }
+        return
+      }
+      if ($null -eq $volObj -or [string]::IsNullOrEmpty([string]$volObj.FileSystem)) {
+        Emit-Err 'volume_not_found' ('No formatted volume with drive letter {0} exists on the host (volume_not_found).' -f $vol.canonical) @{ drive_letter = $vol.canonical }
+        return
+      }
+      $totalMb = [int64]0
+      if ($null -ne $volObj.Size) { $totalMb = [int64]([int64]$volObj.Size / 1048576) }
+      if ([int64]$vol.maximum -gt $totalMb) {
+        Emit-Err 'size_exceeds_volume' ('maximum_size_mb {0} for drive {1} exceeds the total size of the volume ({2} MB) (size_exceeds_volume).' -f $vol.maximum, $vol.canonical, $totalMb) @{ drive_letter = $vol.canonical }
+        return
+      }
+      $freeMb = [int64]0
+      if ($null -ne $volObj.SizeRemaining) { $freeMb = [int64]([int64]$volObj.SizeRemaining / 1048576) }
+      if ([int64]$vol.maximum -gt $freeMb) {
+        $warnings += ('maximum_size_mb {0} for drive {1} exceeds the currently free space on the volume ({2} MB); the pagefile grows on demand so this is a warning only' -f $vol.maximum, $vol.canonical, $freeMb)
+      }
+      if ($vol.canonical -eq $sysCanonical -and $totalRamMb -gt 0 -and [int64]$vol.maximum -gt 0 -and [int64]$vol.maximum -lt $totalRamMb) {
+        $warnings += ('crash-dump warning: the maximum pagefile size for the boot volume {0} ({1} MB) is smaller than the installed RAM ({2} MB); complete memory dumps need roughly RAM + 1 MB on the boot volume' -f $vol.canonical, $vol.maximum, $totalRamMb)
+      }
+    }
+    $result = [ordered]@{ warnings = @($warnings) }
+    Emit-OK $result
+  } catch {
+    $msg = [string]$_.Exception.Message
+    Emit-Err (Classify-Pagefile $msg) $msg @{}
+  }
+}
+`
+
+// pagefilePreflightPayload is the data shape emitted by the read-only
+// pre-flight script.
+type pagefilePreflightPayload struct {
+	Warnings []string `json:"warnings"`
+}
+
+// mergePagefileWarnings appends extra warnings to existing, skipping
+// blanks and duplicates while preserving order.
+func mergePagefileWarnings(existing, extra []string) []string {
+	seen := make(map[string]bool, len(existing))
+	for _, w := range existing {
+		seen[w] = true
+	}
+	out := existing
+	for _, w := range extra {
+		if strings.TrimSpace(w) == "" || seen[w] {
+			continue
+		}
+		seen[w] = true
+		out = append(out, w)
+	}
+	return out
+}
+
+// preflightPagefileVolumes runs the read-only host-side pre-flight for the
+// sized volumes of input (volume existence and total-size fit, plus
+// free-space and crash-dump warnings) and returns the collected warnings.
+// It performs no writes and is used on the idempotent Set path, where the
+// write script (which pre-flights inline) is skipped.
+func (p *PagefileClientImpl) preflightPagefileVolumes(ctx context.Context, input PagefileInput) ([]string, error) {
+	script := strings.NewReplacer(
+		"@@PREFLIGHT@@", pagefilePreflightLiteral(input.Volumes),
+	).Replace(psPagefilePreflightBody)
+	resp, err := p.runPagefileEnvelope(ctx, "preflight", script,
+		map[string]string{"automatic_managed": strconv.FormatBool(input.AutomaticManaged)})
+	if err != nil {
+		return nil, err
+	}
+	var payload pagefilePreflightPayload
+	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+		return nil, NewPagefileError(PagefileErrorUnknown,
+			"failed to parse pagefile preflight result", jerr,
+			map[string]string{"host": p.c.cfg.Host})
+	}
+	return payload.Warnings, nil
+}
+
 // runPagefileEnvelope executes script (prepended with psPagefileHeader)
 // and parses the JSON envelope through the shared runEnvelope helper
 // (#198). Transport / cancellation errors that bypass Emit-Err are mapped
@@ -583,16 +685,21 @@ func ComputePagefileTotals(volumes []PagefileVolume) (initial, maximum int64) {
 }
 
 // computePagefileRebootRequired implements the spec reboot rule for the
-// Read path. Automatic pending: false when any active pagefile exists
-// (automatic sizes are chosen by Windows at boot and cannot be compared
-// numerically). Custom pending: true when the pending letter set differs
-// from the active (non-temp) letter set, or an active allocation falls
-// outside its pending [initial, maximum] range (0/0 entries accept any
-// allocation; their letter must exist). TempPageFile entries are excluded
-// from the letter match.
+// Read path. Automatic pending: false when any non-temp active pagefile
+// exists (automatic sizes are chosen by Windows at boot and cannot be
+// compared numerically). Custom pending: true when the pending letter set
+// differs from the active (non-temp) letter set, or an active allocation
+// falls outside its pending [initial, maximum] range (0/0 entries accept
+// any allocation; their letter must exist). TempPageFile entries are
+// excluded from the letter match and from the automatic check alike.
 func computePagefileRebootRequired(automatic bool, pending []PagefileVolume, active []PagefileActiveVolume) bool {
 	if automatic {
-		return len(active) == 0
+		for _, a := range active {
+			if !a.TempPageFile {
+				return false
+			}
+		}
+		return true
 	}
 	pendingByLetter := make(map[string]PagefileVolume, len(pending))
 	for _, v := range pending {
@@ -805,6 +912,12 @@ const pagefileNoPermanentWarning = "no permanent pagefile: every configured volu
 // writing the registry value, verifies by re-reading, and best-effort
 // rolls back to the before-state on failure after the flip. The host is
 // never rebooted.
+//
+// The idempotent path performs zero writes but still runs the host-side
+// volume pre-flight (and the Go-side no-permanent-pagefile check), so a
+// volume that disappeared or shrank after the pending configuration was
+// written surfaces volume_not_found / size_exceeds_volume instead of
+// being silently accepted.
 func (p *PagefileClientImpl) Set(ctx context.Context, input PagefileInput) (*PagefileState, error) {
 	normalized, err := normalizePagefileInput(input)
 	if err != nil {
@@ -815,12 +928,21 @@ func (p *PagefileClientImpl) Set(ctx context.Context, input PagefileInput) (*Pag
 	if err != nil {
 		return nil, err
 	}
+	entries := FormatPagingFilesValue(normalized.Volumes)
 	if pendingMatchesInput(cur, normalized) {
 		cur.Changed = false
+		if !normalized.AutomaticManaged && len(entries) == 0 {
+			cur.Warnings = mergePagefileWarnings(cur.Warnings, []string{pagefileNoPermanentWarning})
+		}
+		if len(entries) > 0 {
+			warnings, err := p.preflightPagefileVolumes(ctx, normalized)
+			if err != nil {
+				return nil, err
+			}
+			cur.Warnings = mergePagefileWarnings(cur.Warnings, warnings)
+		}
 		return cur, nil
 	}
-
-	entries := FormatPagingFilesValue(normalized.Volumes)
 	script := strings.NewReplacer(
 		"@@DESIRED_AUTO@@", "$"+psBool(normalized.AutomaticManaged),
 		"@@DESIRED_ENTRIES@@", psQuoteList(entries),

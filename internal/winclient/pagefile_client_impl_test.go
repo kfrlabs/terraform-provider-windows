@@ -14,8 +14,10 @@
 //	                     automatic-mode empty projection, missing MachineGuid,
 //	                     malformed PagingFiles entries, remote kind mapping,
 //	                     transport error, timeout, malformed envelope/payload
-//	Set                — idempotent no-write path (incl. automatic mode and
-//	                     no_pagefile assertions), flag-before-registry write
+//	Set                — idempotent no-write path with read-only pre-flight
+//	                     (incl. automatic mode and no_pagefile assertions;
+//	                     preflight errors/warnings surface, writes stay
+//	                     zero), flag-before-registry write
 //	                     order, psQuote interpolation, Get-Volume pre-flight,
 //	                     verification mismatch -> wmi_error, all-no_pagefile
 //	                     warning injection, transient warnings, remote kind
@@ -139,6 +141,12 @@ func pfIsSetScript(script string) bool {
 	return strings.Contains(script, "$DesiredEntries")
 }
 
+// pfIsPreflightScript reports whether a captured script is the read-only
+// pre-flight body (as opposed to a Read probe or the Set write script).
+func pfIsPreflightScript(script string) bool {
+	return strings.Contains(script, "$Preflight") && !pfIsSetScript(script)
+}
+
 // ---------------------------------------------------------------------------
 // Header / script invariants
 // ---------------------------------------------------------------------------
@@ -195,6 +203,31 @@ func TestPagefileSetBody_Conventions(t *testing.T) {
 	}
 	if pfExitRe.MatchString(psPagefileSetBody) || pfExitRe.MatchString(psPagefileHeader) {
 		t.Error("pagefile scripts must not contain an exit statement (shared session)")
+	}
+}
+
+func TestPagefilePreflightBody_Conventions(t *testing.T) {
+	for _, want := range []string{
+		"Get-Volume",
+		"volume_not_found",
+		"size_exceeds_volume",
+		"crash-dump warning",
+		"Read-PagefileState",
+		"@@PREFLIGHT@@",
+	} {
+		if !strings.Contains(psPagefilePreflightBody, want) {
+			t.Errorf("psPagefilePreflightBody missing %q", want)
+		}
+	}
+	// The pre-flight body is read-only: no CIM/registry writes, and no
+	// Set-script markers (so script classification stays unambiguous).
+	for _, unwanted := range []string{"Set-CimInstance", "Set-ItemProperty", "$DesiredEntries", "$DesiredAuto"} {
+		if strings.Contains(psPagefilePreflightBody, unwanted) {
+			t.Errorf("preflight body must not contain %q (read-only)", unwanted)
+		}
+	}
+	if pfExitRe.MatchString(psPagefilePreflightBody) {
+		t.Error("preflight script must not contain an exit statement (shared session)")
 	}
 }
 
@@ -533,6 +566,8 @@ func TestComputePagefileRebootRequired(t *testing.T) {
 	}{
 		{"automatic with active pagefile needs no reboot", true, nil, []PagefileActiveVolume{active("C:", 4096, false)}, false},
 		{"automatic without any active pagefile needs reboot", true, nil, nil, true},
+		{"automatic with only a temp pagefile needs reboot", true, nil, []PagefileActiveVolume{active("C:", 4096, true)}, true},
+		{"automatic with temp plus non-temp needs no reboot", true, nil, []PagefileActiveVolume{active("D:", 512, true), active("C:", 4096, false)}, false},
 		{"matching pending and active", false, pending, []PagefileActiveVolume{active("C:", 1500, false)}, false},
 		{"allocated below pending range", false, pending, []PagefileActiveVolume{active("C:", 512, false)}, true},
 		{"allocated above pending range", false, pending, []PagefileActiveVolume{active("C:", 4096, false)}, true},
@@ -908,7 +943,12 @@ func TestPagefileRead_MalformedEnvelopeAndPayload(t *testing.T) {
 
 func TestPagefileSet_IdempotentCustom(t *testing.T) {
 	var calls []pfCall
-	defer stubPagefileRun(&calls, func(string) (string, string, error) {
+	defer stubPagefileRun(&calls, func(script string) (string, string, error) {
+		if pfIsPreflightScript(script) {
+			return pfOK(t, map[string]any{
+				"warnings": []string{"maximum_size_mb 2048 for drive C: exceeds the currently free space (warning only)"},
+			}), "", nil
+		}
 		return pfOK(t, pfPayload(nil)), "", nil
 	})()
 
@@ -921,11 +961,21 @@ func TestPagefileSet_IdempotentCustom(t *testing.T) {
 	if st.Changed {
 		t.Error("idempotent Set must report Changed=false")
 	}
-	if len(calls) != 1 {
-		t.Errorf("idempotent Set must issue exactly the pre-set read, got %d calls", len(calls))
+	// Pre-set read + read-only pre-flight; writes stay at zero.
+	if len(calls) != 2 {
+		t.Fatalf("idempotent Set must issue the pre-set read plus the preflight, got %d calls", len(calls))
 	}
-	if len(calls) > 0 && pfIsSetScript(calls[0].script) {
+	if pfIsSetScript(calls[0].script) || pfIsSetScript(calls[1].script) {
 		t.Error("idempotent Set must not run the write script")
+	}
+	if !pfIsPreflightScript(calls[1].script) {
+		t.Error("second idempotent call must be the read-only preflight")
+	}
+	if strings.Contains(calls[1].script, "Set-CimInstance") || strings.Contains(calls[1].script, "Set-ItemProperty") {
+		t.Error("idempotent preflight must perform no writes")
+	}
+	if len(st.Warnings) != 1 || !strings.Contains(st.Warnings[0], "free space") {
+		t.Errorf("preflight warnings must surface on the idempotent path, got %v", st.Warnings)
 	}
 }
 
@@ -960,10 +1010,87 @@ func TestPagefileSet_IdempotentAutomaticAndNoPagefile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Set: %v", err)
 		}
-		if st.Changed || len(calls) != 1 {
-			t.Errorf("Changed=%v calls=%d, want false/1", st.Changed, len(calls))
+		// The sized C: entry triggers the read-only pre-flight (2 calls);
+		// the stub answers it with the payload (empty warnings).
+		if st.Changed || len(calls) != 2 || (len(calls) == 2 && !pfIsPreflightScript(calls[1].script)) {
+			t.Errorf("Changed=%v calls=%d, want false/2 with preflight second", st.Changed, len(calls))
+		}
+		for _, c := range calls {
+			if pfIsSetScript(c.script) {
+				t.Error("idempotent Set must not run the write script")
+			}
 		}
 	})
+}
+
+func TestPagefileSet_IdempotentPreflightErrorSurfaces(t *testing.T) {
+	// Even when the pending configuration already matches, a volume that
+	// no longer exists (or can no longer hold the configured maximum)
+	// must surface from the read-only pre-flight — with zero writes.
+	for _, tc := range []struct {
+		kind string
+		want *PagefileError
+	}{
+		{"volume_not_found", ErrPagefileVolumeNotFound},
+		{"size_exceeds_volume", ErrPagefileSizeExceedsVolume},
+	} {
+		var calls []pfCall
+		restore := stubPagefileRun(&calls, func(script string) (string, string, error) {
+			if pfIsPreflightScript(script) {
+				return pfErr(t, tc.kind, "preflight failure", map[string]string{"drive_letter": "C:"}), "", nil
+			}
+			return pfOK(t, pfPayload(nil)), "", nil
+		})
+		_, err := NewPagefileClient(newPagefileTestClient(t)).Set(context.Background(), PagefileInput{
+			Volumes: []PagefileVolumeInput{{DriveLetter: "C:", InitialSizeMB: 1024, MaximumSizeMB: 2048}},
+		})
+		restore()
+		if !errors.Is(err, tc.want) {
+			t.Errorf("kind %q on the idempotent path: expected %v, got %v", tc.kind, tc.want, err)
+		}
+		if len(calls) != 2 {
+			t.Errorf("kind %q: expected pre-set read + preflight, got %d calls", tc.kind, len(calls))
+		}
+		for _, c := range calls {
+			if pfIsSetScript(c.script) {
+				t.Error("idempotent preflight failure must not run the write script")
+			}
+		}
+	}
+}
+
+func TestPagefileSet_IdempotentAllNoPagefileWarns(t *testing.T) {
+	var calls []pfCall
+	defer stubPagefileRun(&calls, func(string) (string, string, error) {
+		return pfOK(t, pfPayload(map[string]any{
+			"paging_files":   []string{},
+			"active_volumes": []map[string]any{pfActive(`C:\pagefile.sys`, 1024, true)},
+			"warnings":       []string{},
+		})), "", nil
+	})()
+
+	st, err := NewPagefileClient(newPagefileTestClient(t)).Set(context.Background(), PagefileInput{
+		Volumes: []PagefileVolumeInput{{DriveLetter: "C:", NoPagefile: true}},
+	})
+	if err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if st.Changed {
+		t.Error("idempotent all-no_pagefile Set must report Changed=false")
+	}
+	found := false
+	for _, w := range st.Warnings {
+		if strings.Contains(w, "no permanent pagefile") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("idempotent all-no_pagefile Set must warn about the missing permanent pagefile, got %v", st.Warnings)
+	}
+	// No sized volumes: only the pre-set read, no preflight or write.
+	if len(calls) != 1 || pfIsPreflightScript(calls[0].script) {
+		t.Errorf("all-no_pagefile idempotent Set calls = %d, want exactly the pre-set read", len(calls))
+	}
 }
 
 // pfSetStub returns a runner that answers the pre-set read with before and

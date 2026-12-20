@@ -137,6 +137,95 @@ var (
 	pagefileDriveLetterRegexDesc = "must be a single drive letter A-Z with an optional colon (e.g. C, c: or C:)"
 )
 
+// windowsPagefileVolumesPlanModifier stabilises the planned volumes list
+// for this Optional+Computed attribute:
+//
+//   - Unconfigured (config null) with a known prior state: reuse the
+//     prior state value (UseStateForUnknown semantics). Without this the
+//     computed list becomes unknown on every update — in automatic mode
+//     the projected empty list would never settle.
+//   - Known planned list: sort the elements by canonical drive letter
+//     and canonicalise each drive_letter spelling (C:). State always
+//     projects volumes canonically sorted, so an unsorted or
+//     non-canonical-spelling configuration would otherwise produce a
+//     perpetual diff (and an inconsistent-result error).
+//
+// Elements whose drive letter is unknown, null or invalid are left
+// untouched: validation/apply surface the real problem, and a partially
+// unknown list cannot be sorted reliably.
+type windowsPagefileVolumesPlanModifier struct{}
+
+// Description returns the plan modifier description.
+func (windowsPagefileVolumesPlanModifier) Description(context.Context) string {
+	return "Reuses the prior state volumes when unconfigured and sorts planned volumes by canonical drive letter."
+}
+
+// MarkdownDescription returns the plan modifier markdown description.
+func (m windowsPagefileVolumesPlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+// PlanModifyList implements planmodifier.List.
+func (windowsPagefileVolumesPlanModifier) PlanModifyList(_ context.Context, req planmodifier.ListRequest, resp *planmodifier.ListResponse) {
+	if req.ConfigValue.IsNull() && !req.StateValue.IsNull() && !req.StateValue.IsUnknown() &&
+		(req.PlanValue.IsUnknown() || req.PlanValue.IsNull()) {
+		resp.PlanValue = req.StateValue
+		return
+	}
+	if req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	elems := req.PlanValue.Elements()
+	if len(elems) == 0 {
+		return
+	}
+	type entry struct {
+		canonical string
+		value     types.Object
+	}
+	entries := make([]entry, 0, len(elems))
+	for _, elem := range elems {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsUnknown() || obj.IsNull() {
+			return
+		}
+		attrs := obj.Attributes()
+		drive, ok := attrs["drive_letter"].(types.String)
+		if !ok || drive.IsUnknown() || drive.IsNull() {
+			return
+		}
+		canonical, err := winclient.NormalizePagefileDriveLetter(drive.ValueString())
+		if err != nil {
+			return
+		}
+		newAttrs := make(map[string]attr.Value, len(attrs))
+		for k, v := range attrs {
+			newAttrs[k] = v
+		}
+		newAttrs["drive_letter"] = types.StringValue(canonical)
+		newObj, diags := types.ObjectValue(pagefileVolumeElementAttrTypes(), newAttrs)
+		if diags.HasError() {
+			return
+		}
+		entries = append(entries, entry{canonical: canonical, value: newObj})
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].canonical < entries[j].canonical })
+	vals := make([]attr.Value, 0, len(entries))
+	for _, e := range entries {
+		vals = append(vals, e.value)
+	}
+	newList, diags := types.ListValue(pagefileVolumeElementObjectType(), vals)
+	if diags.HasError() {
+		return
+	}
+	resp.PlanValue = newList
+}
+
+// windowsPagefileVolumesPlanModifierFunc returns the volumes plan modifier.
+func windowsPagefileVolumesPlanModifierFunc() planmodifier.List {
+	return windowsPagefileVolumesPlanModifier{}
+}
+
 // Metadata sets the resource type name ("windows_pagefile").
 func (r *windowsPagefileResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_pagefile"
@@ -191,6 +280,7 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 			"volumes": schema.ListNestedAttribute{
 				Optional:            true,
 				Computed:            true,
+				PlanModifiers:       []planmodifier.List{windowsPagefileVolumesPlanModifierFunc()},
 				Description:         "Authoritative per-volume pending configuration in custom mode (automatic_managed=false), as a ListNestedAttribute sorted canonically by drive letter. Each element asserts the complete pending state for that drive: sized volumes become PagingFiles entries, no_pagefile=true elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or automatic_managed=true); setting an explicit list replaces the whole PagingFiles value.",
 				MarkdownDescription: "Authoritative per-volume pending configuration in custom mode (`automatic_managed=false`), sorted canonically by drive letter. Each element asserts the complete pending state for that drive: sized volumes become `PagingFiles` entries, `no_pagefile=true` elements assert the drive has no entry. In automatic mode state projects an empty list. On import the live pending list is adopted into state, and the configuration must then declare it (or `automatic_managed=true`); setting an explicit list replaces the whole `PagingFiles` value.",
 				NestedObject: schema.NestedAttributeObject{
@@ -352,13 +442,11 @@ func (v windowsPagefileConfigValidator) ValidateResource(ctx context.Context, re
 		}
 		return
 	}
-	var elems []windowsPagefileVolumeModel
-	diags = volumes.ElementsAs(ctx, &elems, false)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if automaticManaged && len(elems) > 0 {
+	// Element count via the raw list (ElementsAs into a struct would
+	// reject partially unknown elements before the unknown deferral
+	// below can run).
+	elemCount := len(volumes.Elements())
+	if automaticManaged && elemCount > 0 {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("volumes"),
 			"Volumes forbidden in automatic mode",
@@ -366,7 +454,7 @@ func (v windowsPagefileConfigValidator) ValidateResource(ctx context.Context, re
 		)
 		return
 	}
-	if !automaticManaged && len(elems) == 0 {
+	if !automaticManaged && elemCount == 0 {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("volumes"),
 			"Missing pagefile volumes",
@@ -374,37 +462,50 @@ func (v windowsPagefileConfigValidator) ValidateResource(ctx context.Context, re
 		)
 		return
 	}
-	if automaticManaged || len(elems) == 0 {
+	if automaticManaged || elemCount == 0 {
 		return
 	}
 	// Nested rules delegate to the same winclient validation used at apply
 	// time so plan and apply cannot drift apart: drive-letter canonical
 	// duplicates, no_pagefile/size exclusivity, and the size-pair rules.
 	// Null sizes on a sized volume are required-attribute violations the
-	// int64 range validators cannot express.
+	// int64 range validators cannot express. Unknown values defer the
+	// nested check entirely: an unknown no_pagefile or either size cannot
+	// be judged yet (treating unknown as known-false/zero would raise a
+	// spurious "Missing pagefile sizes" at validate time). The raw
+	// elements are inspected so partially unknown objects decode cleanly.
 	input := winclient.PagefileInput{AutomaticManaged: false}
-	for _, e := range elems {
-		if e.DriveLetter.IsUnknown() {
+	for _, elem := range volumes.Elements() {
+		obj, ok := elem.(types.Object)
+		if !ok || obj.IsUnknown() || obj.IsNull() {
 			return
 		}
-		noPagefile := !e.NoPagefile.IsNull() && !e.NoPagefile.IsUnknown() && e.NoPagefile.ValueBool()
-		if !noPagefile && (e.InitialSizeMB.IsNull() || e.InitialSizeMB.IsUnknown() || e.MaximumSizeMB.IsNull() || e.MaximumSizeMB.IsUnknown()) {
+		attrs := obj.Attributes()
+		driveLetter, _ := attrs["drive_letter"].(types.String)
+		initialSize, _ := attrs["initial_size_mb"].(types.Int64)
+		maximumSize, _ := attrs["maximum_size_mb"].(types.Int64)
+		noPagefileAttr, _ := attrs["no_pagefile"].(types.Bool)
+		if driveLetter.IsUnknown() || initialSize.IsUnknown() || maximumSize.IsUnknown() || noPagefileAttr.IsUnknown() {
+			return
+		}
+		noPagefile := !noPagefileAttr.IsNull() && noPagefileAttr.ValueBool()
+		if !noPagefile && (initialSize.IsNull() || maximumSize.IsNull()) {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("volumes"),
 				"Missing pagefile sizes",
-				fmt.Sprintf("volume %q: initial_size_mb and maximum_size_mb are required unless no_pagefile = true (use the 0/0 pair for a system-managed size).", e.DriveLetter.ValueString()),
+				fmt.Sprintf("volume %q: initial_size_mb and maximum_size_mb are required unless no_pagefile = true (use the 0/0 pair for a system-managed size).", driveLetter.ValueString()),
 			)
 			return
 		}
 		vol := winclient.PagefileVolumeInput{
-			DriveLetter: e.DriveLetter.ValueString(),
+			DriveLetter: driveLetter.ValueString(),
 			NoPagefile:  noPagefile,
 		}
-		if !e.InitialSizeMB.IsNull() && !e.InitialSizeMB.IsUnknown() {
-			vol.InitialSizeMB = e.InitialSizeMB.ValueInt64()
+		if !initialSize.IsNull() {
+			vol.InitialSizeMB = initialSize.ValueInt64()
 		}
-		if !e.MaximumSizeMB.IsNull() && !e.MaximumSizeMB.IsUnknown() {
-			vol.MaximumSizeMB = e.MaximumSizeMB.ValueInt64()
+		if !maximumSize.IsNull() {
+			vol.MaximumSizeMB = maximumSize.ValueInt64()
 		}
 		input.Volumes = append(input.Volumes, vol)
 	}
@@ -501,7 +602,10 @@ func (r *windowsPagefileResource) Create(ctx context.Context, req resource.Creat
 // configuration. The singleton always exists, so a read failure surfaces
 // an error diagnostic instead of silently removing the resource; a changed
 // MachineGuid simply refreshes the ID. Drift compares the pending
-// configuration only: active_volumes/reboot_required never diff.
+// configuration only: active_volumes/reboot_required never diff. No
+// reboot/state warnings are emitted on refresh — those warnings belong
+// to the mutating operations (Create/Update/Delete-restore) only, so a
+// pending reboot does not warn on every plan.
 func (r *windowsPagefileResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsPagefileModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -530,8 +634,6 @@ func (r *windowsPagefileResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	maybeWarnPagefileReboot(&resp.Diagnostics, live)
-	addPagefileStateWarnings(&resp.Diagnostics, live)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
@@ -540,9 +642,12 @@ func (r *windowsPagefileResource) Read(ctx context.Context, req resource.ReadReq
 // ---------------------------------------------------------------------------
 
 // Update applies the new pending configuration in place via the same Set
-// funnel as Create (no attribute is ForceNew); the restore snapshot
-// captured at Create time is left untouched (restore always returns to
-// the pre-existing configuration, not to the previous plan).
+// funnel as Create (no attribute is ForceNew). An existing restore
+// snapshot is never overwritten (restore always returns to the
+// pre-existing configuration, not to the previous plan); but when the
+// plan enables restore_on_destroy and no snapshot exists yet (the flag
+// was flipped false -> true after Create), the live pre-update state is
+// captured before Set so a later destroy can still restore.
 func (r *windowsPagefileResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsPagefileModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -568,6 +673,34 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 	resp.Diagnostics.Append(inDiags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// Restore snapshot: never overwrite an existing one, but capture the
+	// live pre-update state when restore_on_destroy is being enabled on
+	// an update that has no snapshot yet (flipped false -> true after
+	// Create, which only snapshots at Create/import time). Capture
+	// happens before Set so the snapshot is the pre-existing
+	// configuration; a capture failure aborts before any host change.
+	if plan.RestoreOnDestroy.ValueBool() {
+		snap, ok := getPagefileSnapshot(ctx, req.Private.GetKey)
+		if ok && snap != nil {
+			// Carry the existing snapshot forward verbatim; never
+			// replace it with the pre-update state.
+			if err := setPagefileSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
+				addPagefileDiag(&resp.Diagnostics, "Error carrying forward pre-existing windows_pagefile state", err)
+				return
+			}
+		} else {
+			pre, err := r.pagefile.Read(ctx)
+			if err != nil {
+				addPagefileDiag(&resp.Diagnostics, "Error reading pre-existing windows_pagefile state", err)
+				return
+			}
+			if err := setPagefileSnapshot(ctx, resp.Private.SetKey, pre); err != nil {
+				addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
+				return
+			}
+		}
 	}
 
 	tflog.Debug(ctx, "Updating windows_pagefile (singleton: applying pending configuration in place)", map[string]any{
@@ -644,17 +777,23 @@ func (r *windowsPagefileResource) Delete(ctx context.Context, req resource.Delet
 	}
 
 	// A snapshot must never be replayed onto a replacement machine: verify
-	// the live host still carries the snapshotted MachineGuid first.
+	// the live host still carries the snapshotted MachineGuid first. An
+	// empty snapshot MachineID is a mismatch too — the guard requires a
+	// non-empty snapshot ID that exactly equals the live host's.
 	live, err := r.pagefile.Read(ctx)
 	if err != nil {
 		addPagefileDiag(&resp.Diagnostics, "Error reading live host before windows_pagefile restore", err)
 		return
 	}
-	if live != nil && snap.MachineID != "" && live.MachineID != "" && snap.MachineID != live.MachineID {
+	liveMachineID := ""
+	if live != nil {
+		liveMachineID = live.MachineID
+	}
+	if strings.TrimSpace(snap.MachineID) == "" || snap.MachineID != liveMachineID {
 		resp.Diagnostics.AddWarning(
 			"Pagefile restore skipped: machine mismatch",
 			fmt.Sprintf("restore_on_destroy is set, but the snapshot was captured on machine %s while the live host reports MachineGuid %s. Leaving the host untouched.",
-				snap.MachineID, live.MachineID),
+				snap.MachineID, liveMachineID),
 		)
 		return
 	}

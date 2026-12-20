@@ -32,8 +32,11 @@
 //	                           Set, missing MachineGuid
 //	Read                     — drift refresh, machine change updates id
 //	                           (never removed), automatic projection,
-//	                           spelling preserved, errors
-//	Update                   — in-place Set funnel, snapshot untouched,
+//	                           spelling preserved, errors, and no
+//	                           reboot/state warnings on refresh
+//	Update                   — in-place Set funnel, snapshot untouched
+//	                           when present, snapshot captured when
+//	                           restore_on_destroy is newly enabled,
 //	                           errors, invalid input
 //	Delete                   — default no-op, restore re-applies snapshot
 //	                           (custom and automatic), missing/corrupt/
@@ -60,6 +63,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -172,6 +176,33 @@ func pfNullVolumesValue() tftypes.Value {
 func pfUnknownVolumesValue() tftypes.Value {
 	return tftypes.NewValue(pfVolumesListType(), tftypes.UnknownValue)
 }
+
+// pfVolumesValueRaw builds a volumes list from raw per-element attribute
+// values (for elements carrying unknown attributes).
+func pfVolumesValueRaw(elems []map[string]tftypes.Value) tftypes.Value {
+	vals := make([]tftypes.Value, 0, len(elems))
+	for _, e := range elems {
+		vals = append(vals, tftypes.NewValue(pfVolumeElemObjType(), e))
+	}
+	return tftypes.NewValue(pfVolumesListType(), vals)
+}
+
+func pfRawVolume(drive tftypes.Value, initial, maximum, noPage tftypes.Value) map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"drive_letter":    drive,
+		"initial_size_mb": initial,
+		"maximum_size_mb": maximum,
+		"no_pagefile":     noPage,
+	}
+}
+
+func pfStrVal(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+func pfNumVal(n int64) tftypes.Value  { return tftypes.NewValue(tftypes.Number, n) }
+func pfBoolVal(b bool) tftypes.Value  { return tftypes.NewValue(tftypes.Bool, b) }
+func pfUnknownVal(ty tftypes.Type) tftypes.Value {
+	return tftypes.NewValue(ty, tftypes.UnknownValue)
+}
+func pfNullVal(ty tftypes.Type) tftypes.Value { return tftypes.NewValue(ty, nil) }
 
 func pfActiveElemObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
@@ -335,6 +366,11 @@ func TestWindowsPagefileResource_Schema(t *testing.T) {
 	}
 	if !volAttr.Optional || !volAttr.Computed {
 		t.Error("volumes must be Optional+Computed")
+	}
+	if len(volAttr.PlanModifiers) != 1 {
+		t.Errorf("volumes must carry exactly one plan modifier (UseState-when-unconfigured + canonical sort), got %d", len(volAttr.PlanModifiers))
+	} else if _, ok := volAttr.PlanModifiers[0].(windowsPagefileVolumesPlanModifier); !ok {
+		t.Errorf("volumes plan modifier = %T, want windowsPagefileVolumesPlanModifier", volAttr.PlanModifiers[0])
 	}
 	driveAttr, ok := volAttr.NestedObject.Attributes["drive_letter"].(schema.StringAttribute)
 	if !ok || !driveAttr.Required || len(driveAttr.Validators) == 0 {
@@ -667,6 +703,38 @@ func TestWindowsPagefileConfigValidator_Matrix(t *testing.T) {
 				"volumes": pfUnknownVolumesValue(),
 			},
 		},
+		{
+			name: "unknown no_pagefile defers the size requirement",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValueRaw([]map[string]tftypes.Value{
+					pfRawVolume(pfStrVal("C:"), pfNullVal(tftypes.Number), pfNullVal(tftypes.Number), pfUnknownVal(tftypes.Bool)),
+				}),
+			},
+		},
+		{
+			name: "unknown initial size defers the size requirement",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValueRaw([]map[string]tftypes.Value{
+					pfRawVolume(pfStrVal("C:"), pfUnknownVal(tftypes.Number), pfNumVal(2048), pfBoolVal(false)),
+				}),
+			},
+		},
+		{
+			name: "unknown maximum size defers the size requirement",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValueRaw([]map[string]tftypes.Value{
+					pfRawVolume(pfStrVal("C:"), pfNumVal(1024), pfUnknownVal(tftypes.Number), pfBoolVal(false)),
+				}),
+			},
+		},
+		{
+			name: "unknown drive letter defers validation",
+			over: map[string]tftypes.Value{
+				"volumes": pfVolumesValueRaw([]map[string]tftypes.Value{
+					pfRawVolume(pfUnknownVal(tftypes.String), pfNumVal(1024), pfNumVal(2048), pfBoolVal(false)),
+				}),
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := pfConfig(t, tc.over)
@@ -687,6 +755,132 @@ func TestWindowsPagefileConfigValidator_Matrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// volumes plan modifier (canonical sort + UseState when unconfigured)
+// ---------------------------------------------------------------------------
+
+func pfTypesVolume(drive types.String, initial, maximum types.Int64, noPage types.Bool) types.Object {
+	return types.ObjectValueMust(pagefileVolumeElementAttrTypes(), map[string]attr.Value{
+		"drive_letter":    drive,
+		"initial_size_mb": initial,
+		"maximum_size_mb": maximum,
+		"no_pagefile":     noPage,
+	})
+}
+
+func pfTypesVolumesList(elems ...types.Object) types.List {
+	vals := make([]attr.Value, 0, len(elems))
+	for _, e := range elems {
+		vals = append(vals, e)
+	}
+	return types.ListValueMust(pagefileVolumeElementObjectType(), vals)
+}
+
+func pfApplyVolumesModifier(t *testing.T, planned, cfg, stateVal types.List) types.List {
+	t.Helper()
+	s := windowsPagefileSchemaDefinition(context.Background())
+	volAttr, ok := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("volumes: expected schema.ListNestedAttribute, got %T", s.Attributes["volumes"])
+	}
+	for _, mod := range volAttr.PlanModifiers {
+		resp := &planmodifier.ListResponse{PlanValue: planned}
+		mod.PlanModifyList(context.Background(), planmodifier.ListRequest{
+			Path:        path.Root("volumes"),
+			ConfigValue: cfg,
+			PlanValue:   planned,
+			StateValue:  stateVal,
+			State:       pfState(t, nil),
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("volumes plan modifier diagnostics: %v", resp.Diagnostics)
+		}
+		planned = resp.PlanValue
+	}
+	return planned
+}
+
+func TestWindowsPagefileVolumesPlanModifier_SortsAndCanonicalises(t *testing.T) {
+	planned := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Value(512), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("E:"), types.Int64Null(), types.Int64Null(), types.BoolValue(true)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, pfTypesVolumesList())
+	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
+	if len(vols) != 3 {
+		t.Fatalf("volumes = %+v, want 3 elements", vols)
+	}
+	wantLetters := []string{"C:", "D:", "E:"}
+	for i, want := range wantLetters {
+		if vols[i].DriveLetter.ValueString() != want {
+			t.Errorf("volumes[%d].drive_letter = %q, want canonical %q (sorted)", i, vols[i].DriveLetter.ValueString(), want)
+		}
+	}
+	if vols[0].InitialSizeMB.ValueInt64() != 1024 || vols[0].MaximumSizeMB.ValueInt64() != 2048 {
+		t.Errorf("C: sizes = %v/%v, want preserved 1024/2048", vols[0].InitialSizeMB, vols[0].MaximumSizeMB)
+	}
+	if vols[1].InitialSizeMB.ValueInt64() != 512 || vols[1].MaximumSizeMB.ValueInt64() != 1024 {
+		t.Errorf("D: sizes = %v/%v, want preserved 512/1024", vols[1].InitialSizeMB, vols[1].MaximumSizeMB)
+	}
+	if !vols[2].NoPagefile.ValueBool() || !vols[2].InitialSizeMB.IsNull() {
+		t.Errorf("E: no_pagefile element = %+v, want true with null sizes", vols[2])
+	}
+}
+
+func TestWindowsPagefileVolumesPlanModifier_UseStateWhenUnconfigured(t *testing.T) {
+	emptyState := pfTypesVolumesList()
+	cfgNull := types.ListNull(pagefileVolumeElementObjectType())
+	plannedUnknown := types.ListUnknown(pagefileVolumeElementObjectType())
+
+	// Automatic mode with volumes omitted: the computed list must reuse
+	// the known (empty) prior state instead of staying unknown forever.
+	got := pfApplyVolumesModifier(t, plannedUnknown, cfgNull, emptyState)
+	if got.IsUnknown() || got.IsNull() || len(got.Elements()) != 0 {
+		t.Errorf("unconfigured volumes with known state = %v, want the known empty state list", got)
+	}
+
+	// Create: no known prior state, so the planned value stays unknown.
+	gotCreate := pfApplyVolumesModifier(t, plannedUnknown, cfgNull, types.ListUnknown(pagefileVolumeElementObjectType()))
+	if !gotCreate.IsUnknown() {
+		t.Errorf("unconfigured volumes on create = %v, want unknown", gotCreate)
+	}
+
+	// Known config with an unknown plan (e.g. computed elements pending):
+	// the state is NOT substituted — only unconfigured volumes reuse it.
+	knownCfg := pfTypesVolumesList(pfTypesVolume(types.StringValue("C:"), types.Int64Value(1), types.Int64Value(2), types.BoolValue(false)))
+	gotKnown := pfApplyVolumesModifier(t, plannedUnknown, knownCfg, emptyState)
+	if !gotKnown.IsUnknown() {
+		t.Errorf("known-config unknown plan = %v, want unknown preserved", gotKnown)
+	}
+}
+
+func TestWindowsPagefileVolumesPlanModifier_UnknownElementsLeftUntouched(t *testing.T) {
+	planned := pfTypesVolumesList(
+		pfTypesVolume(types.StringUnknown(), types.Int64Value(512), types.Int64Value(512), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("c"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, pfTypesVolumesList())
+	if !got.Equal(planned) {
+		t.Errorf("plan with an unknown drive letter must be left untouched, got %v want %v", got, planned)
+	}
+}
+
+func TestWindowsPagefileVolumesPlanModifier_SortsWithUnknownSizes(t *testing.T) {
+	planned := pfTypesVolumesList(
+		pfTypesVolume(types.StringValue("d"), types.Int64Unknown(), types.Int64Value(1024), types.BoolValue(false)),
+		pfTypesVolume(types.StringValue("C:"), types.Int64Value(1024), types.Int64Value(2048), types.BoolValue(false)),
+	)
+	got := pfApplyVolumesModifier(t, planned, planned, pfTypesVolumesList())
+	vols := pfModelVolumes(t, windowsPagefileModel{Volumes: got})
+	if len(vols) != 2 || vols[0].DriveLetter.ValueString() != "C:" || vols[1].DriveLetter.ValueString() != "D:" {
+		t.Fatalf("volumes = %+v, want sorted canonical C:,D: despite the unknown size", vols)
+	}
+	if !vols[1].InitialSizeMB.IsUnknown() {
+		t.Errorf("D: initial size = %v, want unknown preserved", vols[1].InitialSizeMB)
 	}
 }
 
@@ -985,6 +1179,7 @@ func TestWindowsPagefileResource_ReadHappyRefreshesDrift(t *testing.T) {
 	live.TotalInitialSizeMB = 1 // stale: projection must recompute
 	live.TotalMaximumSizeMB = 1
 	live.RebootRequired = true
+	live.Warnings = []string{"transient host warning that Read must not surface"}
 	fc := &fakePagefileClient{readOut: live}
 	r := &windowsPagefileResource{pagefile: fc}
 
@@ -1024,8 +1219,8 @@ func TestWindowsPagefileResource_ReadHappyRefreshesDrift(t *testing.T) {
 		actives[0].DriveLetter.ValueString() != "C:" || actives[0].AllocatedSizeMB.ValueInt64() != 1024 {
 		t.Errorf("active_volumes = %+v diags=%v", actives, diags)
 	}
-	if resp.Diagnostics.WarningsCount() == 0 {
-		t.Error("Read with reboot_required must emit the reboot warning")
+	if resp.Diagnostics.WarningsCount() != 0 {
+		t.Errorf("Read must not emit reboot/state warnings on refresh (Create/Update/Delete-restore only), got %s", pfDiagText(resp.Diagnostics))
 	}
 }
 
@@ -1137,7 +1332,10 @@ func TestWindowsPagefileResource_UpdateHappy(t *testing.T) {
 		t.Errorf("Set input = %+v calls=%d", fc.setIn, fc.setCalls)
 	}
 	if raw, _ := resp.Private.GetKey(context.Background(), pagefilePrivateKey); len(raw) != 0 {
-		t.Error("Update must not overwrite the Create-time restore snapshot")
+		t.Error("Update without restore_on_destroy must not capture a snapshot")
+	}
+	if fc.readCall != 0 {
+		t.Errorf("Update without restore_on_destroy must not read for a snapshot, reads=%d", fc.readCall)
 	}
 	var m windowsPagefileModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
@@ -1172,6 +1370,115 @@ func TestWindowsPagefileResource_UpdateErrorAndInvalid(t *testing.T) {
 			t.Error("invalid update must never reach Set")
 		}
 	})
+}
+
+func TestWindowsPagefileResource_UpdateCapturesSnapshotWhenRestoreEnabledWithoutOne(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update: no snapshot was
+	// captured at Create, so the live pre-update state must be captured
+	// before Set (otherwise a later destroy would have nothing to restore).
+	pre := okPagefileState()
+	live := okPagefileState()
+	live.Volumes = []winclient.PagefileVolume{{DriveLetter: "D:", InitialSizeMB: 512, MaximumSizeMB: 1024}}
+	fc := &fakePagefileClient{readOut: pre, setOut: live}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.UpdateRequest{
+		Plan: pfPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+			"volumes":            pfVolumesValue([]pfVolSpec{{drive: "D:", initial: pfI64p(512), maximum: pfI64p(1024)}}),
+		}),
+		State: pfState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.readCall != 1 {
+		t.Errorf("snapshot capture must read the live pre-update state once, reads=%d", fc.readCall)
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+	}
+	raw, diags := resp.Private.GetKey(context.Background(), pagefilePrivateKey)
+	if diags.HasError() || len(raw) == 0 {
+		t.Fatalf("expected a captured snapshot in private state, diags=%v len=%d", diags, len(raw))
+	}
+	var snap winclient.PagefileState
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		t.Fatalf("snapshot decode: %v", err)
+	}
+	if snap.MachineID != pfTestMachineID || len(snap.Volumes) != 1 ||
+		snap.Volumes[0].DriveLetter != "C:" || snap.Volumes[0].InitialSizeMB != 1024 {
+		t.Errorf("captured snapshot = %+v, want the pre-update live state (C: 1024/2048)", snap)
+	}
+}
+
+func TestWindowsPagefileResource_UpdateNeverOverwritesExistingSnapshot(t *testing.T) {
+	// A snapshot captured at Create must survive Update verbatim: Update
+	// must not re-read/replace it with the pre-update state.
+	existing := okPagefileState()
+	existing.Volumes = []winclient.PagefileVolume{{DriveLetter: "E:", InitialSizeMB: 256, MaximumSizeMB: 256}}
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.UpdateRequest{
+		Plan: pfPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: pfState(t, nil),
+	}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), pagefilePrivateKey, pfMarshalSnapshot(t, existing)); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.readCall != 0 {
+		t.Errorf("existing snapshot must not trigger a pre-update read, reads=%d", fc.readCall)
+	}
+	raw, _ := resp.Private.GetKey(context.Background(), pagefilePrivateKey)
+	var snap winclient.PagefileState
+	if len(raw) == 0 || json.Unmarshal(raw, &snap) != nil {
+		t.Fatalf("expected the existing snapshot carried forward, raw len=%d", len(raw))
+	}
+	if len(snap.Volumes) != 1 || snap.Volumes[0].DriveLetter != "E:" || snap.Volumes[0].InitialSizeMB != 256 {
+		t.Errorf("snapshot after Update = %+v, want the original Create-time snapshot verbatim", snap)
+	}
+}
+
+func TestWindowsPagefileResource_UpdateSnapshotCaptureFailureAbortsBeforeSet(t *testing.T) {
+	fc := &fakePagefileClient{
+		readErr: winclient.NewPagefileError(winclient.PagefileErrorAccessDenied, "denied", nil, nil),
+		setOut:  okPagefileState(),
+	}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	req := resource.UpdateRequest{
+		Plan: pfPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: pfState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: pfState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.setCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1612,28 @@ func TestWindowsPagefileResource_DeleteRestoreMachineMismatchWarns(t *testing.T)
 	}
 	if fc.setCalls != 0 {
 		t.Error("snapshot must never be replayed onto a different machine")
+	}
+}
+
+func TestWindowsPagefileResource_DeleteRestoreEmptyMachineIDWarns(t *testing.T) {
+	// An empty snapshot MachineID must count as a mismatch: the guard
+	// requires a non-empty snapshot ID equal to the live host's, otherwise
+	// a snapshot with a lost ID would be replayed unchecked.
+	snap := okPagefileState()
+	snap.MachineID = ""
+	fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+	r := &windowsPagefileResource{pagefile: fc}
+
+	resp := &resource.DeleteResponse{State: pfState(t, nil)}
+	r.Delete(context.Background(), pfDeleteReqWithSnapshot(t, snap), resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("empty snapshot MachineID must warn, not error: %s", pfDiagText(resp.Diagnostics))
+	}
+	if !strings.Contains(pfDiagText(resp.Diagnostics), "machine mismatch") {
+		t.Errorf("expected machine-mismatch warning for empty snapshot MachineID, got %s", pfDiagText(resp.Diagnostics))
+	}
+	if fc.setCalls != 0 {
+		t.Error("snapshot with empty MachineID must never be replayed")
 	}
 }
 
