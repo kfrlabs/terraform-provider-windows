@@ -698,12 +698,7 @@ func pendingConfigsEqual(a, b *PagefileState) bool {
 func pagefileStateToInputVolumes(state *PagefileState) []PagefileVolumeInput {
 	out := make([]PagefileVolumeInput, 0, len(state.Volumes))
 	for _, v := range state.Volumes {
-		out = append(out, PagefileVolumeInput{
-			DriveLetter:   v.DriveLetter,
-			InitialSizeMB: v.InitialSizeMB,
-			MaximumSizeMB: v.MaximumSizeMB,
-			NoPagefile:    v.NoPagefile,
-		})
+		out = append(out, PagefileVolumeInput(v))
 	}
 	return out
 }

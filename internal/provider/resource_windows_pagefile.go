@@ -811,12 +811,7 @@ func pagefileSnapshotToInput(snap *winclient.PagefileState) winclient.PagefileIn
 		return in
 	}
 	for _, v := range snap.Volumes {
-		in.Volumes = append(in.Volumes, winclient.PagefileVolumeInput{
-			DriveLetter:   v.DriveLetter,
-			InitialSizeMB: v.InitialSizeMB,
-			MaximumSizeMB: v.MaximumSizeMB,
-			NoPagefile:    v.NoPagefile,
-		})
+		in.Volumes = append(in.Volumes, winclient.PagefileVolumeInput(v))
 	}
 	return in
 }

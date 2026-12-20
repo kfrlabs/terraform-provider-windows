@@ -186,10 +186,6 @@ func pfActiveListType() tftypes.List {
 	return tftypes.List{ElementType: pfActiveElemObjType()}
 }
 
-func pfEmptyActiveValue() tftypes.Value {
-	return tftypes.NewValue(pfActiveListType(), []tftypes.Value{})
-}
-
 func pfObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 		"id":                    tftypes.String,
@@ -452,8 +448,14 @@ func TestWindowsPagefileResource_Configure(t *testing.T) {
 
 func TestWindowsPagefileResource_DriveLetterValidator(t *testing.T) {
 	s := windowsPagefileSchemaDefinition(context.Background())
-	volAttr := s.Attributes["volumes"].(schema.ListNestedAttribute)
-	driveAttr := volAttr.NestedObject.Attributes["drive_letter"].(schema.StringAttribute)
+	volAttr, ok := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("expected schema.ListNestedAttribute, got %T", volAttr)
+	}
+	driveAttr, ok := volAttr.NestedObject.Attributes["drive_letter"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("expected schema.StringAttribute, got %T", driveAttr)
+	}
 	if len(driveAttr.Validators) == 0 {
 		t.Fatal("drive_letter must carry the regex validator")
 	}
@@ -488,9 +490,15 @@ func TestWindowsPagefileResource_DriveLetterValidator(t *testing.T) {
 
 func TestWindowsPagefileResource_SizeValidators(t *testing.T) {
 	s := windowsPagefileSchemaDefinition(context.Background())
-	volAttr := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	volAttr, ok := s.Attributes["volumes"].(schema.ListNestedAttribute)
+	if !ok {
+		t.Fatalf("expected schema.ListNestedAttribute, got %T", volAttr)
+	}
 	for _, name := range []string{"initial_size_mb", "maximum_size_mb"} {
-		ia := volAttr.NestedObject.Attributes[name].(schema.Int64Attribute)
+		ia, ok := volAttr.NestedObject.Attributes[name].(schema.Int64Attribute)
+		if !ok {
+			t.Fatalf("%s: expected schema.Int64Attribute, got %T", name, ia)
+		}
 		if len(ia.Validators) == 0 {
 			t.Fatalf("%s must carry the range validator", name)
 		}
