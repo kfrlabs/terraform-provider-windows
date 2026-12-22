@@ -4,43 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Resources
 
 #### Added
 
-- `windows_ssh_server` resource: manages the OpenSSH Server (sshd)
-  singleton in place — `sshd_config` global directives (`Port`,
-  `PasswordAuthentication`, `PubkeyAuthentication`,
-  `PermitEmptyPasswords`, `StrictModes`) with atomic temp-file writes,
-  `sshd -t` validation and restart only on effective config change,
-  host key generation with strict ACLs, per-user `authorized_keys`
-  management, plus the `sshd` service state/startup and the inbound
-  firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
-  pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
-  Enhanced surface: advanced directives (`kex_algorithms`/`ciphers`/`macs`/
-  `host_key_algorithms`, `authentication_methods`, `listen_addresses`,
-  `address_family`, `protocol`, `log_level`, `syslog_facility`,
-  `max_auth_tries`, `max_sessions`, `max_startups`, `login_grace_time`,
-  `client_alive_interval`, `client_alive_count_max`), `subsystems`, managed
-  `match_blocks`, `extra_config_lines`, managed `host_keys` with
-  `host_key_regenerate_on_change` rotation (strict SYSTEM ACLs before swap),
-  and computed `authorized_keys_paths`. Provisioning is delegated to
-  `windows_capability` (`OpenSSH.Server~~~~0.0.1.0`) — this resource never
-  installs or uninstalls OpenSSH.
-- New `windows_language_pack` resource: installs a Windows language pack
-  via Features on Demand capability (`Add-WindowsCapability`) or DISM
-  `.cab` (`Add-WindowsPackage`) and configures system/user UI language
-  (`Set-WinSystemLocale` / `Set-WinUserLanguageList` /
-  `Set-WinUILanguageOverride`), input methods and regional format
-  (`Set-Culture`) with reboot tracking. One resource instance manages a
-  single BCP-47 language tag (`language` is Required + ForceNew, the
-  Terraform ID); multi-language setups use one instance per tag
-  (`for_each` / `count`). `type` (`LanguagePack` / `LanguageInterfacePack`
-  / `FeatureOnDemand`) and `install_via_capability` are ForceNew; UI,
-  input-method, regional-format, optional Speech/Handwriting/OCR
-  capabilities and `remove_unused_languages` pruning apply in place.
-  `reboot_required` reports a pending reboot (the provider never reboots
-  automatically). Import by BCP-47 tag (e.g. `fr-FR`).
 - `windows_capability` resource: manages a single Windows Capability
   (Feature on Demand) via `Get/Add/Remove-WindowsCapability` — installs
   only if not present, destroy removes only if present. One capability
@@ -67,17 +36,34 @@ All notable changes to this project will be documented in this file.
   (or import) time. Import by any non-empty ID (the live pending
   configuration is adopted). `timeouts` default to 10m.
 
+#### Changed
+
+- `windows_ssh_server` resource (#521): enhanced surface — advanced
+  directives (`kex_algorithms`/`ciphers`/`macs`/`host_key_algorithms`,
+  `authentication_methods`, `listen_addresses`, `address_family`,
+  `protocol`, `log_level`, `syslog_facility`, `max_auth_tries`,
+  `max_sessions`, `max_startups`, `login_grace_time`,
+  `client_alive_interval`, `client_alive_count_max`), `subsystems`,
+  managed `match_blocks`, `extra_config_lines`, managed `host_keys` with
+  `host_key_regenerate_on_change` rotation (strict SYSTEM ACLs before
+  swap), and computed `authorized_keys_paths`. Provisioning is delegated
+  to `windows_capability` (`OpenSSH.Server~~~~0.0.1.0`) — this resource
+  never installs or uninstalls OpenSSH.
+
 ### Data Sources
 
 #### Added
 
-- `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
-- `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
-- `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
-- `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
-- `windows_ssh_server` data source: singleton read-only view of the OpenSSH Server (sshd) state without managing it — no lookup keys; reports the effective `sshd_config` global directives (`port`, `password_authentication`, `pubkey_authentication`, `permit_empty_passwords`, `strict_modes`), the `sshd` service `service_startup`/`service_state`, `firewall_enabled`, SHA256 `host_key_fingerprints` and drift-detection `config_hash` (a missing sshd installation is a hard read error). Full effective view: advanced gap-4 directives, `subsystems`, managed `authorized_keys` with `authorized_keys_paths`, **all** effective `match_blocks` (managed and unmanaged), `global_directives`, raw `effective_config`, discovered `host_keys` and `host_public_keys`.
 - `windows_capability` data source: reads the observed state of a single Windows Capability (Feature on Demand) without managing it — lookup by exact `name` (e.g. `OpenSSH.Server~~~~0.0.1.0`); reports `display_name`, `install_state` and `installed` (true exactly when Installed; NotPresent/Staged/pending states still succeed) plus `restart_pending`; a name absent from the host catalog is a hard read error.
 - `windows_pagefile` data source: singleton read-only view of the Windows pagefile pending configuration without managing it — no lookup keys; reports the pending `automatic_managed` mode, the per-volume `volumes` (`no_pagefile` always `false`: drives absent from the pending registry value are never synthesised as assertions), `total_initial_size_mb`/`total_maximum_size_mb` (zero in automatic mode), the runtime `active_volumes` and `reboot_required` when pending changes still need a reboot to take effect. The Terraform ID is the host MachineGuid; `timeouts.read` defaults to 10m like the twin resource.
+
+#### Changed
+
+- `windows_ssh_server` data source (#521): full effective view —
+  advanced gap-4 directives, `subsystems`, managed `authorized_keys`
+  with `authorized_keys_paths`, **all** effective `match_blocks`
+  (managed and unmanaged), `global_directives`, raw `effective_config`,
+  discovered `host_keys` and `host_public_keys`.
 
 ### Changed
 
@@ -100,15 +86,12 @@ All notable changes to this project will be documented in this file.
   five defaults and leaving sshd running; unmanaged Match blocks,
   unknown directives and key files themselves are left untouched
   (host key files remain on disk as residue).
+- Dependencies: `golang.org/x/crypto` 0.60.0 → 0.61.0, with
+  `golang.org/x/sys`, `golang.org/x/text`, `golang.org/x/tools` and
+  `golang.org/x/mod` (#510).
 
 ### Fixed
 
-- Release pipeline: SBOMs are no longer listed in `SHA256SUMS`
-  (dedicated `sbom` ID in `.goreleaser.yml` + `checksum.ids: [default]`).
-  The Terraform Registry accepts only zip and manifest entries in the
-  checksummed set and rejected the v0.5.0 assets for their
-  `.sbom.json` lines, so the version never appeared in the registry.
-  A `release-check` step now fails if SBOMs re-enter `SHA256SUMS`.
 - `windows_file`: `terraform validate` no longer falsely rejects a
   variable/local/ternary-derived `source_url_sha256` as missing — the CV-4
   (`download_on = "target"`) check and the plaintext-HTTP digest gate now
@@ -165,7 +148,7 @@ All notable changes to this project will be documented in this file.
   `host_keys[].type`/`bits`/`path`/`public_key`, and comment-only
   `.pub` changes no longer churn the computed list).
 
-## [0.5.0] - 2026-12-12
+## [0.5.0] - 2026-12-19
 
 ### Security
 
@@ -277,6 +260,41 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `windows_ssh_server` resource (#515): manages the OpenSSH Server
+  (sshd) singleton in place — `sshd_config` global directives (`Port`,
+  `PasswordAuthentication`, `PubkeyAuthentication`,
+  `PermitEmptyPasswords`, `StrictModes`) with atomic temp-file writes,
+  `sshd -t` validation and restart only on effective config change, host
+  key generation with strict ACLs, per-user `authorized_keys`
+  management, plus the `sshd` service state/startup and the inbound
+  firewall rule. Destroy never uninstalls OpenSSH (restores `Port 22` +
+  pubkey defaults, leaves sshd running). Import by the fixed id `sshd`.
+- New `windows_language_pack` resource: installs a Windows language pack
+  via Features on Demand capability (`Add-WindowsCapability`) or DISM
+  `.cab` (`Add-WindowsPackage`) and configures system/user UI language
+  (`Set-WinSystemLocale` / `Set-WinUserLanguageList` /
+  `Set-WinUILanguageOverride`), input methods and regional format
+  (`Set-Culture`) with reboot tracking. One resource instance manages a
+  single BCP-47 language tag (`language` is Required + ForceNew, the
+  Terraform ID); multi-language setups use one instance per tag
+  (`for_each` / `count`). `type` (`LanguagePack` / `LanguageInterfacePack`
+  / `FeatureOnDemand`) and `install_via_capability` are ForceNew; UI,
+  input-method, regional-format, optional Speech/Handwriting/OCR
+  capabilities and `remove_unused_languages` pruning apply in place.
+  `reboot_required` reports a pending reboot (the provider never reboots
+  automatically). Import by BCP-47 tag (e.g. `fr-FR`).
+- `windows_iis_binding` data source: reads the observed state of an existing IIS binding (site_name + binding_information) without managing it.
+- `windows_partition` data source: reads the observed state of one existing partition without managing it — lookup by `disk_unique_id` plus `guid` (GPT) or `offset_bytes` (MBR); protected partitions are refused with `protected_storage`.
+- `windows_dsc_resource` data source: reads the live state of one Windows DSC resource instance without managing it — lookup by `module_name` + `resource_name` with optional `module_version` pin and `properties` Test/Get input; reports `in_desired_state`, redacted `current_state_json`, `resolved_module_version` and `reboot_required` (Test/Get only, never Set; no credential inputs).
+- `windows_language_pack` data source: reads the installed language pack state plus live UI/input/culture settings for one BCP-47 language tag without managing it — lookup by `language`; reports `installed`, `capability_name`, live `system_ui_language`/`user_ui_languages`/`input_methods`/`regional_format`, Speech/Handwriting/OCR FoD states and `reboot_required` (a missing pack is a hard read error).
+- `windows_ssh_server` data source (#515): singleton read-only view of
+  the OpenSSH Server (sshd) state without managing it — no lookup keys;
+  reports the effective `sshd_config` global directives (`port`,
+  `password_authentication`, `pubkey_authentication`,
+  `permit_empty_passwords`, `strict_modes`), the `sshd` service
+  `service_startup`/`service_state`, `firewall_enabled`, SHA256
+  `host_key_fingerprints` and drift-detection `config_hash` (a missing
+  sshd installation is a hard read error).
 - `windows_legacy_package`: new `display_name_match` attribute
   (`legacy`/`wildcard`/`regex`/`exact`, default `legacy`) selecting how
   `display_name_pattern` is evaluated against `DisplayName` (#405).
@@ -704,6 +722,25 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Release pipeline: SBOMs are no longer listed in `SHA256SUMS`
+  (dedicated `sbom` ID in `.goreleaser.yml` + `checksum.ids: [default]`).
+  The Terraform Registry accepts only zip and manifest entries in the
+  checksummed set and rejected the v0.5.0 assets for their
+  `.sbom.json` lines, so the version never appeared in the registry.
+  A `release-check` step now fails if SBOMs re-enter `SHA256SUMS`.
+- `windows_iis_binding` (#483): `protocol` and `certificate_store_name`
+  are now validated case-insensitively and the configured spelling is
+  preserved in plan, so a value such as `HTTP` no longer fails
+  validation or produces a perpetual diff against the canonical `http`
+  read back from IIS (F19). Concurrent binding writes that starve on the
+  global IIS configuration write lock now fail with an actionable
+  diagnostic recommending `-parallelism=1` or larger `timeouts` (F34).
+- `windows_iis_app_pool` (#484): the recycling read-back right after an
+  update no longer returns stale values (e.g.
+  `recycling_private_memory_kb` read as `0`) that surfaced as Terraform
+  "Provider produced inconsistent result" errors; the provider now polls
+  until the written recycling fields are visible (F10). Pool names
+  containing braces are rejected at plan time (F01).
 - `windows_dsc_resource`: the provider no longer fails to compile on 32-bit
   targets (`386`, `arm`), which would have broken the next release
   (`math.MaxInt64` compared to a `uint`). Found by the GoReleaser snapshot
