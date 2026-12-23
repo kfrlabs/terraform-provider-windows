@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-22
+## [0.6.0] - 2026-12-23
 
 ### Resources
 
@@ -89,6 +89,8 @@ All notable changes to this project will be documented in this file.
 - Dependencies: `golang.org/x/crypto` 0.60.0 → 0.61.0, with
   `golang.org/x/sys`, `golang.org/x/text`, `golang.org/x/tools` and
   `golang.org/x/mod` (#510).
+- Dependencies: `golang.org/x/crypto` 0.61.0 → 0.62.0, with
+  `golang.org/x/net` 0.64.0 → 0.65.0 (#523).
 
 ### Fixed
 
