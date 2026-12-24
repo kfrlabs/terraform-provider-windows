@@ -38,3 +38,12 @@ resource "windows_winget_package" "windows_terminal" {
   package_id = "9N0DX20HK701"
   source     = "msstore"
 }
+
+# Tracked: converge to the latest catalog version on every apply where a
+# newer version is known. Tracked upgrades never re-apply `override`
+# and never downgrade (a newer installed version is left untouched).
+resource "windows_winget_package" "7zip_tracked" {
+  package_id   = "7zip.7zip"
+  source       = "winget"
+  track_latest = true
+}

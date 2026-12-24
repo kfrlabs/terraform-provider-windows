@@ -4,6 +4,33 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- `windows_winget_package` resource (#527): opt-in `track_latest` mode
+  (`version` must be null) that converges the installed package to the
+  latest catalog version whenever a strictly newer version is known —
+  tracked upgrades never downgrade and never re-apply `override` — plus
+  computed `available_version` and `is_update_available` attributes
+  (empty `available_version` means unknown, not a guarantee of being
+  up to date).
+
+#### Changed
+
+- `windows_winget_package` resource (#527): `version = "latest"` (any
+  case) is now rejected at validation time pointing to
+  `track_latest = true`; previously it passed validation and failed
+  remotely as version_not_available.
+
+### Data Sources
+
+#### Changed
+
+- `windows_winget_package` data source (#527): `available_version` and
+  `is_update_available` now return real values (strictly-newer
+  availability from the catalog probe) instead of hardcoded stubs.
+
 ## [0.6.0] - 2026-12-23
 
 ### Resources
