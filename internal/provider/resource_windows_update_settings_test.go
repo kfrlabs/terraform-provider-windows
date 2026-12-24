@@ -1415,6 +1415,43 @@ func TestUpdateSettingsImport_HappyPathAndWhitespace(t *testing.T) {
 	}
 }
 
+// TestUpdateSettingsImport_UnconfiguredClient_NoPanicDiagnostic is the
+// direct regression test for the review fix: with a nil client (Configure
+// never ran) and a valid singleton ID, ImportState must fail closed with a
+// "Provider not configured" diagnostic instead of dereferencing the nil
+// client. The trimmed ID also passes validation, so it hits the same guard.
+func TestUpdateSettingsImport_UnconfiguredClient_NoPanicDiagnostic(t *testing.T) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("ImportState with nil client panicked: %v", rec)
+		}
+	}()
+	r := &windowsUpdateSettingsResource{}
+	if r.client != nil {
+		t.Fatal("zero-value resource must start with a nil client")
+	}
+	for _, id := range []string{"windows_update_settings", "  windows_update_settings  "} {
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: usTestSchema(t)}}
+		r.ImportState(context.Background(), resource.ImportStateRequest{ID: id}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("ImportState(%q) with nil client must fail, got success", id)
+			continue
+		}
+		found := false
+		for _, d := range resp.Diagnostics.Errors() {
+			if strings.Contains(d.Summary(), "Provider not configured") {
+				found = true
+			}
+			if strings.Contains(d.Summary(), "Invalid import ID") {
+				t.Errorf("ImportState(%q) valid ID must not be rejected as invalid: %s", id, usDiagText(resp.Diagnostics))
+			}
+		}
+		if !found {
+			t.Errorf("ImportState(%q) must report 'Provider not configured', got: %s", id, usDiagText(resp.Diagnostics))
+		}
+	}
+}
+
 func TestUpdateSettingsImport_InvalidIDsRejected(t *testing.T) {
 	fake := &fakeUpdateSettingsClient{getOut: usFullState()}
 	r := &windowsUpdateSettingsResource{client: fake}

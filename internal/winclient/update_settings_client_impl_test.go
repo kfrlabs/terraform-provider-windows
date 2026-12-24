@@ -9,7 +9,10 @@
 //	parseUpdateSettingsState — full tri-state mapping (absent -> nil,
 //	                           0 -> false/0, nonzero -> true/wsus), verbatim
 //	                           non-canonical ints, empty/null registry maps,
-//	                           malformed payloads
+//	                           malformed payloads, case-insensitive registry
+//	                           value names (lower-case payload keys fold onto
+//	                           canonical fields; duplicate case variants:
+//	                           last in document order wins)
 //	GetConfig              — happy path + script invariants (registry only,
 //	                           no COM), all-null missing keys, remote kinds,
 //	                           transport, timeout, malformed envelope/data
@@ -474,6 +477,242 @@ func TestParseUpdateSettingsState_NonCanonicalPayloads(t *testing.T) {
 	}
 	if st.ScanSourceForQualityUpdates == nil || *st.ScanSourceForQualityUpdates != UpdateSettingsScanSourceWindowsUpdate {
 		t.Errorf("ScanSource(undecodable) = %v, want windows_update", st.ScanSourceForQualityUpdates)
+	}
+}
+
+// TestParseUpdateSettingsState_LowerCaseRegistryNames covers the review fix
+// for case-insensitive registry value names: Windows value names are
+// case-insensitive (case-preserving), so a payload emitted with lower-case
+// names (e.g. "auoptions" for AUOptions, "usewuserver" for UseWUServer)
+// must map onto the canonical fields exactly like the canonical casing.
+func TestParseUpdateSettingsState_LowerCaseRegistryNames(t *testing.T) {
+	raw := json.RawMessage(`{
+		"root": {
+			"usewuserver": 1,
+			"wuserver": "http://wsus.corp:8530",
+			"wustatusserver": "http://wsus.corp:8530/status",
+			"updateserviceurlalternate": "https://alt.example.com",
+			"targetgroupenabled": 0,
+			"targetgroup": "Servers;WSUS",
+			"accepttrustedpublishercerts": 1,
+			"donotconnecttowindowsupdateinternetlocations": 0,
+			"setactivehours": 1,
+			"activehoursstart": 8,
+			"activehoursend": 17,
+			"setactivehoursmaxrange": 1,
+			"activehoursmaxrange": 18,
+			"deferqualityupdates": 1,
+			"deferqualityupdatesperiodindays": 7,
+			"pausequalityupdatesstarttime": "2026-12-24",
+			"excludewudriversinqualityupdate": 1,
+			"allowoptionalcontent": 2,
+			"allowmuupdateservice": 1,
+			"disabledualscan": 0,
+			"setcompliancedeadlineforqu": 1,
+			"configuredeadlineforqualityupdates": 14,
+			"configuredeadlinegraceperiod": 3,
+			"configuredeadlinenoautorebootforqualityupdates": 0,
+			"setdisableuxwuaccess": 1
+		},
+		"au": {
+			"useupdateclasspolicysource": 1,
+			"setpolicydrivenupdatesourceforfeatureupdates": 1,
+			"setpolicydrivenupdatesourceforqualityupdates": 0,
+			"setpolicydrivenupdatesourcefordriverupdates": 1,
+			"setpolicydrivenupdatesourceforotherupdates": 0,
+			"noautoupdate": 0,
+			"auoptions": 4,
+			"scheduledinstallday": 0,
+			"scheduledinstalltime": 3,
+			"scheduledinstalleveryweek": 1,
+			"detectionfrequencyenabled": 1,
+			"detectionfrequency": 12,
+			"reschedulewaittimeenabled": 0,
+			"reschedulewaittime": 30,
+			"autoinstallminorupdates": 1,
+			"noautorebootwithloggedonusers": 1,
+			"alwaysautorebootatscheduledtime": 0,
+			"alwaysautorebootatscheduledtimeminutes": 60,
+			"rebootrelaunchtimeoutenabled": 1,
+			"rebootrelaunchtimeout": 120,
+			"rebootwarningtimeoutenabled": 0,
+			"rebootwarningtimeout": 10
+		},
+		"os_build": 20348,
+		"reboot_required": true
+	}`)
+	st, err := parseUpdateSettingsState(raw)
+	if err != nil {
+		t.Fatalf("parseUpdateSettingsState(lower-case): %v", err)
+	}
+	// Bools: present 1 -> true, present 0 -> non-nil false.
+	for name, tc := range map[string]struct {
+		ptr  *bool
+		want bool
+	}{
+		"UseWSUSServer(usewuserver)":                       {st.UseWSUSServer, true},
+		"TargetGroupEnabled(targetgroupenabled)":           {st.TargetGroupEnabled, false},
+		"AllowSignedUpdatesFromIntranet(accept...)":        {st.AllowSignedUpdatesFromIntranet, true},
+		"DoNotConnect...(donotconnect...)":                 {st.DoNotConnectToWindowsUpdateInternetLocations, false},
+		"NoAutoUpdate(noautoupdate)":                       {st.NoAutoUpdate, false},
+		"DeadlineNoAutoReboot(configuredeadline...)":       {st.DeadlineNoAutoRebootForQualityUpdates, false},
+		"DisableWindowsUpdateAccess(setdisableuxwuaccess)": {st.DisableWindowsUpdateAccess, true},
+	} {
+		if tc.ptr == nil || *tc.ptr != tc.want {
+			t.Errorf("%s = %v, want non-nil %v", name, tc.ptr, tc.want)
+		}
+	}
+	// Strings map verbatim from lower-case names.
+	for name, tc := range map[string]struct {
+		ptr  *string
+		want string
+	}{
+		"WSUSServerURL(wuserver)":         {st.WSUSServerURL, "http://wsus.corp:8530"},
+		"WSUSStatusServerURL":             {st.WSUSStatusServerURL, "http://wsus.corp:8530/status"},
+		"AlternateDownloadServerURL":      {st.AlternateDownloadServerURL, "https://alt.example.com"},
+		"TargetGroup(targetgroup)":        {st.TargetGroup, "Servers;WSUS"},
+		"PauseStartTime(pausequality...)": {st.PauseQualityUpdatesStartTime, "2026-12-24"},
+	} {
+		if tc.ptr == nil || *tc.ptr != tc.want {
+			t.Errorf("%s = %v, want %q", name, tc.ptr, tc.want)
+		}
+	}
+	// Ints map verbatim (incl. the requested auoptions example), present 0
+	// stays a non-nil 0.
+	for name, tc := range map[string]struct {
+		ptr  *int64
+		want int64
+	}{
+		"AUOptions(auoptions)":                        {st.AUOptions, 4},
+		"ScheduledInstallDay":                         {st.ScheduledInstallDay, 0},
+		"DetectionFrequencyHours(detectionfrequency)": {st.DetectionFrequencyHours, 12},
+		"ActiveHoursStart":                            {st.ActiveHoursStart, 8},
+		"AllowOptionalContent":                        {st.AllowOptionalContent, 2},
+		"DeadlineGracePeriodDays":                     {st.DeadlineGracePeriodDays, 3},
+		"RebootWarningTimeoutMinutes":                 {st.RebootWarningTimeoutMinutes, 10},
+	} {
+		if tc.ptr == nil || *tc.ptr != tc.want {
+			t.Errorf("%s = %v, want %d", name, tc.ptr, tc.want)
+		}
+	}
+	// Scan sources: lower-case 1 -> wsus, 0 -> windows_update.
+	for name, tc := range map[string]struct {
+		ptr  *UpdateSettingsScanSource
+		want UpdateSettingsScanSource
+	}{
+		"Feature": {st.ScanSourceForFeatureUpdates, UpdateSettingsScanSourceWSUS},
+		"Quality": {st.ScanSourceForQualityUpdates, UpdateSettingsScanSourceWindowsUpdate},
+		"Driver":  {st.ScanSourceForDriverUpdates, UpdateSettingsScanSourceWSUS},
+		"Other":   {st.ScanSourceForOtherUpdates, UpdateSettingsScanSourceWindowsUpdate},
+	} {
+		if tc.ptr == nil || *tc.ptr != tc.want {
+			t.Errorf("ScanSource %s = %v, want %q", name, tc.ptr, tc.want)
+		}
+	}
+	if !st.RebootRequired || st.OSBuild != 20348 {
+		t.Errorf("reboot/os = %v/%d, want true/20348", st.RebootRequired, st.OSBuild)
+	}
+}
+
+// TestParseUpdateSettingsState_LowerCaseDuplicateLastWins pins the
+// deterministic tie-break in parseUpdateSettingsRegistryMap: when duplicate
+// case variants of one value appear in a payload (impossible in a real
+// registry key, but possible in a hand-built payload), keys are folded in
+// document order and the last occurrence wins — in both orders.
+func TestParseUpdateSettingsState_LowerCaseDuplicateLastWins(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		wantWSUS   bool
+		wantAUOpts int64
+	}{
+		{
+			"canonical then lower-case wins",
+			`{"root":{"UseWUServer":0,"usewuserver":1},"au":{"AUOptions":2,"auoptions":4},"os_build":20348,"reboot_required":false}`,
+			true, 4,
+		},
+		{
+			"lower-case then canonical wins",
+			`{"root":{"usewuserver":1,"USEWUSERVER":0},"au":{"auoptions":4,"AuOptions":2},"os_build":20348,"reboot_required":false}`,
+			false, 2,
+		},
+	}
+	for _, tc := range cases {
+		st, err := parseUpdateSettingsState(json.RawMessage(tc.raw))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tc.name, err)
+		}
+		if st.UseWSUSServer == nil || *st.UseWSUSServer != tc.wantWSUS {
+			t.Errorf("%s: UseWSUSServer = %v, want non-nil %v (last duplicate wins)", tc.name, st.UseWSUSServer, tc.wantWSUS)
+		}
+		if st.AUOptions == nil || *st.AUOptions != tc.wantAUOpts {
+			t.Errorf("%s: AUOptions = %v, want %d (last duplicate wins)", tc.name, st.AUOptions, tc.wantAUOpts)
+		}
+	}
+}
+
+// TestUpdateSettingsLookup_CaseInsensitiveFallback exercises the EqualFold
+// fallback on a map that did NOT come from parseUpdateSettingsRegistryMap
+// (i.e. keys are not pre-folded), so lookup itself must fold.
+func TestUpdateSettingsLookup_CaseInsensitiveFallback(t *testing.T) {
+	m := map[string]json.RawMessage{
+		"AuOptions":   json.RawMessage(`4`),
+		"USEWUSERVER": json.RawMessage(`1`),
+		"WuServer":    json.RawMessage(`"http://wsus.corp:8530"`),
+	}
+	if got := updateSettingsIntField(m, "AUOptions"); got == nil || *got != 4 {
+		t.Errorf("AUOptions via EqualFold = %v, want 4", got)
+	}
+	if got := updateSettingsBoolField(m, "UseWUServer"); got == nil || !*got {
+		t.Errorf("UseWSUSServer via EqualFold = %v, want true", got)
+	}
+	if got := updateSettingsStringField(m, "WUServer"); got == nil || *got != "http://wsus.corp:8530" {
+		t.Errorf("WUServer via EqualFold = %v, want http://wsus.corp:8530", got)
+	}
+	// parseUpdateSettingsRegistryMap folds keys and applies last-wins.
+	folded := parseUpdateSettingsRegistryMap(json.RawMessage(`{"AUOptions":2,"auoptions":4,"UseWUServer":1}`))
+	if len(folded) != 2 {
+		t.Fatalf("folded map = %v, want 2 lower-case keys", folded)
+	}
+	if got := updateSettingsIntField(folded, "AUOptions"); got == nil || *got != 4 {
+		t.Errorf("folded AUOptions = %v, want 4 (last wins)", got)
+	}
+	if got := updateSettingsBoolField(folded, "UseWUServer"); got == nil || !*got {
+		t.Errorf("folded UseWSUSServer = %v, want true", got)
+	}
+}
+
+// TestGetConfig_LowerCaseRegistryNames proves the lower-case mapping holds
+// end-to-end through the envelope/GetConfig path, not just the parser.
+func TestGetConfig_LowerCaseRegistryNames(t *testing.T) {
+	defer stubUSRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return usOKEnvelope(t, usStatePayload(map[string]any{
+			"usewuserver": 1,
+			"wuserver":    "http://wsus.corp:8530",
+		}, map[string]any{
+			"auoptions":    4,
+			"noautoupdate": 0,
+			"setpolicydrivenupdatesourceforqualityupdates": 1,
+		}, 26100, false)), "", nil
+	})()
+	st, err := newUSTestClient(t).GetConfig(context.Background())
+	if err != nil {
+		t.Fatalf("GetConfig(lower-case payload): %v", err)
+	}
+	if st.UseWSUSServer == nil || !*st.UseWSUSServer {
+		t.Errorf("UseWSUSServer(usewuserver) = %v, want true", st.UseWSUSServer)
+	}
+	if st.WSUSServerURL == nil || *st.WSUSServerURL != "http://wsus.corp:8530" {
+		t.Errorf("WSUSServerURL(wuserver) = %v", st.WSUSServerURL)
+	}
+	if st.AUOptions == nil || *st.AUOptions != 4 {
+		t.Errorf("AUOptions(auoptions) = %v, want 4", st.AUOptions)
+	}
+	if st.NoAutoUpdate == nil || *st.NoAutoUpdate {
+		t.Errorf("NoAutoUpdate(noautoupdate) = %v, want non-nil false", st.NoAutoUpdate)
+	}
+	if st.ScanSourceForQualityUpdates == nil || *st.ScanSourceForQualityUpdates != UpdateSettingsScanSourceWSUS {
+		t.Errorf("ScanSourceForQualityUpdates(lower-case) = %v, want wsus", st.ScanSourceForQualityUpdates)
 	}
 }
 
