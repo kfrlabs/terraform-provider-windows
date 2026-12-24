@@ -42,6 +42,14 @@ All notable changes to this project will be documented in this file.
   (or the pinned version) is absent from AllUsers scope (CurrentUser-only
   and inbox `$PSHOME` modules included). Requires PowerShell 7.4+ (`pwsh`)
   with `Microsoft.PowerShell.PSResourceGet` on the target host.
+- `windows_powershell_profile` data source: reads the observed metadata
+  (resolved path, SHA-256, size, last write time) of an existing
+  PowerShell profile file on a remote Windows host without managing it —
+  lookup by `edition` (`pwsh`/`powershell`) × `profile_type`, synthesizes
+  `id` as `<edition>:<profile_type>`, and errors `not_found` when the
+  profile file is absent. Metadata-only: profile content is never
+  returned. `current_user_*` types resolve against the SSH session
+  account's profile.
 
 ## [0.6.0] - 2026-12-23
 
