@@ -73,7 +73,7 @@ resource "windows_powershell_profile" "machine_wide" {
 - `content_wo_version` (String) Arbitrary version token for write-only content. Terraform cannot diff a write-only value, so bumping this token is what triggers a rewrite; an unchanged token carries the observed state over in ModifyPlan.
 - `create_parents` (Boolean) Create missing parent directories of the resolved profile path (e.g. `Documents\PowerShell` for a fresh CurrentUser profile). Default true. Parent directories are never removed on destroy.
 - `edition` (String) Target PowerShell edition: `pwsh` = PowerShell 7, `powershell` = Windows PowerShell 5.1. Optional+Computed with default `pwsh`. ForceNew because the resolved profile path changes with the edition.
-- `encoding` (String) Text encoding used for `content` / `content_wo`. Reuses the `windows_file` enum. Optional+Computed with default `utf8bom` for all editions: harmless under pwsh 7, required for correct parsing of non-ASCII content under Windows PowerShell 5.1. Content is written verbatim, no line-ending translation. Conflicts with `content_base64` and `source` (CV-3).
+- `encoding` (String) Text encoding used for `content` / `content_wo`. Reuses the `windows_file` enum. Optional+Computed with default `utf8bom` for all editions: harmless under pwsh 7, required for correct parsing of non-ASCII content under Windows PowerShell 5.1. Content is written verbatim, no line-ending translation. Conflicts with `content_base64` and `source` (CV-3). On import, a file without a BOM is seeded with `encoding = "utf8"`; set `encoding = "utf8"` in configuration to adopt such a file byte-identically — omitting it applies the `utf8bom` default and the first apply adds a BOM.
 - `overwrite` (Boolean) When false, CREATE fails with `already_exists` if the profile file already exists (guardrail for pre-existing hand-written profiles; import is the adoption path). Default true. Create-only semantics: Update of an owned resource always overwrites, mirroring `windows_file`.
 - `source` (String) Path to a local file on the machine running Terraform; read and hashed at plan time so editing it produces a diff. Bytes written verbatim (`encoding` does not apply). Exactly one content source required.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
@@ -109,7 +109,10 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 #
 # Profiles under 1 MiB have their content read back during the import, so
 # the first plan is clean when your configuration matches what is already
-# on the host. Above 1 MiB the content attribute stays empty (with a
-# warning) and the first apply rewrites the file.
+# on the host, including `encoding`: a file without a BOM is imported with
+# encoding = "utf8", so set that explicitly to adopt it byte-identically
+# (omitting it uses the utf8bom default and the first apply adds a BOM).
+# Above 1 MiB the content attribute stays empty (with a warning) and the
+# first apply rewrites the file.
 terraform import windows_powershell_profile.machine_wide 'pwsh:all_users_all_hosts'
 ```
