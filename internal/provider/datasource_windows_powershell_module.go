@@ -14,7 +14,10 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
@@ -23,6 +26,7 @@ import (
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -156,6 +160,127 @@ func (d *windowsPowershellModuleDataSource) Configure(_ context.Context, req dat
 
 // Read fetches the PowerShell module state from the remote Windows host
 // via the twin resource's PowershellModuleClient.Read.
-func (d *windowsPowershellModuleDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module data source Read is not implemented yet.")
+//
+// The lookup key is the required `name` with the optional `version` as an
+// exact-version filter (spec.operations.lookup.keys): when `version` is
+// set only that AllUsers version satisfies the lookup, otherwise the
+// highest installed AllUsers version is observed. The twin client returns
+// (nil, nil) for an absent module (including CurrentUser-only and inbox
+// $PSHOME-only matches); a data source never clears state silently, so
+// that shape — and a typed not_found error — surfaces an explicit
+// not_found diagnostic naming the module, the AllUsers scope and the pin
+// when set. Other typed errors (e.g. module_missing when the host lacks
+// pwsh >= 7.4 with PSResourceGet) propagate via addPowershellModuleDiag,
+// mirroring the twin resource Read path.
+//
+// id synthesis (spec.operations.read.notes): id = "<canonical_name>",
+// the bare canonical module name with host casing, recomputed on every
+// Read. `version` echoes the requested pin when set and the observed
+// installed_version when unset; `repository` is echoed from config
+// (default PSGallery when unset) and is deliberately not observed from
+// the installed module, matching the resource's config-echoed semantics.
+func (d *windowsPowershellModuleDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsPowershellModuleDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := config.Timeouts.Read(ctx, powershellModuleDSDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	if d.client == nil {
+		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		return
+	}
+
+	name := powershellModuleStringValue(config.Name)
+	versionFilter := powershellModuleStringValue(config.Version)
+
+	tflog.Debug(ctx, "windows_powershell_module data source Read", map[string]interface{}{
+		"name":    name,
+		"version": versionFilter,
+	})
+
+	st, err := d.client.Read(ctx, name, versionFilter)
+	if err != nil {
+		if winclient.IsPowershellModuleError(err, winclient.PowershellModuleErrorNotFound) || errors.Is(err, winclient.ErrPowershellModuleNotFound) {
+			resp.Diagnostics.AddError(
+				fmt.Sprintf("Data source not found: windows_powershell_module %q (not_found)", name),
+				fmt.Sprintf(
+					"PowerShell module %q was not found in AllUsers scope on the target host%s. "+
+						"Verify the module is installed in AllUsers scope with Get-InstalledPSResource -Name %s -Scope AllUsers on the target; modules installed only in CurrentUser scope or only as inbox ($PSHOME) modules are not observable here. Original error: %v",
+					name, powershellModulePinNote(versionFilter), name, err,
+				),
+			)
+			return
+		}
+		addPowershellModuleDiag(&resp.Diagnostics, err, "data source Read")
+		return
+	}
+
+	// Data-source not_found: NEVER clear state — surface an explicit error
+	// (the twin client signals absence as (nil, nil), and an empty host
+	// name likewise means no AllUsers-managed module was found).
+	if st == nil || strings.TrimSpace(st.Name) == "" {
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_powershell_module %q (not_found)", name),
+			fmt.Sprintf(
+				"PowerShell module %q was not found in AllUsers scope on the target host%s. "+
+					"Verify the module is installed in AllUsers scope with Get-InstalledPSResource -Name %s -Scope AllUsers on the target; modules installed only in CurrentUser scope or only as inbox ($PSHOME) modules are not observable here.",
+				name, powershellModulePinNote(versionFilter), name,
+			),
+		)
+		return
+	}
+
+	canonicalName := strings.TrimSpace(st.Name)
+
+	// version is Optional+Computed: echo the requested pin when set,
+	// otherwise echo the observed installed version.
+	version := st.InstalledVersion
+	if versionFilter != "" {
+		version = versionFilter
+	}
+
+	// repository is Optional+Computed and config-echoed (not observed):
+	// echo the configured value, defaulting to PSGallery when unset.
+	// Get-InstalledPSResource does not report the source repository, so
+	// the observed PowershellModuleState.Repository is deliberately not
+	// used here — presence is AllUsers-scope based regardless of origin.
+	repository := powershellModuleStringValue(config.Repository)
+	if repository == "" {
+		repository = "PSGallery"
+	}
+
+	out := windowsPowershellModuleDataSourceModel{
+		ID:               types.StringValue(canonicalName),
+		Name:             types.StringValue(canonicalName),
+		Version:          types.StringValue(version),
+		Repository:       types.StringValue(repository),
+		InstalledVersion: types.StringValue(st.InstalledVersion),
+		Description:      types.StringValue(st.Description),
+		Timeouts:         config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_powershell_module data source Read end", map[string]interface{}{
+		"id":                out.ID.ValueString(),
+		"installed_version": out.InstalledVersion.ValueString(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &out)...)
+}
+
+// powershellModulePinNote renders the pinned-version suffix used in
+// not_found diagnostics, or "" when no version filter is set.
+func powershellModulePinNote(versionFilter string) string {
+	if versionFilter == "" {
+		return ""
+	}
+	return fmt.Sprintf(" at pinned version %q", versionFilter)
 }
