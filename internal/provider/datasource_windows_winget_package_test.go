@@ -46,18 +46,24 @@ type fakeWingetPackageClient struct {
 	lastReadSource    string
 	readCalls         int
 
-	installOut   *winclient.WingetPackageState
-	installErr   error
-	updateOut    *winclient.WingetPackageState
-	updateErr    error
-	uninstallOut *winclient.WingetPackageState
-	uninstallErr error
+	installOut       *winclient.WingetPackageState
+	installErr       error
+	installCalls     int
+	lastInstallInput winclient.WingetPackageInput
+	updateOut        *winclient.WingetPackageState
+	updateErr        error
+	updateCalls      int
+	lastUpdateInput  winclient.WingetPackageInput
+	uninstallOut     *winclient.WingetPackageState
+	uninstallErr     error
 
 	deadline time.Time
 	ok       bool
 }
 
-func (f *fakeWingetPackageClient) Install(_ context.Context, _ winclient.WingetPackageInput) (*winclient.WingetPackageState, error) {
+func (f *fakeWingetPackageClient) Install(_ context.Context, in winclient.WingetPackageInput) (*winclient.WingetPackageState, error) {
+	f.installCalls++
+	f.lastInstallInput = in
 	return f.installOut, f.installErr
 }
 
@@ -69,7 +75,9 @@ func (f *fakeWingetPackageClient) Read(ctx context.Context, packageID, source st
 	return f.readOut, f.readErr
 }
 
-func (f *fakeWingetPackageClient) Update(_ context.Context, _ winclient.WingetPackageInput) (*winclient.WingetPackageState, error) {
+func (f *fakeWingetPackageClient) Update(_ context.Context, in winclient.WingetPackageInput) (*winclient.WingetPackageState, error) {
+	f.updateCalls++
+	f.lastUpdateInput = in
 	return f.updateOut, f.updateErr
 }
 
@@ -319,6 +327,14 @@ func TestWingetPackageDataSource_Read_HappyPath_Winget(t *testing.T) {
 	if !m.IsInstalled.ValueBool() {
 		t.Error("is_installed must be true when installed_version is non-empty")
 	}
+	// Empty case: AvailableVersion unset ("") -> available_version="" and
+	// is_update_available=false (unknown, never a guarantee of being latest).
+	if m.AvailableVersion.ValueString() != "" {
+		t.Errorf("available_version = %q, want empty", m.AvailableVersion.ValueString())
+	}
+	if m.IsUpdateAvailable.ValueBool() {
+		t.Error("is_update_available must be false when available_version is empty")
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -357,6 +373,10 @@ func TestWingetPackageDataSource_Read_DefaultSource(t *testing.T) {
 	}
 	if m.ID.ValueString() != "winget:Microsoft.PowerShell" {
 		t.Errorf("id = %q, want winget:Microsoft.PowerShell", m.ID.ValueString())
+	}
+	if m.AvailableVersion.ValueString() != "" || m.IsUpdateAvailable.ValueBool() {
+		t.Errorf("empty AvailableVersion must map to \"\"/false, got %q/%v",
+			m.AvailableVersion.ValueString(), m.IsUpdateAvailable.ValueBool())
 	}
 }
 
@@ -452,6 +472,71 @@ func TestWingetPackageDataSource_Read_TransportError(t *testing.T) {
 
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected diagnostic error for transport failure")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — real available_version / is_update_available (track_latest enhancement)
+// ---------------------------------------------------------------------------
+
+func TestWingetPackageDataSource_Read_Availability(t *testing.T) {
+	cases := []struct {
+		name         string
+		installed    string
+		available    string
+		wantIsUpdate bool
+	}{
+		{name: "strictly newer", installed: "7.4.6.0", available: "7.7.0", wantIsUpdate: true},
+		{name: "equal-normalised", installed: "7.7", available: "7.7.0", wantIsUpdate: false},
+		{name: "older available", installed: "7.7.0", available: "7.4.6.0", wantIsUpdate: false},
+		{name: "remainder differs", installed: "1.2", available: "1.2-beta", wantIsUpdate: false},
+		{name: "empty available", installed: "7.4.6.0", available: "", wantIsUpdate: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeWingetPackageClient{
+				readOut: &winclient.WingetPackageState{
+					PackageID:        "Microsoft.PowerShell",
+					Source:           "winget",
+					InstalledVersion: tc.installed,
+					AvailableVersion: tc.available,
+					Name:             "PowerShell",
+				},
+			}
+			ds := &windowsWingetPackageDataSource{client: fake}
+			req := datasource.ReadRequest{
+				Config: dsWPConfig(t, map[string]tftypes.Value{
+					"package_id": tftypes.NewValue(tftypes.String, "Microsoft.PowerShell"),
+					"source":     tftypes.NewValue(tftypes.String, "winget"),
+				}),
+			}
+			resp := &datasource.ReadResponse{State: dsWPState(t)}
+			ds.Read(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected error: %v", dsWPDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsWingetPackageDataSourceModel
+			if d := resp.State.Get(context.Background(), &m); d.HasError() {
+				t.Fatalf("state.Get: %v", d)
+			}
+			if m.AvailableVersion.ValueString() != tc.available {
+				t.Errorf("available_version = %q, want verbatim %q", m.AvailableVersion.ValueString(), tc.available)
+			}
+			if m.IsUpdateAvailable.ValueBool() != tc.wantIsUpdate {
+				t.Errorf("is_update_available = %v, want %v (installed %q, available %q)",
+					m.IsUpdateAvailable.ValueBool(), tc.wantIsUpdate, tc.installed, tc.available)
+			}
+			// id synthesis and is_installed unchanged by availability.
+			if m.ID.ValueString() != "winget:Microsoft.PowerShell" {
+				t.Errorf("id = %q, want winget:Microsoft.PowerShell", m.ID.ValueString())
+			}
+			if !m.IsInstalled.ValueBool() {
+				t.Error("is_installed must be true when installed_version is non-empty")
+			}
+			if m.InstalledVersion.ValueString() != tc.installed {
+				t.Errorf("installed_version = %q, want %q", m.InstalledVersion.ValueString(), tc.installed)
+			}
+		})
 	}
 }
 

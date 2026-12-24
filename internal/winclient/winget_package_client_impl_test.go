@@ -73,6 +73,20 @@ func wpStateDataReboot(pkgID, src, ver, name string) map[string]any {
 	}
 }
 
+// wpStateDataAvail returns a state map carrying an available_version
+// (track_latest enhancement); wpStateData/wpStateDataReboot stay unchanged so
+// existing call sites keep exercising the missing-key path.
+func wpStateDataAvail(pkgID, src, ver, avail, name string) map[string]any {
+	return map[string]any{
+		"package_id":        pkgID,
+		"source":            src,
+		"installed_version": ver,
+		"available_version": avail,
+		"name":              name,
+		"reboot_required":   false,
+	}
+}
+
 // wpResponse captures one stubbed PS call.
 type wpResponse struct {
 	stdout string
@@ -402,6 +416,59 @@ func TestParseWPState_RebootRequired(t *testing.T) {
 	}
 	if !st.RebootRequired {
 		t.Error("RebootRequired should be true")
+	}
+}
+
+func TestParseWPState_AvailableVersionMapped(t *testing.T) {
+	raw := `{
+		"package_id": "Microsoft.PowerShell",
+		"source": "winget",
+		"installed_version": "7.4.6.0",
+		"available_version": "7.7.0",
+		"name": "PowerShell 7-x64",
+		"reboot_required": true
+	}`
+	resp := &psResponse{OK: true, Data: json.RawMessage(raw)}
+	st, err := parseWPState(resp)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if st == nil {
+		t.Fatal("expected non-nil state")
+	}
+	if st.AvailableVersion != "7.7.0" {
+		t.Errorf("AvailableVersion = %q, want 7.7.0", st.AvailableVersion)
+	}
+	if st.InstalledVersion != "7.4.6.0" {
+		t.Errorf("InstalledVersion = %q, want 7.4.6.0", st.InstalledVersion)
+	}
+	if !st.RebootRequired {
+		t.Error("RebootRequired should be preserved as true")
+	}
+}
+
+func TestParseWPState_MissingAvailableVersionIsEmpty(t *testing.T) {
+	// Missing key (legacy maps / degraded probe omitting the field) -> "".
+	raw := `{
+		"package_id": "Foo.Bar",
+		"source": "winget",
+		"installed_version": "1.0",
+		"name": "Foo Bar",
+		"reboot_required": false
+	}`
+	resp := &psResponse{OK: true, Data: json.RawMessage(raw)}
+	st, err := parseWPState(resp)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if st == nil {
+		t.Fatal("expected non-nil state")
+	}
+	if st.AvailableVersion != "" {
+		t.Errorf("AvailableVersion = %q, want empty for missing key", st.AvailableVersion)
+	}
+	if st.RebootRequired {
+		t.Error("RebootRequired should be false")
 	}
 }
 
@@ -1293,6 +1360,134 @@ func TestWingetVersionsEqual(t *testing.T) {
 	}
 }
 
+func TestWingetVersionCompare(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"", "", 0},
+		{"7.7.0", "7.7.0", 0},
+		{"1.85.2", "1.85.2", 0},
+		{"7.7", "7.7.0", 0},
+		{"7.7.0", "7.7", 0},
+		{"7.7", "7.7.0.1", -1},
+		{"7.7.0.1", "7.7", 1},
+		{"24.08", "24.8", 0},
+		{"24.8", "24.08", 0},
+		{"7.7.0", "7.4.6.0", 1},
+		{"7.4.6.0", "7.7.0", -1},
+		{"2.0", "1.0", 1},
+		{"1.0", "2.0", -1},
+		{"", "1.0", -1},
+		{"1.0", "", 1},
+		{"", "0.0", 0},
+		{"0.0", "", 0},
+		{"1.2", "1.2-beta", -1},
+		{"1.2-beta", "1.2", 1},
+		{"1.2-beta", "1.2-alpha", 1},
+		{"1.2-alpha", "1.2-beta", -1},
+		{"1.2.", "1.2", 1},
+		{"1.2", "1.2.", -1},
+	}
+	for _, tc := range cases {
+		if got := WingetVersionCompare(tc.a, tc.b); got != tc.want {
+			t.Errorf("WingetVersionCompare(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+		// Invariant: Compare==0 iff WingetVersionsEqual, over the whole table.
+		if (WingetVersionCompare(tc.a, tc.b) == 0) != WingetVersionsEqual(tc.a, tc.b) {
+			t.Errorf("invariant broken for (%q, %q): Compare=%d Equal=%v",
+				tc.a, tc.b, WingetVersionCompare(tc.a, tc.b), WingetVersionsEqual(tc.a, tc.b))
+		}
+		// Antisymmetry spot-check for every row.
+		if WingetVersionCompare(tc.b, tc.a) != -tc.want {
+			t.Errorf("WingetVersionCompare(%q, %q) = %d, want %d (antisymmetry)",
+				tc.b, tc.a, WingetVersionCompare(tc.b, tc.a), -tc.want)
+		}
+	}
+}
+
+func TestWingetVersionIsNewer(t *testing.T) {
+	cases := []struct {
+		available, installed string
+		want                 bool
+	}{
+		{"7.7.0", "7.4.6.0", true},
+		{"7.7", "7.7.0", false},
+		{"7.7.0", "7.7", false},
+		{"7.4.6.0", "7.7.0", false},
+		{"", "1.0", false},
+		{"1.0", "", false},
+		{"", "", false},
+		{"1.2-beta", "1.2", false},
+		{"1.2", "1.2-beta", false},
+		{"2.0-beta", "1.0", false},
+		{"1.2.", "1.2", false},
+		{"1.2", "1.2.", false},
+		{"2.0", "1.0", true},
+		{"1.0.1", "1.0", true},
+		{"1.0", "1.0.1", false},
+		{"1.2-beta", "1.2-alpha", false},
+		{"7.7.0", "7.7.0", false},
+	}
+	for _, tc := range cases {
+		if got := WingetVersionIsNewer(tc.available, tc.installed); got != tc.want {
+			t.Errorf("WingetVersionIsNewer(%q, %q) = %v, want %v", tc.available, tc.installed, got, tc.want)
+		}
+	}
+}
+
+func TestWPProbe_ScriptPins(t *testing.T) {
+	// Pins derived from the implemented script text in winget_package.go and
+	// the spike-chosen probe (work/winget_package/spike.md candidate (a)):
+	// "winget upgrade --source <Src> --accept-source-agreements
+	// --disable-interactivity", 4-column table, Available = cell index 3.
+	pins := []string{
+		"function Get-WPAvailableVersion",
+		"@('upgrade', '--source', $Src, '--accept-source-agreements', '--disable-interactivity') 120",
+		"ConvertFrom-WGTable $r.Output 4",
+		"if ($r.ExitCode -in $WG_NO_UPDATE) { return '' }",
+		"$kind -eq 'source_unreachable'",
+		"$kind -eq 'resource_in_use'",
+		"$busyDelays = @(5, 15, 30)",
+		"Start-Sleep -Seconds 5",
+		"$avail.Contains([string][char]0x2026)",
+		"NotePropertyName Available",
+		"$cells[3]",
+		"([string]$row.Source -ine $Src)",
+		"$avail = Get-WPAvailableVersion $Id $Src",
+		"available_version = $avail",
+		// Generalised table parser, parameterised column count.
+		"function ConvertFrom-WGTable([string]$Text, [int]$ColumnCount = 3)",
+	}
+	for _, pin := range pins {
+		if !strings.Contains(wpHeader, pin) {
+			t.Errorf("wpHeader must contain probe/parser pin %q", pin)
+		}
+	}
+	// List call site remains the default 3-column mapping (Name/Id/Version).
+	listPins := []string{
+		"ConvertFrom-WGTable $r.Output | Select-Object -First 1",
+		"Name    = $cells[0]",
+		"Id      = $cells[1]",
+		"Version = ($cells[2] -replace '^[<>~]\\s*', '')",
+	}
+	for _, pin := range listPins {
+		if !strings.Contains(wpHeader, pin) {
+			t.Errorf("wpHeader must keep list call-site pin %q", pin)
+		}
+	}
+	// Fallback empty-state maps keep the available_version shape.
+	for name, body := range map[string]string{
+		"wpInstallBody":   wpInstallBody,
+		"wpUpdateBody":    wpUpdateBody,
+		"wpUninstallBody": wpUninstallBody,
+	} {
+		if !strings.Contains(body, "available_version = ''") {
+			t.Errorf("%s must contain available_version = '' fallback", name)
+		}
+	}
+}
+
 func TestWPUpdate_NotConvergedIsLoudError(t *testing.T) {
 	wp := wpNewClient(t)
 	old := wpStateData("Microsoft.PowerShell", "winget", "7.4.6.0", "PowerShell 7-x64")
@@ -1334,5 +1529,134 @@ func TestWPUpdate_NumericPrecheckSkipsRedundantUpgrade(t *testing.T) {
 	}
 	if st == nil || st.InstalledVersion != "7.7.0" {
 		t.Errorf("expected installed 7.7.0 passthrough, got %+v", st)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Track post-condition (Version=="" && TrackLatest) and install availability
+// ---------------------------------------------------------------------------
+// The availability probe is in-script, so each Go call still produces exactly
+// one envelope: a tracked Update (no pinned pre-check Read) consumes a single
+// stub response.
+
+func TestWPUpdate_TrackLatestNotConvergedIsLoudError(t *testing.T) {
+	wp := wpNewClient(t)
+	behind := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{
+		{stdout: wpOK(t, behind)}, // tracked upgrade script: benign no-op, still behind
+	})()
+
+	_, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID:   "Microsoft.PowerShell",
+		Source:      "winget",
+		Version:     "",
+		TrackLatest: true,
+	})
+	if err == nil {
+		t.Fatal("expected upgrade_not_converged error when tracked update stays behind available")
+	}
+	if !IsWingetPackageError(err, WingetPackageErrorUpgradeNotConverged) {
+		t.Errorf("expected upgrade_not_converged, got %v", err)
+	}
+	var we *WingetPackageError
+	if errors.As(err, &we) {
+		if we.Context["available_version"] != "7.7.0" || we.Context["desired_version"] != "latest" ||
+			we.Context["installed_version"] != "7.4.6.0" {
+			t.Errorf("track post-condition context = %v, want installed 7.4.6.0 / available 7.7.0 / desired latest", we.Context)
+		}
+	} else {
+		t.Errorf("error should be *WingetPackageError, got %T", err)
+	}
+}
+
+func TestWPUpdate_TrackLatestConvergedSucceeds(t *testing.T) {
+	wp := wpNewClient(t)
+	done := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.7.0", "7.7.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, done)}})()
+
+	st, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID:   "Microsoft.PowerShell",
+		Source:      "winget",
+		TrackLatest: true,
+	})
+	if err != nil {
+		t.Fatalf("converged tracked Update error: %v", err)
+	}
+	if st == nil || st.InstalledVersion != "7.7.0" || st.AvailableVersion != "7.7.0" {
+		t.Errorf("expected installed==available 7.7.0, got %+v", st)
+	}
+}
+
+func TestWPUpdate_TrackLatestDegradedAvailableSucceeds(t *testing.T) {
+	wp := wpNewClient(t)
+	// AvailableVersion "" (degraded/ARP probe) cannot prove non-convergence.
+	degraded := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, degraded)}})()
+
+	st, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID:   "Microsoft.PowerShell",
+		Source:      "winget",
+		TrackLatest: true,
+	})
+	if err != nil {
+		t.Fatalf("degraded tracked Update must succeed (accept), got %v", err)
+	}
+	if st == nil || st.InstalledVersion != "7.4.6.0" || st.AvailableVersion != "" {
+		t.Errorf("expected installed 7.4.6.0 / available \"\", got %+v", st)
+	}
+}
+
+func TestWPUpdate_LegacyZeroNoTrackPostCondition(t *testing.T) {
+	wp := wpNewClient(t)
+	// Version=="" && TrackLatest=false (zero value): legacy upgrade-to-latest
+	// with NO post-condition, even when still behind the known available.
+	behind := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, behind)}})()
+
+	st, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID:   "Microsoft.PowerShell",
+		Source:      "winget",
+		TrackLatest: false,
+	})
+	if err != nil {
+		t.Fatalf("legacy zero-value Update must succeed without post-condition, got %v", err)
+	}
+	if st == nil || st.InstalledVersion != "7.4.6.0" || st.AvailableVersion != "7.7.0" {
+		t.Errorf("expected installed 7.4.6.0 / available 7.7.0 passthrough, got %+v", st)
+	}
+}
+
+func TestWPInstall_AvailableVersionMappedBehindStillSucceeds(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateDataAvail("Microsoft.VisualStudioCode", "winget", "1.85.2", "1.86.0", "Visual Studio Code")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	// TrackLatest is informational on Install: a just-installed package still
+	// behind available is recorded as observed, never an install post-condition.
+	st, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID:   "Microsoft.VisualStudioCode",
+		Source:      "winget",
+		Version:     "1.85.2",
+		TrackLatest: true,
+	})
+	if err != nil {
+		t.Fatalf("behind-available Install must succeed, got %v", err)
+	}
+	if st == nil || st.AvailableVersion != "1.86.0" || st.InstalledVersion != "1.85.2" {
+		t.Errorf("expected installed 1.85.2 / available 1.86.0, got %+v", st)
+	}
+}
+
+func TestWPRead_AvailableVersionMapped(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	st, err := wp.Read(context.Background(), "Microsoft.PowerShell", "winget")
+	if err != nil {
+		t.Fatalf("Read error: %v", err)
+	}
+	if st == nil || st.AvailableVersion != "7.7.0" || st.InstalledVersion != "7.4.6.0" {
+		t.Errorf("expected installed 7.4.6.0 / available 7.7.0, got %+v", st)
 	}
 }
