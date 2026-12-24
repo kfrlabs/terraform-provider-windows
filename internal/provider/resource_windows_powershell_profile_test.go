@@ -965,6 +965,32 @@ func TestPowershellProfileBOMHelpers(t *testing.T) {
 	if _, ok := decodeUTF16LEBOM([]byte{0xFF, 0xFE, 'a'}); ok {
 		t.Error("odd UTF-16LE body must report ok=false")
 	}
+	// Unpaired surrogates (utf16.Decode would substitute U+FFFD) must be
+	// rejected so the caller falls back to content_base64.
+	unpaired := [][]byte{
+		{0xFF, 0xFE, 0x00, 0xD8, 'a', 0},     // lone high surrogate
+		{0xFF, 0xFE, 0x00, 0xDC, 'a', 0},     // lone low surrogate
+		{0xFF, 0xFE, 'a', 0, 0x00, 0xD8},     // trailing high surrogate
+		{0xFF, 0xFE, 0x00, 0xD8, 0x00, 0xD8}, // high followed by high
+	}
+	for i, raw := range unpaired {
+		if _, ok := decodeUTF16LEBOM(raw); ok {
+			t.Errorf("unpaired surrogate case %d must report ok=false: % x", i, raw)
+		}
+	}
+	// UTF-32LE BOM prefix (FF FE 00 00) is not UTF-16LE and must be rejected.
+	if _, ok := decodeUTF16LEBOM([]byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0, 0, 0}); ok {
+		t.Error("UTF-32LE BOM prefix must report ok=false")
+	}
+	if _, ok := decodeUTF16LEBOM([]byte{0xFF, 0xFE, 0x00, 0x00}); ok {
+		t.Error("bare UTF-32LE BOM must report ok=false")
+	}
+	// A valid supplementary-plane character (proper surrogate pair) still
+	// decodes: U+1F600 as units D83D DE00.
+	emojiRaw := []byte{0xFF, 0xFE, 0x3D, 0xD8, 0x00, 0xDE}
+	if text, ok := decodeUTF16LEBOM(emojiRaw); !ok || text != "\U0001F600" {
+		t.Errorf("valid surrogate pair = %q,%v, want U+1F600,true", text, ok)
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -1354,6 +1380,85 @@ func TestPowershellProfileModifyPlan_WriteOnlyVersionToken(t *testing.T) {
 	}
 	if got.SizeBytes.IsUnknown() {
 		t.Error("WO create must leave the plan untouched")
+	}
+}
+
+func TestPowershellProfileModifyPlan_WriteOnlySwitchToContentRetainedToken(t *testing.T) {
+	// (a) WO -> content switch with the version token retained: the token
+	// alone must not trigger the WO carry-over. The inline content digest
+	// is planned instead, so the new content actually reaches the host.
+	state := pspUnitFullObj(t, map[string]tftypes.Value{
+		"content":            pspUnitNullStr(),
+		"content_wo_version": pspUnitStr("1"),
+		"encoding":           pspUnitStr(fileEncodingUTF8BOM),
+		"content_sha256":     pspUnitStr(pspUnitSHAFor("hello")),
+	})
+	plan := pspUnitObj(t, map[string]tftypes.Value{
+		"edition":            pspUnitStr("pwsh"),
+		"profile_type":       pspUnitStr("all_users_all_hosts"),
+		"content":            pspUnitStr("from content"),
+		"content_wo_version": pspUnitStr("1"), // retained token
+		"encoding":           pspUnitStr(fileEncodingUTF8BOM),
+		"content_sha256":     pspUnitUnknownStr(),
+		"size_bytes":         pspUnitInt64(8),
+		"last_write_time":    pspUnitStr("2026-12-24T00:00:00Z"),
+		"timeouts":           pspUnitTimeoutsNull(t),
+	})
+	cfg := pspUnitObj(t, map[string]tftypes.Value{
+		"edition":      pspUnitStr("pwsh"),
+		"profile_type": pspUnitStr("all_users_all_hosts"),
+		"content":      pspUnitStr("from content"),
+		// content_wo absent (null); the token is deliberately left behind.
+		"content_wo_version": pspUnitStr("1"),
+		"encoding":           pspUnitStr(fileEncodingUTF8BOM),
+		"timeouts":           pspUnitTimeoutsNull(t),
+	})
+	got, d := pspUnitRunModifyPlan(t, plan, state, cfg)
+	if d.HasError() {
+		t.Fatalf("WO->content ModifyPlan diags: %v", d)
+	}
+	if got.ContentSHA256.ValueString() != pspUnitSHAFor("from content") {
+		t.Errorf("WO->content switch must plan the inline digest, not carry the state digest: got %q", got.ContentSHA256.ValueString())
+	}
+	if !got.SizeBytes.IsUnknown() || !got.LastWriteTime.IsUnknown() {
+		t.Errorf("WO->content switch with a differing digest must mark size/lwt unknown: size=%v lwt=%v", got.SizeBytes, got.LastWriteTime)
+	}
+}
+
+func TestPowershellProfileModifyPlan_WriteOnlyEncodingOnlyChange(t *testing.T) {
+	// (b) Encoding-only change with the WO source and token retained: the
+	// state digest must not carry over, otherwise Update would no-op on a
+	// matching digest and the file would silently keep its old encoding.
+	state := pspUnitFullObj(t, map[string]tftypes.Value{
+		"content":            pspUnitNullStr(),
+		"content_wo_version": pspUnitStr("1"),
+		"encoding":           pspUnitStr(fileEncodingUTF8BOM),
+		"content_sha256":     pspUnitStr(pspUnitSHAFor("hello")),
+	})
+	plan := pspUnitObj(t, map[string]tftypes.Value{
+		"edition":            pspUnitStr("pwsh"),
+		"profile_type":       pspUnitStr("all_users_all_hosts"),
+		"content_wo_version": pspUnitStr("1"),
+		"encoding":           pspUnitStr(fileEncodingUTF8), // changed only
+		"content_sha256":     pspUnitUnknownStr(),
+		"size_bytes":         pspUnitInt64(8),
+		"last_write_time":    pspUnitStr("2026-12-24T00:00:00Z"),
+		"timeouts":           pspUnitTimeoutsNull(t),
+	})
+	cfg := pspUnitObj(t, map[string]tftypes.Value{
+		"edition":            pspUnitStr("pwsh"),
+		"profile_type":       pspUnitStr("all_users_all_hosts"),
+		"content_wo":         pspUnitStr("hello"),
+		"content_wo_version": pspUnitStr("1"),
+		"encoding":           pspUnitStr(fileEncodingUTF8),
+		"timeouts":           pspUnitTimeoutsNull(t),
+	})
+	got, d := pspUnitRunModifyPlan(t, plan, state, cfg)
+	if d.HasError() {
+		t.Fatalf("WO encoding-only ModifyPlan diags: %v", d)
+	}
+	if !got.ContentSHA256.IsUnknown() || !got.SizeBytes.IsUnknown() || !got.LastWriteTime.IsUnknown() {
+		t.Errorf("encoding-only WO change must mark observed attrs unknown, not carry the state digest: sha=%v size=%v lwt=%v", got.ContentSHA256, got.SizeBytes, got.LastWriteTime)
 	}
 }
 
@@ -1766,7 +1871,7 @@ func TestPowershellProfileUpdate_HappyInPlaceForcesOverwrite(t *testing.T) {
 	r := &windowsPowershellProfileResource{client: fake}
 	planOverrides := map[string]tftypes.Value{
 		"content":        pspUnitStr("v2"),
-		"overwrite":      pspUnitBool(false), // must be forced true by Update
+		"overwrite":      pspUnitBool(false), // forced true only on the client input by Update
 		"content_sha256": pspUnitUnknownStr(),
 	}
 	req, resp := pspUnitUpdateReq(t, planOverrides, nil, planOverrides)
@@ -1791,8 +1896,8 @@ func TestPowershellProfileUpdate_HappyInPlaceForcesOverwrite(t *testing.T) {
 	if m.ID.ValueString() != "pwsh:all_users_all_hosts" {
 		t.Errorf("id must be preserved, got %q", m.ID.ValueString())
 	}
-	if !m.Overwrite.ValueBool() {
-		t.Error("state overwrite must reflect the forced true")
+	if m.Overwrite.ValueBool() {
+		t.Error("state overwrite must echo the configured false, not the forced client overwrite (perpetual diff)")
 	}
 }
 
@@ -1807,7 +1912,10 @@ func TestPowershellProfileUpdate_NoopRefreshSkipsWrite(t *testing.T) {
 		LastWriteTime: "2026-12-24T04:00:00Z",
 	}}
 	r := &windowsPowershellProfileResource{client: fake}
-	overrides := map[string]tftypes.Value{"content_sha256": pspUnitStr(sha)}
+	overrides := map[string]tftypes.Value{
+		"content_sha256": pspUnitStr(sha),
+		"overwrite":      pspUnitBool(false),
+	}
 	req, resp := pspUnitUpdateReq(t, overrides, nil, overrides)
 	r.Update(context.Background(), req, resp)
 	if resp.Diagnostics.HasError() {
@@ -1822,6 +1930,9 @@ func TestPowershellProfileUpdate_NoopRefreshSkipsWrite(t *testing.T) {
 	m := pspUnitModel(t, resp.State)
 	if m.LastWriteTime.ValueString() != "2026-12-24T04:00:00Z" {
 		t.Errorf("state must carry the refreshed observation: %+v", m)
+	}
+	if m.Overwrite.ValueBool() {
+		t.Error("no-op refresh must echo the configured overwrite=false, not a forced true")
 	}
 }
 
@@ -2196,6 +2307,18 @@ func TestPowershellProfileImportState_ContentSeeding(t *testing.T) {
 		{
 			name:         "utf16le bom odd body falls back to base64",
 			raw:          []byte{0xFF, 0xFE, 'a'},
+			wantEncoding: fileEncodingUTF8,
+			wantBase64:   true,
+		},
+		{
+			name:         "utf16le bom unpaired surrogate falls back to base64",
+			raw:          []byte{0xFF, 0xFE, 0x00, 0xD8, 'a', 0},
+			wantEncoding: fileEncodingUTF8,
+			wantBase64:   true,
+		},
+		{
+			name:         "utf32le bom prefix falls back to base64",
+			raw:          []byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0, 0, 0},
 			wantEncoding: fileEncodingUTF8,
 			wantBase64:   true,
 		},

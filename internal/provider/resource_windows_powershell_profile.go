@@ -269,7 +269,10 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 					"enum. Optional+Computed with default `utf8bom` for all editions: harmless under pwsh 7, " +
 					"required for correct parsing of non-ASCII content under Windows PowerShell 5.1. " +
 					"Content is written verbatim, no line-ending translation. Conflicts with " +
-					"`content_base64` and `source` (CV-3).",
+					"`content_base64` and `source` (CV-3). On import, a file without a BOM is seeded " +
+					"with `encoding = \"utf8\"`; set `encoding = \"utf8\"` in configuration to adopt such " +
+					"a file byte-identically — omitting it applies the `utf8bom` default and the first " +
+					"apply adds a BOM.",
 				Validators: []validator.String{
 					stringvalidator.OneOf(fileEncodings...),
 				},
@@ -514,9 +517,12 @@ func addPowershellProfileDiag(diags *diag.Diagnostics, op string, err error) {
 // windows_powershell_module installed_version on first apply) defers:
 // the observed attributes go unknown in the plan and the digest is
 // verified post-write at apply; the second plan is clean once the values
-// are known. Write-only content follows the windows_file CV-2 pattern: an
-// unchanged content_wo_version carries the observed state over, a bumped
-// token marks the observed attributes unknown.
+// are known. Write-only content follows the windows_file CV-2 pattern, but
+// the observed state only carries over when content_wo is still the active
+// source, the content_wo_version token is unchanged and the encoding is
+// unchanged; a bumped token (or an encoding-only change) marks the observed
+// attributes unknown, and switching away from content_wo falls through to
+// the inline-digest path below.
 func (r *windowsPowershellProfileResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() {
 		return // destroy plan
@@ -533,7 +539,12 @@ func (r *windowsPowershellProfileResource) ModifyPlan(ctx context.Context, req r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !cfg.ContentWO.IsNull() || !cfg.ContentWOVersion.IsNull() {
+	// Write-only carry-over applies only while content_wo is still the
+	// active source. A retained content_wo_version token alone must not
+	// trigger it: switching to content / content_base64 / source (with the
+	// token left in place) falls through to the inline-digest path so the
+	// new source is actually planned and written.
+	if !cfg.ContentWO.IsNull() {
 		if req.State.Raw.IsNull() {
 			return // create: everything is already unknown
 		}
@@ -542,11 +553,15 @@ func (r *windowsPowershellProfileResource) ModifyPlan(ctx context.Context, req r
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if state.ContentWOVersion.Equal(plan.ContentWOVersion) {
-			// Unchanged version: the file is left alone, so the observed
-			// values carry over untouched.
+		if state.ContentWOVersion.Equal(plan.ContentWOVersion) && plan.Encoding.Equal(state.Encoding) {
+			// Unchanged version and encoding: the file is left alone, so
+			// the observed values carry over untouched.
 			plan.ContentSHA256 = state.ContentSHA256
 		} else {
+			// A bumped version rewrites the file, and an encoding-only
+			// change re-encodes the write-only content: the result cannot
+			// be known at plan time, so carrying the state digest over
+			// would make Update a silent no-op.
 			markPowershellProfileObservedUnknown(&plan)
 		}
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
@@ -699,11 +714,19 @@ func (r *windowsPowershellProfileResource) setPowershellProfile(ctx context.Cont
 	warnLargePowershellProfileContent(int64(len(body)), diags)
 
 	edition, profileType := powershellProfileIdentity(plan)
+	overwrite := powershellProfileBoolValue(plan.Overwrite)
+	if op == "Update" {
+		// Belt-and-braces only: the delegated write already forces
+		// overwrite for an owned resource. Force it on the client input
+		// without mutating the plan model, so the saved state keeps
+		// echoing the configured overwrite value (no perpetual diff).
+		overwrite = true
+	}
 	input := winclient.PowershellProfileInput{
 		Edition:       edition,
 		ProfileType:   profileType,
 		ContentBase64: encodeBase64(body),
-		Overwrite:     powershellProfileBoolValue(plan.Overwrite),
+		Overwrite:     overwrite,
 		CreateParents: powershellProfileBoolValue(plan.CreateParents),
 	}
 
@@ -836,8 +859,12 @@ func (r *windowsPowershellProfileResource) Update(ctx context.Context, req resou
 		return
 	}
 
-	// An update always overwrites: the resource already owns this file.
-	plan.Overwrite = types.BoolValue(true)
+	// The overwrite guardrail is create-only: an update always overwrites
+	// the owned file. That is enforced on the client input inside
+	// setPowershellProfile (and by the delegated winclient write); the
+	// plan model is deliberately not mutated, so state echoes the
+	// configured overwrite value instead of flipping false to true on
+	// every plan.
 
 	edition, profileType := powershellProfileIdentity(&plan)
 	tflog.Debug(ctx, "windows_powershell_profile Update", map[string]interface{}{
@@ -923,7 +950,10 @@ func (r *windowsPowershellProfileResource) Delete(ctx context.Context, req resou
 // Below winclient.FileImportMaxBytes the real content is fetched (the
 // ONLY content-transferring path) and written into `content` (valid
 // UTF-8, BOM stripped with the matching `encoding`) or `content_base64`,
-// so the first plan after the import is clean. Above that ceiling the
+// so the first plan after the import is clean when the configuration
+// matches, including `encoding` (a no-BOM file is seeded with
+// encoding=utf8 and must set encoding="utf8" to adopt byte-identically).
+// Above that ceiling the
 // content is left unset and a warning explains that the first plan will
 // show the diff — import never silently adopts empty content.
 func (r *windowsPowershellProfileResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -1024,8 +1054,18 @@ func hasUTF16LEBOM(b []byte) bool {
 }
 
 // decodeUTF16LEBOM decodes a UTF-16LE-with-BOM payload to text. ok=false
-// when the payload length is odd (not valid UTF-16LE).
+// when the payload is not valid UTF-16LE: an odd-length body, a UTF-32LE
+// BOM prefix (FF FE 00 00), or unpaired surrogates. utf16.Decode alone
+// would silently substitute U+FFFD for unpaired surrogates, so the units
+// are validated explicitly and the decoded text must round-trip back to
+// the exact original units; callers fall back to content_base64 on false.
 func decodeUTF16LEBOM(b []byte) (string, bool) {
+	if len(b) < 2 {
+		return "", false
+	}
+	if len(b) >= 4 && b[0] == 0xFF && b[1] == 0xFE && b[2] == 0x00 && b[3] == 0x00 {
+		return "", false // UTF-32LE BOM, not UTF-16LE
+	}
 	body := b[2:]
 	if len(body)%2 != 0 {
 		return "", false
@@ -1034,5 +1074,27 @@ func decodeUTF16LEBOM(b []byte) (string, bool) {
 	for i := 0; i < len(body); i += 2 {
 		units = append(units, binary.LittleEndian.Uint16(body[i:i+2]))
 	}
-	return string(utf16.Decode(units)), true
+	for i := 0; i < len(units); i++ {
+		switch {
+		case units[i] >= 0xD800 && units[i] <= 0xDBFF:
+			// High surrogate: valid only as the first half of a pair.
+			if i+1 >= len(units) || units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", false
+			}
+			i++
+		case units[i] >= 0xDC00 && units[i] <= 0xDFFF:
+			return "", false // unpaired low surrogate
+		}
+	}
+	text := string(utf16.Decode(units))
+	roundTrip := utf16.Encode([]rune(text))
+	if len(roundTrip) != len(units) {
+		return "", false
+	}
+	for i := range units {
+		if roundTrip[i] != units[i] {
+			return "", false
+		}
+	}
+	return text, true
 }
