@@ -489,9 +489,25 @@ func updateSettingsRawInt(raw json.RawMessage) (int64, bool) {
 
 // updateSettingsLookup returns the raw JSON value for regName when the
 // registry value is present (absent and JSON null both mean Not
-// Configured).
+// Configured). Windows registry value names are case-insensitive
+// (case-preserving), so a pre-existing value written with different
+// casing (e.g. "auoptions" for AUOptions) must still match: the exact
+// canonical key wins first, then the folded (lower-cased) key emitted
+// by parseUpdateSettingsRegistryMap, then any EqualFold key in a map
+// built by other callers.
 func updateSettingsLookup(m map[string]json.RawMessage, regName string) (json.RawMessage, bool) {
 	raw, ok := m[regName]
+	if !ok {
+		raw, ok = m[strings.ToLower(regName)]
+	}
+	if !ok {
+		for k, v := range m {
+			if strings.EqualFold(k, regName) {
+				raw, ok = v, true
+				break
+			}
+		}
+	}
 	if !ok || len(raw) == 0 || string(raw) == "null" {
 		return nil, false
 	}
@@ -562,16 +578,48 @@ func updateSettingsScanField(m map[string]json.RawMessage, regName string) *Upda
 
 // parseUpdateSettingsRegistryMap decodes one emitted registry map. An
 // absent/null payload (or PowerShell's empty-collection quirk) yields an
-// empty map: a missing key is a valid all-null state.
+// empty map: a missing key is a valid all-null state. Registry value
+// names are case-insensitive (case-preserving) on Windows, so keys are
+// folded to lower case here; updateSettingsLookup folds its canonical
+// registry name the same way. The JSON object is streamed in document
+// order so that, if duplicate case variants of one value ever appear
+// in a payload, the last one wins deterministically (a real registry
+// key cannot hold two case variants of one name). Any malformed or
+// non-object payload yields an empty map, preserving the all-null
+// fallback.
 func parseUpdateSettingsRegistryMap(raw json.RawMessage) map[string]json.RawMessage {
+	empty := map[string]json.RawMessage{}
 	if len(raw) == 0 || string(raw) == "null" {
-		return map[string]json.RawMessage{}
+		return empty
 	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return map[string]json.RawMessage{}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	tok, err := dec.Token()
+	if err != nil {
+		return empty
 	}
-	return m
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return empty
+	}
+	folded := map[string]json.RawMessage{}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return empty
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return empty
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return empty
+		}
+		folded[strings.ToLower(key)] = value
+	}
+	if _, err := dec.Token(); err != nil {
+		return empty
+	}
+	return folded
 }
 
 // updateSettingsDataPayload mirrors the JSON object emitted by the read
@@ -586,8 +634,9 @@ type updateSettingsDataPayload struct {
 
 // parseUpdateSettingsState converts the read-snippet payload into the
 // tri-state UpdateSettingsState. Registry value names are matched
-// exactly; unknown extra values (e.g. SetAllowOptionalContent) are
-// ignored on read.
+// case-insensitively (see parseUpdateSettingsRegistryMap and
+// updateSettingsLookup) against their canonical ADMX names; unknown
+// extra values (e.g. SetAllowOptionalContent) are ignored on read.
 func parseUpdateSettingsState(raw json.RawMessage) (*UpdateSettingsState, error) {
 	state := &UpdateSettingsState{}
 	if len(raw) == 0 || string(raw) == "null" {

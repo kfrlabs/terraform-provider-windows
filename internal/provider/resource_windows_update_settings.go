@@ -787,6 +787,12 @@ func (r *windowsUpdateSettingsResource) ImportState(ctx context.Context, req res
 		return
 	}
 
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured",
+			"ImportState needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry the import.")
+		return
+	}
+
 	// Import starts from no prior state, so no configured timeouts are
 	// available; bound the remote call with the resource default.
 	ctx, cancel := context.WithTimeout(ctx, updateSettingsDefaultTimeout)
