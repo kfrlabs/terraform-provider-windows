@@ -76,10 +76,10 @@ func wpStateDataReboot(pkgID, src, ver, name string) map[string]any {
 // wpStateDataAvail returns a state map carrying an available_version
 // (track_latest enhancement); wpStateData/wpStateDataReboot stay unchanged so
 // existing call sites keep exercising the missing-key path.
-func wpStateDataAvail(pkgID, src, ver, avail, name string) map[string]any {
+func wpStateDataAvail(pkgID, ver, avail, name string) map[string]any {
 	return map[string]any{
 		"package_id":        pkgID,
-		"source":            src,
+		"source":            "winget",
 		"installed_version": ver,
 		"available_version": avail,
 		"name":              name,
@@ -1541,7 +1541,7 @@ func TestWPUpdate_NumericPrecheckSkipsRedundantUpgrade(t *testing.T) {
 
 func TestWPUpdate_TrackLatestNotConvergedIsLoudError(t *testing.T) {
 	wp := wpNewClient(t)
-	behind := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	behind := wpStateDataAvail("Microsoft.PowerShell", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
 	defer wpStubSequence([]wpResponse{
 		{stdout: wpOK(t, behind)}, // tracked upgrade script: benign no-op, still behind
 	})()
@@ -1571,7 +1571,7 @@ func TestWPUpdate_TrackLatestNotConvergedIsLoudError(t *testing.T) {
 
 func TestWPUpdate_TrackLatestConvergedSucceeds(t *testing.T) {
 	wp := wpNewClient(t)
-	done := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.7.0", "7.7.0", "PowerShell 7-x64")
+	done := wpStateDataAvail("Microsoft.PowerShell", "7.7.0", "7.7.0", "PowerShell 7-x64")
 	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, done)}})()
 
 	st, err := wp.Update(context.Background(), WingetPackageInput{
@@ -1590,7 +1590,7 @@ func TestWPUpdate_TrackLatestConvergedSucceeds(t *testing.T) {
 func TestWPUpdate_TrackLatestDegradedAvailableSucceeds(t *testing.T) {
 	wp := wpNewClient(t)
 	// AvailableVersion "" (degraded/ARP probe) cannot prove non-convergence.
-	degraded := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "", "PowerShell 7-x64")
+	degraded := wpStateDataAvail("Microsoft.PowerShell", "7.4.6.0", "", "PowerShell 7-x64")
 	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, degraded)}})()
 
 	st, err := wp.Update(context.Background(), WingetPackageInput{
@@ -1610,7 +1610,7 @@ func TestWPUpdate_LegacyZeroNoTrackPostCondition(t *testing.T) {
 	wp := wpNewClient(t)
 	// Version=="" && TrackLatest=false (zero value): legacy upgrade-to-latest
 	// with NO post-condition, even when still behind the known available.
-	behind := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	behind := wpStateDataAvail("Microsoft.PowerShell", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
 	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, behind)}})()
 
 	st, err := wp.Update(context.Background(), WingetPackageInput{
@@ -1628,7 +1628,7 @@ func TestWPUpdate_LegacyZeroNoTrackPostCondition(t *testing.T) {
 
 func TestWPInstall_AvailableVersionMappedBehindStillSucceeds(t *testing.T) {
 	wp := wpNewClient(t)
-	data := wpStateDataAvail("Microsoft.VisualStudioCode", "winget", "1.85.2", "1.86.0", "Visual Studio Code")
+	data := wpStateDataAvail("Microsoft.VisualStudioCode", "1.85.2", "1.86.0", "Visual Studio Code")
 	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
 
 	// TrackLatest is informational on Install: a just-installed package still
@@ -1649,7 +1649,7 @@ func TestWPInstall_AvailableVersionMappedBehindStillSucceeds(t *testing.T) {
 
 func TestWPRead_AvailableVersionMapped(t *testing.T) {
 	wp := wpNewClient(t)
-	data := wpStateDataAvail("Microsoft.PowerShell", "winget", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
+	data := wpStateDataAvail("Microsoft.PowerShell", "7.4.6.0", "7.7.0", "PowerShell 7-x64")
 	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
 
 	st, err := wp.Read(context.Background(), "Microsoft.PowerShell", "winget")

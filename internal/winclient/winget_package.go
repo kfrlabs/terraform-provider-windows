@@ -8,8 +8,10 @@
 // Locale independence: winget's human-readable output is localized, so
 // results are never classified from message text. Outcomes are derived from
 // winget's process exit codes (HRESULTs), which are stable across languages.
-// The only text parsing left is the "winget list" table, which is located by
-// its dashed separator line and read by column order, not by header names.
+// The only text parsing left is the "winget list" table and the availability
+// probe's "winget upgrade" listing table (position-based, spike (a)), both
+// located by their dashed separator line and read by column order, not by
+// header names.
 //
 // winget.exe is resolved by its real path under %ProgramFiles%\WindowsApps
 // (highest version wins), because the "winget" App Execution Alias only
