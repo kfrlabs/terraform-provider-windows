@@ -993,10 +993,8 @@ func TestUpdateSettingsClient_Constructors(t *testing.T) {
 	if c == nil {
 		t.Fatal("NewUpdateSettingsClient must not return nil")
 	}
-	var iface UpdateSettingsClient = c
-	if iface == nil {
-		t.Fatal("impl must satisfy UpdateSettingsClient")
-	}
+	// Compile-time proof the impl satisfies the UpdateSettingsClient interface.
+	var _ UpdateSettingsClient = c
 	alias := NewWindowsUpdateSettingsClient(mustUSRawClient(t))
 	if alias == nil {
 		t.Fatal("NewWindowsUpdateSettingsClient must not return nil")

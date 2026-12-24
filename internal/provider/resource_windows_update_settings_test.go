@@ -278,7 +278,7 @@ func TestUpdateSettingsSchema_AttributesAndTriStateFlags(t *testing.T) {
 		t.Fatalf("test fixture list has %d attrs, want 47", len(usConfigurableAttrs))
 	}
 	s := usTestSchema(t)
-	for _, k := range append(append([]string{"id", "reboot_required", "timeouts"}, usConfigurableAttrs...)) {
+	for _, k := range append([]string{"id", "reboot_required", "timeouts"}, usConfigurableAttrs...) {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
 		}

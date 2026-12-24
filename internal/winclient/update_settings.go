@@ -220,13 +220,14 @@ func appendUpdateSettingsInt(ops *strings.Builder, au bool, regName string, v *i
 }
 
 // appendUpdateSettingsString renders the tri-state REG_SZ for a string
-// field; the value reaches the script only through psQuote.
-func appendUpdateSettingsString(ops *strings.Builder, au bool, regName string, v *string) {
+// field (all REG_SZ values live under the ROOT key); the value reaches
+// the script only through psQuote.
+func appendUpdateSettingsString(ops *strings.Builder, regName string, v *string) {
 	if v == nil {
-		appendUpdateSettingsRemove(ops, au, regName)
+		appendUpdateSettingsRemove(ops, false, regName)
 		return
 	}
-	appendUpdateSettingsWrite(ops, au, regName, psQuote(*v), "String")
+	appendUpdateSettingsWrite(ops, false, regName, psQuote(*v), "String")
 }
 
 // updateSettingsScanDWORD validates a scan-source pointer and returns its
@@ -274,11 +275,11 @@ func buildUpdateSettingsSetScript(input UpdateSettingsInput) (string, error) {
 
 	// --- Intranet update service (ROOT key) ---
 	appendUpdateSettingsBool(&ops, false, "UseWUServer", input.UseWSUSServer)
-	appendUpdateSettingsString(&ops, false, "WUServer", input.WSUSServerURL)
-	appendUpdateSettingsString(&ops, false, "WUStatusServer", input.WSUSStatusServerURL)
-	appendUpdateSettingsString(&ops, false, "UpdateServiceUrlAlternate", input.AlternateDownloadServerURL)
+	appendUpdateSettingsString(&ops, "WUServer", input.WSUSServerURL)
+	appendUpdateSettingsString(&ops, "WUStatusServer", input.WSUSStatusServerURL)
+	appendUpdateSettingsString(&ops, "UpdateServiceUrlAlternate", input.AlternateDownloadServerURL)
 	appendUpdateSettingsBool(&ops, false, "TargetGroupEnabled", input.TargetGroupEnabled)
-	appendUpdateSettingsString(&ops, false, "TargetGroup", input.TargetGroup)
+	appendUpdateSettingsString(&ops, "TargetGroup", input.TargetGroup)
 	appendUpdateSettingsBool(&ops, false, "AcceptTrustedPublisherCerts", input.AllowSignedUpdatesFromIntranet)
 	appendUpdateSettingsBool(&ops, false, "DoNotConnectToWindowsUpdateInternetLocations", input.DoNotConnectToWindowsUpdateInternetLocations)
 
@@ -328,7 +329,7 @@ func buildUpdateSettingsSetScript(input UpdateSettingsInput) (string, error) {
 	// --- Quality updates (ROOT key) ---
 	appendUpdateSettingsBool(&ops, false, "DeferQualityUpdates", input.DeferQualityUpdatesEnabled)
 	appendUpdateSettingsInt(&ops, false, "DeferQualityUpdatesPeriodInDays", input.DeferQualityUpdatesPeriodInDays)
-	appendUpdateSettingsString(&ops, false, "PauseQualityUpdatesStartTime", input.PauseQualityUpdatesStartTime)
+	appendUpdateSettingsString(&ops, "PauseQualityUpdatesStartTime", input.PauseQualityUpdatesStartTime)
 	appendUpdateSettingsBool(&ops, false, "ExcludeWUDriversInQualityUpdate", input.ExcludeDriversFromQualityUpdates)
 	// AllowOptionalContent is written together with its master switch
 	// SetAllowOptionalContent=1; both are removed when null.
