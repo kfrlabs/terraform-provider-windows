@@ -480,6 +480,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsSmbShareDataSource,
 		NewWindowsSSHServerDataSource,
 		NewWindowsTimezoneDataSource,
+		NewWindowsUpdateSettingsDataSource,
 		NewWindowsVolumeDataSource,
 		NewWindowsWingetPackageDataSource,
 	}
