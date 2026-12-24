@@ -725,6 +725,92 @@ func TestUpdateSettingsConfigValidator_TriggerFalseOrPartialCompanions(t *testin
 	}
 }
 
+// TestUpdateSettingsConfigValidator_UnknownCompanionsDefer is the F04
+// regression test: a known-true trigger with an unknown (var/local-derived)
+// companion must not be rejected as "missing". Only a known-null companion
+// errors, and skipping is per-companion so a known-null sibling in the
+// same pair still errors.
+func TestUpdateSettingsConfigValidator_UnknownCompanionsDefer(t *testing.T) {
+	unknownString := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unknownInt := tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
+
+	// Unknown string companions (wsus pair) defer: no diagnostic.
+	if d := usValidateConfig(t, map[string]tftypes.Value{
+		"use_wsus_server":        usBoolVal(true),
+		"wsus_server_url":        unknownString,
+		"wsus_status_server_url": unknownString,
+	}); d.HasError() {
+		t.Errorf("unknown wsus string companions should defer validation: %s", usDiagText(d))
+	}
+
+	// Unknown int companion (detection_frequency pair) defers: no diagnostic.
+	if d := usValidateConfig(t, map[string]tftypes.Value{
+		"detection_frequency_enabled": usBoolVal(true),
+		"detection_frequency_hours":   unknownInt,
+	}); d.HasError() {
+		t.Errorf("unknown detection_frequency_hours companion should defer validation: %s", usDiagText(d))
+	}
+
+	// Mixed pair: one unknown + one known-null sibling -> error naming
+	// only the known-null companion.
+	d := usValidateConfig(t, map[string]tftypes.Value{
+		"use_wsus_server": usBoolVal(true),
+		"wsus_server_url": unknownString,
+		// wsus_status_server_url omitted => known null.
+	})
+	if !strings.Contains(usDiagText(d), "wsus_status_server_url must be configured") {
+		t.Errorf("mixed wsus pair (unknown + known-null): diag %q should name wsus_status_server_url", usDiagText(d))
+	}
+	if strings.Contains(usDiagText(d), "wsus_server_url must be configured") {
+		t.Errorf("mixed wsus pair (unknown + known-null): diag %q must not name the unknown wsus_server_url", usDiagText(d))
+	}
+
+	// Mixed int pair: unknown start + known-null end -> error naming the end.
+	d = usValidateConfig(t, map[string]tftypes.Value{
+		"set_active_hours":   usBoolVal(true),
+		"active_hours_start": unknownInt,
+		// active_hours_end omitted => known null.
+	})
+	if !strings.Contains(usDiagText(d), "active_hours_end must be configured") {
+		t.Errorf("mixed active-hours pair (unknown + known-null): diag %q should name active_hours_end", usDiagText(d))
+	}
+	if strings.Contains(usDiagText(d), "active_hours_start must be configured") {
+		t.Errorf("mixed active-hours pair (unknown + known-null): diag %q must not name the unknown active_hours_start", usDiagText(d))
+	}
+
+	// Known-null companions still error (explicit null, not just omitted).
+	d = usValidateConfig(t, map[string]tftypes.Value{
+		"use_wsus_server":        usBoolVal(true),
+		"wsus_server_url":        tftypes.NewValue(tftypes.String, nil),
+		"wsus_status_server_url": usStrVal("http://wsus:8530"),
+	})
+	if !strings.Contains(usDiagText(d), "wsus_server_url must be configured") {
+		t.Errorf("known-null wsus_server_url: diag %q should name wsus_server_url", usDiagText(d))
+	}
+	d = usValidateConfig(t, map[string]tftypes.Value{
+		"detection_frequency_enabled": usBoolVal(true),
+		"detection_frequency_hours":   tftypes.NewValue(tftypes.Number, nil),
+	})
+	if !strings.Contains(usDiagText(d), "detection_frequency_hours must be configured") {
+		t.Errorf("known-null detection_frequency_hours: diag %q should name detection_frequency_hours", usDiagText(d))
+	}
+
+	// Known-set companions pass (string pair and int companion).
+	if d := usValidateConfig(t, map[string]tftypes.Value{
+		"use_wsus_server":        usBoolVal(true),
+		"wsus_server_url":        usStrVal("http://wsus:8530"),
+		"wsus_status_server_url": usStrVal("http://wsus:8530"),
+	}); d.HasError() {
+		t.Errorf("known wsus urls should validate: %s", usDiagText(d))
+	}
+	if d := usValidateConfig(t, map[string]tftypes.Value{
+		"detection_frequency_enabled": usBoolVal(true),
+		"detection_frequency_hours":   usIntVal(12),
+	}); d.HasError() {
+		t.Errorf("known detection_frequency_hours should validate: %s", usDiagText(d))
+	}
+}
+
 func TestUpdateSettingsConfigValidator_ScheduledRequiresAU4(t *testing.T) {
 	scheduled := []map[string]tftypes.Value{
 		{"scheduled_install_day": usIntVal(1)},

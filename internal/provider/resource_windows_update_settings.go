@@ -577,6 +577,22 @@ func (v windowsUpdateSettingsConfigValidator) ValidateResource(ctx context.Conte
 		v, ok := boolVals[name]
 		return ok && !v.IsNull() && !v.IsUnknown() && v.ValueBool()
 	}
+	// isKnownNull reports whether a companion is known-absent (null).
+	// Unknown (e.g. var/local-derived) companions are NOT known-null:
+	// they resolve later, so the companion check must skip them
+	// per-companion rather than treating them as missing.
+	isKnownNull := func(name string) bool {
+		if v, ok := boolVals[name]; ok {
+			return v.IsNull()
+		}
+		if v, ok := stringVals[name]; ok {
+			return v.IsNull()
+		}
+		if v, ok := intVals[name]; ok {
+			return v.IsNull()
+		}
+		return false
+	}
 
 	pairs := []struct {
 		trigger    string
@@ -603,7 +619,10 @@ func (v windowsUpdateSettingsConfigValidator) ValidateResource(ctx context.Conte
 			continue
 		}
 		for _, companion := range pair.companions {
-			if !isSet(companion) {
+			// Error only on a known-null companion; an unknown companion
+			// defers to plan where it is known. Skipping is per-companion,
+			// so a known-null sibling in the same pair still errors.
+			if isKnownNull(companion) {
 				resp.Diagnostics.AddAttributeError(
 					path.Root(companion),
 					"Missing required companion attribute",

@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Compile-time assertion: UpdateSettingsClientImpl satisfies UpdateSettingsClient.
@@ -81,6 +83,62 @@ func NewUpdateSettingsClient(c *Client) *UpdateSettingsClientImpl {
 // the resource constructor.
 func NewWindowsUpdateSettingsClient(c *Client) *UpdateSettingsClientImpl {
 	return NewUpdateSettingsClient(c)
+}
+
+// updateSettingsSetLocks serialises SetConfig per target host (F03). The
+// lock is package-level (normalised host -> *sync.Mutex, the
+// dscInvokeLocks / iisGlobalWriteLocks precedent) because the provider
+// wraps the one shared *Client in a NEW UpdateSettingsClientImpl on every
+// resource Configure, so a mutex on the impl instance would NOT serialise
+// two windows_update_settings blocks in one configuration: their Set
+// scripts could interleave on the session pool, and each block's state is
+// built from its script's trailing read-back, so a sibling's writes
+// landing between them made Terraform abort with "Provider produced
+// inconsistent result after apply" (or cryptic registry-key errors). The
+// provider process is single-host, so the map collapses to one entry in
+// production; host keying only avoids head-of-line blocking in
+// multi-client processes (tests). The lock is held across the WHOLE
+// SetConfig script (writes plus trailing read-back in one PowerShell
+// invocation), making each block's write+read-back atomic: concurrent
+// singleton blocks then apply coherently (last writer wins on the host,
+// the loser shows a plan diff next run) instead of racing. Delete funnels
+// through SetConfig (all-nil input), so the same lock covers it. Reads
+// (GetConfig / GetPendingUpdates) deliberately stay unlocked: they never
+// mutate, and a read racing a Set at worst observes a transient torn view
+// that the next refresh/apply re-converges.
+var updateSettingsSetLocks sync.Map // normalised host -> *sync.Mutex
+
+// updateSettingsSetMutex returns the canonical SetConfig mutex for host
+// (case-insensitive: host names compare case-insensitively).
+func updateSettingsSetMutex(host string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(host))
+	m := &sync.Mutex{}
+	actual, _ := updateSettingsSetLocks.LoadOrStore(key, m)
+	if mu, ok := actual.(*sync.Mutex); ok {
+		return mu
+	}
+	return m
+}
+
+// updateSettingsLockSet acquires the host's SetConfig mutex for host with
+// bounded, ctx-aware waiting: TryLock polling so a cancelled Terraform
+// operation never blocks past its deadline. The caller must call the
+// returned unlock func (defer unlock()). It never nests: SetConfig is the
+// only holder, and Delete reaches it exactly once.
+func updateSettingsLockSet(ctx context.Context, host string) (func(), error) {
+	mu := updateSettingsSetMutex(host)
+	for {
+		if mu.TryLock() {
+			return mu.Unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, NewUpdateSettingsError(UpdateSettingsErrorUnknown,
+				`operation timed out or was cancelled while waiting for the windows_update_settings write lock`,
+				ctx.Err(), map[string]string{"host": host})
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -264,12 +322,15 @@ func appendUpdateSettingsScan(ops *strings.Builder, regName string, v *UpdateSet
 }
 
 // buildUpdateSettingsSetScript renders the convergence script for the full
-// desired set. Both policy keys are created when absent, then every
-// managed value is written or removed in sequence (no rollback: a failure
-// aborts at the failing value, whose name is in $usCurrentValue, and the
-// next apply re-converges the full set). The script finishes with the
-// shared read snippet so the caller receives the post-write observed
-// state in one round trip.
+// desired set. Both policy keys are created only when absent (guarded by
+// Test-Path, never `New-Item -Force` on an existing key: on Windows
+// PowerShell 5.1 -Force deletes and recreates the key, wiping every
+// unmanaged value and subkey under ROOT/AU — F02), then every managed
+// value is written or removed in sequence (no rollback: a failure aborts
+// at the failing value, whose name is in $usCurrentValue, and the next
+// apply re-converges the full set). The script finishes with the shared
+// read snippet so the caller receives the post-write observed state in
+// one round trip.
 func buildUpdateSettingsSetScript(input UpdateSettingsInput) (string, error) {
 	var ops strings.Builder
 
@@ -356,8 +417,8 @@ func buildUpdateSettingsSetScript(input UpdateSettingsInput) (string, error) {
 		psUpdateSettingsPathPrelude() +
 		"    $usCurrentValue = ''\n" +
 		"    try {\n" +
-		"      New-Item -Path $usRootPath -Force | Out-Null\n" +
-		"      New-Item -Path $usAuPath -Force | Out-Null\n" +
+		"      if (-not (Test-Path -LiteralPath $usRootPath)) { New-Item -Path $usRootPath | Out-Null }\n" +
+		"      if (-not (Test-Path -LiteralPath $usAuPath)) { New-Item -Path $usAuPath | Out-Null }\n" +
 		ops.String() +
 		psUpdateSettingsReadSnippet +
 		"    } catch {\n" +
@@ -747,12 +808,21 @@ func (u *UpdateSettingsClientImpl) GetConfig(ctx context.Context) (*UpdateSettin
 // value, every non-nil writes it, false/0 included) and returns the
 // post-write observed state read back by the same script. An all-nil
 // input is Delete: every managed value (including SetAllowOptionalContent)
-// is removed, idempotently, without writing zeros.
+// is removed, idempotently, without writing zeros. The whole operation
+// (write script plus trailing read-back) is serialised per target host
+// via the package-level updateSettingsSetLocks (F03) — held across the
+// runScript call below, released on return — so concurrent singleton
+// blocks cannot interleave their writes and read-backs.
 func (u *UpdateSettingsClientImpl) SetConfig(ctx context.Context, input UpdateSettingsInput) (*UpdateSettingsState, error) {
 	script, err := buildUpdateSettingsSetScript(input)
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := updateSettingsLockSet(ctx, u.c.cfg.Host)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	resp, err := u.runScript(ctx, "set", script)
 	if err != nil {
 		return nil, err

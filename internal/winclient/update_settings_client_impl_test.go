@@ -21,7 +21,8 @@
 //	                           sources 1/0, AllowOptionalContent master
 //	                           switch), all-nil delete (no writes), psQuote
 //	                           injection safety, invalid scan source rejected
-//	                           before any run, remote/transport errors
+//	                           before any run, remote/transport errors,
+//	                           ctx-aware lock-wait cancellation
 //	GetPendingUpdates      — happy path, nil titles -> empty slice, empty
 //	                           data, service_not_running/scan_failed/com_error
 //	                           kinds, malformed data, transport errors
@@ -34,6 +35,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -966,8 +969,10 @@ func TestSetConfig_HappyPath_ScriptTriState(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"New-Item -Path $usRootPath -Force",
-		"New-Item -Path $usAuPath -Force",
+		// F02: keys are created only when absent — New-Item -Force on an
+		// existing registry key would wipe unmanaged values/subkeys.
+		"if (-not (Test-Path -LiteralPath $usRootPath)) { New-Item -Path $usRootPath | Out-Null }",
+		"if (-not (Test-Path -LiteralPath $usAuPath)) { New-Item -Path $usAuPath | Out-Null }",
 		"-Name 'UseWUServer' -Value 1 -PropertyType DWord",
 		"-Name 'WUServer' -Value 'http://wsus.corp:8530' -PropertyType String",
 		"Remove-ItemProperty -Path $usRootPath -Name 'WUStatusServer'",
@@ -992,6 +997,14 @@ func TestSetConfig_HappyPath_ScriptTriState(t *testing.T) {
 	if iRoot, iWrite := strings.Index(captured, "New-Item -Path $usRootPath"), strings.Index(captured, "New-ItemProperty"); iRoot < 0 || iWrite < 0 || iRoot > iWrite {
 		t.Errorf("key creation must precede writes (root at %d, first write at %d)", iRoot, iWrite)
 	}
+	// F02 invariant: no New-Item -Force on either policy key anywhere in
+	// the Set script (it would delete/recreate the key and lose every
+	// unmanaged value and subkey under it).
+	for _, bad := range []string{"New-Item -Path $usRootPath -Force", "New-Item -Path $usAuPath -Force"} {
+		if strings.Contains(captured, bad) {
+			t.Errorf("set script must not contain %q (wipes unmanaged registry values)", bad)
+		}
+	}
 	if usExitRe.MatchString(captured) {
 		t.Error("set script must not contain an exit statement (shared session)")
 	}
@@ -1010,6 +1023,14 @@ func TestSetConfig_AllNilIsDelete_NoWrites(t *testing.T) {
 	if strings.Contains(captured, "New-ItemProperty") {
 		t.Error("all-nil input (Delete) must never write values — including zeros")
 	}
+	// F02: Delete shares the Set script, so its key creation must stay
+	// guarded too — New-Item -Force here would wipe unmanaged values on
+	// destroy, not just remove the managed ones.
+	for _, bad := range []string{"New-Item -Path $usRootPath -Force", "New-Item -Path $usAuPath -Force"} {
+		if strings.Contains(captured, bad) {
+			t.Errorf("delete script must not contain %q (wipes unmanaged registry values)", bad)
+		}
+	}
 	// 47 managed fields + the SetAllowOptionalContent companion removal.
 	if got := strings.Count(captured, "Remove-ItemProperty"); got != 48 {
 		t.Errorf("all-nil remove count = %d, want 48", got)
@@ -1018,6 +1039,178 @@ func TestSetConfig_AllNilIsDelete_NoWrites(t *testing.T) {
 		if !strings.Contains(captured, want) {
 			t.Errorf("delete script missing removal of %q", want)
 		}
+	}
+}
+
+// TestSetConfig_ConcurrentInstancesSerialized is the F03 regression test:
+// two UpdateSettingsClientImpl instances over the same host (as the
+// provider builds one per resource Configure) must never run their Set
+// scripts concurrently — the package-level per-host lock serialises the
+// whole write+read-back unit, so a sibling block cannot interleave its
+// writes between this block's writes and its trailing read-back.
+func TestSetConfig_ConcurrentInstancesSerialized(t *testing.T) {
+	envelope := usOKEnvelope(t, usStatePayload(nil, nil, 20348, false))
+	var inFlight, maxInFlight atomic.Int32
+	defer stubUSRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		cur := inFlight.Add(1)
+		for {
+			old := maxInFlight.Load()
+			if cur <= old || maxInFlight.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		// Hold the script "open" long enough that an unlocked second
+		// caller would inevitably overlap.
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+		return envelope, "", nil
+	})()
+
+	const callers = 4
+	// Distinct impl instance per caller, same host (built up front, in
+	// the test goroutine) — instance-level state must not matter, only
+	// the package-level per-host lock does.
+	clients := make([]*UpdateSettingsClientImpl, callers)
+	for i := range clients {
+		clients[i] = newUSTestClient(t)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for _, cli := range clients {
+		wg.Add(1)
+		go func(cli *UpdateSettingsClientImpl) {
+			defer wg.Done()
+			<-start
+			_, err := cli.SetConfig(context.Background(), UpdateSettingsInput{UseWSUSServer: usBPtr(true)})
+			errs <- err
+		}(cli)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent SetConfig: %v", err)
+		}
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Errorf("max concurrent Set scripts = %d, want 1 (SetConfig must be serialised per host)", got)
+	}
+}
+
+// TestSetConfig_CancelledContextWhileWaitingForLockFailsFast covers the
+// ctx-aware branch of updateSettingsLockSet (the TryLock poll loop): a
+// SetConfig whose context is already cancelled (or expires) while a sibling
+// SetConfig holds the per-host write lock must fail fast with the lock-wait
+// UpdateSettingsErrorUnknown instead of blocking past its deadline — the
+// update_settings analogue of TestDSCInvokeLock_CancelledContextFailsFast.
+// The first SetConfig's script is blocked inside the fake runner so the
+// lock is genuinely held by a SetConfig; after the lock is released a
+// Background SetConfig must succeed, proving the cancelled attempts did
+// not leak the lock.
+func TestSetConfig_CancelledContextWhileWaitingForLockFailsFast(t *testing.T) {
+	envelope := usOKEnvelope(t, usStatePayload(nil, nil, 20348, false))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+	// Safety net: never leave the first SetConfig blocked in the fake if
+	// an assertion fails before the explicit release below.
+	defer releaseFirst()
+
+	var calls atomic.Int32
+	defer stubUSRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return envelope, "", nil
+	})()
+
+	first := newUSTestClient(t)
+	second := newUSTestClient(t)
+	third := newUSTestClient(t)
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := first.SetConfig(context.Background(), UpdateSettingsInput{UseWSUSServer: usBPtr(true)})
+		firstErr <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first SetConfig never entered the fake runner")
+	}
+
+	// Already-cancelled context: must fail fast out of the lock-wait poll
+	// loop, without ever running a script.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := second.SetConfig(cancelledCtx, UpdateSettingsInput{UseWSUSServer: usBPtr(true)})
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, ErrUpdateSettingsUnknown) {
+		t.Fatalf("SetConfig(cancelled ctx, lock held) = %v, want UpdateSettingsErrorUnknown lock-wait error", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled lock-wait err = %v, want wrapped context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "waiting for the windows_update_settings write lock") {
+		t.Errorf("cancelled lock-wait err = %v, want the lock-wait message", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("cancelled lock-wait took %v, want fail-fast (<2s) while the lock is still held", elapsed)
+	}
+
+	// Short-deadline context: same lock-wait branch via ctx deadline.
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelDeadline()
+	start = time.Now()
+	_, err = second.SetConfig(deadlineCtx, UpdateSettingsInput{UseWSUSServer: usBPtr(true)})
+	elapsed = time.Since(start)
+	if err == nil || !errors.Is(err, ErrUpdateSettingsUnknown) {
+		t.Fatalf("SetConfig(short-deadline ctx, lock held) = %v, want UpdateSettingsErrorUnknown lock-wait error", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("deadline lock-wait err = %v, want wrapped context.DeadlineExceeded", err)
+	}
+	if !strings.Contains(err.Error(), "waiting for the windows_update_settings write lock") {
+		t.Errorf("deadline lock-wait err = %v, want the lock-wait message", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("deadline lock-wait took %v, want fail-fast (<2s) while the lock is still held", elapsed)
+	}
+
+	// Neither cancelled attempt may have run a script (both stopped at
+	// the lock), and the first SetConfig is still holding it.
+	if got := calls.Load(); got != 1 {
+		t.Errorf("fake runner calls while lock held = %d, want 1 (lock-waiters must not run scripts)", got)
+	}
+
+	// Release the first SetConfig: it must complete cleanly...
+	releaseFirst()
+	select {
+	case err := <-firstErr:
+		if err != nil {
+			t.Fatalf("first (lock-holding) SetConfig: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first SetConfig did not finish after release")
+	}
+
+	// ...and the lock must not have leaked: a fresh Background SetConfig
+	// succeeds immediately.
+	st, err := third.SetConfig(context.Background(), UpdateSettingsInput{UseWSUSServer: usBPtr(true)})
+	if err != nil {
+		t.Fatalf("SetConfig after lock release: %v (lock leaked?)", err)
+	}
+	if st == nil {
+		t.Fatal("SetConfig after lock release returned nil state")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Errorf("fake runner calls = %d, want 2 (first + post-release)", got)
 	}
 }
 
