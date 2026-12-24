@@ -870,6 +870,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "dscPsHeader", Unseeded: true, Render: psParseOk(dscPsHeader)},
 		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
 		{Name: "psPowershellModuleHeader", Unseeded: true, Render: psParseOk(psPowershellModuleHeader)},
+		{Name: "psPowershellProfileHeader", Unseeded: true, Render: psParseOk(psPowershellProfileHeader)},
 
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses
