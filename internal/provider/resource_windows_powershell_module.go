@@ -17,11 +17,17 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -30,6 +36,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -271,7 +278,7 @@ func (r *windowsPowershellModuleResource) ModifyPlan(ctx context.Context, req re
 	if state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown() {
 		return // nothing observed to compare against
 	}
-	if plan.Version.ValueString() == state.InstalledVersion.ValueString() {
+	if winclient.PowershellModuleVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()) {
 		return // pin satisfied
 	}
 	plan.InstalledVersion = types.StringUnknown()
@@ -279,27 +286,342 @@ func (r *windowsPowershellModuleResource) ModifyPlan(ctx context.Context, req re
 }
 
 // ---------------------------------------------------------------------------
-// CRUD handlers (stubs — implementation follows in the next generation step)
+// Helpers
 // ---------------------------------------------------------------------------
 
-// Create installs the module via Install-PSResource -Scope AllUsers.
-func (r *windowsPowershellModuleResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module Create is not implemented yet.")
+// powershellModuleImportNameRegex validates a bare-module-name import ID.
+// It mirrors the `name` schema validator: an import ID carrying a scope, a
+// version pin, wildcards or whitespace can only fail later over SSH.
+var powershellModuleImportNameRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// powershellModuleStringValue returns the string value of v, or "" when v
+// is null/unknown.
+func powershellModuleStringValue(v types.String) string {
+	if v.IsNull() || v.IsUnknown() {
+		return ""
+	}
+	return v.ValueString()
 }
 
-// Read refreshes the computed attributes from Get-InstalledPSResource.
-func (r *windowsPowershellModuleResource) Read(_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module Read is not implemented yet.")
+// powershellModuleBoolValue returns the bool value of v, or false when v is
+// null/unknown.
+func powershellModuleBoolValue(v types.Bool) bool {
+	if v.IsNull() || v.IsUnknown() {
+		return false
+	}
+	return v.ValueBool()
 }
 
-// Update converges the module to the pinned version in place.
-func (r *windowsPowershellModuleResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module Update is not implemented yet.")
+// powershellModuleInputFromModel projects the desired-state fields of a
+// model onto a winclient.PowershellModuleInput. Null version means
+// unpinned ("" → latest at install, drift-blind thereafter); a null/empty
+// repository is defaulted to PSGallery by the winclient.
+func powershellModuleInputFromModel(m windowsPowershellModuleModel) winclient.PowershellModuleInput {
+	return winclient.PowershellModuleInput{
+		Name:            powershellModuleStringValue(m.Name),
+		Version:         powershellModuleStringValue(m.Version),
+		Repository:      powershellModuleStringValue(m.Repository),
+		AllowPrerelease: powershellModuleBoolValue(m.AllowPrerelease),
+	}
+}
+
+// modelFromPowershellModuleState projects a winclient.PowershellModuleState
+// onto a windowsPowershellModuleModel. The canonical host Name wins for
+// both id and name. Config-echoed attributes (version, repository,
+// allow_prerelease) and timeouts are preserved from prior (plan on
+// Create/Update, state on Read) because Get-InstalledPSResource does not
+// observe them as configuration: repository falls back to the observed
+// value, then to the PSGallery default (the import path, where the seeded
+// state carries neither); allow_prerelease falls back to false.
+func modelFromPowershellModuleState(st *winclient.PowershellModuleState, prior windowsPowershellModuleModel) (windowsPowershellModuleModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if st == nil {
+		diags.AddError("Unexpected empty windows_powershell_module state", "The host returned no PowerShell module state.")
+		return prior, diags
+	}
+	if strings.TrimSpace(st.Name) == "" {
+		diags.AddError(
+			"Unexpected empty windows_powershell_module name",
+			fmt.Sprintf("The host returned an empty Name for PowerShell module %q: an empty host Name means no AllUsers-managed module was found (absent, CurrentUser-only, or inbox-only). Verify the name with Get-InstalledPSResource -Name %s -Scope AllUsers on the target.", powershellModuleStringValue(prior.Name), powershellModuleStringValue(prior.Name)),
+		)
+		return prior, diags
+	}
+
+	out := prior
+	out.ID = types.StringValue(st.Name)
+	out.Name = types.StringValue(st.Name)
+	out.InstalledVersion = types.StringValue(st.InstalledVersion)
+	out.Description = types.StringValue(st.Description)
+
+	// Version is config-echoed (the pin, or null when unpinned): preserve
+	// prior exactly, normalizing an unknown to null.
+	if out.Version.IsUnknown() {
+		out.Version = types.StringNull()
+	}
+
+	// Repository is config-echoed: preserve a known prior value, else use
+	// the observed effective repository, else the PSGallery default.
+	switch {
+	case !out.Repository.IsNull() && !out.Repository.IsUnknown() && out.Repository.ValueString() != "":
+		// keep prior
+	case strings.TrimSpace(st.Repository) != "":
+		out.Repository = types.StringValue(st.Repository)
+	default:
+		out.Repository = types.StringValue("PSGallery")
+	}
+
+	// allow_prerelease is install-time only, never observed: preserve prior.
+	if out.AllowPrerelease.IsNull() || out.AllowPrerelease.IsUnknown() {
+		out.AllowPrerelease = types.BoolValue(false)
+	}
+
+	return out, diags
+}
+
+// addPowershellModuleDiag translates a PowershellModuleError into a
+// Terraform error diagnostic. Context key-value pairs are appended in
+// sorted order so diagnostics are deterministic across runs.
+func addPowershellModuleDiag(diags *diag.Diagnostics, err error, op string) {
+	var pe *winclient.PowershellModuleError
+	if errors.As(err, &pe) {
+		summary := fmt.Sprintf("windows_powershell_module %s error [%s]", op, pe.Kind)
+		detail := pe.Message
+		if pe.Cause != nil {
+			detail += ": " + pe.Cause.Error()
+		}
+		if len(pe.Context) > 0 {
+			keys := make([]string, 0, len(pe.Context))
+			for k := range pe.Context {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			var parts []string
+			for _, k := range keys {
+				parts = append(parts, k+"="+pe.Context[k])
+			}
+			detail += "\n\nContext: " + strings.Join(parts, ", ")
+		}
+		diags.AddError(summary, detail)
+		return
+	}
+	diags.AddError(
+		fmt.Sprintf("windows_powershell_module %s unexpected error", op),
+		err.Error(),
+	)
+}
+
+// ---------------------------------------------------------------------------
+// CRUD handlers
+// ---------------------------------------------------------------------------
+
+// Create installs the module via Install-PSResource -Scope AllUsers
+// (adopting an already-present pinned/any version host-side). A pinned
+// install that does not converge fails in the winclient with
+// version_not_converged and no state is written.
+func (r *windowsPowershellModuleResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan windowsPowershellModuleModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	createTimeout, diags := plan.Timeouts.Create(ctx, powershellModuleDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+
+	if r.pm == nil {
+		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		return
+	}
+
+	input := powershellModuleInputFromModel(plan)
+	tflog.Debug(ctx, "windows_powershell_module Create", map[string]interface{}{
+		"name":             input.Name,
+		"version":          input.Version,
+		"repository":       input.Repository,
+		"allow_prerelease": input.AllowPrerelease,
+	})
+
+	st, err := r.pm.Create(ctx, input)
+	if err != nil {
+		addPowershellModuleDiag(&resp.Diagnostics, err, "Create")
+		return
+	}
+
+	final, md := modelFromPowershellModuleState(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Read refreshes the computed attributes from Get-InstalledPSResource
+// -Scope AllUsers. An absent module (including CurrentUser-only and
+// inbox-only matches) removes the resource from state so the next plan
+// recreates it. The mirrored attributes (version, repository,
+// allow_prerelease, timeouts) are preserved from state.
+func (r *windowsPowershellModuleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state windowsPowershellModuleModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := state.Timeouts.Read(ctx, powershellModuleDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	if r.pm == nil {
+		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		return
+	}
+
+	name := powershellModuleStringValue(state.Name)
+	if name == "" {
+		name = powershellModuleStringValue(state.ID)
+	}
+	version := powershellModuleStringValue(state.Version)
+
+	tflog.Debug(ctx, "windows_powershell_module Read", map[string]interface{}{
+		"name":    name,
+		"version": version,
+	})
+
+	st, err := r.pm.Read(ctx, name, version)
+	if err != nil {
+		addPowershellModuleDiag(&resp.Diagnostics, err, "Read")
+		return
+	}
+
+	if st == nil || strings.TrimSpace(st.Name) == "" {
+		// Absent in AllUsers scope (or inbox/CurrentUser-only): drift.
+		resp.State.RemoveResource(ctx)
+		return
+	}
+
+	final, md := modelFromPowershellModuleState(st, state)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
+}
+
+// Update converges the module to the pinned version in place via
+// Install-PSResource. Name and repository are ForceNew, so only version
+// and allow_prerelease changes reach Update.
+func (r *windowsPowershellModuleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan windowsPowershellModuleModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var prior windowsPowershellModuleModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	updateTimeout, diags := plan.Timeouts.Update(ctx, powershellModuleDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+
+	if r.pm == nil {
+		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		return
+	}
+
+	input := powershellModuleInputFromModel(plan)
+	if input.Name == "" {
+		input.Name = powershellModuleStringValue(prior.Name)
+	}
+	tflog.Debug(ctx, "windows_powershell_module Update", map[string]interface{}{
+		"name":             input.Name,
+		"version":          input.Version,
+		"prior_version":    powershellModuleStringValue(prior.Version),
+		"installed_now":    powershellModuleStringValue(prior.InstalledVersion),
+		"repository":       input.Repository,
+		"allow_prerelease": input.AllowPrerelease,
+	})
+
+	st, err := r.pm.Update(ctx, input)
+	if err != nil {
+		addPowershellModuleDiag(&resp.Diagnostics, err, "Update")
+		return
+	}
+
+	final, md := modelFromPowershellModuleState(st, plan)
+	resp.Diagnostics.Append(md...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// The canonical host name wins for id (set by the projection); when
+	// the projection fell back to the prior ID that value is already the
+	// canonical name from the state that carried this resource.
+	if final.ID.IsNull() || final.ID.IsUnknown() || final.ID.ValueString() == "" {
+		final.ID = prior.ID
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
 // Delete removes the module via Uninstall-PSResource -Scope AllUsers.
-func (r *windowsPowershellModuleResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module Delete is not implemented yet.")
+// Pinned state removes only the pinned version; unpinned state removes
+// every AllUsers version. An already-absent module is success. A target
+// still present after the delete call fails in the winclient
+// (remove_failed) so the destroy is retried instead of silently orphaning
+// the module. Terraform removes the resource from state automatically
+// after a successful Delete.
+func (r *windowsPowershellModuleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state windowsPowershellModuleModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, powershellModuleDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+
+	if r.pm == nil {
+		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		return
+	}
+
+	input := powershellModuleInputFromModel(state)
+	if input.Name == "" {
+		input.Name = powershellModuleStringValue(state.ID)
+	}
+	tflog.Debug(ctx, "windows_powershell_module Delete", map[string]interface{}{
+		"name":       input.Name,
+		"version":    input.Version,
+		"repository": input.Repository,
+	})
+
+	if err := r.pm.Delete(ctx, input); err != nil {
+		if winclient.IsPowershellModuleError(err, winclient.PowershellModuleErrorNotFound) {
+			return // already gone
+		}
+		addPowershellModuleDiag(&resp.Diagnostics, err, "Delete")
+		return
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -307,7 +629,31 @@ func (r *windowsPowershellModuleResource) Delete(_ context.Context, _ resource.D
 // ---------------------------------------------------------------------------
 
 // ImportState parses the import ID as a bare module name (`<name>`) in
-// AllUsers scope. The first Read populates id/installed_version/description.
-func (r *windowsPowershellModuleResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_module ImportState is not implemented yet.")
+// AllUsers scope (v1: no repository/pin encoding). Only id and name are
+// seeded; the first Read populates id/installed_version/description under
+// unpinned semantics. Importing a name that is only installed
+// CurrentUser-scope or only inbox ($PSHOME) surfaces as not-found after
+// Read (the resource is removed from state).
+func (r *windowsPowershellModuleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		resp.Diagnostics.AddError(
+			"Invalid import ID",
+			"Expected a bare PowerShell module name in AllUsers scope (e.g. \"PSWindowsUpdate\"), got an empty import ID.",
+		)
+		return
+	}
+	if len(id) > 256 || !powershellModuleImportNameRegex.MatchString(id) {
+		resp.Diagnostics.AddError(
+			"Invalid import ID format",
+			fmt.Sprintf(
+				"Expected \"<name>\" (a bare PowerShell module name, e.g. \"PSWindowsUpdate\"), got: %q.\n\n"+
+					"Import IDs do not encode a repository, version pin, or scope in v1; the module is imported under AllUsers scope with unpinned (track-latest) semantics.",
+				req.ID,
+			),
+		)
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), id)...)
 }
