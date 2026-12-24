@@ -96,8 +96,8 @@ output "last_install_time" {
 - `do_not_connect_to_windows_update_internet_locations` (Boolean) ROOT DoNotConnectToWindowsUpdateInternetLocations (DWORD).
 - `exclude_drivers_from_quality_updates` (Boolean) ROOT ExcludeWUDriversInQualityUpdate (DWORD).
 - `id` (String) Data source ID. Fixed singleton marker `"windows_update_settings"`.
-- `last_install_time` (String) Last update install time from update-agent history, RFC3339 UTC; null when unavailable (best effort).
-- `last_scan_time` (String) Last update scan time from update-agent history, RFC3339 UTC; null when unavailable (best effort).
+- `last_install_time` (String) Last update install time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).
+- `last_scan_time` (String) Last update scan time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).
 - `no_auto_reboot_with_logged_on_users` (Boolean) AU\NoAutoRebootWithLoggedOnUsers (DWORD).
 - `no_auto_update` (Boolean) AU\NoAutoUpdate (DWORD).
 - `pause_quality_updates_start_time` (String) ROOT PauseQualityUpdatesStartTime (REG_SZ "yyyy-mm-dd"); null when absent (updates not paused by this value).
