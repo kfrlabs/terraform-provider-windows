@@ -879,7 +879,7 @@ func TestUpdateSettingsDataSourceModelFromState_NilPendingAndHistory(t *testing.
 		t.Error("nil state must project every configurable attribute to null")
 	}
 	if m.LastScanTime.IsNull() || m.LastScanTime.ValueString() != "2026-12-24T03:15:00Z" {
-		t.Errorf("last_scan_time = %v, want verbatim RFC3339 value", m.LastScanTime)
+		t.Errorf("last_scan_time = %v, want verbatim ISO-8601-style value", m.LastScanTime)
 	}
 	if !m.LastInstallTime.IsNull() {
 		t.Errorf("last_install_time = %v, want null for empty history", m.LastInstallTime)
