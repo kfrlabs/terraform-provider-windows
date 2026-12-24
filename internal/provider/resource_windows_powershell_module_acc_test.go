@@ -229,6 +229,52 @@ func checkAccPowershellModuleGone(name, version string) resource.TestCheckFunc {
 	}
 }
 
+// cleanupAccPowershellModuleVersions removes, out of band via a direct
+// winclient Delete, only the enumerated AllUsers versions of name (each
+// Delete pinned to one version) and verifies each version is gone. It is
+// the UpdateInPlace side-by-side cleanup: clearing the pin installs the
+// latest version next to the pinned one, and the final pinned destroy
+// removes only the pin by design, so the latest version this test
+// installed would otherwise linger on the shared CI lane. Registered via
+// t.Cleanup (the same pattern as the certificate/disk acceptance
+// cleanups), it runs after resource.Test's destroy and CheckDestroy, so
+// the provider pinned-delete semantics are exercised first and untouched.
+func cleanupAccPowershellModuleVersions(t *testing.T, name string, versions ...string) {
+	t.Helper()
+	c, err := newAccPowershellModuleClient()
+	if err != nil {
+		t.Errorf("powershell_module cleanup client for %q: %v", name, err)
+		return
+	}
+	seen := make([]string, 0, len(versions))
+	for _, version := range versions {
+		if version == "" {
+			continue
+		}
+		dup := false
+		for _, s := range seen {
+			if winclient.PowershellModuleVersionsEqual(s, version) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen = append(seen, version)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		delErr := c.Delete(ctx, winclient.PowershellModuleInput{Name: name, Version: version, Repository: "PSGallery"})
+		cancel()
+		if delErr != nil {
+			t.Errorf("cleanup powershell_module %q version %q: %v", name, version, delErr)
+			continue
+		}
+		if err := checkAccPowershellModuleGone(name, version)(&terraform.State{}); err != nil {
+			t.Errorf("cleanup verify powershell_module %q version %q gone: %v", name, version, err)
+		}
+	}
+}
+
 // TestAccWindowsPowershellModule_Basic — Create + Read (unpinned) +
 // idempotency, with the destroy at the end verified by CheckDestroy.
 func TestAccWindowsPowershellModule_Basic(t *testing.T) {
@@ -298,16 +344,31 @@ func TestAccWindowsPowershellModule_PinnedVersion(t *testing.T) {
 // TestAccWindowsPowershellModule_UpdateInPlace — pinning, clearing the pin
 // and re-pinning are all in-place updates (version is never ForceNew): the
 // resource id must stay the module name throughout and no destroy/recreate
-// may happen.
+// may happen. The final destroy runs in the re-pinned state, so by the
+// documented pinned-delete semantics it removes only the pin and the
+// latest version installed at the clear-pin step survives side-by-side.
+// CheckDestroy therefore checks the pin only (as DeletePinned does), and
+// a t.Cleanup removes — and verifies removal of — exactly the versions
+// this test installed (the pin plus the captured clear-pin latest), so
+// the shared lane is not polluted without altering pinned-delete
+// provider behaviour.
 func TestAccWindowsPowershellModule_UpdateInPlace(t *testing.T) {
 	testAccPowershellModulePreCheck(t)
 	name := psmAccName()
 	version := psmAccVersion()
 	requirePowershellModuleEngine(t, name)
 
+	// clearPinVersion is captured from the clear-pin step's
+	// installed_version below, so cleanup enumerates the exact latest
+	// version this test installed rather than assuming one.
+	var clearPinVersion string
+	t.Cleanup(func() {
+		cleanupAccPowershellModuleVersions(t, name, version, clearPinVersion)
+	})
+
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             checkAccPowershellModuleGone(name, ""),
+		CheckDestroy:             checkAccPowershellModuleGone(name, version),
 		Steps: []resource.TestStep{
 			{
 				Config: psmAccConfig(name, version),
@@ -319,6 +380,22 @@ func TestAccWindowsPowershellModule_UpdateInPlace(t *testing.T) {
 				// Clear the pin: in-place update to latest, id unchanged.
 				Config: psmAccConfig(name, ""),
 				Check: resource.ComposeTestCheckFunc(
+					// Capture the latest version installed by
+					// clearing the pin: it survives the final
+					// pinned destroy side-by-side and is removed
+					// by the t.Cleanup above. This runs first so
+					// ComposeTestCheckFunc's stop-on-first-failure
+					// semantics cannot skip the capture (and thus
+					// cleanup) when a later check fails after a
+					// successful apply.
+					func(s *terraform.State) error {
+						rs, ok := s.RootModule().Resources["windows_powershell_module.acc"]
+						if !ok || rs.Primary == nil {
+							return fmt.Errorf("windows_powershell_module.acc not found in state")
+						}
+						clearPinVersion = rs.Primary.Attributes["installed_version"]
+						return nil
+					},
 					resource.TestCheckResourceAttr("windows_powershell_module.acc", "id", name),
 					resource.TestCheckNoResourceAttr("windows_powershell_module.acc", "version"),
 					resource.TestCheckResourceAttrSet("windows_powershell_module.acc", "installed_version"),

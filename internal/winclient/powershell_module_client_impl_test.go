@@ -1215,7 +1215,7 @@ func TestPowershellModulePrereleaseGateBeforeAdoption_F05(t *testing.T) {
 				t.Fatalf("body missing a required element (repo %d, gate %d, adopt-check %d, adopt-emit %d, install %d)",
 					repoIdx, gateIdx, adoptCheckIdx, adoptEmitIdx, installIdx)
 			}
-			if !(repoIdx < gateIdx && gateIdx < adoptCheckIdx && gateIdx < adoptEmitIdx && gateIdx < installIdx) {
+			if repoIdx >= gateIdx || gateIdx >= adoptCheckIdx || gateIdx >= adoptEmitIdx || gateIdx >= installIdx {
 				t.Errorf("prerelease gate must run after the repository preflight but before adoption and install (repo %d, gate %d, adopt-check %d, adopt-emit %d, install %d)",
 					repoIdx, gateIdx, adoptCheckIdx, adoptEmitIdx, installIdx)
 			}
