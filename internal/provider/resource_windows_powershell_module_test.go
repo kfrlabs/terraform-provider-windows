@@ -346,6 +346,45 @@ func TestPowershellModuleSchema_ForceNewModifiers(t *testing.T) {
 	}
 }
 
+// Schema descriptions are the operator-facing contract for the review-fix
+// semantics: unpinned adopt (not "latest at Create"), strict repository
+// preflight even for adoptable modules, pinned-vs-unpinned destroy, and
+// name-casing preservation (canonical casing lives only in id). Pin the
+// key phrases so a description edit cannot silently reintroduce the
+// misleading pre-fix promises.
+func TestPowershellModuleSchema_DescriptionsAlignWithSemantics(t *testing.T) {
+	s := psmUnitSchema(t)
+	desc := func(name string) string {
+		t.Helper()
+		a, ok := s.Attributes[name].(rschema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s attr type = %T, want rschema.StringAttribute", name, s.Attributes[name])
+		}
+		return a.Description
+	}
+	for _, tc := range []struct{ attr, want string }{
+		{"id", "host casing wins"},
+		{"name", "preserves the configured/state spelling"},
+		{"name", "case-only spelling never"},
+		{"version", "any already-present AllUsers version is adopted as-is with no install"},
+		{"version", "only when none is present is the latest installed at Create"},
+		{"version", "Destroy semantics: when pinned, destroy removes only the pinned version"},
+		{"version", "when unpinned, destroy removes all AllUsers versions"},
+		{"repository", "preflight is strict: it runs before any install attempt on Create/Update"},
+		{"repository", "already-present (adoptable) module fails with `repository_not_found`"},
+	} {
+		if got := desc(tc.attr); !strings.Contains(got, tc.want) {
+			t.Errorf("%s description missing %q:\n%s", tc.attr, tc.want, got)
+		}
+	}
+	if strings.Contains(desc("version"), "latest at Create and drift-blind") {
+		t.Error("version description must not promise unpinned latest-at-Create (finding 4: adopt semantics)")
+	}
+	if !strings.Contains(s.MarkdownDescription, "strict preflight before any install attempt on Create/Update, even when the module is already present") {
+		t.Errorf("resource description must document the strict preflight:\n%s", s.MarkdownDescription)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Validators
 // -----------------------------------------------------------------------------

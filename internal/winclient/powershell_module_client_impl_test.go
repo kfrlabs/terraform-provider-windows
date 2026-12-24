@@ -1099,6 +1099,9 @@ func TestPowershellModuleScriptInvariants(t *testing.T) {
 		// only; the full version must be rebuilt from Prerelease.
 		"function Get-PSMFullVersion", "Prerelease", "IsPrerelease",
 		"function Test-PSMInfoIsPrerelease",
+		// Highest-version pick: full version as sort key, and a release
+		// outranks a prerelease of the same base version (6.0.0 > 6.0.0-beta).
+		"{ if (Test-PSMInfoIsPrerelease $_) { 0 } else { 1 } }",
 		"installed_version = (Get-PSMFullVersion $Info)",
 		"Test-PSMVersionEqual $Pin $pickFull",
 		"Get-PSMFullVersion $_",
