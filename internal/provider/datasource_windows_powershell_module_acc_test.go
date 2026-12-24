@@ -27,11 +27,15 @@
 package provider
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
+
+	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
 
 func testAccPowershellModuleDSPreCheck(t *testing.T) {
@@ -54,10 +58,32 @@ data "windows_powershell_module" "acc" {
 `
 }
 
+// psmDSAccCheckInstalledVersionEqual asserts the data source's
+// installed_version denotes the same release as want under
+// PowershellModuleVersionsEqual (numeric-equal components, case-insensitive
+// prerelease remainder). This mirrors the twin resource's
+// psmAccCheckInstalledVersionEqual: the shipped installed_version is the
+// reconstructed full version, so a short pin (e.g. 5.5) is observed as
+// 5.5.0 on the host and exact string equality would fail spuriously.
+func psmDSAccCheckInstalledVersionEqual(want string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources["data.windows_powershell_module.acc"]
+		if !ok || rs.Primary == nil {
+			return fmt.Errorf("data.windows_powershell_module.acc not found in state")
+		}
+		got := rs.Primary.Attributes["installed_version"]
+		if !winclient.PowershellModuleVersionsEqual(want, got) {
+			return fmt.Errorf("installed_version = %q, want release equal to %q", got, want)
+		}
+		return nil
+	}
+}
+
 // TestAccWindowsPowershellModuleDataSource_Basic — seed via the twin
 // resource (pinned), then read back through the data source and verify the
 // computed attributes: id is the canonical module name, version echoes the
-// pin, installed_version is the observed pin, repository defaults to
+// pin, installed_version is numeric-equal to the pin (the host reconstructs
+// the full version, e.g. pin 5.5 -> observed 5.5.0), repository defaults to
 // PSGallery (config echo).
 func TestAccWindowsPowershellModuleDataSource_Basic(t *testing.T) {
 	testAccPowershellModuleDSPreCheck(t)
@@ -75,7 +101,7 @@ func TestAccWindowsPowershellModuleDataSource_Basic(t *testing.T) {
 					resource.TestCheckResourceAttr("data.windows_powershell_module.acc", "id", name),
 					resource.TestCheckResourceAttr("data.windows_powershell_module.acc", "name", name),
 					resource.TestCheckResourceAttr("data.windows_powershell_module.acc", "version", version),
-					resource.TestCheckResourceAttr("data.windows_powershell_module.acc", "installed_version", version),
+					psmDSAccCheckInstalledVersionEqual(version),
 					resource.TestCheckResourceAttr("data.windows_powershell_module.acc", "repository", "PSGallery"),
 					resource.TestCheckResourceAttrSet("data.windows_powershell_module.acc", "description"),
 				),

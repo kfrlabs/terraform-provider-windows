@@ -15,9 +15,9 @@
 //	                                    installed_version/description/id
 //	                                    Computed-only, no allow_prerelease
 //	Validators                       — name/version/repository regex+length
-//	                                   (the data source version regex admits
-//	                                   any alphanumeric start, unlike the
-//	                                   resource's digit-start regex)
+//	                                   (the version regex is digit-start,
+//	                                   aligned with the twin resource and
+//	                                   the winclient validation)
 //	Configure                        — nil (no-op) / wrong type / valid
 //	Read happy                       — canonical host name wins for both id
 //	                                   and name (trimmed), version echoes the
@@ -287,18 +287,19 @@ func TestPowershellModuleDataSourceValidators_Name(t *testing.T) {
 }
 
 func TestPowershellModuleDataSourceValidators_Version(t *testing.T) {
-	// The data source version regex is ^[A-Za-z0-9][A-Za-z0-9._+\-]*$ (spec):
-	// any alphanumeric start passes schema validation, so "abc" is valid at
-	// this layer even though the winclient Read rejects it later as
+	// The data source version regex is ^[0-9][A-Za-z0-9._+\-]*$, aligned
+	// with the twin resource and the winclient validation: a version must
+	// start with a digit, so "abc" (and other letter-start spellings) fail
+	// schema validation instead of being rejected late at Read as
 	// invalid_parameter. "5.5" is a valid exact filter pin.
-	for _, okVal := range []string{"5.5.0", "5.5", "1.0.0-beta1", "1.0.0+build", "abc", strings.Repeat("1", 128)} {
+	for _, okVal := range []string{"5.5.0", "5.5", "1.0.0-beta1", "1.0.0+build", strings.Repeat("1", 128)} {
 		if !psmDSUnitAttrValid(t, "version", types.StringValue(okVal)) {
 			t.Errorf("version %q must be valid", okVal)
 		}
 	}
 	for _, bad := range []string{
 		"", "[1.0,2.0)", "5.*", "*", "5.5 beta", "-1.0", ".5", "5.5.0,5.6.0",
-		"5.5/0", strings.Repeat("1", 129),
+		"5.5/0", "abc", "v1.2.3", "v2", strings.Repeat("1", 129),
 	} {
 		if psmDSUnitAttrValid(t, "version", types.StringValue(bad)) {
 			t.Errorf("version %q must be invalid (ranges/wildcards rejected)", bad)
