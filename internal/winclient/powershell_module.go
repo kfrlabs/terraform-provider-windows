@@ -101,7 +101,7 @@ type powershellModulePSResponse = Envelope
 // as invalid_parameter instead of being forwarded to PSResourceGet.
 var (
 	powershellModuleNameRegex       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	powershellModuleVersionRegex    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+\-]*$`)
+	powershellModuleVersionRegex    = regexp.MustCompile(`^[0-9][A-Za-z0-9._+\-]*$`)
 	powershellModuleRepositoryRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
@@ -137,7 +137,7 @@ func validatePowershellModuleNameVersion(name, version, repository string, check
 	}
 	if version != "" && (len(version) > 128 || !powershellModuleVersionRegex.MatchString(version)) {
 		return NewPowershellModuleError(PowershellModuleErrorInvalidParameter,
-			fmt.Sprintf("PowerShell module version %q is invalid: must be an exact version (e.g. 1.2.3 or 1.0.0-beta1) starting with an alphanumeric character and containing only alphanumeric characters, dots (.), underscores (_), plus signs (+) and hyphens (-), length 1-128; version ranges and wildcards are not supported", version), nil, ctx)
+			fmt.Sprintf("PowerShell module version %q is invalid: must be an exact version (e.g. 1.2.3 or 1.0.0-beta1) starting with a digit and containing only alphanumeric characters, dots (.), underscores (_), plus signs (+) and hyphens (-), length 1-128; version ranges and wildcards are not supported", version), nil, ctx)
 	}
 	if checkRepository {
 		ctx["repository"] = repository
@@ -158,10 +158,35 @@ func validatePowershellModuleInput(input PowershellModuleInput) error {
 // PowershellModuleVersionsEqual reports whether a pinned module version and
 // an installed version denote the same release. Comparison is numeric per
 // dot-separated component (missing components count as 0, so "1.0" matches
-// "1.0.0") and any prerelease remainder must match exactly. It delegates to
-// the shared numeric comparison used for winget pins.
+// "1.0.0") and any prerelease remainder must match case-insensitively,
+// mirroring the host-side Test-PSMVersionEqual (-ine) so a pin such as
+// "6.0.0-beta1" converges against an installed "6.0.0-BETA1".
 func PowershellModuleVersionsEqual(pin, installed string) bool {
-	return WingetVersionsEqual(pin, installed)
+	if strings.EqualFold(pin, installed) {
+		return true
+	}
+	pNums, pRest := splitVersionHead(pin)
+	iNums, iRest := splitVersionHead(installed)
+	if !strings.EqualFold(pRest, iRest) {
+		return false
+	}
+	n := len(pNums)
+	if len(iNums) > n {
+		n = len(iNums)
+	}
+	for i := 0; i < n; i++ {
+		var p, iv int
+		if i < len(pNums) {
+			p = pNums[i]
+		}
+		if i < len(iNums) {
+			iv = iNums[i]
+		}
+		if p != iv {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -266,13 +291,40 @@ function Test-PSMVersionEqual([string]$A, [string]$B) {
   return $true
 }
 
+function Get-PSMFullVersion($Info) {
+  # PSResourceInfo.Version is a System.Version (numeric components only);
+  # the prerelease label lives separately in Prerelease (with IsPrerelease
+  # flagging it). Reconstruct the full pinned form ("6.0.0-beta1") at every
+  # site that emits, compares, sorts or uninstalls a version — using
+  # [string]$Info.Version alone silently truncates prereleases.
+  if ($null -eq $Info) { return '' }
+  $ver = ''
+  if ($Info.PSObject.Properties['Version'] -and $null -ne $Info.Version) { $ver = [string]$Info.Version }
+  $pre = ''
+  if ($Info.PSObject.Properties['Prerelease'] -and $null -ne $Info.Prerelease) { $pre = [string]$Info.Prerelease }
+  if (-not [string]::IsNullOrWhiteSpace($pre)) {
+    if ($ver -match '-') { return $ver }
+    return ($ver + '-' + $pre)
+  }
+  return $ver
+}
+
+function Test-PSMInfoIsPrerelease($Info) {
+  if ($null -eq $Info) { return $false }
+  if ((Get-PSMFullVersion $Info) -match '-') { return $true }
+  if ($Info.PSObject.Properties['IsPrerelease']) { return [bool]$Info.IsPrerelease }
+  return $false
+}
+
 function Get-PSMVersionSortKey([string]$V) {
   $base = ($V -split '-')[0]
   try { return [version]$base } catch { return [version]'0.0.0.0' }
 }
 
 function Get-PSMHighestInstalled($Infos) {
-  $sorted = @($Infos | Sort-Object { Get-PSMVersionSortKey ([string]$_.Version) } -Descending)
+  # Highest numeric version wins; a release outranks a prerelease of the
+  # same base version (6.0.0 > 6.0.0-beta), then the full label breaks ties.
+  $sorted = @($Infos | Sort-Object @{ Expression = { Get-PSMVersionSortKey (Get-PSMFullVersion $_) }; Descending = $true }, @{ Expression = { if (Test-PSMInfoIsPrerelease $_) { 0 } else { 1 } }; Descending = $true }, @{ Expression = { Get-PSMFullVersion $_ }; Descending = $true })
   if ($sorted.Count -eq 0) { return $null }
   return $sorted[0]
 }
@@ -288,7 +340,7 @@ function Get-PSMDescription($Info, [string]$Name) {
   }
   foreach ($m in $mods) {
     if ($m.PSObject.Properties['Description'] -and -not [string]::IsNullOrWhiteSpace([string]$m.Description)) {
-      if ([string]$m.Version -eq [string]$Info.Version) { return [string]$m.Description }
+      if (([string]$m.Version -eq [string]$Info.Version) -or ([string]$m.Version -eq (Get-PSMFullVersion $Info))) { return [string]$m.Description }
     }
   }
   foreach ($m in $mods) {
@@ -304,7 +356,7 @@ function ConvertTo-PSMData($Info, [string]$Repo) {
     found             = $true
     name              = [string]$Info.Name
     repository        = $Repo
-    installed_version = [string]$Info.Version
+    installed_version = (Get-PSMFullVersion $Info)
     description       = (Get-PSMDescription $Info ([string]$Info.Name))
   }
 }
@@ -378,8 +430,9 @@ function Emit-PSMPostInstall([string]$Name, [string]$Pin, [string]$Repo) {
   }
   $pick = $null
   if (-not [string]::IsNullOrWhiteSpace($Pin)) { $pick = $managed[0] } else { $pick = Get-PSMHighestInstalled $managed }
-  if (-not [string]::IsNullOrWhiteSpace($Pin) -and -not (Test-PSMVersionEqual $Pin ([string]$pick.Version))) {
-    Emit-Err 'version_not_converged' ("Install-PSResource did not converge '" + $Name + "' to pinned version '" + $Pin + "' (observed '" + [string]$pick.Version + "'). No state claiming the pin will be written.") @{ name = $Name; repository = $Repo; desired_version = $Pin; installed_version = [string]$pick.Version; phase = 'postcheck' }
+  $pickFull = Get-PSMFullVersion $pick
+  if (-not [string]::IsNullOrWhiteSpace($Pin) -and -not (Test-PSMVersionEqual $Pin $pickFull)) {
+    Emit-Err 'version_not_converged' ("Install-PSResource did not converge '" + $Name + "' to pinned version '" + $Pin + "' (observed '" + $pickFull + "'). No state claiming the pin will be written.") @{ name = $Name; repository = $Repo; desired_version = $Pin; installed_version = $pickFull; phase = 'postcheck' }
     return
   }
   Emit-OK (ConvertTo-PSMData $pick $Repo)
@@ -522,7 +575,7 @@ function Invoke-PSMDelete([string]$Name, [string]$Pin) {
   $targets = @()
   if (-not [string]::IsNullOrWhiteSpace($Pin)) {
     foreach ($info in $all) {
-      if (Test-PSMVersionEqual $Pin ([string]$info.Version)) { $targets += $info }
+      if (Test-PSMVersionEqual $Pin (Get-PSMFullVersion $info)) { $targets += $info }
     }
   } else {
     $targets = $all
@@ -535,9 +588,9 @@ function Invoke-PSMDelete([string]$Name, [string]$Pin) {
   }
   try {
     foreach ($t in $targets) {
-      $ver = [string]$t.Version
+      $ver = Get-PSMFullVersion $t
       $params = @{ Name = $Name; Scope = 'AllUsers'; Confirm = $false; Version = $ver; ErrorAction = 'Stop' }
-      if ($ver -match '-') { $params['Prerelease'] = $true }
+      if ((Test-PSMInfoIsPrerelease $t) -or ($ver -match '-')) { $params['Prerelease'] = $true }
       Uninstall-PSResource @params | Out-Null
     }
   } catch {
@@ -556,7 +609,7 @@ function Invoke-PSMDelete([string]$Name, [string]$Pin) {
   $remaining = @()
   if (-not [string]::IsNullOrWhiteSpace($Pin)) {
     foreach ($info in $remainingAll) {
-      if (Test-PSMVersionEqual $Pin ([string]$info.Version)) { $remaining += $info }
+      if (Test-PSMVersionEqual $Pin (Get-PSMFullVersion $info)) { $remaining += $info }
     }
   } else {
     $remaining = $remainingAll

@@ -12,8 +12,9 @@
 //	                               null/unknown skipped, injection shapes
 //	Configure                    — nil (no-op) / wrong type / valid
 //	InputFromModel / value casts — nulls and unknowns degrade to zero values
-//	modelFromState               — canonical host name wins for id/name,
-//	                               version/repository/allow_prerelease are
+//	modelFromState               — canonical host casing wins for id only;
+//	                               name preserves the prior spelling on
+//	                               EqualFold, version/repository/allow_prerelease are
 //	                               config-echoed (prior wins, observed and
 //	                               PSGallery fallbacks), empty-name error
 //	addPowershellModuleDiag      — structured (cause/context sorted) / plain
@@ -391,13 +392,14 @@ func TestPowershellModuleValidators_Name(t *testing.T) {
 }
 
 func TestPowershellModuleValidators_Version(t *testing.T) {
-	for _, okVal := range []string{"5.5.0", "1.0.0-beta1", "1.0.0+build", "v2", strings.Repeat("1", 128)} {
+	for _, okVal := range []string{"5.5.0", "1.0.0-beta1", "1.0.0+build", strings.Repeat("1", 128)} {
 		if !psmUnitAttrValid(t, "version", types.StringValue(okVal)) {
 			t.Errorf("version %q must be valid", okVal)
 		}
 	}
 	for _, bad := range []string{
 		"", "[1.0,2.0)", "5.*", "*", "5.5 beta", "-1.0", "5.5.0,5.6.0",
+		"v1.2.3", "v2", "abc",
 		strings.Repeat("1", 129),
 	} {
 		if psmUnitAttrValid(t, "version", types.StringValue(bad)) {
@@ -555,8 +557,8 @@ func TestModelFromPowershellModuleState_HappyPath(t *testing.T) {
 	if diags.HasError() {
 		t.Fatalf("diags: %v", diags)
 	}
-	if got.ID.ValueString() != "Pester" || got.Name.ValueString() != "Pester" {
-		t.Errorf("canonical host name must win for id/name: %+v", got)
+	if got.ID.ValueString() != "Pester" || got.Name.ValueString() != "pester" {
+		t.Errorf("canonical host casing must win for id only; name preserves prior spelling on EqualFold: %+v", got)
 	}
 	if got.InstalledVersion.ValueString() != "5.5.0" || got.Description.ValueString() != "desc" {
 		t.Errorf("computed = %+v", got)
@@ -658,6 +660,42 @@ func TestModelFromPowershellModuleState_Errors(t *testing.T) {
 		if !strings.Contains(joined, "Pester") || !strings.Contains(joined, "-Scope AllUsers") {
 			t.Errorf("error should name the module and the AllUsers lookup, got:\n%s", joined)
 		}
+	}
+}
+
+// Name casing: canonical host casing lives only in id; name preserves the
+// prior (config/state) spelling when it matches the host name
+// case-insensitively, so a lowercase config never triggers RequiresReplace
+// on the next plan. A missing/different prior spelling falls back to the
+// canonical host spelling (import with no usable prior name).
+func TestModelFromPowershellModuleState_NameCasingPreserved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		priorName types.String
+		wantName  string
+	}{
+		{"lowercase prior preserved", types.StringValue("pester"), "pester"},
+		{"uppercase prior preserved", types.StringValue("PESTER"), "PESTER"},
+		{"canonical prior preserved", types.StringValue("Pester"), "Pester"},
+		{"null prior falls back to host", types.StringNull(), "Pester"},
+		{"unknown prior falls back to host", types.StringUnknown(), "Pester"},
+		{"empty prior falls back to host", types.StringValue(""), "Pester"},
+		{"different prior falls back to host", types.StringValue("OtherModule"), "Pester"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := windowsPowershellModuleModel{Name: tc.priorName}
+			st := &winclient.PowershellModuleState{Name: "Pester", InstalledVersion: "5.5.0"}
+			got, diags := modelFromPowershellModuleState(st, prior)
+			if diags.HasError() {
+				t.Fatalf("diags: %v", diags)
+			}
+			if got.Name.ValueString() != tc.wantName {
+				t.Errorf("name = %q, want %q", got.Name.ValueString(), tc.wantName)
+			}
+			if got.ID.ValueString() != "Pester" {
+				t.Errorf("id must carry canonical host casing, got %q", got.ID.ValueString())
+			}
+		})
 	}
 }
 
@@ -844,6 +882,98 @@ func TestPowershellModuleModifyPlan_NullPlanOrState(t *testing.T) {
 	}
 }
 
+// Second-plan lowercase test (finding 2): a Create with name="pester"
+// against a host reporting canonical "Pester" must persist
+// name="pester" (id="Pester"), so the next plan with the same lowercase
+// config sees planned == state and RequiresReplace does not fire. A
+// state still carrying the canonical spelling (pre-fix state) is healed
+// by ModifyPlan folding a case-only planned name back to the state
+// spelling, again with no replacement.
+func TestPowershellModuleSecondPlan_LowercaseNameNoReplace(t *testing.T) {
+	schema := psmUnitSchema(t)
+	ctx := context.Background()
+
+	// Create with lowercase config.
+	fake := &fakePowershellModuleClient{createOut: psmUnitOKState()}
+	r := &windowsPowershellModuleResource{pm: fake}
+	createPlan := psmUnitPlan(t, map[string]tftypes.Value{
+		"name":             psmUnitStr("pester"),
+		"version":          psmUnitStr("5.5.0"),
+		"repository":       psmUnitStr("PSGallery"),
+		"allow_prerelease": psmUnitBool(true),
+	})
+	createResp := &resource.CreateResponse{State: psmUnitState(t, nil)}
+	r.Create(ctx, resource.CreateRequest{Plan: createPlan}, createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", psmUnitJoinedDiags(createResp.Diagnostics))
+	}
+	created := psmUnitModel(t, createResp.State)
+	if created.Name.ValueString() != "pester" || created.ID.ValueString() != "Pester" {
+		t.Fatalf("created state must preserve config spelling in name, canonical in id: name=%q id=%q", created.Name.ValueString(), created.ID.ValueString())
+	}
+	createdRaw := createResp.State.Raw.Copy()
+
+	secondPlanRaw := psmUnitObj(t, map[string]tftypes.Value{
+		"id":                psmUnitUnknownStr(),
+		"name":              psmUnitStr("pester"),
+		"version":           psmUnitStr("5.5.0"),
+		"repository":        psmUnitStr("PSGallery"),
+		"allow_prerelease":  psmUnitBool(true),
+		"installed_version": psmUnitStr("5.5.0"),
+		"description":       psmUnitStr("Pester testing framework"),
+		"timeouts":          psmUnitTimeoutsNull(t),
+	})
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schema, Raw: secondPlanRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schema, Raw: secondPlanRaw.Copy()},
+		State: tfsdk.State{Schema: schema, Raw: createdRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("second-plan ModifyPlan diags: %v", resp.Diagnostics)
+	}
+	var planned windowsPowershellModuleModel
+	if d := resp.Plan.Get(ctx, &planned); d.HasError() {
+		t.Fatalf("second-plan Get: %v", d)
+	}
+	if planned.Name.ValueString() != created.Name.ValueString() {
+		t.Errorf("second plan name %q must equal state name %q exactly (otherwise RequiresReplace fires on every apply)", planned.Name.ValueString(), created.Name.ValueString())
+	}
+	if planned.InstalledVersion.IsUnknown() {
+		t.Error("second plan with satisfied pin must not force an update")
+	}
+
+	// Legacy/canonical state spelling: case-only config change folds
+	// back to the state spelling in ModifyPlan (no replacement).
+	legacyStateRaw := psmUnitObj(t, map[string]tftypes.Value{
+		"id":                psmUnitStr("Pester"),
+		"name":              psmUnitStr("Pester"),
+		"version":           psmUnitStr("5.5.0"),
+		"repository":        psmUnitStr("PSGallery"),
+		"allow_prerelease":  psmUnitBool(true),
+		"installed_version": psmUnitStr("5.5.0"),
+		"description":       psmUnitStr("Pester testing framework"),
+		"timeouts":          psmUnitTimeoutsNull(t),
+	})
+	resp2 := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schema, Raw: secondPlanRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schema, Raw: secondPlanRaw.Copy()},
+		State: tfsdk.State{Schema: schema, Raw: legacyStateRaw.Copy()},
+	}, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("fold ModifyPlan diags: %v", resp2.Diagnostics)
+	}
+	var folded windowsPowershellModuleModel
+	if d := resp2.Plan.Get(ctx, &folded); d.HasError() {
+		t.Fatalf("fold Get: %v", d)
+	}
+	if folded.Name.ValueString() != "Pester" {
+		t.Errorf("case-only planned name must fold to state spelling Pester, got %q", folded.Name.ValueString())
+	}
+	if folded.InstalledVersion.IsUnknown() {
+		t.Error("case-only name fold must not force an update when the pin is satisfied")
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Create
 // -----------------------------------------------------------------------------
@@ -870,8 +1000,8 @@ func TestPowershellModuleCreate_HappyPath(t *testing.T) {
 		t.Errorf("plan input not propagated: %+v", in)
 	}
 	m := psmUnitModel(t, resp.State)
-	if m.ID.ValueString() != "Pester" || m.Name.ValueString() != "Pester" {
-		t.Errorf("canonical host name must win: id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
+	if m.ID.ValueString() != "Pester" || m.Name.ValueString() != "pester" {
+		t.Errorf("canonical host casing in id, config spelling preserved in name: id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
 	}
 	if m.InstalledVersion.ValueString() != "5.5.0" || m.Description.ValueString() != "Pester testing framework" {
 		t.Errorf("computed not populated: %+v", m)

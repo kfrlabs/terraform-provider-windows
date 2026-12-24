@@ -85,7 +85,14 @@ func psmErrEnvelope(t *testing.T, kind, msg string) string {
 
 // psmFoundData builds the Emit-OK payload for a present module. The host
 // Name is always the test module: canonical-casing behaviour is exercised by
-// varying the *input* name, not the payload.
+// varying the *input* name, not the payload. installed_version is the
+// *full* version emitted host-side by ConvertTo-PSMData via
+// Get-PSMFullVersion: on a real host PSResourceInfo.Version is numeric
+// only (System.Version) and the prerelease label arrives separately in
+// Prerelease/IsPrerelease, so a payload like "6.0.0-beta1" models the
+// reconstructed Version + "-" + Prerelease string — never a raw
+// [string]$Info.Version. The script-invariant tests pin that host-side
+// reconstruction so these stubs cannot mask a missing Prerelease read.
 func psmFoundData(repo, version, description string) map[string]any {
 	return map[string]any{
 		"found":             true,
@@ -284,6 +291,9 @@ func TestPowershellModuleVersionsEqual(t *testing.T) {
 		{"5.5", "5.5.0", true},
 		{"5.5.0", "5.5", true},
 		{"1.0.0-beta1", "1.0.0-beta1", true},
+		{"1.0.0-beta1", "1.0.0-BETA1", true}, // prerelease remainder is case-insensitive (PS -ine)
+		{"6.0.0-BETA1", "6.0.0-beta1", true},
+		{"1.0-beta1", "1.0.0-BETA1", true}, // numeric-equal + case-insensitive remainder
 		{"1.0.0-beta1+build", "1.0.0-beta1+build", true},
 		{"5.5.0", "5.6.0", false},
 		{"5.5.0", "5.5.1", false},
@@ -342,6 +352,9 @@ func TestPowershellModuleValidation_RejectsBeforePSCall(t *testing.T) {
 		{"version comma", PowershellModuleInput{Name: "Pester", Version: "5.5.0,5.6.0"}},
 		{"version space", PowershellModuleInput{Name: "Pester", Version: "5.5 beta"}},
 		{"version leading hyphen", PowershellModuleInput{Name: "Pester", Version: "-5.5.0"}},
+		{"version v-prefixed", PowershellModuleInput{Name: "Pester", Version: "v1.2.3"}},
+		{"version v2 letter head", PowershellModuleInput{Name: "Pester", Version: "v2"}},
+		{"version letter-only head", PowershellModuleInput{Name: "Pester", Version: "abc"}},
 		{"version too long", PowershellModuleInput{Name: "Pester", Version: strings.Repeat("1", 129)}},
 		{"repo space", PowershellModuleInput{Name: "Pester", Repository: "My Repo"}},
 		{"repo slash", PowershellModuleInput{Name: "Pester", Repository: "a/b"}},
@@ -379,7 +392,6 @@ func TestPowershellModuleValidation_AcceptsEdgeForms(t *testing.T) {
 		{Name: strings.Repeat("a", 256)},
 		{Name: "Pester", Version: "1.0.0-beta1"},
 		{Name: "Pester", Version: "1.0.0-beta.1+build.5"},
-		{Name: "Pester", Version: "v2"},
 		{Name: "Pester", Repository: "My_Repo-1.local"},
 		{Name: "Pester", Repository: strings.Repeat("r", 128)},
 	} {
@@ -407,6 +419,8 @@ func TestPowershellModuleRead_ValidationBeforePSCall(t *testing.T) {
 		{"Bad Name", ""},
 		{"Pester", "[1.0,2.0)"},
 		{"Pester", "5.*"},
+		{"Pester", "v1.2.3"},
+		{"Pester", "abc"},
 	} {
 		if _, err := pm.Read(context.Background(), tc[0], tc[1]); !IsPowershellModuleError(err, PowershellModuleErrorInvalidParameter) {
 			t.Errorf("Read(%q,%q) err = %v, want invalid_parameter", tc[0], tc[1], err)
@@ -474,6 +488,14 @@ func TestPowershellModuleCreate_HappyPathPinnedAndPrerelease(t *testing.T) {
 			input:   PowershellModuleInput{Name: "Pester", Version: "6.0.0-beta1", AllowPrerelease: true},
 			data:    psmFoundData("PSGallery", "6.0.0-beta1", ""),
 			wantFoo: []string{"-Pre:$true", "-Pin '6.0.0-beta1'"},
+		},
+		{
+			// Host payload is the full reconstructed version (numeric
+			// Version 6.0.0 + Prerelease label); pin casing may differ.
+			name:    "prerelease pin case-insensitive remainder",
+			input:   PowershellModuleInput{Name: "Pester", Version: "6.0.0-BETA1", AllowPrerelease: true},
+			data:    psmFoundData("PSGallery", "6.0.0-beta1", ""),
+			wantFoo: []string{"-Pre:$true", "-Pin '6.0.0-BETA1'"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1021,6 +1043,17 @@ func TestCheckPowershellModuleConverged(t *testing.T) {
 	if err := checkPowershellModuleConverged("update", pinned, okState, true); err != nil {
 		t.Errorf("pinned numeric-equal must converge: %v", err)
 	}
+	// Pinned prerelease: installed_version is the full reconstructed
+	// version (Version + Prerelease) and the label comparison is
+	// case-insensitive, matching host-side Test-PSMVersionEqual (-ine).
+	pinnedPre := PowershellModuleInput{Name: "Pester", Version: "6.0.0-BETA1", Repository: "PSGallery"}
+	preState := &PowershellModuleState{Name: "Pester", InstalledVersion: "6.0.0-beta1"}
+	if err := checkPowershellModuleConverged("create", pinnedPre, preState, true); err != nil {
+		t.Errorf("pinned prerelease (case-insensitive label) must converge: %v", err)
+	}
+	if err := checkPowershellModuleConverged("create", pinnedPre, &PowershellModuleState{Name: "Pester", InstalledVersion: "6.0.0"}, true); !IsPowershellModuleError(err, PowershellModuleErrorVersionNotConverged) {
+		t.Errorf("prerelease pin against release must not converge: %v", err)
+	}
 
 	for _, tc := range []struct {
 		name  string
@@ -1062,6 +1095,13 @@ func TestPowershellModuleScriptInvariants(t *testing.T) {
 		"Get-InstalledPSResource -Name $Name -Version $Pin -Scope AllUsers",
 		"Get-InstalledPSResource -Name $Name -Scope AllUsers",
 		"Test-PSMInboxInfo", "$PSHOME",
+		// Prerelease reconstruction: PSResourceInfo.Version is numeric
+		// only; the full version must be rebuilt from Prerelease.
+		"function Get-PSMFullVersion", "Prerelease", "IsPrerelease",
+		"function Test-PSMInfoIsPrerelease",
+		"installed_version = (Get-PSMFullVersion $Info)",
+		"Test-PSMVersionEqual $Pin $pickFull",
+		"Get-PSMFullVersion $_",
 		"No match was found",
 		"repository_not_found",
 		"version_not_converged",
@@ -1087,6 +1127,12 @@ func TestPowershellModuleScriptInvariants(t *testing.T) {
 		"Invoke-PSMDeleteEntry", "Invoke-PSMDeleteWithoutEngine",
 		"Scope = 'AllUsers'", "Uninstall-PSResource @params",
 		"inbox module", "remove_failed",
+		// Pinned prerelease delete: match and uninstall on the full
+		// version, passing -Prerelease for prerelease targets.
+		"Test-PSMVersionEqual $Pin (Get-PSMFullVersion $info)",
+		"$ver = Get-PSMFullVersion $t",
+		"Test-PSMInfoIsPrerelease $t",
+		"$params['Prerelease'] = $true",
 	} {
 		if !strings.Contains(deleteBody, want) {
 			t.Errorf("delete body missing %q", want)
@@ -1105,5 +1151,21 @@ func TestPowershellModuleScriptInvariants(t *testing.T) {
 	// Installs/reads/uninstalls must never silently drop to CurrentUser.
 	if strings.Contains(all, "Scope = 'CurrentUser'") || strings.Contains(all, "Scope='CurrentUser'") {
 		t.Error("scripts must always use AllUsers scope explicitly")
+	}
+	// No site may treat the numeric-only PSResourceInfo.Version as the
+	// full version: emitting, comparing, sorting or uninstalling on it
+	// truncates prereleases (the helper's own read and the Get-Module
+	// description fallback are the only legitimate raw uses).
+	for _, bad := range []string{
+		"installed_version = [string]$Info.Version",
+		"Test-PSMVersionEqual $Pin ([string]$pick.Version)",
+		"Test-PSMVersionEqual $Pin ([string]$info.Version)",
+		"$ver = [string]$t.Version",
+		"Get-PSMVersionSortKey ([string]$_.Version)",
+		"if ($ver -match '-') { $params['Prerelease'] = $true }",
+	} {
+		if strings.Contains(all, bad) {
+			t.Errorf("script must use Get-PSMFullVersion instead of raw Version %q", bad)
+		}
 	}
 }

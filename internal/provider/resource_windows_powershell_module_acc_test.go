@@ -16,9 +16,18 @@
 // The module under test defaults to Pester (small, straight from PSGallery)
 // and the ForceNew replacement to PSScriptAnalyzer; both are overridable via
 // WINDOWS_POWERSHELL_MODULE_NAME / WINDOWS_POWERSHELL_MODULE_NAME_2 (use the
-// canonical PSGallery casing — the host casing wins for id/name). The pinned
-// version defaults to 5.5.0 and is overridable via
-// WINDOWS_POWERSHELL_MODULE_VERSION; override name and version together.
+// canonical PSGallery casing — `id` carries the host casing while `name`
+// preserves the config spelling; the exact-id assertions below assume the
+// canonical spelling). The pinned version defaults to 5.5.0 and is
+// overridable via WINDOWS_POWERSHELL_MODULE_VERSION; override name and
+// version together.
+//
+// The prerelease scenario (TestAccWindowsPowershellModule_PrereleasePinned)
+// is env-gated: set WINDOWS_POWERSHELL_MODULE_PRERELEASE_VERSION to a real
+// prerelease of the test module published in the default repository (with
+// WINDOWS_POWERSHELL_MODULE_NAME/VERSION naming that same module and a
+// stable pin for it). Without it the test skips rather than guessing a
+// prerelease label that may not exist.
 //
 // Every mutating test verifies post-destroy absence through CheckDestroy
 // (a direct winclient Read), which covers the Delete scenario; the dedicated
@@ -31,6 +40,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +80,12 @@ func psmAccVersion() string {
 		return v
 	}
 	return "5.5.0"
+}
+
+// psmAccPrereleaseVersion returns the env-supplied prerelease pin for the
+// prerelease scenario, or "" when unset (the scenario then skips).
+func psmAccPrereleaseVersion() string {
+	return strings.TrimSpace(os.Getenv("WINDOWS_POWERSHELL_MODULE_PRERELEASE_VERSION"))
 }
 
 // newAccPowershellModuleClient builds a direct winclient for out-of-band
@@ -142,6 +158,35 @@ resource "windows_powershell_module" "acc" {
 `, name, repository)
 }
 
+func psmAccConfigPrerelease(name, version string) string {
+	return fmt.Sprintf(`
+resource "windows_powershell_module" "acc" {
+  name              = %q
+  version           = %q
+  allow_prerelease = true
+}
+`, name, version)
+}
+
+// psmAccCheckInstalledVersionEqual asserts installed_version denotes the
+// same release as want under PowershellModuleVersionsEqual (numeric-equal
+// components, case-insensitive prerelease remainder): the shipped
+// installed_version is the reconstructed full version, whose label casing
+// is the host's, not necessarily the env spelling's.
+func psmAccCheckInstalledVersionEqual(want string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources["windows_powershell_module.acc"]
+		if !ok || rs.Primary == nil {
+			return fmt.Errorf("windows_powershell_module.acc not found in state")
+		}
+		got := rs.Primary.Attributes["installed_version"]
+		if !winclient.PowershellModuleVersionsEqual(want, got) {
+			return fmt.Errorf("installed_version = %q, want release equal to %q", got, want)
+		}
+		return nil
+	}
+}
+
 // Bounds for the post-destroy settle poll in checkAccPowershellModuleGone.
 const (
 	psmAccGonePollInterval = 5 * time.Second
@@ -208,6 +253,14 @@ func TestAccWindowsPowershellModule_Basic(t *testing.T) {
 			},
 			{
 				Config:   cfg,
+				PlanOnly: true,
+			},
+			{
+				// Same module, lowercase config spelling: host matching
+				// is case-insensitive and `name` preserves the
+				// config/state spelling, so this second plan must be
+				// empty (no perpetual RequiresReplace).
+				Config:   psmAccConfig(strings.ToLower(name), ""),
 				PlanOnly: true,
 			},
 		},
@@ -400,6 +453,67 @@ func TestAccWindowsPowershellModule_DeletePinned(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_powershell_module.acc", "installed_version", version),
 				),
+			},
+		},
+	})
+}
+
+// TestAccWindowsPowershellModule_PrereleasePinned — pinned prerelease
+// lifecycle: Create at the prerelease pin (allow_prerelease=true) records
+// the full installed version (host Version + Prerelease label), the next
+// plan is empty, updating to the stable pin and back to the prerelease
+// converges in place, and destroy removes only the pinned prerelease
+// version (CheckDestroy checks the pin; the stable side-by-side version
+// may remain). Env-gated on
+// WINDOWS_POWERSHELL_MODULE_PRERELEASE_VERSION (see file header).
+func TestAccWindowsPowershellModule_PrereleasePinned(t *testing.T) {
+	testAccPowershellModulePreCheck(t)
+	preVersion := psmAccPrereleaseVersion()
+	if preVersion == "" {
+		t.Skip("WINDOWS_POWERSHELL_MODULE_PRERELEASE_VERSION not set; skipping prerelease acceptance scenario (set it to a real prerelease of the test module, with WINDOWS_POWERSHELL_MODULE_NAME/VERSION naming it)")
+	}
+	name := psmAccName()
+	stableVersion := psmAccVersion()
+	requirePowershellModuleEngine(t, name)
+
+	preCfg := psmAccConfigPrerelease(name, preVersion)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             checkAccPowershellModuleGone(name, preVersion),
+		Steps: []resource.TestStep{
+			{
+				Config: preCfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrSet("windows_powershell_module.acc", "id"),
+					resource.TestCheckResourceAttr("windows_powershell_module.acc", "version", preVersion),
+					resource.TestCheckResourceAttr("windows_powershell_module.acc", "allow_prerelease", "true"),
+					psmAccCheckInstalledVersionEqual(preVersion),
+				),
+			},
+			{
+				// Read/second plan: the prerelease pin is converged.
+				Config:   preCfg,
+				PlanOnly: true,
+			},
+			{
+				// In-place update to the stable pin.
+				Config: psmAccConfig(name, stableVersion),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_powershell_module.acc", "installed_version", stableVersion),
+					psmAccCheckInstalledVersionEqual(stableVersion),
+				),
+			},
+			{
+				// In-place update back to the prerelease pin.
+				Config: preCfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_powershell_module.acc", "version", preVersion),
+					psmAccCheckInstalledVersionEqual(preVersion),
+				),
+			},
+			{
+				Config:   preCfg,
+				PlanOnly: true,
 			},
 		},
 	})

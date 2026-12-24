@@ -117,7 +117,9 @@ func (r *windowsPowershellModuleResource) Schema(ctx context.Context, _ resource
 			"Requires PowerShell 7.4+ (`pwsh`) with `Microsoft.PowerShell.PSResourceGet` " +
 			"on the target host; a PowerShell 5.1-only host fails with `module_missing`. " +
 			"The provider never bootstraps host tooling. The named repository must " +
-			"already be registered host-side, and installs always pass " +
+			"already be registered host-side (strict preflight before any install " +
+			"attempt on Create/Update, even when the module is already present), " +
+			"and installs always pass " +
 			"`-TrustRepository -AcceptLicense -Confirm:$false` (naming the repository " +
 			"in config is the trust decision). Scope is always AllUsers (never " +
 			"CurrentUser); a module managed here is visible only to the PowerShell " +
@@ -143,9 +145,11 @@ func (r *windowsPowershellModuleResource) Schema(ctx context.Context, _ resource
 				Required: true,
 				Description: "PowerShell module name (e.g. `PSWindowsUpdate`). " +
 					"Immutable after creation (ForceNew). Case-insensitive matching " +
-					"host-side; canonical host casing wins on Read (`id`/`name` echo " +
-					"the installed object's Name). One module per resource — use " +
-					"`for_each` for batches.",
+					"host-side; `id` carries the canonical host casing, while `name` " +
+					"preserves the configured/state spelling when it matches the " +
+					"host name case-insensitively, so a case-only spelling never " +
+					"forces replacement. One module per resource — use `for_each` " +
+					"for batches.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -163,14 +167,20 @@ func (r *windowsPowershellModuleResource) Schema(ctx context.Context, _ resource
 				Optional: true,
 				Description: "Exact pinned version (semver-ish, may include a prerelease label " +
 					"e.g. `1.0.0-beta1`; gated by `allow_prerelease` at install time). " +
-					"Null/absent = latest at Create and drift-blind thereafter. " +
-					"Setting/changing/clearing it updates IN PLACE (installs the exact " +
-					"version), never ForceNew. No ranges/min/max in v1.",
+					"Null/absent = unpinned: any already-present AllUsers version is " +
+					"adopted as-is with no install; only when none is present is the " +
+					"latest installed at Create, and unpinned state is drift-blind " +
+					"thereafter. Setting/changing/clearing it updates IN PLACE " +
+					"(installs the exact version), never ForceNew. No ranges/min/max " +
+					"in v1. Destroy semantics: when pinned, destroy removes only " +
+					"the pinned version (other side-by-side AllUsers versions " +
+					"remain); when unpinned, destroy removes all AllUsers versions " +
+					"of the module.",
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
 					stringvalidator.RegexMatches(
-						regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+\-]*$`),
-						"must start with an alphanumeric character and contain only "+
+						regexp.MustCompile(`^[0-9][A-Za-z0-9._+\-]*$`),
+						"must start with a digit and contain only "+
 							"alphanumeric characters, dots (.), underscores (_), "+
 							"plus signs (+), and hyphens (-)",
 					),
@@ -184,8 +194,12 @@ func (r *windowsPowershellModuleResource) Schema(ctx context.Context, _ resource
 				Description: "Registered PSResourceGet repository name on the host " +
 					"(e.g. `PSGallery`). Defaults to `PSGallery`. The repository MUST " +
 					"already be registered host-side; the provider never registers " +
-					"repositories (typed `repository_not_found` otherwise). Immutable " +
-					"after creation (ForceNew). Installs always pass `-TrustRepository`.",
+					"repositories (typed `repository_not_found` otherwise). This " +
+					"preflight is strict: it runs before any install attempt on " +
+					"Create/Update, so even an already-present (adoptable) module " +
+					"fails with `repository_not_found` when the repository is no " +
+					"longer registered. Immutable after creation (ForceNew). " +
+					"Installs always pass `-TrustRepository`.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -262,6 +276,11 @@ func (r *windowsPowershellModuleResource) Configure(_ context.Context, req resou
 // fails loudly (version_not_converged) if the pin is still unmet. Unpinned
 // configs (track-latest) intentionally never trigger this: drift-blindness
 // on newer upstream versions is by design.
+//
+// It also folds a planned name that differs from the state name only by
+// case back to the state spelling: name is RequiresReplace, so a case-only
+// config spelling ("pester" vs state "Pester") would otherwise force a
+// perpetual replacement even though host matching is case-insensitive.
 func (r *windowsPowershellModuleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return // create / destroy
@@ -272,17 +291,28 @@ func (r *windowsPowershellModuleResource) ModifyPlan(ctx context.Context, req re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.Version.IsNull() || plan.Version.IsUnknown() {
-		return // unpinned: track-latest stays drift-blind by design
+	dirty := false
+	if !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!state.Name.IsNull() && !state.Name.IsUnknown() &&
+		plan.Name.ValueString() != state.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		plan.Name = state.Name
+		dirty = true
 	}
-	if state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown() {
-		return // nothing observed to compare against
+	switch {
+	case plan.Version.IsNull() || plan.Version.IsUnknown():
+		// unpinned: track-latest stays drift-blind by design
+	case state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown():
+		// nothing observed to compare against
+	case winclient.PowershellModuleVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()):
+		// pin satisfied
+	default:
+		plan.InstalledVersion = types.StringUnknown()
+		dirty = true
 	}
-	if winclient.PowershellModuleVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()) {
-		return // pin satisfied
+	if dirty {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	}
-	plan.InstalledVersion = types.StringUnknown()
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 // ---------------------------------------------------------------------------
@@ -314,8 +344,9 @@ func powershellModuleBoolValue(v types.Bool) bool {
 
 // powershellModuleInputFromModel projects the desired-state fields of a
 // model onto a winclient.PowershellModuleInput. Null version means
-// unpinned ("" → latest at install, drift-blind thereafter); a null/empty
-// repository is defaulted to PSGallery by the winclient.
+// unpinned ("" → adopt any already-present AllUsers version, otherwise
+// install latest, drift-blind thereafter); a null/empty repository is
+// defaulted to PSGallery by the winclient.
 func powershellModuleInputFromModel(m windowsPowershellModuleModel) winclient.PowershellModuleInput {
 	return winclient.PowershellModuleInput{
 		Name:            powershellModuleStringValue(m.Name),
@@ -327,12 +358,17 @@ func powershellModuleInputFromModel(m windowsPowershellModuleModel) winclient.Po
 
 // modelFromPowershellModuleState projects a winclient.PowershellModuleState
 // onto a windowsPowershellModuleModel. The canonical host Name wins for
-// both id and name. Config-echoed attributes (version, repository,
-// allow_prerelease) and timeouts are preserved from prior (plan on
-// Create/Update, state on Read) because Get-InstalledPSResource does not
-// observe them as configuration: repository falls back to the observed
-// value, then to the PSGallery default (the import path, where the seeded
-// state carries neither); allow_prerelease falls back to false.
+// id only: when the prior (config/state) spelling matches the host name
+// case-insensitively (strings.EqualFold), name preserves that prior
+// spelling — name is RequiresReplace, so overwriting it with canonical
+// host casing would force a perpetual replacement on the next plan for
+// any config whose casing differs from the host's (hostname pattern).
+// Config-echoed attributes (version, repository, allow_prerelease) and
+// timeouts are preserved from prior (plan on Create/Update, state on
+// Read) because Get-InstalledPSResource does not observe them as
+// configuration: repository falls back to the observed value, then to
+// the PSGallery default (the import path, where the seeded state carries
+// neither); allow_prerelease falls back to false.
 func modelFromPowershellModuleState(st *winclient.PowershellModuleState, prior windowsPowershellModuleModel) (windowsPowershellModuleModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if st == nil {
@@ -349,7 +385,15 @@ func modelFromPowershellModuleState(st *winclient.PowershellModuleState, prior w
 
 	out := prior
 	out.ID = types.StringValue(st.Name)
-	out.Name = types.StringValue(st.Name)
+	// Preserve the config/state spelling of name when it denotes the same
+	// module modulo case; canonical host casing lives only in id. A prior
+	// name that is null/unknown/empty (or denotes a different module)
+	// falls back to the canonical host spelling.
+	if priorName := powershellModuleStringValue(prior.Name); priorName != "" && strings.EqualFold(priorName, st.Name) {
+		out.Name = types.StringValue(priorName)
+	} else {
+		out.Name = types.StringValue(st.Name)
+	}
 	out.InstalledVersion = types.StringValue(st.InstalledVersion)
 	out.Description = types.StringValue(st.Description)
 

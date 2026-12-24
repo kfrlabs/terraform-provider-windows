@@ -133,8 +133,10 @@ type PowershellModuleInput struct {
 	// Name is the PowerShell module name (e.g. PSWindowsUpdate). Required.
 	Name string
 
-	// Version is the exact pinned version. Empty means unpinned (latest at
-	// Create, drift-blind thereafter).
+	// Version is the exact pinned version. Empty means unpinned: any
+	// already-present AllUsers version is adopted as-is with no install;
+	// only when none is present is the latest installed at Create, and
+	// unpinned state is drift-blind thereafter.
 	Version string
 
 	// Repository is the registered PSResourceGet repository name on the
@@ -153,9 +155,11 @@ type PowershellModuleInput struct {
 // returned by the client pipeline.
 //
 // Name carries the canonical host casing reported by the installed
-// PSResourceGet object. InstalledVersion is the exact pinned version when
-// pinned, otherwise the highest installed AllUsers version. Description is
-// the module metadata description, or "" when the module publishes none.
+// PSResourceGet object. InstalledVersion is the full installed version
+// (numeric Version plus any Prerelease label) — the exact pinned version
+// when pinned, otherwise the highest installed AllUsers version.
+// Description is the module metadata description, or "" when the module
+// publishes none.
 type PowershellModuleState struct {
 	// Name is the canonical module name as reported host-side.
 	Name string
