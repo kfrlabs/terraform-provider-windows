@@ -28,6 +28,20 @@ All notable changes to this project will be documented in this file.
   pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the
   repository in config is the trust decision) and never fall back to
   CurrentUser scope. Import by bare module name.
+- `windows_winget_package` resource (#527): opt-in `track_latest` mode
+  (`version` must be null) that converges the installed package to the
+  latest catalog version whenever a strictly newer version is known —
+  tracked upgrades never downgrade and never re-apply `override` — plus
+  computed `available_version` and `is_update_available` attributes
+  (empty `available_version` means unknown, not a guarantee of being
+  up to date).
+
+#### Changed
+
+- `windows_winget_package` resource (#527): `version = "latest"` (any
+  case) is now rejected at validation time pointing to
+  `track_latest = true`; previously it passed validation and failed
+  remotely as version_not_available.
 
 ### Data Sources
 
@@ -52,6 +66,12 @@ All notable changes to this project will be documented in this file.
   (or the pinned version) is absent from AllUsers scope (CurrentUser-only
   and inbox `$PSHOME` modules included). Requires PowerShell 7.4+ (`pwsh`)
   with `Microsoft.PowerShell.PSResourceGet` on the target host.
+
+#### Changed
+
+- `windows_winget_package` data source (#527): `available_version` and
+  `is_update_available` now return real values (strictly-newer
+  availability from the catalog probe) instead of hardcoded stubs.
 
 ## [0.6.0] - 2026-12-23
 

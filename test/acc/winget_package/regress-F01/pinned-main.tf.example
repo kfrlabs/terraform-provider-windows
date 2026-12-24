@@ -1,0 +1,53 @@
+# regress-F01, phase B (pinned branch): copy this file over main.tf
+# (after phase A, fresh state) — self-contained, same variables as
+# main.tf. Raise the pin to var.new_version (the catalog latest). The
+# plan must show an in-place update with installed_version,
+# available_version AND is_update_available all "(known after apply)".
+# Before the F01 fix the apply exits 1: 'Provider produced inconsistent
+# result after apply' (.available_version was the old latest, now "";
+# .is_update_available was true, now false).
+variable "package_id" {
+  type    = string
+  default = "Notepad++.Notepad++"
+}
+
+# Named wp_source, not "source": Terraform reserves the variable name
+# "source" (special meaning inside module blocks) and rejects it at init.
+variable "wp_source" {
+  type    = string
+  default = "winget"
+}
+
+variable "old_version" {
+  type    = string
+  default = "8.9.8.1"
+  description = "Kept for symmetry with main.tf; unused in the pinned phase B."
+}
+
+variable "new_version" {
+  type    = string
+  default = "8.9.9.1"
+  description = "Catalog latest used as the new pin (must still be the latest for the availability flip to be exercised)."
+}
+
+resource "windows_winget_package" "test" {
+  package_id = var.package_id
+  source     = var.wp_source
+  version    = var.new_version
+}
+
+output "installed_version" {
+  value = windows_winget_package.test.installed_version
+}
+
+output "available_version" {
+  value = windows_winget_package.test.available_version
+}
+
+output "is_update_available" {
+  value = windows_winget_package.test.is_update_available
+}
+
+output "track_latest" {
+  value = windows_winget_package.test.track_latest
+}
