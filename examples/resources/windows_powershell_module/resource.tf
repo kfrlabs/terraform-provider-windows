@@ -13,11 +13,12 @@ provider "windows" {
   password = var.windows_password
 }
 
-# Minimal example: install the latest available version of PSWindowsUpdate
-# machine-wide (AllUsers scope) from the default PSGallery repository. The
-# target host must run PowerShell 7.4+ (pwsh) with
-# Microsoft.PowerShell.PSResourceGet, and PSGallery must already be
-# registered on the host.
+# Minimal example: ensure PSWindowsUpdate is present machine-wide
+# (AllUsers scope) from the default PSGallery repository. Unpinned, any
+# already-present AllUsers version is adopted as-is; the latest version is
+# installed only when none is present. The target host must run
+# PowerShell 7.4+ (pwsh) with Microsoft.PowerShell.PSResourceGet, and
+# PSGallery must already be registered on the host.
 resource "windows_powershell_module" "pswindowsupdate" {
   name = "PSWindowsUpdate"
 }

@@ -4,7 +4,7 @@ page_title: "windows_powershell_module Resource - windows"
 subcategory: ""
 description: |-
   Declaratively ensures a PowerShell module is present machine-wide (AllUsers scope) on a remote Windows host, optionally at a pinned version, via PSResourceGet (Install-PSResource / Get-InstalledPSResource / Uninstall-PSResource) over SSH + PowerShell. One module per resource; batch via for_each.
-  Requires PowerShell 7.4+ (pwsh) with Microsoft.PowerShell.PSResourceGet on the target host; a PowerShell 5.1-only host fails with module_missing. The provider never bootstraps host tooling. The named repository must already be registered host-side, and installs always pass -TrustRepository -AcceptLicense -Confirm:$false (naming the repository in config is the trust decision). Scope is always AllUsers (never CurrentUser); a module managed here is visible only to the PowerShell edition the transport negotiated.
+  Requires PowerShell 7.4+ (pwsh) with Microsoft.PowerShell.PSResourceGet on the target host; a PowerShell 5.1-only host fails with module_missing. The provider never bootstraps host tooling. The named repository must already be registered host-side (strict preflight before any install attempt on Create/Update, even when the module is already present), and installs always pass -TrustRepository -AcceptLicense -Confirm:$false (naming the repository in config is the trust decision). Scope is always AllUsers (never CurrentUser); a module managed here is visible only to the PowerShell edition the transport negotiated.
   Import format: <name> (bare module name in AllUsers scope).
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Declaratively ensures a PowerShell module is present machine-wide (AllUsers scope) on a remote Windows host, optionally at a pinned version, via PSResourceGet (`Install-PSResource` / `Get-InstalledPSResource` / `Uninstall-PSResource`) over SSH + PowerShell. One module per resource; batch via `for_each`.
 
-Requires PowerShell 7.4+ (`pwsh`) with `Microsoft.PowerShell.PSResourceGet` on the target host; a PowerShell 5.1-only host fails with `module_missing`. The provider never bootstraps host tooling. The named repository must already be registered host-side, and installs always pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the repository in config is the trust decision). Scope is always AllUsers (never CurrentUser); a module managed here is visible only to the PowerShell edition the transport negotiated.
+Requires PowerShell 7.4+ (`pwsh`) with `Microsoft.PowerShell.PSResourceGet` on the target host; a PowerShell 5.1-only host fails with `module_missing`. The provider never bootstraps host tooling. The named repository must already be registered host-side (strict preflight before any install attempt on Create/Update, even when the module is already present), and installs always pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the repository in config is the trust decision). Scope is always AllUsers (never CurrentUser); a module managed here is visible only to the PowerShell edition the transport negotiated.
 
 **Import format**: `<name>` (bare module name in AllUsers scope).
 
@@ -34,11 +34,12 @@ provider "windows" {
   password = var.windows_password
 }
 
-# Minimal example: install the latest available version of PSWindowsUpdate
-# machine-wide (AllUsers scope) from the default PSGallery repository. The
-# target host must run PowerShell 7.4+ (pwsh) with
-# Microsoft.PowerShell.PSResourceGet, and PSGallery must already be
-# registered on the host.
+# Minimal example: ensure PSWindowsUpdate is present machine-wide
+# (AllUsers scope) from the default PSGallery repository. Unpinned, any
+# already-present AllUsers version is adopted as-is; the latest version is
+# installed only when none is present. The target host must run
+# PowerShell 7.4+ (pwsh) with Microsoft.PowerShell.PSResourceGet, and
+# PSGallery must already be registered on the host.
 resource "windows_powershell_module" "pswindowsupdate" {
   name = "PSWindowsUpdate"
 }
@@ -56,14 +57,14 @@ resource "windows_powershell_module" "pester" {
 
 ### Required
 
-- `name` (String) PowerShell module name (e.g. `PSWindowsUpdate`). Immutable after creation (ForceNew). Case-insensitive matching host-side; canonical host casing wins on Read (`id`/`name` echo the installed object's Name). One module per resource — use `for_each` for batches.
+- `name` (String) PowerShell module name (e.g. `PSWindowsUpdate`). Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling never forces replacement. One module per resource — use `for_each` for batches.
 
 ### Optional
 
 - `allow_prerelease` (Boolean) Passed as `-Prerelease` at install/update time only (default `false`). Not an observable installed state — on Read it is echoed from config/state, never reverse-derived (except that a pinned prerelease version governs presence). Changing it alone does not ForceNew; it takes effect on the next Create/Update.
-- `repository` (String) Registered PSResourceGet repository name on the host (e.g. `PSGallery`). Defaults to `PSGallery`. The repository MUST already be registered host-side; the provider never registers repositories (typed `repository_not_found` otherwise). Immutable after creation (ForceNew). Installs always pass `-TrustRepository`.
+- `repository` (String) Registered PSResourceGet repository name on the host (e.g. `PSGallery`). Defaults to `PSGallery`. The repository MUST already be registered host-side; the provider never registers repositories (typed `repository_not_found` otherwise). This preflight is strict: it runs before any install attempt on Create/Update, so even an already-present (adoptable) module fails with `repository_not_found` when the repository is no longer registered. Immutable after creation (ForceNew). Installs always pass `-TrustRepository`.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
-- `version` (String) Exact pinned version (semver-ish, may include a prerelease label e.g. `1.0.0-beta1`; gated by `allow_prerelease` at install time). Null/absent = latest at Create and drift-blind thereafter. Setting/changing/clearing it updates IN PLACE (installs the exact version), never ForceNew. No ranges/min/max in v1.
+- `version` (String) Exact pinned version (semver-ish, may include a prerelease label e.g. `1.0.0-beta1`; gated by `allow_prerelease` at install time). Null/absent = unpinned: any already-present AllUsers version is adopted as-is with no install; only when none is present is the latest installed at Create, and unpinned state is drift-blind thereafter. Setting/changing/clearing it updates IN PLACE (installs the exact version), never ForceNew. No ranges/min/max in v1. Destroy semantics: when pinned, destroy removes only the pinned version (other side-by-side AllUsers versions remain); when unpinned, destroy removes all AllUsers versions of the module.
 
 ### Read-Only
 
