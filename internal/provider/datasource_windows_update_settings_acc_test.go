@@ -71,7 +71,7 @@ func TestAccWindowsUpdateSettingsDataSource_Basic(t *testing.T) {
 			{
 				Config: `
 data "windows_update_settings" "current" {
-  timeouts {
+  timeouts = {
     read = "10m"
   }
 }

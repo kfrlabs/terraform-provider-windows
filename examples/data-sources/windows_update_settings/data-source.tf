@@ -20,7 +20,7 @@ provider "windows" {
 # surface as null (Not Configured); explicit false/0 stays known.
 # The COM search can take minutes, so timeouts.read bounds it explicitly.
 data "windows_update_settings" "current" {
-  timeouts {
+  timeouts = {
     read = "10m"
   }
 }
