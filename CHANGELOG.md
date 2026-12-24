@@ -20,6 +20,19 @@ All notable changes to this project will be documented in this file.
   repository in config is the trust decision) and never fall back to
   CurrentUser scope. Import by bare module name.
 
+### Data Sources
+
+#### Added
+
+- `windows_powershell_module` data source: reads the observed
+  AllUsers-scope state of a PowerShell module via PSResourceGet without
+  managing it — lookup by `name` with an optional exact `version` filter;
+  reports `installed_version` and `description`, synthesizes `id` from the
+  canonical host-casing module name, and errors `not_found` when the module
+  (or the pinned version) is absent from AllUsers scope (CurrentUser-only
+  and inbox `$PSHOME` modules included). Requires PowerShell 7.4+ (`pwsh`)
+  with `Microsoft.PowerShell.PSResourceGet` on the target host.
+
 ## [0.6.0] - 2026-12-23
 
 ### Resources
