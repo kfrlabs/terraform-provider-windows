@@ -17,7 +17,9 @@ import (
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -375,13 +377,211 @@ func (d *windowsUpdateSettingsDataSource) Configure(_ context.Context, req datas
 	d.client = winclient.NewUpdateSettingsClient(c)
 }
 
-// Read is a skeleton stub: the provider-coder step implements it via
-// UpdateSettingsClient.GetConfig (registry configuration, always succeeds
-// on a reachable host) followed by GetPendingUpdates (COM search, slow
-// and fail-closed), synthesizing id = "windows_update_settings".
-func (d *windowsUpdateSettingsDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError(
-		"not implemented",
-		"windows_update_settings data source Read is not implemented yet.",
-	)
+// Read fetches the current Windows Update configuration from the remote
+// Windows host via the twin resource's UpdateSettingsClient. This is a
+// singleton data source: there are no lookup keys, absent ROOT/AU policy
+// keys or values are a valid all-null (Not Configured) configuration and
+// never a not_found error, and the Terraform ID synthesizes to the fixed
+// marker "windows_update_settings".
+//
+// The read runs GetConfig (registry configuration plus the pending-reboot
+// probe, fast) first and then GetPendingUpdates (the Windows Update Agent
+// COM pending-update enumeration, slow and bounded by timeouts.read) —
+// the one DS-only use of that COM method. The pending enumeration is
+// fail-closed: a stopped wuauserv or a failed/timed-out COM search is an
+// error diagnostic and pending_update_count is never fabricated as 0. In
+// deliberate contrast, the history portion (last_scan_time /
+// last_install_time) is best-effort: an unavailable history surfaces as
+// null without failing the read. A data source never clears state when
+// the entity is missing — any failure surfaces as an error diagnostic.
+func (d *windowsUpdateSettingsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsUpdateSettingsDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Bound the whole read — GetConfig plus the slow COM search — by
+	// timeouts.read so a stalled session surfaces a timeout diagnostic
+	// instead of blocking plan forever. Absent configuration falls back
+	// to the shared updateSettingsDefaultTimeout (10m).
+	readTimeout, diags := config.Timeouts.Read(ctx, updateSettingsDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	if d.client == nil {
+		resp.Diagnostics.AddError("Provider not configured",
+			"windows_update_settings data source Read needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry.")
+		return
+	}
+
+	tflog.Debug(ctx, "windows_update_settings data source Read start")
+
+	state, err := d.client.GetConfig(ctx)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Read windows_update_settings data source failed", err)
+		return
+	}
+
+	// Fail-closed pending enumeration: the registry portion above does
+	// not rescue a failed COM search, and an empty result is an error,
+	// never a fabricated pending_update_count of 0.
+	pending, err := d.client.GetPendingUpdates(ctx)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Read windows_update_settings data source failed", err)
+		return
+	}
+	if pending == nil {
+		resp.Diagnostics.AddError(
+			"Read windows_update_settings data source failed",
+			"The Windows Update Agent pending-update enumeration returned no result, so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.",
+		)
+		return
+	}
+
+	model, projDiags := updateSettingsDataSourceModelFromState(ctx, state, pending, config.Timeouts)
+	resp.Diagnostics.Append(projDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	tflog.Debug(ctx, "windows_update_settings data source Read end", map[string]interface{}{
+		"id":                   model.ID.ValueString(),
+		"pending_update_count": model.PendingUpdateCount.ValueInt64(),
+		"reboot_required":      model.RebootRequired.ValueBool(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
+}
+
+// updateSettingsDataSourceModelFromState projects the observed winclient
+// state (GetConfig registry configuration) plus the COM pending-update
+// enumeration onto the data source model with exact tri-state fidelity:
+// a nil pointer maps to null (Not Configured), a non-nil false/0 maps to
+// an explicit false/0. A nil state is the valid all-null configuration.
+// The Terraform ID is the fixed singleton marker, the caller-supplied
+// timeouts value is preserved verbatim, pending titles are always a known
+// (possibly empty) list, and empty history timestamps (unavailable) map
+// to null — the best-effort half of the read, in deliberate contrast to
+// the fail-closed pending search enforced in Read.
+func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclient.UpdateSettingsState, pending *winclient.UpdateSettingsPendingUpdates, timeouts dstimeouts.Value) (windowsUpdateSettingsDataSourceModel, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	if state == nil {
+		state = &winclient.UpdateSettingsState{}
+	}
+	if pending == nil {
+		diags.AddError(
+			"Read windows_update_settings data source failed",
+			"The Windows Update Agent pending-update enumeration returned no result, so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.",
+		)
+		return windowsUpdateSettingsDataSourceModel{}, diags
+	}
+
+	boolVal := func(v *bool) types.Bool {
+		if v == nil {
+			return types.BoolNull()
+		}
+		return types.BoolValue(*v)
+	}
+	stringVal := func(v *string) types.String {
+		if v == nil {
+			return types.StringNull()
+		}
+		return types.StringValue(*v)
+	}
+	intVal := func(v *int64) types.Int64 {
+		if v == nil {
+			return types.Int64Null()
+		}
+		return types.Int64Value(*v)
+	}
+	scanVal := func(v *winclient.UpdateSettingsScanSource) types.String {
+		if v == nil {
+			return types.StringNull()
+		}
+		return types.StringValue(string(*v))
+	}
+	// History timestamps are best-effort: empty means unavailable (null);
+	// a reported value passes through verbatim as RFC3339 UTC text.
+	historyVal := func(v string) types.String {
+		if v == "" {
+			return types.StringNull()
+		}
+		return types.StringValue(v)
+	}
+
+	// Supported-host invariant from the winclient: Count and Titles come
+	// from the same COM enumeration, so pending_update_count always
+	// equals len(pending_update_titles) on a successful read. Titles are
+	// never null: a machine with no pending updates yields an empty list.
+	titles := pending.Titles
+	if titles == nil {
+		titles = []string{}
+	}
+	titlesList, listDiags := types.ListValueFrom(ctx, types.StringType, titles)
+	diags.Append(listDiags...)
+	if diags.HasError() {
+		return windowsUpdateSettingsDataSourceModel{}, diags
+	}
+
+	return windowsUpdateSettingsDataSourceModel{
+		ID:                             types.StringValue(updateSettingsID),
+		UseWSUSServer:                  boolVal(state.UseWSUSServer),
+		WSUSServerURL:                  stringVal(state.WSUSServerURL),
+		WSUSStatusServerURL:            stringVal(state.WSUSStatusServerURL),
+		AlternateDownloadServerURL:     stringVal(state.AlternateDownloadServerURL),
+		TargetGroupEnabled:             boolVal(state.TargetGroupEnabled),
+		TargetGroup:                    stringVal(state.TargetGroup),
+		AllowSignedUpdatesFromIntranet: boolVal(state.AllowSignedUpdatesFromIntranet),
+		DoNotConnectToWindowsUpdateInternetLocations: boolVal(state.DoNotConnectToWindowsUpdateInternetLocations),
+		UseUpdateClassPolicySource:                   boolVal(state.UseUpdateClassPolicySource),
+		ScanSourceForFeatureUpdates:                  scanVal(state.ScanSourceForFeatureUpdates),
+		ScanSourceForQualityUpdates:                  scanVal(state.ScanSourceForQualityUpdates),
+		ScanSourceForDriverUpdates:                   scanVal(state.ScanSourceForDriverUpdates),
+		ScanSourceForOtherUpdates:                    scanVal(state.ScanSourceForOtherUpdates),
+		NoAutoUpdate:                                 boolVal(state.NoAutoUpdate),
+		AUOptions:                                    intVal(state.AUOptions),
+		ScheduledInstallDay:                          intVal(state.ScheduledInstallDay),
+		ScheduledInstallTime:                         intVal(state.ScheduledInstallTime),
+		ScheduledInstallEveryWeek:                    boolVal(state.ScheduledInstallEveryWeek),
+		DetectionFrequencyEnabled:                    boolVal(state.DetectionFrequencyEnabled),
+		DetectionFrequencyHours:                      intVal(state.DetectionFrequencyHours),
+		RescheduleWaitTimeEnabled:                    boolVal(state.RescheduleWaitTimeEnabled),
+		RescheduleWaitTimeMinutes:                    intVal(state.RescheduleWaitTimeMinutes),
+		AutoInstallMinorUpdates:                      boolVal(state.AutoInstallMinorUpdates),
+		NoAutoRebootWithLoggedOnUsers:                boolVal(state.NoAutoRebootWithLoggedOnUsers),
+		AlwaysAutoRebootAtScheduledTime:              boolVal(state.AlwaysAutoRebootAtScheduledTime),
+		AlwaysAutoRebootAtScheduledTimeMinutes:       intVal(state.AlwaysAutoRebootAtScheduledTimeMinutes),
+		RebootRelaunchTimeoutEnabled:                 boolVal(state.RebootRelaunchTimeoutEnabled),
+		RebootRelaunchTimeoutMinutes:                 intVal(state.RebootRelaunchTimeoutMinutes),
+		RebootWarningTimeoutEnabled:                  boolVal(state.RebootWarningTimeoutEnabled),
+		RebootWarningTimeoutMinutes:                  intVal(state.RebootWarningTimeoutMinutes),
+		SetActiveHours:                               boolVal(state.SetActiveHours),
+		ActiveHoursStart:                             intVal(state.ActiveHoursStart),
+		ActiveHoursEnd:                               intVal(state.ActiveHoursEnd),
+		SetActiveHoursMaxRange:                       boolVal(state.SetActiveHoursMaxRange),
+		ActiveHoursMaxRange:                          intVal(state.ActiveHoursMaxRange),
+		DeferQualityUpdatesEnabled:                   boolVal(state.DeferQualityUpdatesEnabled),
+		DeferQualityUpdatesPeriodInDays:              intVal(state.DeferQualityUpdatesPeriodInDays),
+		PauseQualityUpdatesStartTime:                 stringVal(state.PauseQualityUpdatesStartTime),
+		ExcludeDriversFromQualityUpdates:             boolVal(state.ExcludeDriversFromQualityUpdates),
+		AllowOptionalContent:                         intVal(state.AllowOptionalContent),
+		AllowMUUpdateService:                         boolVal(state.AllowMUUpdateService),
+		DisableDualScan:                              boolVal(state.DisableDualScan),
+		SetComplianceDeadlineForQualityUpdates:       boolVal(state.SetComplianceDeadlineForQualityUpdates),
+		DeadlineForQualityUpdatesDays:                intVal(state.DeadlineForQualityUpdatesDays),
+		DeadlineGracePeriodDays:                      intVal(state.DeadlineGracePeriodDays),
+		DeadlineNoAutoRebootForQualityUpdates:        boolVal(state.DeadlineNoAutoRebootForQualityUpdates),
+		DisableWindowsUpdateAccess:                   boolVal(state.DisableWindowsUpdateAccess),
+		RebootRequired:                               types.BoolValue(state.RebootRequired),
+		PendingUpdateCount:                           types.Int64Value(int64(pending.Count)),
+		PendingUpdateTitles:                          titlesList,
+		LastScanTime:                                 historyVal(pending.LastScanTime),
+		LastInstallTime:                              historyVal(pending.LastInstallationTime),
+		Timeouts:                                     timeouts,
+	}, diags
 }
