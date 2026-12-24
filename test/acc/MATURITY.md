@@ -1,6 +1,6 @@
 # Acceptance maturity matrix — `windows_*` resources
 
-Date: 2026-12-20. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
+Date: 2026-12-24. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
 aggressive CLI salvos LAB 201 → LAB 203, unit fixes), `test/acc/` scenarios,
 lanes in `.github/testacc-groups.json`, matrix `2612111544`
 (`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged),
@@ -11,7 +11,11 @@ PR pending), replay `2612131324` (`iis_app_pool` lifecycle/idempotence/import,
 cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 `feat/windows-capability-2612182145`), `pagefile` cycles `2612200914`
 (3 cycles, F01/F02/F03/F09/F10 fixed live, 0 open, branch
-`feat/windows-pagefile-2612200744`).
+`feat/windows-pagefile-2612200744`), `powershell_module` cycles `2612240800`
+(3 cycles, F01/F02/F05/F06 fixed live, 0 open, branch
+`feat/windows-powershell_module-2612240627`), `update_settings` cycles
+`2612240935` (3 cycles, F01–F04 fixed live, 0 open, branch
+`feat/windows-update_settings-2612240736`).
 
 ## Scale
 
@@ -23,11 +27,11 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (38 resources)
+## Overview (40 resources)
 
-Mature: 36 · Partial: 1 · Standard CI: 1.
+Mature: 38 · Partial: 1 · Standard CI: 1.
 
-### Mature (36)
+### Mature (38)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -67,6 +71,8 @@ Mature: 36 · Partial: 1 · Standard CI: 1.
 | `ssh_server` | Cycles 2612181735 (cycle 2: regress-F02/F01 + lifecycle/idempotence/import/datasource/drift, 7/7 PASS after fix loops) + 2612181945 (cycle 3: inputs/negative/adversarial/drift + delete-twin, 11/11 PASS after fix loop; `STOP_WHEN_CLEAN=2` cycles 2–3), branch `feat/windows-ssh_server-2612151840`, F05–F08/F12/F14–F18 fixed, `regress-F01`/`F02`/`F16`/`F17`/`F18` + #520 enhancement cycles 2612200121 (resume of blocked 2612192134; 3 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift), branch `feat/windows-ssh_server-2612191932`, F23/F29/F35–F37 fixed live, `regress-F23`/`F29`/`F35`/`F36`/`F37`, 0 open provider findings | Singleton managing the lab's own SSH transport — connection-safe levers only (port 22/pubkey pinned, sshd never stopped, baseline verified after every scenario). F01/F06 (critical) `administrators_authorized_keys` lockouts → marker-gated strip + strict ACL/`/setowner` repair + real-CRLF joins (literal `\r\n` glue removed) + parenthesized marker emission; F07 detached sshd restart → CIM `Win32_Process.Create` spawn with PID/log-landed proof; F08 config ACL repair after `Move-Item` + trailing-blank trims; F12 `config_hash` plan-modifier removed; F16 empty-map `MapValEmpty` hint projection; F17 ASCII-only `authorized_keys` validation; F18 marker-line rejection + parser guard. Twin datasource (`windows_ssh_server.live`) proven in cycle 2 (hash/id/config equality + ds-only read). All fixes re-verified live. #520 enhancement (this PR): gap-4 directives + managed `host_keys`/rotation + Match/`extra_config_lines` + fuller datasource effective read proven live; F23 (critical) mono-RSA rotation false-success → post-restart verification poll (drain+fuse, T1/T2 tiers, loud failure) + purge-then-verify SID ACLs, proven via `regress-F23` (both rotations, exactly-once, strict ACL, wire==state); F29 set→omit null-preserve plan rescue; F35 Match read-back drops-first-block; F36 unbounded `sshd -t` → 30s bounded kill; F37 fingerprint tokens. All re-verified live. Bounded unit-pinned-only shapes: token-removal live leg, lone rsa→ecdsa retype live leg, F36 non-candidate validation sites. Scenario_error fixture defects only (`work/`), 0 open provider findings, 0 residue. |
 | `capability` | Cycles 2612182255 (3 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift; `STOP_WHEN_CLEAN=2` not met consecutively — cycle 2 reset by findings), branch `feat/windows-capability-2612182145`, F05/F06, 2 `regress-*` | Resource + twin datasource (same type name) delivered together. F05 (high) data source fabricated `id=<bogus>, installed=false` for catalog-absent names → hard `Data source not found`; F06 (medium) bogus-name apply misclassified `download_failed`/postcheck → typed `not_found`/`precheck` before Add. Both fixed + re-verified live (`regress-F05`/`regress-F06`). Proven live: installed no-op/idempotence, import + empty plan, in-place source updates, validators, injection inertness, catalog-absent errors, drift surfaces. Real Add/Remove lifecycle NOT live-proven on 203 (CBS `0x80070005` denies even raw elevated `Add-WindowsCapability`; documented env skip, cf. `language_pack` F03). 0 open, 0 residue. |
 | `pagefile` | Cycles 2612200914 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift; `STOP_WHEN_CLEAN=2` never met — each cycle found a new provider bug), branch `feat/windows-pagefile-2612200744`, F01–F03/F09/F10, 5 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton (`restore_on_destroy`; original pending `AutomaticManaged=True`, `?:\pagefile.sys` verified after every scenario, 203 never rebooted — pending-only drift, reboot required until reboot). F01 (high) unsized `?:\pagefile.sys` sentinel parse; F02 (high) perpetual diff / invalid plan on drive-letter spelling+sort; F03 (high) custom→automatic `volumes` reuse ignoring `automatic_managed`; F09 (high) planned-order applied projection (`inconsistent result after apply`); F10 (medium, shared winclient transport) deterministic ctx-deadline handshake-timeout classification. All fixed + re-verified live (reruns incl. prior-cycle guards/rechecks). `regress-F01`/`F02`/`F03`/`F09`/`F10`. 0 open, 0 residue. |
+| `powershell_module` | Cycles 2612240800 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-powershell_module-2612240627`, F01/F02/F05/F06, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. PSResourceGet-only on pwsh 7.4+, AllUsers scope, pinned/prerelease/drift proven live. F01 (high) prerelease→stable same-base install no-op → `-Reinstall` after exact-pin absence; F02 (high) pin-clear (and timeouts-only/allow_prerelease-only while unpinned) inconsistent `installed_version` → ModifyPlan unknown marking; F05 (high) explicit prerelease `-Version` bypassed `allow_prerelease=false` → host gate `version_not_available` + hint before adoption/install; F06 (medium) `could not be installed from repository` unclassified → pinned `version_not_available` taxonomy preserved. All fixed + re-verified live (reruns + cycle-3 rechecks). `regress-F01`/`F02`/`F05`/`F06`. Scenario_errors F03/F04/F07 closed (designer defects). 0 open, 0 residue. |
+| `update_settings` | Cycles 2612240935 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-update_settings-2612240736`, F01–F04, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton Windows Update AU registry policies (tri-state null=Not Configured/delete, false/0=explicit Disabled; no ForceNew; computed `reboot_required`; DS adds COM pending-update count/titles + last scan/install verbatim). F01 (medium) shipped DS example/docs/acc-test used invalid block-form `timeouts {}` → equals-form `timeouts = {}` + docs regen; F02 (high) Set script `New-Item -Force` on existing policy keys wiped unmanaged registry values/subkeys → guarded `Test-Path` creation (extras survive apply+destroy); F03 (medium) concurrent singleton blocks raced write+read-back → inconsistent-result → per-host `SetConfig` mutex (apply exit 0, coherent winner; loser perpetual-diff is documented single-instance misuse); F04 (high) companion-pair validator conflated unknown with absent, breaking var-derived configs at validate/plan → error only on known-null, skip unknown per-companion. All fixed + re-verified live (reruns incl. cycle-1/2 rechecks, DS COM pending 6==6 proven live). `regress-F01`/`F02`/`F03`/`F04`. 1 forbidden kill/permission scenario documented, never executed. 0 open, 0 residue (203 baseline restored after every scenario). |
 
 ### Partial (1) — open findings, no fix
 
