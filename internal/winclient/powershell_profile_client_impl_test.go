@@ -155,11 +155,12 @@ func pspResolveOK(t *testing.T, path, source string) string {
 	return pspOKEnvelope(t, map[string]any{"path": path, "source": source})
 }
 
-// pspStubResolve stubs the resolver to always succeed with path/source and
-// records the last script plus the call count.
-func pspStubResolve(t *testing.T, path, source string, lastScript *string, calls *int) func() {
+// pspStubResolve stubs the resolver to always succeed with the test
+// profile path and the given source, and records the last script plus
+// the call count.
+func pspStubResolve(t *testing.T, source string, lastScript *string, calls *int) func() {
 	t.Helper()
-	stdout := pspResolveOK(t, path, source)
+	stdout := pspResolveOK(t, pspTestPath, source)
 	return stubPowershellProfileRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		*lastScript = script
 		*calls++
@@ -451,7 +452,7 @@ func TestPowershellProfileValidationRejectsBeforeAnyCall(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	in := pspValidInput()
 	in.Edition = "powershell7"
@@ -543,7 +544,7 @@ func TestResolvePath_HappyAndScriptShape(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	got, err := impl.resolvePath(context.Background(), "create", pspTestEdition, pspTestProfileType)
 	if err != nil {
@@ -722,7 +723,7 @@ func TestPowershellProfileCreate_HappyPath(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	in := pspValidInput()
 	in.Overwrite = false // must propagate verbatim on Create
@@ -752,7 +753,7 @@ func TestPowershellProfileCreate_ChecksumMismatch(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	st, err := impl.Create(context.Background(), pspValidInput())
 	if err == nil {
@@ -778,7 +779,7 @@ func TestPowershellProfileCreate_NilFileStateIsUnknown(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	if _, err := impl.Create(context.Background(), pspValidInput()); !IsPowershellProfileError(err, PowershellProfileErrorUnknown) {
 		t.Errorf("err = %v, want unknown", err)
@@ -811,7 +812,7 @@ func TestPowershellProfileCreate_FileErrorMapping(t *testing.T) {
 			impl := pspNewImpl(t, fake)
 			calls := 0
 			var script string
-			defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+			defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 			_, err := impl.Create(context.Background(), pspValidInput())
 			if err == nil {
@@ -837,7 +838,7 @@ func TestPowershellProfileCreate_FileErrorMapping(t *testing.T) {
 		impl := pspNewImpl(t, fake)
 		calls := 0
 		var script string
-		defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+		defer pspStubResolve(t, "same_edition", &script, &calls)()
 		_, err := impl.Create(context.Background(), pspValidInput())
 		if !IsPowershellProfileError(err, PowershellProfileErrorUnknown) || !strings.Contains(err.Error(), "socket exploded") {
 			t.Errorf("err = %v, want unknown carrying the cause text", err)
@@ -849,7 +850,7 @@ func TestPowershellProfileCreate_FileErrorMapping(t *testing.T) {
 		impl := pspNewImpl(t, fake)
 		calls := 0
 		var script string
-		defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+		defer pspStubResolve(t, "same_edition", &script, &calls)()
 		_, err := impl.Create(context.Background(), pspValidInput())
 		if !IsPowershellProfileError(err, PowershellProfileErrorTimeout) {
 			t.Errorf("err = %v, want timeout", err)
@@ -866,7 +867,7 @@ func TestPowershellProfileRead_HappyPath(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "cross_edition_probe", &script, &calls)()
+	defer pspStubResolve(t, "cross_edition_probe", &script, &calls)()
 
 	st, err := impl.Read(context.Background(), PowershellProfileEditionPowershell, PowershellProfileTypeCurrentUserCurrentHost)
 	if err != nil {
@@ -894,7 +895,7 @@ func TestPowershellProfileRead_AbsentIsNilNil(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	st, err := impl.Read(context.Background(), pspTestEdition, pspTestProfileType)
 	if err != nil {
@@ -912,7 +913,7 @@ func TestPowershellProfileRead_FileErrorMapping(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	st, err := impl.Read(context.Background(), pspTestEdition, pspTestProfileType)
 	if st != nil {
@@ -935,7 +936,7 @@ func TestPowershellProfileUpdate_HappyPathForcesOverwrite(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	in := pspValidInput()
 	in.Overwrite = false // create-only guardrail: Update must ignore it
@@ -962,7 +963,7 @@ func TestPowershellProfileUpdate_NoopFastPathSkipsWrite(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	in := pspValidInput()
 	in.Overwrite = false
@@ -986,7 +987,7 @@ func TestPowershellProfileUpdate_ReadNotFoundStillWrites(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	if _, err := impl.Update(context.Background(), pspValidInput()); err != nil {
 		t.Fatalf("Update over absent file: %v", err)
@@ -1004,7 +1005,7 @@ func TestPowershellProfileUpdate_ReadOtherErrorSurfaces(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	_, err := impl.Update(context.Background(), pspValidInput())
 	if !IsPowershellProfileError(err, PowershellProfileErrorPermissionDenied) {
@@ -1024,7 +1025,7 @@ func TestPowershellProfileUpdate_ChecksumMismatchAndNilState(t *testing.T) {
 		impl := pspNewImpl(t, fake)
 		calls := 0
 		var script string
-		defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+		defer pspStubResolve(t, "same_edition", &script, &calls)()
 		_, err := impl.Update(context.Background(), pspValidInput())
 		if !IsPowershellProfileError(err, PowershellProfileErrorChecksumMismatch) {
 			t.Errorf("err = %v, want checksum_mismatch", err)
@@ -1036,7 +1037,7 @@ func TestPowershellProfileUpdate_ChecksumMismatchAndNilState(t *testing.T) {
 		impl := pspNewImpl(t, fake)
 		calls := 0
 		var script string
-		defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+		defer pspStubResolve(t, "same_edition", &script, &calls)()
 		_, err := impl.Update(context.Background(), pspValidInput())
 		if !IsPowershellProfileError(err, PowershellProfileErrorUnknown) {
 			t.Errorf("err = %v, want unknown", err)
@@ -1051,7 +1052,7 @@ func TestPowershellProfileUpdate_ChecksumMismatchAndNilState(t *testing.T) {
 		impl := pspNewImpl(t, fake)
 		calls := 0
 		var script string
-		defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+		defer pspStubResolve(t, "same_edition", &script, &calls)()
 		_, err := impl.Update(context.Background(), pspValidInput())
 		if !IsPowershellProfileError(err, PowershellProfileErrorPathNotFound) {
 			t.Errorf("err = %v, want path_not_found", err)
@@ -1068,7 +1069,7 @@ func TestPowershellProfileDelete_HappyPath(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	in := PowershellProfileInput{Edition: pspTestEdition, ProfileType: pspTestProfileType}
 	if err := impl.Delete(context.Background(), in); err != nil {
@@ -1089,7 +1090,7 @@ func TestPowershellProfileDelete_FileErrorsMap(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 	in := PowershellProfileInput{Edition: pspTestEdition, ProfileType: pspTestProfileType}
 	if err := impl.Delete(context.Background(), in); !IsPowershellProfileError(err, PowershellProfileErrorNotFound) {
 		t.Errorf("err = %v, want mapped not_found", err)
@@ -1125,7 +1126,7 @@ func TestPowershellProfileReadContent_HappyPathAndDefaults(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	// maxBytes<=0 defaults to the import ceiling.
 	got, err := impl.ReadContent(context.Background(), pspTestEdition, pspTestProfileType, 0)
@@ -1158,7 +1159,7 @@ func TestPowershellProfileReadContent_AbsentIsNotFound(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	got, err := impl.ReadContent(context.Background(), pspTestEdition, pspTestProfileType, FileImportMaxBytes)
 	if err == nil {
@@ -1182,7 +1183,7 @@ func TestPowershellProfileReadContent_FileErrorMapping(t *testing.T) {
 	impl := pspNewImpl(t, fake)
 	calls := 0
 	var script string
-	defer pspStubResolve(t, pspTestPath, "same_edition", &script, &calls)()
+	defer pspStubResolve(t, "same_edition", &script, &calls)()
 
 	_, err := impl.ReadContent(context.Background(), pspTestEdition, pspTestProfileType, FileImportMaxBytes)
 	if !IsPowershellProfileError(err, PowershellProfileErrorPermissionDenied) {
@@ -1292,7 +1293,7 @@ func TestPowershellProfileScriptInvariants(t *testing.T) {
 	if sameIdx < 0 || probeIdx < 0 || arithIdx < 0 || failIdx < 0 {
 		t.Fatalf("precedence markers missing (same %d, probe %d, arith %d, fail %d)", sameIdx, probeIdx, arithIdx, failIdx)
 	}
-	if !(sameIdx < probeIdx && probeIdx < arithIdx && arithIdx < failIdx) {
+	if sameIdx >= probeIdx || probeIdx >= arithIdx || arithIdx >= failIdx {
 		t.Errorf("resolution precedence order wrong: same=%d probe=%d arith=%d fail=%d", sameIdx, probeIdx, arithIdx, failIdx)
 	}
 

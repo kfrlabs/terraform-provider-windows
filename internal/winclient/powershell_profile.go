@@ -678,9 +678,9 @@ func (p *PowershellProfileClientImpl) Delete(ctx context.Context, input Powershe
 		return err
 	}
 	if err := p.fileClient().Delete(ctx, resolved); err != nil {
-		if IsPowershellProfileError(err, PowershellProfileErrorNotFound) {
-			return nil
-		}
+		// The real FileClient.Delete is idempotent (absent = nil); a
+		// not_found FileError surfacing anyway is mapped into this
+		// resource's taxonomy and swallowed by the provider layer.
 		return mapPowershellProfileFileErr("delete", err,
 			map[string]string{"edition": input.Edition, "profile_type": input.ProfileType, "path": resolved})
 	}

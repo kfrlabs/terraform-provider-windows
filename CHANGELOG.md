@@ -19,6 +19,16 @@ All notable changes to this project will be documented in this file.
   pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the
   repository in config is the trust decision) and never fall back to
   CurrentUser scope. Import by bare module name.
+- `windows_powershell_profile` resource: declaratively manages a
+  PowerShell profile file (`$PROFILE`) on a remote Windows host — the
+  path is resolved host-side from `edition` (`pwsh`/`powershell`) ×
+  `profile_type` (never configured, never guessed) and content comes
+  from exactly one of `content` / `content_base64` / `content_wo` +
+  `content_wo_version` / `source`, encoded with `encoding` (`utf8bom`
+  default) and written verbatim with SHA-256 drift detection. Primary
+  use: a machine-wide profile that auto-loads modules installed by
+  `windows_powershell_module`. Import by composite
+  `<edition>:<profile_type>` ID.
 
 ### Data Sources
 

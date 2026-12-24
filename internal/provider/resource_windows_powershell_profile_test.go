@@ -149,15 +149,16 @@ func pspUnitOKState() *winclient.PowershellProfileState {
 		Edition:       winclient.PowershellProfileEditionPwsh,
 		ProfileType:   winclient.PowershellProfileTypeAllUsersAllHosts,
 		Path:          `C:\Program Files\PowerShell\7\profile.ps1`,
-		ContentSHA256: pspUnitSHAFor("hello", fileEncodingUTF8BOM),
+		ContentSHA256: pspUnitSHAFor("hello"),
 		SizeBytes:     int64(len("hello")) + 3,
 		LastWriteTime: "2026-12-24T00:00:00Z",
 	}
 }
 
-// pspUnitSHAFor is the expected digest of content encoded with encoding.
-func pspUnitSHAFor(content, encoding string) string {
-	b, err := encodeFileContent(content, encoding)
+// pspUnitSHAFor is the expected digest of content encoded as utf8bom
+// (the default encoding used throughout these tests).
+func pspUnitSHAFor(content string) string {
+	b, err := encodeFileContent(content, fileEncodingUTF8BOM)
 	if err != nil {
 		panic(err)
 	}
@@ -220,7 +221,7 @@ func pspUnitBaseOverrides(t *testing.T) map[string]tftypes.Value {
 		"overwrite":       pspUnitBool(true),
 		"create_parents":  pspUnitBool(true),
 		"path":            pspUnitStr(`C:\Program Files\PowerShell\7\profile.ps1`),
-		"content_sha256":  pspUnitStr(pspUnitSHAFor("hello", fileEncodingUTF8BOM)),
+		"content_sha256":  pspUnitStr(pspUnitSHAFor("hello")),
 		"size_bytes":      pspUnitInt64(8),
 		"last_write_time": pspUnitStr("2026-12-24T00:00:00Z"),
 	}
@@ -243,11 +244,6 @@ func pspUnitState(t *testing.T, overrides map[string]tftypes.Value) tfsdk.State 
 func pspUnitFullState(t *testing.T, overrides map[string]tftypes.Value) tfsdk.State {
 	t.Helper()
 	return tfsdk.State{Schema: pspUnitSchema(t), Raw: pspUnitFullObj(t, overrides)}
-}
-
-func pspUnitPlan(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Plan {
-	t.Helper()
-	return tfsdk.Plan{Schema: pspUnitSchema(t), Raw: pspUnitObj(t, overrides)}
 }
 
 func pspUnitFullPlan(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Plan {
@@ -284,8 +280,9 @@ func pspUnitTimeoutsNull(t *testing.T) tftypes.Value {
 	return tftypes.NewValue(objTyp.AttributeTypes["timeouts"], nil)
 }
 
-// pspUnitTimeouts builds a timeouts {} value carrying one operation duration.
-func pspUnitTimeouts(t *testing.T, op, d string) tftypes.Value {
+// pspUnitTimeouts builds a timeouts {} value carrying a "5s" duration
+// for one operation.
+func pspUnitTimeouts(t *testing.T, op string) tftypes.Value {
 	t.Helper()
 	objTyp := pspUnitObjType(t)
 	toTyp, ok := objTyp.AttributeTypes["timeouts"].(tftypes.Object)
@@ -299,7 +296,7 @@ func pspUnitTimeouts(t *testing.T, op, d string) tftypes.Value {
 	if _, ok := vals[op]; !ok {
 		t.Fatalf("timeouts attributes %v missing %q", vals, op)
 	}
-	vals[op] = tftypes.NewValue(tftypes.String, d)
+	vals[op] = tftypes.NewValue(tftypes.String, "5s")
 	return tftypes.NewValue(toTyp, vals)
 }
 
@@ -982,7 +979,7 @@ func TestPlanPowershellProfileSHA256(t *testing.T) {
 	}
 	var diags diag.Diagnostics
 	sha, ok := planPowershellProfileSHA256(m, &diags)
-	if !ok || sha != pspUnitSHAFor("hello", fileEncodingUTF8BOM) || diags.HasError() {
+	if !ok || sha != pspUnitSHAFor("hello") || diags.HasError() {
 		t.Errorf("content sha = %q,%v diags=%v", sha, ok, diags)
 	}
 
@@ -1165,7 +1162,7 @@ func TestPowershellProfileModifyPlan_ContentDigestAndDrift(t *testing.T) {
 	if d.HasError() {
 		t.Fatalf("create ModifyPlan diags: %v", d)
 	}
-	if got.ContentSHA256.ValueString() != pspUnitSHAFor("hello", fileEncodingUTF8BOM) {
+	if got.ContentSHA256.ValueString() != pspUnitSHAFor("hello") {
 		t.Errorf("planned sha = %q, want desired digest", got.ContentSHA256.ValueString())
 	}
 	if !got.SizeBytes.IsUnknown() {
@@ -1181,7 +1178,7 @@ func TestPowershellProfileModifyPlan_ContentDigestAndDrift(t *testing.T) {
 	if d.HasError() {
 		t.Fatalf("steady ModifyPlan diags: %v", d)
 	}
-	if got.ContentSHA256.ValueString() != pspUnitSHAFor("hello", fileEncodingUTF8BOM) ||
+	if got.ContentSHA256.ValueString() != pspUnitSHAFor("hello") ||
 		got.SizeBytes.IsUnknown() || got.LastWriteTime.IsUnknown() {
 		t.Errorf("steady second plan must be clean: sha=%v size=%v lwt=%v", got.ContentSHA256, got.SizeBytes, got.LastWriteTime)
 	}
@@ -1195,7 +1192,7 @@ func TestPowershellProfileModifyPlan_ContentDigestAndDrift(t *testing.T) {
 	if d.HasError() {
 		t.Fatalf("drift ModifyPlan diags: %v", d)
 	}
-	if got.ContentSHA256.ValueString() != pspUnitSHAFor("changed", fileEncodingUTF8BOM) {
+	if got.ContentSHA256.ValueString() != pspUnitSHAFor("changed") {
 		t.Errorf("drift planned sha = %q", got.ContentSHA256.ValueString())
 	}
 	if !got.SizeBytes.IsUnknown() || !got.LastWriteTime.IsUnknown() {
@@ -1284,7 +1281,7 @@ func TestPowershellProfileModifyPlan_SourceAndBase64(t *testing.T) {
 }
 
 func TestPowershellProfileModifyPlan_WriteOnlyVersionToken(t *testing.T) {
-	sha := pspUnitSHAFor("hello", fileEncodingUTF8BOM)
+	sha := pspUnitSHAFor("hello")
 	state := pspUnitFullObj(t, map[string]tftypes.Value{
 		"content":            pspUnitNullStr(),
 		"content_wo_version": pspUnitStr("1"),
@@ -1404,7 +1401,7 @@ func TestPowershellProfileCreate_HappyContent(t *testing.T) {
 	if m.ID.ValueString() != "pwsh:all_users_all_hosts" || m.Path.ValueString() != `C:\Program Files\PowerShell\7\profile.ps1` {
 		t.Errorf("state identity/path wrong: %+v", m)
 	}
-	if m.ContentSHA256.ValueString() != pspUnitSHAFor("hello", fileEncodingUTF8BOM) || m.SizeBytes.ValueInt64() != 8 {
+	if m.ContentSHA256.ValueString() != pspUnitSHAFor("hello") || m.SizeBytes.ValueInt64() != 8 {
 		t.Errorf("computed not populated: %+v", m)
 	}
 	if m.Content.ValueString() != "hello" || !m.ContentWO.IsNull() {
@@ -1587,7 +1584,7 @@ func TestPowershellProfileCreate_NilClientAndLargeWarningAndDeadline(t *testing.
 		want     time.Duration
 	}{
 		{"default", pspUnitTimeoutsNull(t), powershellProfileDefaultTimeout},
-		{"custom", pspUnitTimeouts(t, "create", "5s"), 5 * time.Second},
+		{"custom", pspUnitTimeouts(t, "create"), 5 * time.Second},
 	} {
 		t.Run("deadline "+tc.name, func(t *testing.T) {
 			fake := &fakePowershellProfileClient{createOut: pspUnitOKState()}
@@ -1721,7 +1718,7 @@ func TestPowershellProfileRead_ErrorsNilClientAndDeadline(t *testing.T) {
 		want     time.Duration
 	}{
 		{"default", pspUnitTimeoutsNull(t), powershellProfileDefaultTimeout},
-		{"custom", pspUnitTimeouts(t, "read", "5s"), 5 * time.Second},
+		{"custom", pspUnitTimeouts(t, "read"), 5 * time.Second},
 	} {
 		t.Run("deadline "+tc.name, func(t *testing.T) {
 			f := &fakePowershellProfileClient{readOut: pspUnitOKState()}
@@ -1762,7 +1759,7 @@ func TestPowershellProfileUpdate_HappyInPlaceForcesOverwrite(t *testing.T) {
 		Edition:       "pwsh",
 		ProfileType:   "all_users_all_hosts",
 		Path:          `C:\Program Files\PowerShell\7\profile.ps1`,
-		ContentSHA256: pspUnitSHAFor("v2", fileEncodingUTF8BOM),
+		ContentSHA256: pspUnitSHAFor("v2"),
 		SizeBytes:     5,
 		LastWriteTime: "2026-12-24T03:00:00Z",
 	}}
@@ -1788,7 +1785,7 @@ func TestPowershellProfileUpdate_HappyInPlaceForcesOverwrite(t *testing.T) {
 		t.Errorf("update payload mismatch: %q", fake.lastUpdateInput.ContentBase64)
 	}
 	m := pspUnitModel(t, resp.State)
-	if m.Content.ValueString() != "v2" || m.ContentSHA256.ValueString() != pspUnitSHAFor("v2", fileEncodingUTF8BOM) {
+	if m.Content.ValueString() != "v2" || m.ContentSHA256.ValueString() != pspUnitSHAFor("v2") {
 		t.Errorf("state after update wrong: %+v", m)
 	}
 	if m.ID.ValueString() != "pwsh:all_users_all_hosts" {
@@ -1800,7 +1797,7 @@ func TestPowershellProfileUpdate_HappyInPlaceForcesOverwrite(t *testing.T) {
 }
 
 func TestPowershellProfileUpdate_NoopRefreshSkipsWrite(t *testing.T) {
-	sha := pspUnitSHAFor("hello", fileEncodingUTF8BOM)
+	sha := pspUnitSHAFor("hello")
 	fake := &fakePowershellProfileClient{readOut: &winclient.PowershellProfileState{
 		Edition:       "pwsh",
 		ProfileType:   "all_users_all_hosts",
@@ -1829,7 +1826,7 @@ func TestPowershellProfileUpdate_NoopRefreshSkipsWrite(t *testing.T) {
 }
 
 func TestPowershellProfileUpdate_NoopReadFailures(t *testing.T) {
-	sha := pspUnitSHAFor("hello", fileEncodingUTF8BOM)
+	sha := pspUnitSHAFor("hello")
 	overrides := map[string]tftypes.Value{"content_sha256": pspUnitStr(sha)}
 
 	// Read returns (nil,nil): the owned file vanished → explicit error.
@@ -1926,7 +1923,7 @@ func TestPowershellProfileUpdate_WriteOnlyAndErrors(t *testing.T) {
 		r := &windowsPowershellProfileResource{client: fake}
 		overrides := map[string]tftypes.Value{
 			"content_sha256": pspUnitUnknownStr(),
-			"timeouts":       pspUnitTimeouts(t, "update", "5s"),
+			"timeouts":       pspUnitTimeouts(t, "update"),
 		}
 		req, resp := pspUnitUpdateReq(t, overrides, nil, overrides)
 		r.Update(context.Background(), req, resp)
@@ -1969,7 +1966,7 @@ func TestPowershellProfileDelete_IdentityFallsBackToIDAndDeadline(t *testing.T) 
 	r := &windowsPowershellProfileResource{client: fake}
 	prior := pspUnitState(t, map[string]tftypes.Value{
 		"id":       pspUnitStr("powershell:current_user_all_hosts"),
-		"timeouts": pspUnitTimeouts(t, "delete", "5s"),
+		"timeouts": pspUnitTimeouts(t, "delete"),
 		// edition / profile_type intentionally null.
 	})
 	resp := &resource.DeleteResponse{}
