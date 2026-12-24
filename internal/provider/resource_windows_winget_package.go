@@ -298,7 +298,12 @@ func (r *windowsWingetPackageResource) Configure(_ context.Context, req resource
 }
 
 // ModifyPlan surfaces a pending upgrade as a planned update by marking
-// plan.InstalledVersion unknown (the only attribute it ever marks).
+// plan.InstalledVersion, plan.AvailableVersion and plan.IsUpdateAvailable
+// unknown. The availability pair must be marked alongside installed_version:
+// both are Computed with UseStateForUnknown, and Update recomputes them
+// from the post-upgrade state (reaching the catalog latest flips them to
+// ""/false), so leaving them known would contradict the applied result
+// ("Provider produced inconsistent result after apply", F01).
 //
 // Branch 1 (pinned, plan.Version set) is the pre-enhancement behaviour:
 // without it, a silently unconverged upgrade (winget reporting a benign
@@ -307,11 +312,11 @@ func (r *windowsWingetPackageResource) Configure(_ context.Context, req resource
 // 2026-11-17). Marking installed_version unknown forces Update, whose
 // post-condition fails loudly if the upgrade still does not converge.
 //
-// Branch 2 (track_latest=true, version null) marks installed_version unknown
-// iff prior state proves a strictly newer catalog version is available
-// (recomputed from the state strings via WingetVersionIsNewer, never trusted
-// from state.IsUpdateAvailable). Any missing/empty/unknown guard value
-// leaves the plan untouched — no blind update on every plan.
+// Branch 2 (track_latest=true, version null) marks all three attributes
+// unknown iff prior state proves a strictly newer catalog version is
+// available (recomputed from the state strings via WingetVersionIsNewer,
+// never trusted from state.IsUpdateAvailable). Any missing/empty/unknown
+// guard value leaves the plan untouched — no blind update on every plan.
 //
 // Branch 3 (fallthrough, including the true->false transition) marks
 // nothing: false+null stays drift-blind to newer upstream versions exactly
@@ -336,6 +341,8 @@ func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resou
 			return // pin satisfied
 		}
 		plan.InstalledVersion = types.StringUnknown()
+		plan.AvailableVersion = types.StringUnknown()
+		plan.IsUpdateAvailable = types.BoolUnknown()
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
@@ -352,6 +359,8 @@ func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resou
 			return // equal-normalised, older, or not clearly newer: no downgrade, no churn
 		}
 		plan.InstalledVersion = types.StringUnknown()
+		plan.AvailableVersion = types.StringUnknown()
+		plan.IsUpdateAvailable = types.BoolUnknown()
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}

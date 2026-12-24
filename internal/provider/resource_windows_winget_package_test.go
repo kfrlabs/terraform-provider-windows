@@ -1033,7 +1033,10 @@ func TestWingetPackageResource_ImportState_UnsupportedSource(t *testing.T) {
 // satisfied, and every later plan said No changes against a lying state.
 // ModifyPlan marks installed_version unknown when the pin is set and the
 // observed install differs, so Update runs and its post-condition fails
-// loudly instead.
+// loudly instead. F01 (acc run 2612241015): the availability pair that
+// Update recomputes (available_version, is_update_available) must be
+// marked unknown alongside installed_version in the triggering case,
+// otherwise Terraform rejects the applied result as inconsistent.
 func TestWingetModifyPlan_PinMismatchForcesUpdate(t *testing.T) {
 	r := &windowsWingetPackageResource{}
 	schemaResp := &resource.SchemaResponse{}
@@ -1064,7 +1067,7 @@ func TestWingetModifyPlan_PinMismatchForcesUpdate(t *testing.T) {
 		}
 		return tftypes.NewValue(wpSchemaObjectType(), v)
 	}
-	run := func(planPin, planInstalled string, planTrack, planAvail, planIsUpdate tftypes.Value, statePin, stateInstalled string, stateTrack, stateAvail, stateISUpdate tftypes.Value) (types.String, bool) {
+	run := func(planPin, planInstalled string, planTrack, planAvail, planIsUpdate tftypes.Value, statePin, stateInstalled string, stateTrack, stateAvail, stateISUpdate tftypes.Value) windowsWingetPackageModel {
 		planRaw := mkRaw(planPin, planInstalled, planTrack, planAvail, planIsUpdate)
 		stateRaw := mkRaw(statePin, stateInstalled, stateTrack, stateAvail, stateISUpdate)
 		plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
@@ -1080,26 +1083,33 @@ func TestWingetModifyPlan_PinMismatchForcesUpdate(t *testing.T) {
 		if d := resp.Plan.Get(ctx, &m); d.HasError() {
 			t.Fatalf("plan Get: %v", d)
 		}
-		return m.InstalledVersion, m.InstalledVersion.IsUnknown()
+		return m
+	}
+	assertAllUnknown := func(name string, m windowsWingetPackageModel) {
+		if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() {
+			t.Errorf("%s: installed_version, available_version and is_update_available must all be unknown, got installed=%v available=%v is_update=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+		}
+	}
+	assertNoneUnknown := func(name string, m windowsWingetPackageModel, wantInstalled, wantAvail string, wantIsUpdate bool) {
+		if m.InstalledVersion.IsUnknown() || m.AvailableVersion.IsUnknown() || m.IsUpdateAvailable.IsUnknown() {
+			t.Errorf("%s: no computed attribute must be marked unknown, got installed=%v available=%v is_update=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+			return
+		}
+		if m.InstalledVersion.ValueString() != wantInstalled || m.AvailableVersion.ValueString() != wantAvail || m.IsUpdateAvailable.ValueBool() != wantIsUpdate {
+			t.Errorf("%s: planned values must be preserved (installed=%q available=%q is_update=%v), got installed=%v available=%v is_update=%v", name, wantInstalled, wantAvail, wantIsUpdate, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+		}
 	}
 
-	// Pin 7.7.0 vs installed 7.4.6.0: force unknown -> planned update.
-	if got, unknown := run("7.7.0", "7.4.6.0", boolV(false), nul, boolV(false), "7.7.0", "7.4.6.0", boolV(false), nul, boolV(false)); !unknown {
-		t.Errorf("pin/installed mismatch must mark installed_version unknown, got %v", got)
-	}
+	// Pin 7.7.0 vs installed 7.4.6.0: force unknown -> planned update (F01:
+	// all three recomputed attributes, not just installed_version).
+	assertAllUnknown("pin mismatch", run("7.7.0", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true), "7.7.0", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true)))
 	// Pin satisfied: untouched.
-	if got, unknown := run("7.7.0", "7.7.0", boolV(false), nul, boolV(false), "7.7.0", "7.7.0", boolV(false), nul, boolV(false)); unknown || got.ValueString() != "7.7.0" {
-		t.Errorf("satisfied pin must stay known, got %v unknown=%v", got, unknown)
-	}
+	assertNoneUnknown("satisfied pin", run("7.7.0", "7.7.0", boolV(false), str("7.7.0"), boolV(false), "7.7.0", "7.7.0", boolV(false), str("7.7.0"), boolV(false)), "7.7.0", "7.7.0", false)
 	// Numerically equal pin ("7.7" vs "7.7.0"): untouched.
-	if got, unknown := run("7.7", "7.7.0", boolV(false), nul, boolV(false), "7.7", "7.7.0", boolV(false), nul, boolV(false)); unknown || got.ValueString() != "7.7.0" {
-		t.Errorf("numerically equal pin must stay known, got %v unknown=%v", got, unknown)
-	}
+	assertNoneUnknown("numerically equal pin", run("7.7", "7.7.0", boolV(false), str("7.7.0"), boolV(false), "7.7", "7.7.0", boolV(false), str("7.7.0"), boolV(false)), "7.7.0", "7.7.0", false)
 	// Unpinned with explicit track_latest=false: drift-blind by design (ADR-WP-5),
 	// untouched even though state knows a newer available version.
-	if got, unknown := run("", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true), "", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true)); unknown || got.ValueString() != "7.4.6.0" {
-		t.Errorf("unpinned track_latest=false config must stay drift-blind, got %v unknown=%v", got, unknown)
-	}
+	assertNoneUnknown("unpinned track_latest=false", run("", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true), "", "7.4.6.0", boolV(false), str("7.7.0"), boolV(true)), "7.4.6.0", "7.7.0", true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,7 +1138,7 @@ func TestWingetModifyPlan_TrackLatest(t *testing.T) {
 			"available_version": avail, "track_latest": track, "is_update_available": isUpdate,
 		})
 	}
-	run := func(planRaw, stateRaw tftypes.Value) (types.String, bool) {
+	run := func(planRaw, stateRaw tftypes.Value) windowsWingetPackageModel {
 		plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
 		resp := &resource.ModifyPlanResponse{Plan: plan}
 		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
@@ -1142,7 +1152,7 @@ func TestWingetModifyPlan_TrackLatest(t *testing.T) {
 		if d := resp.Plan.Get(ctx, &m); d.HasError() {
 			t.Fatalf("plan Get: %v", d)
 		}
-		return m.InstalledVersion, m.InstalledVersion.IsUnknown()
+		return m
 	}
 
 	cases := []struct {
@@ -1232,12 +1242,37 @@ func TestWingetModifyPlan_TrackLatest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			planRaw := mk(nullStr, tc.planInst, tc.planAvail, tc.planTrack, tc.planIsUpdate)
 			stateRaw := mk(nullStr, tc.stateInst, tc.stateAvail, tc.stateTrack, tc.stateIsUpd)
-			got, unknown := run(planRaw, stateRaw)
-			if unknown != tc.wantUnknown {
-				t.Errorf("installed unknown=%v, want %v (got %v)", unknown, tc.wantUnknown, got)
+			m := run(planRaw, stateRaw)
+			if tc.wantUnknown {
+				// F01: the triggering branch must mark all three
+				// recomputed attributes unknown, not only installed.
+				if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() {
+					t.Errorf("installed_version, available_version and is_update_available must all be unknown, got installed=%v available=%v is_update=%v", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+				}
+				return
 			}
-			if !tc.wantUnknown && tc.wantValue != "" && got.ValueString() != tc.wantValue {
-				t.Errorf("installed_version = %q, want %q", got.ValueString(), tc.wantValue)
+			// No-change cases: ModifyPlan must mark nothing. Installed
+			// stays known with its planned value (existing assertion);
+			// the availability pair must mirror the planned input
+			// exactly — unknown/null status unchanged, known values
+			// preserved — rather than being newly marked unknown.
+			if m.InstalledVersion.IsUnknown() {
+				t.Errorf("installed unknown=%v, want %v (got %v)", m.InstalledVersion.IsUnknown(), tc.wantUnknown, m.InstalledVersion)
+			}
+			if tc.wantValue != "" && m.InstalledVersion.ValueString() != tc.wantValue {
+				t.Errorf("installed_version = %q, want %q", m.InstalledVersion.ValueString(), tc.wantValue)
+			}
+			if m.AvailableVersion.IsUnknown() != !tc.planAvail.IsKnown() || m.AvailableVersion.IsNull() != tc.planAvail.IsNull() {
+				t.Errorf("available_version unknown/null status changed: got unknown=%v null=%v, planned unknown=%v null=%v", m.AvailableVersion.IsUnknown(), m.AvailableVersion.IsNull(), !tc.planAvail.IsKnown(), tc.planAvail.IsNull())
+			}
+			if m.IsUpdateAvailable.IsUnknown() != !tc.planIsUpdate.IsKnown() || m.IsUpdateAvailable.IsNull() != tc.planIsUpdate.IsNull() {
+				t.Errorf("is_update_available unknown/null status changed: got unknown=%v null=%v, planned unknown=%v null=%v", m.IsUpdateAvailable.IsUnknown(), m.IsUpdateAvailable.IsNull(), !tc.planIsUpdate.IsKnown(), tc.planIsUpdate.IsNull())
+			}
+			if tc.planAvail.IsKnown() && !tc.planAvail.IsNull() && !tftypes.NewValue(tftypes.String, m.AvailableVersion.ValueString()).Equal(tc.planAvail) {
+				t.Errorf("available_version = %q, want planned value preserved", m.AvailableVersion.ValueString())
+			}
+			if tc.planIsUpdate.IsKnown() && !tc.planIsUpdate.IsNull() && !m.IsUpdateAvailable.IsUnknown() && !tftypes.NewValue(tftypes.Bool, m.IsUpdateAvailable.ValueBool()).Equal(tc.planIsUpdate) {
+				t.Errorf("is_update_available = %v, want planned value preserved", m.IsUpdateAvailable.ValueBool())
 			}
 		})
 	}
