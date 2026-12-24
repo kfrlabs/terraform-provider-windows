@@ -71,6 +71,9 @@ func TestWingetPackageResource_Schema_AllAttributes(t *testing.T) {
 	if len(s.Attributes) != 11 {
 		t.Errorf("expected 11 attributes, got %d", len(s.Attributes))
 	}
+	if ca, ok := s.Attributes["track_latest"].(interface{ IsComputed() bool }); !ok || !ca.IsComputed() {
+		t.Error("track_latest attribute should be Computed")
+	}
 }
 
 func TestWingetPackageResource_Schema_ResourceLevelCall(t *testing.T) {
