@@ -22,6 +22,8 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -163,11 +165,20 @@ func (d *windowsPowershellProfileDataSource) Configure(_ context.Context, req da
 // Read fetches the observed profile metadata from the remote Windows
 // host via the twin resource's PowershellProfileClient.Read.
 //
-// STUB: not implemented yet (Phase 2 skeleton). The implementation will
-// resolve the path host-side from (edition, profile_type) via the twin
-// client, synthesise id = "<edition>:<profile_type>", and surface an
-// absent profile file as a "Data source not found" error diagnostic
-// (data sources never silently clear state), never transferring content.
+// The lookup keys are the required `edition` and `profile_type`
+// (spec.operations.lookup.keys): the twin client resolves the path
+// host-side from that pair and observes metadata only (path,
+// content_sha256, size_bytes, last_write_time) via the delegated
+// FileClient.Read — profile content is never transferred or returned
+// (windows_file data source precedent). A typed not_found error and a
+// (nil, nil) result both surface as a "Data source not found" error
+// diagnostic (data sources never silently clear state); other typed
+// errors (permission_denied, edition_not_available,
+// path_resolution_failed, ...) propagate via addPowershellProfileDiag,
+// mirroring the twin resource Read path.
+//
+// id synthesis (spec.operations.read.notes): id =
+// "<edition>:<profile_type>", identical to the twin resource ID.
 func (d *windowsPowershellProfileDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsPowershellProfileDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -183,10 +194,79 @@ func (d *windowsPowershellProfileDataSource) Read(ctx context.Context, req datas
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
-	tflog.Debug(ctx, "windows_powershell_profile data source Read", map[string]interface{}{
-		"edition":      config.Edition.ValueString(),
-		"profile_type": config.ProfileType.ValueString(),
+	if d.client == nil {
+		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		return
+	}
+
+	edition := powershellProfileStringValue(config.Edition)
+	profileType := powershellProfileStringValue(config.ProfileType)
+	compositeID := powershellProfileCompositeID(edition, profileType)
+
+	tflog.Debug(ctx, "windows_powershell_profile data source Read start", map[string]interface{}{
+		"edition":      edition,
+		"profile_type": profileType,
 	})
 
-	resp.Diagnostics.AddError("not implemented", "windows_powershell_profile data source Read is not implemented yet")
+	observed, err := d.client.Read(ctx, edition, profileType)
+	if err != nil {
+		if winclient.IsPowershellProfileError(err, winclient.PowershellProfileErrorNotFound) || errors.Is(err, winclient.ErrPowershellProfileNotFound) {
+			resp.Diagnostics.AddError(
+				fmt.Sprintf("Data source not found: windows_powershell_profile %q", compositeID),
+				fmt.Sprintf(
+					"No PowerShell profile file was found on the target host for edition %q and profile_type %q (not_found). "+
+						"Verify the profile exists at the path resolved host-side for that edition and profile_type on the target; "+
+						"current_user_* types resolve against the SSH session account's profile, not an interactive operator's. "+
+						"Original error: %v",
+					edition, profileType, err,
+				),
+			)
+			return
+		}
+		addPowershellProfileDiag(&resp.Diagnostics, "Read", err)
+		return
+	}
+	if observed == nil {
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_powershell_profile %q", compositeID),
+			fmt.Sprintf(
+				"No PowerShell profile file was found on the target host for edition %q and profile_type %q (not_found). "+
+					"Verify the profile exists at the path resolved host-side for that edition and profile_type on the target; "+
+					"current_user_* types resolve against the SSH session account's profile, not an interactive operator's.",
+				edition, profileType,
+			),
+		)
+		return
+	}
+
+	// Echo the lookup keys from config, falling back to the observed
+	// values (mirroring applyPowershellProfileState on the resource).
+	observedEdition := edition
+	if observedEdition == "" {
+		observedEdition = observed.Edition
+	}
+	observedProfileType := profileType
+	if observedProfileType == "" {
+		observedProfileType = observed.ProfileType
+	}
+
+	state := windowsPowershellProfileDataSourceModel{
+		ID:            types.StringValue(powershellProfileCompositeID(observedEdition, observedProfileType)),
+		Edition:       types.StringValue(observedEdition),
+		ProfileType:   types.StringValue(observedProfileType),
+		Path:          types.StringValue(observed.Path),
+		ContentSHA256: types.StringValue(observed.ContentSHA256),
+		SizeBytes:     types.Int64Value(observed.SizeBytes),
+		LastWriteTime: types.StringValue(observed.LastWriteTime),
+		Timeouts:      config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_powershell_profile data source Read end", map[string]interface{}{
+		"id":             state.ID.ValueString(),
+		"path":           state.Path.ValueString(),
+		"content_sha256": state.ContentSHA256.ValueString(),
+		"size_bytes":     state.SizeBytes.ValueInt64(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
