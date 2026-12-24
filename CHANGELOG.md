@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- `windows_powershell_module` resource: declaratively ensures a PowerShell
+  module is present machine-wide (AllUsers scope) via PSResourceGet
+  (`Install-PSResource` / `Get-InstalledPSResource` /
+  `Uninstall-PSResource`) over SSH + PowerShell, optionally at a pinned
+  exact version (in-place updates; `allow_prerelease` gates prerelease
+  installs). Requires PowerShell 7.4+ (`pwsh`) with
+  `Microsoft.PowerShell.PSResourceGet` on the target host and a repository
+  (default `PSGallery`) already registered host-side — installs always
+  pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the
+  repository in config is the trust decision) and never fall back to
+  CurrentUser scope. Import by bare module name.
+
 ## [0.6.0] - 2026-12-23
 
 ### Resources
