@@ -18,6 +18,22 @@ All notable changes to this project will be documented in this file.
   managed value. Import by the fixed ID `windows_update_settings`;
   `timeouts` default to 10m.
 
+### Data Sources
+
+#### Added
+
+- `windows_update_settings` data source: reads the current client-side
+  Windows Update settings without managing them — the same tri-state
+  `WindowsUpdate.admx` policy configuration as the twin resource
+  (absent value = null/Not Configured, explicit false/0 = Disabled),
+  plus `reboot_required` and the COM pending-update status
+  (`pending_update_count` always equals `len(pending_update_titles)`,
+  with last scan/install times). Singleton with no lookup keys; the
+  Terraform ID is the fixed marker `windows_update_settings`. The COM
+  pending search is fail-closed (a stopped `wuauserv` or failed search
+  is a read error, never a fabricated zero) and is bounded by
+  `timeouts.read`, defaulting to 10m.
+
 ## [0.6.0] - 2026-12-23
 
 ### Resources
