@@ -6,9 +6,10 @@
 // (absent -> null, explicit false/0 -> known false/0), an absent
 // configuration is a successful all-null read (not_found never applies),
 // and the COM pending-update enumeration is fail-closed: a COM/service/
-// scan error (or a nil result) is an error diagnostic and
-// pending_update_count is never fabricated as 0. History timestamps are
-// best-effort in deliberate contrast: empty -> null without failing.
+// scan error (or a nil result, or a count/titles mismatch) is an error
+// diagnostic and pending_update_count is never fabricated as 0. History
+// timestamps are best-effort in deliberate contrast: empty -> null
+// without failing.
 //
 // The twin resource's fakeUpdateSettingsClient (resource test file, same
 // package) is reused — the data source shares the resource client/Read
@@ -19,6 +20,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -397,6 +399,261 @@ func TestUpdateSettingsDataSourceRead_HappyPathTriState(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------------
+// Read — all 47 configurable attributes with distinct sentinels + parity
+// with the twin resource projection
+// -----------------------------------------------------------------------------
+
+// usDSAllSentinelState returns an observed state in which every one of the
+// 47 configurable attributes is present (non-nil) with a distinct sentinel
+// value: bools alternate true/false in field order (so a swapped mapping
+// between neighbouring bool fields is observable), every int is unique,
+// every string differs, and the four scan sources alternate
+// wsus/windows_update. Values stay inside the documented managed ranges
+// where the spec defines them. RebootRequired (the computed status probe)
+// is true.
+func usDSAllSentinelState() *winclient.UpdateSettingsState {
+	return &winclient.UpdateSettingsState{
+		UseWSUSServer:                  usBoolP(true),
+		WSUSServerURL:                  usStrP("http://wsus-ds-sentinel-02.example:8530"),
+		WSUSStatusServerURL:            usStrP("https://wsus-ds-sentinel-03.example:8530/status"),
+		AlternateDownloadServerURL:     usStrP("http://alt-ds-sentinel-04.example:8530/download"),
+		TargetGroupEnabled:             usBoolP(false),
+		TargetGroup:                    usStrP("DS-Sentinel-Group-06;WSUS-06"),
+		AllowSignedUpdatesFromIntranet: usBoolP(true),
+		DoNotConnectToWindowsUpdateInternetLocations: usBoolP(false),
+		UseUpdateClassPolicySource:                   usBoolP(true),
+		ScanSourceForFeatureUpdates:                  usScanP(winclient.UpdateSettingsScanSourceWSUS),
+		ScanSourceForQualityUpdates:                  usScanP(winclient.UpdateSettingsScanSourceWindowsUpdate),
+		ScanSourceForDriverUpdates:                   usScanP(winclient.UpdateSettingsScanSourceWSUS),
+		ScanSourceForOtherUpdates:                    usScanP(winclient.UpdateSettingsScanSourceWindowsUpdate),
+		NoAutoUpdate:                                 usBoolP(false),
+		AUOptions:                                    usIntP(7),
+		ScheduledInstallDay:                          usIntP(6),
+		ScheduledInstallTime:                         usIntP(19),
+		ScheduledInstallEveryWeek:                    usBoolP(true),
+		DetectionFrequencyEnabled:                    usBoolP(false),
+		DetectionFrequencyHours:                      usIntP(11),
+		RescheduleWaitTimeEnabled:                    usBoolP(true),
+		RescheduleWaitTimeMinutes:                    usIntP(47),
+		AutoInstallMinorUpdates:                      usBoolP(false),
+		NoAutoRebootWithLoggedOnUsers:                usBoolP(true),
+		AlwaysAutoRebootAtScheduledTime:              usBoolP(false),
+		AlwaysAutoRebootAtScheduledTimeMinutes:       usIntP(123),
+		RebootRelaunchTimeoutEnabled:                 usBoolP(true),
+		RebootRelaunchTimeoutMinutes:                 usIntP(987),
+		RebootWarningTimeoutEnabled:                  usBoolP(false),
+		RebootWarningTimeoutMinutes:                  usIntP(23),
+		SetActiveHours:                               usBoolP(true),
+		ActiveHoursStart:                             usIntP(5),
+		ActiveHoursEnd:                               usIntP(21),
+		SetActiveHoursMaxRange:                       usBoolP(false),
+		ActiveHoursMaxRange:                          usIntP(16),
+		DeferQualityUpdatesEnabled:                   usBoolP(true),
+		DeferQualityUpdatesPeriodInDays:              usIntP(27),
+		PauseQualityUpdatesStartTime:                 usStrP("2026-11-27"),
+		ExcludeDriversFromQualityUpdates:             usBoolP(false),
+		AllowOptionalContent:                         usIntP(3),
+		AllowMUUpdateService:                         usBoolP(true),
+		DisableDualScan:                              usBoolP(false),
+		SetComplianceDeadlineForQualityUpdates:       usBoolP(true),
+		DeadlineForQualityUpdatesDays:                usIntP(29),
+		DeadlineGracePeriodDays:                      usIntP(2),
+		DeadlineNoAutoRebootForQualityUpdates:        usBoolP(false),
+		DisableWindowsUpdateAccess:                   usBoolP(true),
+		RebootRequired:                               true,
+		OSBuild:                                      20348,
+	}
+}
+
+// TestUpdateSettingsDataSourceRead_All47SentinelsAndResourceParity drives a
+// full Read with the all-present sentinel fixture and asserts (a) every one
+// of the 47 configurable attributes maps to its exact distinct sentinel on
+// the data source model, and (b) each shared field is identical to the twin
+// resource projection (updateSettingsModelFromState) of the same state —
+// the data source and resource must never drift apart. Timeouts are the
+// one field not compared: the models use different timeouts value types.
+func TestUpdateSettingsDataSourceRead_All47SentinelsAndResourceParity(t *testing.T) {
+	state := usDSAllSentinelState()
+
+	// Fixture completeness guard: UpdateSettingsState carries exactly the
+	// 47 configurable pointer fields (plus the two non-pointer fields
+	// RebootRequired/OSBuild), and the sentinel fixture sets every one.
+	{
+		v := reflect.ValueOf(state).Elem()
+		pointers := 0
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).Type.Kind() != reflect.Pointer {
+				continue
+			}
+			pointers++
+			if v.Field(i).IsNil() {
+				t.Errorf("sentinel fixture leaves %s nil; all 47 configurable attributes must carry a distinct sentinel", v.Type().Field(i).Name)
+			}
+		}
+		if pointers != 47 {
+			t.Fatalf("UpdateSettingsState has %d pointer fields, want 47 configurable attributes", pointers)
+		}
+		if len(usConfigurableAttrs) != 47 {
+			t.Fatalf("fixture attribute list has %d attrs, want 47", len(usConfigurableAttrs))
+		}
+	}
+
+	fake := &fakeUpdateSettingsClient{
+		getOut: state,
+		pendingOut: &winclient.UpdateSettingsPendingUpdates{
+			Count:                2,
+			Titles:               []string{"Sentinel Pending KB0000001", "Sentinel Pending KB0000002"},
+			LastScanTime:         "2026-12-24T03:15:00Z",
+			LastInstallationTime: "2026-12-20T22:41:00Z",
+		},
+	}
+	resp := usDSRunRead(t, fake, nil)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %s", usDiagText(resp.Diagnostics))
+	}
+	if fake.getCalls != 1 || fake.pendingCalls != 1 || fake.setCalls != 0 {
+		t.Errorf("calls get/pending/set = %d/%d/%d, want 1/1/0", fake.getCalls, fake.pendingCalls, fake.setCalls)
+	}
+
+	m := usDSModelFromState(t, resp.State)
+	if m.ID.ValueString() != updateSettingsID {
+		t.Errorf("ID = %q, want fixed singleton marker %q", m.ID.ValueString(), updateSettingsID)
+	}
+
+	// (a) Exact distinct sentinels for all 47 configurable attributes.
+	wantBool := func(name string, got types.Bool, want bool) {
+		if got.IsNull() || got.IsUnknown() || got.ValueBool() != want {
+			t.Errorf("%s = %v, want known %v (sentinel)", name, got, want)
+		}
+	}
+	wantStr := func(name string, got types.String, want string) {
+		if got.IsNull() || got.IsUnknown() || got.ValueString() != want {
+			t.Errorf("%s = %v, want known %q (sentinel)", name, got, want)
+		}
+	}
+	wantInt := func(name string, got types.Int64, want int64) {
+		if got.IsNull() || got.IsUnknown() || got.ValueInt64() != want {
+			t.Errorf("%s = %v, want known %d (sentinel)", name, got, want)
+		}
+	}
+	wantBool("use_wsus_server", m.UseWSUSServer, true)
+	wantStr("wsus_server_url", m.WSUSServerURL, "http://wsus-ds-sentinel-02.example:8530")
+	wantStr("wsus_status_server_url", m.WSUSStatusServerURL, "https://wsus-ds-sentinel-03.example:8530/status")
+	wantStr("alternate_download_server_url", m.AlternateDownloadServerURL, "http://alt-ds-sentinel-04.example:8530/download")
+	wantBool("target_group_enabled", m.TargetGroupEnabled, false)
+	wantStr("target_group", m.TargetGroup, "DS-Sentinel-Group-06;WSUS-06")
+	wantBool("allow_signed_updates_from_intranet", m.AllowSignedUpdatesFromIntranet, true)
+	wantBool("do_not_connect_to_windows_update_internet_locations", m.DoNotConnectToWindowsUpdateInternetLocations, false)
+	wantBool("use_update_class_policy_source", m.UseUpdateClassPolicySource, true)
+	wantStr("scan_source_for_feature_updates", m.ScanSourceForFeatureUpdates, "wsus")
+	wantStr("scan_source_for_quality_updates", m.ScanSourceForQualityUpdates, "windows_update")
+	wantStr("scan_source_for_driver_updates", m.ScanSourceForDriverUpdates, "wsus")
+	wantStr("scan_source_for_other_updates", m.ScanSourceForOtherUpdates, "windows_update")
+	wantBool("no_auto_update", m.NoAutoUpdate, false)
+	wantInt("au_options", m.AUOptions, 7)
+	wantInt("scheduled_install_day", m.ScheduledInstallDay, 6)
+	wantInt("scheduled_install_time", m.ScheduledInstallTime, 19)
+	wantBool("scheduled_install_every_week", m.ScheduledInstallEveryWeek, true)
+	wantBool("detection_frequency_enabled", m.DetectionFrequencyEnabled, false)
+	wantInt("detection_frequency_hours", m.DetectionFrequencyHours, 11)
+	wantBool("reschedule_wait_time_enabled", m.RescheduleWaitTimeEnabled, true)
+	wantInt("reschedule_wait_time_minutes", m.RescheduleWaitTimeMinutes, 47)
+	wantBool("auto_install_minor_updates", m.AutoInstallMinorUpdates, false)
+	wantBool("no_auto_reboot_with_logged_on_users", m.NoAutoRebootWithLoggedOnUsers, true)
+	wantBool("always_auto_reboot_at_scheduled_time", m.AlwaysAutoRebootAtScheduledTime, false)
+	wantInt("always_auto_reboot_at_scheduled_time_minutes", m.AlwaysAutoRebootAtScheduledTimeMinutes, 123)
+	wantBool("reboot_relaunch_timeout_enabled", m.RebootRelaunchTimeoutEnabled, true)
+	wantInt("reboot_relaunch_timeout_minutes", m.RebootRelaunchTimeoutMinutes, 987)
+	wantBool("reboot_warning_timeout_enabled", m.RebootWarningTimeoutEnabled, false)
+	wantInt("reboot_warning_timeout_minutes", m.RebootWarningTimeoutMinutes, 23)
+	wantBool("set_active_hours", m.SetActiveHours, true)
+	wantInt("active_hours_start", m.ActiveHoursStart, 5)
+	wantInt("active_hours_end", m.ActiveHoursEnd, 21)
+	wantBool("set_active_hours_max_range", m.SetActiveHoursMaxRange, false)
+	wantInt("active_hours_max_range", m.ActiveHoursMaxRange, 16)
+	wantBool("defer_quality_updates_enabled", m.DeferQualityUpdatesEnabled, true)
+	wantInt("defer_quality_updates_period_in_days", m.DeferQualityUpdatesPeriodInDays, 27)
+	wantStr("pause_quality_updates_start_time", m.PauseQualityUpdatesStartTime, "2026-11-27")
+	wantBool("exclude_drivers_from_quality_updates", m.ExcludeDriversFromQualityUpdates, false)
+	wantInt("allow_optional_content", m.AllowOptionalContent, 3)
+	wantBool("allow_mu_update_service", m.AllowMUUpdateService, true)
+	wantBool("disable_dual_scan", m.DisableDualScan, false)
+	wantBool("set_compliance_deadline_for_quality_updates", m.SetComplianceDeadlineForQualityUpdates, true)
+	wantInt("deadline_for_quality_updates_days", m.DeadlineForQualityUpdatesDays, 29)
+	wantInt("deadline_grace_period_days", m.DeadlineGracePeriodDays, 2)
+	wantBool("deadline_no_auto_reboot_for_quality_updates", m.DeadlineNoAutoRebootForQualityUpdates, false)
+	wantBool("disable_windows_update_access", m.DisableWindowsUpdateAccess, true)
+	wantBool("reboot_required", m.RebootRequired, true)
+
+	// (b) Parity with the twin resource projection of the same state.
+	res := updateSettingsModelFromState(state, updateSettingsNullTimeouts())
+	parityStr := func(name string, ds, r types.String) {
+		if !ds.Equal(r) {
+			t.Errorf("parity %s: data source %v != resource %v", name, ds, r)
+		}
+	}
+	parityBool := func(name string, ds, r types.Bool) {
+		if !ds.Equal(r) {
+			t.Errorf("parity %s: data source %v != resource %v", name, ds, r)
+		}
+	}
+	parityInt := func(name string, ds, r types.Int64) {
+		if !ds.Equal(r) {
+			t.Errorf("parity %s: data source %v != resource %v", name, ds, r)
+		}
+	}
+	parityStr("id", m.ID, res.ID)
+	parityBool("use_wsus_server", m.UseWSUSServer, res.UseWSUSServer)
+	parityStr("wsus_server_url", m.WSUSServerURL, res.WSUSServerURL)
+	parityStr("wsus_status_server_url", m.WSUSStatusServerURL, res.WSUSStatusServerURL)
+	parityStr("alternate_download_server_url", m.AlternateDownloadServerURL, res.AlternateDownloadServerURL)
+	parityBool("target_group_enabled", m.TargetGroupEnabled, res.TargetGroupEnabled)
+	parityStr("target_group", m.TargetGroup, res.TargetGroup)
+	parityBool("allow_signed_updates_from_intranet", m.AllowSignedUpdatesFromIntranet, res.AllowSignedUpdatesFromIntranet)
+	parityBool("do_not_connect_to_windows_update_internet_locations", m.DoNotConnectToWindowsUpdateInternetLocations, res.DoNotConnectToWindowsUpdateInternetLocations)
+	parityBool("use_update_class_policy_source", m.UseUpdateClassPolicySource, res.UseUpdateClassPolicySource)
+	parityStr("scan_source_for_feature_updates", m.ScanSourceForFeatureUpdates, res.ScanSourceForFeatureUpdates)
+	parityStr("scan_source_for_quality_updates", m.ScanSourceForQualityUpdates, res.ScanSourceForQualityUpdates)
+	parityStr("scan_source_for_driver_updates", m.ScanSourceForDriverUpdates, res.ScanSourceForDriverUpdates)
+	parityStr("scan_source_for_other_updates", m.ScanSourceForOtherUpdates, res.ScanSourceForOtherUpdates)
+	parityBool("no_auto_update", m.NoAutoUpdate, res.NoAutoUpdate)
+	parityInt("au_options", m.AUOptions, res.AUOptions)
+	parityInt("scheduled_install_day", m.ScheduledInstallDay, res.ScheduledInstallDay)
+	parityInt("scheduled_install_time", m.ScheduledInstallTime, res.ScheduledInstallTime)
+	parityBool("scheduled_install_every_week", m.ScheduledInstallEveryWeek, res.ScheduledInstallEveryWeek)
+	parityBool("detection_frequency_enabled", m.DetectionFrequencyEnabled, res.DetectionFrequencyEnabled)
+	parityInt("detection_frequency_hours", m.DetectionFrequencyHours, res.DetectionFrequencyHours)
+	parityBool("reschedule_wait_time_enabled", m.RescheduleWaitTimeEnabled, res.RescheduleWaitTimeEnabled)
+	parityInt("reschedule_wait_time_minutes", m.RescheduleWaitTimeMinutes, res.RescheduleWaitTimeMinutes)
+	parityBool("auto_install_minor_updates", m.AutoInstallMinorUpdates, res.AutoInstallMinorUpdates)
+	parityBool("no_auto_reboot_with_logged_on_users", m.NoAutoRebootWithLoggedOnUsers, res.NoAutoRebootWithLoggedOnUsers)
+	parityBool("always_auto_reboot_at_scheduled_time", m.AlwaysAutoRebootAtScheduledTime, res.AlwaysAutoRebootAtScheduledTime)
+	parityInt("always_auto_reboot_at_scheduled_time_minutes", m.AlwaysAutoRebootAtScheduledTimeMinutes, res.AlwaysAutoRebootAtScheduledTimeMinutes)
+	parityBool("reboot_relaunch_timeout_enabled", m.RebootRelaunchTimeoutEnabled, res.RebootRelaunchTimeoutEnabled)
+	parityInt("reboot_relaunch_timeout_minutes", m.RebootRelaunchTimeoutMinutes, res.RebootRelaunchTimeoutMinutes)
+	parityBool("reboot_warning_timeout_enabled", m.RebootWarningTimeoutEnabled, res.RebootWarningTimeoutEnabled)
+	parityInt("reboot_warning_timeout_minutes", m.RebootWarningTimeoutMinutes, res.RebootWarningTimeoutMinutes)
+	parityBool("set_active_hours", m.SetActiveHours, res.SetActiveHours)
+	parityInt("active_hours_start", m.ActiveHoursStart, res.ActiveHoursStart)
+	parityInt("active_hours_end", m.ActiveHoursEnd, res.ActiveHoursEnd)
+	parityBool("set_active_hours_max_range", m.SetActiveHoursMaxRange, res.SetActiveHoursMaxRange)
+	parityInt("active_hours_max_range", m.ActiveHoursMaxRange, res.ActiveHoursMaxRange)
+	parityBool("defer_quality_updates_enabled", m.DeferQualityUpdatesEnabled, res.DeferQualityUpdatesEnabled)
+	parityInt("defer_quality_updates_period_in_days", m.DeferQualityUpdatesPeriodInDays, res.DeferQualityUpdatesPeriodInDays)
+	parityStr("pause_quality_updates_start_time", m.PauseQualityUpdatesStartTime, res.PauseQualityUpdatesStartTime)
+	parityBool("exclude_drivers_from_quality_updates", m.ExcludeDriversFromQualityUpdates, res.ExcludeDriversFromQualityUpdates)
+	parityInt("allow_optional_content", m.AllowOptionalContent, res.AllowOptionalContent)
+	parityBool("allow_mu_update_service", m.AllowMUUpdateService, res.AllowMUUpdateService)
+	parityBool("disable_dual_scan", m.DisableDualScan, res.DisableDualScan)
+	parityBool("set_compliance_deadline_for_quality_updates", m.SetComplianceDeadlineForQualityUpdates, res.SetComplianceDeadlineForQualityUpdates)
+	parityInt("deadline_for_quality_updates_days", m.DeadlineForQualityUpdatesDays, res.DeadlineForQualityUpdatesDays)
+	parityInt("deadline_grace_period_days", m.DeadlineGracePeriodDays, res.DeadlineGracePeriodDays)
+	parityBool("deadline_no_auto_reboot_for_quality_updates", m.DeadlineNoAutoRebootForQualityUpdates, res.DeadlineNoAutoRebootForQualityUpdates)
+	parityBool("disable_windows_update_access", m.DisableWindowsUpdateAccess, res.DisableWindowsUpdateAccess)
+	parityBool("reboot_required", m.RebootRequired, res.RebootRequired)
+}
+
 // TestUpdateSettingsDataSourceRead_AllNullSingletonNeverNotFound locks
 // the singleton contract: an absent ROOT/AU configuration (or a nil
 // client result) is a successful all-null read — never a not_found
@@ -537,6 +794,57 @@ func TestUpdateSettingsDataSourceRead_PendingNilResultFailClosed(t *testing.T) {
 		t.Errorf("GetPendingUpdates calls = %d, want 1", fake.pendingCalls)
 	}
 	usDSPendingNotFabricated(t, resp)
+}
+
+// TestUpdateSettingsDataSourceRead_PendingCountTitlesMismatchFailClosed
+// locks the documented pending_update_count == len(pending_update_titles)
+// invariant at the Read surface: when the COM enumeration result is
+// internally inconsistent (Count != len(Titles), in either direction, or
+// titles missing entirely), the read fails with an error diagnostic and
+// state is left null — the verbatim Count is never trusted and a pending
+// count is never fabricated to reconcile the mismatch.
+func TestUpdateSettingsDataSourceRead_PendingCountTitlesMismatchFailClosed(t *testing.T) {
+	cases := []struct {
+		name    string
+		pending *winclient.UpdateSettingsPendingUpdates
+		want    []string
+	}{
+		{"count greater than titles",
+			&winclient.UpdateSettingsPendingUpdates{Count: 3, Titles: []string{"KB0000001", "KB0000002"}},
+			[]string{"inconsistent result", "pending_update_count (3) does not equal the number of pending update titles (2)", "pending_update_count cannot be determined"}},
+		{"count less than titles",
+			&winclient.UpdateSettingsPendingUpdates{Count: 1, Titles: []string{"KB0000001", "KB0000002"}},
+			[]string{"inconsistent result", "pending_update_count (1) does not equal the number of pending update titles (2)", "pending_update_count cannot be determined"}},
+		{"nil titles with nonzero count",
+			&winclient.UpdateSettingsPendingUpdates{Count: 2},
+			[]string{"inconsistent result", "pending_update_count (2) does not equal the number of pending update titles (0)", "pending_update_count cannot be determined"}},
+		{"zero count with titles",
+			&winclient.UpdateSettingsPendingUpdates{Count: 0, Titles: []string{"KB0000001"}},
+			[]string{"inconsistent result", "pending_update_count (0) does not equal the number of pending update titles (1)", "pending_update_count cannot be determined"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Registry portion succeeds with a rich config — it must NOT
+			// rescue the inconsistent COM enumeration.
+			fake := &fakeUpdateSettingsClient{getOut: usFullState(), pendingOut: tc.pending}
+			resp := usDSRunRead(t, fake, nil)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("a count/titles mismatch must fail the read (fail-closed), never trust Count verbatim or fabricate titles")
+			}
+			text := usDiagText(resp.Diagnostics)
+			for _, want := range tc.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("diag %q missing %q", text, want)
+				}
+			}
+			if fake.getCalls != 1 || fake.pendingCalls != 1 || fake.setCalls != 0 {
+				t.Errorf("calls get/pending/set = %d/%d/%d, want 1/1/0", fake.getCalls, fake.pendingCalls, fake.setCalls)
+			}
+			// State left null: nothing (least of all a reconciled
+			// pending_update_count) was fabricated into state.
+			usDSPendingNotFabricated(t, resp)
+		})
+	}
 }
 
 // TestUpdateSettingsDataSourceModelFromState_NilPendingAndHistory
