@@ -13,6 +13,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -350,11 +351,11 @@ func (d *windowsUpdateSettingsDataSource) Schema(ctx context.Context, _ datasour
 			},
 			"last_scan_time": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Last update scan time from update-agent history, RFC3339 UTC; null when unavailable (best effort).",
+				MarkdownDescription: "Last update scan time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).",
 			},
 			"last_install_time": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Last update install time from update-agent history, RFC3339 UTC; null when unavailable (best effort).",
+				MarkdownDescription: "Last update install time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).",
 			},
 
 			// Read timeout (terraform-plugin-framework-timeouts): bounds
@@ -467,7 +468,10 @@ func (d *windowsUpdateSettingsDataSource) Read(ctx context.Context, req datasour
 // timeouts value is preserved verbatim, pending titles are always a known
 // (possibly empty) list, and empty history timestamps (unavailable) map
 // to null — the best-effort half of the read, in deliberate contrast to
-// the fail-closed pending search enforced in Read.
+// the fail-closed pending search enforced in Read. The documented
+// pending_update_count == len(pending_update_titles) invariant is also
+// enforced here: a mismatch is an error diagnostic, never a verbatim
+// Count.
 func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclient.UpdateSettingsState, pending *winclient.UpdateSettingsPendingUpdates, timeouts dstimeouts.Value) (windowsUpdateSettingsDataSourceModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	if state == nil {
@@ -506,7 +510,8 @@ func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclien
 		return types.StringValue(string(*v))
 	}
 	// History timestamps are best-effort: empty means unavailable (null);
-	// a reported value passes through verbatim as RFC3339 UTC text.
+	// a reported value passes through verbatim as an ISO-8601-style string
+	// as reported by the update agent (zone not guaranteed UTC).
 	historyVal := func(v string) types.String {
 		if v == "" {
 			return types.StringNull()
@@ -516,11 +521,21 @@ func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclien
 
 	// Supported-host invariant from the winclient: Count and Titles come
 	// from the same COM enumeration, so pending_update_count always
-	// equals len(pending_update_titles) on a successful read. Titles are
-	// never null: a machine with no pending updates yields an empty list.
+	// equals len(pending_update_titles) on a successful read. Enforce it
+	// here fail-closed: a mismatch means the COM enumeration result is
+	// inconsistent, so surface an error diagnostic (state left null by
+	// the caller) rather than trusting Count verbatim. Titles are never
+	// null: a machine with no pending updates yields an empty list.
 	titles := pending.Titles
 	if titles == nil {
 		titles = []string{}
+	}
+	if pending.Count != len(titles) {
+		diags.AddError(
+			"Read windows_update_settings data source failed",
+			fmt.Sprintf("The Windows Update Agent pending-update enumeration returned an inconsistent result: pending_update_count (%d) does not equal the number of pending update titles (%d), so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.", pending.Count, len(titles)),
+		)
+		return windowsUpdateSettingsDataSourceModel{}, diags
 	}
 	titlesList, listDiags := types.ListValueFrom(ctx, types.StringType, titles)
 	diags.Append(listDiags...)
