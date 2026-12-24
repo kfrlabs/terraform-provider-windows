@@ -63,7 +63,7 @@ resource "windows_winget_package" "windows_terminal" {
 # Tracked: converge to the latest catalog version on every apply where a
 # newer version is known. Tracked upgrades never re-apply `override`
 # and never downgrade (a newer installed version is left untouched).
-resource "windows_winget_package" "7zip_tracked" {
+resource "windows_winget_package" "sevenzip_tracked" {
   package_id   = "7zip.7zip"
   source       = "winget"
   track_latest = true
