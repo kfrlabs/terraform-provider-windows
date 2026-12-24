@@ -13,7 +13,9 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 (3 cycles, F01/F02/F03/F09/F10 fixed live, 0 open, branch
 `feat/windows-pagefile-2612200744`), `powershell_module` cycles `2612240800`
 (3 cycles, F01/F02/F05/F06 fixed live, 0 open, branch
-`feat/windows-powershell_module-2612240627`).
+`feat/windows-powershell_module-2612240627`), `update_settings` cycles
+`2612240935` (3 cycles, F01–F04 fixed live, 0 open, branch
+`feat/windows-update_settings-2612240736`).
 
 ## Scale
 
@@ -25,11 +27,11 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (39 resources)
+## Overview (40 resources)
 
-Mature: 37 · Partial: 1 · Standard CI: 1.
+Mature: 38 · Partial: 1 · Standard CI: 1.
 
-### Mature (37)
+### Mature (38)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -70,6 +72,7 @@ Mature: 37 · Partial: 1 · Standard CI: 1.
 | `capability` | Cycles 2612182255 (3 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift; `STOP_WHEN_CLEAN=2` not met consecutively — cycle 2 reset by findings), branch `feat/windows-capability-2612182145`, F05/F06, 2 `regress-*` | Resource + twin datasource (same type name) delivered together. F05 (high) data source fabricated `id=<bogus>, installed=false` for catalog-absent names → hard `Data source not found`; F06 (medium) bogus-name apply misclassified `download_failed`/postcheck → typed `not_found`/`precheck` before Add. Both fixed + re-verified live (`regress-F05`/`regress-F06`). Proven live: installed no-op/idempotence, import + empty plan, in-place source updates, validators, injection inertness, catalog-absent errors, drift surfaces. Real Add/Remove lifecycle NOT live-proven on 203 (CBS `0x80070005` denies even raw elevated `Add-WindowsCapability`; documented env skip, cf. `language_pack` F03). 0 open, 0 residue. |
 | `pagefile` | Cycles 2612200914 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift; `STOP_WHEN_CLEAN=2` never met — each cycle found a new provider bug), branch `feat/windows-pagefile-2612200744`, F01–F03/F09/F10, 5 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton (`restore_on_destroy`; original pending `AutomaticManaged=True`, `?:\pagefile.sys` verified after every scenario, 203 never rebooted — pending-only drift, reboot required until reboot). F01 (high) unsized `?:\pagefile.sys` sentinel parse; F02 (high) perpetual diff / invalid plan on drive-letter spelling+sort; F03 (high) custom→automatic `volumes` reuse ignoring `automatic_managed`; F09 (high) planned-order applied projection (`inconsistent result after apply`); F10 (medium, shared winclient transport) deterministic ctx-deadline handshake-timeout classification. All fixed + re-verified live (reruns incl. prior-cycle guards/rechecks). `regress-F01`/`F02`/`F03`/`F09`/`F10`. 0 open, 0 residue. |
 | `powershell_module` | Cycles 2612240800 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-powershell_module-2612240627`, F01/F02/F05/F06, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. PSResourceGet-only on pwsh 7.4+, AllUsers scope, pinned/prerelease/drift proven live. F01 (high) prerelease→stable same-base install no-op → `-Reinstall` after exact-pin absence; F02 (high) pin-clear (and timeouts-only/allow_prerelease-only while unpinned) inconsistent `installed_version` → ModifyPlan unknown marking; F05 (high) explicit prerelease `-Version` bypassed `allow_prerelease=false` → host gate `version_not_available` + hint before adoption/install; F06 (medium) `could not be installed from repository` unclassified → pinned `version_not_available` taxonomy preserved. All fixed + re-verified live (reruns + cycle-3 rechecks). `regress-F01`/`F02`/`F05`/`F06`. Scenario_errors F03/F04/F07 closed (designer defects). 0 open, 0 residue. |
+| `update_settings` | Cycles 2612240935 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-update_settings-2612240736`, F01–F04, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton Windows Update AU registry policies (tri-state null=Not Configured/delete, false/0=explicit Disabled; no ForceNew; computed `reboot_required`; DS adds COM pending-update count/titles + last scan/install verbatim). F01 (medium) shipped DS example/docs/acc-test used invalid block-form `timeouts {}` → equals-form `timeouts = {}` + docs regen; F02 (high) Set script `New-Item -Force` on existing policy keys wiped unmanaged registry values/subkeys → guarded `Test-Path` creation (extras survive apply+destroy); F03 (medium) concurrent singleton blocks raced write+read-back → inconsistent-result → per-host `SetConfig` mutex (apply exit 0, coherent winner; loser perpetual-diff is documented single-instance misuse); F04 (high) companion-pair validator conflated unknown with absent, breaking var-derived configs at validate/plan → error only on known-null, skip unknown per-companion. All fixed + re-verified live (reruns incl. cycle-1/2 rechecks, DS COM pending 6==6 proven live). `regress-F01`/`F02`/`F03`/`F04`. 1 forbidden kill/permission scenario documented, never executed. 0 open, 0 residue (203 baseline restored after every scenario). |
 
 ### Partial (1) — open findings, no fix
 
