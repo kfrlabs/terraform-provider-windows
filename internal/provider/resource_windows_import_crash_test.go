@@ -118,6 +118,7 @@ func TestAdversarialImportStateUnconfiguredClientErrors(t *testing.T) {
 		"windows_smb_share":          `testshare`,
 		"windows_pagefile":           `current`,
 		"windows_timezone":           `current`,
+		"windows_update_settings":    `windows_update_settings`,
 		"windows_volume":             `C:`,
 	}
 	for typeName, id := range validIDs {

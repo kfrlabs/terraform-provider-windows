@@ -432,6 +432,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewWindowsSmbShareResource,
 		NewWindowsSSHServerResource,
 		NewWindowsTimezoneResource,
+		NewWindowsUpdateSettingsResource,
 		NewWindowsVolumeResource,
 		NewWindowsWingetPackageResource,
 	}
@@ -483,6 +484,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsSmbShareDataSource,
 		NewWindowsSSHServerDataSource,
 		NewWindowsTimezoneDataSource,
+		NewWindowsUpdateSettingsDataSource,
 		NewWindowsVolumeDataSource,
 		NewWindowsWingetPackageDataSource,
 	}

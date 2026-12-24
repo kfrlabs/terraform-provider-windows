@@ -18,11 +18,14 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -72,14 +75,17 @@ type windowsWingetPackageModel struct {
 	ID types.String `tfsdk:"id"`
 
 	// User-facing configuration attributes.
-	PackageID types.String `tfsdk:"package_id"`
-	Version   types.String `tfsdk:"version"`
-	Source    types.String `tfsdk:"source"`
-	Override  types.String `tfsdk:"override"`
+	PackageID   types.String `tfsdk:"package_id"`
+	Version     types.String `tfsdk:"version"`
+	Source      types.String `tfsdk:"source"`
+	Override    types.String `tfsdk:"override"`
+	TrackLatest types.Bool   `tfsdk:"track_latest"`
 
 	// Computed observability attributes populated from "winget list".
-	InstalledVersion types.String `tfsdk:"installed_version"`
-	Name             types.String `tfsdk:"name"`
+	InstalledVersion  types.String `tfsdk:"installed_version"`
+	AvailableVersion  types.String `tfsdk:"available_version"`
+	IsUpdateAvailable types.Bool   `tfsdk:"is_update_available"`
+	Name              types.String `tfsdk:"name"`
 
 	// Per-operation timeouts (Create / Read / Update / Delete). See wpDefaultTimeout.
 	Timeouts timeouts.Value `tfsdk:"timeouts"`
@@ -147,12 +153,16 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 			"version": schema.StringAttribute{
 				Optional: true,
 				Description: "Pinned package version (e.g. `1.85.2`). " +
-					"When null/absent, the *latest available* version is targeted: " +
-					"Create installs latest, Read does **not** flag drift on newer " +
-					"upstream versions, and Update is a no-op if any version is installed. " +
-					"When set, a config change triggers `winget upgrade` in-place " +
-					"(not ForceNew). Clearing back to null upgrades to latest. " +
-					"Length 1–128 when set.",
+					"When set, a config or pin/installed divergence triggers an in-place " +
+					"`winget upgrade` to exactly this version (not ForceNew). " +
+					"When null, semantics depend on `track_latest`: null alone means latest " +
+					"at Create / whenever Update happens to run for a non-track-freeze reason " +
+					"(ADR-WP-5, preserved exactly — clearing a pin back to null upgrades to " +
+					"latest, as today); with `track_latest = true` it converges to catalog " +
+					"latest on every apply where a newer version is known. " +
+					"The sole exception is the true->false transition, which freezes. " +
+					"The literal value `\"latest\"` (any case) is invalid; use " +
+					"`track_latest = true` instead. Length 1–128 when set.",
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 128),
 					stringvalidator.RegexMatches(
@@ -161,6 +171,7 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 							"alphanumeric characters, dots (.), underscores (_), "+
 							"plus signs (+), and hyphens (-)",
 					),
+					wingetVersionNotLatestValidator{},
 				},
 			},
 
@@ -186,6 +197,8 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 					"(e.g. MSI properties). " +
 					"Immutable after creation (ForceNew). Max 4096 chars. " +
 					"Must not contain control characters (U+0000–U+001F, U+007F). " +
+					"Pinned and tracked upgrades never re-apply `override`; it applies again " +
+					"only when a ForceNew change recreates the resource (fresh install). " +
 					"**Do not embed secrets here**: this value is logged by winget " +
 					"and stored in Terraform state in plaintext.",
 				PlanModifiers: []planmodifier.String{
@@ -197,15 +210,58 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 				},
 			},
 
+			"track_latest": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Opt-in continuous tracking. When true (`version` must be null), " +
+					"Read learns the latest catalog version and ModifyPlan surfaces a pending " +
+					"in-place upgrade whenever a strictly newer version is known; apply runs " +
+					"`winget upgrade` without `--version`. Never downgrades. " +
+					"When false (default), `version = null` keeps today's ADR-WP-5 semantics " +
+					"exactly: latest at Create, drift-blind in ModifyPlan, and upgrade-to-latest " +
+					"whenever an Update runs for another reason (e.g. pin-clear) — EXCEPT the " +
+					"true->false transition below. Toggling true->false (`version = null`) " +
+					"freezes at the currently installed version: that apply performs no upgrade. " +
+					"Tracked upgrades do not re-apply `override`.",
+			},
+
 			// ---- Computed observability attributes ----
 
 			"installed_version": schema.StringAttribute{
 				Computed: true,
 				Description: "Version actually installed on the host " +
 					"(reported by `winget list`). " +
-					"Populated on Create, Read, and Update.",
+					"Populated on Create, Read, and Update. UseStateForUnknown; " +
+					"ModifyPlan marks it unknown to force a planned update " +
+					"(pinned mismatch and track_latest newer-available paths).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+
+			"available_version": schema.StringAttribute{
+				Computed: true,
+				Description: "Latest version known from the source catalog at the last " +
+					"Create/Read/Update. Empty string means unknown (ARP-only entry, " +
+					"no catalog row, or availability probe degraded), NOT 'already latest' " +
+					"as a guarantee. Populated on Create, Read, and Update. " +
+					"UseStateForUnknown.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+
+			"is_update_available": schema.BoolAttribute{
+				Computed: true,
+				Description: "True exactly when `available_version` is strictly newer than " +
+					"`installed_version` per WingetVersionIsNewer (both non-empty). " +
+					"False when equal (numeric-normalised), older, empty/unknown, or " +
+					"not clearly newer (differing non-numeric remainders). " +
+					"Computed provider-side from the two strings on Create/Read/Update; " +
+					"never taken from the client. UseStateForUnknown.",
+				PlanModifiers: []planmodifier.Bool{
+					boolplanmodifier.UseStateForUnknown(),
 				},
 			},
 
@@ -241,14 +297,49 @@ func (r *windowsWingetPackageResource) Configure(_ context.Context, req resource
 	r.wp = winclient.NewWingetPackageClient(c)
 }
 
-// ModifyPlan surfaces a pinned-version/installed-version divergence as a
-// planned update. Without it, a silently unconverged upgrade (winget
-// reporting a benign no-op code while the pin is unmet) records the pin as
-// satisfied and every later plan says No changes against a lying state
-// (aggressive CLI campaign, 2026-11-17). Marking installed_version unknown
-// forces Update, whose post-condition fails loudly if the upgrade still
-// does not converge. Unpinned configs (track-latest) intentionally never
-// trigger this: drift-blindness on newer upstream versions is by design.
+// ModifyPlan surfaces a pending upgrade as a planned update by marking
+// plan.InstalledVersion, plan.AvailableVersion, plan.IsUpdateAvailable and
+// plan.Name unknown. The availability pair must be marked alongside
+// installed_version: all are Computed with UseStateForUnknown, and Update
+// recomputes them (and Name) from the post-upgrade state (reaching the
+// catalog latest flips the pair to ""/false), so leaving them known would
+// contradict the applied result ("Provider produced inconsistent result
+// after apply", F01/F02).
+//
+// Branch 1 (pinned, plan.Version set) is the pre-enhancement behaviour:
+// without it, a silently unconverged upgrade (winget reporting a benign
+// no-op code while the pin is unmet) records the pin as satisfied and every
+// later plan says No changes against a lying state (aggressive CLI campaign,
+// 2026-11-17). Marking installed_version unknown forces Update, whose
+// post-condition fails loudly if the upgrade still does not converge.
+//
+// Branch 2 (track_latest=true, version null) marks unknown iff prior state
+// proves a strictly newer catalog version is available (recomputed from
+// the state strings via WingetVersionIsNewer, never trusted from
+// state.IsUpdateAvailable). Any missing/empty/unknown guard value defeats
+// Branch 2 alone — no blind update on every plan.
+//
+// Branch 3 (config-diff-triggered Update, F02): any non-freeze config diff
+// that has already triggered an Update reaching client.Update (Update cases
+// 1/2/4) also marks unknown, because that Update recomputes the same set.
+// The diff is pin-clear (state version known non-empty -> plan version
+// null), a version diff (both known, differing), a track_latest diff (both
+// known non-null, differing), or a timeouts diff. The decision is computed
+// BEFORE the Branch 1/Branch 2 early returns so a satisfied pin or a
+// Branch-2 guard failure cannot bypass it (e.g. satisfied pin + timeouts
+// diff, or track false->true with no newer available version). ForceNew
+// diffs (package_id/source/override) are excluded: replacement plans
+// already get unknown computed attributes via the create path. An unknown
+// plan version proves no diff: neither pin-clear nor version-diff fires.
+//
+// Exclusions: the true->false freeze (Update case 3, mirror its exact
+// condition: plan version null, plan track not known-true, prior state
+// track known-true) marks nothing — its Read-only recomputation is the
+// same refreshed values the plan already carries. The legacy/import settle
+// (state track/version null or unknown -> plan default false/null) marks
+// nothing: track-diff requires both sides known non-null and pin-clear
+// requires a known non-empty state version. Drift-blind false+null with
+// NO config diff therefore marks nothing and stays plan exit 0 (ADR-WP-5).
 func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return // create / destroy
@@ -259,24 +350,67 @@ func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resou
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.Version.IsNull() || plan.Version.IsUnknown() {
-		return // unpinned: track-latest stays drift-blind by design
+
+	// Compute every decision BEFORE any Branch 1/Branch 2 early return
+	// (F02): a satisfied-pin return or a Branch-2 guard return must not
+	// bypass the config-diff trigger below.
+
+	// Freeze — mirror Update case 3 exactly: plan track null/unknown
+	// counts as false, prior state track null/unknown counts as false.
+	planTrackLatest := !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() && plan.TrackLatest.ValueBool()
+	priorTrackLatest := !state.TrackLatest.IsNull() && !state.TrackLatest.IsUnknown() && state.TrackLatest.ValueBool()
+	freeze := plan.Version.IsNull() && !planTrackLatest && priorTrackLatest
+
+	// Branch 1 — PINNED mismatch (plan.Version non-null and known, state
+	// installed known, not numerically equal).
+	branch1Mismatch := !plan.Version.IsNull() && !plan.Version.IsUnknown() &&
+		!state.InstalledVersion.IsNull() && !state.InstalledVersion.IsUnknown() &&
+		!winclient.WingetVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString())
+
+	// Branch 2 — TRACK newer (plan.Version null AND plan.TrackLatest
+	// known-true, state available/installed known non-empty and available
+	// strictly newer).
+	branch2TrackNewer := plan.Version.IsNull() && planTrackLatest &&
+		!state.AvailableVersion.IsNull() && !state.AvailableVersion.IsUnknown() && state.AvailableVersion.ValueString() != "" &&
+		!state.InstalledVersion.IsNull() && !state.InstalledVersion.IsUnknown() && state.InstalledVersion.ValueString() != "" &&
+		winclient.WingetVersionIsNewer(state.AvailableVersion.ValueString(), state.InstalledVersion.ValueString())
+
+	// Branch 3 config-diff trigger (non-freeze only).
+	pinClear := !state.Version.IsNull() && !state.Version.IsUnknown() && state.Version.ValueString() != "" && plan.Version.IsNull()
+	versionDiff := !plan.Version.IsUnknown() && !state.Version.IsUnknown() && !plan.Version.Equal(state.Version)
+	trackDiff := !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() &&
+		!state.TrackLatest.IsNull() && !state.TrackLatest.IsUnknown() &&
+		!plan.TrackLatest.Equal(state.TrackLatest)
+	timeoutsDiff := !plan.Timeouts.Equal(state.Timeouts)
+	configDiffTrigger := !freeze && (pinClear || versionDiff || trackDiff || timeoutsDiff)
+
+	if freeze {
+		return // Update case 3 is Read-only: keep the planned computed values
 	}
-	if state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown() {
-		return // nothing observed to compare against
+	if branch1Mismatch || branch2TrackNewer || configDiffTrigger {
+		plan.InstalledVersion = types.StringUnknown()
+		plan.AvailableVersion = types.StringUnknown()
+		plan.IsUpdateAvailable = types.BoolUnknown()
+		plan.Name = types.StringUnknown()
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	}
-	if winclient.WingetVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()) {
-		return // pin satisfied
-	}
-	plan.InstalledVersion = types.StringUnknown()
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	// Fallthrough (incl. drift-blind false+null with no config diff and
+	// the legacy/import settle): mark nothing.
 }
 
 // ConfigValidators returns resource-level cross-field validators.
-// v1 has no cross-attribute constraints; returns an empty slice as an
-// extension point for future rules (e.g. msstore + override incompatibility).
+// track_latest and version are mutually exclusive: a config setting both
+// (track_latest=true explicitly together with a pinned version, or even
+// track_latest=false together with version — Conflicting fires whenever
+// both attributes are set in config, regardless of the bool value) is a
+// plan-time error. To pin, omit track_latest; to track, omit version.
 func (r *windowsWingetPackageResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
-	return []resource.ConfigValidator{}
+	return []resource.ConfigValidator{
+		resourcevalidator.Conflicting(
+			path.MatchRoot("track_latest"),
+			path.MatchRoot("version"),
+		),
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -301,11 +435,19 @@ func (r *windowsWingetPackageResource) Create(ctx context.Context, req resource.
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
+	// TrackLatest is informational on Install (the client ignores it; there
+	// is no install post-condition in either mode). Null/unknown reads false.
+	trackLatest := false
+	if !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() {
+		trackLatest = plan.TrackLatest.ValueBool()
+	}
+
 	input := winclient.WingetPackageInput{
-		PackageID: plan.PackageID.ValueString(),
-		Source:    plan.Source.ValueString(),
-		Version:   plan.Version.ValueString(),  // empty string when null → "latest"
-		Override:  plan.Override.ValueString(), // empty string when null → no override
+		PackageID:   plan.PackageID.ValueString(),
+		Source:      plan.Source.ValueString(),
+		Version:     plan.Version.ValueString(),  // empty string when null → "latest"
+		Override:    plan.Override.ValueString(), // empty string when null → no override
+		TrackLatest: trackLatest,
 	}
 
 	tflog.Debug(ctx, "windows_winget_package Create", map[string]interface{}{
@@ -337,6 +479,8 @@ func (r *windowsWingetPackageResource) Create(ctx context.Context, req resource.
 	if state != nil {
 		plan.InstalledVersion = types.StringValue(state.InstalledVersion)
 		plan.Name = types.StringValue(state.Name)
+		plan.AvailableVersion = types.StringValue(state.AvailableVersion)
+		plan.IsUpdateAvailable = types.BoolValue(winclient.WingetVersionIsNewer(state.AvailableVersion, state.InstalledVersion))
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -382,14 +526,17 @@ func (r *windowsWingetPackageResource) Read(ctx context.Context, req resource.Re
 	// is intentionally NOT updated to avoid permadiff (ADR-WP-5).
 	state.InstalledVersion = types.StringValue(remote.InstalledVersion)
 	state.Name = types.StringValue(remote.Name)
+	state.AvailableVersion = types.StringValue(remote.AvailableVersion)
+	state.IsUpdateAvailable = types.BoolValue(winclient.WingetVersionIsNewer(remote.AvailableVersion, remote.InstalledVersion))
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update applies a version change via "winget upgrade". Only triggered
-// when the `version` attribute changes in the plan. All other mutable changes
-// are either ForceNew (package_id, source, override) or computed
-// (installed_version, name).
+// Update applies the desired-version change via "winget upgrade", with one
+// exception: the track_latest true->false transition with version=null
+// freezes (case 3 below — Read only, no mutating winget command). Pinned
+// (case 1), tracked (case 2) and legacy false+null (case 4) updates all call
+// client.Update; Override is never set here (install-only, preserved).
 func (r *windowsWingetPackageResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsWingetPackageModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -411,10 +558,29 @@ func (r *windowsWingetPackageResource) Update(ctx context.Context, req resource.
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
+	// Desired-mode translation (spec update_translation). Plan track_latest
+	// null/unknown counts as false; the freeze transition additionally
+	// requires prior STATE track_latest to be KNOWN true.
+	planTrackLatest := false
+	if !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() {
+		planTrackLatest = plan.TrackLatest.ValueBool()
+	}
+	priorTrackLatest := false
+	if !state.TrackLatest.IsNull() && !state.TrackLatest.IsUnknown() {
+		priorTrackLatest = state.TrackLatest.ValueBool()
+	}
+
+	// Case 1 (pinned: plan.Version non-null), case 2 (track: version null +
+	// track_latest true) and case 4 (legacy false+null: every other
+	// false+null Update, incl. pin-clear) share this input shape — Version
+	// is the pin or "" ("latest") and TrackLatest is the plan bool (false
+	// in every valid pinned config; the Conflicting validator rejects
+	// pin+track together). Case 3 below never reaches client.Update.
 	input := winclient.WingetPackageInput{
-		PackageID: plan.PackageID.ValueString(),
-		Source:    plan.Source.ValueString(),
-		Version:   plan.Version.ValueString(), // "" when cleared → "latest"
+		PackageID:   plan.PackageID.ValueString(),
+		Source:      plan.Source.ValueString(),
+		Version:     plan.Version.ValueString(), // "" when cleared → "latest"
+		TrackLatest: planTrackLatest,
 	}
 
 	tflog.Debug(ctx, "windows_winget_package Update", map[string]interface{}{
@@ -425,10 +591,31 @@ func (r *windowsWingetPackageResource) Update(ctx context.Context, req resource.
 		"installed_now": state.InstalledVersion.ValueString(),
 	})
 
-	remote, err := r.wp.Update(ctx, input)
-	if err != nil {
-		addWPDiag(&resp.Diagnostics, err, "Update")
-		return
+	var remote *winclient.WingetPackageState
+	var err error
+	if plan.Version.IsNull() && !planTrackLatest && priorTrackLatest {
+		// Case 3 — FREEZE, only on the true->false transition: NO
+		// client.Update at all (with any Version). A Read refreshes the
+		// computed attributes only; desired version/track_latest come
+		// from the plan below. (Translating to Version=installed was
+		// rejected: the client's stale-state pre-check could turn an
+		// external upgrade into a disguised pin/downgrade.)
+		remote, err = r.wp.Read(ctx, input.PackageID, input.Source)
+		if err != nil {
+			addWPDiag(&resp.Diagnostics, err, "Update")
+			return
+		}
+		if remote == nil {
+			// Package removed out of band during apply (EC-3-consistent).
+			resp.State.RemoveResource(ctx)
+			return
+		}
+	} else {
+		remote, err = r.wp.Update(ctx, input)
+		if err != nil {
+			addWPDiag(&resp.Diagnostics, err, "Update")
+			return
+		}
 	}
 
 	// EC-6: warn on reboot required.
@@ -448,6 +635,8 @@ func (r *windowsWingetPackageResource) Update(ctx context.Context, req resource.
 	if remote != nil {
 		plan.InstalledVersion = types.StringValue(remote.InstalledVersion)
 		plan.Name = types.StringValue(remote.Name)
+		plan.AvailableVersion = types.StringValue(remote.AvailableVersion)
+		plan.IsUpdateAvailable = types.BoolValue(winclient.WingetVersionIsNewer(remote.AvailableVersion, remote.InstalledVersion))
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -596,6 +785,39 @@ func (v wingetOverrideValidator) ValidateString(_ context.Context, req validator
 				"Escape or remove the offending character before applying.",
 			loc[0],
 		),
+	)
+}
+
+// wingetVersionNotLatestValidator rejects the literal version value
+// "latest" (case-insensitive, whole-value match only). "latest" is not a
+// winget version: previously it passed validation and failed remotely as
+// version_not_available. To track the latest catalog version, omit
+// version and set track_latest = true instead. Values such as "latest1"
+// or "Latest-1.0" are NOT rejected by this validator (spec:
+// version_latest_validator); the existing regex still applies to them.
+type wingetVersionNotLatestValidator struct{}
+
+func (v wingetVersionNotLatestValidator) Description(_ context.Context) string {
+	return "version must not be the literal value \"latest\"; omit version and set track_latest = true to track the latest catalog version."
+}
+
+func (v wingetVersionNotLatestValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+// ValidateString implements validator.String.
+func (v wingetVersionNotLatestValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.ConfigValue.ValueString()), "latest") {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(
+		req.Path,
+		"Invalid version value",
+		"\"latest\" is not a winget version. Omit version and set "+
+			"track_latest = true instead to converge on the latest catalog version.",
 	)
 }
 

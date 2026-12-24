@@ -869,8 +869,14 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "wpHeader", Unseeded: true, Render: psParseOk(wpHeader)},
 		{Name: "dscPsHeader", Unseeded: true, Render: psParseOk(dscPsHeader)},
 		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
+		{Name: "psUpdateSettingsHeader", Unseeded: true, Render: psParseOk(psUpdateSettingsHeader)},
 		{Name: "psPowershellModuleHeader", Unseeded: true, Render: psParseOk(psPowershellModuleHeader)},
 		{Name: "psPowershellProfileHeader", Unseeded: true, Render: psParseOk(psPowershellProfileHeader)},
+		{Name: "buildUpdateSettingsGetScript", Unseeded: true, Render: func(string) (string, error) { return buildUpdateSettingsGetScript(), nil }},
+		{Name: "buildUpdateSettingsPendingScript", Unseeded: true, Render: func(string) (string, error) { return buildUpdateSettingsPendingScript(), nil }},
+		{Name: "buildUpdateSettingsSetScript", Render: func(s string) (string, error) {
+			return buildUpdateSettingsSetScript(UpdateSettingsInput{WSUSServerURL: &s, TargetGroup: &s})
+		}},
 
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses

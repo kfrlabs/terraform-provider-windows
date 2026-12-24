@@ -8,6 +8,15 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_update_settings` resource: manages the client-side Windows
+  Update settings (WSUS intranet service, target groups, per-class scan
+  sources, Automatic Updates, restart/active-hours, quality-update
+  deferral and compliance deadlines, end-user access locks) via the
+  `WindowsUpdate.admx` policy registry keys as a tri-state singleton
+  (null = Not Configured, the registry value is deleted; explicit
+  false/0 = Disabled, DWORD 0 is written). Destroy removes every
+  managed value. Import by the fixed ID `windows_update_settings`;
+  `timeouts` default to 10m.
 - `windows_powershell_module` resource: declaratively ensures a PowerShell
   module is present machine-wide (AllUsers scope) via PSResourceGet
   (`Install-PSResource` / `Get-InstalledPSResource` /
@@ -29,11 +38,36 @@ All notable changes to this project will be documented in this file.
   use: a machine-wide profile that auto-loads modules installed by
   `windows_powershell_module`. Import by composite
   `<edition>:<profile_type>` ID.
+- `windows_winget_package` resource (#527): opt-in `track_latest` mode
+  (`version` must be null) that converges the installed package to the
+  latest catalog version whenever a strictly newer version is known —
+  tracked upgrades never downgrade and never re-apply `override` — plus
+  computed `available_version` and `is_update_available` attributes
+  (empty `available_version` means unknown, not a guarantee of being
+  up to date).
+
+#### Changed
+
+- `windows_winget_package` resource (#527): `version = "latest"` (any
+  case) is now rejected at validation time pointing to
+  `track_latest = true`; previously it passed validation and failed
+  remotely as version_not_available.
 
 ### Data Sources
 
 #### Added
 
+- `windows_update_settings` data source: reads the current client-side
+  Windows Update settings without managing them — the same tri-state
+  `WindowsUpdate.admx` policy configuration as the twin resource
+  (absent value = null/Not Configured, explicit false/0 = Disabled),
+  plus `reboot_required` and the COM pending-update status
+  (`pending_update_count` always equals `len(pending_update_titles)`,
+  with last scan/install times). Singleton with no lookup keys; the
+  Terraform ID is the fixed marker `windows_update_settings`. The COM
+  pending search is fail-closed (a stopped `wuauserv` or failed search
+  is a read error, never a fabricated zero) and is bounded by
+  `timeouts.read`, defaulting to 10m.
 - `windows_powershell_module` data source: reads the observed
   AllUsers-scope state of a PowerShell module via PSResourceGet without
   managing it — lookup by `name` with an optional exact `version` filter;
@@ -50,6 +84,12 @@ All notable changes to this project will be documented in this file.
   profile file is absent. Metadata-only: profile content is never
   returned. `current_user_*` types resolve against the SSH session
   account's profile.
+
+#### Changed
+
+- `windows_winget_package` data source (#527): `available_version` and
+  `is_update_available` now return real values (strictly-newer
+  availability from the catalog probe) instead of hardcoded stubs.
 
 ## [0.6.0] - 2026-12-23
 
