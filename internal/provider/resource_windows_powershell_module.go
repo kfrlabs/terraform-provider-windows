@@ -172,7 +172,7 @@ func (r *windowsPowershellModuleResource) Schema(ctx context.Context, _ resource
 					"latest installed at Create, and unpinned state is drift-blind " +
 					"thereafter. Setting/changing/clearing it updates IN PLACE " +
 					"(installs the exact version), never ForceNew. No ranges/min/max " +
-					"in v1. Destroy semantics: when pinned, destroy removes only " +
+					"in v1. Same-numeric-base prerelease/stable transitions (e.g. `6.1.0-rc1` <-> `6.1.0`) replace the previous version in place — PSResourceGet keeps a single slot per numeric version — while different numeric versions install side-by-side. Destroy semantics: when pinned, destroy removes only " +
 					"the pinned version (other side-by-side AllUsers versions " +
 					"remain); when unpinned, destroy removes all AllUsers versions " +
 					"of the module.",
@@ -273,9 +273,24 @@ func (r *windowsPowershellModuleResource) Configure(_ context.Context, req resou
 // planned update. Without it, a silently unconverged install records the pin
 // as satisfied and every later plan says No changes against a lying state.
 // Marking installed_version unknown forces Update, whose post-condition
-// fails loudly (version_not_converged) if the pin is still unmet. Unpinned
-// configs (track-latest) intentionally never trigger this: drift-blindness
-// on newer upstream versions is by design.
+// fails loudly (version_not_converged) if the pin is still unmet. Steady
+// unpinned configs (track-latest) intentionally never trigger this:
+// drift-blindness on newer upstream versions is by design, and with no
+// update pending the UseStateForUnknown planned values stay valid.
+//
+// The exception is an update that WILL run while unpinned — the
+// pin-cleared transition (state pin known, plan pin null), an
+// allow_prerelease-only change while unpinned, or a timeouts-only
+// change while unpinned (a pending update in its own right, cf.
+// windows_pagefile / windows_disk). Update's unpinned branch
+// reinstalls the gallery latest (-Reinstall), so installed_version
+// (and description) may legitimately differ from the known state
+// value; leaving them known makes Terraform core reject the result as
+// inconsistent after apply (F02). Those transitions therefore mark both
+// computed observability attributes unknown here, while a steady
+// unpinned plan (both state and plan unpinned, allow_prerelease and
+// timeouts unchanged) is left untouched so no perpetual update is
+// forced.
 //
 // It also folds a planned name that differs from the state name only by
 // case back to the state spelling: name is RequiresReplace, so a case-only
@@ -300,14 +315,34 @@ func (r *windowsPowershellModuleResource) ModifyPlan(ctx context.Context, req re
 		dirty = true
 	}
 	switch {
-	case plan.Version.IsNull() || plan.Version.IsUnknown():
-		// unpinned: track-latest stays drift-blind by design
+	case plan.Version.IsUnknown():
+		// A not-yet-known pin cannot be classified here; leave the plan alone.
+	case plan.Version.IsNull():
+		// Unpinned plan. Steady-state unpinned (state also unpinned and
+		// allow_prerelease and timeouts unchanged) stays drift-blind by
+		// design. But a pending unpinned update (pin cleared,
+		// allow_prerelease changed while unpinned, or a timeouts-only
+		// change) reinstalls the gallery latest, so the resulting
+		// installed_version/description may differ from the known state
+		// values planned via UseStateForUnknown — mark both unknown so
+		// Update can record the new latest (F02).
+		pinCleared := strings.TrimSpace(powershellModuleStringValue(state.Version)) != ""
+		allowPrereleaseChanged := !plan.AllowPrerelease.IsNull() && !plan.AllowPrerelease.IsUnknown() &&
+			!state.AllowPrerelease.IsNull() && !state.AllowPrerelease.IsUnknown() &&
+			plan.AllowPrerelease.ValueBool() != state.AllowPrerelease.ValueBool()
+		timeoutsChanged := !plan.Timeouts.Equal(state.Timeouts)
+		if pinCleared || allowPrereleaseChanged || timeoutsChanged {
+			plan.InstalledVersion = types.StringUnknown()
+			plan.Description = types.StringUnknown()
+			dirty = true
+		}
 	case state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown():
 		// nothing observed to compare against
 	case winclient.PowershellModuleVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()):
 		// pin satisfied
 	default:
 		plan.InstalledVersion = types.StringUnknown()
+		plan.Description = types.StringUnknown()
 		dirty = true
 	}
 	if dirty {

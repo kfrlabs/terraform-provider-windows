@@ -489,6 +489,13 @@ function Invoke-PSMRead([string]$Name, [string]$Pin) {
 // psPowershellModuleCreateBody adopts an already-present pinned (exact) or
 // unpinned (any) AllUsers version without installing, otherwise installs
 // and post-verifies. The repository preflight runs before any install.
+// The pinned install passes -Reinstall: reaching it means the exact pin
+// is absent (Get-PSMManagedInstalled -Version $Pin found nothing), yet a
+// same-numeric-base cousin (e.g. 6.1.0-rc1 when pinning stable 6.1.0)
+// may be present, and Install-PSResource without -Reinstall warns
+// "already installed" and no-ops in that case (F01). -Reinstall replaces
+// that single PSResourceGet slot per numeric version; different numeric
+// versions still install side-by-side.
 const psPowershellModuleCreateBody = `
 function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre) {
   if (-not (Test-PSMRepository $Repo)) { return }
@@ -500,7 +507,7 @@ function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
       Emit-OK (ConvertTo-PSMData $pick $Repo)
       return
     }
-    Invoke-PSMInstall $Name $Pin $Repo $Pre $false
+    Invoke-PSMInstall $Name $Pin $Repo $Pre $true
   } catch {
     Emit-PSMInstallErr $_.Exception.Message $Name $Pin $Repo $Pre
     return
@@ -510,9 +517,14 @@ function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
 `
 
 // psPowershellModuleUpdateBody converges in place. A pinned version that is
-// already present is adopted without reinstalling; a cleared pin reinstalls
-// the latest (-Reinstall) so the track-latest semantics take effect. The
-// repository preflight runs before any install.
+// already present (exact full-version match) is adopted without
+// reinstalling; otherwise the pinned install passes -Reinstall so a
+// same-numeric-base cousin already present (prerelease <-> stable of the
+// same base, e.g. 6.1.0-rc1 -> 6.1.0) is replaced instead of making
+// Install-PSResource warn "already installed" and no-op, which the
+// post-install check would then report as install_failed (F01). A cleared
+// pin reinstalls the latest (-Reinstall) so the track-latest semantics
+// take effect. The repository preflight runs before any install.
 const psPowershellModuleUpdateBody = `
 function Invoke-PSMUpdate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre) {
   if (-not (Test-PSMRepository $Repo)) { return }
@@ -523,7 +535,7 @@ function Invoke-PSMUpdate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
         Emit-OK (ConvertTo-PSMData $managed[0] $Repo)
         return
       }
-      Invoke-PSMInstall $Name $Pin $Repo $Pre $false
+      Invoke-PSMInstall $Name $Pin $Repo $Pre $true
     } else {
       Invoke-PSMInstall $Name $Pin $Repo $Pre $true
     }

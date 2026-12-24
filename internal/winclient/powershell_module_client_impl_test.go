@@ -20,7 +20,8 @@
 //   - transport error, timeout/cancel, missing/invalid envelope JSON,
 //     malformed payload parsing
 //   - PowerShell script-text invariants (AllUsers scope, trust flags,
-//     classifier kinds, inbox exclusion, repository preflight ordering)
+//     classifier kinds, inbox exclusion, repository preflight ordering,
+//     pinned installs forcing -Reinstall — F01 same-base cousin replace)
 package winclient
 
 import (
@@ -1078,6 +1079,90 @@ func TestCheckPowershellModuleConverged(t *testing.T) {
 	}
 }
 
+// F01: a pinned Create/Update that reaches the install path (exact pin
+// absent host-side) must invoke Install-PSResource with -Reinstall, so a
+// same-numeric-base cousin (6.1.0-rc1 present, pinning stable 6.1.0 — or
+// the symmetric stable -> prerelease transition) is replaced instead of
+// the cmdlet warning "already installed" and no-opping, which the
+// post-install check then reported as install_failed. The exact-pin
+// presence check preceding the install is what makes forcing safe: an
+// already-present exact pin is adopted without any install.
+func TestPowershellModulePinnedInstallUsesReinstall_F01(t *testing.T) {
+	installCall := "Invoke-PSMInstall $Name $Pin $Repo $Pre $true"
+	for _, tc := range []struct {
+		name    string
+		op      func(pm *PowershellModuleClientImpl) error
+		version string
+		body    string
+	}{
+		{
+			name: "create stable pin over prerelease cousin",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Create(context.Background(), PowershellModuleInput{Name: "Pester", Version: "6.1.0"})
+				return err
+			},
+			version: "6.1.0",
+			body:    psPowershellModuleCreateBody,
+		},
+		{
+			name: "update prerelease pin to stable pin same base",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Update(context.Background(), PowershellModuleInput{Name: "Pester", Version: "6.1.0"})
+				return err
+			},
+			version: "6.1.0",
+			body:    psPowershellModuleUpdateBody,
+		},
+		{
+			name: "update stable pin to prerelease pin same base",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Update(context.Background(), PowershellModuleInput{Name: "Pester", Version: "6.1.0-rc1", AllowPrerelease: true})
+				return err
+			},
+			version: "6.1.0-rc1",
+			body:    psPowershellModuleUpdateBody,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm := psmNewClient(t)
+			calls := 0
+			var script string
+			defer psmStubCapturing(psmOKEnvelope(t, psmFoundData("PSGallery", tc.version, "")), &script, &calls)()
+
+			if err := tc.op(pm); err != nil {
+				t.Fatalf("op: %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("calls = %d, want exactly 1 envelope call", calls)
+			}
+			if strings.Contains(script, "Invoke-PSMInstall $Name $Pin $Repo $Pre $false") {
+				t.Error("pinned install must not pass $false for -Reinstall (F01)")
+			}
+			if !strings.Contains(script, installCall) {
+				t.Errorf("script missing forced-reinstall install call %q", installCall)
+			}
+			if !strings.Contains(script, "$params['Reinstall'] = $true") {
+				t.Error("Invoke-PSMInstall must forward -Reinstall to Install-PSResource")
+			}
+			// The exact-pin presence check must precede the install call:
+			// forcing -Reinstall is only correct once the exact pin is
+			// known absent (so a present exact pin is adopted, not
+			// reinstalled, and a same-base cousin is the only thing the
+			// reinstall can replace). Scope the ordering to the
+			// Create/Update body, not the full captured script: the
+			// prepended header already contains the presence-check
+			// string inside Emit-PSMPostInstall, before either body,
+			// so a full-script Index comparison would pass vacuously
+			// even with the body's install moved ahead of its check.
+			checkIdx := strings.Index(tc.body, "Get-PSMManagedInstalled $Name $Pin")
+			installIdx := strings.Index(tc.body, installCall)
+			if checkIdx < 0 || installIdx < 0 || checkIdx > installIdx {
+				t.Errorf("exact-pin presence check must run before the forced-reinstall install in the operation body (check idx %d, install idx %d)", checkIdx, installIdx)
+			}
+		})
+	}
+}
+
 // -----------------------------------------------------------------------------
 // PowerShell script-text invariants
 // -----------------------------------------------------------------------------
@@ -1123,6 +1208,27 @@ func TestPowershellModuleScriptInvariants(t *testing.T) {
 	updateBody := psPowershellModuleUpdateBody
 	if strings.Index(updateBody, "Test-PSMRepository $Repo") > strings.Index(updateBody, "Invoke-PSMInstall") {
 		t.Error("update body must preflight the repository before installing")
+	}
+
+	// F01: the pinned install paths (reached only when the exact pin is
+	// absent) must pass -Reinstall so a same-numeric-base prerelease/stable
+	// cousin is replaced instead of warning "already installed" and
+	// no-opping. Create has the single pinned install; Update has the
+	// pinned install plus the unpinned track-latest install, both forced.
+	if strings.Contains(createBody, "Invoke-PSMInstall $Name $Pin $Repo $Pre $false") {
+		t.Error("create pinned install must use -Reinstall (F01), found $false")
+	}
+	if n := strings.Count(createBody, "Invoke-PSMInstall $Name $Pin $Repo $Pre $true"); n != 1 {
+		t.Errorf("create body must call Invoke-PSMInstall with $true exactly once, got %d", n)
+	}
+	if strings.Contains(updateBody, "Invoke-PSMInstall $Name $Pin $Repo $Pre $false") {
+		t.Error("update pinned install must use -Reinstall (F01), found $false")
+	}
+	if n := strings.Count(updateBody, "Invoke-PSMInstall $Name $Pin $Repo $Pre $true"); n != 2 {
+		t.Errorf("update body must call Invoke-PSMInstall with $true twice (pinned + unpinned), got %d", n)
+	}
+	if !strings.Contains(header, "if ($Reinstall) { $params['Reinstall'] = $true }") {
+		t.Error("Invoke-PSMInstall must forward $Reinstall as -Reinstall")
 	}
 
 	deleteBody := psPowershellModuleDeleteBody

@@ -20,7 +20,11 @@
 //	addPowershellModuleDiag      — structured (cause/context sorted) / plain
 //	ModifyPlan                   — pinned divergence marks installed_version
 //	                               unknown; satisfied, numeric-equal, unpinned
-//	                               and null plan/state stay untouched
+//	                               and null plan/state stay untouched;
+//	                               pin-cleared (and allow_prerelease or
+//	                               timeouts changes while unpinned) mark
+//	                               installed_version + description unknown
+//	                               (F02), steady unpinned stays drift-blind
 //	Create                       — happy (pinned/unpinned), typed errors,
 //	                               empty/nil client state, nil client,
 //	                               timeouts-bounded deadline
@@ -880,6 +884,103 @@ func TestPowershellModuleModifyPlan(t *testing.T) {
 	})
 	if got, _ := run(unknownPin, mkRaw("5.6.0", "5.5.0")); got.IsUnknown() {
 		t.Error("unknown plan version must not force an update")
+	}
+}
+
+// F02: clearing the pin (state pin known, plan pin null) triggers Update's
+// unpinned branch, which reinstalls the gallery latest — so the planned
+// installed_version/description must be unknown or Terraform core rejects
+// the new latest as an inconsistent result. The same applies to an
+// allow_prerelease-only change while unpinned and to a timeouts-only
+// change while unpinned. A steady-state unpinned resource (both
+// unpinned, allow_prerelease and timeouts unchanged) has no pending
+// update and must stay drift-blind (known values, no forced update).
+func TestPowershellModuleModifyPlan_PinClearedAndUnpinnedUpdate(t *testing.T) {
+	schema := psmUnitSchema(t)
+	ctx := context.Background()
+
+	mkWithTimeouts := func(pin string, allowPre bool, installed, desc string, timeoutsVal tftypes.Value) tftypes.Value {
+		version := tftypes.NewValue(tftypes.String, nil)
+		if pin != "" {
+			version = psmUnitStr(pin)
+		}
+		return psmUnitObj(t, map[string]tftypes.Value{
+			"id":                psmUnitStr("Pester"),
+			"name":              psmUnitStr("Pester"),
+			"version":           version,
+			"repository":        psmUnitStr("PSGallery"),
+			"allow_prerelease":  psmUnitBool(allowPre),
+			"installed_version": psmUnitStr(installed),
+			"description":       psmUnitStr(desc),
+			"timeouts":          timeoutsVal,
+		})
+	}
+	mk := func(pin string, allowPre bool, installed, desc string) tftypes.Value {
+		return mkWithTimeouts(pin, allowPre, installed, desc, psmUnitTimeoutsNull(t))
+	}
+	run := func(planRaw, stateRaw tftypes.Value) windowsPowershellModuleModel {
+		resp := &resource.ModifyPlanResponse{
+			Plan: tfsdk.Plan{Schema: schema, Raw: planRaw.Copy()},
+		}
+		r := &windowsPowershellModuleResource{}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schema, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schema, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+		}
+		var m windowsPowershellModuleModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+
+	// Pin cleared: state pin 5.4.0 / installed 5.4.0, plan unpinned.
+	got := run(mk("", false, "5.4.0", "old desc"), mk("5.4.0", false, "5.4.0", "old desc"))
+	if !got.InstalledVersion.IsUnknown() {
+		t.Errorf("pin-cleared plan must mark installed_version unknown, got %v", got.InstalledVersion)
+	}
+	if !got.Description.IsUnknown() {
+		t.Errorf("pin-cleared plan must mark description unknown, got %v", got.Description)
+	}
+
+	// Steady unpinned: both unpinned, allow_prerelease unchanged.
+	got = run(mk("", false, "5.5.0", "desc"), mk("", false, "5.5.0", "desc"))
+	if got.InstalledVersion.IsUnknown() || got.InstalledVersion.ValueString() != "5.5.0" {
+		t.Errorf("steady unpinned must stay drift-blind (known 5.5.0), got %v", got.InstalledVersion)
+	}
+	if got.Description.IsUnknown() || got.Description.ValueString() != "desc" {
+		t.Errorf("steady unpinned must keep known description, got %v", got.Description)
+	}
+
+	// allow_prerelease-only change while unpinned: the pending update
+	// reinstalls latest with the new -Prerelease flag.
+	got = run(mk("", true, "5.5.0", "desc"), mk("", false, "5.5.0", "desc"))
+	if !got.InstalledVersion.IsUnknown() || !got.Description.IsUnknown() {
+		t.Errorf("allow_prerelease change while unpinned must mark installed_version+description unknown, got installed=%v description=%v", got.InstalledVersion, got.Description)
+	}
+
+	// Timeouts-only change while unpinned (both unpinned, timeouts
+	// differ): a pending update in its own right, and Update's
+	// unpinned branch reinstalls gallery latest — same F02 marking.
+	got = run(mkWithTimeouts("", false, "5.5.0", "desc", psmUnitTimeouts(t, "update", "10m")), mk("", false, "5.5.0", "desc"))
+	if !got.InstalledVersion.IsUnknown() || !got.Description.IsUnknown() {
+		t.Errorf("timeouts-only change while unpinned must mark installed_version+description unknown, got installed=%v description=%v", got.InstalledVersion, got.Description)
+	}
+
+	// Pinned divergence also marks description unknown (the new pin's
+	// metadata may differ), alongside installed_version.
+	got = run(mk("5.6.0", false, "5.5.0", "old desc"), mk("5.5.0", false, "5.5.0", "old desc"))
+	if !got.InstalledVersion.IsUnknown() || !got.Description.IsUnknown() {
+		t.Errorf("pin mismatch must mark installed_version+description unknown, got installed=%v description=%v", got.InstalledVersion, got.Description)
+	}
+
+	// Satisfied pin with unchanged allow_prerelease stays known.
+	got = run(mk("5.5.0", false, "5.5.0", "desc"), mk("5.5.0", false, "5.5.0", "desc"))
+	if got.InstalledVersion.IsUnknown() || got.Description.IsUnknown() {
+		t.Errorf("satisfied pin must stay known, got installed=%v description=%v", got.InstalledVersion, got.Description)
 	}
 }
 
