@@ -38,11 +38,11 @@ output "winget_package_info" {
 
 ### Read-Only
 
-- `available_version` (String) Latest version available from the source catalog. Empty when the entry is ARP-only (legacy MSI/EXE visible to winget without a source).
+- `available_version` (String) Latest version known from the source catalog. Empty string means unknown (ARP-only entry, no catalog row, or availability probe degraded), NOT 'already latest' as a guarantee.
 - `id` (String) Synthesized data source id formatted as `"<source>:<package_id>"`. Recomputed on every Read.
 - `installed_version` (String) Currently installed version on the target host. Empty string when the package is present in the catalog but not installed.
 - `is_installed` (Boolean) `true` when `installed_version` is non-empty.
-- `is_update_available` (Boolean) `true` when both `installed_version` and `available_version` are non-empty and differ.
+- `is_update_available` (Boolean) `true` exactly when `available_version` is strictly newer than `installed_version` (both non-empty, per the provider's version comparison). `false` when equal (numeric-normalised), older, empty/unknown, or not clearly newer (differing non-numeric remainders).
 - `name` (String) `DisplayName` as reported by winget for the matched package.
 
 <a id="nestedatt--timeouts"></a>

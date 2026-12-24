@@ -212,6 +212,7 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 
 			"track_latest": schema.BoolAttribute{
 				Optional: true,
+				Computed: true,
 				Default:  booldefault.StaticBool(false),
 				Description: "Opt-in continuous tracking. When true (`version` must be null), " +
 					"Read learns the latest catalog version and ModifyPlan surfaces a pending " +
