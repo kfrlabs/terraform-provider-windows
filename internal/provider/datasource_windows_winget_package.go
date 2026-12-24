@@ -229,18 +229,15 @@ func (d *windowsWingetPackageDataSource) Read(ctx context.Context, req datasourc
 		effectiveSource = ""
 	}
 
-	// available_version is not currently surfaced by WingetPackageState; the
-	// client Read pipeline only returns the installed version. Echo empty
-	// strings / false flags rather than fabricating data.
 	out := windowsWingetPackageDataSourceModel{
 		ID:                types.StringValue(source + ":" + packageID),
 		PackageID:         types.StringValue(packageID),
 		Source:            types.StringValue(effectiveSource),
 		Name:              types.StringValue(remote.Name),
 		InstalledVersion:  types.StringValue(remote.InstalledVersion),
-		AvailableVersion:  types.StringValue(""),
+		AvailableVersion:  types.StringValue(remote.AvailableVersion),
 		IsInstalled:       types.BoolValue(remote.InstalledVersion != ""),
-		IsUpdateAvailable: types.BoolValue(false),
+		IsUpdateAvailable: types.BoolValue(winclient.WingetVersionIsNewer(remote.AvailableVersion, remote.InstalledVersion)),
 		Timeouts:          config.Timeouts,
 	}
 

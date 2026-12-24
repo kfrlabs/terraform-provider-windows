@@ -223,10 +223,16 @@ function Invoke-Winget([string[]]$WgArgs, [int]$TimeoutSec = 120) {
   }
 }
 
-# Parses the fixed-width table printed by "winget list". The header is located
+# Parses the fixed-width table printed by "winget list" (and, with a wider
+# column count, the "winget upgrade" availability listing — see spike.md, the
+# LAB 203 spike evidence in work/winget_package/spike.md). The header is located
 # through the dashed separator line and columns are taken by order
-# (Name, Id, Version), so the parser does not depend on the OS language.
-function ConvertFrom-WGTable([string]$Text) {
+# (Name, Id, Version, ...), so the parser does not depend on the OS language:
+# header labels are never matched, only their token offsets. $ColumnCount is
+# parameterised (default 3, the historical list shape); the availability probe
+# passes 4 and reads Available from cell index 3, its Source cell (index 4)
+# being present only in the no---source 5-column shape captured in spike.md.
+function ConvertFrom-WGTable([string]$Text, [int]$ColumnCount = 3) {
   # Progress spinners rewrite a line with carriage returns: keep the last part
   $lines = @($Text -split '\r?\n' | ForEach-Object { ($_ -split '\r')[-1] })
   $sep = -1
@@ -235,14 +241,19 @@ function ConvertFrom-WGTable([string]$Text) {
   }
   if ($sep -lt 0) { return @() }
   $starts = @([regex]::Matches($lines[$sep - 1], '\S+') | ForEach-Object { $_.Index })
-  if ($starts.Count -lt 3) { return @() }
+  if ($starts.Count -lt $ColumnCount) { return @() }
+  # Probe mode (ColumnCount >= 4) also captures a Source cell when the actual
+  # header carries more columns than requested (the 5-column no---source
+  # shape in spike.md (a1)); the list call site (3) is unaffected.
+  $cellCount = $ColumnCount
+  if (($ColumnCount -ge 4) -and ($starts.Count -gt $ColumnCount)) { $cellCount = $starts.Count }
 
   $rows = @()
   for ($i = $sep + 1; $i -lt $lines.Count; $i++) {
     $line = $lines[$i]
     if ($line.Trim() -eq '') { break }
     $cells = @()
-    for ($c = 0; $c -lt 3; $c++) {
+    for ($c = 0; $c -lt $cellCount; $c++) {
       $s = $starts[$c]
       $e = if ($c -lt $starts.Count - 1) { $starts[$c + 1] } else { $line.Length }
       if ($s -ge $line.Length) {
@@ -251,11 +262,18 @@ function ConvertFrom-WGTable([string]$Text) {
         $cells += $line.Substring($s, [Math]::Min($e - $s, $line.Length - $s)).Trim()
       }
     }
-    $rows += [pscustomobject]@{
+    $row = [pscustomobject]@{
       Name    = $cells[0]
       Id      = $cells[1]
       Version = ($cells[2] -replace '^[<>~]\s*', '')
     }
+    if ($ColumnCount -ge 4) {
+      $row | Add-Member -NotePropertyName Available -NotePropertyValue ($cells[3] -replace '^[<>~]\s*', '')
+    }
+    if ($cellCount -ge 5) {
+      $row | Add-Member -NotePropertyName Source -NotePropertyValue $cells[4]
+    }
+    $rows += $row
   }
   return $rows
 }
@@ -279,6 +297,61 @@ function Get-VersionFromExport([string]$Id, [string]$Src) {
   }
 }
 
+# Availability probe (candidate (a) of spike.md, work/winget_package/spike.md):
+# "winget upgrade --source <Src> --accept-source-agreements --disable-interactivity"
+# lists every upgradable package of that source (no --id: with an id, winget
+# would perform the upgrade instead of listing). Captured on LAB 203 (fr-FR,
+# winget 1.30.320.0): exit 0, 4-column table (Name, Id, Version, Available —
+# header token starts 0/26/47/58, 68-dash separator), Available is cell index
+# 3; already-latest and ARP-only packages are absent rows. Position-based
+# parsing only (ConvertFrom-WGTable 4); header labels are never matched.
+# RETURNS the available version string, or '' when unknown. NEVER throws:
+# probe failures degrade per Q3 — Classify-WG source_unreachable sleeps 5s
+# and retries once, resource_in_use sleeps 5/15/30s (three retries), every
+# other non-zero kind (including the $WG_NO_UPDATE benign family and
+# $WG_NO_APPS) degrades immediately, and any caught error (incl. the 120s
+# Invoke-Winget timeout) degrades to ''. Main-operation failures are NOT
+# handled here and keep their existing propagation.
+function Get-WPAvailableVersion([string]$Id, [string]$Src) {
+  try {
+    $netRetried = $false
+    $busyDelays = @(5, 15, 30)
+    $busyIdx = 0
+    while ($true) {
+      $r = Invoke-Winget @('upgrade', '--source', $Src, '--accept-source-agreements', '--disable-interactivity') 120
+      if ($r.ExitCode -eq 0) {
+        foreach ($row in @(ConvertFrom-WGTable $r.Output 4)) {
+          if ([string]$row.Id -ieq $Id) {
+            # With --source, winget omits the Source column (spike.md (a2));
+            # when a Source cell is carried (the 5-column shape, spike.md
+            # (a1)), the row must match the requested source exactly.
+            if (($row.PSObject.Properties.Name -contains 'Source') -and ([string]$row.Source -ne '') -and ([string]$row.Source -ine $Src)) { continue }
+            $avail = [string]$row.Available
+            if ($avail.Contains([string][char]0x2026)) { return '' }
+            return $avail
+          }
+        }
+        return ''
+      }
+      if ($r.ExitCode -in $WG_NO_UPDATE) { return '' }
+      $kind = Classify-WG $r.ExitCode $false
+      if (($kind -eq 'source_unreachable') -and (-not $netRetried)) {
+        $netRetried = $true
+        Start-Sleep -Seconds 5
+        continue
+      }
+      if (($kind -eq 'resource_in_use') -and ($busyIdx -lt $busyDelays.Count)) {
+        Start-Sleep -Seconds $busyDelays[$busyIdx]
+        $busyIdx++
+        continue
+      }
+      return ''
+    }
+  } catch {
+    return ''
+  }
+}
+
 # Returns the installed state of one package, or $null when it is not installed.
 # Throws (via Throw-WGFailure) on any other winget failure.
 function Get-WPState([string]$Id, [string]$Src) {
@@ -293,10 +366,15 @@ function Get-WPState([string]$Id, [string]$Src) {
   # winget truncates long cells with an ellipsis when its output is redirected
   if ($ver -eq '' -or $ver.Contains([string][char]0x2026)) { $ver = Get-VersionFromExport $Id $Src }
 
+  # Availability probe (Q1 always-probe): degrades to '' inside
+  # Get-WPAvailableVersion and never fails this read (spike.md).
+  $avail = Get-WPAvailableVersion $Id $Src
+
   return [ordered]@{
     package_id        = $Id
     source            = $Src
     installed_version = $ver
+    available_version = $avail
     name              = $name
     reboot_required   = $false
   }
@@ -362,7 +440,7 @@ try {
 
   $state = Get-WPState $wpId $wpSrc
   if ($null -eq $state) {
-    $state = [ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; name = ''; reboot_required = $false }
+    $state = [ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; available_version = ''; name = ''; reboot_required = $false }
   }
   $state['reboot_required'] = $reboot
   Emit-OK $state
@@ -401,7 +479,7 @@ try {
 
   $state = Get-WPState $wpId $wpSrc
   if ($null -eq $state) {
-    $state = [ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; name = ''; reboot_required = $false }
+    $state = [ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; available_version = ''; name = ''; reboot_required = $false }
   }
   $state['reboot_required'] = $reboot
   Emit-OK $state
@@ -428,7 +506,7 @@ try {
     Emit-WGErr $r.ExitCode ('winget uninstall failed for ' + $wpId + ' from ' + $wpSrc) (Get-WGTail $r) $false $ctx
     return
   }
-  Emit-OK ([ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; name = ''; reboot_required = $reboot })
+  Emit-OK ([ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; available_version = ''; name = ''; reboot_required = $reboot })
 } catch {
   Emit-FromCatch $_ $ctx $false
 }
@@ -444,6 +522,7 @@ type wpJSONState struct {
 	PackageID        string `json:"package_id"`
 	Source           string `json:"source"`
 	InstalledVersion string `json:"installed_version"`
+	AvailableVersion string `json:"available_version"`
 	Name             string `json:"name"`
 	RebootRequired   bool   `json:"reboot_required"`
 }
@@ -498,6 +577,7 @@ func parseWPState(resp *psResponse) (*WingetPackageState, error) {
 		PackageID:        js.PackageID,
 		Source:           js.Source,
 		InstalledVersion: js.InstalledVersion,
+		AvailableVersion: js.AvailableVersion,
 		Name:             js.Name,
 		RebootRequired:   js.RebootRequired,
 	}, nil
@@ -616,6 +696,91 @@ func (w *WingetPackageClientImpl) Read(ctx context.Context, packageID, source st
 	return parseWPState(resp)
 }
 
+// WingetVersionCompare orders two winget version strings, returning
+// -1, 0 or +1. Numeric head components are compared left-to-right with
+// missing components counting as 0 ("7.7" == "7.7.0"); the first differing
+// component decides regardless of remainders. When the numeric heads are
+// equal, the remainders decide by ordinary Go string order (equal
+// remainders compare 0). Invariant: WingetVersionCompare(a, b) == 0 iff
+// WingetVersionsEqual(a, b), including the trailing-dot quirk where
+// splitVersionHead("1.2.") yields remainder "." (so "1.2." > "1.2").
+// Empty strings inherit the padded arithmetic: Compare("", "") == 0,
+// Compare("", "1.0") == -1, Compare("", "0.0") == 0 — callers needing a
+// conservative "clearly newer" test must use WingetVersionIsNewer.
+func WingetVersionCompare(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aNums, aRest := splitVersionHead(a)
+	bNums, bRest := splitVersionHead(b)
+	n := len(aNums)
+	if len(bNums) > n {
+		n = len(bNums)
+	}
+	for i := 0; i < n; i++ {
+		var av, bv int
+		if i < len(aNums) {
+			av = aNums[i]
+		}
+		if i < len(bNums) {
+			bv = bNums[i]
+		}
+		if av != bv {
+			if av < bv {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case aRest == bRest:
+		return 0
+	case aRest < bRest:
+		return -1
+	default:
+		return 1
+	}
+}
+
+// WingetVersionIsNewer reports whether available is strictly newer than
+// installed under the conservative clearly-newer rule used for
+// is_update_available, ModifyPlan's track branch and the tracked
+// post-condition. It is deliberately stricter than
+// WingetVersionCompare(available, installed) > 0: it returns true iff
+// both strings are non-empty, their non-numeric remainders are equal,
+// and the numeric head of available is strictly greater at the first
+// differing (zero-padded) component. Equal-normalised versions
+// ("7.7" vs "7.7.0"), older available versions, empty/unknown sides and
+// differing remainders ("1.2-beta" vs "1.2", trailing-dot pairs) are all
+// false — a conservative miss, never a spurious trigger or downgrade.
+func WingetVersionIsNewer(available, installed string) bool {
+	if available == "" || installed == "" {
+		return false
+	}
+	aNums, aRest := splitVersionHead(available)
+	iNums, iRest := splitVersionHead(installed)
+	if aRest != iRest {
+		return false
+	}
+	n := len(aNums)
+	if len(iNums) > n {
+		n = len(iNums)
+	}
+	for i := 0; i < n; i++ {
+		var av, iv int
+		if i < len(aNums) {
+			av = aNums[i]
+		}
+		if i < len(iNums) {
+			iv = iNums[i]
+		}
+		if av != iv {
+			return av > iv
+		}
+	}
+	return false
+}
+
 // WingetVersionsEqual reports whether a pinned winget version and an
 // installed version denote the same release. Comparison is numeric per
 // dot-separated component (missing components count as 0, so "7.7"
@@ -724,6 +889,19 @@ func (w *WingetPackageClientImpl) Update(ctx context.Context, input WingetPackag
 			fmt.Sprintf("winget upgrade of %q did not converge: version %q requested but %q is installed (winget cannot upgrade across installer technologies — uninstall the package and install the requested version)", input.PackageID, input.Version, state.InstalledVersion),
 			nil,
 			map[string]string{"package_id": input.PackageID, "installed_version": state.InstalledVersion, "desired_version": input.Version})
+	}
+	// Tracked post-condition (Q4): evaluated only for an unpinned tracked
+	// upgrade (Version == "" && TrackLatest). The pinned branch above wins
+	// whenever Version != "" (TrackLatest is ignored there), and a legacy
+	// Version == "" && !TrackLatest call keeps today's upgrade-to-latest
+	// behaviour with no post-condition. An empty AvailableVersion (probe
+	// degraded / ARP-only) accepts: non-convergence cannot be proven.
+	if input.Version == "" && input.TrackLatest && state != nil && state.InstalledVersion != "" &&
+		state.AvailableVersion != "" && WingetVersionIsNewer(state.AvailableVersion, state.InstalledVersion) {
+		return nil, NewWingetPackageError(WingetPackageErrorUpgradeNotConverged,
+			fmt.Sprintf("winget upgrade of %q did not converge to the latest known version: still at version %q but catalog latest %q is available (re-run terraform apply to retry; if it persists, uninstall the package and install the latest version)", input.PackageID, state.InstalledVersion, state.AvailableVersion),
+			nil,
+			map[string]string{"package_id": input.PackageID, "installed_version": state.InstalledVersion, "available_version": state.AvailableVersion, "desired_version": "latest"})
 	}
 	return state, nil
 }
