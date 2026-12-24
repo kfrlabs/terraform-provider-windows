@@ -424,6 +424,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 		NewWindowsPartitionResource,
 		NewWindowsPowerPlanResource,
 		NewWindowsPowershellModuleResource,
+		NewWindowsPowershellProfileResource,
 		NewWindowsRegistryValueResource,
 		NewWindowsRegistryKeyResource,
 		NewWindowsScheduledTaskResource,
