@@ -393,6 +393,25 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psCapabilityDeleteBody", Render: func(s string) (string, error) {
 			return psCapabilityHeader + "\n" + psCapabilityDeleteBody + "\nif (Ensure-CapabilityCmdlets) { Invoke-CapabilityRemove -Name " + psQuote(s) + " }\n", nil
 		}},
+		{Name: "psPowershellModuleReadBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("if (Ensure-PowerShellModuleEngine) { Invoke-PSMRead -Name %s -Pin %s }",
+				psQuote(s), psQuote(s))
+			return psPowershellModuleHeader + "\n" + psPowershellModuleReadBody + "\n" + call + "\n", nil
+		}},
+		{Name: "psPowershellModuleCreateBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("if (Ensure-PowerShellModuleEngine) { Invoke-PSMCreate -Name %s -Pin %s -Repo %s -Pre:$%s }",
+				psQuote(s), psQuote(s), psQuote(s), psBool(false))
+			return psPowershellModuleHeader + "\n" + psPowershellModuleCreateBody + "\n" + call + "\n", nil
+		}},
+		{Name: "psPowershellModuleUpdateBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("if (Ensure-PowerShellModuleEngine) { Invoke-PSMUpdate -Name %s -Pin %s -Repo %s -Pre:$%s }",
+				psQuote(s), psQuote(s), psQuote(s), psBool(false))
+			return psPowershellModuleHeader + "\n" + psPowershellModuleUpdateBody + "\n" + call + "\n", nil
+		}},
+		{Name: "psPowershellModuleDeleteBody", Render: func(s string) (string, error) {
+			call := fmt.Sprintf("Invoke-PSMDeleteEntry -Name %s -Pin %s", psQuote(s), psQuote(s))
+			return psPowershellModuleHeader + "\n" + psPowershellModuleDeleteBody + "\n" + call + "\n", nil
+		}},
 		{Name: "psDirectoryCreateBody", Render: func(s string) (string, error) {
 			attrs, err := NormaliseDirectoryAttributes([]string{"readonly"})
 			if err != nil {
@@ -850,6 +869,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "wpHeader", Unseeded: true, Render: psParseOk(wpHeader)},
 		{Name: "dscPsHeader", Unseeded: true, Render: psParseOk(dscPsHeader)},
 		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
+		{Name: "psPowershellModuleHeader", Unseeded: true, Render: psParseOk(psPowershellModuleHeader)},
 
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses
