@@ -475,6 +475,7 @@ func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.Dat
 		NewWindowsPartitionDataSource,
 		NewWindowsPowerPlanDataSource,
 		NewWindowsPowershellModuleDataSource,
+		NewWindowsPowershellProfileDataSource,
 		NewWindowsRegistryValueDataSource,
 		NewWindowsRegistryKeyDataSource,
 		NewWindowsScheduledTaskDataSource,
