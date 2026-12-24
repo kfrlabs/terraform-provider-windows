@@ -73,7 +73,7 @@ terraform {
   required_providers {
     windows = {
       source  = "kfrlabs/windows"
-      version = "~> 0.6"
+      version = "~> 0.7"
     }
   }
 }
