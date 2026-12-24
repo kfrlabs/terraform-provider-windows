@@ -28,6 +28,16 @@ All notable changes to this project will be documented in this file.
   pass `-TrustRepository -AcceptLicense -Confirm:$false` (naming the
   repository in config is the trust decision) and never fall back to
   CurrentUser scope. Import by bare module name.
+- `windows_powershell_profile` resource: declaratively manages a
+  PowerShell profile file (`$PROFILE`) on a remote Windows host — the
+  path is resolved host-side from `edition` (`pwsh`/`powershell`) ×
+  `profile_type` (never configured, never guessed) and content comes
+  from exactly one of `content` / `content_base64` / `content_wo` +
+  `content_wo_version` / `source`, encoded with `encoding` (`utf8bom`
+  default) and written verbatim with SHA-256 drift detection. Primary
+  use: a machine-wide profile that auto-loads modules installed by
+  `windows_powershell_module`. Import by composite
+  `<edition>:<profile_type>` ID.
 - `windows_winget_package` resource (#527): opt-in `track_latest` mode
   (`version` must be null) that converges the installed package to the
   latest catalog version whenever a strictly newer version is known —
@@ -66,6 +76,14 @@ All notable changes to this project will be documented in this file.
   (or the pinned version) is absent from AllUsers scope (CurrentUser-only
   and inbox `$PSHOME` modules included). Requires PowerShell 7.4+ (`pwsh`)
   with `Microsoft.PowerShell.PSResourceGet` on the target host.
+- `windows_powershell_profile` data source: reads the observed metadata
+  (resolved path, SHA-256, size, last write time) of an existing
+  PowerShell profile file on a remote Windows host without managing it —
+  lookup by `edition` (`pwsh`/`powershell`) × `profile_type`, synthesizes
+  `id` as `<edition>:<profile_type>`, and errors `not_found` when the
+  profile file is absent. Metadata-only: profile content is never
+  returned. `current_user_*` types resolve against the SSH session
+  account's profile.
 
 #### Changed
 

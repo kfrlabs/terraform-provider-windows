@@ -871,6 +871,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psPagefileHeader", Unseeded: true, Render: psParseOk(psPagefileHeader)},
 		{Name: "psUpdateSettingsHeader", Unseeded: true, Render: psParseOk(psUpdateSettingsHeader)},
 		{Name: "psPowershellModuleHeader", Unseeded: true, Render: psParseOk(psPowershellModuleHeader)},
+		{Name: "psPowershellProfileHeader", Unseeded: true, Render: psParseOk(psPowershellProfileHeader)},
 		{Name: "buildUpdateSettingsGetScript", Unseeded: true, Render: func(string) (string, error) { return buildUpdateSettingsGetScript(), nil }},
 		{Name: "buildUpdateSettingsPendingScript", Unseeded: true, Render: func(string) (string, error) { return buildUpdateSettingsPendingScript(), nil }},
 		{Name: "buildUpdateSettingsSetScript", Render: func(s string) (string, error) {
