@@ -1086,17 +1086,20 @@ func TestWingetModifyPlan_PinMismatchForcesUpdate(t *testing.T) {
 		return m
 	}
 	assertAllUnknown := func(name string, m windowsWingetPackageModel) {
-		if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() {
-			t.Errorf("%s: installed_version, available_version and is_update_available must all be unknown, got installed=%v available=%v is_update=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+		if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() || !m.Name.IsUnknown() {
+			t.Errorf("%s: installed_version, available_version, is_update_available and name must all be unknown, got installed=%v available=%v is_update=%v name=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
 		}
 	}
 	assertNoneUnknown := func(name string, m windowsWingetPackageModel, wantInstalled, wantAvail string, wantIsUpdate bool) {
-		if m.InstalledVersion.IsUnknown() || m.AvailableVersion.IsUnknown() || m.IsUpdateAvailable.IsUnknown() {
-			t.Errorf("%s: no computed attribute must be marked unknown, got installed=%v available=%v is_update=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+		if m.InstalledVersion.IsUnknown() || m.AvailableVersion.IsUnknown() || m.IsUpdateAvailable.IsUnknown() || m.Name.IsUnknown() {
+			t.Errorf("%s: no computed attribute must be marked unknown, got installed=%v available=%v is_update=%v name=%v", name, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
 			return
 		}
 		if m.InstalledVersion.ValueString() != wantInstalled || m.AvailableVersion.ValueString() != wantAvail || m.IsUpdateAvailable.ValueBool() != wantIsUpdate {
 			t.Errorf("%s: planned values must be preserved (installed=%q available=%q is_update=%v), got installed=%v available=%v is_update=%v", name, wantInstalled, wantAvail, wantIsUpdate, m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+		}
+		if m.Name.ValueString() != "PowerShell 7-x64" {
+			t.Errorf("%s: planned name must be preserved, got name=%v", name, m.Name)
 		}
 	}
 
@@ -1245,11 +1248,15 @@ func TestWingetModifyPlan_TrackLatest(t *testing.T) {
 			m := run(planRaw, stateRaw)
 			if tc.wantUnknown {
 				// F01: the triggering branch must mark all three
-				// recomputed attributes unknown, not only installed.
-				if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() {
-					t.Errorf("installed_version, available_version and is_update_available must all be unknown, got installed=%v available=%v is_update=%v", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable)
+				// recomputed attributes unknown, not only installed
+				// (F02: name alongside, rewritten by the same Update).
+				if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() || !m.Name.IsUnknown() {
+					t.Errorf("installed_version, available_version, is_update_available and name must all be unknown, got installed=%v available=%v is_update=%v name=%v", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
 				}
 				return
+			}
+			if m.Name.IsUnknown() {
+				t.Errorf("name must stay known on a no-mark case, got %v", m.Name)
 			}
 			// No-change cases: ModifyPlan must mark nothing. Installed
 			// stays known with its planned value (existing assertion);
@@ -1273,6 +1280,248 @@ func TestWingetModifyPlan_TrackLatest(t *testing.T) {
 			}
 			if tc.planIsUpdate.IsKnown() && !tc.planIsUpdate.IsNull() && !m.IsUpdateAvailable.IsUnknown() && !tftypes.NewValue(tftypes.Bool, m.IsUpdateAvailable.ValueBool()).Equal(tc.planIsUpdate) {
 				t.Errorf("is_update_available = %v, want planned value preserved", m.IsUpdateAvailable.ValueBool())
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan — pin-clear and config-diff trigger (F02)
+// ---------------------------------------------------------------------------
+
+// F02 (acc run 2612241045, scenario 09): pin-clear (version -> null,
+// track_latest omitted/false) reaches client.Update (case 4) on the config
+// diff alone, but Branch 3 marked nothing, so the recomputed trio contradicted
+// the known planned values at apply. Any non-freeze config diff reaching
+// client.Update (pin-clear, version diff, track diff, timeouts diff) must
+// mark installed_version/available_version/is_update_available/name unknown,
+// computed before the Branch 1/2 early returns. The true->false freeze and
+// the legacy/import settle (state track/version null/unknown) must mark
+// nothing, as must drift-blind false+null with no config diff.
+func TestWingetModifyPlan_PinClearAndConfigDiff(t *testing.T) {
+	r := &windowsWingetPackageResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	ctx := context.Background()
+
+	strV := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	nullStr := tftypes.NewValue(tftypes.String, nil)
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	boolV := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	nullBool := tftypes.NewValue(tftypes.Bool, nil)
+	nullTimeouts := wpNullTimeoutsValue()
+	timeout5s := wpTimeoutsWithRead("5s")
+
+	mk := func(version, installed, avail, track, isUpdate, timeouts tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(wpSchemaObjectType(), map[string]tftypes.Value{
+			"id": strV("winget:Microsoft.PowerShell"), "package_id": strV("Microsoft.PowerShell"),
+			"source": strV("winget"), "override": nullStr, "name": strV("PowerShell 7-x64"),
+			"timeouts": timeouts, "version": version, "installed_version": installed,
+			"available_version": avail, "track_latest": track, "is_update_available": isUpdate,
+		})
+	}
+	run := func(planRaw, stateRaw tftypes.Value) windowsWingetPackageModel {
+		plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
+		resp := &resource.ModifyPlanResponse{Plan: plan}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schemaResp.Schema, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+		}
+		var m windowsWingetPackageModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+
+	cases := []struct {
+		name string
+
+		planVersion   tftypes.Value
+		planInstalled tftypes.Value
+		planAvail     tftypes.Value
+		planTrack     tftypes.Value
+		planIsUpdate  tftypes.Value
+		planTimeouts  tftypes.Value
+
+		stateVersion   tftypes.Value
+		stateInstalled tftypes.Value
+		stateAvail     tftypes.Value
+		stateTrack     tftypes.Value
+		stateIsUpdate  tftypes.Value
+		stateTimeouts  tftypes.Value
+
+		wantUnknown bool
+	}{
+		{
+			// (a) Pin-clear live shape: state pin "8.9.8.1" -> plan null,
+			// track false both, newer available known.
+			name:        "pin-clear marks all",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: strV("8.9.8.1"), stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (b) Pin-clear with plan track null (omitted settle) and
+			// prior track false.
+			name:        "pin-clear plan track null marks all",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: nullBool, planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: strV("8.9.8.1"), stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (c) Pin-clear at latest: no newer-version requirement.
+			name:        "pin-clear at latest marks all",
+			planVersion: nullStr, planInstalled: strV("8.9.9.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: strV("8.9.9.1"), stateInstalled: strV("8.9.9.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (d) Timeouts-only diff on false+null.
+			name:        "timeouts-only diff marks all",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: timeout5s,
+			stateVersion: nullStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (d-neg) Timeouts identical on false+null: plan and state
+			// timeouts are both the known timeout5s value, so no diff
+			// reaches Update and nothing is marked unknown.
+			name:        "timeouts identical marks nothing",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: timeout5s,
+			stateVersion: nullStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: timeout5s,
+			wantUnknown: false,
+		},
+		{
+			// (e) Track false->true with Branch-2 guard failing (empty
+			// available): track diff triggers despite Branch 2.
+			name:        "track false-to-true empty available marks all",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV(""), planTrack: boolV(true), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV(""), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (e) Track false->true, available equal-normalised to
+			// installed: Branch-2 guard fails, track diff triggers.
+			name:        "track false-to-true equal available marks all",
+			planVersion: nullStr, planInstalled: strV("7.7.0"), planAvail: strV("7.7"), planTrack: boolV(true), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.7.0"), stateAvail: strV("7.7"), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (f) Satisfied pin + timeouts diff: the Branch-1 satisfied
+			// early return must not bypass the config-diff trigger.
+			name:        "satisfied pin with timeouts diff marks all",
+			planVersion: strV("7.7.0"), planInstalled: strV("7.7.0"), planAvail: strV("7.7.0"), planTrack: boolV(false), planIsUpdate: boolV(false), planTimeouts: timeout5s,
+			stateVersion: strV("7.7.0"), stateInstalled: strV("7.7.0"), stateAvail: strV("7.7.0"), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (g) Version change to a pin already satisfied by installed:
+			// Branch 1 is satisfied, but version diff triggers.
+			name:        "version change to satisfied pin marks all",
+			planVersion: strV("7.7.0"), planInstalled: strV("7.7.0"), planAvail: strV("7.7.0"), planTrack: boolV(false), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: strV("7.4.6.0"), stateInstalled: strV("7.7.0"), stateAvail: strV("7.7.0"), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: true,
+		},
+		{
+			// (h) Freeze true->false with newer available known: marks
+			// nothing (Update case 3 is Read-only).
+			name:        "freeze true-to-false marks nothing",
+			planVersion: nullStr, planInstalled: strV("7.4.6.0"), planAvail: strV("7.7.0"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.4.6.0"), stateAvail: strV("7.7.0"), stateTrack: boolV(true), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// Freeze with plan track null counting as false (mirror
+			// Update), prior state track known-true.
+			name:        "freeze plan track null marks nothing",
+			planVersion: nullStr, planInstalled: strV("7.4.6.0"), planAvail: strV("7.7.0"), planTrack: nullBool, planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.4.6.0"), stateAvail: strV("7.7.0"), stateTrack: boolV(true), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (i) Legacy settle: state track null -> plan false, state
+			// version null -> plan null, newer available known.
+			name:        "legacy null track settle marks nothing",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: nullBool, stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (j) Import/legacy shape: state version unknown, plan
+			// version null, track null->false.
+			name:        "import state version unknown settle marks nothing",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: unkStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: nullBool, stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (k) Drift-blind false+null, no config diff, newer
+			// available known: plan exit 0 preserved.
+			name:        "drift-blind false null marks nothing",
+			planVersion: nullStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (l) Satisfied pin, timeouts unchanged: marks nothing.
+			name:        "satisfied pin marks nothing",
+			planVersion: strV("7.7.0"), planInstalled: strV("7.7.0"), planAvail: strV("7.7.0"), planTrack: boolV(false), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: strV("7.7.0"), stateInstalled: strV("7.7.0"), stateAvail: strV("7.7.0"), stateTrack: boolV(false), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (m) Track true + equal-normalised available, track
+			// unchanged (true both): marks nothing.
+			name:        "track true equal marks nothing",
+			planVersion: nullStr, planInstalled: strV("7.7.0"), planAvail: strV("7.7"), planTrack: boolV(true), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.7.0"), stateAvail: strV("7.7"), stateTrack: boolV(true), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (m) Track true + empty available, track unchanged.
+			name:        "track true empty marks nothing",
+			planVersion: nullStr, planInstalled: strV("7.4.6.0"), planAvail: strV(""), planTrack: boolV(true), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.4.6.0"), stateAvail: strV(""), stateTrack: boolV(true), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (m) Track true + older available, track unchanged.
+			name:        "track true older marks nothing",
+			planVersion: nullStr, planInstalled: strV("7.7.0"), planAvail: strV("7.4.6.0"), planTrack: boolV(true), planIsUpdate: boolV(false), planTimeouts: nullTimeouts,
+			stateVersion: nullStr, stateInstalled: strV("7.7.0"), stateAvail: strV("7.4.6.0"), stateTrack: boolV(true), stateIsUpdate: boolV(false), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+		{
+			// (n) Plan version unknown with state version known and no
+			// other diff: proves no diff, marks nothing.
+			name:        "plan version unknown marks nothing",
+			planVersion: unkStr, planInstalled: strV("8.9.8.1"), planAvail: strV("8.9.9.1"), planTrack: boolV(false), planIsUpdate: boolV(true), planTimeouts: nullTimeouts,
+			stateVersion: strV("8.9.8.1"), stateInstalled: strV("8.9.8.1"), stateAvail: strV("8.9.9.1"), stateTrack: boolV(false), stateIsUpdate: boolV(true), stateTimeouts: nullTimeouts,
+			wantUnknown: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			planRaw := mk(tc.planVersion, tc.planInstalled, tc.planAvail, tc.planTrack, tc.planIsUpdate, tc.planTimeouts)
+			stateRaw := mk(tc.stateVersion, tc.stateInstalled, tc.stateAvail, tc.stateTrack, tc.stateIsUpdate, tc.stateTimeouts)
+			m := run(planRaw, stateRaw)
+			if tc.wantUnknown {
+				if !m.InstalledVersion.IsUnknown() || !m.AvailableVersion.IsUnknown() || !m.IsUpdateAvailable.IsUnknown() || !m.Name.IsUnknown() {
+					t.Errorf("installed_version, available_version, is_update_available and name must all be unknown, got installed=%v available=%v is_update=%v name=%v", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
+				}
+				return
+			}
+			if m.InstalledVersion.IsUnknown() || m.AvailableVersion.IsUnknown() || m.IsUpdateAvailable.IsUnknown() || m.Name.IsUnknown() {
+				t.Errorf("no computed attribute must be marked unknown, got installed=%v available=%v is_update=%v name=%v", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
+				return
+			}
+			if !tftypes.NewValue(tftypes.String, m.InstalledVersion.ValueString()).Equal(tc.planInstalled) || !tftypes.NewValue(tftypes.String, m.AvailableVersion.ValueString()).Equal(tc.planAvail) || !tftypes.NewValue(tftypes.Bool, m.IsUpdateAvailable.ValueBool()).Equal(tc.planIsUpdate) || m.Name.ValueString() != "PowerShell 7-x64" {
+				t.Errorf("planned values must be preserved (installed=%v available=%v is_update=%v name=%q), got installed=%v available=%v is_update=%v name=%v", tc.planInstalled, tc.planAvail, tc.planIsUpdate, "PowerShell 7-x64", m.InstalledVersion, m.AvailableVersion, m.IsUpdateAvailable, m.Name)
 			}
 		})
 	}

@@ -298,12 +298,13 @@ func (r *windowsWingetPackageResource) Configure(_ context.Context, req resource
 }
 
 // ModifyPlan surfaces a pending upgrade as a planned update by marking
-// plan.InstalledVersion, plan.AvailableVersion and plan.IsUpdateAvailable
-// unknown. The availability pair must be marked alongside installed_version:
-// both are Computed with UseStateForUnknown, and Update recomputes them
-// from the post-upgrade state (reaching the catalog latest flips them to
-// ""/false), so leaving them known would contradict the applied result
-// ("Provider produced inconsistent result after apply", F01).
+// plan.InstalledVersion, plan.AvailableVersion, plan.IsUpdateAvailable and
+// plan.Name unknown. The availability pair must be marked alongside
+// installed_version: all are Computed with UseStateForUnknown, and Update
+// recomputes them (and Name) from the post-upgrade state (reaching the
+// catalog latest flips the pair to ""/false), so leaving them known would
+// contradict the applied result ("Provider produced inconsistent result
+// after apply", F01/F02).
 //
 // Branch 1 (pinned, plan.Version set) is the pre-enhancement behaviour:
 // without it, a silently unconverged upgrade (winget reporting a benign
@@ -312,15 +313,33 @@ func (r *windowsWingetPackageResource) Configure(_ context.Context, req resource
 // 2026-11-17). Marking installed_version unknown forces Update, whose
 // post-condition fails loudly if the upgrade still does not converge.
 //
-// Branch 2 (track_latest=true, version null) marks all three attributes
-// unknown iff prior state proves a strictly newer catalog version is
-// available (recomputed from the state strings via WingetVersionIsNewer,
-// never trusted from state.IsUpdateAvailable). Any missing/empty/unknown
-// guard value leaves the plan untouched — no blind update on every plan.
+// Branch 2 (track_latest=true, version null) marks unknown iff prior state
+// proves a strictly newer catalog version is available (recomputed from
+// the state strings via WingetVersionIsNewer, never trusted from
+// state.IsUpdateAvailable). Any missing/empty/unknown guard value defeats
+// Branch 2 alone — no blind update on every plan.
 //
-// Branch 3 (fallthrough, including the true->false transition) marks
-// nothing: false+null stays drift-blind to newer upstream versions exactly
-// as ADR-WP-5 prescribes (the true->false freeze itself is Update case 3).
+// Branch 3 (config-diff-triggered Update, F02): any non-freeze config diff
+// that has already triggered an Update reaching client.Update (Update cases
+// 1/2/4) also marks unknown, because that Update recomputes the same set.
+// The diff is pin-clear (state version known non-empty -> plan version
+// null), a version diff (both known, differing), a track_latest diff (both
+// known non-null, differing), or a timeouts diff. The decision is computed
+// BEFORE the Branch 1/Branch 2 early returns so a satisfied pin or a
+// Branch-2 guard failure cannot bypass it (e.g. satisfied pin + timeouts
+// diff, or track false->true with no newer available version). ForceNew
+// diffs (package_id/source/override) are excluded: replacement plans
+// already get unknown computed attributes via the create path. An unknown
+// plan version proves no diff: neither pin-clear nor version-diff fires.
+//
+// Exclusions: the true->false freeze (Update case 3, mirror its exact
+// condition: plan version null, plan track not known-true, prior state
+// track known-true) marks nothing — its Read-only recomputation is the
+// same refreshed values the plan already carries. The legacy/import settle
+// (state track/version null or unknown -> plan default false/null) marks
+// nothing: track-diff requires both sides known non-null and pin-clear
+// requires a known non-empty state version. Drift-blind false+null with
+// NO config diff therefore marks nothing and stays plan exit 0 (ADR-WP-5).
 func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return // create / destroy
@@ -331,41 +350,52 @@ func (r *windowsWingetPackageResource) ModifyPlan(ctx context.Context, req resou
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Branch 1 — PINNED (plan.Version non-null and known): exact existing
-	// behaviour, evaluated before the track branch.
-	if !plan.Version.IsNull() && !plan.Version.IsUnknown() {
-		if state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown() {
-			return // nothing observed to compare against
-		}
-		if winclient.WingetVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString()) {
-			return // pin satisfied
-		}
+
+	// Compute every decision BEFORE any Branch 1/Branch 2 early return
+	// (F02): a satisfied-pin return or a Branch-2 guard return must not
+	// bypass the config-diff trigger below.
+
+	// Freeze — mirror Update case 3 exactly: plan track null/unknown
+	// counts as false, prior state track null/unknown counts as false.
+	planTrackLatest := !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() && plan.TrackLatest.ValueBool()
+	priorTrackLatest := !state.TrackLatest.IsNull() && !state.TrackLatest.IsUnknown() && state.TrackLatest.ValueBool()
+	freeze := plan.Version.IsNull() && !planTrackLatest && priorTrackLatest
+
+	// Branch 1 — PINNED mismatch (plan.Version non-null and known, state
+	// installed known, not numerically equal).
+	branch1Mismatch := !plan.Version.IsNull() && !plan.Version.IsUnknown() &&
+		!state.InstalledVersion.IsNull() && !state.InstalledVersion.IsUnknown() &&
+		!winclient.WingetVersionsEqual(plan.Version.ValueString(), state.InstalledVersion.ValueString())
+
+	// Branch 2 — TRACK newer (plan.Version null AND plan.TrackLatest
+	// known-true, state available/installed known non-empty and available
+	// strictly newer).
+	branch2TrackNewer := plan.Version.IsNull() && planTrackLatest &&
+		!state.AvailableVersion.IsNull() && !state.AvailableVersion.IsUnknown() && state.AvailableVersion.ValueString() != "" &&
+		!state.InstalledVersion.IsNull() && !state.InstalledVersion.IsUnknown() && state.InstalledVersion.ValueString() != "" &&
+		winclient.WingetVersionIsNewer(state.AvailableVersion.ValueString(), state.InstalledVersion.ValueString())
+
+	// Branch 3 config-diff trigger (non-freeze only).
+	pinClear := !state.Version.IsNull() && !state.Version.IsUnknown() && state.Version.ValueString() != "" && plan.Version.IsNull()
+	versionDiff := !plan.Version.IsUnknown() && !state.Version.IsUnknown() && !plan.Version.Equal(state.Version)
+	trackDiff := !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() &&
+		!state.TrackLatest.IsNull() && !state.TrackLatest.IsUnknown() &&
+		!plan.TrackLatest.Equal(state.TrackLatest)
+	timeoutsDiff := !plan.Timeouts.Equal(state.Timeouts)
+	configDiffTrigger := !freeze && (pinClear || versionDiff || trackDiff || timeoutsDiff)
+
+	if freeze {
+		return // Update case 3 is Read-only: keep the planned computed values
+	}
+	if branch1Mismatch || branch2TrackNewer || configDiffTrigger {
 		plan.InstalledVersion = types.StringUnknown()
 		plan.AvailableVersion = types.StringUnknown()
 		plan.IsUpdateAvailable = types.BoolUnknown()
+		plan.Name = types.StringUnknown()
 		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
-		return
 	}
-	// Branch 2 — TRACK (plan.Version null AND plan.TrackLatest known-true).
-	// A null/unknown plan track_latest is treated as false (conservative).
-	if plan.Version.IsNull() && !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() && plan.TrackLatest.ValueBool() {
-		if state.AvailableVersion.IsNull() || state.AvailableVersion.IsUnknown() || state.AvailableVersion.ValueString() == "" {
-			return // no known newer version (unknown/degraded/ARP-only)
-		}
-		if state.InstalledVersion.IsNull() || state.InstalledVersion.IsUnknown() || state.InstalledVersion.ValueString() == "" {
-			return // nothing observed to compare against
-		}
-		if !winclient.WingetVersionIsNewer(state.AvailableVersion.ValueString(), state.InstalledVersion.ValueString()) {
-			return // equal-normalised, older, or not clearly newer: no downgrade, no churn
-		}
-		plan.InstalledVersion = types.StringUnknown()
-		plan.AvailableVersion = types.StringUnknown()
-		plan.IsUpdateAvailable = types.BoolUnknown()
-		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
-		return
-	}
-	// Branch 3 — fallthrough (track_latest false/null/unknown, incl.
-	// true->false): mark nothing, even when a newer version is known.
+	// Fallthrough (incl. drift-blind false+null with no config diff and
+	// the legacy/import settle): mark nothing.
 }
 
 // ConfigValidators returns resource-level cross-field validators.

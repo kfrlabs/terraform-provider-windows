@@ -1,0 +1,62 @@
+# regress-F02, phase B (the pin-clear): copy this file over main.tf
+# after phase A — self-contained, same variables as main.tf.
+# version is REMOVED (null) and track_latest is still OMITTED entirely
+# (not explicit false). Documented ADR-WP-5 behaviour: this in-place
+# Update runs `winget upgrade` without --version and converges to the
+# catalog latest.
+#
+# Expected plan: in-place update with version -> null AND
+# installed_version, available_version, is_update_available (and name)
+# all "(known after apply)" on the RESOURCE block.
+# Before the F02 fix the resource plan shows ONLY version -> null
+# (the trio stays at prior-state known values, hidden as unchanged)
+# and the apply exits 1:
+#   Error: Provider produced inconsistent result after apply
+#     .available_version: was cty.StringVal("<latest>"), but now cty.StringVal("")
+#     .installed_version: was cty.StringVal("<old>"), but now cty.StringVal("<latest>")
+#     .is_update_available: was cty.True, but now cty.False
+# while the host really does upgrade to <latest>.
+variable "package_id" {
+  type    = string
+  default = "Notepad++.Notepad++"
+}
+
+# Named wp_source, not "source": Terraform reserves the variable name
+# "source" (special meaning inside module blocks) and rejects it at init.
+variable "wp_source" {
+  type    = string
+  default = "winget"
+}
+
+variable "old_version" {
+  type        = string
+  default     = "8.9.8.1"
+  description = "Kept for symmetry with main.tf; unused in the pin-clear phase (the pin is gone)."
+}
+
+variable "new_version" {
+  type        = string
+  default     = "8.9.9.1"
+  description = "Expected convergence target when it is still the catalog latest; pin-clear mode itself never passes a version."
+}
+
+resource "windows_winget_package" "test" {
+  package_id = var.package_id
+  source     = var.wp_source
+}
+
+output "installed_version" {
+  value = windows_winget_package.test.installed_version
+}
+
+output "available_version" {
+  value = windows_winget_package.test.available_version
+}
+
+output "is_update_available" {
+  value = windows_winget_package.test.is_update_available
+}
+
+output "track_latest" {
+  value = windows_winget_package.test.track_latest
+}
