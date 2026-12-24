@@ -122,8 +122,9 @@ func (d *windowsWingetPackageDataSource) Schema(ctx context.Context, _ datasourc
 
 			"available_version": datasourceschema.StringAttribute{
 				Computed: true,
-				MarkdownDescription: "Latest version available from the source catalog. " +
-					"Empty when the entry is ARP-only (legacy MSI/EXE visible to winget without a source).",
+				MarkdownDescription: "Latest version known from the source catalog. " +
+					"Empty string means unknown (ARP-only entry, no catalog row, or " +
+					"availability probe degraded), NOT 'already latest' as a guarantee.",
 			},
 
 			"is_installed": datasourceschema.BoolAttribute{
@@ -133,8 +134,10 @@ func (d *windowsWingetPackageDataSource) Schema(ctx context.Context, _ datasourc
 
 			"is_update_available": datasourceschema.BoolAttribute{
 				Computed: true,
-				MarkdownDescription: "`true` when both `installed_version` and `available_version` are " +
-					"non-empty and differ.",
+				MarkdownDescription: "`true` exactly when `available_version` is strictly newer than " +
+					"`installed_version` (both non-empty, per the provider's version comparison). " +
+					"`false` when equal (numeric-normalised), older, empty/unknown, or not clearly " +
+					"newer (differing non-numeric remainders).",
 			},
 
 			// Read timeout (terraform-plugin-framework-timeouts): bounds the

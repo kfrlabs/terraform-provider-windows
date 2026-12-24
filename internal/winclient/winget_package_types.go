@@ -61,6 +61,8 @@ const (
 	// while the pin is unmet — e.g. an installer-technology change that
 	// requires uninstall + reinstall). Recording the pin as satisfied
 	// would leave a state lie followed by perpetual No changes plans.
+	// Also reused by the tracked (track_latest) Update post-condition when
+	// the package is still behind the latest known catalog version.
 	WingetPackageErrorUpgradeNotConverged = "upgrade_not_converged"
 
 	// WingetPackageErrorUnknown is returned for unexpected PowerShell errors
@@ -120,8 +122,9 @@ var (
 // operation. Consumed by Install and Update.
 //
 // Zero-value / empty-string semantics for optional fields:
-//   - Version ""  → latest available (no --version flag passed to winget).
-//   - Override "" → no --override flag passed to "winget install".
+//   - Version ""     → latest available (no --version flag passed to winget).
+//   - Override ""    → no --override flag passed to "winget install".
+//   - TrackLatest false → no tracked post-condition (legacy semantics).
 type WingetPackageInput struct {
 	// PackageID is the winget catalog identifier. Required.
 	PackageID string
@@ -135,6 +138,12 @@ type WingetPackageInput struct {
 	// Override is the raw argument string for the underlying installer's
 	// --override parameter. Empty means no --override flag is passed.
 	Override string
+
+	// TrackLatest opts into continuous tracking of the latest catalog
+	// version. Consulted ONLY by Update's post-condition; Install MUST
+	// ignore it. Defensive rule: when Version != "" the pinned branch
+	// wins and TrackLatest is ignored.
+	TrackLatest bool
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +166,11 @@ type WingetPackageState struct {
 
 	// InstalledVersion is the version currently installed on the host.
 	InstalledVersion string
+
+	// AvailableVersion is the latest version known from the source
+	// catalog at observation time. Empty means unknown (ARP-only entry,
+	// no catalog row, or availability probe degraded).
+	AvailableVersion string
 
 	// Name is the human-readable package display name.
 	Name string
