@@ -133,7 +133,7 @@ func (d *windowsUpdateSettingsDataSource) Schema(ctx context.Context, _ datasour
 			// --- Intranet update service (ROOT key) ---
 			"use_wsus_server": datasourceschema.BoolAttribute{
 				Computed:            true,
-				MarkdownDescription: "ROOT AU\\UseWUServer (DWORD); null when Not Configured, false when explicitly 0.",
+				MarkdownDescription: "ROOT UseWUServer (DWORD); null when Not Configured, false when explicitly 0.",
 			},
 			"wsus_server_url": datasourceschema.StringAttribute{
 				Computed:            true,
