@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Resources
+
+#### Added
+
+- `windows_update_settings` resource: manages the client-side Windows
+  Update settings (WSUS intranet service, target groups, per-class scan
+  sources, Automatic Updates, restart/active-hours, quality-update
+  deferral and compliance deadlines, end-user access locks) via the
+  `WindowsUpdate.admx` policy registry keys as a tri-state singleton
+  (null = Not Configured, the registry value is deleted; explicit
+  false/0 = Disabled, DWORD 0 is written). Destroy removes every
+  managed value. Import by the fixed ID `windows_update_settings`;
+  `timeouts` default to 10m.
+
 ## [0.6.0] - 2026-12-23
 
 ### Resources
