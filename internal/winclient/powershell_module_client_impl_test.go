@@ -21,7 +21,9 @@
 //     malformed payload parsing
 //   - PowerShell script-text invariants (AllUsers scope, trust flags,
 //     classifier kinds, inbox exclusion, repository preflight ordering,
-//     pinned installs forcing -Reinstall — F01 same-base cousin replace)
+//     pinned installs forcing -Reinstall — F01 same-base cousin replace,
+//     prerelease-pin gate before adoption/install — F05, PSResourceGet
+//     "could not be installed from repository" classifier row — F06)
 package winclient
 
 import (
@@ -29,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1158,6 +1161,293 @@ func TestPowershellModulePinnedInstallUsesReinstall_F01(t *testing.T) {
 			installIdx := strings.Index(tc.body, installCall)
 			if checkIdx < 0 || installIdx < 0 || checkIdx > installIdx {
 				t.Errorf("exact-pin presence check must run before the forced-reinstall install in the operation body (check idx %d, install idx %d)", checkIdx, installIdx)
+			}
+		})
+	}
+}
+
+// F05: a prerelease-looking pin ('-' in the version) with
+// allow_prerelease=false must be rejected host-side as
+// version_not_available (with the allow_prerelease hint, phase=install)
+// before any adoption (Get-PSMManagedInstalled / adopt Emit-OK) or install
+// (Invoke-PSMInstall), in both Create and Update. An explicit prerelease
+// -Version bypasses PSResourceGet's prerelease filter, so merely omitting
+// -Prerelease does not enforce the gate; and a pre-seeded prerelease pin
+// (adoption leg, or an allow_prerelease true->false toggle on Update) must
+// not be silently adopted either. The repository preflight keep its
+// existing first position, so repository_not_found still wins over the
+// gate when the repository is not registered.
+func TestPowershellModulePrereleaseGateBeforeAdoption_F05(t *testing.T) {
+	gate := "if (-not [string]::IsNullOrWhiteSpace($Pin) -and ($Pin -match '-') -and (-not $Pre)) {"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"create", psPowershellModuleCreateBody},
+		{"update", psPowershellModuleUpdateBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if n := strings.Count(tc.body, gate); n != 1 {
+				t.Fatalf("prerelease gate must appear exactly once in the %s body, got %d", tc.name, n)
+			}
+			for _, want := range []string{
+				"Emit-Err 'version_not_available'",
+				"looks like a prerelease but allow_prerelease is false",
+				"Hint: pinned version '",
+				"looks like a prerelease; set allow_prerelease = true to install it",
+				"desired_version = $Pin",
+				"phase = 'install'",
+			} {
+				if !strings.Contains(tc.body, want) {
+					t.Errorf("%s body gate missing %q", tc.name, want)
+				}
+			}
+			// Ordering is scoped to the operation body (see the F01 test
+			// above for why a full-script Index check would be vacuous):
+			// repository preflight, then the prerelease gate, then the
+			// adoption check/emission and the install call.
+			gateIdx := strings.Index(tc.body, gate)
+			repoIdx := strings.Index(tc.body, "Test-PSMRepository $Repo")
+			adoptCheckIdx := strings.Index(tc.body, "Get-PSMManagedInstalled $Name $Pin")
+			adoptEmitIdx := strings.Index(tc.body, "Emit-OK (ConvertTo-PSMData")
+			installIdx := strings.Index(tc.body, "Invoke-PSMInstall $Name $Pin $Repo $Pre $true")
+			if repoIdx < 0 || gateIdx < 0 || adoptCheckIdx < 0 || adoptEmitIdx < 0 || installIdx < 0 {
+				t.Fatalf("body missing a required element (repo %d, gate %d, adopt-check %d, adopt-emit %d, install %d)",
+					repoIdx, gateIdx, adoptCheckIdx, adoptEmitIdx, installIdx)
+			}
+			if !(repoIdx < gateIdx && gateIdx < adoptCheckIdx && gateIdx < adoptEmitIdx && gateIdx < installIdx) {
+				t.Errorf("prerelease gate must run after the repository preflight but before adoption and install (repo %d, gate %d, adopt-check %d, adopt-emit %d, install %d)",
+					repoIdx, gateIdx, adoptCheckIdx, adoptEmitIdx, installIdx)
+			}
+		})
+	}
+}
+
+// TestPowershellModulePrereleasePinWithoutAllow_MapsGateEnvelope_F05 pins
+// the Go-side mapping of the host gate's envelope: a stubbed
+// version_not_available envelope carrying the gate message for a
+// prerelease pin with allow_prerelease=false surfaces as
+// PowershellModuleErrorVersionNotAvailable with the hint intact, for both
+// Create and Update, and the script sent still carries the pin, -Pre:$false
+// and the host-side gate (the gate condition itself is pinned by
+// TestPowershellModulePrereleaseGateBeforeAdoption_F05 above).
+func TestPowershellModulePrereleasePinWithoutAllow_MapsGateEnvelope_F05(t *testing.T) {
+	gateMsg := "Pinned version '6.1.0-rc1' looks like a prerelease but allow_prerelease is false. " +
+		"Hint: pinned version '6.1.0-rc1' looks like a prerelease; set allow_prerelease = true to install it."
+	for _, tc := range []struct {
+		name string
+		op   func(pm *PowershellModuleClientImpl) error
+	}{
+		{"create", func(pm *PowershellModuleClientImpl) error {
+			_, err := pm.Create(context.Background(), PowershellModuleInput{Name: "Pester", Version: "6.1.0-rc1"})
+			return err
+		}},
+		{"update toggle true->false", func(pm *PowershellModuleClientImpl) error {
+			_, err := pm.Update(context.Background(), PowershellModuleInput{Name: "Pester", Version: "6.1.0-rc1"})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm := psmNewClient(t)
+			calls := 0
+			var script string
+			defer psmStubCapturing(psmErrEnvelope(t, "version_not_available", gateMsg), &script, &calls)()
+
+			err := tc.op(pm)
+			if err == nil {
+				t.Fatal("expected version_not_available error, got success")
+			}
+			if !IsPowershellModuleError(err, PowershellModuleErrorVersionNotAvailable) {
+				t.Errorf("err = %v, want version_not_available", err)
+			}
+			if !errors.Is(err, ErrPowershellModuleVersionNotAvailable) {
+				t.Errorf("errors.Is(err, ErrPowershellModuleVersionNotAvailable) = false for %v", err)
+			}
+			if !strings.Contains(err.Error(), "set allow_prerelease = true to install it") {
+				t.Errorf("gate hint lost in err: %q", err.Error())
+			}
+			if calls != 1 {
+				t.Errorf("calls = %d, want exactly 1 envelope call", calls)
+			}
+			for _, want := range []string{
+				"-Pin '6.1.0-rc1'", "-Pre:$false",
+				"($Pin -match '-')", "Emit-Err 'version_not_available'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("script missing %q", want)
+				}
+			}
+		})
+	}
+}
+
+// F06: PSResourceGet 1.0.4.1 reports an unknown package / pinned version
+// as "Package(s) '<name>' could not be installed from repository
+// '<repo>'." (ResourceNotFoundException). That verbatim phrasing must
+// classify as not_found in Classify-PowerShellModule so the existing
+// Emit-PSMInstallErr remap yields version_not_available when pinned and
+// install_failed when unpinned. The classifier is PowerShell, so this
+// test extracts the production not_found row regex from the header const
+// and compiles it (RE2 accepts the constructs used) instead of consulting
+// a duplicated copy of the pattern.
+func TestPowershellModuleClassifierCouldNotBeInstalledFromRepository_F06(t *testing.T) {
+	header := psPowershellModuleHeader
+
+	// Locate the classifier row carrying the F06 alternative: the row
+	// line (not the explanatory PS comment above it) maps to not_found.
+	var row string
+	for _, line := range strings.Split(header, "\n") {
+		if strings.Contains(line, "could not be installed from repository") && strings.Contains(line, "'not_found'") {
+			row = line
+			break
+		}
+	}
+	if row == "" {
+		t.Fatal("classifier header has no not_found row for the PSResourceGet install message (F06)")
+	}
+	if !strings.Contains(row, `Package\(s\)`) {
+		t.Errorf("F06 row must anchor on the verbatim Package(s) phrasing, row = %q", row)
+	}
+
+	// Repository rows (and the version row) precede the not_found row in
+	// the first-match table and must keep taking precedence.
+	rowIdx := strings.Index(header, row)
+	if repoIdx := strings.Index(header, "'repository_not_found'"); repoIdx < 0 || repoIdx > rowIdx {
+		t.Errorf("repository_not_found rows must precede the F06 not_found row (repo %d, row %d)", repoIdx, rowIdx)
+	}
+	if verIdx := strings.Index(header, "'version_not_available'"); verIdx < 0 || verIdx > rowIdx {
+		t.Errorf("version_not_available row must precede the F06 not_found row (version %d, row %d)", verIdx, rowIdx)
+	}
+
+	// Extract the row's pattern (between the first quote and the closing
+	// "', 'not_found'") and compile the production text as-is.
+	start := strings.Index(row, "'")
+	end := strings.Index(row, "', 'not_found'")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("cannot extract not_found row pattern from %q", row)
+	}
+	pattern := row[start+1 : end]
+	rowRe, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Fatalf("compile extracted not_found pattern %q: %v", pattern, err)
+	}
+	for _, msg := range []string{
+		"Package(s) 'Pester' could not be installed from repository 'PSGallery'.",
+		"Package(s) 'TfAccNoSuch2612240843' could not be installed from repository 'PSGallery'.",
+	} {
+		if !rowRe.MatchString(msg) {
+			t.Errorf("probe message %q must match the not_found row pattern %q", msg, pattern)
+		}
+	}
+
+	// Precision: the F06 alternative alone requires the Package(s) ...
+	// could not be installed from repository shape, so generic
+	// download/network install failures stay out of not_found.
+	alt := pattern[strings.LastIndex(pattern, "|")+1:]
+	altRe, err := regexp.Compile(alt)
+	if err != nil {
+		t.Fatalf("compile F06 alternative %q: %v", alt, err)
+	}
+	for _, msg := range []string{
+		"Package(s) 'Pester' could not be downloaded from repository 'PSGallery'.",
+		"install failed: network unreachable while contacting PSGallery",
+		"Package(s) 'Pester' failed to install.",
+	} {
+		if altRe.MatchString(msg) {
+			t.Errorf("F06 alternative %q must not match generic failure %q", alt, msg)
+		}
+	}
+
+	// The pin-aware remap F06 relies on, plus the prerelease hint.
+	for _, want := range []string{
+		"if ($k -eq 'not_found') {",
+		"if (-not [string]::IsNullOrWhiteSpace($Pin)) { $k = 'version_not_available' } else { $k = 'install_failed' }",
+		"set allow_prerelease = true to install it",
+	} {
+		if !strings.Contains(header, want) {
+			t.Errorf("header missing Emit-PSMInstallErr remap fragment %q", want)
+		}
+	}
+}
+
+// TestPowershellModuleInstallNotFoundMessage_MapsByPin_F06 pins the three
+// regress-F06 legs at the Go envelope-mapping layer. The stubs model the
+// post-fix host envelope (classifier + remap host-side, pinned by
+// TestPowershellModuleClassifierCouldNotBeInstalledFromRepository_F06):
+// pinned nonexistent version/module -> version_not_available (Create and
+// Update), unpinned nonexistent module -> install_failed.
+func TestPowershellModuleInstallNotFoundMessage_MapsByPin_F06(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		kind     string
+		msg      string
+		op       func(pm *PowershellModuleClientImpl) error
+		want     PowershellModuleErrorKind
+		sentinel error
+	}{
+		{
+			name: "pinned nonexistent version on create",
+			kind: "version_not_available",
+			msg:  "Package(s) 'Pester' could not be installed from repository 'PSGallery'.",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Create(context.Background(), PowershellModuleInput{Name: "Pester", Version: "9.9.9"})
+				return err
+			},
+			want:     PowershellModuleErrorVersionNotAvailable,
+			sentinel: ErrPowershellModuleVersionNotAvailable,
+		},
+		{
+			name: "pinned nonexistent version on update",
+			kind: "version_not_available",
+			msg:  "Package(s) 'Pester' could not be installed from repository 'PSGallery'.",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Update(context.Background(), PowershellModuleInput{Name: "Pester", Version: "9.9.9"})
+				return err
+			},
+			want:     PowershellModuleErrorVersionNotAvailable,
+			sentinel: ErrPowershellModuleVersionNotAvailable,
+		},
+		{
+			name: "pinned nonexistent module",
+			kind: "version_not_available",
+			msg:  "Package(s) 'TfAccNoSuch2612240843' could not be installed from repository 'PSGallery'.",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Create(context.Background(), PowershellModuleInput{Name: "TfAccNoSuch2612240843", Version: "1.0.0"})
+				return err
+			},
+			want:     PowershellModuleErrorVersionNotAvailable,
+			sentinel: ErrPowershellModuleVersionNotAvailable,
+		},
+		{
+			name: "unpinned nonexistent module stays install_failed",
+			kind: "install_failed",
+			msg:  "Package(s) 'TfAccNoSuch2612240843' could not be installed from repository 'PSGallery'.",
+			op: func(pm *PowershellModuleClientImpl) error {
+				_, err := pm.Create(context.Background(), PowershellModuleInput{Name: "TfAccNoSuch2612240843"})
+				return err
+			},
+			want:     PowershellModuleErrorInstallFailed,
+			sentinel: ErrPowershellModuleInstallFailed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm := psmNewClient(t)
+			calls := 0
+			var script string
+			defer psmStubCapturing(psmErrEnvelope(t, tc.kind, tc.msg), &script, &calls)()
+
+			err := tc.op(pm)
+			if err == nil {
+				t.Fatal("expected error, got success")
+			}
+			if !IsPowershellModuleError(err, tc.want) {
+				t.Errorf("err = %v, want kind %s", err, tc.want)
+			}
+			if !errors.Is(err, tc.sentinel) {
+				t.Errorf("errors.Is sentinel mismatch for %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.msg) {
+				t.Errorf("probe message lost in err: %q", err.Error())
 			}
 		})
 	}

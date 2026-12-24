@@ -204,14 +204,22 @@ const psPowershellModuleHeader = psEnvelopePrelude + psClassifyPrelude + psPower
 
 // psPowershellModuleRemainder holds the per-resource classifier and helpers;
 // envelope emitters come from the prelude.
-const psPowershellModuleRemainder = `function Classify-PowerShellModule([string]$Msg) {
+const psPowershellModuleRemainder = `# PSResourceGet reports an unknown package / pinned version as
+# "Package(s) '<name>' could not be installed from repository '<repo>'."
+# (ResourceNotFoundException). Mapping that verbatim phrasing to not_found
+# lets Emit-PSMInstallErr remap a pinned install to version_not_available
+# while an unpinned install stays install_failed (F06). The quoted names
+# are matched with \S+ so no literal single quote appears inside this
+# single-quoted pattern, and requiring the repository clause keeps generic
+# download/network failures out of not_found.
+function Classify-PowerShellModule([string]$Msg) {
   return (Classify-ByPatterns $Msg @(
     @('Access is denied|AccessDenied|not authorized|UnauthorizedAccess|requires elevation|run as administrator|0x80070005', 'permission_denied'),
     @('repository.*(not found|could not be found|cannot find|does not exist|not registered|is not a registered)', 'repository_not_found'),
     @('No repository.*found|Unable to find repository', 'repository_not_found'),
     @('CommandNotFoundException|is not recognized as the name of a cmdlet|Install-PSResource.*(not found|not recognized)|Get-InstalledPSResource.*(not found|not recognized)|Uninstall-PSResource.*(not found|not recognized)|Get-PSResourceRepository.*(not found|not recognized)|PSResourceGet.*not (installed|found|available)', 'module_missing'),
     @('version.*(not found|does not exist|not available|could not be found|no match)|No match was found for.*version|Cannot find.*version|Unable to find.*version|specified version.*(not found|does not exist|not available)|prerelease.*(not found|not available)', 'version_not_available'),
-    @('No match was found|No package.*found|module.*(not found|could not be found)|package.*not installed', 'not_found'),
+    @('No match was found|No package.*found|module.*(not found|could not be found)|package.*not installed|Package\(s\)\s+\S+\s+could not be installed from repository\s+\S+', 'not_found'),
     @('invalid.*(parameter|argument)|parameter.*invalid', 'invalid_parameter'),
     @('uninstall.*(fail|failed|error|cannot|unable)|remove.*(fail|failed|error|cannot|unable)', 'remove_failed'),
     @('install.*(fail|failed|error|cannot|unable)|download.*(fail|failed|error)|network.*(fail|unreachable)', 'install_failed')
@@ -488,7 +496,12 @@ function Invoke-PSMRead([string]$Name, [string]$Pin) {
 
 // psPowershellModuleCreateBody adopts an already-present pinned (exact) or
 // unpinned (any) AllUsers version without installing, otherwise installs
-// and post-verifies. The repository preflight runs before any install.
+// and post-verifies. The repository preflight runs before any install. A
+// prerelease-looking pin ('-' in the version) with allow_prerelease=false
+// is rejected as version_not_available before any adoption or install
+// (F05): an explicit prerelease -Version bypasses PSResourceGet's
+// prerelease filter, so omitting -Prerelease alone does not enforce the
+// gate.
 // The pinned install passes -Reinstall: reaching it means the exact pin
 // is absent (Get-PSMManagedInstalled -Version $Pin found nothing), yet a
 // same-numeric-base cousin (e.g. 6.1.0-rc1 when pinning stable 6.1.0)
@@ -499,6 +512,10 @@ function Invoke-PSMRead([string]$Name, [string]$Pin) {
 const psPowershellModuleCreateBody = `
 function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre) {
   if (-not (Test-PSMRepository $Repo)) { return }
+  if (-not [string]::IsNullOrWhiteSpace($Pin) -and ($Pin -match '-') -and (-not $Pre)) {
+    Emit-Err 'version_not_available' ("Pinned version '" + $Pin + "' looks like a prerelease but allow_prerelease is false. Hint: pinned version '" + $Pin + "' looks like a prerelease; set allow_prerelease = true to install it.") @{ name = $Name; repository = $Repo; desired_version = $Pin; phase = 'install' }
+    return
+  }
   try {
     $managed = @(Get-PSMManagedInstalled $Name $Pin)
     if ($managed.Count -gt 0) {
@@ -524,10 +541,18 @@ function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
 // Install-PSResource warn "already installed" and no-op, which the
 // post-install check would then report as install_failed (F01). A cleared
 // pin reinstalls the latest (-Reinstall) so the track-latest semantics
-// take effect. The repository preflight runs before any install.
+// take effect. The repository preflight runs before any install. As in
+// Create, a prerelease-looking pin with allow_prerelease=false is rejected
+// as version_not_available before any adoption or install (F05), so an
+// allow_prerelease true->false toggle with the pin unchanged also fails
+// instead of silently adopting the already-present prerelease.
 const psPowershellModuleUpdateBody = `
 function Invoke-PSMUpdate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre) {
   if (-not (Test-PSMRepository $Repo)) { return }
+  if (-not [string]::IsNullOrWhiteSpace($Pin) -and ($Pin -match '-') -and (-not $Pre)) {
+    Emit-Err 'version_not_available' ("Pinned version '" + $Pin + "' looks like a prerelease but allow_prerelease is false. Hint: pinned version '" + $Pin + "' looks like a prerelease; set allow_prerelease = true to install it.") @{ name = $Name; repository = $Repo; desired_version = $Pin; phase = 'install' }
+    return
+  }
   try {
     if (-not [string]::IsNullOrWhiteSpace($Pin)) {
       $managed = @(Get-PSMManagedInstalled $Name $Pin)
