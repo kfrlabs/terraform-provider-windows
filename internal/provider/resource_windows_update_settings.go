@@ -13,8 +13,10 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -656,36 +659,412 @@ func (r *windowsUpdateSettingsResource) Configure(_ context.Context, req resourc
 }
 
 // ---------------------------------------------------------------------------
-// CRUD handlers (STUBS — implemented by provider-coder)
+// CRUD handlers
 // ---------------------------------------------------------------------------
 
-// Create is a stub; the real implementation converges the full desired set
-// via UpdateSettingsClient.SetConfig.
-func (r *windowsUpdateSettingsResource) Create(_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_update_settings Create is not implemented yet.")
+// updateSettingsScanSourceMinBuild is the lowest OS build (Windows Server
+// 2022) where the per-class scan-source policy is honoured. Below it the
+// values are still written verbatim and a warning names the attributes.
+const updateSettingsScanSourceMinBuild = 20348
+
+// Create converges the full desired set via UpdateSettingsClient.SetConfig
+// (singleton convergence: the config always conceptually exists, only its
+// values are managed) and persists the observed post-write state.
+func (r *windowsUpdateSettingsResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan windowsUpdateSettingsModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	createTimeout, diags := plan.Timeouts.Create(ctx, updateSettingsDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+
+	input := updateSettingsInputFromModel(plan)
+	state, err := r.client.SetConfig(ctx, input)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Create windows_update_settings failed", err)
+		return
+	}
+	addUpdateSettingsApplyWarnings(&resp.Diagnostics, input, state)
+	m := updateSettingsModelFromState(state, plan.Timeouts)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
-// Read is a stub; the real implementation reads both policy keys via
-// UpdateSettingsClient.GetConfig (absent keys/values map to null, never
-// state removal).
-func (r *windowsUpdateSettingsResource) Read(_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_update_settings Read is not implemented yet.")
+// Read refreshes state from both policy keys via
+// UpdateSettingsClient.GetConfig. Absent keys/values are a valid all-null
+// (Not Configured) state: Read never removes the singleton from state.
+func (r *windowsUpdateSettingsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var prior windowsUpdateSettingsModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	readTimeout, diags := prior.Timeouts.Read(ctx, updateSettingsDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	state, err := r.client.GetConfig(ctx)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Read windows_update_settings failed", err)
+		return
+	}
+	m := updateSettingsModelFromState(state, prior.Timeouts)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
-// Update is a stub; the real implementation converges in place via
-// UpdateSettingsClient.SetConfig (no ForceNew anywhere).
-func (r *windowsUpdateSettingsResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_update_settings Update is not implemented yet.")
+// Update converges in place via UpdateSettingsClient.SetConfig — the same
+// full desired-set convergence as Create (no attribute is ForceNew; null
+// deletes, false/0 writes DWORD 0), so drift and removals converge
+// idempotently.
+func (r *windowsUpdateSettingsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan windowsUpdateSettingsModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	updateTimeout, diags := plan.Timeouts.Update(ctx, updateSettingsDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+
+	input := updateSettingsInputFromModel(plan)
+	state, err := r.client.SetConfig(ctx, input)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Update windows_update_settings failed", err)
+		return
+	}
+	addUpdateSettingsApplyWarnings(&resp.Diagnostics, input, state)
+	m := updateSettingsModelFromState(state, plan.Timeouts)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
-// Delete is a stub; the real implementation removes every managed value via
-// UpdateSettingsClient.SetConfig with an all-null desired set.
-func (r *windowsUpdateSettingsResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_update_settings Delete is not implemented yet.")
+// Delete removes every managed value via UpdateSettingsClient.SetConfig
+// with an all-null desired set, returning each value to Not Configured.
+// It never writes zeros and never deletes the parent policy keys.
+// Idempotent when keys/values are already absent.
+func (r *windowsUpdateSettingsResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state windowsUpdateSettingsModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, updateSettingsDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+
+	if _, err := r.client.SetConfig(ctx, winclient.UpdateSettingsInput{}); err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Delete windows_update_settings failed", err)
+		return
+	}
 }
 
-// ImportState is a stub; the real implementation validates the fixed
-// singleton marker ID "windows_update_settings" and reads via GetConfig.
-func (r *windowsUpdateSettingsResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_update_settings ImportState is not implemented yet.")
+// ImportState validates the fixed singleton marker ID
+// ("windows_update_settings", after trimming whitespace), reads both
+// policy keys via GetConfig and populates state faithfully, preserving
+// the absent-vs-0 distinction.
+func (r *windowsUpdateSettingsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if strings.TrimSpace(req.ID) != updateSettingsID {
+		resp.Diagnostics.AddError(
+			"Invalid import ID",
+			fmt.Sprintf("Import ID %q is invalid: the windows_update_settings singleton must be imported with the fixed ID %q.", req.ID, updateSettingsID),
+		)
+		return
+	}
+
+	// Import starts from no prior state, so no configured timeouts are
+	// available; bound the remote call with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, updateSettingsDefaultTimeout)
+	defer cancel()
+
+	state, err := r.client.GetConfig(ctx)
+	if err != nil {
+		addUpdateSettingsDiag(&resp.Diagnostics, "Error importing windows_update_settings", err)
+		return
+	}
+	m := updateSettingsModelFromState(state, updateSettingsNullTimeouts())
+	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// Model conversions
+// ---------------------------------------------------------------------------
+
+// updateSettingsBoolPtr converts a Terraform bool to the tri-state
+// pointer: null or unknown is nil (Not Configured), false stays a non-nil
+// false (explicit Disabled, DWORD 0).
+func updateSettingsBoolPtr(v types.Bool) *bool {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	b := v.ValueBool()
+	return &b
+}
+
+// updateSettingsStringPtr converts a Terraform string to the tri-state
+// pointer: null or unknown is nil (Not Configured).
+func updateSettingsStringPtr(v types.String) *string {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	s := v.ValueString()
+	return &s
+}
+
+// updateSettingsIntPtr converts a Terraform int64 to the tri-state
+// pointer: null or unknown is nil (Not Configured), 0 stays a non-nil 0
+// (explicit Disabled).
+func updateSettingsIntPtr(v types.Int64) *int64 {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	n := v.ValueInt64()
+	return &n
+}
+
+// updateSettingsScanPtr converts a Terraform scan-source string to the
+// tri-state enum pointer: null or unknown is nil.
+func updateSettingsScanPtr(v types.String) *winclient.UpdateSettingsScanSource {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	s := winclient.UpdateSettingsScanSource(v.ValueString())
+	return &s
+}
+
+// updateSettingsInputFromModel projects the full desired configuration
+// from a plan/state model into the winclient input. Unknown values are
+// treated like null (Not Configured): the configurable attributes are
+// Optional-only, never Computed, so unknown does not arise for set
+// values at apply time.
+func updateSettingsInputFromModel(m windowsUpdateSettingsModel) winclient.UpdateSettingsInput {
+	return winclient.UpdateSettingsInput{
+		UseWSUSServer:                  updateSettingsBoolPtr(m.UseWSUSServer),
+		WSUSServerURL:                  updateSettingsStringPtr(m.WSUSServerURL),
+		WSUSStatusServerURL:            updateSettingsStringPtr(m.WSUSStatusServerURL),
+		AlternateDownloadServerURL:     updateSettingsStringPtr(m.AlternateDownloadServerURL),
+		TargetGroupEnabled:             updateSettingsBoolPtr(m.TargetGroupEnabled),
+		TargetGroup:                    updateSettingsStringPtr(m.TargetGroup),
+		AllowSignedUpdatesFromIntranet: updateSettingsBoolPtr(m.AllowSignedUpdatesFromIntranet),
+		DoNotConnectToWindowsUpdateInternetLocations: updateSettingsBoolPtr(m.DoNotConnectToWindowsUpdateInternetLocations),
+		UseUpdateClassPolicySource:                   updateSettingsBoolPtr(m.UseUpdateClassPolicySource),
+		ScanSourceForFeatureUpdates:                  updateSettingsScanPtr(m.ScanSourceForFeatureUpdates),
+		ScanSourceForQualityUpdates:                  updateSettingsScanPtr(m.ScanSourceForQualityUpdates),
+		ScanSourceForDriverUpdates:                   updateSettingsScanPtr(m.ScanSourceForDriverUpdates),
+		ScanSourceForOtherUpdates:                    updateSettingsScanPtr(m.ScanSourceForOtherUpdates),
+		NoAutoUpdate:                                 updateSettingsBoolPtr(m.NoAutoUpdate),
+		AUOptions:                                    updateSettingsIntPtr(m.AUOptions),
+		ScheduledInstallDay:                          updateSettingsIntPtr(m.ScheduledInstallDay),
+		ScheduledInstallTime:                         updateSettingsIntPtr(m.ScheduledInstallTime),
+		ScheduledInstallEveryWeek:                    updateSettingsBoolPtr(m.ScheduledInstallEveryWeek),
+		DetectionFrequencyEnabled:                    updateSettingsBoolPtr(m.DetectionFrequencyEnabled),
+		DetectionFrequencyHours:                      updateSettingsIntPtr(m.DetectionFrequencyHours),
+		RescheduleWaitTimeEnabled:                    updateSettingsBoolPtr(m.RescheduleWaitTimeEnabled),
+		RescheduleWaitTimeMinutes:                    updateSettingsIntPtr(m.RescheduleWaitTimeMinutes),
+		AutoInstallMinorUpdates:                      updateSettingsBoolPtr(m.AutoInstallMinorUpdates),
+		NoAutoRebootWithLoggedOnUsers:                updateSettingsBoolPtr(m.NoAutoRebootWithLoggedOnUsers),
+		AlwaysAutoRebootAtScheduledTime:              updateSettingsBoolPtr(m.AlwaysAutoRebootAtScheduledTime),
+		AlwaysAutoRebootAtScheduledTimeMinutes:       updateSettingsIntPtr(m.AlwaysAutoRebootAtScheduledTimeMinutes),
+		RebootRelaunchTimeoutEnabled:                 updateSettingsBoolPtr(m.RebootRelaunchTimeoutEnabled),
+		RebootRelaunchTimeoutMinutes:                 updateSettingsIntPtr(m.RebootRelaunchTimeoutMinutes),
+		RebootWarningTimeoutEnabled:                  updateSettingsBoolPtr(m.RebootWarningTimeoutEnabled),
+		RebootWarningTimeoutMinutes:                  updateSettingsIntPtr(m.RebootWarningTimeoutMinutes),
+		SetActiveHours:                               updateSettingsBoolPtr(m.SetActiveHours),
+		ActiveHoursStart:                             updateSettingsIntPtr(m.ActiveHoursStart),
+		ActiveHoursEnd:                               updateSettingsIntPtr(m.ActiveHoursEnd),
+		SetActiveHoursMaxRange:                       updateSettingsBoolPtr(m.SetActiveHoursMaxRange),
+		ActiveHoursMaxRange:                          updateSettingsIntPtr(m.ActiveHoursMaxRange),
+		DeferQualityUpdatesEnabled:                   updateSettingsBoolPtr(m.DeferQualityUpdatesEnabled),
+		DeferQualityUpdatesPeriodInDays:              updateSettingsIntPtr(m.DeferQualityUpdatesPeriodInDays),
+		PauseQualityUpdatesStartTime:                 updateSettingsStringPtr(m.PauseQualityUpdatesStartTime),
+		ExcludeDriversFromQualityUpdates:             updateSettingsBoolPtr(m.ExcludeDriversFromQualityUpdates),
+		AllowOptionalContent:                         updateSettingsIntPtr(m.AllowOptionalContent),
+		AllowMUUpdateService:                         updateSettingsBoolPtr(m.AllowMUUpdateService),
+		DisableDualScan:                              updateSettingsBoolPtr(m.DisableDualScan),
+		SetComplianceDeadlineForQualityUpdates:       updateSettingsBoolPtr(m.SetComplianceDeadlineForQualityUpdates),
+		DeadlineForQualityUpdatesDays:                updateSettingsIntPtr(m.DeadlineForQualityUpdatesDays),
+		DeadlineGracePeriodDays:                      updateSettingsIntPtr(m.DeadlineGracePeriodDays),
+		DeadlineNoAutoRebootForQualityUpdates:        updateSettingsBoolPtr(m.DeadlineNoAutoRebootForQualityUpdates),
+		DisableWindowsUpdateAccess:                   updateSettingsBoolPtr(m.DisableWindowsUpdateAccess),
+	}
+}
+
+// updateSettingsModelFromState projects the observed winclient state onto
+// the Terraform model with exact tri-state fidelity: a nil pointer maps
+// to null (Not Configured), a non-nil false/0 maps to an explicit
+// false/0. The caller-supplied timeouts value is preserved verbatim
+// (State.Set overwrites the full object), and the ID is the fixed
+// singleton marker. A nil state is the valid all-null configuration.
+func updateSettingsModelFromState(state *winclient.UpdateSettingsState, timeoutsValue timeouts.Value) windowsUpdateSettingsModel {
+	if state == nil {
+		state = &winclient.UpdateSettingsState{}
+	}
+	boolVal := func(v *bool) types.Bool {
+		if v == nil {
+			return types.BoolNull()
+		}
+		return types.BoolValue(*v)
+	}
+	stringVal := func(v *string) types.String {
+		if v == nil {
+			return types.StringNull()
+		}
+		return types.StringValue(*v)
+	}
+	intVal := func(v *int64) types.Int64 {
+		if v == nil {
+			return types.Int64Null()
+		}
+		return types.Int64Value(*v)
+	}
+	scanVal := func(v *winclient.UpdateSettingsScanSource) types.String {
+		if v == nil {
+			return types.StringNull()
+		}
+		return types.StringValue(string(*v))
+	}
+
+	return windowsUpdateSettingsModel{
+		ID:                             types.StringValue(updateSettingsID),
+		UseWSUSServer:                  boolVal(state.UseWSUSServer),
+		WSUSServerURL:                  stringVal(state.WSUSServerURL),
+		WSUSStatusServerURL:            stringVal(state.WSUSStatusServerURL),
+		AlternateDownloadServerURL:     stringVal(state.AlternateDownloadServerURL),
+		TargetGroupEnabled:             boolVal(state.TargetGroupEnabled),
+		TargetGroup:                    stringVal(state.TargetGroup),
+		AllowSignedUpdatesFromIntranet: boolVal(state.AllowSignedUpdatesFromIntranet),
+		DoNotConnectToWindowsUpdateInternetLocations: boolVal(state.DoNotConnectToWindowsUpdateInternetLocations),
+		UseUpdateClassPolicySource:                   boolVal(state.UseUpdateClassPolicySource),
+		ScanSourceForFeatureUpdates:                  scanVal(state.ScanSourceForFeatureUpdates),
+		ScanSourceForQualityUpdates:                  scanVal(state.ScanSourceForQualityUpdates),
+		ScanSourceForDriverUpdates:                   scanVal(state.ScanSourceForDriverUpdates),
+		ScanSourceForOtherUpdates:                    scanVal(state.ScanSourceForOtherUpdates),
+		NoAutoUpdate:                                 boolVal(state.NoAutoUpdate),
+		AUOptions:                                    intVal(state.AUOptions),
+		ScheduledInstallDay:                          intVal(state.ScheduledInstallDay),
+		ScheduledInstallTime:                         intVal(state.ScheduledInstallTime),
+		ScheduledInstallEveryWeek:                    boolVal(state.ScheduledInstallEveryWeek),
+		DetectionFrequencyEnabled:                    boolVal(state.DetectionFrequencyEnabled),
+		DetectionFrequencyHours:                      intVal(state.DetectionFrequencyHours),
+		RescheduleWaitTimeEnabled:                    boolVal(state.RescheduleWaitTimeEnabled),
+		RescheduleWaitTimeMinutes:                    intVal(state.RescheduleWaitTimeMinutes),
+		AutoInstallMinorUpdates:                      boolVal(state.AutoInstallMinorUpdates),
+		NoAutoRebootWithLoggedOnUsers:                boolVal(state.NoAutoRebootWithLoggedOnUsers),
+		AlwaysAutoRebootAtScheduledTime:              boolVal(state.AlwaysAutoRebootAtScheduledTime),
+		AlwaysAutoRebootAtScheduledTimeMinutes:       intVal(state.AlwaysAutoRebootAtScheduledTimeMinutes),
+		RebootRelaunchTimeoutEnabled:                 boolVal(state.RebootRelaunchTimeoutEnabled),
+		RebootRelaunchTimeoutMinutes:                 intVal(state.RebootRelaunchTimeoutMinutes),
+		RebootWarningTimeoutEnabled:                  boolVal(state.RebootWarningTimeoutEnabled),
+		RebootWarningTimeoutMinutes:                  intVal(state.RebootWarningTimeoutMinutes),
+		SetActiveHours:                               boolVal(state.SetActiveHours),
+		ActiveHoursStart:                             intVal(state.ActiveHoursStart),
+		ActiveHoursEnd:                               intVal(state.ActiveHoursEnd),
+		SetActiveHoursMaxRange:                       boolVal(state.SetActiveHoursMaxRange),
+		ActiveHoursMaxRange:                          intVal(state.ActiveHoursMaxRange),
+		DeferQualityUpdatesEnabled:                   boolVal(state.DeferQualityUpdatesEnabled),
+		DeferQualityUpdatesPeriodInDays:              intVal(state.DeferQualityUpdatesPeriodInDays),
+		PauseQualityUpdatesStartTime:                 stringVal(state.PauseQualityUpdatesStartTime),
+		ExcludeDriversFromQualityUpdates:             boolVal(state.ExcludeDriversFromQualityUpdates),
+		AllowOptionalContent:                         intVal(state.AllowOptionalContent),
+		AllowMUUpdateService:                         boolVal(state.AllowMUUpdateService),
+		DisableDualScan:                              boolVal(state.DisableDualScan),
+		SetComplianceDeadlineForQualityUpdates:       boolVal(state.SetComplianceDeadlineForQualityUpdates),
+		DeadlineForQualityUpdatesDays:                intVal(state.DeadlineForQualityUpdatesDays),
+		DeadlineGracePeriodDays:                      intVal(state.DeadlineGracePeriodDays),
+		DeadlineNoAutoRebootForQualityUpdates:        boolVal(state.DeadlineNoAutoRebootForQualityUpdates),
+		DisableWindowsUpdateAccess:                   boolVal(state.DisableWindowsUpdateAccess),
+		RebootRequired:                               types.BoolValue(state.RebootRequired),
+		Timeouts:                                     timeoutsValue,
+	}
+}
+
+// updateSettingsScanSourceAttrNames lists the Terraform attribute names
+// carrying a non-nil per-class scan-source setting in input.
+func updateSettingsScanSourceAttrNames(input winclient.UpdateSettingsInput) []string {
+	var names []string
+	if input.UseUpdateClassPolicySource != nil {
+		names = append(names, "use_update_class_policy_source")
+	}
+	if input.ScanSourceForFeatureUpdates != nil {
+		names = append(names, "scan_source_for_feature_updates")
+	}
+	if input.ScanSourceForQualityUpdates != nil {
+		names = append(names, "scan_source_for_quality_updates")
+	}
+	if input.ScanSourceForDriverUpdates != nil {
+		names = append(names, "scan_source_for_driver_updates")
+	}
+	if input.ScanSourceForOtherUpdates != nil {
+		names = append(names, "scan_source_for_other_updates")
+	}
+	return names
+}
+
+// addUpdateSettingsApplyWarnings emits the post-apply advisory warnings:
+// the Server 2019 scan-source gating warning (values below Server 2022
+// are written verbatim but ignored by Windows) and the pending-reboot
+// advisory. Neither ever fails the apply, and the provider never reboots
+// nor forces a scan.
+func addUpdateSettingsApplyWarnings(diags *diag.Diagnostics, input winclient.UpdateSettingsInput, state *winclient.UpdateSettingsState) {
+	if state == nil {
+		return
+	}
+	if state.OSBuild > 0 && state.OSBuild < updateSettingsScanSourceMinBuild {
+		if names := updateSettingsScanSourceAttrNames(input); len(names) > 0 {
+			diags.AddWarning(
+				"Scan source policy ignored on this OS build",
+				fmt.Sprintf("Windows Server 2019 (OS build %d) ignores the per-class scan-source policy: %s were written verbatim but have no effect on this host. Per-class scan sources require Windows Server 2022 (build %d) or later.", state.OSBuild, strings.Join(names, ", "), updateSettingsScanSourceMinBuild),
+			)
+		}
+	}
+	if state.RebootRequired {
+		diags.AddWarning(
+			"Reboot required",
+			"A pending reboot was detected on the target host after applying these settings. The provider never reboots the host: reboot it out-of-band to complete any pending servicing.",
+		)
+	}
+}
+
+// addUpdateSettingsDiag converts a winclient.UpdateSettingsError into a
+// TPF diagnostic, preserving its message, context, cause and kind.
+func addUpdateSettingsDiag(diags *diag.Diagnostics, summary string, err error) {
+	var ue *winclient.UpdateSettingsError
+	if errors.As(err, &ue) {
+		detail := ue.Message
+		if ue.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", ue.Kind)
+		}
+		if len(ue.Context) > 0 {
+			keys := make([]string, 0, len(ue.Context))
+			for k := range ue.Context {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			detail += "\n\nContext:"
+			for _, k := range keys {
+				detail += fmt.Sprintf("\n  %s = %s", k, ue.Context[k])
+			}
+		}
+		if ue.Cause != nil {
+			detail += "\n\nCause: " + ue.Cause.Error()
+		}
+		diags.AddError(summary, detail)
+		return
+	}
+	diags.AddError(summary, err.Error())
 }
