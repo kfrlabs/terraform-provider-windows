@@ -1,6 +1,6 @@
 # Acceptance maturity matrix — `windows_*` resources
 
-Date: 2026-12-24. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
+Date: 2026-12-25. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
 aggressive CLI salvos LAB 201 → LAB 203, unit fixes), `test/acc/` scenarios,
 lanes in `.github/testacc-groups.json`, matrix `2612111544`
 (`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged),
@@ -17,7 +17,10 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 `2612240935` (3 cycles, F01–F04 fixed live, 0 open, branch
 `feat/windows-update_settings-2612240736`), `powershell_profile` cycles
 `2612241306` (2 cycles, `STOP_WHEN_CLEAN=2` reached, 0 provider bugs,
-0 open, branch `feat/windows-powershell_profile-2612241134`).
+0 open, branch `feat/windows-powershell_profile-2612241134`),
+`domain_membership` cycles `2612251818` (5 cycles, `STOP_WHEN_CLEAN=2`
+reached at cycles 4–5, 7 findings fixed live, 0 open, branch
+`test/acc-cycles-domain_membership-2612251818`).
 
 ## Scale
 
@@ -31,9 +34,9 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 
 ## Overview (41 resources)
 
-Mature: 39 · Partial: 1 · Standard CI: 1.
+Mature: 40 · Partial: 1 · Standard CI: 0.
 
-### Mature (39)
+### Mature (40)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -76,6 +79,7 @@ Mature: 39 · Partial: 1 · Standard CI: 1.
 | `powershell_module` | Cycles 2612240800 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-powershell_module-2612240627`, F01/F02/F05/F06, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. PSResourceGet-only on pwsh 7.4+, AllUsers scope, pinned/prerelease/drift proven live. F01 (high) prerelease→stable same-base install no-op → `-Reinstall` after exact-pin absence; F02 (high) pin-clear (and timeouts-only/allow_prerelease-only while unpinned) inconsistent `installed_version` → ModifyPlan unknown marking; F05 (high) explicit prerelease `-Version` bypassed `allow_prerelease=false` → host gate `version_not_available` + hint before adoption/install; F06 (medium) `could not be installed from repository` unclassified → pinned `version_not_available` taxonomy preserved. All fixed + re-verified live (reruns + cycle-3 rechecks). `regress-F01`/`F02`/`F05`/`F06`. Scenario_errors F03/F04/F07 closed (designer defects). 0 open, 0 residue. |
 | `update_settings` | Cycles 2612240935 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-update_settings-2612240736`, F01–F04, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton Windows Update AU registry policies (tri-state null=Not Configured/delete, false/0=explicit Disabled; no ForceNew; computed `reboot_required`; DS adds COM pending-update count/titles + last scan/install verbatim). F01 (medium) shipped DS example/docs/acc-test used invalid block-form `timeouts {}` → equals-form `timeouts = {}` + docs regen; F02 (high) Set script `New-Item -Force` on existing policy keys wiped unmanaged registry values/subkeys → guarded `Test-Path` creation (extras survive apply+destroy); F03 (medium) concurrent singleton blocks raced write+read-back → inconsistent-result → per-host `SetConfig` mutex (apply exit 0, coherent winner; loser perpetual-diff is documented single-instance misuse); F04 (high) companion-pair validator conflated unknown with absent, breaking var-derived configs at validate/plan → error only on known-null, skip unknown per-companion. All fixed + re-verified live (reruns incl. cycle-1/2 rechecks, DS COM pending 6==6 proven live). `regress-F01`/`F02`/`F03`/`F04`. 1 forbidden kill/permission scenario documented, never executed. 0 open, 0 residue (203 baseline restored after every scenario). |
 | `powershell_profile` | Cycles 2612241306 (2 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative; `STOP_WHEN_CLEAN=2` reached, cycle 3 not run), branch `feat/windows-powershell_profile-2612241134`, 0 provider bugs, 0 open | Resource + twin datasource (same type name) delivered together. Singleton profile files (8 edition×profile_type combos) snapshot/restored byte-identically, all absent at baseline. Host-side `$PROFILE` resolution proven live for all 8 combos on LAB 203 (pwsh 7.4.6 MSI + powershell 5.1; Documents not redirected, MSIX/redirected-Documents not covered); fresh sessions load markers in both editions, DS==resource path/sha256. Composition proven live: `windows_powershell_module` Pester 5.5.0 auto-loaded via machine-wide profile (plan empty, destroy removes both). 29 scenarios pass (13+16; harness `scenario_error`s fixed in-cycle, WO diagnostic-snippet NP01 expected limitation). 0 open, 0 residue. |
+| `domain_membership` | Cycles 2612251818 (5 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift, datasource/idempotence/import, lifecycle loop; `STOP_WHEN_CLEAN=2` cycles 4–5), branch `test/acc-cycles-domain_membership-2612251818`, 7 findings, 7 `regress-*` | Explicit scoped authorization (203 joins `lab.priv` + unjoins, reboots included; 204 DC read-only; OOB MGMT DNS prep to 204 restored after every scenario). Cycle-1 F01 (high) `Read` nulled resource `id` on refresh → preserve prior ID + fallback (import-then-read heal); F02 (low) joined `dns_host_name` returned short WMI name → Go-side FQDN qualification (workgroup unchanged). Cycle-2 F01–F03 (medium) Add-Computer texts unmapped (`user name or password is incorrect` → `bad_credentials`; `specified server name…cannot be resolved` → `domain_not_found`; nonexistent OU generic file-not-found → phase=join-gated `ou_not_found` fallback); F04 (low) negative/zero `timeouts` accepted → positivity validator on resource + twin DS. Cycle-3 F01 (low) Win32-87 `parameter is incorrect` → `invalid_parameter` (last-row scoped, OU precedence kept). All fixed + re-verified live each cycle. Proven live: join/unjoin lifecycles incl. `password_wo`, `server=`, `ou_path` must-fail, pending-reboot import, apply-after-import `already_joined`, DS↔resource equality + MachineGuid invariance, import normalization (lower/upper/padded), drift via OOB unjoin → plan recreate, injection inert (marker absent), interrupted-join timeout race recovered. Post-join SSH standard block proven. Baseline (WORKGROUP/DNS/hostname/sshd/AD-absent) verified after every scenario. 0 open, 0 residue. |
 
 ### Partial (1) — open findings, no fix
 
@@ -83,19 +87,17 @@ Mature: 39 · Partial: 1 · Standard CI: 1.
 |---|---|
 | `iis_binding` | 6 aggressive cycles TS `2612121819` (F19 FIXED + `regress-F19`, F34 mitigated + `regress-F34`, PR pending, STOP_WHEN_CLEAN=2: cycles 5–6 clean) + 10 cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR #481 merged) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F19 (medium) fixed: `protocol`/`certificate_store_name` OneOf strict vs case-insensitive Canonicalize → case-insensitive validators + plan-spelling preservation (`StateToModel`, `InPlaceChanged` canonical) + unit test, verified live (HTTP→http, double empty plan, `regress-F19`); F34 (medium) mitigated: 5-parallel burst starves on global IIS write lock (3/5 timeouts under defaults) → actionable lock-wait diagnostic (`-parallelism=1`, `timeouts = { }`), message captured 3× live, 0 corruption, `regress-F34`. OPEN with no fix: F14 timeouts (transient SSH stalls + 1 apply hang >600 s, retries green, no repro), F15 read-retry (refresh→re-import→destroy green but dedicated destroy-refresh coverage still thin), F18 session-leak (repeated apply/plan cycles, 0 orphans observed, no close hook). Stays Partial (F14/F15/F18 open). |
 
-### Standard CI (1) — acc tests + lanes, no live campaign
+### Standard CI (0) — acc tests + lanes, no live campaign
 
 | Resource | Note |
 |---|---|
-| `domain_membership` | Skeletons removed (#276), reboot caveat (#415), import added (#374). Write forbidden without explicit authorization (`risk: forbidden`). |
 
 Collection data sources (`os_info`, `installed_software`, `local_users`, `local_groups`,
-`network_adapters`, `domain_membership` DS): Standard CI only.
+`network_adapters`): Standard CI only. (`domain_membership` DS promoted to Mature with its resource — see cycles 2612251818 above.)
 
 ## Priority gaps
 
 1. `iis_binding`: the only non-mature resource — F16/F17/F19 fixed, F34 mitigated (campaign 2612121819); remaining path: F14 (dedicated hang repro with TTFB/heartbeat still needed), F15 (dedicated destroy-after-external-delete refresh coverage), F18 (session close via future TPF hook).
-2. `domain_membership`: `risk: forbidden` — documented scenarios never executed, explicit authorization required. Stays Standard CI otherwise.
 
 ## How to promote a resource to Mature
 
