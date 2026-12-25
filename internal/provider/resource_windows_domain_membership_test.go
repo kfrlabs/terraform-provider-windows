@@ -509,8 +509,43 @@ func TestDomainMembershipRead_HappyPath(t *testing.T) {
 	}
 	var m windowsDomainMembershipModel
 	resp.State.Get(context.Background(), &m)
+	// F01: Read must preserve the prior ID, never refresh it to null.
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("ID = %v (%q), want preserved corp.example.com", m.ID, m.ID.ValueString())
+	}
 	if m.ComputerName.ValueString() != "WIN01" {
 		t.Errorf("ComputerName = %q, want WIN01", m.ComputerName.ValueString())
+	}
+}
+
+// TestDomainMembershipRead_NullPriorIDFallsBackToLiveDomain covers state
+// already persisted with a null id by the F01 bug: the next Read of a
+// joined host must heal the ID to the lower-cased live domain instead of
+// propagating the null.
+func TestDomainMembershipRead_NullPriorIDFallsBackToLiveDomain(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("CORP.EXAMPLE.COM", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	prior := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		// id intentionally left null (dmObj default).
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "S3cret!", ""),
+	})}
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatal("state should not be removed on happy read")
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("ID = %v (%q), want lower-cased live domain corp.example.com", m.ID, m.ID.ValueString())
 	}
 }
 
@@ -583,6 +618,37 @@ func TestDomainMembershipRead_MismatchRemoves_UnlessPendingReboot(t *testing.T) 
 	if m.Domain.ValueString() != "corp.example.com" {
 		t.Errorf("tolerated read must preserve state domain, got %q", m.Domain.ValueString())
 	}
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("tolerated read ID = %v (%q), want preserved corp.example.com", m.ID, m.ID.ValueString())
+	}
+
+	// Different domain, pending reboot, null prior ID → tolerated, and the
+	// healed ID is the lower-cased STATE domain, not the differing live
+	// domain: the state domain wins over live in the fallback.
+	fake3 := &fakeDomainMembershipClient{readOut: fakeDMState("other.example.com", true, false)}
+	r3 := &windowsDomainMembershipResource{dm: fake3}
+	s3 := schemaOf()
+	prior3 := tfsdk.State{Schema: s3.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":             tftypes.NewValue(tftypes.String, nil),
+		"domain":         tftypes.NewValue(tftypes.String, "CORP.EXAMPLE.COM"),
+		"pending_reboot": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp3 := &resource.ReadResponse{State: tfsdk.State{Schema: s3.Schema, Raw: prior3.Raw.Copy()}}
+	r3.Read(context.Background(), resource.ReadRequest{State: prior3}, resp3)
+	if resp3.Diagnostics.HasError() {
+		t.Fatalf("tolerated mismatch with null ID must not error: %v", resp3.Diagnostics)
+	}
+	if resp3.State.Raw.IsNull() {
+		t.Fatal("domain mismatch while pending_reboot must be tolerated even with a null ID")
+	}
+	var m3 windowsDomainMembershipModel
+	resp3.State.Get(context.Background(), &m3)
+	if m3.Domain.ValueString() != "CORP.EXAMPLE.COM" {
+		t.Errorf("tolerated read must preserve state domain spelling, got %q", m3.Domain.ValueString())
+	}
+	if m3.ID.IsNull() || m3.ID.IsUnknown() || m3.ID.ValueString() != "corp.example.com" {
+		t.Errorf("tolerated read with null ID = %v (%q), want lower-cased state domain corp.example.com, not live other.example.com", m3.ID, m3.ID.ValueString())
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -637,6 +703,9 @@ func TestDomainMembershipUpdate_RefreshesComputedFromLive(t *testing.T) {
 	}
 	var m windowsDomainMembershipModel
 	resp.State.Get(context.Background(), &m)
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("Update ID = %v (%q), want preserved corp.example.com", m.ID, m.ID.ValueString())
+	}
 	if m.ComputerName.ValueString() != "WIN02" {
 		t.Errorf("Update must refresh computer_name from live, got %q", m.ComputerName.ValueString())
 	}
@@ -648,6 +717,94 @@ func TestDomainMembershipUpdate_RefreshesComputedFromLive(t *testing.T) {
 	}
 	if !m.Restart.ValueBool() {
 		t.Error("Update must apply the planned restart value")
+	}
+}
+
+// TestDomainMembershipUpdate_NullPriorIDHealedFromPlanDomain pins the
+// Update null-ID healing at resource_windows_domain_membership.go: the
+// prior (and plan) ID is null, the live domain matches the plan domain,
+// and Update must persist the lower-cased plan domain instead of a null id.
+func TestDomainMembershipUpdate_NullPriorIDHealedFromPlanDomain(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: &winclient.DomainMembershipState{
+			Domain:          "corp.example.com",
+			PartOfDomain:    true,
+			ComputerName:    "WIN02",
+			PendingReboot:   false,
+			SecureChannelOk: true,
+		},
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, nil),
+		"domain":          tftypes.NewValue(tftypes.String, "CORP.EXAMPLE.COM"),
+		"join_credential": dmCredentialValue("joiner", "S3cret!", ""),
+		"computer_name":   tftypes.NewValue(tftypes.String, nil),
+	})}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":                tftypes.NewValue(tftypes.String, nil),
+		"domain":            tftypes.NewValue(tftypes.String, "CORP.EXAMPLE.COM"),
+		"join_credential":   dmCredentialValue("joiner", "S3cret!", ""),
+		"computer_name":     tftypes.NewValue(tftypes.String, "WIN01"),
+		"pending_reboot":    tftypes.NewValue(tftypes.Bool, false),
+		"secure_channel_ok": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: priorState}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diags: %v", resp.Diagnostics)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("Update with null prior/plan ID = %v (%q), want healed lower-cased plan domain corp.example.com", m.ID, m.ID.ValueString())
+	}
+	if m.Domain.ValueString() != "CORP.EXAMPLE.COM" {
+		t.Errorf("Update must preserve plan domain spelling, got %q", m.Domain.ValueString())
+	}
+	if m.ComputerName.ValueString() != "WIN02" {
+		t.Errorf("Update must still refresh computer_name from live, got %q", m.ComputerName.ValueString())
+	}
+}
+
+// TestDomainMembershipUpdate_NullPriorIDToleratedMismatchUsesPlanDomain
+// pins the fallback's tolerated-mismatch branch on the Update path: the
+// live domain differs but a reboot is pending in prior state, so the
+// mismatch is tolerated and the healed ID must be the lower-cased plan
+// (state) domain, not the differing live domain.
+func TestDomainMembershipUpdate_NullPriorIDToleratedMismatchUsesPlanDomain(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("other.example.com", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, nil),
+		"domain":          tftypes.NewValue(tftypes.String, "CORP.EXAMPLE.COM"),
+		"join_credential": dmCredentialValue("joiner", "S3cret!", ""),
+	})}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":                tftypes.NewValue(tftypes.String, nil),
+		"domain":            tftypes.NewValue(tftypes.String, "CORP.EXAMPLE.COM"),
+		"join_credential":   dmCredentialValue("joiner", "S3cret!", ""),
+		"pending_reboot":    tftypes.NewValue(tftypes.Bool, true),
+		"secure_channel_ok": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: priorState}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("tolerated mismatch with null ID must not error: %v", resp.Diagnostics)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "corp.example.com" {
+		t.Errorf("Update tolerated mismatch with null ID = %v (%q), want lower-cased plan domain corp.example.com, not live other.example.com", m.ID, m.ID.ValueString())
+	}
+	if m.Domain.ValueString() != "CORP.EXAMPLE.COM" {
+		t.Errorf("Update must preserve plan domain spelling, got %q", m.Domain.ValueString())
 	}
 }
 
@@ -809,6 +966,50 @@ func TestDomainMembershipImportState(t *testing.T) {
 	}
 	if m.ComputerName.ValueString() != "WIN01" {
 		t.Errorf("ComputerName = %q, want WIN01", m.ComputerName.ValueString())
+	}
+}
+
+// TestDomainMembershipImportStateThenRead_PreservesID is the F01 import
+// leg: terraform import sets the ID, then the framework refreshes via
+// Read — that Read must not null the just-imported ID.
+func TestDomainMembershipImportStateThenRead_PreservesID(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("lab.priv", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+
+	importResp := &resource.ImportStateResponse{
+		State: tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(nil)},
+	}
+	r.ImportState(context.Background(),
+		resource.ImportStateRequest{ID: "lab.priv"}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState unexpected diags: %v", importResp.Diagnostics)
+	}
+	var imported windowsDomainMembershipModel
+	importResp.State.Get(context.Background(), &imported)
+	if imported.ID.ValueString() != "lab.priv" {
+		t.Fatalf("imported ID = %q, want lab.priv", imported.ID.ValueString())
+	}
+
+	prior := tfsdk.State{Schema: schemaResp.Schema, Raw: importResp.State.Raw.Copy()}
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read after import unexpected diags: %v", readResp.Diagnostics)
+	}
+	if readResp.State.Raw.IsNull() {
+		t.Fatal("state should not be removed on the post-import refresh")
+	}
+	var m windowsDomainMembershipModel
+	readResp.State.Get(context.Background(), &m)
+	if m.ID.IsNull() || m.ID.IsUnknown() || m.ID.ValueString() != "lab.priv" {
+		t.Errorf("post-import Read ID = %v (%q), want preserved lab.priv", m.ID, m.ID.ValueString())
+	}
+	if m.Domain.ValueString() != "lab.priv" {
+		t.Errorf("post-import Read Domain = %q, want lab.priv", m.Domain.ValueString())
 	}
 }
 

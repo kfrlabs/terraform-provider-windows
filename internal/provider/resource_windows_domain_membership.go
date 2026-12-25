@@ -585,6 +585,12 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 			return
 		}
 	}
+	// final.ID came from prior.ID above; heal a null/unknown/empty prior
+	// ID (e.g. state persisted by an earlier Read bug) from the joined
+	// domain so Update never persists a null id for a joined host.
+	if final.ID.IsNull() || final.ID.IsUnknown() || strings.TrimSpace(final.ID.ValueString()) == "" {
+		final.ID = domainMembershipFallbackID(plan.Domain, live)
+	}
 	final.ComputerName = types.StringValue(live.ComputerName)
 	final.PendingReboot = types.BoolValue(live.PendingReboot)
 	final.SecureChannelOk = types.BoolValue(live.SecureChannelOk)
@@ -841,12 +847,45 @@ func effectiveDomainPassword(ctx context.Context, config windowsDomainMembership
 	return "", pwPath
 }
 
+// domainMembershipFallbackID synthesizes the resource ID (the
+// lower-cased domain DNS name) when the prior ID is null/unknown/empty.
+// The live domain is the fallback in the normal joined case, where it
+// matches the configured/state domain; the configured/state domain wins
+// when a live mismatch is being tolerated (pending reboot), and the
+// live domain is the last resort when no prior domain is known.
+func domainMembershipFallbackID(priorDomain types.String, live *winclient.DomainMembershipState) types.String {
+	liveDomain := ""
+	if live != nil {
+		liveDomain = strings.TrimSpace(live.Domain)
+	}
+	priorDomainStr := ""
+	if !priorDomain.IsNull() && !priorDomain.IsUnknown() {
+		priorDomainStr = strings.TrimSpace(priorDomain.ValueString())
+	}
+	if live != nil && live.PartOfDomain && liveDomain != "" &&
+		(priorDomainStr == "" || strings.EqualFold(liveDomain, priorDomainStr)) {
+		return types.StringValue(strings.ToLower(liveDomain))
+	}
+	if priorDomainStr != "" {
+		return types.StringValue(strings.ToLower(priorDomainStr))
+	}
+	if liveDomain != "" {
+		return types.StringValue(strings.ToLower(liveDomain))
+	}
+	return types.StringNull()
+}
+
 // domainMembershipModelFromState projects a winclient.DomainMembershipState
 // onto a windowsDomainMembershipModel, preserving operator-managed fields
 // (domain spelling, ou_path, server, credential, restart, unjoin behaviour,
-// timeouts) from the prior plan/state.
+// timeouts) from the prior plan/state. The ID is preserved from the prior
+// plan/state; only when it is null/unknown/empty is it synthesized from
+// the domain (see domainMembershipFallbackID), so a joined host never
+// refreshes to a null id. Callers that legitimately remove the resource
+// (Read on a workgroup/drifted host) return before this projection.
 func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMembershipState, prior windowsDomainMembershipModel) windowsDomainMembershipModel {
 	out := windowsDomainMembershipModel{
+		ID:              prior.ID,
 		Domain:          prior.Domain,
 		OUPath:          prior.OUPath,
 		Server:          prior.Server,
@@ -855,6 +894,9 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 		UnjoinOnDestroy: prior.UnjoinOnDestroy,
 		UnjoinWorkgroup: prior.UnjoinWorkgroup,
 		Timeouts:        prior.Timeouts,
+	}
+	if out.ID.IsNull() || out.ID.IsUnknown() || strings.TrimSpace(out.ID.ValueString()) == "" {
+		out.ID = domainMembershipFallbackID(prior.Domain, live)
 	}
 	if out.Restart.IsNull() || out.Restart.IsUnknown() {
 		out.Restart = types.BoolValue(false)

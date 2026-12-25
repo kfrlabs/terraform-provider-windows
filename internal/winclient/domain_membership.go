@@ -249,6 +249,33 @@ func mapDomainRole(role int) (string, error) {
 	}
 }
 
+// qualifyDNSHostName satisfies the documented FQDN contract for
+// DNSHostName: Win32_ComputerSystem.DNSHostName is the unqualified host
+// name even on a domain-joined host, so when the host is joined and the
+// reported name carries no dot, suffix ".<domain>". A name already
+// ending in ".<domain>" (case-insensitive) or otherwise already
+// qualified (contains a dot) is returned unchanged, as is every
+// workgroup value, an empty host name, and an empty domain.
+func qualifyDNSHostName(dnsHostName, domain string, partOfDomain bool) string {
+	if !partOfDomain {
+		return dnsHostName
+	}
+	host := strings.TrimSpace(dnsHostName)
+	dom := strings.TrimSpace(domain)
+	dom = strings.TrimSuffix(strings.TrimPrefix(dom, "."), ".")
+	if host == "" || dom == "" {
+		return dnsHostName
+	}
+	hostNoTrail := strings.TrimSuffix(host, ".")
+	if hostNoTrail == "" {
+		return dnsHostName
+	}
+	if strings.Contains(hostNoTrail, ".") {
+		return host
+	}
+	return hostNoTrail + "." + dom
+}
+
 // toDomainMembershipState projects a payload onto the public state type.
 // The Go layer — not PowerShell — enforces the empty-string rules so they
 // stay unit-testable: Domain and NetBIOSDomain are "" when the host is not
@@ -268,7 +295,7 @@ func toDomainMembershipState(p *domainMembershipStatePayload) (*DomainMembership
 		PartOfDomain:  p.PartOfDomain,
 		ComputerName:  p.ComputerName,
 		Workgroup:     p.Workgroup,
-		DNSHostName:   p.DNSHostName,
+		DNSHostName:   qualifyDNSHostName(p.DNSHostName, p.Domain, p.PartOfDomain),
 		NetBIOSDomain: p.NetBIOSDomain,
 		DomainRole:    role,
 		MachineID:     p.MachineID,
@@ -310,7 +337,7 @@ func toDomainMembershipStateLenient(p *domainMembershipStatePayload) *DomainMemb
 		PartOfDomain:  p.PartOfDomain,
 		ComputerName:  p.ComputerName,
 		Workgroup:     p.Workgroup,
-		DNSHostName:   p.DNSHostName,
+		DNSHostName:   qualifyDNSHostName(p.DNSHostName, p.Domain, p.PartOfDomain),
 		NetBIOSDomain: p.NetBIOSDomain,
 		DomainRole:    role,
 		MachineID:     p.MachineID,

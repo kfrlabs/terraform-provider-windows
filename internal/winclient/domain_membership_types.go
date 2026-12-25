@@ -145,8 +145,12 @@ type DomainMembershipState struct {
 	// Workgroup is the workgroup name (Win32_ComputerSystem.Workgroup).
 	// Empty when the host is domain-joined.
 	Workgroup string
-	// DNSHostName is the fully qualified host name
-	// (Win32_ComputerSystem.DNSHostName).
+	// DNSHostName is the fully qualified host name. It is sourced from
+	// Win32_ComputerSystem.DNSHostName, which reports the unqualified
+	// host name even when joined; in that case the Go projection
+	// suffixes ".<Domain>" (see qualifyDNSHostName) so the value is
+	// genuinely fully qualified when joined and the short name in a
+	// workgroup.
 	DNSHostName string
 	// NetBIOSDomain is the NetBIOS (short) domain name, resolved from
 	// Win32_NTDomain with a first-DNS-label fallback. Empty when the host
