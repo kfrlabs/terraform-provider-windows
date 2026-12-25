@@ -51,9 +51,18 @@ func NewDomainMembershipClient(c *Client) *DomainMembershipClient {
 // Classify-DomainMembership maps Add-Computer/Remove-Computer error
 // substrings to DomainMembershipErrorKind values. Detection prefers Win32
 // error codes (1326 logon failure, 1355/53 domain unreachable, 2224 account
-// exists, 5 access denied) because Windows error messages are localised;
-// message-substring fallbacks cover the same failures when only text is
-// available.
+// exists, 5 access denied, 87 invalid parameter) because Windows error
+// messages are localised; message-substring fallbacks cover the same
+// failures when only text is available. The Win32 87 text row
+// ("parameter is incorrect", mapped to invalid_parameter like
+// windows_service — see service_types.go) is deliberately LAST: it is the
+// generic malformed-parameter text a splatted Add-Computer call returns
+// when it cannot attribute the refusal (e.g. a syntactically invalid
+// OUPath DN), so it must not shadow more specific kinds (bad_credentials,
+// domain_not_found, account_exists, ou_not_found with OU wording,
+// access_denied, reboot_pending) when a message carries both texts.
+// Classify-ByPatterns is first-match-wins, so last placement guarantees
+// a specific kind beats the generic 87 text.
 const psDomainMembershipHeader = psEnvelopePrelude + psClassifyPrelude + psDomainMembershipRemainder
 
 // psDomainMembershipRemainder Classifier and join/unjoin helpers stay here; envelope emitters come from the prelude.
@@ -67,7 +76,8 @@ const psDomainMembershipRemainder = `function Classify-DomainMembership([string]
     @(@('organizational unit', 'does not exist|not found|could not be found'), 'ou_not_found'),
     @('Access is denied|AccessDenied', 'access_denied'),
     @(@('\b5\b', 'denied'), 'access_denied'),
-    @(@('reboot', 'pending'), 'reboot_pending')
+    @(@('reboot', 'pending'), 'reboot_pending'),
+    @('parameter is incorrect', 'invalid_parameter')
   ))
 }
 
@@ -219,7 +229,8 @@ func mapDomainMembershipKind(k string) DomainMembershipErrorKind {
 // knows, so the remap lives here rather than in a broader PowerShell
 // pattern that would misclassify unrelated file-not-found failures.
 // Explicit kinds classified by PowerShell (bad_credentials,
-// domain_not_found, access_denied, ...) always win: the remap applies
+// domain_not_found, access_denied, invalid_parameter for Win32 87
+// "The parameter is incorrect", ...) always win: the remap applies
 // only when the kind is still unknown. The original message and cause
 // are preserved; the OUPath is added to the error context.
 //

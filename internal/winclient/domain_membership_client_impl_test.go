@@ -415,13 +415,83 @@ func TestDomainMembershipClassify_Cycle2VerbatimMessages(t *testing.T) {
 	}
 }
 
+// TestDomainMembershipClassify_Cycle3ParamIncorrect pins cycle-3 F01
+// (run 2612252050, scenario 05): a malformed/metachar OUPath is refused
+// by Add-Computer with Win32 87 "The parameter is incorrect." in
+// phase=join. Before the fix no classifier row matched that text, so it
+// classified as unknown. The scoped row maps the exact 87 phrasing to
+// invalid_parameter (windows_service precedent: service_types.go equates
+// error 87 "The parameter is incorrect" with invalid_parameter). The row
+// is deliberately LAST in the ordered table: Classify-ByPatterns is
+// first-match-wins, and the generic 87 text must not shadow more specific
+// kinds when a message carries both texts (e.g. OU wording +
+// "does not exist", or "user name or password is incorrect").
+func TestDomainMembershipClassify_Cycle3ParamIncorrect(t *testing.T) {
+	row := dmClassifierRowLiterals(t, "'invalid_parameter'")
+	if len(row) != 2 || row[1] != "invalid_parameter" {
+		t.Fatalf("invalid_parameter row must be a single pattern for invalid_parameter, got %v", row)
+	}
+	re := regexp.MustCompile("(?i)" + row[0])
+	verbatim := "Computer 'WIN-G6T8CUJDV62' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The parameter is incorrect."
+	if !re.MatchString(verbatim) {
+		t.Errorf("verbatim cycle-3 message must match invalid_parameter pattern %q: %q", row[0], verbatim)
+	}
+	if !re.MatchString("The parameter is incorrect.") {
+		t.Errorf("bare Win32 87 text must match invalid_parameter pattern %q", row[0])
+	}
+	// The 87 pattern must not swallow more specific texts classified by
+	// earlier rows: bad_credentials ("...password is incorrect" is NOT
+	// "parameter is incorrect"), the well-formed nonexistent-OU generic
+	// text (ou_not_found via the cycle-2 F03 fallback), and the
+	// unresolvable-server domain_not_found text.
+	for _, other := range []string{
+		"The user name or password is incorrect.",
+		"The system cannot find the file specified.",
+		"The specified server name tfacc-nonexistent-dc.invalid cannot be resolved.",
+	} {
+		if re.MatchString(other) {
+			t.Errorf("invalid_parameter pattern %q must not match %q", row[0], other)
+		}
+	}
+	// Precedence pin: the invalid_parameter row must sit after every more
+	// specific kind row (checked against each kind's LAST occurrence, so
+	// multi-row kinds such as domain_not_found/access_denied are fully
+	// above it). That is what stops a combined message (specific text +
+	// "parameter is incorrect") from being shadowed to invalid_parameter.
+	idxParam := strings.Index(psDomainMembershipRemainder, "'invalid_parameter'")
+	if idxParam < 0 {
+		t.Fatal("invalid_parameter row not found in psDomainMembershipRemainder")
+	}
+	for _, specific := range []string{"'bad_credentials'", "'domain_not_found'", "'account_exists'", "'ou_not_found'", "'access_denied'", "'reboot_pending'"} {
+		idx := strings.LastIndex(psDomainMembershipRemainder, specific)
+		if idx < 0 || idx > idxParam {
+			t.Errorf("invalid_parameter row must be after the %s row(s) (specific kinds win), specific idx=%d param idx=%d", specific, idx, idxParam)
+		}
+	}
+	// And the verbatim 87 text must not itself match the bad_credentials
+	// pattern, i.e. it really reaches the invalid_parameter row under
+	// first-match ordering instead of being claimed earlier.
+	badCred := dmClassifierRowLiterals(t, "'bad_credentials'")
+	badCredRe := regexp.MustCompile("(?i)" + badCred[0])
+	if badCredRe.MatchString(verbatim) {
+		t.Errorf("verbatim 87 message must not match bad_credentials pattern %q (would shadow invalid_parameter)", badCred[0])
+	}
+}
+
 // TestDomainMembershipJoin_OUPathGenericFileNotFound pins the F03
 // Join-context-aware remap: a nonexistent OU is refused by the DC with
 // only the generic "The system cannot find the file specified." text
 // (kind unknown out of PowerShell). With an OUPath supplied to Join the
 // Go layer remaps it to ou_not_found keeping the message; without an
 // OUPath it stays unknown; an explicit bad_credentials kind wins over
-// the fallback (precedence).
+// the fallback (precedence). Likewise an explicit invalid_parameter
+// kind (cycle-3 F01: Win32 87 "The parameter is incorrect." from a
+// malformed OUPath DN, phase=join) must NOT be remapped to ou_not_found:
+// the fallback only fires on unknown, so explicit kinds always win. The
+// isolating invalid_parameter case below carries the generic
+// file-not-found message itself, proving the unknown-kind gate
+// (domain_membership.go:250-252) alone — independent of the message
+// gate — blocks the remap.
 //
 // The remap is gated on Context["phase"] == "join" (stamped only by the
 // Add-Computer catch in Join-Domain): a phase=preflight failure, or an
@@ -429,6 +499,7 @@ func TestDomainMembershipClassify_Cycle2VerbatimMessages(t *testing.T) {
 // with an OUPath supplied.
 func TestDomainMembershipJoin_OUPathGenericFileNotFound(t *testing.T) {
 	generic := "Computer 'WIN01' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The system cannot find the file specified."
+	paramIncorrect := "Computer 'WIN-G6T8CUJDV62' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The parameter is incorrect."
 	cases := []struct {
 		name   string
 		phase  string
@@ -440,6 +511,8 @@ func TestDomainMembershipJoin_OUPathGenericFileNotFound(t *testing.T) {
 		{name: "with OUPath generic becomes ou_not_found", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorOuNotFound},
 		{name: "without OUPath generic stays unknown", phase: "join", ouPath: "", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},
 		{name: "with OUPath explicit bad_credentials wins", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "bad_credentials", msg: "The user name or password is incorrect.", want: DomainMembershipErrorBadCredentials},
+		{name: "with OUPath explicit invalid_parameter (Win32 87) wins over fallback", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "invalid_parameter", msg: paramIncorrect, want: DomainMembershipErrorInvalidParameter},
+		{name: "with OUPath explicit invalid_parameter with generic file-not-found message wins (kind gate)", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "invalid_parameter", msg: "The system cannot find the file specified.", want: DomainMembershipErrorInvalidParameter},
 		{name: "with OUPath unrelated unknown stays unknown", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: "some unexpected failure", want: DomainMembershipErrorUnknown},
 		{name: "preflight phase generic stays unknown despite OUPath", phase: "preflight", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},
 		{name: "no phase generic stays unknown despite OUPath", phase: "", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},

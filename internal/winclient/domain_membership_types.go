@@ -49,7 +49,13 @@ const (
 	DomainMembershipErrorTimeout = "timeout"
 
 	// DomainMembershipErrorInvalidParameter is returned for empty required
-	// inputs (domain, username).
+	// inputs (domain, username), and for a remote Win32 87
+	// "The parameter is incorrect" refusal (e.g. a syntactically malformed
+	// OUPath DN) classified by Classify-DomainMembership — mirroring
+	// windows_service, which maps error 87 "The parameter is incorrect" to
+	// invalid_parameter (service_types.go). A malformed DN is invalid, not
+	// merely a nonexistent OU, so an 87 in phase=join stays
+	// invalid_parameter and must not be remapped to ou_not_found.
 	DomainMembershipErrorInvalidParameter = "invalid_parameter"
 
 	// DomainMembershipErrorUnknown is the catch-all for unmapped PowerShell
