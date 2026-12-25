@@ -24,6 +24,7 @@ package winclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -58,9 +59,10 @@ const psDomainMembershipHeader = psEnvelopePrelude + psClassifyPrelude + psDomai
 // psDomainMembershipRemainder Classifier and join/unjoin helpers stay here; envelope emitters come from the prelude.
 const psDomainMembershipRemainder = `function Classify-DomainMembership([string]$Msg) {
   return (Classify-ByPatterns $Msg @(
-    @('\b1326\b|unknown user name or bad password|Logon failure', 'bad_credentials'),
+    @('\b1326\b|unknown user name or bad password|Logon failure|user name or password is incorrect', 'bad_credentials'),
     @('\b1355\b|either does not exist or could not be contacted|cannot find the domain', 'domain_not_found'),
     @(@('\b53\b', 'network path was not found'), 'domain_not_found'),
+    @(@('specified server name', 'cannot be resolved'), 'domain_not_found'),
     @('\b2224\b|account already exists', 'account_exists'),
     @(@('organizational unit', 'does not exist|not found|could not be found'), 'ou_not_found'),
     @('Access is denied|AccessDenied', 'access_denied'),
@@ -205,6 +207,50 @@ func mapDomainMembershipKind(k string) DomainMembershipErrorKind {
 	default:
 		return DomainMembershipErrorUnknown
 	}
+}
+
+// domainMembershipJoinOUFallback remaps a Join failure to ou_not_found
+// when the caller supplied an OUPath and the remote failure is otherwise
+// unclassified and carries only the generic Win32 file-not-found text
+// ("The system cannot find the file specified."). A nonexistent OU is
+// refused by the DC with exactly that generic message — no OU wording —
+// so the message-only classifier cannot identify it. The OUPath supplied
+// to this Join is the disambiguating context, which only the Go caller
+// knows, so the remap lives here rather than in a broader PowerShell
+// pattern that would misclassify unrelated file-not-found failures.
+// Explicit kinds classified by PowerShell (bad_credentials,
+// domain_not_found, access_denied, ...) always win: the remap applies
+// only when the kind is still unknown. The original message and cause
+// are preserved; the OUPath is added to the error context.
+//
+// The remap additionally requires Context["phase"] == "join": only the
+// Add-Computer catch in Join-Domain sets that phase, so only a failure
+// from the join itself can be an OU refusal. The preflight catch sets
+// phase "preflight", and errors without any phase (transport, timeout,
+// no-envelope, ...) must not remap.
+func domainMembershipJoinOUFallback(err error, ouPath string) error {
+	if err == nil || ouPath == "" {
+		return err
+	}
+	var de *DomainMembershipError
+	if !errors.As(err, &de) {
+		return err
+	}
+	if de.Kind != string(DomainMembershipErrorUnknown) {
+		return err
+	}
+	if de.Context["phase"] != "join" {
+		return err
+	}
+	if !strings.Contains(strings.ToLower(de.Message), "cannot find the file specified") {
+		return err
+	}
+	ctx := make(map[string]string, len(de.Context)+1)
+	for k, v := range de.Context {
+		ctx[k] = v
+	}
+	ctx["ou_path"] = ouPath
+	return NewDomainMembershipError(DomainMembershipErrorOuNotFound, de.Message, de.Cause, ctx)
 }
 
 // domainMembershipStatePayload mirrors the JSON object produced by
@@ -470,7 +516,7 @@ func (d *DomainMembershipClient) Join(ctx context.Context, in DomainJoinInput) (
 	resp, err := d.runDomainMembershipEnvelopeWithInput(ctx, "join", script, in.Password+"\n",
 		map[string]string{"domain": in.Domain})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, domainMembershipJoinOUFallback(err, in.OUPath)
 	}
 	var payload domainJoinDataPayload
 	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {

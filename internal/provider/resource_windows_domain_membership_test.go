@@ -222,6 +222,65 @@ func TestDomainMembershipSchema_TimeoutsBlock(t *testing.T) {
 	}
 }
 
+// TestDomainMembershipTimeouts_PositiveDurationValidators pins finding
+// F04 (cycle 2): every nested per-operation timeout must carry the
+// provider positivity validator so "-5m"/"0s" are rejected at plan time
+// instead of planning cleanly (the upstream framework-timeouts
+// validator checks parseability only). Valid positives and null keep
+// validating cleanly, mirroring timeoutDurationValidator semantics on
+// the provider-level `timeout` attribute.
+func TestDomainMembershipTimeouts_PositiveDurationValidators(t *testing.T) {
+	s := windowsDomainMembershipSchemaDefinition(context.Background())
+	nested, ok := s.Attributes["timeouts"].(schema.SingleNestedAttribute)
+	if !ok {
+		t.Fatalf("timeouts attribute must be a SingleNestedAttribute, got %T", s.Attributes["timeouts"])
+	}
+	var positivity validator.String
+	for _, op := range []string{"create", "read", "update", "delete"} {
+		sa, ok := nested.Attributes[op].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("timeouts.%s must be a StringAttribute, got %T", op, nested.Attributes[op])
+		}
+		found := false
+		for _, v := range sa.Validators {
+			if _, is := v.(timeoutDurationValidator); is {
+				found = true
+				positivity = v
+			}
+		}
+		if !found {
+			t.Errorf("timeouts.%s must carry timeoutDurationValidator (positive durations only)", op)
+		}
+	}
+	if positivity == nil {
+		t.Fatal("no positivity validator found on timeouts attributes")
+	}
+	for _, tc := range []struct {
+		val     types.String
+		wantErr bool
+	}{
+		{types.StringValue("-5m"), true},
+		{types.StringValue("0s"), true},
+		{types.StringValue("1s"), false},
+		{types.StringValue("24h"), false},
+		{types.StringNull(), false},
+		{types.StringUnknown(), false},
+	} {
+		resp := &validator.StringResponse{}
+		positivity.ValidateString(context.Background(), validator.StringRequest{
+			Path:        path.Root("timeouts").AtName("create"),
+			ConfigValue: tc.val,
+		}, resp)
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("timeout %q: HasError=%v, want %v (diags: %v)", tc.val.ValueString(), resp.Diagnostics.HasError(), tc.wantErr, resp.Diagnostics)
+			continue
+		}
+		if tc.wantErr && (len(resp.Diagnostics) == 0 || !strings.Contains(resp.Diagnostics[0].Detail(), "must be a positive duration")) {
+			t.Errorf("timeout %q: diagnostic must demand a positive duration, got %v", tc.val.ValueString(), resp.Diagnostics)
+		}
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Configure
 // -----------------------------------------------------------------------------

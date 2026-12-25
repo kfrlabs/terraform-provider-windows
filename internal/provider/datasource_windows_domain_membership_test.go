@@ -15,7 +15,11 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -142,6 +146,51 @@ func TestDomainMembershipDSSchema_AllAttributes(t *testing.T) {
 	}
 	if len(resp.Schema.Attributes) != len(want) {
 		t.Errorf("schema has %d attributes, want %d", len(resp.Schema.Attributes), len(want))
+	}
+}
+
+// TestDomainMembershipDSTimeouts_PositiveDurationValidator pins the
+// data-source half of finding F04 (cycle 2): timeouts.read must carry
+// the provider positivity validator so "-5m"/"0s" fail at plan time,
+// while a valid positive and null validate cleanly.
+func TestDomainMembershipDSTimeouts_PositiveDurationValidator(t *testing.T) {
+	d := &windowsDomainMembershipDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	nested, ok := resp.Schema.Attributes["timeouts"].(dsschema.SingleNestedAttribute)
+	if !ok {
+		t.Fatalf("timeouts attribute must be a SingleNestedAttribute, got %T", resp.Schema.Attributes["timeouts"])
+	}
+	sa, ok := nested.Attributes["read"].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("timeouts.read must be a StringAttribute, got %T", nested.Attributes["read"])
+	}
+	var positivity validator.String
+	for _, v := range sa.Validators {
+		if _, is := v.(timeoutDurationValidator); is {
+			positivity = v
+		}
+	}
+	if positivity == nil {
+		t.Fatal("timeouts.read must carry timeoutDurationValidator (positive durations only)")
+	}
+	for _, tc := range []struct {
+		val     types.String
+		wantErr bool
+	}{
+		{types.StringValue("-5m"), true},
+		{types.StringValue("0s"), true},
+		{types.StringValue("1s"), false},
+		{types.StringNull(), false},
+	} {
+		vresp := &validator.StringResponse{}
+		positivity.ValidateString(context.Background(), validator.StringRequest{
+			Path:        path.Root("timeouts").AtName("read"),
+			ConfigValue: tc.val,
+		}, vresp)
+		if vresp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("read timeout %q: HasError=%v, want %v (diags: %v)", tc.val.ValueString(), vresp.Diagnostics.HasError(), tc.wantErr, vresp.Diagnostics)
+		}
 	}
 }
 

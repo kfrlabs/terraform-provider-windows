@@ -132,10 +132,35 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to
-			// domainMembershipDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			// domainMembershipDSDefaultTimeout. The positivity validator
+			// is appended (see dmDSTimeoutsAttribute).
+			"timeouts": dmDSTimeoutsAttribute(ctx),
 		},
 	}
+}
+
+// dmDSTimeoutsAttribute returns the framework-timeouts data-source
+// attribute with the provider's positivity validator
+// (timeoutDurationValidator) appended to its nested `read` attribute.
+// The upstream validator only checks parseability, so "-5m"/"0s" would
+// otherwise plan cleanly and expire the read context at apply time
+// (cycle-2 finding F04, twin of the resource fix in
+// dmTimeoutsAttribute).
+func dmDSTimeoutsAttribute(ctx context.Context) schema.Attribute {
+	attrValue := dstimeouts.Attributes(ctx)
+	nested, ok := attrValue.(schema.SingleNestedAttribute)
+	if !ok {
+		return attrValue
+	}
+	for name, sub := range nested.Attributes {
+		sa, ok := sub.(schema.StringAttribute)
+		if !ok {
+			continue
+		}
+		sa.Validators = append(sa.Validators, timeoutDurationValidator{})
+		nested.Attributes[name] = sa
+	}
+	return nested
 }
 
 // Configure extracts the shared *winclient.Client from provider data.

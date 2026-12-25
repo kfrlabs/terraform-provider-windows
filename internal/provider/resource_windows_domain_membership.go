@@ -303,8 +303,10 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 				MarkdownDescription: "`Test-ComputerSecureChannel` result. Informational only — never drives a diff (may be `false` while a join reboot is pending).",
 			},
 
-			// Per-operation timeouts (terraform-plugin-framework-timeouts).
-			"timeouts": timeouts.Attributes(ctx, dmTimeoutsOpts),
+			// Per-operation timeouts (terraform-plugin-framework-timeouts),
+			// with the positivity validator appended (see
+			// dmTimeoutsAttribute).
+			"timeouts": dmTimeoutsAttribute(ctx),
 		},
 	}
 }
@@ -772,6 +774,33 @@ var dmTimeoutsOpts = timeouts.Opts{
 	Read:   true,
 	Update: true,
 	Delete: true,
+}
+
+// dmTimeoutsAttribute returns the framework-timeouts attribute with the
+// provider's positivity validator (timeoutDurationValidator, the same one
+// guarding the provider-level `timeout` attribute) appended to every
+// nested per-operation attribute. The upstream framework-timeouts
+// validator only checks that each value parses as a Go duration, so
+// "-5m" and "0s" would otherwise plan cleanly and only expire the
+// operation context at apply time (cycle-2 finding F04). The generated
+// attribute is a schema.SingleNestedAttribute whose nested string
+// attributes already carry the upstream parse validator; appending ours
+// keeps that behaviour and rejects non-positive durations at plan time.
+func dmTimeoutsAttribute(ctx context.Context) schema.Attribute {
+	attrValue := timeouts.Attributes(ctx, dmTimeoutsOpts)
+	nested, ok := attrValue.(schema.SingleNestedAttribute)
+	if !ok {
+		return attrValue
+	}
+	for name, sub := range nested.Attributes {
+		sa, ok := sub.(schema.StringAttribute)
+		if !ok {
+			continue
+		}
+		sa.Validators = append(sa.Validators, timeoutDurationValidator{})
+		nested.Attributes[name] = sa
+	}
+	return nested
 }
 
 // domainMembershipNullTimeouts returns a null timeouts value carrying the
