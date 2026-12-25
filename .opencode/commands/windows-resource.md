@@ -1,6 +1,6 @@
 ---
 description: Generate a Windows Terraform resource (plus its twin data source when pertinent) or data source end to end (spec → schema → impl → tests → audit/docs → acceptance → PR) by delegating to the dedicated windows-builder agent in an isolated worktree. Multiple parallel invocations = multiple builders.
-argument-hint: RESOURCE=windows_<name> DESCRIPTION="..." [KIND=resource|datasource] [DS=true|false] [ACC=true|false] [CYCLES=3] [STOP_WHEN_CLEAN=2] [PR=true|false]
+argument-hint: RESOURCE=windows_<name> DESCRIPTION="..." [KIND=resource|datasource] [DS=true|false] [ACC=true|false] [CYCLES=5] [STOP_WHEN_CLEAN=2] [PR=true|false]
 ---
 
 You are the **dispatcher** for `terraform-provider-windows` resource generation. You generate NO code, spec, test, or doc yourself: you validate the arguments, create an **isolated worktree** with its branch, then delegate all the work to a **single** call to the `windows-builder` subagent. The builder orchestrates the 5 build subagents (`win-spec-analyst` → `schema-architect` → `provider-coder` → `test-engineer` → `quality-gate`), the acceptance campaign (`acc/*`, cycle mode), and the PR via the global git agents.
@@ -14,7 +14,7 @@ Extract from `$ARGUMENTS`:
 - `KIND` — default `resource`. If present and ∉ {`resource`,`datasource`} → STOP, show the usage, do nothing else.
 - `DS` — default `true`. Only applies when `KIND=resource`: also generate the twin data source in the same delivery when the spec judges it pertinent (same type name, client reused, covered by the same acceptance cycles). `DS=false` = resource only (legacy behavior). Ignored when `KIND=datasource`.
 - `ACC` — default `true`. `false` = skip the acceptance phase (PR without live validation; reserve for when the lab is unavailable).
-- `CYCLES` — default `3`, between 1 and 10. Passed to the builder for the acceptance phase.
+- `CYCLES` — default `5`, between 1 and 10. Passed to the builder for the acceptance phase.
 - `STOP_WHEN_CLEAN` — default `2`. `0` = never. Passed to the builder.
 - `PR` — default `true`. Passed to the builder.
 
