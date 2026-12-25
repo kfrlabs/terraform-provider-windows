@@ -107,7 +107,7 @@ Like every orchestrator in this repo, you run no mutating `git` or `gh` command 
 - `BRANCH: <ref>` — informational (passed to subagents, quoted in the git authorization).
 - `RESOURCE: <name>` (e.g. `windows_share`), `KIND: resource | datasource`, `DESCRIPTION: <text>`.
 - `DS: true | false` (default `true`; only applies when `KIND=resource`) — co-generate the twin datasource in the same delivery when the spec judges it pertinent.
-- `ACC: <bool>` (default `true`), `CYCLES` (default `3`, 1–10), `STOP_WHEN_CLEAN` (default `2`), `PR` (default `true`).
+- `ACC: <bool>` (default `true`), `CYCLES` (default `5`, 1–10), `STOP_WHEN_CLEAN` (default `2`), `PR` (default `true`).
 
 Compute `WORK_DIR = work/<r>` (`resource`) or `work/<r>_data` (`datasource`), with `<r>` = RESOURCE without `windows_`. When the twin datasource pass runs (Phase 5.5), it uses `WORK_DIR_DS = work/<r>_data` — exactly what a standalone `KIND=datasource` invocation would use, so every subagent keeps its single-`KIND` contract.
 

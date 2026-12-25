@@ -1,4 +1,4 @@
-# Terraform acceptance lab: LAB 201 → LAB 203
+# Terraform acceptance lab: LAB 201 → LAB 203 (+ LAB-AD-01 / 204)
 
 Shared reference for `/terraform/acc-resource` and the `acc/*` subagents. Read this file before any action on the lab.
 
@@ -7,9 +7,10 @@ Shared reference for `/terraform/acc-resource` and the `acc/*` subagents. Read t
 | Role | Host | Details |
 |---|---|---|
 | Terraform controller | LAB 201 — `172.18.122.201` (`LAB-WINDOCKER-01`) | Terraform `C:\Ecritel\Tools\terraform\terraform.exe` (on the PATH). **No Go**: never compile on 201. |
-| Managed target | LAB 203 — `172.18.122.203` (Windows Server 2025, PowerShell 5.1) | Reachable from 201 via SSH (port 22). |
+| Managed target | LAB 203 — `172.18.122.203` (Windows Server 2025, PowerShell 5.1) | Reachable from 201 via SSH (port 22). Default target of every campaign. |
+| Active Directory domain controller | LAB-AD-01 — `172.18.122.204` (`WIN-PNDCUTT3A5V.lab.priv`) | Windows Server 2025 Standard (build 26100, PowerShell 5.1). Sole DC for domain `LAB` / forest `lab.priv`. See the LAB-AD-01 section below. |
 
-LAB 201 is exclusively the controller, LAB 203 exclusively the target. Never swap the roles.
+LAB 201 is exclusively the controller, LAB 203 exclusively the default managed target. Never swap the roles. LAB-AD-01 (204) is a managed target **only** for campaigns that explicitly target Active Directory; it never replaces 203 by default.
 
 Access from OpenChamber (`adminlocalecritel` account, key auth already in place).
 Mandatory hardened pattern (see Time guardrails) — `timeout` + liveness, never a bare `ssh`/`scp`:
@@ -17,9 +18,60 @@ Mandatory hardened pattern (see Time guardrails) — `timeout` + liveness, never
 ```bash
 timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.201 'powershell -NoProfile -Command "..."'
 timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.203 'powershell -NoProfile -Command "..."'
+timeout -s KILL 600 ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 adminlocalecritel@172.18.122.204 'powershell -NoProfile -Command "..."'
 ```
 
+On 204 both `administrator` (see below) and `adminlocalecritel` accept the same key auth from OpenChamber.
+
 Never ask for a password or private key in chat, never disable host key verification.
+
+## LAB-AD-01 (`172.18.122.204`) — Active Directory
+
+Verified live from OpenChamber on 2026-12-25 (SSH as `lab\administrator`, then as `lab\adminlocalecritel`). No password is recorded here or anywhere in the repository.
+
+**Identity and AD roles**
+
+- Hostname `WIN-PNDCUTT3A5V` (not yet renamed to LAB-AD-01), FQDN `WIN-PNDCUTT3A5V.lab.priv`.
+- Domain `LAB` (NetBIOS), DNS root and forest `lab.priv`, distinguished name `DC=lab,DC=priv`, site `Default-First-Site-Name`, domain mode `Windows2025Domain`. Single-domain, single-forest lab.
+- This single host holds every role (`nltest /dsgetdc:LAB` flags: PDC GC DS LDAP KDC TIMESERV DNS): PDCEmulator, RIDMaster and InfrastructureMaster all point to itself. There is **no second DC** — treat the host as fragile and irreplaceable for the lab domain.
+- Services `NTDS`, `DNS`, `KDC`, `Netlogon` are Running/Automatic.
+
+**Network**
+
+- Single IPv4 interface `Ethernet 2`: `172.18.122.204/24`; DNS client server is `127.0.0.1` (itself). Like 203's management address, `172.18.122.204` must never be targeted by `dns_client`/`net_ip_address`/`net_route` scenarios.
+- Listening (verified): 22 (SSH), 88 (Kerberos), 135 (RPC), 389 (LDAP), 445 (SMB), 636 (LDAPS), 3268 (GC), 3389 (RDP), 5985 (WinRM/HTTP). 5986 is closed.
+
+**SSH (enabled 2026-12-25)**
+
+- `OpenSSH.Server~~~~0.0.1.0` capability is Installed, service `sshd` is Running/Automatic, inbound TCP/22 is allowed (rules `sshd` and `OpenSSH-Server-In-TCP`). It was enabled via WinRM (5985) as `lab\administrator`: the capability was already present, the service was started and the firewall rule created.
+- `C:\ProgramData\ssh\administrators_authorized_keys` is a copy of LAB 203's file: 9 unique public keys (203 has 10 lines; the duplicated `fsallet@ecritel.net` line appears once), ACL restricted to `SYSTEM` and `BUILTIN\Administrators` (inheritance removed). `sshd_config` points `AuthorizedKeysFile` at `__PROGRAMDATA__/ssh/administrators_authorized_keys` under the administrators match block.
+- Verified from OpenChamber: `administrator@172.18.122.204` and `adminlocalecritel@172.18.122.204` both authenticate by key and run PowerShell 5.1 (`whoami` → `lab\administrator` / `lab\adminlocalecritel`).
+- Verified from 201: TCP/22 reachable; `ssh.exe` with `C:\Users\adminlocalecritel\.ssh\id_lab203_rsa` as `adminlocalecritel` authenticated and executed `hostname` on 204, but the CLI session then hung on close (orphan `ssh.exe` on 201, reaped immediately — the known ghost pattern below). A full provider (Go SSH) campaign from 201 against 204 has **not** been exercised yet: confirm it in the preflight of the first AD-targeted campaign.
+
+**Accounts**
+
+- `administrator` — `LAB\administrator`, member of Domain Admins, Enterprise Admins, Schema Admins, Group Policy Creator Owners and `BUILTIN\Administrators`.
+- `adminlocalecritel` — AD user `CN=adminlocalecritel,CN=Users,DC=lab,DC=priv`, member of `CN=Administrators,CN=Builtin,DC=lab,DC=priv`; hence the same `administrators_authorized_keys` file authorizes its SSH logons, with the same username and key path as the 201/203 campaigns.
+
+**Provider block for AD-targeted scenarios (run on 201, targeting 204)**
+
+Identical to the 203 block below except `host`; the public half of `id_lab203_rsa` is already in 204's `administrators_authorized_keys`:
+
+```hcl
+provider "windows" {
+  host             = "172.18.122.204"
+  port             = 22
+  username         = "adminlocalecritel"
+  private_key_path = "C:/Users/adminlocalecritel/.ssh/id_lab203_rsa"
+}
+```
+
+**AD-specific guardrails**
+
+- Never stop or reconfigure `NTDS`, `DNS`, `KDC` or `Netlogon`; never demote, promote, rename the host, or touch forest/domain functional levels, schema, sites, or the `lab.priv` DNS zones.
+- Every AD object created by a scenario (user, group, OU, computer, …) carries the `tfacc-<run_id>` prefix per the lab rules, and its creation/deletion is verified against AD itself (`Get-ADUser`/`Get-ADGroup`/…, not only Terraform state), with targeted cleanup afterwards.
+- The `hostname` and `domain_membership` resources stay `risk: forbidden` on 204 too — no writes without explicit user authorization.
+- If a campaign does not explicitly target AD, its target remains LAB 203.
 
 ## Provider block for scenarios (run on 201, targeting 203)
 
@@ -37,6 +89,8 @@ provider "windows" {
   private_key_path = "C:/Users/adminlocalecritel/.ssh/id_lab203_rsa"
 }
 ```
+
+For AD-targeted scenarios, use the 204 variant in the LAB-AD-01 section above.
 
 Any secrets (test account passwords) go through `TF_VAR_*` in the PowerShell session environment, never in a `.tf` file, log, or `-var` argument.
 
@@ -89,10 +143,10 @@ Use `plan -detailed-exitcode` for idempotence (0 = no change, 2 = diff, 1 = erro
 
 - Never touch files at the root of `C:\lab\terraform-windows-test` (shared provider binary, `terraform.tfstate`, `terraform.tfvars`, existing `.tf`) or other campaigns' folders: everything stays under `acc\<r>\<run_id>\`.
 - Every Windows object created carries the `tfacc-<run_id>` prefix (or `tfacc<run_id>` when `-` is not accepted in the name), for targeted, safe cleanup.
-- Never target the MGMT interface (`172.18.122.203`) with `dns_client`, `net_ip_address`, or `net_route`: `TEST` interface only.
+- Never target the MGMT interface (`172.18.122.203`, or `172.18.122.204` on AD-targeted campaigns) with `dns_client`, `net_ip_address`, or `net_route`: `TEST` interface only.
 - No writes via `hostname`, `domain_membership`, `disk`, `partition`, or `volume` without explicit user authorization: these scenarios are documented `risk: forbidden` and never executed.
 - Singletons (`timezone`, `ntp`, `power_plan`, `eventlog`, `firewall_profile`, …): always `restore_on_destroy = true` when the attribute exists, and verify the original state after destroy.
-- No destructive modification of domain, firewall, network, routing, or critical services.
+- No destructive modification of domain, firewall, network, routing, or critical services. On LAB-AD-01 (sole DC for `lab.priv`) this also covers AD DS, DNS zones and the FSMO roles — see the AD-specific guardrails above.
 - 203's clock is offset by ~7 h (cosmetic, e.g. `install_date`). Non-TLS `http://` downloads fail from 203.
 - Never declare a test passed without a live run; `terraform validate` alone proves nothing.
 
@@ -100,8 +154,8 @@ Use `plan -detailed-exitcode` for idempotence (0 = no change, 2 = diff, 1 = erro
 
 Known case (matrix 2612052105, `certificate` cycle 10): a finished remote script (`##DONE` received) but the `ssh` session never closed — a ghost child process on 201 keeping the pipe open, month-old orphaned `powershell.exe`, a campaign `ssh` surviving 3 days. No lab-bound command may wait forever.
 
-- **Every `ssh`/`scp` to 201/203 goes through `timeout -s KILL`** (GNU coreutils, present in OpenChamber) with the liveness flags from the pattern above. Ceilings: probes and smoke ≤ 120 s; single command ≤ 600 s; whole scenario script ≤ 1800 s. A `timeout` kill = `infra_error` (not a provider bug), documented with the command and ceiling, then continue the run (retry ≤ 2 times identically, then escalate — never blind infinite retry).
+- **Every `ssh`/`scp` to 201/203/204 goes through `timeout -s KILL`** (GNU coreutils, present in OpenChamber) with the liveness flags from the pattern above. Ceilings: probes and smoke ≤ 120 s; single command ≤ 600 s; whole scenario script ≤ 1800 s. A `timeout` kill = `infra_error` (not a provider bug), documented with the command and ceiling, then continue the run (retry ≤ 2 times identically, then escalate — never blind infinite retry).
 - **Per-scenario deadline: 30 min** (see `acc/lab-runner`): on expiry, scenario marked `timeout`, destroy + cleanup still run, partial logs retrieved, next scenario.
 - **Per-cycle deadline: 120 min** (see `acc/cycles-runner`): on expiry, cleanup, report, next cycle (or `blocked` stop if the lab is stuck, 2 stuck cycles in a row → end of campaign).
-- **Reaper in preflight** (see `acc/lab-preflight`): the lab is strictly sequential, so any `powershell.exe`/`terraform.exe` on 201 and any local `ssh` to 201/203 older than the current `RUN_ID` is stale by construction (1800 s ceiling ⇒ a lab `ssh` older than 3600 s is necessarily a ghost): kill and record them (`reaped`).
+- **Reaper in preflight** (see `acc/lab-preflight`): the lab is strictly sequential, so any `powershell.exe`/`terraform.exe` on 201 and any local `ssh` to 201/203/204 older than the current `RUN_ID` is stale by construction (1800 s ceiling ⇒ a lab `ssh` older than 3600 s is necessarily a ghost): kill and record them (`reaped`).
 - **Golden rule**: no shell to the lab without an explicit time bound, on the OpenChamber side (`timeout`) and on the remote side (non-interactive steps, `-input=false`, `TF_IN_AUTOMATION=1`, never wait on stdin).
