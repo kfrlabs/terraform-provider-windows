@@ -147,6 +147,17 @@ All notable changes to this project will be documented in this file.
   (listing every candidate name and SID) instead of silently binding the
   first match; qualify the name or use the member SID import form. The
   same-class fix applies to `windows_smb_share` trustee matching.
+- Provider configuration (#552): an attribute explicitly set in HCL —
+  including to an empty string, e.g. `password = ""` or `host_key = ""` on
+  an aliased provider — is now honoured over its `WINDOWS_*` environment
+  fallback instead of being silently refilled from the environment, so a
+  credential or host pin configured for one provider instance is never
+  offered to another host. Unset attributes are unchanged and still fall
+  back to the environment. This is breaking for configurations that relied
+  on `""` being refilled from the environment (undocumented behaviour):
+  such configurations now fail loudly downstream with a
+  missing-credential/host/username error instead of connecting with the
+  environment value.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

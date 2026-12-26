@@ -44,7 +44,7 @@ func testAccNTPPreCheck(t *testing.T) {
 // instead.
 func newAccNTPClient() (*winclient.NTPClient, error) {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return nil, err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

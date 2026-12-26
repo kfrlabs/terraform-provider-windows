@@ -40,7 +40,7 @@ func testAccIISAppPoolPreCheck(t *testing.T) {
 func accIISAppPoolClient(t *testing.T) *winclient.IISAppPoolClient {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
@@ -64,7 +64,7 @@ func accIISAppPoolClient(t *testing.T) *winclient.IISAppPoolClient {
 func accEnsureIIS(t *testing.T) {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

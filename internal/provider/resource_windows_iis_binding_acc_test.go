@@ -39,7 +39,7 @@ func testAccIISBindingPreCheck(t *testing.T) {
 // testAccCheckIISBindingDestroy asserts every managed binding is gone from IIS.
 func testAccCheckIISBindingDestroy(s *terraform.State) error {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
@@ -295,7 +295,7 @@ func TestAccWindowsIISBinding_Lockout(t *testing.T) {
 	accEnsureIIS(t)
 
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	sshPort := cfg.Port

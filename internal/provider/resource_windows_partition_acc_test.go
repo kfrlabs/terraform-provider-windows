@@ -107,7 +107,7 @@ func testAccCheckPartitionDestroyed(uniqueID string, lastID *string) resource.Te
 			return fmt.Errorf("parse captured partition id: %w", err)
 		}
 		cfg := winclient.Config{Timeout: 60 * time.Second}
-		if err := winclient.ResolveFromEnv(&cfg); err != nil {
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 			return err
 		}
 		if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

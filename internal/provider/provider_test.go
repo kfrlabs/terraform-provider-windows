@@ -13,6 +13,8 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -332,6 +334,103 @@ func TestProvider_Configure_HostKeyFromEnv(t *testing.T) {
 	})
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("WINDOWS_HOST_KEY should satisfy host verification, got: %v", resp.Diagnostics)
+	}
+}
+
+// Issue #552: an aliased provider that explicitly sets password = "" and
+// host_key = "" must not inherit WINDOWS_PASSWORD / WINDOWS_HOST_KEY from
+// the environment — that credential must never be offered to this host, and
+// a refilled host_key would also collide with the explicit known_hosts_path.
+// Key-based auth is configured so Configure succeeds with no password at
+// all, which isolates the env-refill behaviour from missing-credential
+// errors.
+func TestProvider_Configure_ExplicitEmptyDoesNotFallBackToEnv(t *testing.T) {
+	clearProviderEnv(t)
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	block, err := ssh.MarshalPrivateKey(&priv, "")
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(knownHostsPath, []byte{}, 0o600); err != nil {
+		t.Fatalf("write known_hosts: %v", err)
+	}
+
+	t.Setenv(winclient.EnvPassword, "env-password")
+	t.Setenv(winclient.EnvHostKey, testHostKey(t))
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:           strPtr("10.0.0.1"),
+		username:       strPtr("admin"),
+		password:       strPtr(""),
+		privateKey:     strPtr(string(pem.EncodeToMemory(block))),
+		knownHostsPath: strPtr(knownHostsPath),
+		hostKey:        strPtr(""),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("explicit empty password/host_key must not fall back to env, got: %v", resp.Diagnostics)
+	}
+	c, ok := resp.ResourceData.(*winclient.Client)
+	if !ok {
+		t.Fatalf("ResourceData = %T, want *winclient.Client", resp.ResourceData)
+	}
+	if got := c.Config().Password; got != "" {
+		t.Errorf("Password = %q, want explicit empty (no WINDOWS_PASSWORD refill)", got)
+	}
+	if got := c.Config().HostKey; got != "" {
+		t.Errorf("HostKey = %q, want explicit empty (no WINDOWS_HOST_KEY refill)", got)
+	}
+	if got := c.Config().KnownHostsPath; got != knownHostsPath {
+		t.Errorf("KnownHostsPath = %q, want %q", got, knownHostsPath)
+	}
+}
+
+// The unset (null) counterpart of the #552 case: an attribute left unset
+// still falls back to the environment exactly as before.
+func TestProvider_Configure_UnsetPasswordFallsBackToEnv(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvPassword, "env-password")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unset password should fall back to WINDOWS_PASSWORD, got: %v", resp.Diagnostics)
+	}
+	c, ok := resp.ResourceData.(*winclient.Client)
+	if !ok {
+		t.Fatalf("ResourceData = %T, want *winclient.Client", resp.ResourceData)
+	}
+	if got := c.Config().Password; got != "env-password" {
+		t.Errorf("Password = %q, want env-password from WINDOWS_PASSWORD", got)
+	}
+}
+
+// Issue #552 downstream behaviour: username = "" is honoured as set, so the
+// WINDOWS_USERNAME fallback is blocked and Configure fails loudly on the
+// username attribute instead of silently using the environment username
+// against this host.
+func TestProvider_Configure_ExplicitEmptyUsernameBlocksEnv(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvUsername, "env-user")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr(""),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for explicit empty username with WINDOWS_USERNAME set")
+	}
+	if !configureHasAttributeError(resp, "username") {
+		t.Errorf("explicit empty username should error on the username attribute, got: %v", resp.Diagnostics)
 	}
 }
 

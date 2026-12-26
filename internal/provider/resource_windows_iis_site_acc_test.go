@@ -37,7 +37,7 @@ func testAccIISSitePreCheck(t *testing.T) {
 // testAccCheckIISSiteDestroy asserts every managed site is gone from IIS.
 func testAccCheckIISSiteDestroy(s *terraform.State) error {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

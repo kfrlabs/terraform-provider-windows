@@ -96,7 +96,7 @@ func testAccCheckVolumeAdoptionReleased(diskUniqueID string, lastID *string) res
 			return fmt.Errorf("no volume id captured; cannot verify destroy")
 		}
 		cfg := winclient.Config{Timeout: 60 * time.Second}
-		if err := winclient.ResolveFromEnv(&cfg); err != nil {
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 			return err
 		}
 		if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

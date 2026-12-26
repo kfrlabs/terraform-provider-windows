@@ -47,7 +47,7 @@ func testAccDNSClientTarget(t *testing.T) string {
 		t.Skip("WINDOWS_TEST_INTERFACE is not set; refusing to run DNS client tests without an explicit secondary interface")
 	}
 	cfg := winclient.Config{}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	c, err := winclient.New(cfg)

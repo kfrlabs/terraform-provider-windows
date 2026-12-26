@@ -111,7 +111,7 @@ resource "windows_powershell_profile" "acc" {
 // instead of WINDOWS_PASSWORD.
 func newAccPowershellProfileClient() (*winclient.PowershellProfileClientImpl, error) {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return nil, err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

@@ -48,7 +48,7 @@ func testAccNetIPAddressTarget(t *testing.T) string {
 		alias = "Loopback Pseudo-Interface 1"
 	}
 	cfg := winclient.Config{}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	c, err := winclient.New(cfg)
@@ -144,7 +144,7 @@ func TestAccWindowsNetIPAddress_GuardRefusesManagementAddress(t *testing.T) {
 	testAccNetIPAddressPreCheck(t)
 
 	cfg := winclient.Config{}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	c, err := winclient.New(cfg)

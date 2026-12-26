@@ -60,7 +60,7 @@ func testAccFileACLPreCheck(t *testing.T) {
 func accFileACLRawClient(t *testing.T) *winclient.Client {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
@@ -143,7 +143,7 @@ func testAccCheckFileACLDestroy(s *terraform.State) error {
 		}
 		if client == nil {
 			cfg := winclient.Config{Timeout: 60 * time.Second}
-			if err := winclient.ResolveFromEnv(&cfg); err != nil {
+			if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 				return err
 			}
 			if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

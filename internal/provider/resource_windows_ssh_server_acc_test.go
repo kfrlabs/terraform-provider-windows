@@ -44,7 +44,7 @@ func testAccSSHServerPreCheck(t *testing.T) {
 // instead.
 func newAccSSHServerClient() (*winclient.SSHServerClientImpl, error) {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return nil, err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
