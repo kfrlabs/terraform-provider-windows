@@ -242,8 +242,8 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to false: destroy makes no remote change.",
-				MarkdownDescription: "When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change.",
+				Description:         "When true, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.",
+				MarkdownDescription: "When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.",
 			},
 			"plan_guid": schema.StringAttribute{
 				Computed:            true,
@@ -471,11 +471,15 @@ func (r *windowsPowerPlanResource) Read(ctx context.Context, req resource.ReadRe
 // ---------------------------------------------------------------------------
 
 // Update applies in-place power plan changes. Like Create it funnels into
-// Apply; the restore snapshot captured at Create time is preserved
-// (restore always returns to the pre-existing values, not to the previous
-// plan). When the plan adds setting keys absent from the snapshot, their
-// pre-Update values are read and merged so a later restore_on_destroy
-// still returns them to the pre-existing values.
+// Apply. An existing restore snapshot is preserved and extended with
+// pre-Update values for newly added keys (restore always returns to the
+// pre-existing values, not to the previous plan); but when the plan
+// enables restore_on_destroy and no usable snapshot exists yet (the flag
+// was flipped false -> true after Create), the live pre-update plan and
+// target-plan values are captured before Apply so a later destroy can
+// still restore. With restore_on_destroy false the restore snapshot is
+// dropped; only a recorded owned (duplicated) plan GUID is carried
+// forward so destroy-time duplicate cleanup keeps working.
 func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsPowerPlanModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -496,11 +500,56 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
-	// Extend the restore snapshot with pre-Update values for setting keys
-	// the snapshot does not yet cover (e.g. settings added after Create).
-	// Best-effort: a failed pre-read warns and the Update still proceeds
-	// with the existing snapshot.
-	extendPowerPlanSnapshot(ctx, r.pp, req.Private.GetKey, resp.Private.SetKey, &resp.Diagnostics, plan)
+	// Restore snapshot maintenance, before any host change:
+	//   - flag true with an existing snapshot plan: extend it with
+	//     pre-Update values for setting keys it does not yet cover
+	//     (e.g. settings added after Create). Best-effort merge: a
+	//     failed pre-read warns and the Update proceeds.
+	//   - flag true without a usable snapshot (nil, or an owned-only
+	//     record with no PlanGUID): capture the live pre-update plan
+	//     plus target-plan values Create-style. A capture failure
+	//     aborts before Apply. A previously recorded owned-plan GUID
+	//     is preserved in the captured snapshot.
+	//   - flag false: the restore snapshot (PlanGUID/Settings) is
+	//     dropped, not carried into the response. The owned-plan GUID
+	//     shares the same private-state record, so it alone is carried
+	//     forward for the owned-plan bookkeeping below (which reads
+	//     the response store) and destroy-time duplicate cleanup.
+	priorSnap, priorOK := getPowerPlanSnapshot(ctx, req.Private.GetKey)
+	if plan.RestoreOnDestroy.ValueBool() {
+		if priorOK && priorSnap != nil && priorSnap.PlanGUID != "" {
+			extendPowerPlanSnapshot(ctx, r.pp, req.Private.GetKey, resp.Private.SetKey, &resp.Diagnostics, plan)
+		} else {
+			pre, err := r.pp.Read(ctx, powerPlanKeysFromModel(ctx, &resp.Diagnostics, plan))
+			if err != nil {
+				addPowerPlanDiag(&resp.Diagnostics, "Error reading pre-existing Windows power plan state", err)
+				return
+			}
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			snap := &winclient.PowerPlanSnapshot{
+				PlanGUID: pre.PlanGUID,
+				Settings: pre.Settings,
+			}
+			if priorOK && priorSnap != nil {
+				snap.OwnedPlanGUID = priorSnap.OwnedPlanGUID
+			}
+			capturePowerPlanTargetSnapshot(ctx, r.pp, &resp.Diagnostics, plan, pre, snap)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if err := setPowerPlanSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
+				addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
+				return
+			}
+		}
+	} else if priorOK && priorSnap != nil && priorSnap.OwnedPlanGUID != "" {
+		if err := setPowerPlanSnapshot(ctx, resp.Private.SetKey, &winclient.PowerPlanSnapshot{OwnedPlanGUID: priorSnap.OwnedPlanGUID}); err != nil {
+			addPowerPlanDiag(&resp.Diagnostics, "Error carrying forward duplicated Windows power plan", err)
+			return
+		}
+	}
 
 	in, diags := powerPlanModelToInput(ctx, plan)
 	resp.Diagnostics.Append(diags...)

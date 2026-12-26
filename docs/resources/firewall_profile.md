@@ -93,7 +93,7 @@ resource "windows_firewall_profile" "domain" {
 - `log_ignored` (Boolean) Whether ignored (dropped before filtering) packets are written to the firewall log.
 - `log_max_size_kilobytes` (Number) Maximum size of the firewall log file, in kilobytes (1-32767).
 - `notify_on_listen` (Boolean) Whether the user is notified when an application starts listening on a port.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only

@@ -18,6 +18,25 @@ All notable changes to this project will be documented in this file.
   separator line, and `windows_local_groups` with `include_members` surfaces the
   failure instead of fabricating empty members (only a group that
   vanishes mid-read still degrades to empty). No schema change.
+- `windows_eventlog`, `windows_timezone`, `windows_ntp`,
+  `windows_firewall_profile` and `windows_power_plan` (#563): enabling
+  `restore_on_destroy` after creation (false -> true in an update) now
+  captures a snapshot of the live values at that update — before any
+  host change — so a later destroy actually restores. The snapshot is
+  the state live at enablement time, not the original pre-Terraform
+  state an earlier enablement would have captured; the snapshot is
+  dropped whenever an update runs with the flag disabled — including
+  an import-time snapshot, which the first such update forfeits —
+  and a subsequent enablement re-captures the then-live state. If
+  the live state cannot be read at enablement, the update fails
+  before changing the host instead of proceeding without a snapshot
+  (destroy would otherwise restore nothing). An existing snapshot is
+  still carried forward verbatim and never overwritten by an update. For `windows_power_plan`, an existing snapshot keeps its
+  best-effort extension with pre-update values for newly added
+  settings, and the owned (duplicated) plan record is preserved
+  across toggles even though the restore payload itself is dropped
+  while the flag is false. Create-time and import-time capture are
+  unchanged.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

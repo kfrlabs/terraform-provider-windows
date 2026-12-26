@@ -200,7 +200,7 @@ func windowsEventLogSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.",
+				Description: "When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values.",
 			},
 
 			"log_type": schema.StringAttribute{
@@ -543,9 +543,12 @@ func (r *windowsEventLogResource) Read(ctx context.Context, req resource.ReadReq
 // ---------------------------------------------------------------------------
 
 // Update applies in-place attribute changes to the event log. Like Create
-// it writes only the configured attributes; the restore snapshot captured
-// at Create time is left untouched (restore always returns to the
-// pre-existing values, not to the previous plan).
+// it writes only the configured attributes. An existing restore snapshot
+// is never overwritten (restore always returns to the pre-existing
+// values, not to the previous plan); but when the plan enables
+// restore_on_destroy and no snapshot exists yet (the flag was flipped
+// false -> true after Create), the live pre-update state is captured
+// before Apply so a later destroy can still restore.
 func (r *windowsEventLogResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsEventLogModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -568,6 +571,42 @@ func (r *windowsEventLogResource) Update(ctx context.Context, req resource.Updat
 
 	// name is ForceNew so it never changes here.
 	name := plan.Name.ValueString()
+
+	// Restore snapshot: never overwrite an existing one, but capture the
+	// live pre-update state when restore_on_destroy is being enabled on
+	// an update that has no snapshot yet (flipped false -> true after
+	// Create, which only snapshots at Create/import time). Capture
+	// happens before Apply so the snapshot is the pre-existing state;
+	// a capture failure aborts before any host change. With the flag
+	// false the snapshot is not carried forward (dropped).
+	if plan.RestoreOnDestroy.ValueBool() {
+		snap, ok := getEventLogSnapshot(ctx, req.Private.GetKey)
+		if ok && snap != nil {
+			// Carry the existing snapshot forward verbatim; never
+			// replace it with the pre-update state.
+			if err := setEventLogSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
+				addEventLogDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows event log", err)
+				return
+			}
+		} else {
+			pre, err := r.el.Read(ctx, name)
+			if err != nil {
+				addEventLogDiag(&resp.Diagnostics, "Error reading pre-existing Windows event log", err)
+				return
+			}
+			if pre == nil {
+				resp.Diagnostics.AddError(
+					"Event log not found",
+					fmt.Sprintf("Event log %q does not exist on the target host.", name),
+				)
+				return
+			}
+			if err := setEventLogSnapshot(ctx, resp.Private.SetKey, pre); err != nil {
+				addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
+				return
+			}
+		}
+	}
 
 	settings := modelToEventLogSettings(plan)
 

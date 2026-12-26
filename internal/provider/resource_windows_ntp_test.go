@@ -55,8 +55,9 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeNTPClient struct {
-	readOut *winclient.NTPState
-	readErr error
+	readOut   *winclient.NTPState
+	readErr   error
+	readCalls int
 
 	setIn    winclient.NTPInput
 	setCalls int
@@ -65,6 +66,7 @@ type fakeNTPClient struct {
 }
 
 func (f *fakeNTPClient) Read(_ context.Context) (*winclient.NTPState, error) {
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
@@ -744,6 +746,146 @@ func TestWindowsNTPResource_UpdateError(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Delete
 // ---------------------------------------------------------------------------
+
+func TestWindowsNTPResource_UpdateCapturesSnapshotWhenRestoreEnabledWithoutOne(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update: no snapshot was
+	// captured at Create, so the live pre-update state must be captured
+	// before Set (otherwise a later destroy would have nothing to restore).
+	pre := okNTPState()
+	pre.Type = "NT5DS"
+	pre.Servers = nil
+	pre.AnnounceFlags = 5
+	fc := &fakeNTPClient{readOut: pre, setOut: okNTPState()}
+	r := &windowsNTPResource{ntp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: ntpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ntpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("snapshot capture must read the live pre-update state once, reads=%d", fc.readCalls)
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+	}
+	snap, ok := getNTPSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected a captured snapshot in private state")
+	}
+	if snap.Type != "NT5DS" || snap.AnnounceFlags != 5 {
+		t.Errorf("captured snapshot = %+v, want the pre-update live state (NT5DS/5)", snap)
+	}
+}
+
+func TestWindowsNTPResource_UpdateNeverOverwritesExistingSnapshot(t *testing.T) {
+	// A snapshot captured at Create must survive Update verbatim: Update
+	// must not re-read/replace it with the pre-update state.
+	existing := okNTPState()
+	existing.Type = "NT5DS"
+	existing.Servers = nil
+	existing.AnnounceFlags = 5
+	fc := &fakeNTPClient{readOut: okNTPState(), setOut: okNTPState()}
+	r := &windowsNTPResource{ntp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: ntpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ntpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(existing)
+	if diags := req.Private.SetKey(context.Background(), ntpPrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("existing snapshot must not trigger a pre-update read, reads=%d", fc.readCalls)
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("Set calls = %d, want 1", fc.setCalls)
+	}
+	snap, ok := getNTPSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected the existing snapshot carried forward")
+	}
+	if snap.Type != "NT5DS" || snap.AnnounceFlags != 5 {
+		t.Errorf("snapshot after Update = %+v, want the original Create-time snapshot verbatim", snap)
+	}
+}
+
+func TestWindowsNTPResource_UpdateSnapshotCaptureFailureAbortsBeforeSet(t *testing.T) {
+	fc := &fakeNTPClient{
+		readErr: winclient.NewNTPError(winclient.NTPErrorAccessDenied, "denied", nil, nil),
+		setOut:  okNTPState(),
+	}
+	r := &windowsNTPResource{ntp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: ntpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ntpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.setCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsNTPResource_UpdateRestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy flipped true -> false: the snapshot captured
+	// earlier is not carried forward and no pre-update read happens, so
+	// a later destroy is a plain state removal.
+	fc := &fakeNTPClient{readOut: okNTPState(), setOut: okNTPState()}
+	r := &windowsNTPResource{ntp: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  ntpPlan(t, nil), // restore_on_destroy defaults to false
+		State: ntpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(okNTPState())
+	if diags := req.Private.SetKey(context.Background(), ntpPrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 || fc.setCalls != 1 {
+		t.Errorf("restore disabled: reads=%d sets=%d, want 0/1", fc.readCalls, fc.setCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), ntpPrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
+	}
+}
 
 func TestWindowsNTPResource_DeleteDefaultIsNoop(t *testing.T) {
 	fc := &fakeNTPClient{setOut: okNTPState()}

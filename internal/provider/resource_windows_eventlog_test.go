@@ -63,14 +63,16 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeEventLogClient struct {
-	readOut  *winclient.EventLogState
-	readErr  error
-	readName string
+	readOut   *winclient.EventLogState
+	readErr   error
+	readName  string
+	readCalls int
 
-	applyIn   winclient.EventLogSettings
-	applyName string
-	applyOut  *winclient.EventLogState
-	applyErr  error
+	applyIn    winclient.EventLogSettings
+	applyName  string
+	applyOut   *winclient.EventLogState
+	applyErr   error
+	applyCalls int
 
 	restoreIn  winclient.EventLogState
 	restoreOut *winclient.EventLogState
@@ -79,11 +81,13 @@ type fakeEventLogClient struct {
 
 func (f *fakeEventLogClient) Read(_ context.Context, name string) (*winclient.EventLogState, error) {
 	f.readName = name
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
 func (f *fakeEventLogClient) Apply(_ context.Context, name string, s winclient.EventLogSettings) (*winclient.EventLogState, error) {
 	f.applyName = name
+	f.applyCalls++
 	f.applyIn = s
 	return f.applyOut, f.applyErr
 }
@@ -1076,6 +1080,234 @@ func TestWindowsEventLogResource_Update_HappyPath(t *testing.T) {
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
 	if model.Retention.ValueString() != "archive" {
 		t.Errorf("state retention = %q, want archive", model.Retention.ValueString())
+	}
+}
+
+func TestWindowsEventLogResource_Update_CapturesSnapshotWhenRestoreEnabledWithoutOne(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update: no snapshot was
+	// captured at Create, so the live pre-update state must be captured
+	// before Apply (otherwise a later destroy would have nothing to restore).
+	pre := okEventLogState("Application")
+	live := okEventLogState("Application")
+	live.MaximumSizeBytes = 1073741824
+	live.LogMode = "AutoBackup"
+	fc := &fakeEventLogClient{readOut: pre, applyOut: live}
+	r := &windowsEventLogResource{el: fc}
+
+	req := resource.UpdateRequest{
+		Plan: elPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: elState(t, nil),
+	}
+	allocEventLogPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	allocEventLogPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("snapshot capture must read the live pre-update state once, reads=%d", fc.readCalls)
+	}
+	if fc.applyCalls != 1 {
+		t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getEventLogSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected a captured snapshot in private state")
+	}
+	if snap.MaximumSizeBytes != pre.MaximumSizeBytes || snap.LogMode != pre.LogMode {
+		t.Errorf("captured snapshot = %+v, want the pre-update live state (%d/%s)", snap, pre.MaximumSizeBytes, pre.LogMode)
+	}
+}
+
+func TestWindowsEventLogResource_Update_NeverOverwritesExistingSnapshot(t *testing.T) {
+	// A snapshot captured at Create must survive Update verbatim: Update
+	// must not re-read/replace it with the pre-update state.
+	existing := okEventLogState("Application")
+	existing.MaximumSizeBytes = 1048576
+	existing.LogMode = "Retain"
+	fc := &fakeEventLogClient{readOut: okEventLogState("Application"), applyOut: okEventLogState("Application")}
+	r := &windowsEventLogResource{el: fc}
+
+	req := resource.UpdateRequest{
+		Plan: elPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: elState(t, nil),
+	}
+	allocEventLogPrivate(t, &req)
+	snapRaw, _ := json.Marshal(existing)
+	if diags := req.Private.SetKey(context.Background(), eventLogPrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	allocEventLogPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("existing snapshot must not trigger a pre-update read, reads=%d", fc.readCalls)
+	}
+	if fc.applyCalls != 1 {
+		t.Errorf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getEventLogSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected the existing snapshot carried forward")
+	}
+	if snap.MaximumSizeBytes != 1048576 || snap.LogMode != "Retain" {
+		t.Errorf("snapshot after Update = %+v, want the original Create-time snapshot verbatim", snap)
+	}
+}
+
+func TestWindowsEventLogResource_Update_SnapshotCaptureFailureAbortsBeforeApply(t *testing.T) {
+	fc := &fakeEventLogClient{
+		readErr:  winclient.NewEventLogError(winclient.EventLogErrorAccessDenied, "denied", nil, nil),
+		applyOut: okEventLogState("Application"),
+	}
+	r := &windowsEventLogResource{el: fc}
+
+	req := resource.UpdateRequest{
+		Plan: elPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: elState(t, nil),
+	}
+	allocEventLogPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	allocEventLogPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.applyCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsEventLogResource_Update_NilPreStateAbortsBeforeApply(t *testing.T) {
+	// A nil pre-update read (log vanished) must abort like Create does.
+	fc := &fakeEventLogClient{applyOut: okEventLogState("Application")}
+	r := &windowsEventLogResource{el: fc}
+
+	req := resource.UpdateRequest{
+		Plan: elPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: elState(t, nil),
+	}
+	allocEventLogPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	allocEventLogPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("nil pre-update state must error")
+	}
+	if fc.applyCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsEventLogResource_Update_RestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy flipped true -> false: the snapshot captured
+	// earlier is not carried forward and no pre-update read happens, so
+	// a later destroy is a plain state removal.
+	fc := &fakeEventLogClient{readOut: okEventLogState("Application"), applyOut: okEventLogState("Application")}
+	r := &windowsEventLogResource{el: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  elPlan(t, nil), // restore_on_destroy defaults to false
+		State: elState(t, nil),
+	}
+	allocEventLogPrivate(t, &req)
+	snapRaw, _ := json.Marshal(okEventLogState("Application"))
+	if diags := req.Private.SetKey(context.Background(), eventLogPrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(context.Background())}}
+	allocEventLogPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 || fc.applyCalls != 1 {
+		t.Errorf("restore disabled: reads=%d applies=%d, want 0/1", fc.readCalls, fc.applyCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), eventLogPrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
+	}
+}
+
+func TestWindowsEventLogResource_Update_LateEnableSequenceRecaptures(t *testing.T) {
+	// false -> true captures the then-live state, true -> false drops it,
+	// and a second false -> true re-captures the state live at that
+	// moment (not the dropped snapshot from the first enablement).
+	pre1 := okEventLogState("Application")
+	pre2 := okEventLogState("Application")
+	pre2.MaximumSizeBytes = 33554432
+	fc := &fakeEventLogClient{readOut: pre1, applyOut: okEventLogState("Application")}
+	r := &windowsEventLogResource{el: fc}
+	ctx := context.Background()
+	restoreTrue := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+
+	// Step 1: late enablement captures pre1.
+	req1 := resource.UpdateRequest{Plan: elPlan(t, restoreTrue), State: elState(t, nil)}
+	allocEventLogPrivate(t, &req1)
+	resp1 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+	allocEventLogPrivate(t, resp1)
+	r.Update(ctx, req1, resp1)
+	if resp1.Diagnostics.HasError() {
+		t.Fatalf("step 1 diags: %v", elDiagSummaries(resp1.Diagnostics))
+	}
+	snap1, ok := getEventLogSnapshot(ctx, resp1.Private.GetKey)
+	if !ok || snap1 == nil || snap1.MaximumSizeBytes != pre1.MaximumSizeBytes {
+		t.Fatalf("step 1 snapshot = %+v, want pre1", snap1)
+	}
+	raw1, _ := resp1.Private.GetKey(ctx, eventLogPrivateKey)
+
+	// Step 2: disabling drops the snapshot without reading.
+	fc.readOut = pre2
+	req2 := resource.UpdateRequest{Plan: elPlan(t, nil), State: elState(t, nil)}
+	allocEventLogPrivate(t, &req2)
+	if diags := req2.Private.SetKey(ctx, eventLogPrivateKey, raw1); diags.HasError() {
+		t.Fatalf("seed step 2 snapshot: %v", diags)
+	}
+	resp2 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+	allocEventLogPrivate(t, resp2)
+	r.Update(ctx, req2, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("step 2 diags: %v", elDiagSummaries(resp2.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("step 2 must not read, reads=%d", fc.readCalls)
+	}
+	if raw, _ := resp2.Private.GetKey(ctx, eventLogPrivateKey); len(raw) != 0 {
+		t.Fatal("step 2 must drop the snapshot")
+	}
+
+	// Step 3: re-enabling re-captures the now-live state (pre2).
+	req3 := resource.UpdateRequest{Plan: elPlan(t, restoreTrue), State: elState(t, nil)}
+	allocEventLogPrivate(t, &req3)
+	resp3 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+	allocEventLogPrivate(t, resp3)
+	r.Update(ctx, req3, resp3)
+	if resp3.Diagnostics.HasError() {
+		t.Fatalf("step 3 diags: %v", elDiagSummaries(resp3.Diagnostics))
+	}
+	if fc.readCalls != 2 {
+		t.Errorf("step 3 must re-capture with one more read, reads=%d", fc.readCalls)
+	}
+	snap3, ok := getEventLogSnapshot(ctx, resp3.Private.GetKey)
+	if !ok || snap3 == nil || snap3.MaximumSizeBytes != pre2.MaximumSizeBytes {
+		t.Errorf("step 3 snapshot = %+v, want the state live at the second enablement (pre2)", snap3)
 	}
 }
 
