@@ -27,6 +27,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `winclient` (#565): a REPL request write that fails after a partial
+  write is no longer retried on a fresh session. Previously every
+  write error was classified as "never reached the REPL", but a
+  partial write can be executed host-side with truncated stdin
+  (e.g. at a base64-aligned boundary) — replaying it could double
+  side effects or mask the real state (e.g. an account created with
+  a truncated password, then replayed). Only zero-byte write
+  failures retry; partial writes now surface as an
+  ambiguous-outcome error (`replPartialWriteError`) inviting
+  refresh/reconciliation.
 - `winclient` (#564): the management-path `@@LOCALPORT@@` placeholder
   is now substituted only on the probe script's exact assignment
   line, instead of a global replace over every script. A user value

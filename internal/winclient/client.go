@@ -657,8 +657,11 @@ func isSessionBroken(err error) bool {
 }
 
 // replWriteError reports that the REPL request bytes were never accepted by
-// the remote end (stdin write failed). The script is known not to have
-// started, so retrying on a fresh session is safe.
+// the remote end (stdin write failed before a single byte was written).
+// The script is known not to have started, so retrying on a fresh session
+// is safe. A failure after a partial write is NOT this error (#565): the
+// host may have received and executed a truncated request, so it is
+// classified by replPartialWriteError instead.
 type replWriteError struct{ err error }
 
 func (e *replWriteError) Error() string {
@@ -666,6 +669,24 @@ func (e *replWriteError) Error() string {
 }
 
 func (e *replWriteError) Unwrap() error { return e.err }
+
+// replPartialWriteError reports that the REPL request write failed after
+// some bytes were already accepted by the remote end (#565). The outcome
+// is ambiguous: the bootstrap may have executed the script with
+// truncated stdin (e.g. a base64-aligned cut), so the request must NOT
+// be replayed — the caller reports it as an unknown-outcome failure
+// inviting refresh/reconciliation instead.
+type replPartialWriteError struct {
+	err     error
+	written int
+	total   int
+}
+
+func (e *replPartialWriteError) Error() string {
+	return fmt.Sprintf("winclient: REPL request partially written (%d of %d bytes) before failure; the host may have executed it with truncated stdin, so the outcome is unknown and the request was not retried: %v", e.written, e.total, e.err)
+}
+
+func (e *replPartialWriteError) Unwrap() error { return e.err }
 
 // replTransportError reports that the request was written but the response
 // never arrived (connection dropped mid-response, framing lost). The outcome
@@ -925,12 +946,15 @@ func newPersistentSession(ctx context.Context, c *Client) (*persistentSession, e
 }
 
 // run sends one request and waits for its framed response, honouring ctx
-// for cancellation. A write failure is returned as a *replWriteError (safe
-// to retry: the script never started); a failure after a successful write is
-// returned as a *replTransportError (outcome unknown: the script may have
-// run, so it must not be replayed). An uncaught script error on a healthy
-// session is returned as a *replScriptError so the caller reports it
-// immediately without a pointless retry (the failure is deterministic).
+// for cancellation. A zero-byte write failure is returned as a
+// *replWriteError (safe to retry: the script never started); a partial
+// write is returned as a *replPartialWriteError (#565: bytes reached the
+// host, truncated execution is possible, outcome unknown, never
+// replayed); a failure after a successful write is returned as a
+// *replTransportError (outcome unknown: the script may have run, so it
+// must not be replayed). An uncaught script error on a healthy session
+// is returned as a *replScriptError so the caller reports it immediately
+// without a pointless retry (the failure is deterministic).
 func (ps *persistentSession) run(ctx context.Context, script, secret string) (string, string, error) {
 	type result struct {
 		stdout, stderr string
@@ -958,8 +982,22 @@ func (ps *persistentSession) run(ctx context.Context, script, secret string) (st
 	}
 	done := make(chan result, 1)
 	go func() {
-		if _, err := io.WriteString(ps.stdin, encodeReplRequest(script, secret)); err != nil {
-			done <- result{err: &replWriteError{err: err}}
+		encoded := encodeReplRequest(script, secret)
+		n, err := io.WriteString(ps.stdin, encoded)
+		if err == nil && n < len(encoded) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			// #565: only a zero-byte write failure proves the request
+			// never reached the REPL and may be retried. Any accepted
+			// byte makes the outcome ambiguous (the bootstrap can
+			// execute a truncated, still-decodable request), so a
+			// partial write is reported, never replayed.
+			if n == 0 {
+				done <- result{err: &replWriteError{err: err}}
+			} else {
+				done <- result{err: &replPartialWriteError{err: err, written: n, total: len(encoded)}}
+			}
 			return
 		}
 		if probe != nil {
