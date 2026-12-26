@@ -198,16 +198,13 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 			},
 			"join_credential": schema.SingleNestedAttribute{
 				Required:            true,
-				Description:         "Domain credential used for the join (and for the unjoin when unjoin_on_destroy is true). Exactly one of password / password_wo must be set.",
-				MarkdownDescription: "Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set.",
+				Description:         "Domain credential used for the join (and for the unjoin when unjoin_on_destroy is true). Exactly one of password / password_wo must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot.",
+				MarkdownDescription: "Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot.",
 				Attributes: map[string]schema.Attribute{
 					"username": schema.StringAttribute{
 						Required:            true,
-						Description:         "Domain account for the join (UPN or DOMAIN\\user). ForceNew.",
-						MarkdownDescription: "Domain account for the join (UPN or `DOMAIN\\user`). **ForceNew.**",
-						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplace(),
-						},
+						Description:         "Domain account for the join (UPN or DOMAIN\\user). Action input only: rotating it is an in-place, state-only update with no remote change or reboot.",
+						MarkdownDescription: "Domain account for the join (UPN or `DOMAIN\\user`). Action input only — rotating it is an in-place, state-only update with no remote change or reboot.",
 						Validators: []validator.String{
 							stringvalidator.LengthBetween(1, 256),
 						},
@@ -215,16 +212,14 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 					"password": schema.StringAttribute{
 						Optional:    true,
 						Sensitive:   true,
-						Description: "Domain password. Sensitive on the wire but persisted in terraform.tfstate. Required (instead of password_wo) when unjoin_on_destroy is true, because the WriteOnly value is unavailable at destroy time. ForceNew.",
+						Description: "Domain password. Sensitive on the wire but persisted in terraform.tfstate. Required (instead of password_wo) when unjoin_on_destroy is true, because the WriteOnly value is unavailable at destroy time. Action input only: rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when unjoin_on_destroy is true.",
 						MarkdownDescription: "Domain password. Sensitive on the wire but persisted in `terraform.tfstate`. " +
-							"Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. **ForceNew.**\n\n" +
+							"Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. " +
+							"Action input only — rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when `unjoin_on_destroy` is `true`.\n\n" +
 							"The value must not contain carriage return or line feed characters " +
 							"(rejected at plan time): secrets are read with `ReadLine()`, so anything " +
 							"from the first line break on would be silently truncated. If the value " +
 							"comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.",
-						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplace(),
-						},
 						Validators: []validator.String{
 							secretNoLineBreakValidator{},
 						},
@@ -233,18 +228,16 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 						Optional:    true,
 						Sensitive:   true,
 						WriteOnly:   true,
-						Description: "Write-only domain password (TPF v1.14+ WriteOnly). Never persisted in state. Cannot be combined with unjoin_on_destroy. ForceNew.",
+						Description: "Write-only domain password (TPF v1.14+ WriteOnly). Never persisted in state. Cannot be combined with unjoin_on_destroy. Action input only: changing it no longer forces replacement; on its own it produces no plan change and has no remote effect.",
 						MarkdownDescription: "Write-only domain password (TPF v1.14+ WriteOnly). " +
 							"The plaintext is never persisted in `terraform.tfstate` — the framework drops it " +
-							"from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). **ForceNew.**\n\n" +
+							"from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). " +
+							"Action input only — changing it no longer forces replacement; on its own it produces no plan change and has no remote effect.\n\n" +
 							"The value must not contain carriage return or line feed characters " +
 							"(rejected at plan time against the configured value): secrets are read " +
 							"with `ReadLine()`, so anything from the first line break on would be " +
 							"silently truncated. If the value comes from `file()`, wrap it with " +
 							"`trimspace()` to strip the trailing newline.",
-						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplace(),
-						},
 						Validators: []validator.String{
 							secretNoLineBreakValidator{},
 						},
@@ -515,12 +508,18 @@ func (r *windowsDomainMembershipResource) Read(ctx context.Context, req resource
 // host to refresh the Computed attributes (computer_name, pending_reboot,
 // secure_channel_ok). Only restart, timeouts (and the unjoin_* destroy
 // behaviour) are mutable in place; no remote mutation is performed.
-// domain, ou_path, server and join_credential changes force replacement
-// via RequiresReplace, so Update only ever sees in-place fields drift.
+// Credential changes are also in-place: join_credential is an action
+// input, not desired host state, so rotating username/password/password_wo
+// updates state only — no join, unjoin or reboot. domain, ou_path and
+// server force replacement via RequiresReplace, so Update only ever sees
+// in-place fields drift.
 func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, prior windowsDomainMembershipModel
+	var plan, prior, config windowsDomainMembershipModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -537,15 +536,16 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 		"domain": plan.Domain.ValueString(),
 	})
 
-	// No remote mutation: project the plan through, preserving the
-	// persisted credential from prior state. ou_path/server carry
-	// RequiresReplace, so any change to them replaces instead of reaching
-	// Update — plan values are authoritative here.
+	// No remote mutation: project the plan through. The credential is an
+	// action input, so a rotated username/password is persisted to state
+	// for a future unjoin and nothing is sent to the host. ou_path/server
+	// carry RequiresReplace, so any change to them replaces instead of
+	// reaching Update — plan values are authoritative here.
 	final := plan
 	final.ID = prior.ID
 	// The WriteOnly password is never in state; keep it null even if a test
 	// plan carries one (defensive, mirrors scheduled_task).
-	final.JoinCredential = domainMembershipCredentialForState(ctx, &resp.Diagnostics, plan.JoinCredential, prior.JoinCredential)
+	final.JoinCredential = domainMembershipCredentialForState(ctx, &resp.Diagnostics, plan.JoinCredential, prior.JoinCredential, config.JoinCredential)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -950,10 +950,16 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 
 // domainMembershipCredentialForState rebuilds the join_credential state
 // object from the plan while guaranteeing the WriteOnly password never
-// lands in state: password_wo is forced to null and the persisted password
-// falls back to the prior state value when the plan does not carry one.
-func domainMembershipCredentialForState(ctx context.Context, diags *diag.Diagnostics, planCred, priorCred types.Object) types.Object {
-	var plan, prior windowsDomainMembershipCredentialModel
+// lands in state: password_wo is forced to null. The persisted password
+// is resolved Config-aware (mirroring effectiveDomainPassword and the
+// windows_service Update pattern): a known plan password is stored as-is
+// (covering rotation and a password_wo -> password switch-back); a
+// configured password_wo purges any prior password so it is never
+// resurrected; otherwise the prior state value is kept (preserving the
+// unknown-password and Config-absent paths). The username always comes
+// from the plan.
+func domainMembershipCredentialForState(ctx context.Context, diags *diag.Diagnostics, planCred, priorCred, configCred types.Object) types.Object {
+	var plan, prior, config windowsDomainMembershipCredentialModel
 	if !planCred.IsNull() && !planCred.IsUnknown() {
 		diags.Append(planCred.As(ctx, &plan, basetypes.ObjectAsOptions{
 			UnhandledNullAsEmpty:    true,
@@ -966,10 +972,23 @@ func domainMembershipCredentialForState(ctx context.Context, diags *diag.Diagnos
 			UnhandledUnknownAsEmpty: true,
 		})...)
 	}
+	if !configCred.IsNull() && !configCred.IsUnknown() {
+		diags.Append(configCred.As(ctx, &config, basetypes.ObjectAsOptions{
+			UnhandledNullAsEmpty:    true,
+			UnhandledUnknownAsEmpty: true,
+		})...)
+	}
 	if diags.HasError() {
 		return planCred
 	}
-	if plan.Password.IsNull() || plan.Password.IsUnknown() {
+	switch {
+	case !plan.Password.IsNull() && !plan.Password.IsUnknown():
+		// Known plan password: store it (rotation / switch-back).
+	case !config.PasswordWO.IsNull() && !config.PasswordWO.IsUnknown() && config.PasswordWO.ValueString() != "":
+		// password_wo is the configured credential: purge the persisted
+		// password instead of resurrecting the prior one.
+		plan.Password = types.StringNull()
+	default:
 		plan.Password = prior.Password
 	}
 	// WriteOnly values are dropped from state by the framework; null it here
