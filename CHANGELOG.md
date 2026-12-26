@@ -27,6 +27,28 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#559): the `local_address` /
+  `remote_address` and `local_port` / `remote_port` validators now
+  accept the full grammar Windows Firewall supports and Read/import
+  produce — address keywords (`LocalSubnet`, `DNS`, `DHCP`, `WINS`,
+  `DefaultGateway`, `Internet`, `Intranet`, `IntranetRemoteAccess`,
+  `PlayToDevice`, `CaptivePortal` — the keywords other than `Any`
+  optionally suffixed with `4`
+  or `6`), IP-IP ranges, and port keywords (`RPC`, `RPCEPMap`,
+  `Teredo`, `IPHTTPSIn`, `IPHTTPSOut`, `PlayToDiscovery`) — instead
+  of rejecting them at plan time. The keyword sets were verified
+  against a real Windows host (Server 2025), whose own error text
+  enumerates them; the previously documented `Remoteinternet` and
+  `RPC-EPMap` spellings are not accepted by the host cmdlet
+  (`RPC-EPMap` folds to `RPCEPMap`). Imported system rules can now
+  be declared verbatim in config and converge; keywords
+  canonicalise to the host spelling in any casing. Invalid values
+  (unknown keywords, reversed or mixed-family ranges, spaced or
+  signed numeric ranges, shell metacharacters) are still rejected
+  at plan time. The management-path guard's allow-retention check
+  now uses a directional port predicate so keyword ports no longer
+  count as provably covering on the proposed side. No schema
+  attribute changed.
 - `windows_certificate` (#554): a PFX bundle with several
   private-key-carrying certificates now imports only the tracked
   leaf. Previously every keyed certificate was added to the store

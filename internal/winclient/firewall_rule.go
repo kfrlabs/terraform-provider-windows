@@ -16,6 +16,7 @@
 package winclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -543,10 +544,60 @@ func firewallBlocksAt(input FirewallRuleInput, port int) bool {
 	return firewallBlockShape(input) && firewallPortCovers(input.LocalPort, port)
 }
 
+// firewallPortProvablyCovers is the directional counterpart of
+// firewallPortCovers for the PROPOSED rule (#559 review): only tokens
+// whose coverage of port is provable count — Any, an exact numeric
+// port, or an inclusive numeric range. Keywords (RPC, RPCEPMap,
+// LocalSubnet-shaped port tokens), unparseable and out-of-bounds
+// tokens count as NOT covering: since #559 such tokens are declarable
+// in configuration, and counting them as covering on the proposed
+// side would let an Update that moves the managed SSH Allow rule to
+// e.g. LocalPort=RPC skip the allow-removal refusal. An empty filter
+// still counts as covering: on Update an omitted LocalPort retains
+// the prior ports host-side, and the prior side of the check has
+// already established that those cover.
+func firewallPortProvablyCovers(localPort []string, port int) bool {
+	seen := false
+	for _, tok := range CanonicalFirewallPortList(localPort) {
+		for _, sub := range strings.Split(tok, ",") {
+			sub = strings.TrimSpace(sub)
+			if sub == "" {
+				continue
+			}
+			seen = true
+			if strings.EqualFold(sub, "Any") {
+				return true
+			}
+			if lo, hi, hasDash := strings.Cut(sub, "-"); hasDash {
+				loN, loErr := strconv.Atoi(strings.TrimSpace(lo))
+				hiN, hiErr := strconv.Atoi(strings.TrimSpace(hi))
+				// Bounds mirror the validator (0-65535): a 0-starting
+				// range such as 0-65535 provably covers any real port.
+				if loErr != nil || hiErr != nil || loN < 0 || hiN > 65535 || loN > hiN {
+					continue // unprovable range: not covering on the proposed side
+				}
+				if port >= loN && port <= hiN {
+					return true
+				}
+				continue
+			}
+			n, err := strconv.Atoi(sub)
+			if err != nil || n < 1 || n > 65535 {
+				continue // keyword/unparseable: not provably covering
+			}
+			if n == port {
+				return true
+			}
+		}
+	}
+	return !seen
+}
+
 // firewallAllowsAt reports whether input keeps an inbound Allow on port:
-// Allow shape plus a local-port filter covering port.
+// Allow shape plus a local-port filter provably covering port (see
+// firewallPortProvablyCovers for the directional split).
 func firewallAllowsAt(input FirewallRuleInput, port int) bool {
-	return firewallAllowingShape(input) && firewallPortCovers(input.LocalPort, port)
+	return firewallAllowingShape(input) && firewallPortProvablyCovers(input.LocalPort, port)
 }
 
 // firewallPriorAllowsAt reports whether the observed prior rule allows
@@ -709,7 +760,16 @@ func (c *FirewallRuleClient) ensureFirewallRuleManagementSafeForUpdate(ctx conte
 		}
 		mp = resolved
 	}
-	if !firewallPriorAllowsAt(prior, mp.ServerPort) || firewallAllowsAt(input, mp.ServerPort) {
+	// Retention shortcut (#559 review): a proposal that keeps the
+	// allowing shape with a canonical port filter identical to the
+	// prior one provably retains whatever the prior covered, even
+	// when the tokens are keywords whose coverage the directional
+	// predicate cannot prove — a description-only update must not be
+	// refused. The shape condition is load-bearing: disabling or
+	// re-scoping the rule loses coverage regardless of ports.
+	if !firewallPriorAllowsAt(prior, mp.ServerPort) || firewallAllowsAt(input, mp.ServerPort) ||
+		(firewallAllowingShape(input) &&
+			strings.Join(CanonicalFirewallPortList(input.LocalPort), ",") == strings.Join(CanonicalFirewallPortList(prior.LocalPort), ",")) {
 		return nil
 	}
 	return newFirewallRuleAllowRemovalAtRiskError("update", name, c.c.cfg.Host, mp)
@@ -793,6 +853,204 @@ var firewallProtocolNumericAlias = map[string]string{
 	"58": "ICMPv6",
 }
 
+// ---------------------------------------------------------------------------
+// Address/port token grammar (#559)
+// ---------------------------------------------------------------------------
+//
+// Windows Firewall address and port filters accept keyword tokens in
+// addition to literals, and Read/import can produce them (system rules
+// carry LocalSubnet, IP ranges, RPC ports...). The canonicalisers
+// below fold those keywords to the spelling Windows reports back so
+// plan, state and host spellings compare equal after import; the
+// validators enforce the same grammar at plan time so every value
+// Read can produce is declarable in configuration.
+
+// firewallAddressKeywordCanonical maps a lower-cased address keyword to
+// the spelling Windows reports. The set mirrors the keywords the host
+// itself enumerates in its invalid-address error (verified on
+// Server 2025 / build 26100, #559 review): LocalSubnet, DNS, DHCP,
+// WINS, DefaultGateway, Internet, Intranet, IntranetRemoteAccess,
+// PlayToDevice — plus CaptivePortal, accepted on the same host.
+// Any was previously documented differently in this repo's guard
+// comment ("Remoteinternet" does not exist host-side; both spellings
+// are rejected by New-NetFirewallRule there).
+var firewallAddressKeywordCanonical = map[string]string{
+	"any":                  "Any",
+	"localsubnet":          "LocalSubnet",
+	"internet":             "Internet",
+	"intranet":             "Intranet",
+	"intranetremoteaccess": "IntranetRemoteAccess",
+	"playtodevice":         "PlayToDevice",
+	"captiveportal":        "CaptivePortal",
+	"dns":                  "DNS",
+	"dhcp":                 "DHCP",
+	"wins":                 "WINS",
+	"defaultgateway":       "DefaultGateway",
+}
+
+// firewallPortKeywordCanonical maps a lower-cased port keyword to the
+// spelling Windows reports. Host-verified set (#559 review, same
+// Server 2025 host): RPC, RPCEPMap, Teredo, IPHTTPSIn, IPHTTPSOut,
+// PlayToDiscovery. The hyphenated "RPC-EPMap" spelling some docs use
+// is NOT accepted by the host cmdlet, but is kept as an alias folding
+// to RPCEPMap so configs/Rules using it converge; bare "IPHTTPS" is
+// not a host keyword (the valid forms are IPHTTPSIn/IPHTTPSOut) and
+// is deliberately absent.
+var firewallPortKeywordCanonical = map[string]string{
+	"any":             "Any",
+	"rpc":             "RPC",
+	"rpcepmap":        "RPCEPMap",
+	"rpc-epmap":       "RPCEPMap",
+	"teredo":          "Teredo",
+	"iphttpsin":       "IPHTTPSIn",
+	"iphttpsout":      "IPHTTPSOut",
+	"playtodiscovery": "PlayToDiscovery",
+}
+
+// FirewallAddressKeywordCanonical resolves an address keyword (any
+// casing) to its canonical spelling; the second result is false for
+// non-keywords. IPv4/IPv6-restricted forms (LocalSubnet4, DNS6, ...)
+// resolve by stripping the 4/6 suffix and re-appending it to the
+// canonical base — the host accepts the suffix on every keyword
+// except Any ("Keywords can be restricted to IPv4 or IPv6 by
+// appending 4 or 6"; Any4/Any6 are rejected host-side, verified on
+// Server 2025).
+func FirewallAddressKeywordCanonical(value string) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(value))
+	if canon, ok := firewallAddressKeywordCanonical[v]; ok {
+		return canon, true
+	}
+	for _, suffix := range []string{"4", "6"} {
+		if strings.HasSuffix(v, suffix) {
+			// Any is excluded: the host rejects Any4/Any6 (verified on
+			// Server 2025, #559 review) — the suffix restriction does
+			// not apply to it, and accepting the forms here would also
+			// bypass the provider's "Any must appear alone" (CV-3) check.
+			if canon, ok := firewallAddressKeywordCanonical[strings.TrimSuffix(v, suffix)]; ok && canon != "Any" {
+				return canon + suffix, true
+			}
+		}
+	}
+	return "", false
+}
+
+// FirewallPortKeywordCanonical resolves a port keyword (any casing) to
+// its canonical spelling; the second result is false for non-keywords.
+func FirewallPortKeywordCanonical(value string) (string, bool) {
+	canon, ok := firewallPortKeywordCanonical[strings.ToLower(strings.TrimSpace(value))]
+	return canon, ok
+}
+
+// ValidateFirewallAddressToken checks one local/remote address token
+// against the full grammar Windows Firewall accepts and Read can
+// produce (#559): an address keyword (Any, LocalSubnet, DNS, DHCP,
+// WINS, DefaultGateway, Internet, Intranet, IntranetRemoteAccess,
+// PlayToDevice, CaptivePortal, each optionally 4/6-suffixed), a single
+// IP, a CIDR range, or an inclusive IP-IP range (same family, start
+// <= end). Anything else — blanks, shell metacharacters, garbage —
+// is rejected so a crafted value can never reach the PowerShell
+// command line. The provider plan validator delegates here.
+func ValidateFirewallAddressToken(value string) error {
+	v := strings.TrimSpace(value)
+	if _, ok := FirewallAddressKeywordCanonical(v); ok {
+		return nil
+	}
+	if ip := net.ParseIP(v); ip != nil {
+		return nil
+	}
+	if _, _, err := net.ParseCIDR(v); err == nil {
+		return nil
+	}
+	// Inclusive ip-ip range: exactly one '-' separating two IPs of the
+	// same family. Family is classified by literal form (a ':' means
+	// IPv6) so an IPv4-mapped IPv6 literal never masquerades as IPv4.
+	// Parts are not trimmed: interior whitespace is rejected (the host
+	// range grammar carries no spaces), keeping validator and
+	// canonicaliser in agreement.
+	if lo, hi, ok := strings.Cut(v, "-"); ok && !strings.Contains(hi, "-") {
+		if strings.Contains(lo, ":") != strings.Contains(hi, ":") {
+			return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+				fmt.Sprintf("address range %q mixes IPv4 and IPv6 addresses", value), nil,
+				map[string]string{"address": value})
+		}
+		loIP, hiIP := net.ParseIP(lo), net.ParseIP(hi)
+		if loIP != nil && hiIP != nil {
+			if bytes.Compare(loIP.To16(), hiIP.To16()) > 0 {
+				return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+					fmt.Sprintf("address range %q is reversed: start must be <= end", value), nil,
+					map[string]string{"address": value})
+			}
+			return nil
+		}
+	}
+	return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+		fmt.Sprintf("address %q must be a keyword (Any, LocalSubnet, DNS, DHCP, WINS, DefaultGateway, Internet, Intranet, IntranetRemoteAccess, PlayToDevice, CaptivePortal — the keywords other than Any optionally suffixed with 4 or 6), an IP address, a CIDR range, or an IP-IP range", value), nil,
+		map[string]string{"address": value})
+}
+
+// ValidateFirewallPortToken checks one local/remote port token against
+// the full grammar Windows Firewall accepts and Read can produce
+// (#559): a port keyword (Any, RPC, RPCEPMap, Teredo, IPHTTPSIn,
+// IPHTTPSOut, PlayToDiscovery), a numeric port 0-65535, or a numeric range with
+// both ends in 0-65535 and start <= end. The provider plan validator
+// delegates here.
+func ValidateFirewallPortToken(value string) error {
+	v := strings.TrimSpace(value)
+	if _, ok := FirewallPortKeywordCanonical(v); ok {
+		return nil
+	}
+	// Numeric terms must be digit-only: no interior whitespace, no
+	// sign. (strconv.Atoi alone would accept "+80" and, after
+	// trimming, "80 " — shapes the canonicaliser cannot reproduce.)
+	if strings.Contains(v, "-") {
+		parts := strings.SplitN(v, "-", 2)
+		if !firewallPortDigitsOnly(parts[0]) || !firewallPortDigitsOnly(parts[1]) {
+			return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+				fmt.Sprintf("port range %q must have numeric ends within 0-65535", value), nil,
+				map[string]string{"port": value})
+		}
+		lo, _ := strconv.Atoi(parts[0])
+		hi, _ := strconv.Atoi(parts[1])
+		if lo < 0 || lo > 65535 || hi < 0 || hi > 65535 {
+			return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+				fmt.Sprintf("port range %q must have numeric ends within 0-65535", value), nil,
+				map[string]string{"port": value})
+		}
+		if lo > hi {
+			return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+				fmt.Sprintf("port range %q is reversed: start must be <= end", value), nil,
+				map[string]string{"port": value})
+		}
+		return nil
+	}
+	if !firewallPortDigitsOnly(v) {
+		return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+			fmt.Sprintf("port %q must be a keyword (Any, RPC, RPCEPMap, Teredo, IPHTTPSIn, IPHTTPSOut, PlayToDiscovery), a numeric port 0-65535, or a numeric range within 0-65535", value), nil,
+			map[string]string{"port": value})
+	}
+	n, _ := strconv.Atoi(v)
+	if n < 0 || n > 65535 {
+		return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+			fmt.Sprintf("port %q must be a keyword (Any, RPC, RPCEPMap, Teredo, IPHTTPSIn, IPHTTPSOut, PlayToDiscovery), a numeric port 0-65535, or a numeric range within 0-65535", value), nil,
+			map[string]string{"port": value})
+	}
+	return nil
+}
+
+// firewallPortDigitsOnly reports whether s is a non-empty run of
+// ASCII digits (no sign, no spaces, no leading-plus).
+func firewallPortDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // CanonicalFirewallProtocol folds a user-supplied protocol value to the
 // spelling Windows reports back, so plan and post-apply state agree (F02):
 // keywords are case-folded to their canonical form (tcp→TCP, ANY→Any),
@@ -820,28 +1078,46 @@ func CanonicalFirewallProtocol(value string) string {
 }
 
 // CanonicalFirewallPort folds one port token to the spelling Windows reports
-// back (F01): surrounding whitespace is trimmed, "any" is case-folded to
-// "Any", and a degenerate range X-X collapses to the singleton X (Windows
+// back (F01): surrounding whitespace is trimmed, port keywords are
+// case-folded to their canonical spelling (any→Any, rpc→RPC, #559),
+// and a degenerate range X-X collapses to the singleton X (Windows
 // stores it as a single port). Ranges with distinct ends, single ports and
 // anything else pass through trimmed — validation stays in the provider.
 func CanonicalFirewallPort(value string) string {
 	v := strings.TrimSpace(value)
-	if strings.EqualFold(v, "Any") {
-		return "Any"
+	if canon, ok := FirewallPortKeywordCanonical(v); ok {
+		return canon
 	}
 	if strings.Contains(v, "-") {
 		parts := strings.SplitN(v, "-", 2)
 		lo := strings.TrimSpace(parts[0])
 		hi := strings.TrimSpace(parts[1])
+		// Numeric ranges rebuild from parsed ends so validator and
+		// canonicaliser agree on leading zeros and interior spacing
+		// ("080-090" -> "80-90", degenerate collapse by value).
+		if firewallPortDigitsOnly(lo) && firewallPortDigitsOnly(hi) {
+			loN, _ := strconv.Atoi(lo)
+			hiN, _ := strconv.Atoi(hi)
+			if loN == hiN {
+				return strconv.Itoa(loN)
+			}
+			return strconv.Itoa(loN) + "-" + strconv.Itoa(hiN)
+		}
 		if lo != "" && lo == hi {
 			return lo
 		}
+		return v
+	}
+	if firewallPortDigitsOnly(v) {
+		n, _ := strconv.Atoi(v)
+		return strconv.Itoa(n)
 	}
 	return v
 }
 
 // CanonicalFirewallAddress folds one address token to canonical form (F03):
-// surrounding whitespace is trimmed and "any" is case-folded to "Any".
+// surrounding whitespace is trimmed and address keywords are
+// case-folded to their canonical spelling (any→Any, localsubnet→LocalSubnet).
 // Host-route suffixes are stripped (F11): Windows drops them on read
 // ("192.0.2.1/32"→"192.0.2.1", "2001:db8:1::5/128"→"2001:db8:1::5"), so both
 // plan and state fold "a.b.c.d/32" (valid IPv4) and ".../128" (valid IPv6)
@@ -850,8 +1126,19 @@ func CanonicalFirewallPort(value string) string {
 // separately in the Read pipeline.
 func CanonicalFirewallAddress(value string) string {
 	v := strings.TrimSpace(value)
-	if strings.EqualFold(v, "Any") {
-		return "Any"
+	// Address keywords fold to the spelling Windows reports (any→Any,
+	// localsubnet→LocalSubnet, #559) so an imported system rule's
+	// tokens compare equal to the configured spelling.
+	if canon, ok := FirewallAddressKeywordCanonical(v); ok {
+		return canon
+	}
+	// IP-IP ranges: rebuild without interior whitespace so a spaced
+	// configured spelling folds to the host form.
+	if lo, hi, ok := strings.Cut(v, "-"); ok && !strings.Contains(hi, "-") {
+		loT, hiT := strings.TrimSpace(lo), strings.TrimSpace(hi)
+		if net.ParseIP(loT) != nil && net.ParseIP(hiT) != nil {
+			return loT + "-" + hiT
+		}
 	}
 	// F11: fold host routes to the bare IP (both plan and state sides share
 	// this function, as do ListSemanticEquals and ModifyPlan folding).

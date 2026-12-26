@@ -1,9 +1,10 @@
 // Package provider — regression tests for firewall rule validators (campaign).
 //
-//   - firewallPortValidator: `Any`/0-65535/ranges; rejects garbage, out of
-//     range, and reversed ranges at plan time.
-//   - firewallAddressValidator: `Any`/IP/CIDR; rejects garbage and shell
-//     metacharacters (`;`, `$()`, quotes, backticks).
+//   - firewallPortValidator: `Any`/port keywords (#559)/0-65535/ranges;
+//     rejects garbage, out of range, and reversed ranges at plan time.
+//   - firewallAddressValidator: `Any`/address keywords (#559)/IP/CIDR/
+//     IP-IP ranges; rejects garbage and shell metacharacters (`;`,
+//     `$()`, quotes, backticks).
 //   - firewallSafeStringValidator (program/service/group): rejects line
 //     breaks, null bytes and shell/PowerShell metacharacters.
 //   - firewallRuleNameValidator (name): rejects PowerShell wildcard
@@ -38,7 +39,10 @@ func validateFWString(t *testing.T, v schemavalidator.String, val string) bool {
 
 func TestFirewallPortValidator_AcceptsValid(t *testing.T) {
 	v := firewallPortValidator{}
-	for _, ok := range []string{"Any", "any", "ANY", "0", "80", "443", "65535", "8000-8100", "0-65535", "80-80"} {
+	// #559: keywords Read/import can produce (RPC service ports) must be
+	// declarable, in any casing.
+	for _, ok := range []string{"Any", "any", "ANY", "0", "80", "443", "65535", "8000-8100", "0-65535", "80-80",
+		"RPC", "rpc", "Rpc", "RPCEPMap", "rpc-epmap", "Teredo", "IPHTTPSIn", "IPHTTPSOut", "PlayToDiscovery", "playtodiscovery"} {
 		if validateFWString(t, v, ok) {
 			t.Errorf("port %q should be accepted", ok)
 		}
@@ -51,6 +55,9 @@ func TestFirewallPortValidator_RejectsOutOfRangeAndReversed(t *testing.T) {
 		"65536", "99999", "-1", "0-65536", "65536-65537",
 		"8100-8000", "443-80",
 		"http", "80;", "80$()", `"80"`, "8 0",
+		// #559: near-miss keywords and malformed ranges stay rejected.
+		"RPC2", "RP", "rpc-epmapx", "IPHTTPS", "IPHTTPS-1", "80-", "-80", "80-90-100",
+		"+80", "80 - 90",
 	} {
 		if !validateFWString(t, v, bad) {
 			t.Errorf("port %q should be rejected", bad)
@@ -60,10 +67,16 @@ func TestFirewallPortValidator_RejectsOutOfRangeAndReversed(t *testing.T) {
 
 func TestFirewallAddressValidator_AcceptsValid(t *testing.T) {
 	v := firewallAddressValidator{}
+	// #559: keywords and IP ranges Read/import can produce must be
+	// declarable, in any casing.
 	for _, ok := range []string{
 		"Any", "any", "ANY",
+		"LocalSubnet", "localsubnet", "LOCALSUBNET", "DNS", "dhcp", "WINS",
+		"DefaultGateway", "defaultgateway", "Internet", "Intranet", "IntranetRemoteAccess",
+		"PlayToDevice", "CaptivePortal", "LocalSubnet4", "localsubnet6", "DNS4",
 		"192.168.1.1", "10.0.0.1", "::1", "2001:db8::1",
 		"192.168.0.0/16", "10.0.0.0/8", "2001:db8::/32",
+		"192.168.1.10-192.168.1.20", "10.0.0.1-10.0.0.1", "2001:db8::1-2001:db8::9",
 	} {
 		if validateFWString(t, v, ok) {
 			t.Errorf("address %q should be accepted", ok)
@@ -80,6 +93,12 @@ func TestFirewallAddressValidator_RejectsGarbageAndInjection(t *testing.T) {
 		"10.0.0.1 && whoami", "10.0.0.1|out",
 		"",
 		" ",
+		// #559: unknown keywords, reversed ranges and mixed families.
+		"FooSubnet", "LocalSubnets", "Remoteinternet", "RemoteInternet", "localsubnet5",
+		"192.168.1.20-192.168.1.10", "2001:db8::9-2001:db8::1",
+		"192.168.1.1-2001:db8::1", "2001:db8::1-192.168.1.1", "192.168.1.1-::ffff:192.168.1.2",
+		"10.0.0.1 - 10.0.0.2",
+		"192.168.1.1-", "-192.168.1.1", "192.168.1.1-192.168.1.2-192.168.1.3",
 	} {
 		if !validateFWString(t, v, bad) {
 			t.Errorf("address %q should be rejected", bad)

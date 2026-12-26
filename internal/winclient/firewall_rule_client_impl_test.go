@@ -1306,12 +1306,106 @@ func TestCanonicalFirewallAddress(t *testing.T) {
 		{"10.0.0.0/8", "10.0.0.0/8"},
 		{"2001:db8::/64", "2001:db8::/64"},
 		{"  LocalSubnet  ", "LocalSubnet"},
+		// #559: keywords fold to the host spelling so imported system
+		// rules compare equal to any-casing configuration.
+		{"localsubnet", "LocalSubnet"},
+		{"LOCALSUBNET", "LocalSubnet"},
+		{"dns", "DNS"},
+		{"DhCp", "DHCP"},
+		{"wins", "WINS"},
+		{"defaultgateway", "DefaultGateway"},
+		{"internet", "Internet"},
+		{"INTRANET", "Intranet"},
+		{"intranetremoteaccess", "IntranetRemoteAccess"},
+		{"playtodevice", "PlayToDevice"},
+		{"captiveportal", "CaptivePortal"},
+		{"localsubnet4", "LocalSubnet4"},
+		{"LOCALSUBNET6", "LocalSubnet6"},
+		{"dns4", "DNS4"},
+		{"192.168.1.10-192.168.1.20", "192.168.1.10-192.168.1.20"},
+		{"192.168.1.10 - 192.168.1.20", "192.168.1.10-192.168.1.20"},
 	} {
 		t.Run(tt.in, func(t *testing.T) {
 			if got := CanonicalFirewallAddress(tt.in); got != tt.want {
 				t.Errorf("CanonicalFirewallAddress(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
+}
+
+// #559: token grammar shared by the provider plan validators.
+func TestValidateFirewallAddressToken(t *testing.T) {
+	for _, ok := range []string{
+		"Any", "LocalSubnet", "localsubnet", "DNS", "DHCP", "WINS", "DefaultGateway",
+		"Internet", "Intranet", "IntranetRemoteAccess", "PlayToDevice", "CaptivePortal",
+		"LocalSubnet4", "LocalSubnet6", "DNS4",
+		"192.168.1.1", "2001:db8::1", "192.168.0.0/16",
+		"192.168.1.10-192.168.1.20", "2001:db8::1-2001:db8::9",
+	} {
+		if err := ValidateFirewallAddressToken(ok); err != nil {
+			t.Errorf("ValidateFirewallAddressToken(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"", " ", "garbage", "FooSubnet", "999.999.999.999",
+		"Remoteinternet", "RemoteInternet", // host-verified non-keywords (#559 review)
+		"Any4", "Any6", // suffix restriction does not apply to Any (host-verified, #559 review)
+		"localsubnet5", "LocalSubnet44",
+		"192.168.1.20-192.168.1.10",      // reversed v4
+		"2001:db8::9-2001:db8::1",        // reversed v6
+		"192.168.1.1-2001:db8::1",        // mixed families
+		"192.168.1.1-::ffff:192.168.1.2", // IPv4-mapped v6 literal: mixed by form
+		"192.168.1.1-", "-192.168.1.1", "10.0.0.1; rm",
+		"10.0.0.1 - 10.0.0.2", // interior whitespace: host grammar has none
+	} {
+		err := ValidateFirewallAddressToken(bad)
+		if err == nil {
+			t.Errorf("ValidateFirewallAddressToken(%q) = nil, want invalid_input", bad)
+		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("ValidateFirewallAddressToken(%q) wrong kind: %v", bad, err)
+		}
+	}
+}
+
+func TestValidateFirewallPortToken(t *testing.T) {
+	for _, ok := range []string{
+		"Any", "RPC", "rpc", "RPCEPMap", "rpc-epmap", "Teredo", "IPHTTPSIn", "IPHTTPSOut", "PlayToDiscovery",
+		"0", "80", "65535", "8000-8100", "80-80", "080",
+	} {
+		if err := ValidateFirewallPortToken(ok); err != nil {
+			t.Errorf("ValidateFirewallPortToken(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "http", "RPC2", "65536", "-1", "8100-8000", "80-90-100", "80;", "8 0",
+		"IPHTTPS",                            // host keyword forms are IPHTTPSIn/IPHTTPSOut only
+		"+80", "+80-90", "80 - 90", "80- 90", // sign/interior space: canonicaliser-proof shapes
+	} {
+		err := ValidateFirewallPortToken(bad)
+		if err == nil {
+			t.Errorf("ValidateFirewallPortToken(%q) = nil, want invalid_input", bad)
+		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("ValidateFirewallPortToken(%q) wrong kind: %v", bad, err)
+		}
+	}
+	// Keywords canonicalise to the host spelling (the hyphenated
+	// RPC-EPMap alias contains a hyphen and must not be treated as a
+	// range; host spelling is RPCEPMap).
+	if got := CanonicalFirewallPort("rpc-epmap"); got != "RPCEPMap" {
+		t.Errorf("CanonicalFirewallPort(rpc-epmap) = %q, want RPCEPMap", got)
+	}
+	if got := CanonicalFirewallPort("rpcepmap"); got != "RPCEPMap" {
+		t.Errorf("CanonicalFirewallPort(rpcepmap) = %q, want RPCEPMap", got)
+	}
+	if got := CanonicalFirewallPort("playtodiscovery"); got != "PlayToDiscovery" {
+		t.Errorf("CanonicalFirewallPort(playtodiscovery) = %q, want PlayToDiscovery", got)
+	}
+	// Numeric canonicalisation strips leading zeros (validator-accepted
+	// shapes must canonicalise to the host spelling).
+	for in, want := range map[string]string{"080": "80", "080-80": "80", "080-090": "80-90", "0-0": "0"} {
+		if got := CanonicalFirewallPort(in); got != want {
+			t.Errorf("CanonicalFirewallPort(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -1590,6 +1684,31 @@ func TestFirewallGuardPredicates(t *testing.T) {
 	if !firewallAllowsAt(allow22, 22) || firewallAllowsAt(allow22, 2222) {
 		t.Error("Allow on 22 must allow only port 22")
 	}
+	// #559 directional split: keyword ports count as covering for a
+	// proposed Block (fail closed) and for the prior rule, but NOT as
+	// provably covering for a proposed Allow — moving the managed SSH
+	// Allow from 22 to RPC must trip the allow-removal refusal.
+	allowRPC := FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"RPC"}}
+	if firewallAllowsAt(allowRPC, 22) {
+		t.Error("proposed Allow on RPC must not provably allow port 22")
+	}
+	blockRPC := FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"RPC"}}
+	if !firewallBlocksAt(blockRPC, 22) {
+		t.Error("proposed Block on RPC must still fail closed as blocking port 22")
+	}
+	priorRPC := &FirewallRuleState{Enabled: true, Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"RPC"}}
+	if !firewallPriorAllowsAt(priorRPC, 22) {
+		t.Error("prior Allow on RPC must still count as covering (fail-closed prior side)")
+	}
+	if !firewallPortProvablyCovers(nil, 22) || !firewallPortProvablyCovers([]string{"Any"}, 22) ||
+		!firewallPortProvablyCovers([]string{"20-30"}, 22) || firewallPortProvablyCovers([]string{"ssh"}, 22) ||
+		firewallPortProvablyCovers([]string{"65536"}, 22) {
+		t.Error("firewallPortProvablyCovers: empty/Any/range cover; keyword/garbage/out-of-range do not")
+	}
+	// 0-starting ranges are valid config and provably cover real ports.
+	if !firewallPortProvablyCovers([]string{"0-65535"}, 22) || !firewallPortProvablyCovers([]string{"0-22"}, 22) {
+		t.Error("firewallPortProvablyCovers: 0-bounded ranges must cover")
+	}
 	prior := &FirewallRuleState{Enabled: true, Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}}
 	if !firewallPriorAllowingShape(prior) || !firewallPriorAllowsAt(prior, 22) || firewallPriorAllowsAt(prior, 443) {
 		t.Error("prior Allow on 22: shape true, allowsAt(22) true, allowsAt(443) false expected")
@@ -1785,6 +1904,57 @@ func TestFirewallUpdate_GuardRefusedTransitions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// #559 directional guard at operation level: moving the covering
+// SSH Allow from port 22 to a keyword port (RPC, declarable since
+// #559) loses provable coverage and must be refused; keeping the
+// identical keyword port filter retains coverage by equality and
+// must proceed.
+func TestFirewallUpdate_GuardKeywordPortsDirectional(t *testing.T) {
+	t.Run("allow 22 to RPC refused", func(t *testing.T) {
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+		var mgmtCalls int
+		defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+		_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+			Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+			Protocol: "TCP", LocalPort: []string{"RPC"}, PolicyStore: "PersistentStore",
+		})
+		if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+			t.Fatalf("expected management_path_at_risk, got %v", err)
+		}
+		if runs != 1 {
+			t.Errorf("guard must refuse before the update script (prior read only), got %d dispatches", runs)
+		}
+		if mgmtCalls != 1 {
+			t.Errorf("one management probe expected, got %d", mgmtCalls)
+		}
+	})
+
+	t.Run("allow RPC to identical RPC retained", func(t *testing.T) {
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{
+			{stdout: frOK(t, frPriorAllowJSON("RPC"))}, // prior read
+			{stdout: frOK(t, nil)},                     // update script
+			{stdout: frOK(t, frPriorAllowJSON("RPC"))}, // read-back
+		}, &runs)()
+		var mgmtCalls int
+		defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+		if _, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+			Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+			Protocol: "TCP", LocalPort: []string{"RPC"}, PolicyStore: "PersistentStore",
+		}); err != nil {
+			t.Fatalf("identical-port retention must proceed: %v", err)
+		}
+		if runs != 3 {
+			t.Errorf("prior + update + read-back = 3 dispatches, got %d", runs)
+		}
+	})
 }
 
 func TestFirewallUpdate_GuardSteadyAllowAbsentPriorNoProbe(t *testing.T) {
