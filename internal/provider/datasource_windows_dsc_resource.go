@@ -124,7 +124,9 @@ func (d *windowsDSCResourceDataSource) Schema(ctx context.Context, _ datasource.
 			"current_state_json": datasourceschema.StringAttribute{
 				Computed: true,
 				Description: "Redacted Invoke-DscResource -Method Get output as canonical JSON " +
-					"(credential-like values dropped, nulls omitted, schema-declared properties only). Informational only.",
+					"(credential-like values dropped, secret-sounding string-typed property values " +
+					"dropped by name heuristic — innocuous property names are not covered — nulls " +
+					"omitted, schema-declared properties only). Informational only.",
 			},
 			"resolved_module_version": datasourceschema.StringAttribute{
 				Computed:    true,

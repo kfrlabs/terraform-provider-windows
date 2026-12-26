@@ -31,6 +31,9 @@ func testDSCSchema() *DSCResourceSchema {
 			{Name: "Target", PropertyType: "string", Values: []string{"Process", "Machine"}},
 			{Name: "Port", PropertyType: "uint32"},
 			{Name: "Credential", PropertyType: "pscredential", Mandatory: true},
+			{Name: "ApiKey", PropertyType: "string"},
+			{Name: "PasswordNeverExpires", PropertyType: "bool"},
+			{Name: "TokenExpiryHours", PropertyType: "uint32"},
 			{Name: "DependsOn", PropertyType: "string[]"},
 		},
 	}
@@ -139,6 +142,7 @@ func TestCoerceDSCProperties(t *testing.T) {
 		name    string
 		props   map[string]any
 		creds   map[string]DSCredential
+		wo      map[string]string
 		wantErr DSCResourceErrorKind
 		check   func(t *testing.T, out map[string]any)
 	}{
@@ -263,10 +267,74 @@ func TestCoerceDSCProperties(t *testing.T) {
 			creds:   map[string]DSCredential{"Bogus": {Username: "u", Password: "p"}},
 			wantErr: DSCResourceErrorInvalidProperty,
 		},
+		{
+			name:  "write-only string secret accepted",
+			props: map[string]any{"Name": "X"},
+			creds: creds,
+			wo:    map[string]string{"ApiKey": "s3cret-value"},
+			check: func(t *testing.T, out map[string]any) {
+				if out["ApiKey"] != "s3cret-value" {
+					t.Errorf("ApiKey = %v, want the write-only value merged into the coerced doc", out["ApiKey"])
+				}
+			},
+		},
+		{
+			name:  "write-only string satisfies mandatory string",
+			props: map[string]any{},
+			creds: creds,
+			wo:    map[string]string{"Name": "via-wo"},
+			check: func(t *testing.T, out map[string]any) {
+				if out["Name"] != "via-wo" {
+					t.Errorf("Name = %v, want the write-only mandatory value", out["Name"])
+				}
+			},
+		},
+		{
+			name:    "write-only for PSCredential property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   map[string]DSCredential{},
+			wo:      map[string]string{"Credential": "not-a-credential-pair"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only for unknown property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			wo:      map[string]string{"Bogus": "v"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only also in plain properties rejected",
+			props:   map[string]any{"Name": "X", "ApiKey": "plain"},
+			creds:   creds,
+			wo:      map[string]string{"apikey": "wo"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only for integer property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			wo:      map[string]string{"Port": "80"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only for bool property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			wo:      map[string]string{"Path": "true"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only for string array property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			wo:      map[string]string{"DependsOn": "[x]"},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := CoerceDSCProperties(testDSCSchema(), tc.props, tc.creds)
+			out, err := CoerceDSCProperties(testDSCSchema(), tc.props, tc.creds, tc.wo)
 			if tc.wantErr != "" {
 				if !IsDSCResourceError(err, tc.wantErr) {
 					t.Fatalf("CoerceDSCProperties() = %v, want kind %q", err, tc.wantErr)
@@ -293,7 +361,7 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 	// One nesting level passes.
 	out, err := CoerceDSCProperties(schema,
 		map[string]any{"Filter": map[string]any{"Key": "k", "Value": "v", "N": int64(1)}},
-		nil)
+		nil, nil)
 	if err != nil {
 		t.Fatalf("one-level embedded = %v, want nil", err)
 	}
@@ -304,12 +372,12 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 	// Two nesting levels fail.
 	_, err = CoerceDSCProperties(schema,
 		map[string]any{"Filter": map[string]any{"Sub": map[string]any{"K": "v"}}},
-		nil)
+		nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("two-level embedded = %v, want invalid_value", err)
 	}
 	// A non-map for an embedded type fails.
-	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "k=v"}, nil)
+	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "k=v"}, nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("scalar embedded = %v, want invalid_value", err)
 	}
@@ -322,12 +390,12 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 func TestBuildDSCResourceID(t *testing.T) {
 	schema := testDSCSchema()
 	// Key-marked properties feed the ID: only Name here.
-	id1 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "X", "Value": "1"}))
-	id2 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "X", "Value": "2"}))
+	id1 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "X", "Value": "1"}, nil))
+	id2 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "X", "Value": "2"}, nil))
 	if id1 != id2 {
 		t.Errorf("non-key property change altered the ID: %q vs %q", id1, id2)
 	}
-	id3 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "Y", "Value": "1"}))
+	id3 := BuildDSCResourceID("M", "R", DSCKeyProperties(schema, map[string]any{"Name": "Y", "Value": "1"}, nil))
 	if id1 == id3 {
 		t.Errorf("key property change did not alter the ID: %q", id1)
 	}
@@ -345,7 +413,7 @@ func TestBuildDSCResourceID(t *testing.T) {
 		t.Errorf("ID = %q, want %q", id1, want)
 	}
 	// Case-insensitive key matching with canonical output keys.
-	keys := DSCKeyProperties(schema, map[string]any{"name": "X"})
+	keys := DSCKeyProperties(schema, map[string]any{"name": "X"}, nil)
 	if keys["Name"] != "X" {
 		t.Errorf("key props = %v, want canonical Name key", keys)
 	}
@@ -354,8 +422,8 @@ func TestBuildDSCResourceID(t *testing.T) {
 		{Name: "A", PropertyType: "string", Mandatory: true},
 		{Name: "B", PropertyType: "string"},
 	}}
-	idA := BuildDSCResourceID("M", "R", DSCKeyProperties(noKey, map[string]any{"A": "1", "B": "x"}))
-	idB := BuildDSCResourceID("M", "R", DSCKeyProperties(noKey, map[string]any{"A": "1", "B": "y"}))
+	idA := BuildDSCResourceID("M", "R", DSCKeyProperties(noKey, map[string]any{"A": "1", "B": "x"}, nil))
+	idB := BuildDSCResourceID("M", "R", DSCKeyProperties(noKey, map[string]any{"A": "1", "B": "y"}, nil))
 	if idA != idB {
 		t.Errorf("non-mandatory change altered the mandatory-keyed ID")
 	}
@@ -364,10 +432,31 @@ func TestBuildDSCResourceID(t *testing.T) {
 		{Name: "B", PropertyType: "string"},
 		{Name: "A", PropertyType: "string"},
 	}}
-	idC := BuildDSCResourceID("M", "R", DSCKeyProperties(plain, map[string]any{"B": "2", "A": "1"}))
-	idD := BuildDSCResourceID("M", "R", DSCKeyProperties(plain, map[string]any{"A": "1", "B": "2"}))
+	idC := BuildDSCResourceID("M", "R", DSCKeyProperties(plain, map[string]any{"B": "2", "A": "1"}, nil))
+	idD := BuildDSCResourceID("M", "R", DSCKeyProperties(plain, map[string]any{"A": "1", "B": "2"}, nil))
 	if idC != idD {
 		t.Errorf("map order altered the sorted-all ID: %q vs %q", idC, idD)
+	}
+	// Write-only string secrets never feed the ID (issue #567): a mandatory
+	// ApiKey supplied only via properties_wo is excluded from key selection
+	// exactly like a PSCredential, so rotating it keeps the ID stable.
+	woSchema := &DSCResourceSchema{ModuleName: "M", ResourceName: "R", Properties: []DSCPropertySchema{
+		{Name: "A", PropertyType: "string", Mandatory: true},
+		{Name: "ApiKey", PropertyType: "string", Mandatory: true},
+	}}
+	kp := DSCKeyProperties(woSchema, map[string]any{"A": "1", "ApiKey": "s3cret"}, []string{"apikey"})
+	if _, ok := kp["ApiKey"]; ok {
+		t.Errorf("write-only property fed the ID key selection: %v", kp)
+	}
+	idW1 := BuildDSCResourceID("M", "R", DSCKeyProperties(woSchema, map[string]any{"A": "1", "ApiKey": "one"}, []string{"ApiKey"}))
+	idW2 := BuildDSCResourceID("M", "R", DSCKeyProperties(woSchema, map[string]any{"A": "1", "ApiKey": "two"}, []string{"ApiKey"}))
+	if idW1 != idW2 {
+		t.Errorf("write-only value change altered the ID: %q vs %q", idW1, idW2)
+	}
+	// Without the write-only names the same mandatory property does feed the ID.
+	idNoWO := BuildDSCResourceID("M", "R", DSCKeyProperties(woSchema, map[string]any{"A": "1", "ApiKey": "one"}, nil))
+	if idNoWO == idW1 {
+		t.Errorf("mandatory ApiKey unexpectedly excluded without woNames: %q", idNoWO)
 	}
 }
 
@@ -449,7 +538,7 @@ func TestRedactDSCState(t *testing.T) {
 		"CimSystemProperties": map[string]any{"ServerName": "localhost"},
 		"ConfigurationName":   "localhost",
 	}
-	redacted := RedactDSCState(schema, raw)
+	redacted := RedactDSCState(schema, raw, nil)
 	if _, ok := redacted["Credential"]; ok {
 		t.Errorf("credential value survived redaction: %v", redacted)
 	}
@@ -482,6 +571,97 @@ func TestRedactDSCState(t *testing.T) {
 	}
 }
 
+func TestRedactDSCState_WOStringSecrets(t *testing.T) {
+	schema := testDSCSchema()
+	raw := map[string]any{
+		"Name":   "X",
+		"ApiKey": "s3cret-value",
+		"Value":  "plain",
+		"DependsOn": map[string]any{
+			"ApiKey": "nested-secret",
+			"Key":    "k",
+		},
+	}
+	// Case-insensitive exact-name drop, top level and nested (issue #567).
+	redacted := RedactDSCState(schema, raw, []string{"apikey"})
+	if _, ok := redacted["ApiKey"]; ok {
+		t.Errorf("write-only string secret survived redaction: %v", redacted)
+	}
+	nested, ok := redacted["DependsOn"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested object lost its shape: %v", redacted)
+	}
+	if _, ok := nested["ApiKey"]; ok {
+		t.Errorf("nested write-only secret survived redaction: %v", nested)
+	}
+	if redacted["Name"] != "X" || redacted["Value"] != "plain" || nested["Key"] != "k" {
+		t.Errorf("non-secret values lost: %v", redacted)
+	}
+	out, _ := json.Marshal(redacted)
+	if strings.Contains(string(out), "s3cret-value") || strings.Contains(string(out), "nested-secret") {
+		t.Errorf("serialised redacted state leaks write-only secrets: %s", out)
+	}
+	// Without names the always-on heuristic still drops ApiKey (issue #567
+	// review): string-typed secret-sounding names redact unconditionally.
+	kept := RedactDSCState(schema, raw, nil)
+	if _, ok := kept["ApiKey"]; ok {
+		t.Errorf("ApiKey retained without woNames (heuristic must drop): %v", kept)
+	}
+	if kept["Value"] != "plain" {
+		t.Errorf("non-suspicious string lost without woNames: %v", kept)
+	}
+}
+
+func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
+	schema := testDSCSchema()
+	raw := map[string]any{
+		"Name":                 "X",
+		"ApiKey":               "plain-configured-secret",
+		"PasswordNeverExpires": true,
+		"TokenExpiryHours":     float64(24),
+		"Value":                "plain",
+		"DependsOn": map[string]any{
+			"Token": "nested-secret",
+			"Key":   "k",
+		},
+	}
+	// woNames names an unrelated property: the heuristic still drops every
+	// secret-sounding string property (data-source simulation: no names).
+	redacted := RedactDSCState(schema, raw, []string{"Unrelated"})
+	if _, ok := redacted["ApiKey"]; ok {
+		t.Errorf("suspicious string prop retained: %v", redacted)
+	}
+	// Type gate (exact "string" only): bool/int secret-sounding names stay.
+	if redacted["PasswordNeverExpires"] != true {
+		t.Errorf("bool PasswordNeverExpires dropped (type gate): %v", redacted)
+	}
+	if _, ok := redacted["TokenExpiryHours"]; !ok {
+		t.Errorf("int TokenExpiryHours dropped (type gate): %v", redacted)
+	}
+	if redacted["Name"] != "X" || redacted["Value"] != "plain" {
+		t.Errorf("non-suspicious values lost: %v", redacted)
+	}
+	nested, ok := redacted["DependsOn"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested object lost its shape: %v", redacted)
+	}
+	if _, ok := nested["Token"]; ok {
+		t.Errorf("nested suspicious entry retained: %v", nested)
+	}
+	if nested["Key"] != "k" {
+		t.Errorf("nested plain entry lost: %v", nested)
+	}
+	out, _ := json.Marshal(redacted)
+	if strings.Contains(string(out), "plain-configured-secret") || strings.Contains(string(out), "nested-secret") {
+		t.Errorf("serialised redacted state leaks secrets: %s", out)
+	}
+	// Credential-typed drops are unchanged by the heuristic.
+	credRaw := map[string]any{"Name": "X", "Credential": map[string]any{"UserName": "u", "Password": "p"}}
+	if _, ok := RedactDSCState(schema, credRaw, nil)["Credential"]; ok {
+		t.Errorf("credential survived heuristic-era redaction")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Fake-transport converge tests
 // ---------------------------------------------------------------------------
@@ -504,7 +684,7 @@ func newDSCTestClient(t *testing.T) *Client {
 }
 
 // dscFakePreflight is the canned Emit-OK payload for the preflight script.
-const dscFakePreflight = `{"ok":true,"data":{"refresh_mode":"PUSH","lcm_state":"Idle","module_name":"PSDesiredStateConfiguration","module_version":"1.1","resource_name":"Environment","properties":[{"name":"Name","property_type":"[string]","values":[],"is_mandatory":true,"is_key":true},{"name":"Value","property_type":"[string]","values":[],"is_mandatory":false,"is_key":false},{"name":"Ensure","property_type":"[string]","values":["Present","Absent"],"is_mandatory":false,"is_key":false},{"name":"Credential","property_type":"[PSCredential]","values":[],"is_mandatory":false,"is_key":false}]}}`
+const dscFakePreflight = `{"ok":true,"data":{"refresh_mode":"PUSH","lcm_state":"Idle","module_name":"PSDesiredStateConfiguration","module_version":"1.1","resource_name":"Environment","properties":[{"name":"Name","property_type":"[string]","values":[],"is_mandatory":true,"is_key":true},{"name":"Value","property_type":"[string]","values":[],"is_mandatory":false,"is_key":false},{"name":"Ensure","property_type":"[string]","values":["Present","Absent"],"is_mandatory":false,"is_key":false},{"name":"Credential","property_type":"[PSCredential]","values":[],"is_mandatory":false,"is_key":false},{"name":"ApiKey","property_type":"[string]","values":[],"is_mandatory":false,"is_key":false}]}}`
 
 // dscFakeTransport returns a runDSCPowerShell fake serving canned responses.
 // testDesired controls the Test outcome; setCalls counts Set invocations.
@@ -528,7 +708,7 @@ func dscFakeTransport(testDesired []bool, setCalls *int) func(ctx context.Contex
 			*setCalls++
 			return "{\"ok\":true,\"data\":{\"reboot_required\":true}}\n", "", nil
 		case strings.Contains(script, "$method = 'Get'"):
-			return "{\"ok\":true,\"data\":{\"state\":{\"Name\":\"X\",\"Value\":\"1\",\"Credential\":{\"UserName\":\"u\",\"Password\":\"System.Security.SecureString\"}}}}\n", "", nil
+			return "{\"ok\":true,\"data\":{\"state\":{\"Name\":\"X\",\"Value\":\"1\",\"ApiKey\":\"host-echoed-secret\",\"Credential\":{\"UserName\":\"u\",\"Password\":\"System.Security.SecureString\"}}}}\n", "", nil
 		default:
 			return "{\"ok\":false,\"kind\":\"unknown\",\"message\":\"unexpected script\"}\n", "", nil
 		}
@@ -573,6 +753,73 @@ func TestDSCEnsure_ConvergesOnDrift(t *testing.T) {
 	}
 	if res.CurrentState["Name"] != "X" {
 		t.Errorf("CurrentState = %v", res.CurrentState)
+	}
+}
+
+func TestDSCEnsure_WOStringSecretTravelsOnStdinAndIsRedacted(t *testing.T) {
+	var seenStdin, seenScript string
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		if strings.Contains(script, "$method =") {
+			seenStdin, seenScript = stdin, script
+		}
+		switch {
+		case strings.Contains(script, "$modReqVer"):
+			return dscFakePreflight + "\n", "", nil
+		case strings.Contains(script, "$method = 'Test'"):
+			return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+		case strings.Contains(script, "$method = 'Get'"):
+			return "{\"ok\":true,\"data\":{\"state\":{\"Name\":\"X\",\"ApiKey\":\"host-echoed-secret\"}}}\n", "", nil
+		case strings.Contains(script, "$method = 'Set'"):
+			return "{\"ok\":true,\"data\":{\"reboot_required\":false}}\n", "", nil
+		default:
+			return "{\"ok\":false,\"kind\":\"unknown\",\"message\":\"unexpected script\"}\n", "", nil
+		}
+	})
+
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	res, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:   "PSDesiredStateConfiguration",
+		ResourceName: "Environment",
+		Properties:   map[string]any{"Name": "X"},
+		PropertiesWO: map[string]string{"ApiKey": "s3cret-value"},
+	})
+	if err != nil {
+		t.Fatalf("Ensure() = %v", err)
+	}
+	// The secret travels on the stdin properties line, never in a script body.
+	lines := strings.Split(strings.TrimSuffix(seenStdin, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("stdin has %d lines, want 2 (properties + credentials)", len(lines))
+	}
+	var propsDoc map[string]any
+	if jerr := json.Unmarshal([]byte(lines[0]), &propsDoc); jerr != nil {
+		t.Fatalf("stdin properties line is not JSON: %v", jerr)
+	}
+	if propsDoc["ApiKey"] != "s3cret-value" {
+		t.Errorf("write-only secret missing from stdin properties doc: %v", propsDoc)
+	}
+	if strings.Contains(seenScript, "s3cret-value") {
+		t.Errorf("write-only secret leaked into the script body")
+	}
+	// The host echo of the secret in Get output is redacted (issue #567).
+	if _, ok := res.CurrentState["ApiKey"]; ok {
+		t.Errorf("CurrentState leaks the write-only secret: %v", res.CurrentState)
+	}
+	if res.CurrentState["Name"] != "X" {
+		t.Errorf("CurrentState = %v", res.CurrentState)
+	}
+	// Rotating the write-only value keeps the ID stable.
+	res2, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:   "PSDesiredStateConfiguration",
+		ResourceName: "Environment",
+		Properties:   map[string]any{"Name": "X"},
+		PropertiesWO: map[string]string{"ApiKey": "rotated-value"},
+	})
+	if err != nil {
+		t.Fatalf("Ensure(rotated) = %v", err)
+	}
+	if res2.ID != res.ID {
+		t.Errorf("write-only rotation changed the ID: %q vs %q", res.ID, res2.ID)
 	}
 }
 
