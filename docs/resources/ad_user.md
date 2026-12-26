@@ -87,7 +87,7 @@ resource "windows_ad_user" "jdoe" {
 - `account_expiration_date` (String) Account expiry (-AccountExpirationDate) in canonical RFC3339 UTC second-precision Z form; null means never expires. Optional-only so removal clears via -Clear accountExpires. Past dates are accepted (account already expired).
 - `account_not_delegated` (Boolean) Account is trusted for delegation sensitive flag, i.e. not delegated (-AccountNotDelegated), static default false.
 - `cannot_change_password` (Boolean) User may not change their own password (-CannotChangePassword), static default false.
-- `change_password_at_logon` (Boolean) Force password change at next logon (-ChangePasswordAtLogon), derived on read from pwdLastSet == 0 (PasswordLastSet null/1601 sentinel). No static default: omitted at create means do not send the parameter. Only sent when known and different from prior state, always after any password reset in the same apply. Conflicts with password_never_expires=true (config validator). Post-sign-in it correctly reads false.
+- `change_password_at_logon` (Boolean) Force password change at next logon (-ChangePasswordAtLogon), derived on read from pwdLastSet == 0 (PasswordLastSet null/1601 sentinel). No static default: omitted at create means do not send the parameter. Sent when known and different from prior state, and re-sent after a same-apply password rotation even when unchanged (a reset clears pwdLastSet); always applied after any password reset in the same apply. Conflicts with password_never_expires=true (config validator). Post-sign-in it correctly reads false.
 - `city` (String) City (-City), static default "". Clear via -Clear l.
 - `company` (String) Company (-Company), static default "". Clear via -Clear company.
 - `country` (String) Country code (-Country), static default "". Clear via -Clear c.
@@ -106,13 +106,13 @@ resource "windows_ad_user" "jdoe" {
 - `home_page` (String) Home page URL (-HomePage), static default "". Clear via -Clear wWWHomePage.
 - `home_phone` (String) Home phone (-HomePhone), static default "". Clear via -Clear homePhone.
 - `initials` (String) Middle initials (-Initials), static default "". Clear via -Clear initials.
-- `logon_workstations` (List of String) Computer names this user may log on from (-LogonWorkstations string[]). Optional-only: null/omitted means unrestricted and clears via -Clear logonWorkstations; past an explicit value AD returns the list as stored. AD does not verify the named computers exist.
+- `logon_workstations` (List of String) Computer names this user may log on from (-LogonWorkstations comma-separated string). Optional-only: null/omitted means unrestricted and clears via -Clear userWorkStations; past an explicit value AD returns the list as stored. AD does not verify the named computers exist.
 - `manager` (String) Distinguished name of the manager user (-Manager), static default ""; stored exactly as the DN string AD returns. Clear via -Clear manager.
 - `mobile_phone` (String) Mobile phone (-MobilePhone), static default "". Clear via -Clear mobile.
-- `office` (String) Office location (-Office), static default "". Clear via -Clear office.
+- `office` (String) Office location (-Office), static default "". Clear via -Clear physicalDeliveryOfficeName.
 - `office_phone` (String) Office phone (-OfficePhone), static default "". Clear via -Clear telephoneNumber.
-- `organization` (String) Organization (-Organization), static default "". Clear via -Clear organizationName.
-- `other_name` (String) Middle name / other name (-OtherName), static default "". Clear via -Clear otherName.
+- `organization` (String) Organization (-Organization), static default "". Clear via -Clear o.
+- `other_name` (String) Middle name / other name (-OtherName), static default "". Clear via -Clear middleName.
 - `password_never_expires` (Boolean) Password never expires regardless of domain policy (-PasswordNeverExpires), static default false. Conflicts with change_password_at_logon=true (config validator).
 - `password_not_required` (Boolean) Account may have no password (-PasswordNotRequired), static default false. true permits creating/enabling the account without password_wo.
 - `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) WriteOnly initial/rotation password (TPF WriteOnly, never in state). Sent on stdin only, converted to SecureString on the host. Requires password_wo_version (AlsoRequires). Changing only this value without bumping the version is a silent no-op. After import it is null; set it together with a fresh version before the next apply.

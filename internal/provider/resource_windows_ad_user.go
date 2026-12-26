@@ -512,7 +512,7 @@ func (r *windowsADUserResource) Schema(
 			"change_password_at_logon": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Force password change at next logon (-ChangePasswordAtLogon), derived on read from pwdLastSet == 0 (PasswordLastSet null/1601 sentinel). No static default: omitted at create means do not send the parameter. Only sent when known and different from prior state, always after any password reset in the same apply. Conflicts with password_never_expires=true (config validator). Post-sign-in it correctly reads false.",
+				Description: "Force password change at next logon (-ChangePasswordAtLogon), derived on read from pwdLastSet == 0 (PasswordLastSet null/1601 sentinel). No static default: omitted at create means do not send the parameter. Sent when known and different from prior state, and re-sent after a same-apply password rotation even when unchanged (a reset clears pwdLastSet); always applied after any password reset in the same apply. Conflicts with password_never_expires=true (config validator). Post-sign-in it correctly reads false.",
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
