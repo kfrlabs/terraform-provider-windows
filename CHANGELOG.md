@@ -27,6 +27,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_os_info` (#570): `os_language` is no longer always empty.
+  The read script derived it from `(Get-Culture).Name` after the
+  envelope prelude pins `CurrentCulture` to InvariantCulture (where
+  the name is `""`). It now reads the culture-independent system
+  locale (`Get-WinSystemLocale`, the same source `windows_language_pack`
+  uses for its system UI language), falling back to the
+  Win32_OperatingSystem `OSLanguage` LCID via `CultureInfo`.
 - `timeouts` (#568): timeout validation and coverage are now
   consistent across the provider. Every resource and data-source
   `timeouts {}` block is built through a shared helper that appends
