@@ -1915,3 +1915,78 @@ func TestTransportMultiHostKeyNegotiation(t *testing.T) {
 		}
 	})
 }
+
+// partialWriteCloser accepts a fixed number of bytes and then fails
+// (simulating a connection drop mid-request, #565), or — with
+// dropFromEnd set — accepts all but the last byte and reports success
+// (a short write).
+type partialWriteCloser struct {
+	accept      int // bytes to accept before failing
+	err         error
+	dropFromEnd bool // short-write success: accept len(p)-1 with nil error
+}
+
+func (w *partialWriteCloser) Write(p []byte) (int, error) {
+	if w.dropFromEnd {
+		return len(p) - 1, nil
+	}
+	return w.accept, w.err
+}
+
+func (w *partialWriteCloser) Close() error { return nil }
+
+// #565: a REPL write failure is retry-safe only when zero bytes were
+// accepted. Any accepted byte makes the outcome ambiguous (the host
+// bootstrap can execute a truncated, base64-aligned request), so the
+// failure must classify as a partial write — never as the retryable
+// replWriteError — and the caller must not replay the request.
+func TestPersistentSessionRun_PartialWriteClassification(t *testing.T) {
+	boom := errors.New("connection dropped")
+	cases := []struct {
+		name      string
+		writer    *partialWriteCloser
+		wantWrite bool // expect *replWriteError (zero-byte, retry-safe)
+		wantPart  bool // expect *replPartialWriteError (ambiguous)
+		wantBytes int  // expected written count on the partial error (-1 = any)
+	}{
+		{"zero bytes accepted", &partialWriteCloser{accept: 0, err: boom}, true, false, 0},
+		{"partial write then error", &partialWriteCloser{accept: 7, err: boom}, false, true, 7},
+		{"short write without error", &partialWriteCloser{dropFromEnd: true}, false, true, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := &persistentSession{
+				stdin:  tc.writer,
+				stdout: bufio.NewReader(strings.NewReader("")),
+				stderr: bufio.NewReader(strings.NewReader("")),
+				marker: "@@READY@@",
+			}
+			_, _, err := ps.run(context.Background(), "Write-Output hi", "")
+			if err == nil {
+				t.Fatal("write failure must error")
+			}
+			var werr *replWriteError
+			var perr *replPartialWriteError
+			if tc.wantWrite && !errors.As(err, &werr) {
+				t.Errorf("zero-byte failure must classify as replWriteError (retry-safe), got %T: %v", err, err)
+			}
+			if tc.wantPart {
+				if !errors.As(err, &perr) {
+					t.Fatalf("partial failure must classify as replPartialWriteError, got %T: %v", err, err)
+				}
+				if errors.As(err, &werr) {
+					t.Error("partial failure must not match the retryable replWriteError")
+				}
+				if tc.wantBytes >= 0 && perr.written != tc.wantBytes {
+					t.Errorf("partial error written=%d, want %d", perr.written, tc.wantBytes)
+				}
+				if perr.total <= 0 || perr.written >= perr.total {
+					t.Errorf("partial error bounds wrong: written=%d total=%d", perr.written, perr.total)
+				}
+				if !isSessionBroken(err) {
+					t.Error("partial write must break the session (caller drops it, no reuse)")
+				}
+			}
+		})
+	}
+}
