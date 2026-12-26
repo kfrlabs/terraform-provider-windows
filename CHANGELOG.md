@@ -37,6 +37,13 @@ All notable changes to this project will be documented in this file.
   across toggles even though the restore payload itself is dropped
   while the flag is false. Create-time and import-time capture are
   unchanged.
+- `windows_local_user` (#566): the perpetual diff on `account_expires`
+  configs using a UTC offset (e.g. `+01:00`) or fractional seconds is
+  fixed by normalizing the planned value in ModifyPlan to the canonical
+  UTC seconds form Windows reads back (fractional seconds truncated).
+  Offset and fractional forms remain accepted; the first plan after
+  upgrading may show a one-time planned-value canonicalization. Stored
+  instants are unchanged for plain-`Z` seconds configs.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

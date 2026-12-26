@@ -145,7 +145,7 @@ Constraints:
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `account_expires` (String) RFC3339 timestamp at which the account expires (e.g. `"2027-12-31T23:59:59Z"`). When set, `account_never_expires` must be `false`. Must be in the future at Create time (EC-13). At Update time, past values are forwarded to Windows without blocking.
+- `account_expires` (String) RFC3339 timestamp at which the account expires (e.g. `"2027-12-31T23:59:59Z"`). When set, `account_never_expires` must be `false`. Must be in the future at Create time (EC-13). At Update time, past values are forwarded to Windows without blocking. Planned values are normalized to UTC at seconds precision: offsets and fractional seconds are accepted and canonicalized (fractional seconds truncated).
 - `account_never_expires` (Boolean) When true (default), the account never expires (-AccountNeverExpires). When false, the account expires at account_expires. Mutually exclusive with account_expires when true (EC-14, ADR-LU-8).
 - `description` (String) Optional free-text description of the user account.
 
