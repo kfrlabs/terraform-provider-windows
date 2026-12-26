@@ -81,7 +81,7 @@ output "current_utc_offset" {
 ### Optional
 
 - `daylight_saving_disabled` (Boolean) When `true`, daylight saving time is disabled for the zone (`tzutil.exe /s "<id>_dstoff"`). Default: `false`.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only

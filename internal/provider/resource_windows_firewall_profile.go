@@ -315,7 +315,7 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.",
+				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -574,9 +574,12 @@ func (r *windowsFirewallProfileResource) Read(ctx context.Context, req resource.
 // ---------------------------------------------------------------------------
 
 // Update applies in-place attribute changes to the firewall profile. Like
-// Create it writes only the configured attributes; the restore snapshot
-// captured at Create time is left untouched (restore always returns to the
-// pre-existing values, not to the previous plan).
+// Create it writes only the configured attributes. An existing restore
+// snapshot is never overwritten (restore always returns to the
+// pre-existing values, not to the previous plan); but when the plan
+// enables restore_on_destroy and no snapshot exists yet (the flag was
+// flipped false -> true after Create), the live pre-update state is
+// captured before Apply so a later destroy can still restore.
 func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsFirewallProfileModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -599,6 +602,42 @@ func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resourc
 
 	// name is ForceNew so it never changes here.
 	name := plan.Name.ValueString()
+
+	// Restore snapshot: never overwrite an existing one, but capture the
+	// live pre-update state when restore_on_destroy is being enabled on
+	// an update that has no snapshot yet (flipped false -> true after
+	// Create, which only snapshots at Create/import time). Capture
+	// happens before Apply so the snapshot is the pre-existing state;
+	// a capture failure aborts before any host change. With the flag
+	// false the snapshot is not carried forward (dropped).
+	if plan.RestoreOnDestroy.ValueBool() {
+		snap, ok := getFirewallProfileSnapshot(ctx, req.Private.GetKey)
+		if ok && snap != nil {
+			// Carry the existing snapshot forward verbatim; never
+			// replace it with the pre-update state.
+			if err := setFirewallProfileSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
+				addFirewallProfileDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows Firewall profile", err)
+				return
+			}
+		} else {
+			pre, err := r.fp.Read(ctx, name)
+			if err != nil {
+				addFirewallProfileDiag(&resp.Diagnostics, "Error reading pre-existing Windows Firewall profile", err)
+				return
+			}
+			if pre == nil {
+				resp.Diagnostics.AddError(
+					"Firewall profile not found",
+					fmt.Sprintf("Firewall profile %q does not exist on the target host.", name),
+				)
+				return
+			}
+			if err := setFirewallProfileSnapshot(ctx, resp.Private.SetKey, pre); err != nil {
+				addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
+				return
+			}
+		}
+	}
 
 	settings, diags := modelToFirewallProfileSettings(ctx, plan)
 	resp.Diagnostics.Append(diags...)

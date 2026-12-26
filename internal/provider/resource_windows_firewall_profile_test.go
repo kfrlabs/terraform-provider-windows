@@ -60,14 +60,16 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeFirewallProfileClient struct {
-	readOut  *winclient.FirewallProfileState
-	readErr  error
-	readName string
+	readOut   *winclient.FirewallProfileState
+	readErr   error
+	readName  string
+	readCalls int
 
-	applyIn   winclient.FirewallProfileSettings
-	applyName string
-	applyOut  *winclient.FirewallProfileState
-	applyErr  error
+	applyIn    winclient.FirewallProfileSettings
+	applyName  string
+	applyOut   *winclient.FirewallProfileState
+	applyErr   error
+	applyCalls int
 
 	restoreIn  winclient.FirewallProfileState
 	restoreOut *winclient.FirewallProfileState
@@ -76,11 +78,13 @@ type fakeFirewallProfileClient struct {
 
 func (f *fakeFirewallProfileClient) Read(_ context.Context, name string) (*winclient.FirewallProfileState, error) {
 	f.readName = name
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
 func (f *fakeFirewallProfileClient) Apply(_ context.Context, name string, s winclient.FirewallProfileSettings) (*winclient.FirewallProfileState, error) {
 	f.applyName = name
+	f.applyCalls++
 	f.applyIn = s
 	return f.applyOut, f.applyErr
 }
@@ -1100,6 +1104,168 @@ func TestWindowsFirewallProfileResource_Update_HappyPath(t *testing.T) {
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
 	if model.DefaultInboundAction.ValueString() != "Block" {
 		t.Errorf("state action = %q, want Block", model.DefaultInboundAction.ValueString())
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_CapturesSnapshotWhenRestoreEnabledWithoutOne(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update: no snapshot was
+	// captured at Create, so the live pre-update state must be captured
+	// before Apply (otherwise a later destroy would have nothing to restore).
+	pre := okFirewallProfileState("Public")
+	pre.DefaultOutboundAction = "Block"
+	pre.LogMaxSizeKilobytes = 8192
+	fc := &fakeFirewallProfileClient{readOut: pre, applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: fpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: fpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("snapshot capture must read the live pre-update state once, reads=%d", fc.readCalls)
+	}
+	if fc.applyCalls != 1 {
+		t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getFirewallProfileSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected a captured snapshot in private state")
+	}
+	if snap.DefaultOutboundAction != "Block" || snap.LogMaxSizeKilobytes != 8192 {
+		t.Errorf("captured snapshot = %+v, want the pre-update live state (Block/8192)", snap)
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_NeverOverwritesExistingSnapshot(t *testing.T) {
+	// A snapshot captured at Create must survive Update verbatim: Update
+	// must not re-read/replace it with the pre-update state.
+	existing := okFirewallProfileState("Public")
+	existing.Enabled = false
+	existing.LogMaxSizeKilobytes = 8192
+	fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public"), applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: fpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: fpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(existing)
+	if diags := req.Private.SetKey(context.Background(), firewallProfilePrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("existing snapshot must not trigger a pre-update read, reads=%d", fc.readCalls)
+	}
+	if fc.applyCalls != 1 {
+		t.Errorf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getFirewallProfileSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected the existing snapshot carried forward")
+	}
+	if snap.Enabled || snap.LogMaxSizeKilobytes != 8192 {
+		t.Errorf("snapshot after Update = %+v, want the original Create-time snapshot verbatim", snap)
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_SnapshotCaptureFailureAbortsBeforeApply(t *testing.T) {
+	fc := &fakeFirewallProfileClient{
+		readErr:  winclient.NewFirewallProfileError(winclient.FirewallProfileErrorAccessDenied, "denied", nil, nil),
+		applyOut: okFirewallProfileState("Public"),
+	}
+	r := &windowsFirewallProfileResource{fp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: fpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: fpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.applyCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_NilPreStateAbortsBeforeApply(t *testing.T) {
+	// A nil pre-update read (profile gone) must abort like Create does.
+	fc := &fakeFirewallProfileClient{applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: fpPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: fpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("nil pre-update state must error")
+	}
+	if fc.applyCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_RestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy flipped true -> false: the snapshot captured
+	// earlier is not carried forward and no pre-update read happens, so
+	// a later destroy is a plain state removal.
+	fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public"), applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  fpPlan(t, nil), // restore_on_destroy defaults to false
+		State: fpState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(okFirewallProfileState("Public"))
+	if diags := req.Private.SetKey(context.Background(), firewallProfilePrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 || fc.applyCalls != 1 {
+		t.Errorf("restore disabled: reads=%d applies=%d, want 0/1", fc.readCalls, fc.applyCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), firewallProfilePrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
 	}
 }
 

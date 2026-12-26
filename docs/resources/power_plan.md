@@ -88,7 +88,7 @@ output "plan_name" {
 ### Optional
 
 - `create_if_missing` (Boolean) When `true`, duplicate the plan template on the host (`powercfg /duplicatescheme`) when the desired plan is absent. Only well-known template GUIDs (`balanced`, `high_performance`, `power_saver`, `ultimate_performance` aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with `plan_not_found`. Defaults to `false`: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.
 - `settings` (Attributes List) Power setting overrides applied to the selected plan, in order. Only listed settings are managed; every other setting is left untouched. (see [below for nested schema](#nestedatt--settings))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 

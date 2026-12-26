@@ -51,8 +51,9 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeTimezoneClient struct {
-	readOut *winclient.TimezoneState
-	readErr error
+	readOut   *winclient.TimezoneState
+	readErr   error
+	readCalls int
 
 	setIn    winclient.TimezoneInput
 	setCalls int
@@ -61,6 +62,7 @@ type fakeTimezoneClient struct {
 }
 
 func (f *fakeTimezoneClient) Read(_ context.Context) (*winclient.TimezoneState, error) {
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
@@ -625,6 +627,207 @@ func TestWindowsTimezoneResource_UpdateError(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Delete
 // ---------------------------------------------------------------------------
+
+func TestWindowsTimezoneResource_UpdateCapturesSnapshotWhenRestoreEnabledWithoutOne(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update: no snapshot was
+	// captured at Create, so the live pre-update state must be captured
+	// before Set (otherwise a later destroy would have nothing to restore).
+	pre := okTimezoneState()
+	pre.TimezoneID = "W. Europe Standard Time"
+	pre.DaylightSavingDisabled = true
+	fc := &fakeTimezoneClient{readOut: pre, setOut: okTimezoneState()}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.UpdateRequest{
+		Plan: tzPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: tzState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("snapshot capture must read the live pre-update state once, reads=%d", fc.readCalls)
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+	}
+	snap, ok := getTimezoneSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected a captured snapshot in private state")
+	}
+	if snap.TimezoneID != "W. Europe Standard Time" || !snap.DaylightSavingDisabled {
+		t.Errorf("captured snapshot = %+v, want the pre-update live state (W. Europe, DST disabled)", snap)
+	}
+}
+
+func TestWindowsTimezoneResource_UpdateNeverOverwritesExistingSnapshot(t *testing.T) {
+	// A snapshot captured at Create must survive Update verbatim: Update
+	// must not re-read/replace it with the pre-update state.
+	existing := okTimezoneState()
+	existing.TimezoneID = "UTC"
+	existing.DaylightSavingDisabled = true
+	fc := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: okTimezoneState()}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.UpdateRequest{
+		Plan: tzPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: tzState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(existing)
+	if diags := req.Private.SetKey(context.Background(), timezonePrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("existing snapshot must not trigger a pre-update read, reads=%d", fc.readCalls)
+	}
+	if fc.setCalls != 1 {
+		t.Errorf("Set calls = %d, want 1", fc.setCalls)
+	}
+	snap, ok := getTimezoneSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected the existing snapshot carried forward")
+	}
+	if snap.TimezoneID != "UTC" || !snap.DaylightSavingDisabled {
+		t.Errorf("snapshot after Update = %+v, want the original Create-time snapshot verbatim", snap)
+	}
+}
+
+func TestWindowsTimezoneResource_UpdateSnapshotCaptureFailureAbortsBeforeSet(t *testing.T) {
+	fc := &fakeTimezoneClient{
+		readErr: winclient.NewTimezoneError(winclient.TimezoneErrorAccessDenied, "denied", nil, nil),
+		setOut:  okTimezoneState(),
+	}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.UpdateRequest{
+		Plan: tzPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: tzState(t, nil),
+	}
+	allocPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.setCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+}
+
+func TestWindowsTimezoneResource_UpdateRestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy flipped true -> false: the snapshot captured
+	// earlier is not carried forward and no pre-update read happens, so
+	// a later destroy is a plain state removal.
+	fc := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: okTimezoneState()}
+	r := &windowsTimezoneResource{tz: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  tzPlan(t, nil), // restore_on_destroy defaults to false
+		State: tzState(t, nil),
+	}
+	allocPrivate(t, &req)
+	snapRaw, _ := json.Marshal(okTimezoneState())
+	if diags := req.Private.SetKey(context.Background(), timezonePrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 || fc.setCalls != 1 {
+		t.Errorf("restore disabled: reads=%d sets=%d, want 0/1", fc.readCalls, fc.setCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), timezonePrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
+	}
+}
+
+func TestWindowsTimezoneResource_UpdateLateEnableSequenceRecaptures(t *testing.T) {
+	// false -> true captures the then-live state, true -> false drops it,
+	// and a second false -> true re-captures the state live at that
+	// moment (not the dropped snapshot from the first enablement).
+	pre1 := okTimezoneState()
+	pre2 := okTimezoneState()
+	pre2.TimezoneID = "Eastern Standard Time"
+	pre2.DaylightSavingDisabled = true
+	fc := &fakeTimezoneClient{readOut: pre1, setOut: okTimezoneState()}
+	r := &windowsTimezoneResource{tz: fc}
+	ctx := context.Background()
+	restoreTrue := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+
+	req1 := resource.UpdateRequest{Plan: tzPlan(t, restoreTrue), State: tzState(t, nil)}
+	allocPrivate(t, &req1)
+	resp1 := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp1)
+	r.Update(ctx, req1, resp1)
+	if resp1.Diagnostics.HasError() {
+		t.Fatalf("step 1 diags: %v", fpDiagSummaries(resp1.Diagnostics))
+	}
+	snap1, ok := getTimezoneSnapshot(ctx, resp1.Private.GetKey)
+	if !ok || snap1 == nil || snap1.TimezoneID != pre1.TimezoneID {
+		t.Fatalf("step 1 snapshot = %+v, want pre1", snap1)
+	}
+	raw1, _ := resp1.Private.GetKey(ctx, timezonePrivateKey)
+
+	fc.readOut = pre2
+	req2 := resource.UpdateRequest{Plan: tzPlan(t, nil), State: tzState(t, nil)}
+	allocPrivate(t, &req2)
+	if diags := req2.Private.SetKey(ctx, timezonePrivateKey, raw1); diags.HasError() {
+		t.Fatalf("seed step 2 snapshot: %v", diags)
+	}
+	resp2 := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp2)
+	r.Update(ctx, req2, resp2)
+	if resp2.Diagnostics.HasError() {
+		t.Fatalf("step 2 diags: %v", fpDiagSummaries(resp2.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("step 2 must not read, reads=%d", fc.readCalls)
+	}
+	if raw, _ := resp2.Private.GetKey(ctx, timezonePrivateKey); len(raw) != 0 {
+		t.Fatal("step 2 must drop the snapshot")
+	}
+
+	req3 := resource.UpdateRequest{Plan: tzPlan(t, restoreTrue), State: tzState(t, nil)}
+	allocPrivate(t, &req3)
+	resp3 := &resource.UpdateResponse{State: tzState(t, nil)}
+	allocPrivate(t, resp3)
+	r.Update(ctx, req3, resp3)
+	if resp3.Diagnostics.HasError() {
+		t.Fatalf("step 3 diags: %v", fpDiagSummaries(resp3.Diagnostics))
+	}
+	if fc.readCalls != 2 {
+		t.Errorf("step 3 must re-capture with one more read, reads=%d", fc.readCalls)
+	}
+	snap3, ok := getTimezoneSnapshot(ctx, resp3.Private.GetKey)
+	if !ok || snap3 == nil || snap3.TimezoneID != pre2.TimezoneID || !snap3.DaylightSavingDisabled {
+		t.Errorf("step 3 snapshot = %+v, want the state live at the second enablement (pre2)", snap3)
+	}
+}
 
 func TestWindowsTimezoneResource_DeleteDefaultIsNoop(t *testing.T) {
 	fc := &fakeTimezoneClient{setOut: okTimezoneState()}

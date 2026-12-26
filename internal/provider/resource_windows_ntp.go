@@ -248,8 +248,8 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to false: destroy makes no remote change.",
-				MarkdownDescription: "When `true`, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.",
+				Description:         "When true, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values.",
+				MarkdownDescription: "When `true`, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values.",
 			},
 			"current_source": schema.StringAttribute{
 				Computed:            true,
@@ -516,9 +516,11 @@ func (r *windowsNTPResource) Read(ctx context.Context, req resource.ReadRequest,
 // ---------------------------------------------------------------------------
 
 // Update applies in-place time-source changes. Like Create it funnels into
-// Set; the restore snapshot captured at Create time is left untouched
-// (restore always returns to the pre-existing values, not to the previous
-// plan).
+// Set. An existing restore snapshot is never overwritten (restore always
+// returns to the pre-existing values, not to the previous plan); but when
+// the plan enables restore_on_destroy and no snapshot exists yet (the flag
+// was flipped false -> true after Create), the live pre-update state is
+// captured before Set so a later destroy can still restore.
 func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsNTPModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -538,6 +540,35 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
+
+	// Restore snapshot: never overwrite an existing one, but capture the
+	// live pre-update state when restore_on_destroy is being enabled on
+	// an update that has no snapshot yet (flipped false -> true after
+	// Create, which only snapshots at Create/import time). Capture
+	// happens before Set so the snapshot is the pre-existing state; a
+	// capture failure aborts before any host change. With the flag
+	// false the snapshot is not carried forward (dropped).
+	if plan.RestoreOnDestroy.ValueBool() {
+		snap, ok := getNTPSnapshot(ctx, req.Private.GetKey)
+		if ok && snap != nil {
+			// Carry the existing snapshot forward verbatim; never
+			// replace it with the pre-update state.
+			if err := setNTPSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
+				addNTPDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows NTP state", err)
+				return
+			}
+		} else {
+			pre, err := r.ntp.Read(ctx)
+			if err != nil {
+				addNTPDiag(&resp.Diagnostics, "Error reading pre-existing Windows NTP state", err)
+				return
+			}
+			if err := setNTPSnapshot(ctx, resp.Private.SetKey, pre); err != nil {
+				addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
+				return
+			}
+		}
+	}
 
 	in, diags := ntpModelToInput(ctx, plan)
 	resp.Diagnostics.Append(diags...)

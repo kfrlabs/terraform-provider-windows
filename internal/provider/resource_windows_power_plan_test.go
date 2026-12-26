@@ -61,18 +61,21 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakePowerPlanClient struct {
-	readOut  *winclient.PowerPlanState
-	readErr  error
-	readKeys []winclient.PowerPlanSettingKey
+	readOut   *winclient.PowerPlanState
+	readErr   error
+	readKeys  []winclient.PowerPlanSettingKey
+	readCalls int
 
-	readPlanOut  *winclient.PowerPlanState
-	readPlanErr  error
-	readPlanGUID string
-	readPlanKeys []winclient.PowerPlanSettingKey
+	readPlanOut   *winclient.PowerPlanState
+	readPlanErr   error
+	readPlanGUID  string
+	readPlanKeys  []winclient.PowerPlanSettingKey
+	readPlanCalls int
 
-	applyIn  winclient.PowerPlanInput
-	applyOut *winclient.PowerPlanState
-	applyErr error
+	applyIn    winclient.PowerPlanInput
+	applyOut   *winclient.PowerPlanState
+	applyErr   error
+	applyCalls int
 
 	listOut *winclient.PowerPlanListState
 	listErr error
@@ -87,6 +90,7 @@ type fakePowerPlanClient struct {
 
 func (f *fakePowerPlanClient) Read(_ context.Context, keys []winclient.PowerPlanSettingKey) (*winclient.PowerPlanState, error) {
 	f.readKeys = keys
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
@@ -95,11 +99,13 @@ func (f *fakePowerPlanClient) Read(_ context.Context, keys []winclient.PowerPlan
 func (f *fakePowerPlanClient) ReadPlan(_ context.Context, plan string, keys []winclient.PowerPlanSettingKey) (*winclient.PowerPlanState, error) {
 	f.readPlanGUID = plan
 	f.readPlanKeys = keys
+	f.readPlanCalls++
 	return f.readPlanOut, f.readPlanErr
 }
 
 func (f *fakePowerPlanClient) Apply(_ context.Context, in winclient.PowerPlanInput) (*winclient.PowerPlanState, error) {
 	f.applyIn = in
+	f.applyCalls++
 	return f.applyOut, f.applyErr
 }
 
@@ -826,6 +832,207 @@ func TestWindowsPowerPlanResource_Update_HappyPath(t *testing.T) {
 	}
 }
 
+func TestWindowsPowerPlanResource_Update_LateEnableCapturesSnapshot(t *testing.T) {
+	// restore_on_destroy flipped false -> true on Update with only an
+	// owned-only record (no usable snapshot): the live pre-update plan
+	// and target-plan values must be captured Create-style before
+	// Apply, and the recorded owned-plan GUID preserved.
+	diskSub := "238c9fa8-0aad-41ed-83f4-97be242c8f20"
+	diskGUID := "29f6c1db-86da-48c5-9fdb-f2b67b1f44da"
+	ownedGUID := "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+	active := okPowerPlanState()
+	active.Settings = []winclient.PowerPlanSettingState{
+		{SubgroupGUID: diskSub, SettingGUID: diskGUID, ACValue: ppInt64(100), DCValue: ppInt64(100), PlanGUID: winclient.PowerPlanHighPerformanceGUID},
+	}
+	target := &winclient.PowerPlanState{
+		MachineID: active.MachineID,
+		PlanGUID:  winclient.PowerPlanBalancedGUID,
+		PlanName:  "Balanced",
+		Settings: []winclient.PowerPlanSettingState{
+			{SubgroupGUID: diskSub, SettingGUID: diskGUID, ACValue: ppInt64(0), DCValue: nil, PlanGUID: winclient.PowerPlanBalancedGUID},
+		},
+	}
+	fc := &fakePowerPlanClient{readOut: active, readPlanOut: target, applyOut: okPowerPlanState()}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	plan := ppPlan(t, map[string]tftypes.Value{
+		"plan":               tftypes.NewValue(tftypes.String, "balanced"),
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+			ppSettingVal("SUB_DISK", "DISKIDLE", 45, nil),
+		}),
+	})
+	req := resource.UpdateRequest{Plan: plan, State: ppState(t, nil)}
+	allocPowerPlanPrivate(t, &req)
+	seedRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{OwnedPlanGUID: ownedGUID})
+	if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, seedRaw); diags.HasError() {
+		t.Fatalf("seed owned-only snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 1 {
+		t.Errorf("late capture must read the live active plan once, reads=%d", fc.readCalls)
+	}
+	if fc.readPlanCalls != 1 || !strings.EqualFold(fc.readPlanGUID, winclient.PowerPlanBalancedGUID) {
+		t.Errorf("late capture must read target-plan values once via ReadPlan(balanced), calls=%d guid=%q", fc.readPlanCalls, fc.readPlanGUID)
+	}
+	if fc.applyCalls != 1 {
+		t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected a captured snapshot in private state")
+	}
+	if snap.PlanGUID != winclient.PowerPlanHighPerformanceGUID {
+		t.Errorf("snapshot plan must be the live active plan at enablement, got %q", snap.PlanGUID)
+	}
+	if snap.OwnedPlanGUID != ownedGUID {
+		t.Errorf("owned-plan GUID must survive late capture, got %q", snap.OwnedPlanGUID)
+	}
+	byPlan := map[string]winclient.PowerPlanSettingState{}
+	for _, s := range snap.Settings {
+		byPlan[powerPlanSnapshotEntryKey(s.PlanGUID, s.SettingGUID, snap.PlanGUID)] = s
+	}
+	hpEntry, found := byPlan[powerPlanSnapshotEntryKey(winclient.PowerPlanHighPerformanceGUID, diskGUID, snap.PlanGUID)]
+	if !found || hpEntry.ACValue == nil || *hpEntry.ACValue != 100 {
+		t.Errorf("snapshot must carry the HP baseline (AC=100), got %+v", snap.Settings)
+	}
+	balEntry, found := byPlan[powerPlanSnapshotEntryKey(winclient.PowerPlanBalancedGUID, diskGUID, snap.PlanGUID)]
+	if !found || balEntry.ACValue == nil || *balEntry.ACValue != 0 {
+		t.Errorf("snapshot must carry the Balanced baseline (AC=0), got %+v", snap.Settings)
+	}
+}
+
+func TestWindowsPowerPlanResource_Update_LateCaptureFailureAbortsBeforeApply(t *testing.T) {
+	fc := &fakePowerPlanClient{
+		readErr:  winclient.NewPowerPlanError(winclient.PowerPlanErrorUnknown, "ssh boom", nil, nil),
+		applyOut: okPowerPlanState(),
+	}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: ppPlan(t, map[string]tftypes.Value{
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ppState(t, nil),
+	}
+	allocPowerPlanPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("snapshot capture read failure must error")
+	}
+	if fc.applyCalls != 0 {
+		t.Error("host must not be changed when the restore snapshot cannot be captured")
+	}
+	if fc.readPlanCalls != 0 {
+		t.Errorf("target read must not run after the active-plan read failed, calls=%d", fc.readPlanCalls)
+	}
+}
+
+func TestWindowsPowerPlanResource_Update_RestoreDisabledDropsSnapshot(t *testing.T) {
+	// restore_on_destroy false: the restore snapshot (PlanGUID/Settings)
+	// is dropped — no capture read, no extend merge, nothing carried
+	// into the response. A later enablement re-captures live state.
+	fc := &fakePowerPlanClient{readOut: okPowerPlanState(), readPlanOut: okPowerPlanState(), applyOut: okPowerPlanState()}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	req := resource.UpdateRequest{
+		Plan: ppPlan(t, map[string]tftypes.Value{
+			"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+				ppSettingVal("SUB_DISK", "DISKIDLE", 0, nil),
+			}),
+		}), // restore_on_destroy defaults to false
+		State: ppState(t, nil),
+	}
+	allocPowerPlanPrivate(t, &req)
+	seedRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{
+		PlanGUID: winclient.PowerPlanBalancedGUID,
+		Settings: okPowerPlanState().Settings,
+	})
+	if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, seedRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	if fc.readCalls != 0 || fc.readPlanCalls != 0 {
+		t.Errorf("restore disabled must not read for a snapshot, reads=%d readPlans=%d", fc.readCalls, fc.readPlanCalls)
+	}
+	if fc.applyCalls != 1 {
+		t.Errorf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	if raw, _ := resp.Private.GetKey(context.Background(), powerPlanPrivateKey); len(raw) != 0 {
+		t.Error("restore_on_destroy=false must drop the snapshot from private state")
+	}
+}
+
+func TestWindowsPowerPlanResource_Update_RestoreDisabledKeepsOwnedPlanOnly(t *testing.T) {
+	// The owned-plan GUID shares the snapshot record: disabling restore
+	// drops PlanGUID/Settings but must keep the owned record so stale
+	// duplicate cleanup and destroy-time cleanup keep working. The
+	// response store starts empty (fresh per framework), seeded only
+	// via the request snapshot.
+	oldOwned := "11111111-2222-3333-4444-555555555555"
+	newOwned := "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+	live := okPowerPlanState()
+	live.PlanGUID = newOwned
+	live.DuplicatedPlanGUID = newOwned
+	fc := &fakePowerPlanClient{readOut: live, applyOut: live}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	req := resource.UpdateRequest{
+		Plan:  ppPlan(t, nil), // restore_on_destroy defaults to false
+		State: ppState(t, nil),
+	}
+	allocPowerPlanPrivate(t, &req)
+	seedRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{
+		PlanGUID:      winclient.PowerPlanBalancedGUID,
+		Settings:      okPowerPlanState().Settings,
+		OwnedPlanGUID: oldOwned,
+	})
+	if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, seedRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	found := false
+	for _, g := range fc.deleted {
+		if strings.EqualFold(g, oldOwned) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("stale owned plan %q must be deleted, got %v", oldOwned, fc.deleted)
+	}
+	snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatal("expected the owned-plan record carried forward")
+	}
+	if snap.PlanGUID != "" || len(snap.Settings) != 0 {
+		t.Errorf("restore snapshot must be dropped on disable, got %+v", snap)
+	}
+	if !strings.EqualFold(snap.OwnedPlanGUID, newOwned) {
+		t.Errorf("owned plan must be overwritten with %q, got %+v", newOwned, snap)
+	}
+}
+
 func TestWindowsPowerPlanResource_Delete_DefaultNoRemoteChange(t *testing.T) {
 	fc := &fakePowerPlanClient{restoreOut: okPowerPlanState()}
 	r := &windowsPowerPlanResource{pp: fc}
@@ -1423,7 +1630,10 @@ func TestWindowsPowerPlanResource_Update_ExtendsSnapshot(t *testing.T) {
 	fc := &fakePowerPlanClient{readPlanOut: pre, applyOut: okPowerPlanState()}
 	r := &windowsPowerPlanResource{pp: fc}
 
+	// Snapshot maintenance only runs while restore_on_destroy is
+	// enabled; with the flag false the snapshot is dropped instead.
 	plan := ppPlan(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
 		"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
 			ppSettingVal("SUB_DISK", "DISKIDLE", 0, nil),
 			ppSettingVal("SUB_VIDEO", "VIDEOIDLE", 300, nil),
@@ -1457,6 +1667,9 @@ func TestWindowsPowerPlanResource_Update_ExtendsSnapshot(t *testing.T) {
 	var snap winclient.PowerPlanSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		t.Fatalf("snapshot JSON: %v", err)
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("extend path must not run a full-capture Read, reads=%d", fc.readCalls)
 	}
 	if len(snap.Settings) != 2 {
 		t.Fatalf("extended snapshot must merge missing keys, got %+v", snap.Settings)
@@ -1508,7 +1721,10 @@ func TestWindowsPowerPlanResource_Update_ExtendsSnapshotAttributesPlan(t *testin
 	fc := &fakePowerPlanClient{readPlanOut: pre, applyOut: okPowerPlanState()}
 	r := &windowsPowerPlanResource{pp: fc}
 
+	// Snapshot maintenance only runs while restore_on_destroy is
+	// enabled; with the flag false the snapshot is dropped instead.
 	plan := ppPlan(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
 		"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
 			ppSettingVal("SUB_VIDEO", "VIDEOIDLE", 300, nil),
 		}),
@@ -1536,6 +1752,9 @@ func TestWindowsPowerPlanResource_Update_ExtendsSnapshotAttributesPlan(t *testin
 	var snap winclient.PowerPlanSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		t.Fatalf("snapshot JSON: %v", err)
+	}
+	if fc.readCalls != 0 {
+		t.Errorf("extend path must not run a full-capture Read, reads=%d", fc.readCalls)
 	}
 	if len(snap.Settings) != 1 {
 		t.Fatalf("expected 1 merged entry, got %+v", snap.Settings)

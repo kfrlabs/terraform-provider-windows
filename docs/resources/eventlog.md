@@ -97,7 +97,7 @@ output "powershell_enabled" {
 - `enabled` (Boolean) Whether the log is enabled (`IsEnabled`). Classic logs cannot be disabled: setting `false` on one fails with an `unsupported` error. Disabling an Analytic or Debug channel clears it.
 - `log_file_path` (String) Path of the event log file (`LogFilePath`). Absolute or `%SystemRoot%`-based; the directory must exist on the host (validated host-side).
 - `maximum_size_bytes` (Number) Maximum size of the event log file, in bytes. Must be a multiple of 64 KiB and at least 1 MiB. Sizes above 4 GiB warn on classic logs.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values.
 - `retention` (String) What happens when the log reaches its maximum size. One of `overwrite` (oldest events are overwritten, `Circular`), `archive` (the full log is archived and a new one started, `AutoBackup`), `retain` (stop logging when full, `Retain`; plan warns on the `Security` log because the host can halt when `CrashOnAuditFail` is set).
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
