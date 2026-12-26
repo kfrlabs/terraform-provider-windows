@@ -619,9 +619,14 @@ func TestModelFromCapability_NameCasingPreserved(t *testing.T) {
 }
 
 // ModifyPlan (#549): a case-only planned name folds back to the state
-// spelling (no replacement); a genuinely different name is left untouched
-// so RequiresReplace still fires. Null plan/state (create/destroy) is a
-// no-op.
+// spelling (no replacement) — a FULL fold that also restores the
+// pure-Computed attributes core blanks to (known after apply) on the
+// RequiresReplace trigger (windows_hostname attempt-2 residual; live CI
+// regression: name-only fold left a non-empty update plan). The fold fires
+// ONLY when no other configured attribute changes (unknown counts as
+// changing); otherwise, and for a genuinely different name, the plan flows
+// through untouched so RequiresReplace/Update persist the config spelling.
+// Null plan/state (create/destroy) is a no-op.
 func TestCapabilityModifyPlan_CaseOnlyName(t *testing.T) {
 	schemaDef := capabilityTestSchema(t)
 	ctx := context.Background()
@@ -647,14 +652,77 @@ func TestCapabilityModifyPlan_CaseOnlyName(t *testing.T) {
 	}
 	nameObj := func(name string) tftypes.Value {
 		return capabilityObj(t, map[string]tftypes.Value{
-			"id":   capStrVal(capTestName),
-			"name": capStrVal(name),
+			"id":           capStrVal(capTestName),
+			"name":         capStrVal(name),
+			"limit_access": capBoolVal(false), // realistic schema default
 		})
 	}
 
 	// Case-only difference folds to the state spelling.
 	if got := run(nameObj("openssh.server~~~~0.0.1.0"), nameObj(capTestName)); got.Name.ValueString() != capTestName {
 		t.Errorf("case-only planned name must fold to state spelling, got %q", got.Name.ValueString())
+	}
+
+	// Full-fold regression (live CI): core blanks the pure-Computed attrs
+	// to unknown on the RequiresReplace trigger; the fold must restore them
+	// from state so the folded plan equals prior state (empty plan).
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	fullObj := func(name string, computedUnknown bool, extra map[string]tftypes.Value) tftypes.Value {
+		vals := map[string]tftypes.Value{
+			"id":              capStrVal(capTestName),
+			"name":            capStrVal(name),
+			"limit_access":    capBoolVal(false), // realistic schema default
+			"display_name":    capStrVal("OpenSSH Server"),
+			"installed":       capBoolVal(true),
+			"install_state":   capStrVal("Installed"),
+			"restart_pending": capBoolVal(false),
+		}
+		if computedUnknown {
+			vals["display_name"] = unkStr
+			vals["installed"] = unkBool
+			vals["install_state"] = unkStr
+			vals["restart_pending"] = unkBool
+		}
+		for k, v := range extra {
+			vals[k] = v
+		}
+		return capabilityObj(t, vals)
+	}
+	got := run(fullObj("openssh.server~~~~0.0.1.0", true, nil), fullObj(capTestName, false, nil))
+	if got.Name.ValueString() != capTestName {
+		t.Errorf("full fold: name = %q, want state spelling %s", got.Name.ValueString(), capTestName)
+	}
+	if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "OpenSSH Server" ||
+		got.Installed.IsUnknown() || !got.Installed.ValueBool() ||
+		got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Installed" ||
+		got.RestartPending.IsUnknown() || got.RestartPending.ValueBool() {
+		t.Errorf("full fold must restore pure-Computed attrs from state, got %+v", got)
+	}
+
+	// Case-only name + another configured attr changed: NOT folded (the
+	// pending change must persist the config spelling via Update).
+	got = run(
+		fullObj("openssh.server~~~~0.0.1.0", true, map[string]tftypes.Value{"source": capStrVal(`C:\FoD`)}),
+		fullObj(capTestName, false, nil),
+	)
+	if got.Name.ValueString() != "openssh.server~~~~0.0.1.0" {
+		t.Errorf("case+change must not fold: name = %q, want config spelling openssh.server~~~~0.0.1.0", got.Name.ValueString())
+	}
+	if !got.DisplayName.IsUnknown() {
+		t.Errorf("case+change must leave computed attrs untouched (still unknown), got display_name=%q", got.DisplayName.ValueString())
+	}
+	if got.Source.ValueString() != `C:\FoD` {
+		t.Errorf("case+change: planned source must be preserved, got %q", got.Source.ValueString())
+	}
+
+	// Case-only name + another configured attr unknown: NOT folded.
+	got = run(
+		fullObj("openssh.server~~~~0.0.1.0", true, map[string]tftypes.Value{"limit_access": unkBool}),
+		fullObj(capTestName, false, nil),
+	)
+	if got.Name.ValueString() != "openssh.server~~~~0.0.1.0" || !got.DisplayName.IsUnknown() {
+		t.Errorf("case+unknown must not fold: name=%q display_name_unknown=%v", got.Name.ValueString(), got.DisplayName.IsUnknown())
 	}
 	// A genuinely different name must NOT fold (real rename still replaces).
 	if got := run(nameObj("Rsat.Dns.Tools~~~~0.0.1.0"), nameObj(capTestName)); got.Name.ValueString() != "Rsat.Dns.Tools~~~~0.0.1.0" {

@@ -288,9 +288,14 @@ func TestModelFromFeature_NameCasingPreserved(t *testing.T) {
 }
 
 // ModifyPlan (#549): a case-only planned name folds back to the state
-// spelling (no replacement); a genuinely different name is left untouched
-// so RequiresReplace still fires. Null plan/state (create/destroy) is a
-// no-op.
+// spelling (no replacement) — a FULL fold that also restores the
+// pure-Computed attributes core blanks to (known after apply) on the
+// RequiresReplace trigger (windows_hostname attempt-2 residual; live CI
+// regression: name-only fold left a non-empty update plan). The fold fires
+// ONLY when no other configured attribute changes (unknown counts as
+// changing); otherwise, and for a genuinely different name, the plan flows
+// through untouched so RequiresReplace/Update persist the config spelling.
+// Null plan/state (create/destroy) is a no-op.
 func TestFeatureModifyPlan_CaseOnlyName(t *testing.T) {
 	schemaDef := windowsFeatureSchemaDefinition(context.Background())
 	ctx := context.Background()
@@ -324,6 +329,70 @@ func TestFeatureModifyPlan_CaseOnlyName(t *testing.T) {
 	// Case-only difference folds to the state spelling.
 	if got := run(nameObj("web-server"), nameObj("Web-Server")); got.Name.ValueString() != "Web-Server" {
 		t.Errorf("case-only planned name must fold to state spelling, got %q", got.Name.ValueString())
+	}
+
+	// Full-fold regression (live CI): core blanks the pure-Computed attrs
+	// to unknown on the RequiresReplace trigger; the fold must restore them
+	// from state so the folded plan equals prior state (empty plan).
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	fullObj := func(name string, computedUnknown bool, extra map[string]tftypes.Value) tftypes.Value {
+		vals := map[string]tftypes.Value{
+			"id":              tftypes.NewValue(tftypes.String, "Web-Server"),
+			"name":            tftypes.NewValue(tftypes.String, name),
+			"display_name":    tftypes.NewValue(tftypes.String, "Web Server"),
+			"description":     tftypes.NewValue(tftypes.String, "IIS"),
+			"installed":       tftypes.NewValue(tftypes.Bool, true),
+			"install_state":   tftypes.NewValue(tftypes.String, "Installed"),
+			"restart_pending": tftypes.NewValue(tftypes.Bool, false),
+		}
+		if computedUnknown {
+			vals["display_name"] = unkStr
+			vals["description"] = unkStr
+			vals["installed"] = unkBool
+			vals["install_state"] = unkStr
+			vals["restart_pending"] = unkBool
+		}
+		for k, v := range extra {
+			vals[k] = v
+		}
+		return featObj(vals)
+	}
+	got := run(fullObj("web-server", true, nil), fullObj("Web-Server", false, nil))
+	if got.Name.ValueString() != "Web-Server" {
+		t.Errorf("full fold: name = %q, want state spelling Web-Server", got.Name.ValueString())
+	}
+	if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "Web Server" ||
+		got.Description.IsUnknown() || got.Description.ValueString() != "IIS" ||
+		got.Installed.IsUnknown() || !got.Installed.ValueBool() ||
+		got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Installed" ||
+		got.RestartPending.IsUnknown() || got.RestartPending.ValueBool() {
+		t.Errorf("full fold must restore pure-Computed attrs from state, got %+v", got)
+	}
+
+	// Case-only name + another configured attr changed: NOT folded (the
+	// pending change must persist the config spelling via Update).
+	got = run(
+		fullObj("web-server", true, map[string]tftypes.Value{"include_management_tools": tftypes.NewValue(tftypes.Bool, true)}),
+		fullObj("Web-Server", false, nil),
+	)
+	if got.Name.ValueString() != "web-server" {
+		t.Errorf("case+change must not fold: name = %q, want config spelling web-server", got.Name.ValueString())
+	}
+	if !got.DisplayName.IsUnknown() {
+		t.Errorf("case+change must leave computed attrs untouched (still unknown), got display_name=%q", got.DisplayName.ValueString())
+	}
+	if !got.IncludeManagementTools.ValueBool() {
+		t.Error("case+change: planned include_management_tools must be preserved")
+	}
+
+	// Case-only name + another configured attr unknown: NOT folded.
+	got = run(
+		fullObj("web-server", true, map[string]tftypes.Value{"include_sub_features": unkBool}),
+		fullObj("Web-Server", false, nil),
+	)
+	if got.Name.ValueString() != "web-server" || !got.DisplayName.IsUnknown() {
+		t.Errorf("case+unknown must not fold: name=%q display_name_unknown=%v", got.Name.ValueString(), got.DisplayName.IsUnknown())
 	}
 	// A genuinely different name must NOT fold (real rename still replaces).
 	if got := run(nameObj("DNS"), nameObj("Web-Server")); got.Name.ValueString() != "DNS" {

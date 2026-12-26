@@ -216,7 +216,14 @@ func (r *windowsCapabilityResource) ConfigValidators(_ context.Context) []resour
 // config spelling ("openssh.server~~~~0.0.1.0" vs state
 // "OpenSSH.Server~~~~0.0.1.0") would otherwise force a perpetual replacement
 // even though host matching is case-insensitive (mirrors
-// windows_powershell_module).
+// windows_powershell_module). The fold is a *full* fold
+// (windows_hostname attempt-2 residual): core blanks the pure-Computed
+// attributes to (known after apply) when the RequiresReplace name "change"
+// triggers, so restoring the state name alone still leaves a non-empty
+// update plan. Restoring the computed values from state as well makes the
+// folded plan equal the prior state and the plan empty — but ONLY when no
+// other configured attribute changes; otherwise the plan flows through
+// untouched so Update persists the config spelling.
 func (r *windowsCapabilityResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return // create / destroy
@@ -227,13 +234,33 @@ func (r *windowsCapabilityResource) ModifyPlan(ctx context.Context, req resource
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
-		!state.Name.IsNull() && !state.Name.IsUnknown() &&
-		plan.Name.ValueString() != state.Name.ValueString() &&
-		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
-		plan.Name = state.Name
-		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	if plan.Name.IsNull() || plan.Name.IsUnknown() ||
+		state.Name.IsNull() || state.Name.IsUnknown() {
+		return
 	}
+	if plan.Name.ValueString() == state.Name.ValueString() ||
+		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		return // identical or genuine rename: flows through untouched
+	}
+	// Case-only difference. Fold ONLY when no other configured attribute
+	// changes (unknown counts as changing): a pending real change must keep
+	// the config-spelled name in the plan so Update persists it into state.
+	if plan.Source.IsUnknown() || state.Source.IsUnknown() ||
+		!plan.Source.Equal(state.Source) ||
+		plan.LimitAccess.IsUnknown() || state.LimitAccess.IsUnknown() ||
+		!plan.LimitAccess.Equal(state.LimitAccess) {
+		return
+	}
+	// Full fold: restore the name AND the pure-Computed values from state
+	// (core blanked them on the RequiresReplace trigger); the folded plan
+	// then equals the prior state and is empty.
+	plan.Name = state.Name
+	plan.DisplayName = state.DisplayName
+	plan.Installed = state.Installed
+	plan.InstallState = state.InstallState
+	plan.RestartPending = state.RestartPending
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 // ImportState lets `terraform import windows_capability.foo OpenSSH.Server~~~~0.0.1.0`
