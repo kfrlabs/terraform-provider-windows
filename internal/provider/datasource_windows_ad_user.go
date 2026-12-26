@@ -3,9 +3,7 @@
 // Reads an existing Active Directory user by sAMAccountName,
 // distinguished name or objectGUID, exposing its non-secret
 // attributes without managing the object. Reuses the twin
-// resource's winclient.ADUserClient (reuses_resource_client: true);
-// this file is the Terraform Plugin Framework skeleton only — the
-// Read implementation is filled in by the provider-coder step.
+// resource's winclient.ADUserClient (reuses_resource_client: true).
 //
 // Spec alignment: windows_ad_user data source spec (issue #534,
 // foundation #531, ADR-0015), twin of windows_ad_user.
@@ -13,17 +11,21 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -373,7 +375,182 @@ func (d *windowsADUserDataSource) Configure(_ context.Context, req datasource.Co
 	d.client = winclient.NewWindowsADUserClient(c)
 }
 
-// Read fetches the Active Directory user state from the remote Windows host.
-func (d *windowsADUserDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ad_user data source Read is not implemented yet.")
+// Read fetches the Active Directory user state from the remote
+// Windows host, looking the user up by exactly one of
+// sam_account_name, distinguished_name or object_guid (enforced by
+// ConfigValidators; the precedence below mirrors the
+// windows_local_user twin for callers that bypass planning). The
+// chosen value is passed as a single -Identity argument to the
+// twin resource's winclient Read: a sAMAccountName resolves
+// case-insensitively, a DN (including escaped commas) resolves as
+// a distinguished name, and an object_guid has its braces stripped
+// (and is lowercased) before lookup. A missing user is an error
+// diagnostic naming the lookup key — a data source never removes
+// itself from state silently.
+func (d *windowsADUserDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsADUserDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := config.Timeouts.Read(ctx, adUserDSDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	keyName, identity := adUserDSLookupIdentity(config)
+	if identity == "" {
+		resp.Diagnostics.AddError(
+			"no lookup key configured",
+			"Exactly one of sam_account_name, distinguished_name or object_guid must be set to read a windows_ad_user data source.",
+		)
+		return
+	}
+
+	tflog.Debug(ctx, "windows_ad_user data source Read start", map[string]interface{}{
+		"lookup_key": keyName,
+		"identity":   identity,
+	})
+
+	st, err := d.client.Read(ctx, identity)
+	if err != nil && !winclient.IsADUserError(err, winclient.ADUserErrorNotFound) {
+		addADUserDiag(&resp.Diagnostics, "Read windows_ad_user data source failed", err)
+		return
+	}
+	if err != nil || st == nil {
+		// The twin client's Read surfaces a missing user either
+		// as a typed not_found error or as (nil, nil); both mean
+		// "no such user" here, never a silent removal.
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_ad_user %s %q", keyName, identity),
+			fmt.Sprintf("No Active Directory user found with %s %q.", keyName, identity),
+		)
+		return
+	}
+
+	state := adUserDSModelFromState(st)
+	state.Timeouts = config.Timeouts
+
+	tflog.Debug(ctx, "windows_ad_user data source Read end", map[string]interface{}{
+		"id": state.ID.ValueString(),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// adUserDSLookupIdentity selects the single configured lookup key
+// and returns its attribute name together with the -Identity value
+// to look up. Empty strings count as unset. Precedence is
+// sam_account_name, then distinguished_name, then object_guid —
+// ExactlyOneOf normally guarantees precisely one is set.
+func adUserDSLookupIdentity(config windowsADUserDataSourceModel) (keyName, identity string) {
+	if !config.SamAccountName.IsNull() && !config.SamAccountName.IsUnknown() {
+		if v := config.SamAccountName.ValueString(); v != "" {
+			return "sam_account_name", v
+		}
+	}
+	if !config.DistinguishedName.IsNull() && !config.DistinguishedName.IsUnknown() {
+		if v := config.DistinguishedName.ValueString(); v != "" {
+			return "distinguished_name", v
+		}
+	}
+	if !config.ObjectGUID.IsNull() && !config.ObjectGUID.IsUnknown() {
+		if v := config.ObjectGUID.ValueString(); v != "" {
+			return "object_guid", normalizeADUserDSObjectGUID(v)
+		}
+	}
+	return "", ""
+}
+
+// normalizeADUserDSObjectGUID strips optional surrounding braces
+// and lowercases an object_guid lookup key, matching the unbraced
+// lowercase form the winclient state ID uses. The winclient lookup
+// applies the same normalisation, so this is belt-and-braces for
+// the identity handed to (and reported by) the lookup.
+func normalizeADUserDSObjectGUID(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "{")
+	s = strings.TrimSuffix(s, "}")
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+// adUserDSModelFromState converts observed winclient state into
+// the data source model, applying the same normalisation as the
+// resource read (adUserModelFromState): plain strings keep ""
+// when AD holds no value, account_expiration_date maps "" to
+// null (never expires), logon_workstations maps nil to a null
+// list (unrestricted), and both id and object_guid carry the
+// object's unbraced lowercase GUID. Timeouts is left unset here;
+// the caller preserves the configured value.
+func adUserDSModelFromState(st *winclient.ADUserState) windowsADUserDataSourceModel {
+	m := windowsADUserDataSourceModel{
+		ID:                     types.StringValue(st.ID),
+		SamAccountName:         types.StringValue(st.SamAccountName),
+		DistinguishedName:      types.StringValue(st.DistinguishedName),
+		ObjectGUID:             types.StringValue(st.ID),
+		Name:                   types.StringValue(st.Name),
+		UserPrincipalName:      types.StringValue(st.UserPrincipalName),
+		Path:                   types.StringValue(st.Path),
+		GivenName:              types.StringValue(st.GivenName),
+		Surname:                types.StringValue(st.Surname),
+		Initials:               types.StringValue(st.Initials),
+		OtherName:              types.StringValue(st.OtherName),
+		DisplayName:            types.StringValue(st.DisplayName),
+		Description:            types.StringValue(st.Description),
+		Enabled:                types.BoolValue(st.Enabled),
+		ChangePasswordAtLogon:  types.BoolValue(st.ChangePasswordAtLogon),
+		CannotChangePassword:   types.BoolValue(st.CannotChangePassword),
+		PasswordNeverExpires:   types.BoolValue(st.PasswordNeverExpires),
+		PasswordNotRequired:    types.BoolValue(st.PasswordNotRequired),
+		SmartcardLogonRequired: types.BoolValue(st.SmartcardLogonRequired),
+		AccountNotDelegated:    types.BoolValue(st.AccountNotDelegated),
+		Title:                  types.StringValue(st.Title),
+		Department:             types.StringValue(st.Department),
+		Division:               types.StringValue(st.Division),
+		Company:                types.StringValue(st.Company),
+		Organization:           types.StringValue(st.Organization),
+		Office:                 types.StringValue(st.Office),
+		EmployeeID:             types.StringValue(st.EmployeeID),
+		EmployeeNumber:         types.StringValue(st.EmployeeNumber),
+		Manager:                types.StringValue(st.Manager),
+		EmailAddress:           types.StringValue(st.EmailAddress),
+		OfficePhone:            types.StringValue(st.OfficePhone),
+		MobilePhone:            types.StringValue(st.MobilePhone),
+		HomePhone:              types.StringValue(st.HomePhone),
+		Fax:                    types.StringValue(st.Fax),
+		HomePage:               types.StringValue(st.HomePage),
+		StreetAddress:          types.StringValue(st.StreetAddress),
+		POBox:                  types.StringValue(st.POBox),
+		City:                   types.StringValue(st.City),
+		State:                  types.StringValue(st.State),
+		PostalCode:             types.StringValue(st.PostalCode),
+		Country:                types.StringValue(st.Country),
+		HomeDirectory:          types.StringValue(st.HomeDirectory),
+		HomeDrive:              types.StringValue(st.HomeDrive),
+		ProfilePath:            types.StringValue(st.ProfilePath),
+		ScriptPath:             types.StringValue(st.ScriptPath),
+		SID:                    types.StringValue(st.SID),
+	}
+
+	if st.AccountExpirationDate != "" {
+		m.AccountExpirationDate = types.StringValue(st.AccountExpirationDate)
+	} else {
+		m.AccountExpirationDate = types.StringNull()
+	}
+
+	if st.LogonWorkstations == nil {
+		m.LogonWorkstations = types.ListNull(types.StringType)
+	} else {
+		elems := make([]attr.Value, 0, len(st.LogonWorkstations))
+		for _, v := range st.LogonWorkstations {
+			elems = append(elems, types.StringValue(v))
+		}
+		m.LogonWorkstations = types.ListValueMust(types.StringType, elems)
+	}
+
+	return m
 }
