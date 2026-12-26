@@ -12,8 +12,9 @@
 //     filter with Where-Object { $_.Name -eq $Name } (literal comparison,
 //     same rule as windows_net_ip_address); -Name parameters that accept
 //     wildcards additionally receive the wildcard-escaped spelling
-//     (psEscapeWildcard) — pool names cannot contain wildcard characters
-//     (ValidateIISAppPoolName), so this is defence in depth.
+//     (psEscapeWildcard) — pool names cannot contain * ? [ ] characters
+//     (ValidateIISAppPoolName), but a legal backtick must be doubled so it
+//     is not consumed as an escape character (#555).
 //   - The SpecificUser password is NEVER interpolated into script bodies. It
 //     is injected via stdin (runAppPoolEnvelopeWithInput) and read by the PS
 //     script via [Console]::In.ReadLine(). It never appears in error
@@ -22,7 +23,7 @@
 //
 // Reused helpers from the same package:
 //   - psQuote                  — safe single-quote escaping (psquote.go)
-//   - psEscapeWildcard         — backtick-escape of * ? [ ] (iis_common.go)
+//   - psEscapeWildcard         — backtick-escape of * ? [ ] and backtick itself (iis_common.go)
 //   - runEnvelope              — shared JSON envelope pipeline (envelope.go)
 //   - runIISPowerShell — package-level hook (one-shot 5.1), stubbed in tests
 //   - psResponse               — Emit-OK / Emit-Err envelope (service.go)
@@ -606,7 +607,9 @@ try {
 `,
 		psQuote(in.Name),
 		pwRead,
-		psQuote(psEscapeWildcard(in.Name)),
+		// Creation is a literal assignment, not a selection: the raw name
+		// (single backtick, #555). Wildcard-escaping is for -Name lookups only.
+		psQuote(in.Name),
 		buildIISAppPoolSetStatements(in.Settings, withPassword),
 		buildIISAppPoolStateStatement(in.Settings.State, psQuote(psEscapeWildcard(in.Name))),
 		buildIISAppPoolRestartStabilization(in.Settings),

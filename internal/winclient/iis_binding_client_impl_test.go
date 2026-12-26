@@ -131,6 +131,8 @@ func TestIISBindingScripts_ShipPreludeAndGate(t *testing.T) {
 		"function Classify-IIS",
 		"function Get-BindingData",
 		"function Escape-BindingWildcard",
+		// #555: the script-side class also escapes a literal backtick.
+		"function Escape-BindingWildcard([string]$s) { return ($s -replace '([*?\\[\\]`])', '`$1') }",
 		"$siteNames -contains $Name", // literal site check (no -Name wildcard lookup)
 		"Where-Object { $_.site -eq $Name",
 		"function Test-BindingIdentity", // parsed-tuple match (IPv6 unbracketed host form equals canonical)
@@ -157,6 +159,7 @@ func TestIISBindingScripts_ShipPreludeAndGate(t *testing.T) {
 		"Get-Website -Name",
 		"Get-WebBinding -Name $Name",
 		"Get-WebBinding -Name $Protocol",
+		"'([*?\\[\\]])'", // pre-#555 class without backtick
 	} {
 		if strings.Contains(gotScript, absent) {
 			t.Errorf("create script must not pass raw variables to -Name (wildcard expansion), found %q", absent)

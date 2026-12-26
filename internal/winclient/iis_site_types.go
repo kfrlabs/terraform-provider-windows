@@ -128,7 +128,8 @@ const iisSiteIDMax = 4294967295
 // ValidateIISAppPoolName (issue #284 open-question decision): 1-64
 // characters, none of the forbidden / \ [ ] : ; , ? * " < > | set (which
 // also keeps wildcard expansion impossible for the -Name parameters that
-// accept wildcards), no leading/trailing spaces, and no control characters
+// accept wildcards), but a legal backtick is doubled at -Name selections
+// (#555). No leading/trailing spaces, and no control characters
 // (which would truncate or corrupt the applicationHost.config XML entry).
 // The apostrophe is additionally forbidden even though IIS itself allows
 // it: the MWA configuration query re-emits the XPath site predicate

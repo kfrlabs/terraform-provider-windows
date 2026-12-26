@@ -414,6 +414,106 @@ func TestIISAppPoolDelete_RefusesInUse(t *testing.T) {
 	}
 }
 
+// #555: a backtick in a pool name is legal but is the PowerShell wildcard
+// escape character. Selection (-Name lookups, Start/Stop, cleanup) must
+// receive the doubled spelling so it cannot collapse "a`b" onto "ab";
+// creation (New-WebAppPool) is a literal assignment and must receive the
+// raw single-backtick name.
+func TestBuildIISAppPoolStateStatement_BacktickEscaped(t *testing.T) {
+	escaped := psQuote(psEscapeWildcard("a`b"))
+	if escaped != "'a``b'" {
+		t.Fatalf("escaped backtick name = %q, want %q", escaped, "'a``b'")
+	}
+	started := "Started"
+	if got := buildIISAppPoolStateStatement(&started, escaped); !strings.Contains(got, "Start-WebAppPool -Name 'a``b'") {
+		t.Errorf("started statement must use the escaped name, got:\n%s", got)
+	}
+	stopped := "Stopped"
+	if got := buildIISAppPoolStateStatement(&stopped, escaped); !strings.Contains(got, "Stop-WebAppPool -Name 'a``b'") {
+		t.Errorf("stopped statement must use the escaped name, got:\n%s", got)
+	}
+}
+
+func TestIISAppPoolCreate_BacktickNameRawCreation(t *testing.T) {
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisOK(t, testIISAppPoolState()), "", nil
+	})
+	defer restore()
+
+	c := iisNewClient(t)
+	if _, err := c.Create(context.Background(), IISAppPoolInput{Name: "a`b"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"$Name = 'a`b'",                  // literal pre-check variable
+		"New-WebAppPool -Name 'a`b'",     // creation is literal: single backtick
+		"Remove-WebAppPool -Name 'a``b'", // cleanup is selection: doubled backtick
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("create script missing %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "New-WebAppPool -Name 'a``b'") {
+		t.Error("creation must not receive the wildcard-escaped (doubled) name")
+	}
+}
+
+func TestIISAppPoolDelete_BacktickNameEscapedSelection(t *testing.T) {
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisOK(t, map[string]any{"deleted": true}), "", nil
+	})
+	defer restore()
+
+	c := iisNewClient(t)
+	if err := c.Delete(context.Background(), "a`b"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"$Name = 'a`b'",                  // literal pre-check
+		"Remove-WebAppPool -Name 'a``b'", // removal selects the exact pool
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("delete script missing %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "Remove-WebAppPool -Name 'a`b'") {
+		t.Error("delete must not pass the raw single-backtick name to Remove-WebAppPool")
+	}
+}
+
+func TestIISAppPoolUpdate_BacktickStateEscaped(t *testing.T) {
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisOK(t, testIISAppPoolState()), "", nil
+	})
+	defer restore()
+
+	c := iisNewClient(t)
+	started := "Started"
+	if _, err := c.Update(context.Background(), IISAppPoolInput{
+		Name: "a`b", Settings: IISAppPoolSettings{State: &started},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(gotScript, "Start-WebAppPool -Name 'a``b'") {
+		t.Errorf("update (Started) must start the exact backtick pool, got:\n%s", gotScript)
+	}
+	stopped := "Stopped"
+	if _, err := c.Update(context.Background(), IISAppPoolInput{
+		Name: "a`b", Settings: IISAppPoolSettings{State: &stopped},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(gotScript, "Stop-WebAppPool -Name 'a``b'") {
+		t.Errorf("update (Stopped) must stop the exact backtick pool, got:\n%s", gotScript)
+	}
+}
+
 func TestIISAppPoolRead_MissingIsNil(t *testing.T) {
 	restore := iisStubSequence([]frResponse{{stdout: iisOK(t, nil), stderr: "", err: nil}})
 	defer restore()
