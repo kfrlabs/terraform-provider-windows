@@ -29,15 +29,15 @@
 //     that accept wildcards receive the wildcard-escaped spelling via the
 //     script-side Escape-Wildcard helper — host-enumerated site names are
 //     escaped where they are used because they may predate validation.
-//     Site names cannot contain wildcard characters
-//     (ValidateIISSiteName), so for managed names this is defence in
-//     depth.
+//     Site names cannot contain * ? [ ] characters
+//     (ValidateIISSiteName), but a legal backtick must be doubled so it
+//     is not consumed as an escape character (#555).
 //   - Thumbprints are hex only (no wildcard or quote characters) after
 //     normalisation, so -eq comparisons cannot expand.
 //
 // Reused helpers from the same package:
 //   - psQuote                  — safe single-quote escaping (psquote.go)
-//   - psEscapeWildcard         — backtick-escape of * ? [ ] (iis_common.go)
+//   - psEscapeWildcard         — backtick-escape of * ? [ ] and backtick itself (iis_common.go)
 //   - psIISHeader              — shared prelude, Ensure-IIS, Classify-IIS
 //   - IISConfigChangedOnDisk   — concurrent-writer flake detector
 //   - iisRetryBackoff          — short retry backoff, stubbed in tests
@@ -82,7 +82,7 @@ var iisBindingManagementPath = func(ctx context.Context, c *Client) (*Management
 // a Go interpreted string (not a raw string) because the PowerShell
 // replacement text contains a backtick, which cannot appear in a Go raw
 // string literal.
-const iisBindingWildcardEscape = "function Escape-BindingWildcard([string]$s) { return ($s -replace '([*?\\[\\]])', '`$1') }\n"
+const iisBindingWildcardEscape = "function Escape-BindingWildcard([string]$s) { return ($s -replace '([*?\\[\\]`])', '`$1') }\n"
 
 // iisBindingReadFragment defines Get-BindingParts (bracket-aware
 // IP:port:host split), Test-BindingIdentity (parsed-tuple comparison of

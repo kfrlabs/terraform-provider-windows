@@ -179,11 +179,19 @@ func TestValidateIISAppPoolName(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestPSEscapeWildcard(t *testing.T) {
-	if got := psEscapeWildcard("api"); got != "api" {
-		t.Errorf("plain name must pass through, got %q", got)
-	}
-	if got := psEscapeWildcard("a*[b]?c"); got != "a`*`[b`]`?c" {
-		t.Errorf("wildcards must be backtick-escaped, got %q", got)
+	for _, tc := range []struct{ in, want string }{
+		{"api", "api"},             // plain name passes through
+		{"a*[b]?c", "a`*`[b`]`?c"}, // wildcards backtick-escaped
+		{"a`b", "a``b"},            // #555: legal backtick doubled, else it escapes the next char
+		{"`", "``"},                // single backtick doubled
+		{"``", "````"},             // each backtick doubled
+		{"`*", "```*"},             // literal backtick + star: doubled backtick + escaped star
+		{"`[x]`", "```[x`]``"},     // backtick combined with bracket wildcards
+		{"a`[b]", "a```[b`]"},      // backtick immediately before a bracket
+	} {
+		if got := psEscapeWildcard(tc.in); got != tc.want {
+			t.Errorf("psEscapeWildcard(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 

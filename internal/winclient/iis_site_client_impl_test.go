@@ -340,6 +340,30 @@ func TestBuildIISSiteStateStatement(t *testing.T) {
 	if strings.Contains(got, "Start-Website") {
 		t.Errorf("stopped statement must not start, got:\n%s", got)
 	}
+	// #555: a legal backtick in the site name is doubled before it reaches
+	// any -Name selection (binding count, Start, Stop).
+	escaped := psQuote(psEscapeWildcard("a`b"))
+	if escaped != "'a``b'" {
+		t.Fatalf("escaped backtick name = %q, want %q", escaped, "'a``b'")
+	}
+	got = buildIISSiteStateStatement(&started, escaped)
+	for _, want := range []string{
+		"Get-WebBinding -Name 'a``b'",
+		"Start-Website -Name 'a``b'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("started backtick statement missing %q, got:\n%s", want, got)
+		}
+	}
+	got = buildIISSiteStateStatement(&stopped, escaped)
+	for _, want := range []string{
+		"Get-WebBinding -Name 'a``b'",
+		"Stop-Website -Name 'a``b'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stopped backtick statement missing %q, got:\n%s", want, got)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -416,8 +440,16 @@ func TestIISSiteScripts_ShipPreludeAndGate(t *testing.T) {
 	if strings.Contains(gotScript, "Get-Website -Name") {
 		t.Error("lookups must never use Get-Website -Name (wildcard expansion)")
 	}
-	if !strings.Contains(gotScript, "Get-WebBinding -Name $Name") {
-		t.Error("site reads must enumerate bindings via live Get-WebBinding ($site.Bindings is stale after unbind)")
+	// #555: the live enumeration keeps its intent but selects via the
+	// wildcard-escaped $escName (backtick doubled), never raw $Name.
+	if !strings.Contains(gotScript, "Get-WebBinding -Name $escName") {
+		t.Error("site reads must enumerate bindings via live Get-WebBinding -Name $escName ($site.Bindings is stale after unbind)")
+	}
+	if strings.Contains(gotScript, "Get-WebBinding -Name $Name") {
+		t.Error("site reads must not pass raw $Name to Get-WebBinding -Name (wildcard/backtick expansion, #555)")
+	}
+	if !strings.Contains(gotScript, "$escName = ($Name -replace ('([*?\\[\\]' + [char]96 + '])'), (([string][char]96) + '$1'))") {
+		t.Error("Get-SiteData must compute $escName with the full wildcard -replace line (backtick in both pattern and replacement, #555)")
 	}
 	if strings.Contains(gotScript, "@($site.Bindings)") || strings.Contains(gotScript, "@($stateCheck.Bindings)") {
 		t.Error("site reads must not enumerate the cached $site.Bindings property")
@@ -567,6 +599,33 @@ func TestIISSiteDelete_ScriptContent(t *testing.T) {
 	}
 	if strings.Contains(gotScript, "Get-Website -Name") {
 		t.Error("lookups must never use Get-Website -Name (wildcard expansion)")
+	}
+}
+
+// #555: deleting a site whose name contains a backtick must remove
+// exactly that site: literal $Name pre-check, doubled-backtick selection.
+func TestIISSiteDelete_BacktickNameEscapedSelection(t *testing.T) {
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisSiteOK(t, map[string]any{"deleted": true}), "", nil
+	})
+	defer restore()
+
+	c := iisSiteNewClient(t)
+	if err := c.Delete(context.Background(), "a`b"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"$Name = 'a`b'",
+		"Remove-Website -Name 'a``b'",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("delete script missing %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "Remove-Website -Name 'a`b'") {
+		t.Error("delete must not pass the raw single-backtick name to Remove-Website")
 	}
 }
 

@@ -12,7 +12,8 @@
 //     Where-Object { $_.Name -eq <psQuote> } (same rule as
 //     windows_net_ip_address). App-pool names additionally cannot contain
 //     wildcard characters (* ? [ ]) per ValidateIISAppPoolName, so a -Name
-//     use after a literal lookup cannot expand.
+//     use after a literal lookup cannot expand — but a legal backtick is
+//     doubled at -Name selections (#555).
 //   - Secrets (SpecificUser passwords) travel on stdin via
 //     RunPowerShellWithInput and never appear in script text, error messages
 //     or diagnostic context.
@@ -159,7 +160,8 @@ func isControlRune(r rune) bool {
 
 // ValidateIISAppPoolName rejects names IIS cannot carry: anything outside
 // 1-64 characters, the forbidden / \ [ ] : ; , ? * " < > | { } set (which also
-// keeps wildcard expansion impossible; '{' '}' are rejected because the
+// keeps wildcard expansion impossible, but a legal backtick is doubled at
+// -Name selections (#555); '{' '}' are rejected because the
 // WebAdministration IIS: provider path and Remove-WebAppPool throw
 // FormatException on them, F01), leading/trailing spaces, and control
 // characters (NUL/CR/LF would truncate or corrupt the applicationHost.config
@@ -182,10 +184,12 @@ func ValidateIISAppPoolName(name string) error {
 
 // psEscapeWildcard prefixes PowerShell wildcard characters with the
 // backtick escape so a user value can be passed to a -Name parameter that
-// accepts wildcards without expansion. App-pool names cannot contain these
-// characters (ValidateIISAppPoolName), so for valid names this is a no-op;
-// it keeps invalid or future names from expanding.
+// accepts wildcards without expansion. App-pool names cannot contain
+// * ? [ ] (ValidateIISAppPoolName), but a legal backtick must itself be
+// doubled: unescaped, the wildcard matcher would consume it as the escape
+// for the following character (e.g. the pool "a`b" would match "ab", #555).
 var psWildcardEscaper = strings.NewReplacer(
+	"`", "``",
 	"[", "`[",
 	"]", "`]",
 	"*", "`*",

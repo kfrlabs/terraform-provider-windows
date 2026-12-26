@@ -52,6 +52,14 @@ All notable changes to this project will be documented in this file.
   `UseStateForUnknown`: `status` is populated with the observed state
   after the first Read. `current_status` is retained (back-compat
   duplicate of the same observed value).
+- `windows_iis_app_pool`, `windows_iis_site` and `windows_iis_binding`
+  (#555): a name containing a backtick (a legal IIS name character, and
+  the PowerShell wildcard escape character) is now wildcard-escaped
+  consistently on every `-Name` selection — delete, start/stop, cleanup
+  and the site/binding read paths — so e.g. deleting pool ``a`b`` can no
+  longer collapse onto a coexisting pool named `ab`. App-pool creation
+  still receives the literal configured name. No schema change; names
+  without a backtick are unaffected.
 
 ## [0.7.0] - 2026-12-24
 

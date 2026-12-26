@@ -168,6 +168,14 @@ func psParseDiskDescribeLit(seed string) []string {
 	return []string{psQuote(DiskSelectorByUniqueID(seed).Describe())}
 }
 
+// psParseWildcardEscapedLit is the psQuote(psEscapeWildcard(seed))
+// spelling the IIS representative builders pass to -Name parameters
+// (#555: a backtick in the seed is doubled there, so the escaped
+// literal differs from the raw psQuote spelling the check strips).
+func psParseWildcardEscapedLit(seed string) []string {
+	return []string{psQuote(psEscapeWildcard(seed))}
+}
+
 // psParseRegKeyPSPathLit is the @@PSPATH@@ composite literal: the
 // provider-qualified hive path plus the seed subkey, exactly as
 // DeleteKey composes it.
@@ -1140,7 +1148,7 @@ try {
 		{Name: "representative/lp_download", Unseeded: true, Render: func(string) (string, error) {
 			return lpHeader + "\n" + lpCreateScript(), nil
 		}},
-		{Name: "representative/iis_app_pool_set", Render: func(s string) (string, error) {
+		{Name: "representative/iis_app_pool_set", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			started := "Started"
 			settings := IISAppPoolSettings{
 				ManagedRuntimeVersion: psParseStrPtr(s),
@@ -1153,7 +1161,7 @@ try {
 				buildIISAppPoolStateStatement(&started, psQuote(psEscapeWildcard(s))) + "\n"
 			return psIISHeader + "\n" + script, nil
 		}},
-		{Name: "representative/iis_site_set", Render: func(s string) (string, error) {
+		{Name: "representative/iis_site_set", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			started := "Started"
 			settings := IISSiteSettings{
 				PhysicalPath:    psParseStrPtr(s),
@@ -1167,7 +1175,7 @@ try {
 				buildIISSiteStateStatement(&started, psQuote(psEscapeWildcard(s))) + "\n"
 			return psIISHeader + "\n" + script, nil
 		}},
-		{Name: "representative/iis_binding_create", Render: func(s string) (string, error) {
+		{Name: "representative/iis_binding_create", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com"}
 			script := bindingScriptVars(in, false) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +

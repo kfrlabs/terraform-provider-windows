@@ -19,8 +19,9 @@
 //     Lookups filter with Where-Object { $_.Name -eq $Name } (literal
 //     comparison, same rule as windows_net_ip_address); -Name parameters
 //     that accept wildcards additionally receive the wildcard-escaped
-//     spelling (psEscapeWildcard) — site names cannot contain wildcard
-//     characters (ValidateIISSiteName), so this is defence in depth. The
+//     spelling (psEscapeWildcard) — site names cannot contain * ? [ ]
+//     characters (ValidateIISSiteName), but a legal backtick must be
+//     doubled so it is not consumed as an escape character (#555). The
 //     XPath [@name="..."] filters use double-quoted literals; both " and
 //     ' are forbidden by ValidateIISSiteName (" would terminate the
 //     literal, and ' breaks the query even doubled: the MWA provider
@@ -32,7 +33,7 @@
 //
 // Reused helpers from the same package:
 //   - psQuote                  — safe single-quote escaping (psquote.go)
-//   - psEscapeWildcard         — backtick-escape of * ? [ ] (iis_common.go)
+//   - psEscapeWildcard         — backtick-escape of * ? [ ] and backtick itself (iis_common.go)
 //   - psIISHeader              — shared prelude, Ensure-IIS, Classify-IIS
 //   - IISConfigChangedOnDisk   — concurrent-writer flake detector
 //   - iisRetryBackoff          — short retry backoff, stubbed in tests
@@ -74,8 +75,9 @@ func NewIISSiteClient(c *Client) *IISSiteClient { return &IISSiteClient{c: c} }
 // provider view is partial. limits.connectionTimeout is converted to
 // whole seconds server-side to avoid locale formatting. Bindings are
 // projected from live server config (Get-WebBinding: protocol plus
-// binding_information) — a literal enumeration, never a wildcard -Name
-// lookup — and stay empty for the zero-binding sites this resource
+// binding_information) — a literal enumeration, never a raw/unescaped
+// -Name lookup (a legal backtick is doubled at the -Name selection,
+// #555) — and stay empty for the zero-binding sites this resource
 // creates. ($site.Bindings must not be used: the IIS: drive caches the
 // Site object and replays removed bindings.)
 const iisSiteReadFragment = `
@@ -96,7 +98,13 @@ function Get-SiteData([string]$Name) {
   # still lists bindings removed earlier in the same session (aggressive CLI
   # campaign, 2026-11-17 — a removed *:80: boot binding reappeared here and
   # broke site creation downstream).
-  $wb = Get-WebBinding -Name $Name -ErrorAction Stop
+  # Get-WebBinding -Name accepts wildcards, so pass the escaped spelling:
+  # [char]96 is the backtick (it cannot appear literally in this Go raw
+  # string), joining * ? [ ] in the class so a legal backtick in the site
+  # name is doubled instead of escaping the next character (#555). $Name
+  # itself stays raw for the XPath/provider-path uses above.
+  $escName = ($Name -replace ('([*?\[\]' + [char]96 + '])'), (([string][char]96) + '$1'))
+  $wb = Get-WebBinding -Name $escName -ErrorAction Stop
   if ($null -ne $wb) {
     foreach ($b in @($wb)) {
       if ($null -eq $b) { continue }
