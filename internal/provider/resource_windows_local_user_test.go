@@ -1241,6 +1241,181 @@ func TestLocalUserModifyPlan_LegacyPasswordChangeMarksPasswordLastSetUnknown(t *
 	}
 }
 
+// TestLocalUserModifyPlan_AccountExpiresNormalization (#566): a planned
+// account_expires is canonicalized to the host read-back form (UTC, seconds
+// precision, "Z") so offset / fractional-seconds configs converge instead
+// of producing a perpetual diff. Unparseable values are left untouched for
+// the validator; F02 (config omitted + never_expires=true) still wins and
+// nulls the plan instead of normalizing it.
+func TestLocalUserModifyPlan_AccountExpiresNormalization(t *testing.T) {
+	strVal := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	nullStr := tftypes.NewValue(tftypes.String, nil)
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	tests := []struct {
+		name          string
+		create        bool
+		planExpires   tftypes.Value
+		configExpires tftypes.Value
+		planNever     bool
+		configNever   bool
+		want          string
+		wantNull      bool
+		wantUnknown   bool
+		wantUnchanged bool // resp.Plan.Raw still equals the input plan (Set never called)
+	}{
+		{
+			name:          "positive offset converts to UTC",
+			planExpires:   strVal("2027-12-31T23:59:59+01:00"),
+			configExpires: strVal("2027-12-31T23:59:59+01:00"),
+			want:          "2027-12-31T22:59:59Z",
+		},
+		{
+			name:          "negative offset converts to UTC",
+			planExpires:   strVal("2027-12-31T23:59:59-05:00"),
+			configExpires: strVal("2027-12-31T23:59:59-05:00"),
+			want:          "2028-01-01T04:59:59Z",
+		},
+		{
+			name:          "fractional seconds truncated",
+			planExpires:   strVal("2027-12-31T23:59:59.500Z"),
+			configExpires: strVal("2027-12-31T23:59:59.500Z"),
+			want:          "2027-12-31T23:59:59Z",
+		},
+		{
+			name:          "offset plus fractional seconds",
+			planExpires:   strVal("2027-12-31T23:59:59.500+01:00"),
+			configExpires: strVal("2027-12-31T23:59:59.500+01:00"),
+			want:          "2027-12-31T22:59:59Z",
+		},
+		{
+			name:          "plain Z seconds form unchanged",
+			planExpires:   strVal("2027-12-31T23:59:59Z"),
+			configExpires: strVal("2027-12-31T23:59:59Z"),
+			want:          "2027-12-31T23:59:59Z",
+			wantUnchanged: true,
+		},
+		{
+			name:          "create path normalizes without prior state",
+			create:        true,
+			planExpires:   strVal("2027-12-31T23:59:59+01:00"),
+			configExpires: strVal("2027-12-31T23:59:59+01:00"),
+			want:          "2027-12-31T22:59:59Z",
+		},
+		{
+			name:          "null plan untouched",
+			planExpires:   nullStr,
+			configExpires: nullStr,
+			planNever:     true,
+			configNever:   true,
+			wantNull:      true,
+			wantUnchanged: true,
+		},
+		{
+			name:          "unknown plan untouched",
+			planExpires:   unkStr,
+			configExpires: unkStr,
+			wantUnknown:   true,
+			wantUnchanged: true,
+		},
+		{
+			name:          "unparseable value left for validator",
+			planExpires:   strVal("not-a-date"),
+			configExpires: strVal("not-a-date"),
+			want:          "not-a-date",
+			wantUnchanged: true,
+		},
+		{
+			name:          "F02 wins over normalization",
+			planExpires:   strVal("2027-12-31T23:59:59.500+01:00"),
+			configExpires: nullStr,
+			planNever:     true,
+			configNever:   true,
+			wantNull:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &windowsLocalUserResource{}
+			s := windowsLocalUserSchemaDefinition(context.Background())
+
+			rawPlan := luObj(map[string]tftypes.Value{
+				"sid":                   strVal("S-1-5-21-111-222-333-1001"),
+				"id":                    strVal("S-1-5-21-111-222-333-1001"),
+				"account_expires":       tc.planExpires,
+				"account_never_expires": tftypes.NewValue(tftypes.Bool, tc.planNever),
+				"password_last_set":     strVal("2026-10-04T12:50:36Z"),
+			})
+			rawConfig := luObj(map[string]tftypes.Value{
+				"account_expires":       tc.configExpires,
+				"account_never_expires": tftypes.NewValue(tftypes.Bool, tc.configNever),
+			})
+
+			state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(localUserObjectType(), nil)}
+			if !tc.create {
+				state.Raw = luObj(map[string]tftypes.Value{
+					"sid":                   strVal("S-1-5-21-111-222-333-1001"),
+					"id":                    strVal("S-1-5-21-111-222-333-1001"),
+					"account_expires":       strVal("2027-12-31T22:59:59Z"),
+					"account_never_expires": tftypes.NewValue(tftypes.Bool, false),
+					"password_last_set":     strVal("2026-10-04T12:50:36Z"),
+				})
+			}
+
+			req := resource.ModifyPlanRequest{
+				Config: tfsdk.Config{Schema: s, Raw: rawConfig},
+				State:  state,
+				Plan:   tfsdk.Plan{Schema: s, Raw: rawPlan},
+			}
+			resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: rawPlan}}
+
+			r.ModifyPlan(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("ModifyPlan unexpected errors: %v", luDiagDetails(resp.Diagnostics))
+			}
+
+			var plan windowsLocalUserModel
+			if diags := resp.Plan.Get(context.Background(), &plan); diags.HasError() {
+				t.Fatalf("resp.Plan.Get unexpected errors: %v", luDiagDetails(diags))
+			}
+
+			switch {
+			case tc.wantNull:
+				if !plan.AccountExpires.IsNull() {
+					t.Errorf("account_expires must be null, got %q", plan.AccountExpires.ValueString())
+				}
+			case tc.wantUnknown:
+				if !plan.AccountExpires.IsUnknown() {
+					t.Errorf("account_expires must stay unknown, got %q", plan.AccountExpires.ValueString())
+				}
+			default:
+				if got := plan.AccountExpires.ValueString(); got != tc.want {
+					t.Errorf("account_expires = %q, want %q", got, tc.want)
+				}
+				if plan.AccountExpires.IsNull() || plan.AccountExpires.IsUnknown() {
+					t.Errorf("account_expires must be the known value %q, got null=%v unknown=%v",
+						tc.want, plan.AccountExpires.IsNull(), plan.AccountExpires.IsUnknown())
+				}
+			}
+
+			// Rotation marking is part of the state-dependent branches: on
+			// create (and without a rotation on update) the known
+			// password_last_set must survive untouched.
+			if plan.PasswordLastSet.IsUnknown() {
+				t.Error("password_last_set must not be marked unknown (no rotation)")
+			}
+
+			if tc.wantUnchanged && !resp.Plan.Raw.Equal(rawPlan) {
+				t.Error("plan must be untouched (ModifyPlan must not call Plan.Set)")
+			}
+			if !tc.wantUnchanged && resp.Plan.Raw.Equal(rawPlan) {
+				t.Error("plan must have been rewritten by ModifyPlan (Plan.Set)")
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Delete handler — EC-2 builtin guard
 // ---------------------------------------------------------------------------

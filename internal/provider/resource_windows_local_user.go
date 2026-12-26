@@ -462,7 +462,9 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 				MarkdownDescription: "RFC3339 timestamp at which the account expires " +
 					"(e.g. `\"2027-12-31T23:59:59Z\"`). When set, `account_never_expires` must " +
 					"be `false`. Must be in the future at Create time (EC-13). " +
-					"At Update time, past values are forwarded to Windows without blocking.",
+					"At Update time, past values are forwarded to Windows without blocking. " +
+					"Planned values are normalized to UTC at seconds precision: offsets and " +
+					"fractional seconds are accepted and canonicalized (fractional seconds truncated).",
 				Validators: []validator.String{
 					rfc3339Validator{},
 					accountExpiresConflictValidator{},
@@ -555,63 +557,95 @@ func (r *windowsLocalUserResource) Configure(
 // the prior-state date while Update applies -AccountNeverExpires, Windows
 // clears the expiry, and Read returns null — Terraform aborts with
 // "Provider produced inconsistent result after apply".
+//
+// It further normalizes a planned account_expires to the canonical form
+// Windows read-back returns (Format-PSDate: UTC, seconds precision, "Z"),
+// truncating fractional seconds the same way the .NET format drops them.
+// Without this, an offset or fractional-seconds form planned verbatim never
+// equals the read-back state and every follow-up plan is non-empty.
+// Normalization runs on create and update (after F02, which wins when it
+// nulls the value); values that do not parse as RFC3339 are left untouched
+// for the validator to reject.
 func (r *windowsLocalUserResource) ModifyPlan(
 	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 ) {
-	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
-		return // destroy, or create where everything is already unknown
+	if req.Plan.Raw.IsNull() {
+		return // destroy
 	}
 
-	var plan, prior windowsLocalUserModel
+	var plan windowsLocalUserModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+
+	// State-dependent branches (F02, rotation) only run on update: on
+	// create there is no prior state, exactly as before normalization was
+	// added here.
+	var prior windowsLocalUserModel
+	hasPrior := !req.State.Raw.IsNull()
+	if hasPrior {
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
 	planModified := false
 
-	// F02: config omitted account_expires (null) with an effective
-	// account_never_expires=true means Windows will hold no expiry after
-	// apply (Update sends -AccountNeverExpires and Read maps empty expiry to
-	// null). Force the plan to null instead of the UseStateForUnknown
-	// carry-over of the prior-state date.
-	//
-	// The effective flag prefers the configured value when known (explicit
-	// true/false) and falls back to the plan value (covers Default: true
-	// when the attribute is omitted from config). Unknown values never
-	// trigger — the final value is not decidable at plan time.
-	// Mirror case (never_expires=false, expires omitted) is intentionally
-	// left to UseStateForUnknown: carrying the prior date forward matches
-	// what Windows keeps.
-	if !req.Config.Raw.IsNull() {
-		var config windowsLocalUserModel
-		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
-		if resp.Diagnostics.HasError() {
-			return
+	if hasPrior {
+		// F02: config omitted account_expires (null) with an effective
+		// account_never_expires=true means Windows will hold no expiry after
+		// apply (Update sends -AccountNeverExpires and Read maps empty expiry to
+		// null). Force the plan to null instead of the UseStateForUnknown
+		// carry-over of the prior-state date.
+		//
+		// The effective flag prefers the configured value when known (explicit
+		// true/false) and falls back to the plan value (covers Default: true
+		// when the attribute is omitted from config). Unknown values never
+		// trigger — the final value is not decidable at plan time.
+		// Mirror case (never_expires=false, expires omitted) is intentionally
+		// left to UseStateForUnknown: carrying the prior date forward matches
+		// what Windows keeps.
+		if !req.Config.Raw.IsNull() {
+			var config windowsLocalUserModel
+			resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+			if resp.Diagnostics.HasError() {
+				return
+			}
+			if config.AccountExpires.IsNull() && !plan.AccountExpires.IsNull() {
+				effectiveNeverExpires := false
+				switch {
+				case !config.AccountNeverExpires.IsNull() && !config.AccountNeverExpires.IsUnknown():
+					effectiveNeverExpires = config.AccountNeverExpires.ValueBool()
+				case !plan.AccountNeverExpires.IsNull() && !plan.AccountNeverExpires.IsUnknown():
+					effectiveNeverExpires = plan.AccountNeverExpires.ValueBool()
+				}
+				if effectiveNeverExpires {
+					plan.AccountExpires = types.StringNull()
+					planModified = true
+				}
+			}
 		}
-		if config.AccountExpires.IsNull() && !plan.AccountExpires.IsNull() {
-			effectiveNeverExpires := false
-			switch {
-			case !config.AccountNeverExpires.IsNull() && !config.AccountNeverExpires.IsUnknown():
-				effectiveNeverExpires = config.AccountNeverExpires.ValueBool()
-			case !plan.AccountNeverExpires.IsNull() && !plan.AccountNeverExpires.IsUnknown():
-				effectiveNeverExpires = plan.AccountNeverExpires.ValueBool()
-			}
-			if effectiveNeverExpires {
-				plan.AccountExpires = types.StringNull()
-				planModified = true
-			}
+
+		// Same rotation signals as Update step 3 (EC-6): version bump covers
+		// both the legacy `password` and WriteOnly `password_wo` paths, while
+		// the value comparisons cover the legacy path (post-import recovery).
+		if localUserPasswordVersionChanged(plan, prior) ||
+			(!plan.Password.IsNull() && !plan.Password.Equal(prior.Password)) {
+			plan.PasswordLastSet = types.StringUnknown()
+			planModified = true
 		}
 	}
 
-	// Same rotation signals as Update step 3 (EC-6): version bump covers
-	// both the legacy `password` and WriteOnly `password_wo` paths, while
-	// the value comparisons cover the legacy path (post-import recovery).
-	if localUserPasswordVersionChanged(plan, prior) ||
-		(!plan.Password.IsNull() && !plan.Password.Equal(prior.Password)) {
-		plan.PasswordLastSet = types.StringUnknown()
-		planModified = true
+	// Normalize account_expires to the host read-back canonical form (UTC,
+	// seconds precision). Runs after F02 so a value F02 nulled stays null;
+	// unparseable values are left for the validator.
+	if !plan.AccountExpires.IsNull() && !plan.AccountExpires.IsUnknown() {
+		if t, err := time.Parse(time.RFC3339, plan.AccountExpires.ValueString()); err == nil {
+			canonical := t.UTC().Truncate(time.Second).Format("2006-01-02T15:04:05Z")
+			if canonical != plan.AccountExpires.ValueString() {
+				plan.AccountExpires = types.StringValue(canonical)
+				planModified = true
+			}
+		}
 	}
 
 	if !planModified {
