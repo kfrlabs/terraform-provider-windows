@@ -88,6 +88,32 @@ All notable changes to this project will be documented in this file.
   Breaking-ish: previously-green applies may now fail when
   the post-condition is unmet; re-running `terraform apply` converges
   once the cause is fixed. No schema change.
+- `windows_ssh_server` (#558): the managed inbound firewall rule is now
+  addressed by a deterministic unique rule name
+  (`Terraform.windows_ssh_server.sshd`, stamped alongside the unchanged
+  display name) instead of the shared display name, so only the
+  Terraform-managed rule is modified or removed when same-named
+  duplicates exist. Removal failures now surface as errors (absence is
+  re-verified by name) instead of being swallowed, and
+  `firewall_enabled` is judged on that unique rule only (enabled,
+  Allow, Inbound, TCP, effective port) — a disabled or mis-scoped
+  same-named rule no longer reads as present. Existing deployments
+  migrate on the next apply (one-time reconverging apply): with
+  `firewall_enabled = true` the unique rule is created first, then
+  shape-matching legacy duplicates (Inbound/TCP/Allow on the effective
+  port, any enabled state) are removed individually by their own name;
+  with `firewall_enabled = false` the apply removes the unique rule
+  *and* any such legacy shape-matching rules, so no legacy opening
+  survives while state already reads `firewall_enabled = false`.
+  Destroy likewise removes the unique rule plus any legacy
+  shape-matching duplicates. Foreign same-display-name rules with a
+  non-matching shape are untouched, and a failed legacy removal on the
+  `true` path leaves the unique rule in place so a retry converges.
+  Note `firewall_enabled` may read `false` until the first apply after
+  upgrading, even though a legacy rule still opens the port; legacy
+  shape matching is evaluated at the live effective port (port 22 on
+  destroy when no config is present), so a legacy rule left over from
+  a previous port is not shape-matched. No schema change.
 
 ## [0.7.0] - 2026-12-24
 
