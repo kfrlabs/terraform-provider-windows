@@ -65,7 +65,9 @@ func (d *windowsLocalGroupDataSource) Schema(ctx context.Context, _ datasource.S
 		MarkdownDescription: "Reads the observed state of a Windows local group without managing its lifecycle.\n\n" +
 			"Exactly one of `name` or `sid` must be provided as the lookup key. " +
 			"The other attribute is populated from the resolved group state.\n\n" +
-			"Returns an error when no matching group is found on the target host.",
+			"Returns an error when no matching group is found on the target host.\n\n" +
+			"Not supported on domain controllers: operations fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or workstation instead.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

@@ -364,3 +364,31 @@ func TestLocalGroupDSRead_GenericError(t *testing.T) {
 		t.Fatal("expected error from generic failure")
 	}
 }
+
+// TestLocalGroupDSRead_UnsupportedOnDC pins #546 for the singular data
+// source: the DC refusal (here via ImportByName) surfaces as an error
+// diagnostic, not as the not-found diagnostic.
+func TestLocalGroupDSRead_UnsupportedOnDC(t *testing.T) {
+	d := &windowsLocalGroupDataSource{
+		grp: &fakeLocalGroupClientDS{
+			importByNameErr: winclient.NewLocalGroupError(winclient.LocalGroupErrorUnsupportedOnDC,
+				"windows_local_group is not supported on a domain controller", nil,
+				map[string]string{"domain_role": "4", "step": "dc_guard"}),
+		},
+	}
+	cfg := localGroupDSConfigByName("SomeGroup")
+	req := datasource.ReadRequest{Config: cfg}
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("#546: expected error from DC refusal")
+	}
+	summary := resp.Diagnostics[0].Summary()
+	detail := resp.Diagnostics[0].Detail()
+	if strings.Contains(summary, "Data source not found") || strings.Contains(detail, "Data source not found") {
+		t.Errorf("#546: DC refusal must not surface as not-found, got summary=%q detail=%q", summary, detail)
+	}
+	if !strings.Contains(detail, "Kind: unsupported_on_domain_controller") {
+		t.Errorf("#546: expected unsupported_on_domain_controller kind in detail, got summary=%q detail=%q", summary, detail)
+	}
+}

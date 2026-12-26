@@ -9,6 +9,7 @@ description: |-
   ~> Built-in accounts: Attempting terraform destroy on a built-in account (RID 500/501/503/504) results in a hard error. Use terraform state rm instead.
   Partial failures: if creation fails after the account was already registered in SAM, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after Windows applied part of the change (rename, attributes, password or enabled state), the provider saves the observed partial state before reporting the error, restoring the credential markers (password, password_wo_version) from prior state so a failed rotation still diffs on retry. Fix the cause and run terraform apply again to reconcile.
   A nil state on error does not guarantee nothing was created: a failure that returns no state leaves an orphaned account that must be removed with Remove-LocalUser or re-adopted with terraform import.
+  ~> Domain controllers: Not supported on domain controllers: operations fail with unsupported_on_domain_controller when DomainRole >= 4; run against a member server or workstation instead.
 ---
 
 # windows_local_user (Resource)
@@ -24,6 +25,8 @@ The Terraform resource ID is set to the user **SID** (e.g. `S-1-5-21-…-1001`),
 **Partial failures:** if creation fails after the account was already registered in SAM, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after Windows applied part of the change (rename, attributes, password or enabled state), the provider saves the observed partial state before reporting the error, restoring the credential markers (`password`, `password_wo_version`) from prior state so a failed rotation still diffs on retry. Fix the cause and run `terraform apply` again to reconcile.
 
 A nil state on error does not guarantee nothing was created: a failure that returns no state leaves an orphaned account that must be removed with `Remove-LocalUser` or re-adopted with `terraform import`.
+
+~> **Domain controllers:** Not supported on domain controllers: operations fail with `unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or workstation instead.
 
 ## Example Usage
 

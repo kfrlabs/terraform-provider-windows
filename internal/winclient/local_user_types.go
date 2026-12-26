@@ -62,10 +62,10 @@ const (
 	// is made.
 	LocalUserErrorInvalidParameter = "invalid_parameter"
 
-	// LocalUserErrorUnsupportedOnDC is returned when List runs on a domain
-	// controller (Win32_ComputerSystem DomainRole >= 4), where the
-	// LocalAccounts cmdlets address the domain database instead of local
-	// user accounts.
+	// LocalUserErrorUnsupportedOnDC is returned when any operation runs on
+	// a domain controller (Win32_ComputerSystem DomainRole >= 4), where
+	// the LocalAccounts cmdlets address the domain database instead of
+	// local user accounts.
 	LocalUserErrorUnsupportedOnDC = "unsupported_on_domain_controller"
 
 	// LocalUserErrorUnknown is the catch-all for unrecognised PowerShell
@@ -128,7 +128,7 @@ var ErrLocalUserInvalidName = &LocalUserError{Resource: "windows_local_user", Ki
 // ErrLocalUserInvalidParameter is a sentinel for List filter validation.
 var ErrLocalUserInvalidParameter = &LocalUserError{Resource: "windows_local_user", Kind: LocalUserErrorInvalidParameter}
 
-// ErrLocalUserUnsupportedOnDC is a sentinel for List on a domain controller.
+// ErrLocalUserUnsupportedOnDC is a sentinel for any operation on a domain controller.
 var ErrLocalUserUnsupportedOnDC = &LocalUserError{Resource: "windows_local_user", Kind: LocalUserErrorUnsupportedOnDC}
 
 // ErrLocalUserUnknown is a sentinel for unexpected errors.

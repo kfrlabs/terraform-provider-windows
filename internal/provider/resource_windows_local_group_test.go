@@ -1239,3 +1239,35 @@ func TestLocalGroupImportState_SetsTypedNullTimeouts(t *testing.T) {
 		t.Errorf("imported timeouts should be null, got %v", m.Timeouts)
 	}
 }
+
+// TestLocalGroupRead_UnsupportedOnDC_StatePreserved pins #546: a DC refusal
+// on refresh is an error diagnostic, not drift — prior state must be kept
+// (contrast EC-3 removal above), so pre-fix state survives until the
+// operator runs `terraform state rm` and removes the config.
+func TestLocalGroupRead_UnsupportedOnDC_StatePreserved(t *testing.T) {
+	fake := &fakeLocalGroupClient{
+		readErr: winclient.NewLocalGroupError(winclient.LocalGroupErrorUnsupportedOnDC,
+			"windows_local_group is not supported on a domain controller", nil,
+			map[string]string{"domain_role": "4", "step": "dc_guard"}),
+	}
+	r := &windowsLocalGroupResource{grp: fake}
+	schemaDef := windowsLocalGroupSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: lgObj(map[string]tftypes.Value{
+			"id":   tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+			"name": tftypes.NewValue(tftypes.String, "AppAdmins"),
+			"sid":  tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		}),
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("#546: expected unsupported_on_domain_controller error diagnostic")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Error("#546: state must NOT be removed on DC refusal (contrast EC-3 drift removal)")
+	}
+}

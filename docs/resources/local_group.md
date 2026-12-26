@@ -8,6 +8,7 @@ description: |-
   The Terraform resource ID is set to the group SID (e.g. S-1-5-21-…-1001), which Windows assigns at creation time and which remains stable across renames. A change to the name attribute triggers Rename-LocalGroup in place — no resource replacement (ADR-LG-1).
   ~> Scope: Windows local groups only. Domain groups visible in ADUC are not manageable through this resource. Domain-joined machines are fully supported for local group management (EC-9).
   ~> Built-in groups: Attempting to terraform destroy a built-in group (SID prefix S-1-5-32-*, e.g. Administrators, Users, Guests) results in a hard error — not a warning (ADR-LG-2, EC-2).
+  ~> Domain controllers: Not supported on domain controllers: operations fail with unsupported_on_domain_controller when DomainRole >= 4; run against a member server or workstation instead.
 ---
 
 # windows_local_group (Resource)
@@ -21,6 +22,8 @@ The Terraform resource ID is set to the group **SID** (e.g. `S-1-5-21-…-1001`)
 ~> **Scope:** Windows **local** groups only. Domain groups visible in ADUC are **not** manageable through this resource. Domain-joined machines are fully supported for *local* group management (EC-9).
 
 ~> **Built-in groups:** Attempting to `terraform destroy` a built-in group (SID prefix `S-1-5-32-*`, e.g. Administrators, Users, Guests) results in a **hard error** — not a warning (ADR-LG-2, EC-2).
+
+~> **Domain controllers:** Not supported on domain controllers: operations fail with `unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or workstation instead.
 
 ## Example Usage
 
