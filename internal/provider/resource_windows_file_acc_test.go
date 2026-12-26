@@ -467,8 +467,10 @@ resource "windows_file" "tls" {
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
 			{
-				Config:      cfg(false),
-				ExpectError: regexpMustCompile(`SSL connection could not be established`),
+				Config: cfg(false),
+				// Short stable substring: the full HttpClient message
+				// wraps mid-phrase in rendered diagnostics (#572).
+				ExpectError: regexpMustCompile(`SSL connection`),
 			},
 		},
 	})

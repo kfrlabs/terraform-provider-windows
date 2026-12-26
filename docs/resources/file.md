@@ -119,7 +119,7 @@ variable "license" { sensitive = true }
 - `content_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only inline text content: never persisted to state or plan. Requires `content_wo_version`.
 - `content_wo_version` (String) Arbitrary version token for write-only content. Terraform cannot diff a write-only value, so bumping this token is what triggers a rewrite.
 - `create_parents` (Boolean) Create missing parent directories. They are never removed on destroy.
-- `download_on` (String) `terraform` (default): the provider downloads and streams the bytes over SSH. `target`: the Windows host downloads the URL itself (requires `source_url_sha256`).
+- `download_on` (String) `terraform` (default): the provider downloads and streams the bytes over SSH. `target`: the Windows host downloads the URL itself (requires `source_url_sha256`); target-side downloads are capped at 1 GiB and abort cleanly past it.
 - `encoding` (String) Text encoding used for `content` / `content_wo`. Content is written verbatim: no line-ending translation is performed.
 - `overwrite` (Boolean) When false, creating the resource fails if the file already exists.
 - `source` (String) Path to a local file on the machine running Terraform. It is read and hashed at plan time, so editing the local file produces a diff.

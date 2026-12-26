@@ -167,7 +167,8 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 					stringvalidator.OneOf(fileDownloadOnTerraform, fileDownloadOnTarget),
 				},
 				Description: "`terraform` (default): the provider downloads and streams the bytes over SSH. " +
-					"`target`: the Windows host downloads the URL itself (requires `source_url_sha256`).",
+					"`target`: the Windows host downloads the URL itself (requires `source_url_sha256`); " +
+					"target-side downloads are capped at 1 GiB and abort cleanly past it.",
 			},
 
 			"encoding": schema.StringAttribute{

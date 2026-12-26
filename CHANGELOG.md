@@ -27,6 +27,19 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `winclient` (#572): inbound streams and target-side downloads are
+  now size-capped. REPL (and one-shot) stdout/stderr accumulation is
+  bounded per stream (16 MiB retained tail, read fragment-wise so
+  even a newline-free flood cannot grow memory inside the reader);
+  truncation is reported on the stderr return. The shared
+  target-side download fragment now streams via HttpClient with a
+  byte counter — aborting and removing the partial file past the cap
+  (1 GiB for both callers; note `windows_file` target-mode downloads
+  above 1 GiB previously worked and now abort with a clear size
+  error) instead of
+  `Invoke-WebRequest -OutFile` filling the target volume before any
+  checksum check. Verified live on LAB 203 (Server 2025): a
+  never-ending chunked source aborts past the cap and leaves no file.
 - `windows_os_info` (#570): `os_language` is no longer always empty.
   The read script derived it from `(Get-Culture).Name` after the
   envelope prelude pins `CurrentCulture` to InvariantCulture (where
