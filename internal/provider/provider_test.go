@@ -98,7 +98,26 @@ func providerConfigObjectType() tftypes.Object {
 		"host_key":                 tftypes.String,
 		"insecure_ignore_host_key": tftypes.Bool,
 		"max_sessions":             tftypes.Number,
+		"active_directory":         providerActiveDirectoryObjectType(),
 	}}
+}
+
+// providerActiveDirectoryObjectType matches the active_directory
+// nested block type in the provider schema.
+func providerActiveDirectoryObjectType() tftypes.Object {
+	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"server":   tftypes.String,
+		"username": tftypes.String,
+		"password": tftypes.String,
+	}}
+}
+
+// activeDirectoryCfgOptions mirrors the active_directory block
+// attributes a test wants to set; a nil field is a null attribute.
+type activeDirectoryCfgOptions struct {
+	server   *string
+	username *string
+	password *string
 }
 
 // providerCfgOptions mirrors the provider attributes a test wants to set; a
@@ -117,6 +136,7 @@ type providerCfgOptions struct {
 	hostKey               *string
 	insecureIgnoreHostKey *bool
 	maxSessions           *int64
+	activeDirectory       *activeDirectoryCfgOptions
 }
 
 func providerCfgValue(o providerCfgOptions) tftypes.Value {
@@ -138,6 +158,14 @@ func providerCfgValue(o providerCfgOptions) tftypes.Value {
 		}
 		return tftypes.NewValue(tftypes.Number, *p)
 	}
+	ad := tftypes.NewValue(providerActiveDirectoryObjectType(), nil)
+	if o.activeDirectory != nil {
+		ad = tftypes.NewValue(providerActiveDirectoryObjectType(), map[string]tftypes.Value{
+			"server":   s(o.activeDirectory.server),
+			"username": s(o.activeDirectory.username),
+			"password": s(o.activeDirectory.password),
+		})
+	}
 	return tftypes.NewValue(providerConfigObjectType(), map[string]tftypes.Value{
 		"host":                     s(o.host),
 		"port":                     n(o.port),
@@ -152,6 +180,7 @@ func providerCfgValue(o providerCfgOptions) tftypes.Value {
 		"host_key":                 s(o.hostKey),
 		"insecure_ignore_host_key": b(o.insecureIgnoreHostKey),
 		"max_sessions":             n(o.maxSessions),
+		"active_directory":         ad,
 	})
 }
 
@@ -166,6 +195,8 @@ func clearProviderEnv(t *testing.T) {
 		winclient.EnvUseAgent, winclient.EnvKnownHosts, winclient.EnvHostKey,
 		winclient.EnvInsecureIgnoreHostKey, winclient.EnvTimeout,
 		winclient.EnvMaxSessions,
+		winclient.EnvActiveDirectoryServer, winclient.EnvActiveDirectoryUsername,
+		winclient.EnvActiveDirectoryPassword,
 	} {
 		t.Setenv(k, "")
 	}
@@ -1208,5 +1239,135 @@ func TestProvider_Configure_ExplicitPortZeroIsError(t *testing.T) {
 				t.Errorf("explicit port %d should error on the port attribute, got: %v", tc, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+// --- active_directory block (issue #531) -----------------------------------
+
+func adConfigureOptions(ad *activeDirectoryCfgOptions) providerCfgOptions {
+	return providerCfgOptions{
+		host:            strPtr("10.0.0.1"),
+		username:        strPtr("admin"),
+		password:        strPtr("secret"),
+		activeDirectory: ad,
+	}
+}
+
+func configuredAD(t *testing.T, resp *provider.ConfigureResponse) winclient.ActiveDirectoryConfig {
+	t.Helper()
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure failed: %v", resp.Diagnostics)
+	}
+	client, ok := resp.ResourceData.(*winclient.Client)
+	if !ok {
+		t.Fatalf("ResourceData is %T, want *winclient.Client", resp.ResourceData)
+	}
+	return client.Config().ActiveDirectory
+}
+
+func TestProvider_Configure_ActiveDirectoryBlock(t *testing.T) {
+	clearProviderEnv(t)
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			server:   strPtr("dc01.example.test"),
+			username: strPtr("EXAMPLE\\svc-terraform"),
+			password: strPtr("ad-secret"),
+		},
+	})
+	ad := configuredAD(t, resp)
+	want := winclient.ActiveDirectoryConfig{
+		Server: "dc01.example.test", Username: "EXAMPLE\\svc-terraform", Password: "ad-secret",
+	}
+	if ad != want {
+		t.Errorf("ActiveDirectory = %+v, want %+v", ad, want)
+	}
+}
+
+func TestProvider_Configure_ActiveDirectoryServerOnlyBlock(t *testing.T) {
+	clearProviderEnv(t)
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			server: strPtr("dc01.example.test"),
+		},
+	})
+	ad := configuredAD(t, resp)
+	if ad.Server != "dc01.example.test" || ad.Username != "" || ad.Password != "" {
+		t.Errorf("ActiveDirectory = %+v, want server only", ad)
+	}
+}
+
+func TestProvider_Configure_ActiveDirectoryUsernameWithoutPassword(t *testing.T) {
+	clearProviderEnv(t)
+	resp := configureProvider(t, adConfigureOptions(&activeDirectoryCfgOptions{
+		username: strPtr("EXAMPLE\\svc-terraform"),
+	}))
+	// hostKey is absent from adConfigureOptions, so Configure may also
+	// fail closed on host verification; the AD diagnostic is the one
+	// under test and must be present regardless.
+	if !configureHasAttributeError(resp, "active_directory") {
+		t.Errorf("expected error on active_directory attribute, got: %v", resp.Diagnostics)
+	}
+}
+
+func TestProvider_Configure_ActiveDirectoryFromEnv(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvActiveDirectoryServer, "dc-env.example.test")
+	t.Setenv(winclient.EnvActiveDirectoryUsername, "EXAMPLE\\svc-env")
+	t.Setenv(winclient.EnvActiveDirectoryPassword, "env-secret")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	ad := configuredAD(t, resp)
+	want := winclient.ActiveDirectoryConfig{
+		Server: "dc-env.example.test", Username: "EXAMPLE\\svc-env", Password: "env-secret",
+	}
+	if ad != want {
+		t.Errorf("ActiveDirectory = %+v, want %+v", ad, want)
+	}
+}
+
+func TestProvider_Configure_ActiveDirectoryExplicitEmptyServerBlocksEnv(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvActiveDirectoryServer, "dc-env.example.test")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			server: strPtr(""),
+		},
+	})
+	ad := configuredAD(t, resp)
+	if ad.Server != "" {
+		t.Errorf("explicit empty server inherited env value %q", ad.Server)
+	}
+}
+
+func TestProvider_Configure_ActiveDirectoryPartialEnvCredential(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvActiveDirectoryUsername, "EXAMPLE\\svc-env")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	if !configureHasAttributeError(resp, "active_directory") {
+		t.Errorf("expected error on active_directory attribute, got: %v", resp.Diagnostics)
 	}
 }

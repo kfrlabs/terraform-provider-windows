@@ -12,11 +12,13 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -53,6 +55,18 @@ type providerModel struct {
 	HostKey               types.String `tfsdk:"host_key"`
 	InsecureIgnoreHostKey types.Bool   `tfsdk:"insecure_ignore_host_key"`
 	MaxSessions           types.Int64  `tfsdk:"max_sessions"`
+
+	// ActiveDirectory is the optional single nested block with the
+	// AD second-hop settings (issue #531, ADR-0015). Null when the
+	// block is absent; environment fallbacks then apply.
+	ActiveDirectory types.Object `tfsdk:"active_directory"`
+}
+
+// activeDirectoryModel mirrors the active_directory nested block.
+type activeDirectoryModel struct {
+	Server   types.String `tfsdk:"server"`
+	Username types.String `tfsdk:"username"`
+	Password types.String `tfsdk:"password"`
 }
 
 // Metadata sets the provider type name and version.
@@ -67,7 +81,47 @@ func (p *windowsProvider) Schema(_ context.Context, _ provider.SchemaRequest, re
 		Description: "The windows provider manages Windows resources over SSH " +
 			"(the target host's OpenSSH Server, invoking PowerShell). It supports " +
 			"public-key, ssh-agent and password authentication, and verifies the " +
-			"server's host key by default.",
+			"server's host key by default. An optional active_directory block " +
+			"carries the second-hop settings for the windows_ad_* resources.",
+		Blocks: map[string]schema.Block{
+			"active_directory": schema.SingleNestedBlock{
+				Description: "Active Directory second-hop settings for the windows_ad_* " +
+					"resources (issue #531, ADR-0015): the domain controller pinned " +
+					"with -Server and the service credential passed with -Credential " +
+					"onto every AD cmdlet. Without this block, AD cmdlets run under " +
+					"the SSH session identity against default DC discovery, which " +
+					"only works when the SSH target is itself a domain controller. " +
+					"May also be set via WINDOWS_AD_SERVER, WINDOWS_AD_USERNAME and " +
+					"WINDOWS_AD_PASSWORD; explicit block values win.",
+				Attributes: map[string]schema.Attribute{
+					"server": schema.StringAttribute{
+						Description: "Domain controller host name pinned with -Server on every " +
+							"AD cmdlet, so all operations of one resource reach the same " +
+							"DC. May also be set via WINDOWS_AD_SERVER.",
+						Optional: true,
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
+						},
+					},
+					"username": schema.StringAttribute{
+						Description: "Service account user name for the -Credential PSCredential " +
+							"(e.g. 'EXAMPLE\\\\svc-terraform'). Must be set together with password. " +
+							"May also be set via WINDOWS_AD_USERNAME.",
+						Optional: true,
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
+						},
+					},
+					"password": schema.StringAttribute{
+						Description: "Service account password. Sent to the host on stdin only — " +
+							"never in a script, command line, log or state. Must be set together " +
+							"with username. Prefer a sensitive variable or WINDOWS_AD_PASSWORD.",
+						Optional:  true,
+						Sensitive: true,
+					},
+				},
+			},
+		},
 		Attributes: map[string]schema.Attribute{
 			"host": schema.StringAttribute{
 				Description: "Hostname or IP address of the target Windows host. May also be set via WINDOWS_HOST.",
@@ -226,6 +280,39 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 			)
 		}
 	}
+	// The active_directory block (issue #531) must be known too: an
+	// unknown block or attribute would collapse to the zero value
+	// (no pinned DC, no second-hop credential) and silently run AD
+	// cmdlets under the wrong identity.
+	var adModel *activeDirectoryModel
+	if !data.ActiveDirectory.IsNull() {
+		if data.ActiveDirectory.IsUnknown() {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("active_directory"),
+				"Unknown provider configuration",
+				"The provider cannot create the SSH client because \"active_directory\" is unknown at plan time.",
+			)
+		} else {
+			var decoded activeDirectoryModel
+			resp.Diagnostics.Append(data.ActiveDirectory.As(ctx, &decoded, basetypes.ObjectAsOptions{})...)
+			if !resp.Diagnostics.HasError() {
+				adModel = &decoded
+				for name, value := range map[string]types.String{
+					"server":   decoded.Server,
+					"username": decoded.Username,
+					"password": decoded.Password,
+				} {
+					if value.IsUnknown() {
+						resp.Diagnostics.AddAttributeError(
+							path.Root("active_directory").AtName(name),
+							"Unknown provider configuration",
+							fmt.Sprintf("The provider cannot create the SSH client because \"active_directory.%s\" is unknown at plan time.", name),
+						)
+					}
+				}
+			}
+		}
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -255,6 +342,13 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 		KnownHostsPath:        data.KnownHostsPath.ValueString(),
 		HostKey:               data.HostKey.ValueString(),
 		InsecureIgnoreHostKey: insecureIgnoreHostKey,
+	}
+	if adModel != nil {
+		cfg.ActiveDirectory = winclient.ActiveDirectoryConfig{
+			Server:   adModel.Server.ValueString(),
+			Username: adModel.Username.ValueString(),
+			Password: adModel.Password.ValueString(),
+		}
 	}
 
 	// Seed explicit HCL values before ResolveFromEnv so the environment is
@@ -317,6 +411,22 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 			explicit[name] = true
 		}
 	}
+	// The active_directory sub-attributes follow the same rule under
+	// their dotted keys (issue #531): a block attribute set in HCL —
+	// even to an empty string — blocks its WINDOWS_AD_* fallback, so
+	// an aliased provider cannot silently gain another block's DC
+	// pin or service credential.
+	if adModel != nil {
+		for name, value := range map[string]types.String{
+			"active_directory.server":   adModel.Server,
+			"active_directory.username": adModel.Username,
+			"active_directory.password": adModel.Password,
+		} {
+			if !value.IsNull() {
+				explicit[name] = true
+			}
+		}
+	}
 
 	// Explicit HCL wins over the environment: ResolveFromEnv only validates
 	// and applies a variable when its attribute is unset (null) and not
@@ -325,7 +435,11 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 	if err := winclient.ResolveFromEnv(&cfg, explicit); err != nil {
 		var envErr *winclient.EnvError
 		if errors.As(err, &envErr) {
-			resp.Diagnostics.AddAttributeError(pathAttr(envErr.Attr), "Invalid environment configuration",
+			attrPath := pathAttr(envErr.Attr)
+			if strings.HasPrefix(envErr.Attr, "active_directory.") {
+				attrPath = path.Root("active_directory").AtName(strings.TrimPrefix(envErr.Attr, "active_directory."))
+			}
+			resp.Diagnostics.AddAttributeError(attrPath, "Invalid environment configuration",
 				fmt.Sprintf("Environment variable %s=%q is invalid: %s.", envErr.Var, envErr.Value, envErr.Msg))
 			return
 		}
@@ -340,6 +454,15 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 	if cfg.Username == "" {
 		resp.Diagnostics.AddAttributeError(pathAttr("username"), "Missing Windows username",
 			"Set provider attribute 'username' or environment variable WINDOWS_USERNAME.")
+	}
+	// The AD credential is a pair (issue #531): a username without a
+	// password (or the reverse), from any mix of block and
+	// environment, must fail here rather than run AD cmdlets under
+	// an unintended identity. winclient.New re-validates as a
+	// safeguard for direct callers.
+	if err := cfg.ActiveDirectory.Validate(); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("active_directory"), "Invalid active_directory configuration",
+			fmt.Sprintf("%s. Set both 'username' and 'password' in the active_directory block, or both WINDOWS_AD_USERNAME and WINDOWS_AD_PASSWORD, or neither.", err.Error()))
 	}
 	if resp.Diagnostics.HasError() {
 		return

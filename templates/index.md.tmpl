@@ -101,6 +101,40 @@ for another host. A set-but-malformed `WINDOWS_PORT`, `WINDOWS_TIMEOUT`,
 `WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather than a silent fallback,
 unless the corresponding attribute is set in HCL.
 
+## Active Directory settings (`windows_ad_*`)
+
+The future `windows_ad_*` resources run RSAT `ActiveDirectory`
+cmdlets in Windows PowerShell 5.1 on the target host. An SSH
+session opened with a public key carries no network credentials,
+so on a member server those cmdlets cannot reach a domain
+controller without a second-hop credential. The optional
+`active_directory` block pins the domain controller (`-Server`)
+and the service credential (`-Credential`) used by every AD
+cmdlet; `username` and `password` must be set together, and the
+password travels on stdin only — never in a script or state.
+Environment fallbacks are `WINDOWS_AD_SERVER`,
+`WINDOWS_AD_USERNAME` and `WINDOWS_AD_PASSWORD`, with the same
+explicit-HCL-wins rule as the SSH attributes. Without the block,
+AD cmdlets run under the SSH identity against default DC
+discovery (only sound when the SSH target is itself a domain
+controller). The target host needs the RSAT-AD-PowerShell module;
+its absence is reported as a typed `module_missing` error. See
+ADR-0015 in the repository.
+
+```hcl
+provider "windows" {
+  host             = var.windows_host
+  username         = var.windows_username
+  private_key_path = "~/.ssh/id_ed25519"
+
+  active_directory {
+    server   = "dc01.example.test"
+    username = "EXAMPLE\\svc-terraform"
+    password = var.windows_ad_password
+  }
+}
+```
+
 ## Host key verification
 
 The provider verifies the server's host key **by default**. Without it,

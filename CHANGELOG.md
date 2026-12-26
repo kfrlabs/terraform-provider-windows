@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Active Directory foundation (#531, ADR-0015): an optional
+  `active_directory` provider block (`server`, `username`,
+  `password`) with `WINDOWS_AD_SERVER` / `WINDOWS_AD_USERNAME` /
+  `WINDOWS_AD_PASSWORD` environment fallbacks (explicit block
+  values win, including explicit empty values), plus the shared
+  winclient AD prelude every future `windows_ad_*` resource builds
+  on: one-shot Windows PowerShell 5.1 execution, RSAT
+  `ActiveDirectory` module check (`module_missing` typed error),
+  stdin-streamed service credential (`-Credential`) and pinned
+  `-Server` splatted onto every cmdlet, and a shared error
+  taxonomy (`not_found`, `already_exists`, `permission_denied`,
+  `server_unreachable`, `authentication_failed`, `invalid_input`,
+  `module_missing`, `unknown`). No `windows_ad_*` resource ships
+  yet — `windows_ad_organizational_unit` (#532) is first. The
+  second hop is required when the SSH target is a member server:
+  a public-key SSH session carries no network credentials, so
+  without this block AD cmdlets only work when the SSH target is
+  itself a domain controller.
+
 ### Fixed
 
 - `windows_legacy_package` (#553): `uninstall_args`,

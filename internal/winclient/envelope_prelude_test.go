@@ -176,6 +176,9 @@ func TestPSSharedPreludeHeaders_ComposePrelude(t *testing.T) {
 		"psStorageHeader":           psStorageHeader,
 		"wpHeader":                  wpHeader,
 		"dscPsHeader":               dscPsHeader,
+		"buildActiveDirectoryHeader(sample)": buildActiveDirectoryHeader(ActiveDirectoryConfig{
+			Server: "dc01.example.test", Username: "EXAMPLE\\svc-terraform", Password: "seed-password",
+		}),
 	}
 	for name, h := range headers {
 		if !strings.HasPrefix(h, psEnvelopePrelude) {
@@ -199,6 +202,9 @@ func TestPSSharedPreludeHeaders_ComposePrelude(t *testing.T) {
 		"psOSInfoHeader":           psOSInfoHeader,
 		"psDomainMembershipHeader": psDomainMembershipHeader,
 		"psHeader":                 psHeader,
+		"buildActiveDirectoryHeader(sample)": buildActiveDirectoryHeader(ActiveDirectoryConfig{
+			Server: "dc01.example.test", Username: "EXAMPLE\\svc-terraform", Password: "seed-password",
+		}),
 	} {
 		if !strings.Contains(h, "function Classify-ByPatterns") {
 			t.Errorf("%s must embed psClassifyPrelude (Classify-ByPatterns)", name)
@@ -209,6 +215,7 @@ func TestPSSharedPreludeHeaders_ComposePrelude(t *testing.T) {
 		"function Read-HostnameState",
 		"function Classify-DirectoryError",
 		"function Classify-DomainMembership",
+		"function Classify-ActiveDirectory",
 		"function Classify-Feature",
 		"function Classify-OSInfo",
 		"function Classify-SmbShare",
