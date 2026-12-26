@@ -158,6 +158,16 @@ All notable changes to this project will be documented in this file.
   such configurations now fail loudly downstream with a
   missing-credential/host/username error instead of connecting with the
   environment value.
+- `windows_smb_share` (#557): configuring no access set at all now emits a
+  plan warning ("No access set configured: Everyone:Read default remains")
+  instead of silently keeping the Windows default `Everyone:Read` grant on
+  the share. This is warning-only: unmanaged mode is retained and no host
+  change is made, so existing shares keep their current access list.
+  Configure any one of `full_access`, `change_access`, `read_access` or
+  `no_access` — including an empty set such as `read_access = []`, which
+  manages authoritatively to no access at that level — to control access
+  explicitly and silence the warning. Configurations that set at least one
+  access set behave as before.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The
