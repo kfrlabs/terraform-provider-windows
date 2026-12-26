@@ -17,6 +17,20 @@ All notable changes to this project will be documented in this file.
   `unjoin_on_destroy = true` uses it; switching to `password_wo` purges
   any previously persisted password. `domain`, `ou_path` and `server`
   still force replacement.
+- `windows_firewall_rule` (#543): `name` containing PowerShell wildcard
+  characters (`*`, `?`, `[`, `]`, backtick) is now rejected at plan time
+  (resource and data source), on `terraform import`, in the data source
+  Read, and by the winclient Create/Update/Delete paths (`invalid_input`,
+  before any script is dispatched). Previously the `NetFirewallRule -Name`
+  wildcard expansion could match and modify or delete unmanaged rules.
+  Resource refresh (`Read`) is deliberately not guarded so existing rules
+  keep refreshing — but this is a breaking change for pre-existing managed
+  rules whose literal names contain the rejected characters: they can no
+  longer be planned, updated, destroyed or imported. Escape hatch:
+  `terraform state rm` the resource, remove the rule out-of-band with an
+  exact filter (`Get-NetFirewallRule | Where-Object Name -eq '<literal>' |
+  Remove-NetFirewallRule`), then recreate or re-import it under a
+  wildcard-free name. Names without the rejected characters are unaffected.
 
 ## [0.7.0] - 2026-12-24
 

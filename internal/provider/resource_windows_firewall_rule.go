@@ -153,7 +153,10 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 				Required: true,
 				Description: "Stable technical identifier of the firewall rule (InstanceID). " +
 					"Used as the Terraform resource ID. Immutable after creation (ForceNew). " +
-					"Max 1024 characters; null bytes are not permitted.",
+					"Max 1024 characters; null bytes are not permitted. " +
+					"Must not contain PowerShell wildcard characters (`*`, `?`, `[`, `]`, backtick): " +
+					"the `NetFirewallRule -Name` parameters expand them as wildcards and could " +
+					"match unmanaged rules.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -163,6 +166,7 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 						regexp.MustCompile("^[^\x00]+$"),
 						"must not contain embedded null bytes",
 					),
+					firewallRuleNameValidator{},
 				},
 			},
 
@@ -774,6 +778,16 @@ func (r *windowsFirewallRuleResource) ImportState(ctx context.Context, req resou
 		return
 	}
 
+	// A wildcard name would expand in Get-NetFirewallRule -Name and could
+	// adopt an unmanaged rule (#543); refuse it before any remote read.
+	if err := winclient.ValidateFirewallRuleName(name); err != nil {
+		resp.Diagnostics.AddError(
+			"Invalid import ID",
+			fmt.Sprintf("Import ID %q must be '<name>' or '<policy_store>/<name>', and the name must not contain PowerShell wildcard characters (* ? [ ] `).", id),
+		)
+		return
+	}
+
 	if r.fw == nil {
 		resp.Diagnostics.AddError("Provider not configured",
 			"ImportState needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry the import.")
@@ -1097,6 +1111,37 @@ func (v firewallAddressValidator) ValidateString(_ context.Context, req validato
 	}
 	resp.Diagnostics.AddAttributeError(req.Path, "Invalid address value",
 		fmt.Sprintf("address %q must be `Any`, an IP address, or a CIDR range.", val))
+}
+
+// firewallRuleNameValidator rejects PowerShell wildcard characters
+// (* ? [ ] `) in the rule name at plan time (#543): the NetFirewallRule
+// cmdlets treat -Name as a wildcard pattern, so a name such as "ZZZ*"
+// would match unmanaged rules on Update/Delete instead of one exact rule.
+// Backtick is the PowerShell wildcard escape character (see
+// winclient psEscapeWildcard) and is rejected for the same reason; it is
+// also already rejected for program/service/group by
+// firewallSafeStringValidator below. Mirrors
+// winclient.ValidateFirewallRuleName (defence in depth on the mutating
+// CRUD paths, ImportState and the data source Read).
+type firewallRuleNameValidator struct{}
+
+func (v firewallRuleNameValidator) Description(_ context.Context) string {
+	return "Firewall rule name must not contain PowerShell wildcard characters (* ? [ ] `)."
+}
+
+func (v firewallRuleNameValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v firewallRuleNameValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	val := req.ConfigValue.ValueString()
+	if strings.ContainsAny(val, "*?[]`") {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid firewall rule name",
+			fmt.Sprintf("firewall rule name %q must not contain PowerShell wildcard characters (* ? [ ] `); the NetFirewallRule -Name parameters expand them as wildcards and could match unmanaged rules.", val))
+	}
 }
 
 // firewallSafeStringValidator guards program/service/group: values travel

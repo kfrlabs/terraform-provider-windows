@@ -3,12 +3,13 @@
 // Coverage:
 //   - Metadata: TypeName == windows_firewall_rule
 //   - Constructor: returns non-nil
-//   - Schema: 19 attributes, name Required, policy_store Optional+Computed,
-//     all others Computed only, no write-only attributes
+//   - Schema: 19 attributes, name Required (rejects PowerShell wildcards,
+//     #543), policy_store Optional+Computed, all others Computed only, no
+//     write-only attributes
 //   - Configure: nil ProviderData, wrong type, happy path
 //   - Read: happy path (empty + populated lists), implicit PersistentStore
 //     default, not-found error, nil result, generic error, *FirewallRuleError
-//     enrichment
+//     enrichment, wildcard name rejected before the remote read (#543)
 //   - firewallStateToDataSourceModel: full projection
 package provider
 
@@ -20,8 +21,12 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	schemavalidator "github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -34,6 +39,7 @@ import (
 type fakeFirewallClientDS struct {
 	readOut         *winclient.FirewallRuleState
 	readErr         error
+	readCalls       int
 	lastName        string
 	lastPolicyStore string
 
@@ -45,6 +51,7 @@ func (f *fakeFirewallClientDS) Create(_ context.Context, _ winclient.FirewallRul
 	panic("Create not used in data source")
 }
 func (f *fakeFirewallClientDS) Read(ctx context.Context, name, policyStore string) (*winclient.FirewallRuleState, error) {
+	f.readCalls++
 	f.lastName = name
 	f.lastPolicyStore = policyStore
 	f.deadline, f.ok = ctx.Deadline()
@@ -184,6 +191,42 @@ func TestFirewallRuleDS_Schema_NameRequired(t *testing.T) {
 	r, ok := attr.(req)
 	if !ok || !r.IsRequired() {
 		t.Error("name attribute must be Required")
+	}
+}
+
+func TestFirewallRuleDS_Schema_NameRejectsWildcards(t *testing.T) {
+	// #543: the data source shares the resource's plan-time wildcard
+	// rejection on name, so -Name never expands to unmanaged rules.
+	d := &windowsFirewallRuleDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	a, ok := resp.Schema.Attributes["name"].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("name: expected schema.StringAttribute, got %T", resp.Schema.Attributes["name"])
+	}
+	run := func(val string) diag.Diagnostics {
+		req := schemavalidator.StringRequest{
+			Path:        path.Root("name"),
+			ConfigValue: types.StringValue(val),
+		}
+		r := &schemavalidator.StringResponse{}
+		for _, v := range a.Validators {
+			v.ValidateString(context.Background(), req, r)
+		}
+		return r.Diagnostics
+	}
+	for _, good := range []string{
+		"tf-acc-fw-allow-8080",
+		"{8B2C4D6E-1234-4ABC-9DEF-0123456789AB}",
+	} {
+		if diags := run(good); diags.HasError() {
+			t.Errorf("name %q should pass, got %v", good, diags)
+		}
+	}
+	for _, bad := range []string{"ZZZ*", "a?b", "[abc]", "a`b", "`id`"} {
+		if diags := run(bad); !diags.HasError() {
+			t.Errorf("name %q should be rejected", bad)
+		}
 	}
 }
 
@@ -434,6 +477,49 @@ func TestFirewallRuleDS_Read_TypedErrorEnriched(t *testing.T) {
 	}
 	if !strings.Contains(detail, "SSH 401") {
 		t.Errorf("detail missing cause: %s", detail)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — wildcard name rejected before the remote read (#543 rev.1)
+// ---------------------------------------------------------------------------
+
+func TestFirewallRuleDS_Read_WildcardName_RejectedBeforeRead(t *testing.T) {
+	// Unlike the resource Read (unguarded for legacy refresh), the data
+	// source handler validates the name before calling the client: on a
+	// wildcard it must fail with an invalid_input diagnostic (mapped via
+	// addFirewallDataSourceDiag) and never call Read. The fake would
+	// happily return a rule if Read were called, so readCalls==0 proves
+	// the rejection happened first.
+	for _, name := range []string{"ZZZ*", "a?b", "[abc]", "a`b"} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeFirewallClientDS{
+				readOut: &winclient.FirewallRuleState{
+					Name:        name,
+					DisplayName: "Would Match",
+					Enabled:     true,
+					Direction:   "Inbound",
+					Action:      "Allow",
+					PolicyStore: "PersistentStore",
+				},
+			}
+			d := &windowsFirewallRuleDataSource{fw: fake}
+			cfg := firewallDSConfig(name, nil)
+			req := datasource.ReadRequest{Config: cfg}
+			resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+
+			d.Read(context.Background(), req, resp)
+
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("wildcard name %q must fail", name)
+			}
+			if !strings.Contains(resp.Diagnostics[0].Detail(), string(winclient.FirewallRuleErrorInvalidInput)) {
+				t.Errorf("name %q detail = %q, want invalid_input kind", name, resp.Diagnostics[0].Detail())
+			}
+			if fake.readCalls != 0 {
+				t.Errorf("name %q: Read called %d times, want 0 (rejection must precede the remote read)", name, fake.readCalls)
+			}
+		})
 	}
 }
 

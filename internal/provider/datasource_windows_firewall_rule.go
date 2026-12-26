@@ -2,8 +2,7 @@
 //
 // Reads the observed state of a Windows Defender Firewall rule by its
 // technical Name (InstanceID), without managing its lifecycle. Mirrors the
-// resource schema in read-only form (no plan modifiers, no validators on
-// user input beyond Required/Optional, no defaults).
+// resource schema in read-only form (no plan modifiers, no defaults).
 //
 // Spec alignment: windows_firewall_rule spec v1 (2026-05-01).
 package provider
@@ -107,8 +106,10 @@ func (d *windowsFirewallRuleDataSource) Schema(ctx context.Context, _ datasource
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					firewallRuleNameValidator{},
 				},
-				Description: "Stable technical identifier of the firewall rule (InstanceID) to look up.",
+				Description: "Stable technical identifier of the firewall rule (InstanceID) to look up. " +
+					"Must not contain PowerShell wildcard characters (`*`, `?`, `[`, `]`, backtick).",
 			},
 			"policy_store": schema.StringAttribute{
 				Optional: true,
@@ -209,7 +210,9 @@ func (d *windowsFirewallRuleDataSource) Configure(_ context.Context, req datasou
 //
 // It applies the implicit "PersistentStore" default for `policy_store` when
 // unset, mirroring the resource semantics. A missing rule yields an explicit
-// error diagnostic (data sources do not silently disappear).
+// error diagnostic (data sources do not silently disappear). Wildcard names
+// are refused before the remote read (#543); the resource Read path is
+// deliberately unguarded for legacy refresh.
 func (d *windowsFirewallRuleDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsFirewallRuleDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -229,6 +232,16 @@ func (d *windowsFirewallRuleDataSource) Read(ctx context.Context, req datasource
 	policyStore := config.PolicyStore.ValueString()
 	if policyStore == "" {
 		policyStore = "PersistentStore"
+	}
+
+	// #543: unlike the resource Read (unguarded so legacy rules keep
+	// refreshing), the data source Read refuses wildcard names before any
+	// remote call — the schema validator already rejects them at plan
+	// time, this is the defence-in-depth check on the handler path. The
+	// *FirewallRuleError maps through addFirewallDataSourceDiag below.
+	if err := winclient.ValidateFirewallRuleName(name); err != nil {
+		addFirewallDataSourceDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_firewall_rule %q failed", name), err)
+		return
 	}
 
 	tflog.Debug(ctx, "windows_firewall_rule data source Read start", map[string]interface{}{

@@ -1017,6 +1017,7 @@ type fakeFwClient struct {
 	createErr error
 	readOut   *winclient.FirewallRuleState
 	readErr   error
+	readCalls int
 	updateOut *winclient.FirewallRuleState
 	updateErr error
 	deleteErr error
@@ -1027,6 +1028,7 @@ func (f *fakeFwClient) Create(_ context.Context, _ winclient.FirewallRuleInput) 
 }
 
 func (f *fakeFwClient) Read(_ context.Context, _, _ string) (*winclient.FirewallRuleState, error) {
+	f.readCalls++
 	return f.readOut, f.readErr
 }
 
@@ -1289,6 +1291,42 @@ func TestFirewallRuleImportState_NotFound(t *testing.T) {
 	}
 }
 
+func TestFirewallRuleImportState_WildcardID_RejectedBeforeRead(t *testing.T) {
+	// #543: an import ID whose name contains PowerShell wildcard
+	// characters must fail with "Invalid import ID" before any remote
+	// Read, in both the bare-name and <policy_store>/<name> forms. The
+	// fake would happily return a rule if Read were called, so a zero
+	// readCalls proves the rejection happened first.
+	for _, id := range []string{
+		"ZZZ*", "a?b", "[abc]", "a`b",
+		"PersistentStore/ZZZ*", "PersistentStore/a?b", "PersistentStore/[abc]", "PersistentStore/a`b",
+	} {
+		t.Run(id, func(t *testing.T) {
+			fake := &fakeFwClient{readOut: &winclient.FirewallRuleState{
+				Name: "fw-acc", DisplayName: "FW Acc", Enabled: true,
+				Direction: "Inbound", Action: "Allow", PolicyStore: "PersistentStore",
+			}}
+			r := &windowsFirewallRuleResource{fw: fake}
+
+			schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+			resp := &resource.ImportStateResponse{
+				State: tfsdk.State{Schema: schemaDef, Raw: fwObj(nil)},
+			}
+
+			r.ImportState(context.Background(), resource.ImportStateRequest{ID: id}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("import ID %q must fail", id)
+			}
+			if !strings.Contains(resp.Diagnostics[0].Summary(), "Invalid import ID") {
+				t.Errorf("import ID %q summary = %q, want Invalid import ID", id, resp.Diagnostics[0].Summary())
+			}
+			if fake.readCalls != 0 {
+				t.Errorf("import ID %q: Read called %d times, want 0 (rejection must precede the remote read)", id, fake.readCalls)
+			}
+		})
+	}
+}
+
 // deadlineFwReadClient captures the ctx deadline seen by the import Read.
 type deadlineFwReadClient struct {
 	fakeFwClient
@@ -1404,6 +1442,45 @@ func TestFirewallPortSyntaxValidator(t *testing.T) {
 			if d := run(bad); !d.HasError() {
 				t.Errorf("%s %q should be rejected", key, bad)
 			}
+		}
+	}
+}
+
+// TestFirewallRuleNameSchemaValidator_Wildcards pins the #543 plan-time
+// rejection on the name attribute itself: wildcards in any of the schema
+// validators (not just the dedicated one) must fail, literal names pass.
+func TestFirewallRuleNameSchemaValidator_Wildcards(t *testing.T) {
+	s := windowsFirewallRuleSchemaDefinition(context.Background())
+	a, ok := s.Attributes["name"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("name: expected schema.StringAttribute, got %T", s.Attributes["name"])
+	}
+	if len(a.Validators) == 0 {
+		t.Fatal("name must carry validators")
+	}
+	run := func(val string) diag.Diagnostics {
+		req := schemavalidator.StringRequest{
+			Path:        path.Root("name"),
+			ConfigValue: types.StringValue(val),
+		}
+		resp := &schemavalidator.StringResponse{}
+		for _, v := range a.Validators {
+			v.ValidateString(context.Background(), req, resp)
+		}
+		return resp.Diagnostics
+	}
+	for _, good := range []string{
+		"tf-acc-fw-allow-8080",
+		"TEST-RULE-01",
+		"{8B2C4D6E-1234-4ABC-9DEF-0123456789AB}",
+	} {
+		if d := run(good); d.HasError() {
+			t.Errorf("name %q should pass, got %v", good, d)
+		}
+	}
+	for _, bad := range []string{"ZZZ*", "a?b", "[abc]", "a[b", "a]b", "a`b", "`id`"} {
+		if d := run(bad); !d.HasError() {
+			t.Errorf("name %q should be rejected", bad)
 		}
 	}
 }
