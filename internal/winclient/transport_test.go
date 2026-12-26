@@ -1990,3 +1990,227 @@ func TestPersistentSessionRun_PartialWriteClassification(t *testing.T) {
 		})
 	}
 }
+
+// #572: oversized REPL streams are retained in capped tail form —
+// memory stays bounded, the end markers still terminate the call,
+// and the truncation is reported on the stderr return.
+func TestReadReplResponseCapsRetainedBytes(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	old := replMaxRetainedBytes
+	replMaxRetainedBytes = 256
+	defer func() { replMaxRetainedBytes = old }()
+
+	var outSB strings.Builder
+	for i := 0; i < 200; i++ {
+		outSB.WriteString("stdout-line-padding-padding\n")
+	}
+	outSB.WriteString(replEndStdoutPrefix + nonce + ":0" + replEndStdoutSuffix + "\n")
+	var errSB strings.Builder
+	for i := 0; i < 200; i++ {
+		errSB.WriteString("stderr-line-padding-padding\n")
+	}
+	errSB.WriteString(replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\n")
+
+	out, errOut, status, err := readReplResponse(
+		bufio.NewReader(strings.NewReader(outSB.String())),
+		bufio.NewReader(strings.NewReader(errSB.String())), nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 0 {
+		t.Errorf("status = %d, want 0 (markers must still terminate capped streams)", status)
+	}
+	if len(out) > 256 {
+		t.Errorf("retained stdout = %d bytes, want <= cap 256", len(out))
+	}
+	if !strings.Contains(errOut, "stdout truncated") || !strings.Contains(errOut, "stderr truncated") {
+		t.Errorf("truncation must be reported on the stderr return, got tail %q", errOut[max(0, len(errOut)-200):])
+	}
+}
+
+// #572: a single line far longer than the reader buffer (no newline
+// until the glued end marker) must still terminate correctly via
+// fragment-wise reads — ReadString would have grown unboundedly.
+func TestReadReplResponseHugeSingleLineGluedMarker(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	huge := strings.Repeat("x", 100000)
+	stdout := bufio.NewReader(strings.NewReader(huge + replEndStdoutPrefix + nonce + ":1" + replEndStdoutSuffix + "\n"))
+	stderr := bufio.NewReader(strings.NewReader(replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\n"))
+
+	out, _, status, err := readReplResponse(stdout, stderr, nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 1 {
+		t.Errorf("status = %d, want 1", status)
+	}
+	if out != huge {
+		t.Errorf("stdout = %d bytes, want the full 100000-byte line (under default cap)", len(out))
+	}
+}
+
+// #572 review: CRLF line endings (the production WriteLine case) must
+// strip markers exactly like LF.
+func TestReadReplResponseCRLFMarkers(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	stdout := bufio.NewReader(strings.NewReader(
+		"clean\r\npartial-output" + replEndStdoutPrefix + nonce + ":0" + replEndStdoutSuffix + "\r\n"))
+	stderr := bufio.NewReader(strings.NewReader(
+		"warn\r\n" + replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\r\n"))
+
+	out, errOut, status, err := readReplResponse(stdout, stderr, nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 0 {
+		t.Errorf("status = %d, want 0", status)
+	}
+	if want := "clean\r\npartial-output"; out != want {
+		t.Errorf("stdout = %q, want %q", out, want)
+	}
+	if want := "warn\r\n"; errOut != want {
+		t.Errorf("stderr = %q, want %q", errOut, want)
+	}
+}
+
+// #572 review: EOF with a glued marker and no trailing newline still
+// terminates the response (the last-line check on stream error).
+func TestReadReplResponseEOFGluedMarkerNoNewline(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	stdout := bufio.NewReader(strings.NewReader(
+		"data" + replEndStdoutPrefix + nonce + ":2" + replEndStdoutSuffix))
+	stderr := bufio.NewReader(strings.NewReader(
+		"oops" + replEndStdoutPrefix + nonce + replEndStdoutSuffix))
+
+	out, errOut, status, err := readReplResponse(stdout, stderr, nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 2 {
+		t.Errorf("status = %d, want 2", status)
+	}
+	if out != "data" || errOut != "oops" {
+		t.Errorf("out=%q errOut=%q, want data/oops", out, errOut)
+	}
+}
+
+// #572 review: tiny reader buffers split markers across fragments
+// (inside prefix, nonce and status alike) without losing framing.
+func TestReadReplResponseMarkerSplitAcrossFragments(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	mk := func(s string) *bufio.Reader { return bufio.NewReaderSize(strings.NewReader(s), 8) }
+	stdout := mk("line\n" + replEndStdoutPrefix + nonce + ":7" + replEndStdoutSuffix + "\n")
+	stderr := mk("w\n" + replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\n")
+
+	out, errOut, status, err := readReplResponse(stdout, stderr, nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 7 || out != "line\n" || errOut != "w\n" {
+		t.Errorf("status=%d out=%q errOut=%q, want 7/line/w", status, out, errOut)
+	}
+}
+
+// #572 review: exact dropped-byte accounting and true-suffix retention
+// under the cap.
+func TestReadReplResponseCapExactDroppedAndSuffix(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	old := replMaxRetainedBytes
+	replMaxRetainedBytes = 256
+	defer func() { replMaxRetainedBytes = old }()
+
+	var outSB strings.Builder
+	for i := 0; i < 200; i++ {
+		outSB.WriteString("stdout-line-padding-padding\n")
+	}
+	rawOut := outSB.String()
+	withMarker := rawOut + replEndStdoutPrefix + nonce + ":0" + replEndStdoutSuffix + "\n"
+	var errSB strings.Builder
+	errSB.WriteString(replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\n")
+
+	out, errOut, _, err := readReplResponse(
+		bufio.NewReader(strings.NewReader(withMarker)),
+		bufio.NewReader(strings.NewReader(errSB.String())), nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	wantDropped := len(withMarker) - 256
+	if !strings.Contains(errOut, fmt.Sprintf("stdout truncated, first %d bytes dropped", wantDropped)) {
+		t.Errorf("stderr note must report exact dropped count %d, got tail %q", wantDropped, errOut[max(0, len(errOut)-160):])
+	}
+	wantSuffix := withMarker[len(withMarker)-256:]
+	wantSuffix = strings.TrimSuffix(strings.TrimSuffix(wantSuffix, "\n"), replEndStdoutPrefix+nonce+":0"+replEndStdoutSuffix)
+	if out != wantSuffix {
+		t.Errorf("retained stdout is not the true suffix:\n got tail %q\nwant tail %q", out[max(0, len(out)-80):], wantSuffix[max(0, len(wantSuffix)-80):])
+	}
+}
+
+// #572 review: the one-shot transport caps retained output the same
+// way and surfaces the truncation note to the caller.
+func TestOneShotOversizedOutputCapped(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub,
+		stdout:        strings.Repeat("x", 5000) + "\n",
+		oneShot:       true,
+	})
+	old := replMaxRetainedBytes
+	replMaxRetainedBytes = 1024
+	defer func() { replMaxRetainedBytes = old }()
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+	c.oneShot = true
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, stderr, err := c.RunPowerShell(ctx, "Get-Thing")
+	if err != nil {
+		t.Fatalf("RunPowerShell: %v", err)
+	}
+	if len(stdout) > 1024 {
+		t.Errorf("one-shot stdout retained %d bytes, want <= cap 1024", len(stdout))
+	}
+	if !strings.Contains(stderr, "stdout truncated") {
+		t.Errorf("one-shot truncation must be reported, stderr=%q", stderr)
+	}
+}
+
+// #572 review: the head-offset compaction branch (off >= 1 MiB) must
+// execute correctly under a genuine flood — exact dropped count and
+// true-suffix retention past multiple compactions.
+func TestReadReplResponseCapCompactionFlood(t *testing.T) {
+	const nonce = "0123456789abcdef"
+	old := replMaxRetainedBytes
+	replMaxRetainedBytes = 4096
+	defer func() { replMaxRetainedBytes = old }()
+
+	var outSB strings.Builder
+	for i := 0; i < 80000; i++ { // ~2.2 MB of short lines
+		outSB.WriteString("stdout-line-padding-padding\n")
+	}
+	rawOut := outSB.String()
+	withMarker := rawOut + replEndStdoutPrefix + nonce + ":0" + replEndStdoutSuffix + "\n"
+	errIn := replEndStdoutPrefix + nonce + replEndStdoutSuffix + "\n"
+
+	out, errOut, status, err := readReplResponse(
+		bufio.NewReader(strings.NewReader(withMarker)),
+		bufio.NewReader(strings.NewReader(errIn)), nonce)
+	if err != nil {
+		t.Fatalf("readReplResponse: %v", err)
+	}
+	if status != 0 {
+		t.Errorf("status = %d, want 0", status)
+	}
+	wantDropped := len(withMarker) - 4096
+	if !strings.Contains(errOut, fmt.Sprintf("stdout truncated, first %d bytes dropped", wantDropped)) {
+		t.Errorf("exact dropped count %d not reported; stderr tail %q", wantDropped, errOut[max(0, len(errOut)-160):])
+	}
+	wantSuffix := withMarker[len(withMarker)-4096:]
+	wantSuffix = strings.TrimSuffix(strings.TrimSuffix(wantSuffix, "\n"), replEndStdoutPrefix+nonce+":0"+replEndStdoutSuffix)
+	if out != wantSuffix {
+		t.Errorf("retained stdout is not the true suffix across compactions (len got %d want %d)", len(out), len(wantSuffix))
+	}
+}

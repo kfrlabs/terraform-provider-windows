@@ -536,6 +536,7 @@ func lpCreateScript() string {
 		"",
 		"([bool]$cfg.insecure_skip_verify)",
 		"$installerPath",
+		targetDownloadMaxBytes,
 	)
 	indented := "    " + strings.ReplaceAll(fragment, "\n", "\n    ")
 	download := "  try {\n" + indented + "\n" +

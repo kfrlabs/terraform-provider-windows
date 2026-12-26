@@ -10,7 +10,9 @@ package winclient
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -175,15 +177,82 @@ func readReplResponse(stdout, stderr *bufio.Reader, nonce string) (out, errOut s
 // keeps no first byte and runEnvelope honestly reports
 // "unknown (repl-discard)". Framing, nonce rules and return values are
 // unchanged; a nil probe disables the stamps.
+// replMaxRetainedBytes bounds how much of one REPL stream (stdout or
+// stderr) a single call retains in memory (#572). A verbose installer
+// looping for a 30-minute timeout must not OOM the provider: past the
+// cap the head is dropped (tail kept for diagnostics) and the caller
+// is told how many bytes were dropped. 16 MiB is generous: legitimate
+// envelopes (including windows_file's in-envelope base64 content at
+// its own 10 MiB cap) stay far below it. A var (not const) so tests
+// can shrink it.
+var replMaxRetainedBytes = 16 << 20
+
+// replMarkerTailBytes bounds the retained suffix of the current line
+// used for end-marker detection. Markers are short and always at the
+// very end of their line, so a small tail suffices even when a single
+// line (or the whole stream) is arbitrarily long.
+const replMarkerTailBytes = 8192
+
+// cappedTailBuffer is a tail-retaining accumulator capped at
+// replMaxRetainedBytes: appends past the cap drop the oldest bytes
+// (counted in dropped) so memory stays bounded no matter how much a
+// stream produces. Retention uses a head offset with chunked
+// compaction (#572 review): at the cap, dropping advances the offset
+// and the backing array is only memmoved once a full MiB of head has
+// accumulated, instead of shifting 16 MiB on every fragment of a
+// flood. Implements io.Writer for the one-shot transport.
+type cappedTailBuffer struct {
+	buf     []byte
+	off     int // head offset: retained bytes are buf[off:]
+	dropped int64
+}
+
+// appendBytes is the unchecked internal append (never fails).
+func (b *cappedTailBuffer) appendBytes(p []byte) {
+	b.buf = append(b.buf, p...)
+	for len(b.buf)-b.off > replMaxRetainedBytes {
+		excess := len(b.buf) - b.off - replMaxRetainedBytes
+		b.off += excess
+		b.dropped += int64(excess)
+		if b.off >= 1<<20 {
+			b.buf = append(b.buf[:0], b.buf[b.off:]...)
+			b.off = 0
+		}
+	}
+}
+
+func (b *cappedTailBuffer) Write(p []byte) (int, error) {
+	b.appendBytes(p)
+	return len(p), nil
+}
+
+func (b *cappedTailBuffer) String() string { return string(b.buf[b.off:]) }
+
+// truncateTail removes the last n retained bytes (REPL end-marker
+// stripping: the marker portion of the final line sits at the buffer
+// tail by construction).
+func (b *cappedTailBuffer) truncateTail(n int) {
+	retained := len(b.buf) - b.off
+	if n < 0 {
+		n = 0
+	}
+	if n > retained {
+		n = retained
+	}
+	b.buf = b.buf[:len(b.buf)-n]
+}
+
 func readReplResponseWithProbe(stdout, stderr *bufio.Reader, nonce string, probe *timingProbe) (out, errOut string, status int, err error) {
 	type stdoutResult struct {
-		out    string
-		status int
-		err    error
+		out     string
+		dropped int64
+		status  int
+		err     error
 	}
 	type stderrResult struct {
-		out string
-		err error
+		out     string
+		dropped int64
+		err     error
 	}
 
 	// Nonce-qualified framing: only markers carrying this session's nonce
@@ -192,54 +261,123 @@ func readReplResponseWithProbe(stdout, stderr *bufio.Reader, nonce string, probe
 	stdoutPrefix := replEndStdoutPrefix + nonce + ":"
 	stderrMarker := replEndStdoutPrefix + nonce + replEndStdoutSuffix
 
-	stdoutDone := make(chan stdoutResult, 1)
-	go func() {
-		var outBuf strings.Builder
+	// drain reads one stream fragment-wise (ReadSlice, so a stream with
+	// no newline at all cannot grow memory inside the reader either —
+	// #572), appending raw fragments to a capped tail buffer while
+	// retaining only the current line's tail (replMarkerTailBytes) for
+	// marker detection. onLine is invoked with the completed line's
+	// retained tail (trailing '\r' trimmed) whenever a line completes
+	// (fragment ends with '\n', or the stream errors). It returns
+	// (done, markerIdx, status): when done, drain strips the marker
+	// portion — from markerIdx to the raw line end — from the buffer
+	// tail and returns (buf, true, status, nil). On stream error
+	// without a marker it returns (buf, false, 0, err).
+	drain := func(r *bufio.Reader, onLine func(lineTail []byte) (done bool, markerIdx int, status int)) (*cappedTailBuffer, bool, int, error) {
+		buf := &cappedTailBuffer{}
+		var lineTail []byte // retained tail of the current (incomplete) line
 		for {
-			line, rerr := stdout.ReadString('\n')
-			if len(line) > 0 && probe != nil {
-				probe.markBytes(len(line))
+			frag, rerr := r.ReadSlice('\n')
+			if len(frag) > 0 && probe != nil {
+				probe.markBytes(len(frag))
 			}
-			trimmed := strings.TrimRight(line, "\r\n")
-			if idx := strings.LastIndex(trimmed, stdoutPrefix); idx >= 0 && strings.HasSuffix(trimmed, replEndStdoutSuffix) {
-				code := strings.TrimSuffix(trimmed[idx+len(stdoutPrefix):], replEndStdoutSuffix)
-				if st, atoiErr := strconv.Atoi(code); atoiErr == nil {
-					outBuf.WriteString(trimmed[:idx])
-					stdoutDone <- stdoutResult{outBuf.String(), st, nil}
-					return
+			if len(frag) > 0 {
+				buf.appendBytes(frag)
+				if idx := bytes.LastIndexByte(frag, '\n'); idx >= 0 {
+					// The fragment completes at least one line: the
+					// completed line is the previous tail plus frag[:idx].
+					completed := append(lineTail, frag[:idx]...)
+					trimmed := bytes.TrimRight(completed, "\r")
+					if done, markerIdx, st := onLine(trimmed); done {
+						// Buffer tail currently ends with the raw
+						// completed line + '\n'. Strip from the
+						// marker start (trimmed coordinates) to the
+						// raw line end: remainder after the marker,
+						// every trimmed '\r', and the '\n'.
+						strip := len(completed) - markerIdx + 1 // +1: the '\n'
+						buf.truncateTail(strip)
+						return buf, true, st, nil
+					}
+					lineTail = append(lineTail[:0], frag[idx+1:]...)
+				} else {
+					lineTail = append(lineTail, frag...)
+				}
+				if len(lineTail) > replMarkerTailBytes {
+					lineTail = append(lineTail[:0], lineTail[len(lineTail)-replMarkerTailBytes:]...)
 				}
 			}
-			outBuf.WriteString(line)
 			if rerr != nil {
-				stdoutDone <- stdoutResult{outBuf.String(), 0, fmt.Errorf("winclient: REPL session ended before stdout end marker: %w", rerr)}
-				return
+				if errors.Is(rerr, bufio.ErrBufferFull) {
+					continue
+				}
+				// Stream ended: the incomplete final line (if any) is
+				// still checked against the marker before failing,
+				// mirroring the ReadString loop's last-line handling.
+				trimmed := bytes.TrimRight(lineTail, "\r")
+				if done, markerIdx, st := onLine(trimmed); done {
+					strip := len(lineTail) - markerIdx
+					buf.truncateTail(strip)
+					return buf, true, st, nil
+				}
+				return buf, false, 0, rerr
 			}
 		}
+	}
+
+	stdoutDone := make(chan stdoutResult, 1)
+	go func() {
+		buf, matched, st, derr := drain(stdout, func(lineTail []byte) (bool, int, int) {
+			idx := bytes.LastIndex(lineTail, []byte(stdoutPrefix))
+			if idx < 0 || !bytes.HasSuffix(lineTail, []byte(replEndStdoutSuffix)) {
+				return false, 0, 0
+			}
+			code := string(lineTail[idx+len(stdoutPrefix) : len(lineTail)-len(replEndStdoutSuffix)])
+			atoiSt, atoiErr := strconv.Atoi(code)
+			if atoiErr != nil {
+				return false, 0, 0
+			}
+			return true, idx, atoiSt
+		})
+		if derr != nil || !matched {
+			if derr == nil {
+				derr = fmt.Errorf("winclient: REPL session ended before stdout end marker")
+			}
+			stdoutDone <- stdoutResult{out: buf.String(), dropped: buf.dropped, err: fmt.Errorf("winclient: REPL session ended before stdout end marker: %w", derr)}
+			return
+		}
+		stdoutDone <- stdoutResult{out: buf.String(), dropped: buf.dropped, status: st}
 	}()
 
 	stderrDone := make(chan stderrResult, 1)
 	go func() {
-		var errBuf strings.Builder
-		for {
-			line, rerr := stderr.ReadString('\n')
-			if len(line) > 0 && probe != nil {
-				probe.markBytes(len(line))
+		buf, matched, _, derr := drain(stderr, func(lineTail []byte) (bool, int, int) {
+			if !bytes.HasSuffix(lineTail, []byte(stderrMarker)) {
+				return false, 0, 0
 			}
-			if trimmed := strings.TrimRight(line, "\r\n"); strings.HasSuffix(trimmed, stderrMarker) {
-				errBuf.WriteString(strings.TrimSuffix(trimmed, stderrMarker))
-				stderrDone <- stderrResult{errBuf.String(), nil}
-				return
+			return true, len(lineTail) - len(stderrMarker), 0
+		})
+		if derr != nil || !matched {
+			if derr == nil {
+				derr = fmt.Errorf("winclient: REPL session ended before stderr end marker")
 			}
-			errBuf.WriteString(line)
-			if rerr != nil {
-				stderrDone <- stderrResult{errBuf.String(), fmt.Errorf("winclient: REPL session ended before stderr end marker: %w", rerr)}
-				return
-			}
+			stderrDone <- stderrResult{out: buf.String(), dropped: buf.dropped, err: fmt.Errorf("winclient: REPL session ended before stderr end marker: %w", derr)}
+			return
 		}
+		stderrDone <- stderrResult{out: buf.String(), dropped: buf.dropped}
 	}()
 
 	so := <-stdoutDone
 	se := <-stderrDone
+	// Truncation notes are PREPENDED (#572 review): envelope error
+	// rendering keeps only the head of stderr (truncate(…, 2048)), so
+	// a note appended at the end of a >cap stderr would never surface.
+	var notes string
+	if so.dropped > 0 {
+		notes += fmt.Sprintf("[winclient: stdout truncated, first %d bytes dropped (cap %d bytes)]\n", so.dropped, replMaxRetainedBytes)
+	}
+	if se.dropped > 0 {
+		notes += fmt.Sprintf("[winclient: stderr truncated, first %d bytes dropped (cap %d bytes)]\n", se.dropped, replMaxRetainedBytes)
+	}
+	se.out = notes + se.out
 	if so.err != nil {
 		return so.out, se.out, 0, so.err
 	}

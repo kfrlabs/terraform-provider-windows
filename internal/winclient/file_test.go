@@ -248,8 +248,10 @@ func TestBuildFileSetScript_TargetDownloadRequiresChecksum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildFileSetScript: %v", err)
 	}
-	if !strings.Contains(script, "Invoke-WebRequest") {
-		t.Error("expected a target-side download")
+	// #572: target-side download streams via HttpClient with the
+	// target download cap (1 GiB, targetDownloadMaxBytes).
+	if !strings.Contains(script, "System.Net.Http.HttpClient") || !strings.Contains(script, "1073741824") {
+		t.Error("expected a streamed, size-capped target-side download")
 	}
 	// The URL is not secret and stays in the script body.
 	if !strings.Contains(script, "https://repo.example.com/app.msi") {

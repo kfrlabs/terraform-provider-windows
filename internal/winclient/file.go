@@ -293,7 +293,7 @@ const psFileAcquireDownload = `      try {
 func psFileAcquireDownloadBody(urlExpr, headersExpr, skipTLSExpr string) string {
 	return strings.NewReplacer(
 		"@@URL@@", urlExpr,
-		"@@DOWNLOAD@@", psInvokeDownload(urlExpr, headersExpr, skipTLSExpr, "$tmp"),
+		"@@DOWNLOAD@@", psInvokeDownload(urlExpr, headersExpr, skipTLSExpr, "$tmp", targetDownloadMaxBytes),
 	).Replace(psFileAcquireDownload)
 }
 
