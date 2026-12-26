@@ -206,15 +206,24 @@ func dscIntMin(pt string) int64 {
 //   - PSCredential-typed properties must arrive through creds (the
 //     credential_properties_wo map keyed by property name), never inline:
 //     an inline value is invalid_property with guidance.
+//   - String-typed secret properties may arrive through woStrings (the
+//     properties_wo map keyed by property name, issue #567): the value is
+//     merged into the coerced document (and so travels on the stdin
+//     properties line like every other property value, never in a script
+//     body). Only the exact normalised "string" type is accepted: a
+//     PSCredential target, a string[]/non-string target, an unknown name,
+//     or a name also present in props (ambiguous source) is
+//     invalid_property with guidance.
 //   - Mandatory schema properties (IsMandatory) with no value — neither in
-//     props nor, for credentials, in creds — are missing_property.
+//     props nor, for credentials, in creds (or, for strings, in woStrings)
+//     — are missing_property.
 //   - Values are coerced by normalised schema type (string, bool, integer
 //     with range checks, string[]/integer[]/bool[] arrays, embedded
 //     instances as one-level maps). Mismatches are invalid_value.
 //   - Non-empty ValueMap lists constrain the value (case-insensitive) and
 //     canonicalise string values to the schema entry; violations are
 //     invalid_value.
-func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential) (map[string]any, error) {
+func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, woStrings map[string]string) (map[string]any, error) {
 	ctx := map[string]string{"module": schema.ModuleName, "resource": schema.ResourceName}
 
 	// Index the supplied properties case-insensitively.
@@ -225,6 +234,10 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 	loweredCreds := make(map[string]string, len(creds))
 	for name := range creds {
 		loweredCreds[strings.ToLower(name)] = name
+	}
+	loweredWO := make(map[string]string, len(woStrings))
+	for name := range woStrings {
+		loweredWO[strings.ToLower(name)] = name
 	}
 
 	// Unknown properties fail before anything else, so a typo can never
@@ -277,6 +290,54 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 			)
 		}
 	}
+	// Write-only string secrets (issue #567): each name must exist, target
+	// an exact "string" schema property (not a PSCredential, not an array,
+	// not any other type), and must not also be supplied through plain
+	// properties (ambiguous source).
+	woNames := make([]string, 0, len(woStrings))
+	for name := range woStrings {
+		woNames = append(woNames, name)
+	}
+	sort.Strings(woNames)
+	for _, name := range woNames {
+		sp := schema.Property(name)
+		if sp == nil {
+			return nil, NewDSCResourceError(
+				DSCResourceErrorInvalidProperty,
+				fmt.Sprintf("properties_wo[%q] names no property of DSC resource %q (module %q).",
+					name, schema.ResourceName, schema.ModuleName),
+				nil,
+				extendDSCContext(ctx, map[string]string{"property": name}),
+			)
+		}
+		if sp.IsCredential() {
+			return nil, NewDSCResourceError(
+				DSCResourceErrorInvalidProperty,
+				fmt.Sprintf("properties_wo[%q] targets DSC property %q, which is a PSCredential: pass it through credential_properties_wo[%q] instead.",
+					name, sp.Name, sp.Name),
+				nil,
+				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+			)
+		}
+		if sp.PropertyType != "string" {
+			return nil, NewDSCResourceError(
+				DSCResourceErrorInvalidProperty,
+				fmt.Sprintf("properties_wo[%q] targets DSC property %q of type %q: only exact string properties accept write-only values. Array-typed or non-string secret properties must be passed through properties (the provider warns about secret-sounding plain property names).",
+					name, sp.Name, sp.PropertyType),
+				nil,
+				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+			)
+		}
+		if _, dup := lowered[strings.ToLower(sp.Name)]; dup {
+			return nil, NewDSCResourceError(
+				DSCResourceErrorInvalidProperty,
+				fmt.Sprintf("DSC property %q is supplied in both properties and properties_wo: remove it from properties so the secret has a single source.",
+					sp.Name),
+				nil,
+				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+			)
+		}
+	}
 
 	out := make(map[string]any, len(props))
 	for i := range schema.Properties {
@@ -296,6 +357,16 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 		}
 		rawName, ok := lowered[strings.ToLower(sp.Name)]
 		if !ok {
+			// A write-only string secret satisfies the property (and any
+			// mandatory requirement) without appearing in plain properties.
+			if woName, wok := loweredWO[strings.ToLower(sp.Name)]; wok {
+				coerced, err := coerceDSCValue(sp, woStrings[woName], ctx)
+				if err != nil {
+					return nil, err
+				}
+				out[sp.Name] = coerced
+				continue
+			}
 			if sp.Mandatory {
 				return nil, NewDSCResourceError(
 					DSCResourceErrorMissingProperty,
@@ -544,11 +615,23 @@ func extendDSCContext(ctx map[string]string, extra map[string]string) map[string
 // the Key-marked properties present in props, else the mandatory properties
 // present in props, else every supplied property. Matching is
 // case-insensitive; returned keys use the schema canonical casing when
-// known. Credential values never feed the ID.
-func DSCKeyProperties(schema *DSCResourceSchema, props map[string]any) map[string]any {
+// known. Credential values never feed the ID, and neither do write-only
+// string secret values (woNames, issue #567): those properties are
+// excluded from key selection entirely, exactly like PSCredential
+// properties, so rotating a secret never changes the ID. Accepted
+// consequence (credential precedent): a write-only property that is the
+// resource's sole Key property contributes nothing to the hash, so two
+// instances differing only there collide on ID — secret values must never
+// hash into the ID/state, so properties_wo must not be used as the sole
+// identity key (documented in the properties_wo schema description).
+func DSCKeyProperties(schema *DSCResourceSchema, props map[string]any, woNames []string) map[string]any {
 	lowered := make(map[string]string, len(props))
 	for name := range props {
 		lowered[strings.ToLower(name)] = name
+	}
+	woSet := make(map[string]bool, len(woNames))
+	for _, n := range woNames {
+		woSet[strings.ToLower(n)] = true
 	}
 	collect := func(names []string) map[string]any {
 		out := make(map[string]any, len(names))
@@ -564,7 +647,7 @@ func DSCKeyProperties(schema *DSCResourceSchema, props map[string]any) map[strin
 	var keys, mandatory []string
 	for i := range schema.Properties {
 		sp := &schema.Properties[i]
-		if sp.IsCredential() {
+		if sp.IsCredential() || woSet[strings.ToLower(sp.Name)] {
 			continue
 		}
 		if sp.IsKey {
@@ -584,6 +667,9 @@ func DSCKeyProperties(schema *DSCResourceSchema, props map[string]any) map[strin
 	names := make([]string, 0, len(props))
 	for name, v := range props {
 		if v == nil {
+			continue
+		}
+		if woSet[strings.ToLower(name)] {
 			continue
 		}
 		if sp := schema.Property(name); sp != nil && sp.IsCredential() {
@@ -697,11 +783,28 @@ func isDSCCredentialLike(m map[string]any) bool {
 	return hasUser && hasPass
 }
 
+// dscSecretLikeName reports whether a DSC property name contains a
+// secret-sounding substring (DSCSecretNameSubstrings, case-insensitive —
+// issue #567). Shared semantics with the provider's plan-time warning
+// validator, which iterates the same exported list.
+func dscSecretLikeName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, sub := range DSCSecretNameSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // redactDSCValue recursively redacts a Get-output value: credential-like
-// maps are dropped (reported as not kept), null map values are omitted at
-// every level, null array elements are skipped, and nested maps and arrays
-// are walked to any depth.
-func redactDSCValue(v any) (any, bool) {
+// maps are dropped (reported as not kept), map entries whose key is in
+// dropNames (lower-cased write-only string secret names, issue #567) or
+// whose key is secret-sounding (nested entries carry no schema type, so
+// the name-only heuristic applies to them) are dropped at every level,
+// null map values are omitted at every level, null array elements are
+// skipped, and nested maps and arrays are walked to any depth.
+func redactDSCValue(v any, dropNames map[string]bool) (any, bool) {
 	if v == nil {
 		return nil, false
 	}
@@ -714,7 +817,10 @@ func redactDSCValue(v any) (any, bool) {
 			if nv == nil {
 				continue
 			}
-			if rv, ok := redactDSCValue(nv); ok {
+			if dropNames[strings.ToLower(k)] || dscSecretLikeName(k) {
+				continue
+			}
+			if rv, ok := redactDSCValue(nv, dropNames); ok {
 				out[k] = rv
 			}
 		}
@@ -726,7 +832,7 @@ func redactDSCValue(v any) (any, bool) {
 			if e == nil {
 				continue
 			}
-			if rv, ok := redactDSCValue(e); ok {
+			if rv, ok := redactDSCValue(e, dropNames); ok {
 				out = append(out, rv)
 			}
 		}
@@ -736,10 +842,25 @@ func redactDSCValue(v any) (any, bool) {
 }
 
 // RedactDSCState returns a copy of the Invoke-DscResource -Method Get output
-// safe to persist: PSCredential values (including nested ones) are dropped
-// and null-valued keys are omitted. Keys keep the schema canonical casing
-// when known, otherwise the host casing.
-func RedactDSCState(schema *DSCResourceSchema, state map[string]any) map[string]any {
+// safe to persist. Three drop rules (issue #567): (1) PSCredential-typed
+// values (including nested credential-like maps) are dropped; (2)
+// write-only string secret values named in woNames (case-insensitive exact
+// key match, top level and inside nested embedded maps alike) are dropped;
+// (3) heuristic, always on: any string-typed property whose name is
+// secret-sounding (DSCSecretNameSubstrings, case-insensitive substring) is
+// dropped even when not named in woNames — this covers plain-configured
+// string secrets, the windows_dsc_resource data source (which carries no
+// write-only names), and refreshes before any post-#567 apply recorded
+// names. The heuristic is type-gated (exact "string" only: a boolean
+// PasswordNeverExpires or an integer TokenExpiryHours is retained);
+// nested embedded entries carry no schema type, so there the name-only
+// heuristic applies. Null-valued keys are omitted. Keys keep the schema
+// canonical casing when known, otherwise the host casing.
+func RedactDSCState(schema *DSCResourceSchema, state map[string]any, woNames []string) map[string]any {
+	dropNames := make(map[string]bool, len(woNames))
+	for _, n := range woNames {
+		dropNames[strings.ToLower(n)] = true
+	}
 	out := make(map[string]any, len(state))
 	for k, v := range state {
 		if v == nil {
@@ -758,9 +879,21 @@ func RedactDSCState(schema *DSCResourceSchema, state map[string]any) map[string]
 		if sp.IsCredential() {
 			continue
 		}
+		if dropNames[strings.ToLower(sp.Name)] {
+			// Write-only string secret (issue #567): never persist the
+			// value the host echoes back in Get output.
+			continue
+		}
+		if sp.PropertyType == "string" && dscSecretLikeName(sp.Name) {
+			// Always-on heuristic (issue #567): string-typed
+			// secret-sounding properties are dropped even without a
+			// recorded write-only name (data source path, plain-configured
+			// secrets, pre-first-apply refreshes).
+			continue
+		}
 		name := sp.Name
 		if m, ok := v.(map[string]any); ok {
-			if rv, keep := redactDSCValue(m); keep {
+			if rv, keep := redactDSCValue(m, dropNames); keep {
 				if rm, ok := rv.(map[string]any); ok {
 					out[name] = rm
 				} else {
@@ -770,7 +903,7 @@ func RedactDSCState(schema *DSCResourceSchema, state map[string]any) map[string]
 			continue
 		}
 		if arr, ok := v.([]any); ok {
-			if rv, keep := redactDSCValue(arr); keep {
+			if rv, keep := redactDSCValue(arr, dropNames); keep {
 				out[name] = rv
 			}
 			continue

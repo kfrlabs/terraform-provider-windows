@@ -182,6 +182,34 @@ All notable changes to this project will be documented in this file.
   create (`certificate_no_private_key`) instead of importing keyless —
   such a resource would be replaced on every plan — so public-only
   material must use `certificate_pem`.
+- `windows_dsc_resource` (#567): string-typed DSC secret properties can now
+  be supplied through the new write-only `properties_wo` map (with the
+  `properties_wo_version` rotation counter, mirroring
+  `credential_properties_wo`) instead of plain `properties`, so their
+  values never persist in state or plan; `current_state_json` redacts them
+  (the property names — never values — are remembered in provider private
+  state so refresh redacts too), and they never feed the Terraform ID
+  hash. A name-only plan-time warning flags secret-sounding names
+  (`password`/`secret`/`token`/`apikey`/`api_key`/`credential`) left in
+  plain `properties` or `destroy_properties` (false positives possible,
+  e.g. a boolean `PasswordNeverExpires`). As a backstop, Get-output
+  redaction is always on for string-typed secret-sounding properties
+  regardless of recorded names, covering the data source and refreshes
+  predating the first post-upgrade apply (non-string types such as a
+  boolean `PasswordNeverExpires` are retained). Residuals: no real DSC
+  module fixture was available to verify against (coverage is
+  synthetic-schema unit tests; hosts echoing write-only values from `Get`
+  in cleartext is assumed, not observed); array-typed (`string[]`) secret
+  properties have no write-only channel and stay in plain `properties`
+  (warning only); `destroy_properties` has no write-only channel
+  (warning only); a write-only property used as the sole identity (Key)
+  property contributes nothing to the ID hash (credential precedent), so
+  instances differing only there collide; innocuous-named string secrets
+  (e.g. a `Value` or `Passphrase` property containing no listed substring)
+  are name-heuristic blind spots — the resource path covers them only
+  after the first apply recorded their exact names, while the data source
+  and pre-first-apply refresh cannot. The PSCredential flow
+  (`credential_properties_wo`) is unchanged.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

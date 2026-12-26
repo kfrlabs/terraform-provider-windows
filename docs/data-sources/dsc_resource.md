@@ -65,7 +65,7 @@ output "dsc_resource_info" {
 
 ### Read-Only
 
-- `current_state_json` (String) Redacted Invoke-DscResource -Method Get output as canonical JSON (credential-like values dropped, nulls omitted, schema-declared properties only). Informational only.
+- `current_state_json` (String) Redacted Invoke-DscResource -Method Get output as canonical JSON (credential-like values dropped, secret-sounding string-typed property values dropped by name heuristic — innocuous property names are not covered — nulls omitted, schema-declared properties only). Informational only.
 - `id` (String) Data source identifier, synthesised by the provider (not configured).
 - `in_desired_state` (Boolean) Outcome of the Invoke-DscResource -Method Test call: true when the host reports the desired state for the given properties.
 - `reboot_required` (Boolean) Whether the Test path reported RebootRequired. Advisory only: the provider never reboots the node.

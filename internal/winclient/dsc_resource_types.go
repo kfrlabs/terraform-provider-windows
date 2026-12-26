@@ -237,6 +237,15 @@ type DSCredential struct {
 	Password string
 }
 
+// DSCSecretNameSubstrings are the lower-case substrings that mark a DSC
+// property name as possibly secret-bearing (issue #567). Single source for
+// both the provider's plan-time warning validator (which references this
+// list) and the always-on heuristic redaction in RedactDSCState: a name
+// containing any of these substrings (case-insensitive) is treated as
+// secret-sounding. Keep the list identical everywhere by referencing this
+// variable, never by copying it.
+var DSCSecretNameSubstrings = []string{"password", "secret", "token", "apikey", "api_key", "credential"}
+
 // DSCEnsureInput carries the desired configuration for one DSC resource
 // instance. It is consumed by Ensure and Read.
 type DSCEnsureInput struct {
@@ -260,6 +269,22 @@ type DSCEnsureInput struct {
 	// Credentials maps a PSCredential property name to its value. The map
 	// key is the DSC property name.
 	Credentials map[string]DSCredential
+
+	// PropertiesWO maps a string-typed DSC property name to its secret
+	// value (the properties_wo write-only channel, issue #567). Values are
+	// merged into the coerced properties document by CoerceDSCProperties
+	// (so they reach the host on the stdin properties line, never in a
+	// script body) but never feed the Terraform ID hash and are dropped
+	// from the Get output by redaction. Only exact "string" schema types
+	// are accepted; string[] secret properties are not supported here.
+	PropertiesWO map[string]string
+
+	// SecretPropertyNames lists additional property names (case-insensitive)
+	// whose values must be dropped from the Get output even when no value
+	// is supplied through PropertiesWO — the names-only channel the
+	// provider refresh path uses (WriteOnly values are unavailable at
+	// refresh time, but the names are remembered provider-side).
+	SecretPropertyNames []string
 }
 
 // DSCEnsureResult holds the observed outcome of an Ensure or Read operation.
@@ -275,7 +300,8 @@ type DSCEnsureResult struct {
 	InDesiredState bool
 
 	// CurrentState is the redacted Invoke-DscResource -Method Get output:
-	// credential values are null-dropped and null-valued keys are omitted.
+	// credential and write-only string secret values are dropped and
+	// null-valued keys are omitted.
 	CurrentState map[string]any
 
 	// RebootRequired mirrors the RebootRequired flag reported by

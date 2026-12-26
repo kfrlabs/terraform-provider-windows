@@ -384,9 +384,12 @@ func (d *DSCResourceClient) dscGet(ctx context.Context, module, version, resourc
 
 // dscPrepare coerces and validates the desired properties and composes the
 // stdin payload shared by Test/Set/Get. It returns the coerced properties
-// (schema-canonical keys) and the two-line stdin document.
-func dscPrepare(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential) (map[string]any, string, error) {
-	coerced, err := CoerceDSCProperties(schema, props, creds)
+// (schema-canonical keys) and the two-line stdin document. Write-only
+// string secrets (woStrings, issue #567) are merged into the coerced
+// document by CoerceDSCProperties, so they travel on the first stdin line
+// with the other property values and never enter a script body.
+func dscPrepare(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, woStrings map[string]string) (map[string]any, string, error) {
+	coerced, err := CoerceDSCProperties(schema, props, creds, woStrings)
 	if err != nil {
 		return nil, "", err
 	}
@@ -473,7 +476,7 @@ func (d *DSCResourceClient) Ensure(ctx context.Context, input DSCEnsureInput) (*
 	if err != nil {
 		return nil, err
 	}
-	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials)
+	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, input.PropertiesWO)
 	if err != nil {
 		return nil, err
 	}
@@ -486,9 +489,9 @@ func (d *DSCResourceClient) Ensure(ctx context.Context, input DSCEnsureInput) (*
 		return nil, err
 	}
 	return &DSCEnsureResult{
-		ID:                    BuildDSCResourceID(schema.ModuleName, schema.ResourceName, DSCKeyProperties(schema, coerced)),
+		ID:                    BuildDSCResourceID(schema.ModuleName, schema.ResourceName, DSCKeyProperties(schema, coerced, dscWOPropertyNames(input))),
 		InDesiredState:        true,
-		CurrentState:          RedactDSCState(schema, raw),
+		CurrentState:          RedactDSCState(schema, raw, dscRedactNames(input)),
 		RebootRequired:        reboot,
 		ResolvedModuleVersion: schema.ModuleVersion,
 	}, nil
@@ -519,7 +522,7 @@ func (d *DSCResourceClient) Read(ctx context.Context, input DSCEnsureInput) (*DS
 	if err != nil {
 		return nil, err
 	}
-	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials)
+	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, input.PropertiesWO)
 	if err != nil {
 		return nil, err
 	}
@@ -532,9 +535,9 @@ func (d *DSCResourceClient) Read(ctx context.Context, input DSCEnsureInput) (*DS
 		return nil, err
 	}
 	return &DSCEnsureResult{
-		ID:                    BuildDSCResourceID(schema.ModuleName, schema.ResourceName, DSCKeyProperties(schema, coerced)),
+		ID:                    BuildDSCResourceID(schema.ModuleName, schema.ResourceName, DSCKeyProperties(schema, coerced, dscWOPropertyNames(input))),
 		InDesiredState:        desired,
-		CurrentState:          RedactDSCState(schema, raw),
+		CurrentState:          RedactDSCState(schema, raw, dscRedactNames(input)),
 		RebootRequired:        reboot,
 		ResolvedModuleVersion: schema.ModuleVersion,
 	}, nil
@@ -572,10 +575,45 @@ func (d *DSCResourceClient) Delete(ctx context.Context, input DSCDeleteInput) er
 		}
 		return err
 	}
-	dscCoerced, stdin, err := dscPrepare(schema, props, creds)
+	// No write-only string secrets at destroy time (issue #567): the
+	// properties_wo channel is unavailable during destroy, exactly like
+	// credential_properties_wo. A destroy configuration needing such a
+	// value fails closed in coercion (missing_property when mandatory).
+	dscCoerced, stdin, err := dscPrepare(schema, props, creds, nil)
 	if err != nil {
 		return err
 	}
 	_, err = d.dscConverge(ctx, schema, dscCoerced, stdin)
 	return err
+}
+
+// dscWOPropertyNames returns the sorted write-only string property names
+// carried by input (values discarded): the names excluded from the ID
+// hash, credential-style.
+func dscWOPropertyNames(input DSCEnsureInput) []string {
+	names := make([]string, 0, len(input.PropertiesWO))
+	for name := range input.PropertiesWO {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// dscRedactNames returns every property name whose Get-output value must
+// be dropped from state: the write-only names supplied with values plus
+// the names-only SecretPropertyNames the refresh path carries (issue
+// #567). Names only — never values.
+func dscRedactNames(input DSCEnsureInput) []string {
+	names := dscWOPropertyNames(input)
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		seen[strings.ToLower(n)] = true
+	}
+	for _, n := range input.SecretPropertyNames {
+		if !seen[strings.ToLower(n)] {
+			seen[strings.ToLower(n)] = true
+			names = append(names, n)
+		}
+	}
+	return names
 }
