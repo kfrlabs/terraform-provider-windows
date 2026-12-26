@@ -128,7 +128,8 @@ func (d *windowsLocalGroupMemberDataSource) Configure(_ context.Context, req dat
 // Resolution flow:
 //  1. ResolveGroup(ctx, c, groupName) → GroupState with SID.
 //  2. member.List(ctx, groupSID) → all current members.
-//  3. Match by MemberName (case-insensitive). Not found → AddError.
+//  3. Match by MemberName (case-insensitive, one-way bare fallback, #547).
+//     Zero matches → not-found AddError; several → ambiguous AddError.
 func (d *windowsLocalGroupMemberDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsLocalGroupMemberDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
@@ -181,13 +182,21 @@ func (d *windowsLocalGroupMemberDataSource) Read(ctx context.Context, req dataso
 		return
 	}
 
-	// Step 3: find the member by name (case-insensitive).
+	// Step 3: find the member by name (case-insensitive). Collect every
+	// match: a bare name that matches members under more than one qualifier
+	// is ambiguous and must error rather than silently read the first (#547).
 	var found *winclient.LocalGroupMemberState
-	for _, m := range members {
-		if memberNameMatches(m.MemberName, memberName) {
-			found = m
-			break
-		}
+	if matches := localGroupMemberNameMatches(members, memberName); len(matches) > 1 {
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source ambiguous: windows_local_group_member — member %q matches multiple members in group %q", memberName, groupName),
+			fmt.Sprintf("Member name %q matches %d members in group %q (SID %s): %s. "+
+				"Qualify member_name with its domain or machine exactly as listed (e.g. \"CORP\\alice\") to select one.",
+				memberName, len(matches), groupName, gs.SID,
+				localGroupMemberCandidateList(matches)),
+		)
+		return
+	} else if len(matches) == 1 {
+		found = matches[0]
 	}
 
 	if found == nil {

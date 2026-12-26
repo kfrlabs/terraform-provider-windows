@@ -321,7 +321,10 @@ func TestFileACLIdentityMatches(t *testing.T) {
 		// The machine name of the test container changes on every start, so a
 		// bare name has to match its qualified form.
 		{"bare vs qualified", "tfacc", "AAA2DFF92841\\tfacc", "S-1-5-21-1-2-3-1001", true},
-		{"qualified vs other machine", "OTHERHOST\\tfacc", "AAA2DFF92841\\tfacc", "S-1-5-21-1-2-3-1001", true},
+		{"qualified vs other machine does not match (#547)", "OTHERHOST\\tfacc", "AAA2DFF92841\\tfacc", "S-1-5-21-1-2-3-1001", false},
+		{"qualified cross-domain does not match (#547)", "DOMAINE1\\svc-app", "DOMAINE2\\svc-app", "S-1-5-21-1-2-3-1001", false},
+		{"qualified requested vs bare observed does not match (#547)", "DOMAINE1\\svc-app", "svc-app", "S-1-5-21-1-2-3-1001", false},
+		{"bare declared still matches qualified observed (#547)", "svc-app", "DOMAINE2\\svc-app", "S-1-5-21-1-2-3-1001", true},
 		// A SID that does not match is never the same trustee, whatever the name.
 		{"wrong sid", "S-1-5-32-545", "BUILTIN\\Administrators", "S-1-5-32-544", false},
 		{"different account", "svc_app", "AAA2DFF92841\\tfacc", "S-1-5-21-1-2-3-1001", false},
@@ -460,6 +463,41 @@ func TestReconcileFileACLRules(t *testing.T) {
 		got := reconcileFileACLRules(ctx, declared, undeclared, winclient.FileACLModeAdditive, &diags)
 		if len(got) != 1 {
 			t.Errorf("got %d rules, want 1: an unmanaged entry is not drift in additive mode", len(got))
+		}
+	})
+
+	// #547: a qualified declared identity must not match the same account
+	// name under a different qualifier, even in authoritative mode with
+	// otherwise identical rights. The declared block is dropped as vanished
+	// and the observed entry surfaces as undeclared drift (by SID).
+	t.Run("qualified declared identity does not match another domain in authoritative mode (#547)", func(t *testing.T) {
+		qualified := []windowsFileACLRuleModel{{
+			Identity:    types.StringValue("DOMAINE1\\svc-app"),
+			Rights:      rightsSet(t, "Modify"),
+			Type:        types.StringValue(winclient.FileACLTypeAllow),
+			Inheritance: types.StringNull(),
+			Propagation: types.StringValue(winclient.FileACLPropagationNone),
+		}}
+		st := &winclient.FileACLState{
+			TargetType: winclient.FileACLTargetFile,
+			AccessRules: []winclient.FileACLAccessRule{{
+				Identity: "DOMAINE2\\svc-app", IdentitySID: "S-1-5-21-9-9-9-2002",
+				AccessMask: 197055, Rights: []string{"Modify"},
+				Type:        winclient.FileACLTypeAllow,
+				Inheritance: winclient.FileACLInheritanceNone, Propagation: winclient.FileACLPropagationNone,
+			}},
+		}
+		var diags diag.Diagnostics
+		got := reconcileFileACLRules(ctx, qualified, st, winclient.FileACLModeAuthoritative, &diags)
+		if diags.HasError() {
+			t.Fatalf("diagnostics: %v", diags)
+		}
+		if len(got) != 1 {
+			t.Fatalf("got %d rules, want 1 (declared dropped, observed reported as drift)", len(got))
+		}
+		if got[0].Identity.ValueString() != "S-1-5-21-9-9-9-2002" {
+			t.Errorf("identity = %q, want the observed entry's SID: the qualified declared block must not have matched DOMAINE2\\svc-app",
+				got[0].Identity.ValueString())
 		}
 	})
 

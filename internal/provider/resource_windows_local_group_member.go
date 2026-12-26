@@ -572,21 +572,33 @@ func (r *windowsLocalGroupMemberResource) ImportState(
 		return
 	}
 
-	// Step 3: Find the requested member by SID or display name.
+	// Step 3: Find the requested member by SID or display name. A SID is
+	// exact and unique, so the first hit wins; a name lookup must collect
+	// every match and refuse an ambiguous one instead of binding the first
+	// (#547).
 	memberIsSID := strings.HasPrefix(memberStr, "S-")
 	var found *winclient.LocalGroupMemberState
-	for _, m := range members {
-		if memberIsSID {
+	if memberIsSID {
+		for _, m := range members {
 			if strings.EqualFold(m.MemberSID, memberStr) {
 				found = m
 				break
 			}
-		} else {
-			if memberNameMatches(m.MemberName, memberStr) {
-				found = m
-				break
-			}
 		}
+	} else if matches := localGroupMemberNameMatches(members, memberStr); len(matches) > 1 {
+		resp.Diagnostics.AddError(
+			"Cannot import windows_local_group_member: member is ambiguous",
+			fmt.Sprintf(
+				"Member %q matches %d members in group %q (SID: %s): %s. "+
+					"Re-run the import with one of the candidate names exactly as listed, "+
+					"or with the member SID (\"<group>/<member_sid>\").",
+				memberStr, len(matches), groupStr, groupSID,
+				localGroupMemberCandidateList(matches),
+			),
+		)
+		return
+	} else if len(matches) == 1 {
+		found = matches[0]
 	}
 
 	if found == nil {
@@ -671,13 +683,48 @@ func bareAccountName(s string) string {
 // memberNameMatches reports whether a member returned by List matches the
 // requested lookup name. Get-LocalGroupMember reports member names in the
 // qualified form "MACHINE\user" / "DOMAIN\user", so an exact case-insensitive
-// match is tried first, then a bare-account comparison so a bare "user" lookup
-// still matches a qualified "MACHINE\user" result.
+// match is tried first. The bare-account fallback is one-way (#547): only a
+// bare requested name ("user") falls back to matching a qualified actual
+// ("MACHINE\user"). A qualified requested name ("CORP\user") must match
+// exactly; it never matches the same account name under a different
+// qualifier, which may be a different principal.
 func memberNameMatches(actualName, requested string) bool {
 	if strings.EqualFold(actualName, requested) {
 		return true
 	}
-	return strings.EqualFold(bareAccountName(actualName), bareAccountName(requested))
+	if strings.Contains(requested, `\`) {
+		return false
+	}
+	return strings.EqualFold(bareAccountName(actualName), requested)
+}
+
+// localGroupMemberNameMatches returns every listed member whose name matches
+// requested per memberNameMatches, without stopping at the first hit.
+// Callers that select a single member (ImportState and the data source)
+// must treat more than one match as ambiguous rather than silently binding
+// the first (#547): they report every candidate so the operator can qualify
+// the name or, for import, use the member SID form.
+func localGroupMemberNameMatches(members []*winclient.LocalGroupMemberState, requested string) []*winclient.LocalGroupMemberState {
+	var matches []*winclient.LocalGroupMemberState
+	for _, m := range members {
+		if memberNameMatches(m.MemberName, requested) {
+			matches = append(matches, m)
+		}
+	}
+	return matches
+}
+
+// localGroupMemberCandidateList renders ambiguous matches for a diagnostic,
+// naming each candidate by its reported name and SID.
+func localGroupMemberCandidateList(matches []*winclient.LocalGroupMemberState) string {
+	parts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		// Quoted verbatim (not %q) so the operator can retype the candidate
+		// name exactly as listed; Windows account names cannot contain a
+		// double quote.
+		parts = append(parts, fmt.Sprintf("\"%s\" (SID %s)", m.MemberName, m.MemberSID))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // parseCompositeID splits a composite resource ID "<group_sid>/<member_sid>"

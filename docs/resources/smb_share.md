@@ -78,7 +78,7 @@ resource "windows_smb_share" "scratch" {
 - `description` (String) Free-form description of the share (≤256 characters).
 - `encrypt_data` (Boolean) Whether SMB encryption is required for the share. Defaults to `false`; enabling it (`true`) is recommended whenever the share carries sensitive data.
 - `folder_enumeration_mode` (String) Whether users see only the files they can read (`AccessBased`) or everything (`Unrestricted`, the default).
-- `full_access` (Set of String) Trustees granted full share access, as SIDs (`S-1-5-32-544`), qualified names (`BUILTIN\Administrators`, `DOMAIN\user`) or bare local names. Compared by SID: renaming or re-qualifying an account does not produce a spurious diff. Authoritative when any access set is configured; unmanaged when all four are omitted.
+- `full_access` (Set of String) Trustees granted full share access, as SIDs (`S-1-5-32-544`), qualified names (`BUILTIN\Administrators`, `DOMAIN\user`) or bare local names. Compared by SID: renaming or re-qualifying an account spelled as a SID (which matches regardless of its current name or qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a qualified identity does produce a diff. Authoritative when any access set is configured; unmanaged when all four are omitted.
 - `no_access` (Set of String) Trustees explicitly denied share access (`Block-SmbShareAccess`). Same identity semantics as `full_access`.
 - `read_access` (Set of String) Trustees granted read share access. Same identity semantics as `full_access`.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))

@@ -128,6 +128,25 @@ All notable changes to this project will be documented in this file.
   `terraform destroy` will refuse. Member servers and workstations are
   unchanged: the guard only fires at `DomainRole >= 4`. Out of scope:
   `windows_local_group_member` is unaffected by this change.
+- `windows_local_group_member`, `windows_file_acl`,
+  `windows_smb_share` (#547): identity
+  matching is now strict about qualifiers. A qualified declared identity
+  (`DOMAINE1\svc-app`) no longer matches the same account name reported
+  under a different domain or machine qualifier — previously the bare
+  account name was compared on both sides, so `DOMAINE1\svc-app` ACEs could
+  silently match a different domain's trustee (including in FileACL
+  authoritative reconciliation), and a qualified group-member lookup could
+  bind another host's or domain's same-named member. The bare fallback is
+  now one-way: a bare declared/requested name still matches a qualified
+  observed name, and exact (case-insensitive) qualified names and SIDs
+  match as before. Tradeoff: qualified local identities stop matching
+  after a machine rename — use a bare name or a SID for those, both of
+  which are still supported. Additionally, a bare
+  `windows_local_group_member` import ID or data-source `member_name`
+  that matches members under multiple qualifiers now errors as ambiguous
+  (listing every candidate name and SID) instead of silently binding the
+  first match; qualify the name or use the member SID import form. The
+  same-class fix applies to `windows_smb_share` trustee matching.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

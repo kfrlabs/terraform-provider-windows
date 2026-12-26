@@ -256,8 +256,11 @@ func windowsFileACLSchemaDefinition(ctx context.Context) schema.Schema {
 							},
 							MarkdownDescription: "Trustee, as a SID (`S-1-5-32-544`), a qualified name " +
 								"(`DOMAIN\\user`, `NT AUTHORITY\\SYSTEM`) or a bare local name. It is resolved " +
-								"on the target and compared by SID, so renaming or re-qualifying an account does " +
-								"not produce a spurious diff.",
+								"on the target and compared by SID, so renaming or re-qualifying an account " +
+								"spelled as a SID (which matches regardless of its current name or qualifier) " +
+								"or a bare name (which matches any qualifier) does not produce a spurious diff. " +
+								"A qualified name must match exactly (case-insensitively), so renaming or " +
+								"re-qualifying a qualified identity does produce a diff.",
 						},
 						"rights": schema.SetAttribute{
 							Required:    true,
@@ -1005,9 +1008,13 @@ func fileACLMatchRule(block windowsFileACLRuleModel, observed []winclient.FileAC
 // fileACLIdentityMatches compares a declared identity against an observed one.
 //
 // The SID is authoritative. Names are compared case-insensitively, and a bare
-// name is accepted against a qualified one: the machine name of the host is not
-// something a configuration should have to spell out, and it changes on every
-// start of the disposable container used for acceptance tests.
+// declared name is accepted against a qualified observed one: the machine name
+// of the host is not something a configuration should have to spell out, and
+// it changes on every start of the disposable container used for acceptance
+// tests. The fallback is one-way (#547): a qualified declared name
+// ("DOMAINE1\svc-app") must match the observed name exactly — it never
+// matches the same account name under a different qualifier, which may be a
+// different trustee.
 func fileACLIdentityMatches(declared, observedName, observedSID string) bool {
 	d := strings.TrimSpace(declared)
 	if d == "" {
@@ -1018,6 +1025,11 @@ func fileACLIdentityMatches(declared, observedName, observedSID string) bool {
 	}
 	// A SID that does not match the observed SID is never the same trustee.
 	if isFileACLSID(d) {
+		return false
+	}
+	// A qualified declared name matches only the exact observed name (or
+	// SID) above; there is no bare fallback for it (#547).
+	if strings.Contains(d, `\`) {
 		return false
 	}
 	return strings.EqualFold(fileACLBareName(d), fileACLBareName(observedName))
