@@ -539,6 +539,44 @@ func TestBuildOnEventFragment_ContainsXMLElements(t *testing.T) {
 	}
 }
 
+// #550: an OnEvent-only Update must replace, not accumulate: the
+// fragment purges existing EventTrigger nodes before appending, and
+// the purge-all mode (OnEvent-only updates, where Set-ScheduledTask
+// ran without -Trigger) removes every existing trigger element.
+func TestBuildOnEventFragment_PurgesExistingTriggers(t *testing.T) {
+	triggers := []ScheduledTaskTriggerInput{
+		{Type: "OnEvent", Subscription: "<QueryList/>"},
+	}
+	got := buildOnEventFragment("MyTask", `\`, triggers)
+	for _, want := range []string{
+		"RemoveChild($_stOldEt)",
+		"$_stOldEt.LocalName -eq 'EventTrigger'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("default fragment must contain purge fragment %q, got: %s", want, got)
+		}
+	}
+	// The purge must run before the append loop, after the Triggers
+	// node is resolved.
+	purgeIdx := strings.Index(got, "RemoveChild($_stOldEt)")
+	appendIdx := strings.Index(got, "$_stTrigNode.AppendChild($_stEtNode)")
+	ensureIdx := strings.Index(got, "if ($null -eq $_stTrigNode)")
+	if ensureIdx < 0 || ensureIdx >= purgeIdx || purgeIdx >= appendIdx {
+		t.Errorf("purge must sit between Triggers-node resolution (%d) and append (%d), got purge at %d", ensureIdx, appendIdx, purgeIdx)
+	}
+	if strings.Contains(got, "NodeType -eq 'Element'") {
+		t.Errorf("default (mixed/create) fragment must not purge non-event triggers, got: %s", got)
+	}
+
+	all := buildOnEventFragmentMode("MyTask", `\`, triggers, true)
+	if !strings.Contains(all, "$_stOldEt.NodeType -eq 'Element'") {
+		t.Errorf("purge-all fragment must remove every trigger element, got: %s", all)
+	}
+	if !strings.Contains(all, "RemoveChild($_stOldEt)") {
+		t.Errorf("purge-all fragment must call RemoveChild, got: %s", all)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // hasOnEventTrigger / hasNonEventTrigger
 // ---------------------------------------------------------------------------
@@ -1325,6 +1363,64 @@ func TestSTUpdate_PasswordInjectedViaStdin_NotInScriptBody(t *testing.T) {
 	}
 	if !strings.Contains(capturedStdin, secret) {
 		t.Errorf("password not piped on stdin; stdin=%q", capturedStdin)
+	}
+}
+
+// TestSTUpdate_OnEventPurgeModeSelection pins the #550 mode selection:
+// an OnEvent-only Update (Set-ScheduledTask ran without -Trigger) must
+// use the purge-all fragment, while a mixed update (non-event triggers
+// reset via -Trigger) must keep the event-only purge — an inverted
+// condition would delete freshly set non-event triggers on mixed
+// updates, or leave stale ones on OnEvent-only updates.
+func TestSTUpdate_OnEventPurgeModeSelection(t *testing.T) {
+	capture := func(triggers []ScheduledTaskTriggerInput) string {
+		t.Helper()
+		var capturedScript string
+		impl := newSTTestClient(t)
+		restore := stubSTBoth(func(_ context.Context, _ *Client, script string) (string, string, error) {
+			capturedScript = script
+			return buildMinimalPayloadJSON(t, "EvtTask", `\`), "", nil
+		})
+		_, err := impl.Update(context.Background(), `\EvtTask`, ScheduledTaskInput{
+			Name: "EvtTask", Path: `\`, Enabled: true,
+			Actions:  []ScheduledTaskActionInput{{Execute: "cmd.exe"}},
+			Triggers: triggers,
+		})
+		restore()
+		if err != nil {
+			t.Fatalf("Update error: %v", err)
+		}
+		return capturedScript
+	}
+
+	onEventOnly := capture([]ScheduledTaskTriggerInput{
+		{Type: "OnEvent", Subscription: "<QueryList/>"},
+	})
+	if !strings.Contains(onEventOnly, "@($_stTrigNode.ChildNodes)") {
+		t.Errorf("OnEvent-only update must snapshot ChildNodes before purging:\n%s", onEventOnly)
+	}
+	if !strings.Contains(onEventOnly, "$_stOldEt.NodeType -eq 'Element'") {
+		t.Errorf("OnEvent-only update must purge every trigger element (purge-all):\n%s", onEventOnly)
+	}
+	// The Export/Register substitutions lock the Fprintf %s ordering.
+	for _, want := range []string{
+		`Export-ScheduledTask -TaskName 'EvtTask' -TaskPath '\'`,
+		`Register-ScheduledTask -Xml $_stNewXml -TaskName 'EvtTask' -TaskPath '\' -Force`,
+	} {
+		if !strings.Contains(onEventOnly, want) {
+			t.Errorf("OnEvent-only update script must contain %q:\n%s", want, onEventOnly)
+		}
+	}
+
+	mixed := capture([]ScheduledTaskTriggerInput{
+		{Type: "OnEvent", Subscription: "<QueryList/>"},
+		{Type: "Daily", StartBoundary: "2026-01-01T00:00:00Z"},
+	})
+	if !strings.Contains(mixed, "$_stOldEt.LocalName -eq 'EventTrigger'") {
+		t.Errorf("mixed update must purge only EventTrigger nodes:\n%s", mixed)
+	}
+	if strings.Contains(mixed, "$_stOldEt.NodeType -eq 'Element'") {
+		t.Errorf("mixed update must NOT purge non-event triggers (just reset via -Trigger):\n%s", mixed)
 	}
 }
 

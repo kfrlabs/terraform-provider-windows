@@ -6,6 +6,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_scheduled_task` (#550): updating a task whose triggers are
+  exclusively `OnEvent` no longer accumulates `EventTrigger` XML nodes
+  on every apply. The XML injection fragment now removes previously
+  registered event triggers before appending the configured ones (and,
+  for OnEvent-only updates, every leftover trigger element), so the
+  registered trigger set always equals the configured set and the
+  follow-up plan converges.
 - `windows_partition` (#548): protected partition types — the EFI
   system GUID, `msr`, `recovery` (or its GUID) and MBR `0x27` — are now
   rejected at plan time (provider validators, backed by a winclient

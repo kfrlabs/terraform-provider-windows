@@ -1062,6 +1062,7 @@ try {
 				"\n" + buildPasswordPrincipalParamsFragment("$_stRegParams", principal, true) +
 				"\n" + buildSettingsFragment(nil, true) +
 				"\n" + buildOnEventFragment(s, `\`, []ScheduledTaskTriggerInput{{Type: "OnEvent", Subscription: s}}) +
+				"\n" + buildOnEventFragmentMode(s, `\`, []ScheduledTaskTriggerInput{{Type: "OnEvent", Subscription: s}}, true) +
 				"\n" + buildTaskDescriptionUpdateFragment(s, `\`, s, principal) +
 				"\nRead-TaskState " + psQuote(s) + " " + psQuote(s) + "\n"
 			return psSTHeader + "\n" + script, nil
