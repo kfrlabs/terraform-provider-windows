@@ -22,11 +22,10 @@ import (
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
 
-// languagePackDefaultTimeout bounds every CRUD operation. Language installs
-// (FoD payload download, DISM .cab) can take 10+ minutes, so the default
-// matches windows_feature (30m). There is no timeouts {} block in v1; the
-// fixed default keeps a stalled SSH/PowerShell call from blocking Terraform
-// indefinitely.
+// languagePackDefaultTimeout is the fallback per-operation timeout when
+// the user does not provide a `timeouts {}` block (#568). Language
+// installs (FoD payload download, DISM .cab) can take 10+ minutes, so
+// the default matches windows_feature (30m).
 const languagePackDefaultTimeout = 30 * time.Minute
 
 // addLanguagePackDiag appends a diagnostic from a LanguagePackClient error.
@@ -190,7 +189,12 @@ func (r *windowsLanguagePackResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	createTimeout, diags := plan.Timeouts.Create(ctx, languagePackDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
 	input := languagePackInputFromPlan(plan)
@@ -234,7 +238,12 @@ func (r *windowsLanguagePackResource) Read(ctx context.Context, req resource.Rea
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	readTimeout, diags := state.Timeouts.Read(ctx, languagePackDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 
 	language := state.Language.ValueString()
@@ -280,7 +289,12 @@ func (r *windowsLanguagePackResource) Update(ctx context.Context, req resource.U
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	updateTimeout, diags := plan.Timeouts.Update(ctx, languagePackDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
 	input := languagePackInputFromPlan(plan)
@@ -331,7 +345,12 @@ func (r *windowsLanguagePackResource) Delete(ctx context.Context, req resource.D
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, languagePackDefaultTimeout)
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, languagePackDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
 	defer cancel()
 
 	language := state.Language.ValueString()
@@ -424,6 +443,7 @@ func (r *windowsLanguagePackResource) ImportState(ctx context.Context, req resou
 		HandwritingInstalled:  types.BoolValue(st.HandwritingInstalled),
 		OCRInstalled:          types.BoolValue(st.OCRInstalled),
 		RebootRequired:        types.BoolValue(st.RebootRequired),
+		Timeouts:              languagePackNullTimeouts(),
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)

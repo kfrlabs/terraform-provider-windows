@@ -311,7 +311,7 @@ func windowsIISSiteSchemaDefinition(ctx context.Context) schema.Schema {
 			// iisSiteDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, iisSiteTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, iisSiteTimeoutsOpts),
 		},
 	}
 }

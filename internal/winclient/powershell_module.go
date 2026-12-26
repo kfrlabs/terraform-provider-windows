@@ -752,7 +752,7 @@ func (p *PowershellModuleClientImpl) runPowershellModuleEnvelope(ctx context.Con
 		return resp, nil
 	}
 	if eerr.Stage == EnvelopeStageTimeout {
-		eerr.Message = fmt.Sprintf("operation %q on PowerShell module %q timed out or was cancelled (module installs involve network downloads; consider increasing the provider timeout)", op, name)
+		eerr.Message = fmt.Sprintf("operation %q on PowerShell module %q timed out or was cancelled (module installs involve network downloads; consider increasing the resource timeouts block, e.g. timeouts.create — the provider timeout only bounds connection establishment)", op, name)
 		return nil, NewPowershellModuleError(PowershellModuleErrorTimeout, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	if eerr.Stage != EnvelopeStageRemote {

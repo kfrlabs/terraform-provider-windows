@@ -205,7 +205,7 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to hostnameDefaultTimeout
 			// so a stalled rename or read-back surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely (issue #153).
-			"timeouts": timeouts.Attributes(ctx, hnTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, hnTimeoutsOpts),
 		},
 	}
 }

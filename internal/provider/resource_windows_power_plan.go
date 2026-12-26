@@ -261,7 +261,7 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 			// powerPlanDefaultTimeout so a stalled PowerShell/SSH session
 			// surfaces a timeout diagnostic instead of blocking Terraform
 			// indefinitely.
-			"timeouts": timeouts.Attributes(ctx, powerPlanTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, powerPlanTimeoutsOpts),
 		},
 	}
 }

@@ -244,7 +244,7 @@ func windowsNetIPAddressSchemaDefinition(ctx context.Context) schema.Schema {
 			// netIPAddressDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, netIPAddressTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, netIPAddressTimeoutsOpts),
 		},
 	}
 }

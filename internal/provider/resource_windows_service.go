@@ -300,7 +300,7 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to serviceDefaultTimeout
 			// so a stalled remote command surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely (issue #109).
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

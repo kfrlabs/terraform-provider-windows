@@ -202,7 +202,7 @@ func windowsTimezoneSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to timezoneDefaultTimeout
 			// so a stalled PowerShell/SSH session surfaces a timeout
 			// diagnostic instead of blocking Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, tzTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, tzTimeoutsOpts),
 		},
 	}
 }

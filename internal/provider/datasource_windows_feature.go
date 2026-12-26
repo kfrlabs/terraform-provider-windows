@@ -106,7 +106,7 @@ func (d *windowsFeatureDataSource) Schema(ctx context.Context, _ datasource.Sche
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to featureDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

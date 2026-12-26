@@ -92,7 +92,7 @@ func (d *windowsLocalGroupDataSource) Schema(ctx context.Context, _ datasource.S
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to localGroupDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

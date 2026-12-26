@@ -187,7 +187,7 @@ func windowsRegistryKeySchemaDefinition(ctx context.Context) schema.Schema {
 			// registryKeyDefaultTimeout so a stalled registry operation
 			// surfaces a timeout diagnostic instead of blocking Terraform
 			// indefinitely (issue #139).
-			"timeouts": timeouts.Attributes(ctx, rkTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, rkTimeoutsOpts),
 		},
 	}
 }

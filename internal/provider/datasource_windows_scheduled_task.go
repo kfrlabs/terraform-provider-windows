@@ -155,7 +155,7 @@ func (d *windowsScheduledTaskDataSource) Schema(ctx context.Context, _ datasourc
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to stDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

@@ -250,7 +250,7 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			// against an unreachable domain controller surfaces a timeout
 			// diagnostic instead of blocking Terraform indefinitely
 			// (issue #126).
-			"timeouts": timeouts.Attributes(ctx, lgmTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, lgmTimeoutsOpts),
 		},
 	}
 }
@@ -530,6 +530,10 @@ func (r *windowsLocalGroupMemberResource) Delete(
 func (r *windowsLocalGroupMemberResource) ImportState(
 	ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse,
 ) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, localGroupMemberDefaultTimeout)
+	defer cancel()
+
 	importID := req.ID
 
 	// Split on first "/" — safe because SID strings and group names never

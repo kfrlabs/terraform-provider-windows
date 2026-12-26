@@ -181,7 +181,7 @@ func (d *windowsIISAppPoolDataSource) Schema(ctx context.Context, _ datasource.S
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever.
 			// Absent configuration falls back to iisAppPoolDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

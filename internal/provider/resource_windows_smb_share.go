@@ -276,7 +276,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to smbShareDefaultTimeout
 			// so a stalled remote command surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

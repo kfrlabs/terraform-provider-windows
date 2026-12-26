@@ -147,20 +147,8 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 // (cycle-2 finding F04, twin of the resource fix in
 // dmTimeoutsAttribute).
 func dmDSTimeoutsAttribute(ctx context.Context) schema.Attribute {
-	attrValue := dstimeouts.Attributes(ctx)
-	nested, ok := attrValue.(schema.SingleNestedAttribute)
-	if !ok {
-		return attrValue
-	}
-	for name, sub := range nested.Attributes {
-		sa, ok := sub.(schema.StringAttribute)
-		if !ok {
-			continue
-		}
-		sa.Validators = append(sa.Validators, timeoutDurationValidator{})
-		nested.Attributes[name] = sa
-	}
-	return nested
+	// Delegates to the shared helper (#568).
+	return dsTimeoutsAttribute(ctx)
 }
 
 // Configure extracts the shared *winclient.Client from provider data.

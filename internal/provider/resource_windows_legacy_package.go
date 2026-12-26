@@ -511,7 +511,7 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 
 			// Per-operation timeouts (Terraform-level wall-clock budget,
 			// distinct from the installer-process `timeout_seconds`).
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

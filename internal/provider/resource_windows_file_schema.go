@@ -227,7 +227,7 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Last write timestamp of the file, ISO 8601 UTC.",
 			},
 
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

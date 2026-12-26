@@ -363,7 +363,7 @@ func (d *windowsUpdateSettingsDataSource) Schema(ctx context.Context, _ datasour
 			// a timeout diagnostic instead of blocking plan forever.
 			// Absent configuration falls back to the shared
 			// updateSettingsDefaultTimeout (10m).
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

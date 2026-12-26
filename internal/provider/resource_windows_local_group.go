@@ -302,7 +302,7 @@ func windowsLocalGroupSchemaDefinition(ctx context.Context) schema.Schema {
 			// localGroupDefaultTimeout so a stalled group operation surfaces
 			// a timeout diagnostic instead of blocking Terraform
 			// indefinitely (issue #148).
-			"timeouts": timeouts.Attributes(ctx, lgTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, lgTimeoutsOpts),
 		},
 	}
 }
@@ -540,6 +540,10 @@ func (r *windowsLocalGroupResource) Delete(
 func (r *windowsLocalGroupResource) ImportState(
 	ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse,
 ) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, localGroupDefaultTimeout)
+	defer cancel()
+
 	importID := req.ID
 
 	var gs *winclient.GroupState

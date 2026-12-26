@@ -113,7 +113,7 @@ func (d *windowsTimezoneDataSource) Schema(ctx context.Context, _ datasource.Sch
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever. Absent
 			// configuration falls back to timezoneDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

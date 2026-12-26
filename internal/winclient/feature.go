@@ -106,8 +106,10 @@ func (f *FeatureClient) runFeatureEnvelope(ctx context.Context, op, name, script
 
 	// Context cancellation keeps the historical FeatureErrorTimeout kind and
 	// message, which names the operation and points at long installs.
+	// #568: the advice names the resource timeouts block, not the
+	// provider timeout (which only bounds connection establishment).
 	if eerr.Stage == EnvelopeStageTimeout {
-		eerr.Message = fmt.Sprintf("operation %q on feature %q timed out or was cancelled (consider increasing provider timeout for long installs such as Web-Server)", op, name)
+		eerr.Message = fmt.Sprintf("operation %q on feature %q timed out or was cancelled (feature installs such as Web-Server can take many minutes; consider increasing the resource timeouts block, e.g. timeouts.create)", op, name)
 		return nil, NewFeatureError(FeatureErrorTimeout, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	if eerr.Stage != EnvelopeStageRemote {

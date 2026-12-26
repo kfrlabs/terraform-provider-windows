@@ -196,7 +196,7 @@ func windowsEnvVarSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to envVarDefaultTimeout
 			// so a stalled variable operation surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely (issue #150).
-			"timeouts": timeouts.Attributes(ctx, evTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, evTimeoutsOpts),
 		},
 	}
 }
@@ -530,6 +530,10 @@ func (r *windowsEnvVarResource) Delete(ctx context.Context, req resource.DeleteR
 // Splits on the first colon (ADR-EV-4). Returns a Terraform error (not
 // RemoveResource) when the variable does not exist (EC-10).
 func (r *windowsEnvVarResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, envVarDefaultTimeout)
+	defer cancel()
+
 	id := req.ID
 	parts := strings.SplitN(id, ":", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {

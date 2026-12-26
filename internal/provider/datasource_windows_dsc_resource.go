@@ -140,7 +140,7 @@ func (d *windowsDSCResourceDataSource) Schema(ctx context.Context, _ datasource.
 			// remote Test/Get round trip so a stalled session surfaces a
 			// timeout diagnostic instead of blocking plan forever.
 			// Absent configuration falls back to dscResourceDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }
