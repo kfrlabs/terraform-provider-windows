@@ -564,6 +564,130 @@ func TestSTResource_ConfigValidators(t *testing.T) {
 	}
 }
 
+// TestSchema_ScheduledTaskPrincipalPasswordWO_AlsoRequiresVersion mirrors
+// TestSchema_ServicePasswordWO_AlsoRequiresVersion (issue #569): a WriteOnly
+// principal password without its rotation counter can never be rotated,
+// because Terraform cannot diff the plaintext. The version attribute carries
+// a Default of 0, so this shapes the presence-only contract (AlsoRequires
+// checks config presence, which defaults do not satisfy at validation time).
+func TestSchema_ScheduledTaskPrincipalPasswordWO_AlsoRequiresVersion(t *testing.T) {
+	validators := scheduledTaskPrincipalValidators(t, "password_wo")
+	found := false
+	for _, v := range validators {
+		if strings.Contains(v.Description(context.Background()), "password_wo_version") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("principal.password_wo must AlsoRequires principal.password_wo_version (windows_service service_password_wo precedent)")
+	}
+
+	r := &windowsScheduledTaskResource{}
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+	principal, ok := resp.Schema.Attributes["principal"].(schema.SingleNestedAttribute)
+	if !ok {
+		t.Fatal("principal is not a SingleNestedAttribute")
+	}
+	attr, ok := principal.Attributes["password_wo"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("principal.password_wo is not a StringAttribute, got %T", principal.Attributes["password_wo"])
+	}
+	if !strings.Contains(attr.MarkdownDescription, "requires `password_wo_version`") {
+		t.Errorf("principal.password_wo description must state that it requires password_wo_version, got: %q", attr.MarkdownDescription)
+	}
+}
+
+// TestScheduledTaskPrincipalPasswordWO_ValidatorRequiresVersion exercises the
+// nested principal.password_wo validators as the framework would at plan
+// time (validator.StringRequest carrying the full tfsdk.Config, with the
+// ConfigValue derived from that config). Spike for issue #569: the version
+// attribute's Default(0) is applied at plan time, after config validation,
+// so a version absent from config must still error; an explicit version of
+// 0 in config satisfies the presence requirement. When principal itself is
+// absent (null object), the framework does not run nested attribute
+// validators at all (fwserver AttributeValidateNestedAttributes returns on
+// a null/unknown object), and the derived password_wo value is null, so no
+// diagnostic is expected.
+func TestScheduledTaskPrincipalPasswordWO_ValidatorRequiresVersion(t *testing.T) {
+	ctx := context.Background()
+	def := stTestSchema(t)
+	validators := scheduledTaskPrincipalValidators(t, "password_wo")
+	principalWith := func(passwordWO types.String, version types.Int64) *windowsScheduledTaskPrincipalModel {
+		return &windowsScheduledTaskPrincipalModel{
+			UserID:            types.StringValue("svc-account"),
+			Password:          types.StringNull(),
+			PasswordWO:        passwordWO,
+			PasswordWoVersion: version,
+			LogonType:         types.StringValue("Password"),
+			RunLevel:          types.StringValue("Limited"),
+		}
+	}
+	cases := []struct {
+		name      string
+		principal *windowsScheduledTaskPrincipalModel // nil: principal absent from config
+		wantErr   bool
+	}{
+		{
+			name:      "password_wo without version in config",
+			principal: principalWith(types.StringValue("P@ssw0rd!"), types.Int64Null()),
+			wantErr:   true,
+		},
+		{
+			name:      "password_wo with explicit version 0 in config",
+			principal: principalWith(types.StringValue("P@ssw0rd!"), types.Int64Value(0)),
+		},
+		{
+			name:      "password_wo with version 1 in config",
+			principal: principalWith(types.StringValue("P@ssw0rd!"), types.Int64Value(1)),
+		},
+		{
+			name:      "password_wo unset without version in config",
+			principal: principalWith(types.StringNull(), types.Int64Null()),
+		},
+		{
+			name: "principal absent",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := stBaseTestModel(t)
+			if tc.principal == nil {
+				model.Principal = types.ObjectNull(scheduledTaskPrincipalAttrTypes)
+			} else {
+				obj, d := types.ObjectValueFrom(ctx, scheduledTaskPrincipalAttrTypes, *tc.principal)
+				if d.HasError() {
+					t.Fatalf("ObjectValueFrom principal: %v", d)
+				}
+				model.Principal = obj
+			}
+			cfg := tfsdk.Config{Schema: def, Raw: stRawFromModel(t, def, model)}
+
+			var configValue types.String
+			if d := cfg.GetAttribute(ctx, path.Root("principal").AtName("password_wo"), &configValue); d.HasError() {
+				t.Fatalf("GetAttribute principal.password_wo: %v", d)
+			}
+
+			resp := &validator.StringResponse{}
+			req := validator.StringRequest{
+				Path:           path.Root("principal").AtName("password_wo"),
+				PathExpression: path.MatchRoot("principal").AtName("password_wo"),
+				Config:         cfg,
+				ConfigValue:    configValue,
+			}
+			for _, v := range validators {
+				v.ValidateString(ctx, req, resp)
+			}
+			if gotErr := resp.Diagnostics.HasError(); gotErr != tc.wantErr {
+				t.Errorf("HasError() = %t, want %t; diagnostics: %v", gotErr, tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr && resp.Diagnostics.HasError() && !strings.Contains(resp.Diagnostics[0].Detail(), "password_wo_version") {
+				t.Errorf("error must name password_wo_version, got: %q", resp.Diagnostics[0].Detail())
+			}
+		})
+	}
+}
+
 func TestScheduledTaskTriggerAllowsDelay(t *testing.T) {
 	for _, tt := range []struct {
 		triggerType string

@@ -314,6 +314,93 @@ func TestLocalUserSchema_PasswordWoIsWriteOnly(t *testing.T) {
 	}
 }
 
+// TestSchema_LocalUserPasswordWO_AlsoRequiresVersion mirrors
+// TestSchema_ServicePasswordWO_AlsoRequiresVersion (issue #569): a WriteOnly
+// password without its rotation counter can never be rotated, because
+// Terraform cannot diff the plaintext.
+func TestSchema_LocalUserPasswordWO_AlsoRequiresVersion(t *testing.T) {
+	s := windowsLocalUserSchemaDefinition(context.Background())
+	a, ok := s.Attributes["password_wo"]
+	if !ok {
+		t.Fatal("schema missing password_wo")
+	}
+	wo, ok := a.(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("password_wo must be a StringAttribute, got %T", a)
+	}
+	found := false
+	for _, v := range wo.Validators {
+		if strings.Contains(v.Description(context.Background()), "password_wo_version") {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("password_wo must AlsoRequires password_wo_version (windows_service service_password_wo precedent)")
+	}
+	if !strings.Contains(wo.MarkdownDescription, "requires `password_wo_version`") {
+		t.Errorf("password_wo description must state that it requires password_wo_version, got: %q", wo.MarkdownDescription)
+	}
+}
+
+// TestLocalUserPasswordWO_ValidatorRequiresVersion exercises the
+// password_wo validators as the framework would at plan time
+// (validator.StringRequest carrying the full tfsdk.Config): password_wo set
+// with password_wo_version absent from config must error, while a present
+// version (any value — presence, not magnitude, is what AlsoRequires checks)
+// or an unset password_wo must pass.
+func TestLocalUserPasswordWO_ValidatorRequiresVersion(t *testing.T) {
+	s := windowsLocalUserSchemaDefinition(context.Background())
+	validators := secretAttrValidators(t, s, "password_wo")
+	secret := "P@ssw0rd!"
+	version := int64(1)
+	cases := []struct {
+		name    string
+		wo      *string
+		version *int64
+		wantErr bool
+	}{
+		{name: "password_wo without version", wo: &secret, version: nil, wantErr: true},
+		{name: "password_wo with version", wo: &secret, version: &version},
+		{name: "password_wo unset without version"},
+		{name: "password_wo unset with version", version: &version},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			woVal := tftypes.NewValue(tftypes.String, nil)
+			configValue := types.StringNull()
+			if tc.wo != nil {
+				woVal = tftypes.NewValue(tftypes.String, *tc.wo)
+				configValue = types.StringValue(*tc.wo)
+			}
+			verVal := tftypes.NewValue(tftypes.Number, nil)
+			if tc.version != nil {
+				verVal = tftypes.NewValue(tftypes.Number, *tc.version)
+			}
+			cfg := tfsdk.Config{Schema: s, Raw: luObj(map[string]tftypes.Value{
+				"password":            tftypes.NewValue(tftypes.String, nil),
+				"password_wo":         woVal,
+				"password_wo_version": verVal,
+			})}
+			resp := &validator.StringResponse{}
+			req := validator.StringRequest{
+				Path:           path.Root("password_wo"),
+				PathExpression: path.MatchRoot("password_wo"),
+				Config:         cfg,
+				ConfigValue:    configValue,
+			}
+			for _, v := range validators {
+				v.ValidateString(context.Background(), req, resp)
+			}
+			if gotErr := resp.Diagnostics.HasError(); gotErr != tc.wantErr {
+				t.Errorf("HasError() = %t, want %t; diagnostics: %v", gotErr, tc.wantErr, resp.Diagnostics)
+			}
+			if tc.wantErr && resp.Diagnostics.HasError() && !strings.Contains(resp.Diagnostics[0].Detail(), "password_wo_version") {
+				t.Errorf("error must name password_wo_version, got: %q", resp.Diagnostics[0].Detail())
+			}
+		})
+	}
+}
+
 // TestLocalUserSchema_AccountExpiresIsObserved (issue #322): account_expires
 // is filled by Read from Windows even when unconfigured, so it is
 // Optional+Computed with UseStateForUnknown — an unconfigured value keeps

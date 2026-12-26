@@ -391,6 +391,10 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 				Sensitive: true,
 				WriteOnly: true,
 				Validators: []validator.String{
+					// A WriteOnly value cannot be diffed, so the version
+					// counter is what drives rotation and is mandatory
+					// (windows_service service_password_wo precedent).
+					stringvalidator.AlsoRequires(path.MatchRoot("password_wo_version")),
 					secretNoLineBreakValidator{},
 				},
 				MarkdownDescription: "Write-only password for the user account (TPF v1.14+ WriteOnly). " +
@@ -406,7 +410,9 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 					"password content. Rotation is driven exclusively by `password_wo_version`: " +
 					"increment the version and re-apply with the new password value. The provider " +
 					"calls `Set-LocalUser -Password` whenever the version changes between prior " +
-					"state and current plan.\n\n" +
+					"state and current plan. Setting `password_wo` requires `password_wo_version` " +
+					"to be set as well. Changing only `password_wo` without bumping the version " +
+					"is a silent no-op.\n\n" +
 					"Mutually exclusive with `password`. After `terraform import`, this attribute " +
 					"is `null`; set it together with a fresh `password_wo_version` before the next " +
 					"apply (EC-11).",
