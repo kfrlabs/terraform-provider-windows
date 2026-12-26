@@ -194,8 +194,12 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 			},
 			"status": schema.StringAttribute{
-				Optional:    true,
-				Description: "Desired runtime state: Running, Stopped, or Paused. Null = observe-only.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Description: "Desired runtime state: Running, Stopped, or Paused. Enforced when configured. When omitted, observe-only: populated with the observed state on Read (plan-neutral via UseStateForUnknown).",
 				Validators: []validator.String{
 					stringvalidator.OneOf("Running", "Stopped", "Paused"),
 				},
@@ -491,7 +495,8 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 	var plan, prior, config windowsServiceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-	if !req.Config.Raw.IsNull() {
+	configRead := !req.Config.Raw.IsNull()
+	if configRead {
 		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	}
 	if resp.Diagnostics.HasError() {
@@ -524,11 +529,26 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 		name = prior.Name.ValueString()
 	}
 
+	// Observe-only guard (issue #551 review): when `status` is not
+	// configured, plan.Status carries the observed state copied by
+	// UseStateForUnknown, not a desired state. Forwarding it would
+	// force a needless reconcile round-trip and could spuriously fail
+	// for Paused (PauseService has no already-in-state swallow).
+	// Restore the exact pre-#551 semantics: no configured status ->
+	// DesiredStatus "" (winclient skips the reconcile). Config values
+	// at apply time are known or null; an unknown config value is
+	// treated the same as null. When no Config was supplied at all
+	// (unit tests driving Plan only), fall back to the plan value.
+	desiredStatus := plan.Status.ValueString()
+	if configRead && (config.Status.IsNull() || config.Status.IsUnknown()) {
+		desiredStatus = ""
+	}
+
 	tflog.Debug(ctx, "windows_service Update", map[string]interface{}{
 		"name":            name,
 		"start_type":      plan.StartType.ValueString(),
 		"service_account": plan.ServiceAccount.ValueString(),
-		"desired_status":  plan.Status.ValueString(),
+		"desired_status":  desiredStatus,
 		"prior_status":    prior.Status.ValueString(),
 		// Version counters are safe to log; the secret itself never is.
 		"plan_password_wo_version":  plan.ServicePasswordWOVersion.ValueInt64(),
@@ -566,7 +586,7 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 		DisplayName:     plan.DisplayName.ValueString(),
 		Description:     plan.Description.ValueString(),
 		StartType:       plan.StartType.ValueString(),
-		DesiredStatus:   plan.Status.ValueString(),
+		DesiredStatus:   desiredStatus,
 		ServiceAccount:  plan.ServiceAccount.ValueString(),
 		ServicePassword: servicePassword,
 		Dependencies:    deps,
@@ -648,7 +668,9 @@ func listToStrings(ctx context.Context, list types.List) ([]string, diagsType) {
 type diagsType = diag.Diagnostics
 
 // modelFromState projects an observed ServiceState onto a windowsServiceModel,
-// preserving the desired-state fields (status, service_password) from prior.
+// preserving service_password from prior. status is written back from the
+// observed CurrentStatus so out-of-band drift surfaces as a plan diff
+// (issue #551; windows_iis_app_pool state precedent).
 func modelFromState(s *winclient.ServiceState, prior windowsServiceModel) windowsServiceModel {
 	out := windowsServiceModel{
 		ID:             types.StringValue(s.Name),
@@ -668,8 +690,25 @@ func modelFromState(s *winclient.ServiceState, prior windowsServiceModel) window
 		out.Description = types.StringValue(s.Description)
 	}
 
-	// status is desired state (never observed).
-	out.Status = prior.Status
+	// status is written back from the observed runtime state (issue
+	// #551): echoing the prior desired value hid out-of-band drift
+	// (a service stopped outside Terraform kept reporting the desired
+	// Running in state, so the next plan showed "No changes" and the
+	// service was never restarted). Writing the observed value makes
+	// the next plan diff against config and re-enforce it; when status
+	// is unconfigured, UseStateForUnknown keeps the plan neutral.
+	// current_status above projects the same observed value
+	// (back-compat duplicate). The partial-failure overrides in
+	// Create/Update (#341) still run after this projection. An empty
+	// observed value (defensive: the winclient script always emits a
+	// normalized state) keeps the prior status instead of writing ""
+	// outside the OneOf set — mirroring the null-preserving
+	// Description pattern above.
+	if s.CurrentStatus == "" {
+		out.Status = prior.Status
+	} else {
+		out.Status = types.StringValue(s.CurrentStatus)
+	}
 
 	// service_password is never read from Windows (SS6). Carry the prior
 	// state value through unchanged on the legacy attribute.

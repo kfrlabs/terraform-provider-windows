@@ -123,7 +123,7 @@ Because the value is not in state, Terraform cannot detect changes to the passwo
 Mutually exclusive with `service_password`.
 - `service_password_wo_version` (Number) Version counter for `service_password_wo` rotation. Change this value to rotate the password: when it changes between prior state and plan, the provider re-applies the password via the SCM `Change` call regardless of whether the password value changed. Conventionally starts at 1. Changing only `service_password_wo` without changing this version leaves the stored credential untouched. Removing the version is not a rotation.
 - `start_type` (String) Service start mode. One of: Automatic, AutomaticDelayedStart, Manual, Disabled.
-- `status` (String) Desired runtime state: Running, Stopped, or Paused. Null = observe-only.
+- `status` (String) Desired runtime state: Running, Stopped, or Paused. Enforced when configured. When omitted, observe-only: populated with the observed state on Read (plan-neutral via UseStateForUnknown).
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only

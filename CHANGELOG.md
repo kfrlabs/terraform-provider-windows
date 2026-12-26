@@ -41,6 +41,17 @@ All notable changes to this project will be documented in this file.
   value case-insensitively, and a case-only spelling change no longer
   forces replacement. Existing state converges on the next apply without
   recreation.
+- `windows_service` (#551): `status` drift is now visible and corrected.
+  `status` is now Optional+Computed and `Read` writes back the observed
+  runtime state instead of echoing the prior desired value, so stopping
+  a `Running`-configured service out-of-band (or starting a
+  `Stopped`-configured one) surfaces a non-empty plan and the next apply
+  re-enforces the configured state. Previously the echoed desired value
+  made the plan report "No changes" and the service was never restarted.
+  Observe-only users (no `status` configured) are plan-neutral via
+  `UseStateForUnknown`: `status` is populated with the observed state
+  after the first Read. `current_status` is retained (back-compat
+  duplicate of the same observed value).
 
 ## [0.7.0] - 2026-12-24
 
