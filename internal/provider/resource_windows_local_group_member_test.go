@@ -1043,8 +1043,10 @@ func TestBareAccountName(t *testing.T) {
 	}
 }
 
-// TestMemberNameMatches covers the #73 fix: Get-LocalGroupMember returns member
-// names qualified as "MACHINE\user", but callers look them up by the bare name.
+// TestMemberNameMatches covers the #73 fix (a bare lookup matches the
+// qualified form Get-LocalGroupMember returns) and the #547 one-way rule:
+// a qualified requested name matches only that exact qualified name, never
+// the same account name under a different domain or machine qualifier.
 func TestMemberNameMatches(t *testing.T) {
 	cases := []struct {
 		name              string
@@ -1056,7 +1058,10 @@ func TestMemberNameMatches(t *testing.T) {
 		{"qualified match case-insensitive", `CORP\JDoe`, `corp\jdoe`, true},
 		{"bare vs bare", "jdoe", "jdoe", true},
 		{"bare case-insensitive", "JDoe", "jdoe", true},
-		{"qualified lookup matches qualified actual across differing prefix", `RUNNER01\jdoe`, `CORP\jdoe`, true},
+		{"qualified lookup does not match a different qualifier (#547)", `RUNNER01\jdoe`, `CORP\jdoe`, false},
+		{"qualified cross-domain does not match (#547)", `DOMAINE2\svc-app`, `DOMAINE1\svc-app`, false},
+		{"qualified requested does not match bare actual (#547)", "jdoe", `CORP\jdoe`, false},
+		{"bare requested still matches qualified actual (#547)", `DOMAINE2\svc-app`, "svc-app", true},
 		{"different account does not match", `RUNNER01\usr-lgmds-tf-test`, "someone-else", false},
 		{"empty requested does not match", `RUNNER01\usr`, "", false},
 	}
@@ -1067,6 +1072,64 @@ func TestMemberNameMatches(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLocalGroupMemberNameMatches covers the #547 ambiguity selection shared
+// by ImportState and the data source: every match is collected (no first-hit
+// binding), so a bare name matching the same account under two qualifiers is
+// detected as ambiguous, while a qualified name selects exactly its own
+// entry. The handlers themselves need ResolveGroup (a live host), so the
+// selection is asserted here at the shared helper; both handlers error on
+// len > 1 via localGroupMemberCandidateList.
+func TestLocalGroupMemberNameMatches(t *testing.T) {
+	members := []*winclient.LocalGroupMemberState{
+		{GroupSID: "S-1-5-32-544", MemberSID: "S-1-5-21-1-2-3-1001", MemberName: `HOST\alice`, PrincipalSource: "Local"},
+		{GroupSID: "S-1-5-32-544", MemberSID: "S-1-5-21-9-9-9-2002", MemberName: `CORP\alice`, PrincipalSource: "ActiveDirectory"},
+		{GroupSID: "S-1-5-32-544", MemberSID: "S-1-5-21-1-2-3-1003", MemberName: `HOST\bob`, PrincipalSource: "Local"},
+	}
+
+	t.Run("bare name matching two qualifiers is ambiguous", func(t *testing.T) {
+		matches := localGroupMemberNameMatches(members, "alice")
+		if len(matches) != 2 {
+			t.Fatalf("bare alice: got %d matches, want 2 (ambiguous)", len(matches))
+		}
+		list := localGroupMemberCandidateList(matches)
+		for _, want := range []string{`HOST\alice`, "S-1-5-21-1-2-3-1001", `CORP\alice`, "S-1-5-21-9-9-9-2002"} {
+			if !strings.Contains(list, want) {
+				t.Errorf("candidate list %q must list %q so the operator can disambiguate", list, want)
+			}
+		}
+	})
+
+	t.Run("qualified name selects only its own entry", func(t *testing.T) {
+		matches := localGroupMemberNameMatches(members, `CORP\alice`)
+		if len(matches) != 1 || matches[0].MemberSID != "S-1-5-21-9-9-9-2002" {
+			t.Fatalf("qualified CORP\\alice: got %v, want only the CORP entry", matches)
+		}
+	})
+
+	t.Run("qualified match is case-insensitive", func(t *testing.T) {
+		matches := localGroupMemberNameMatches(members, `corp\ALICE`)
+		if len(matches) != 1 || matches[0].MemberName != `CORP\alice` {
+			t.Fatalf("corp\\ALICE: got %v, want only CORP\\alice", matches)
+		}
+	})
+
+	t.Run("single bare match is unambiguous", func(t *testing.T) {
+		matches := localGroupMemberNameMatches(members, "bob")
+		if len(matches) != 1 || matches[0].MemberSID != "S-1-5-21-1-2-3-1003" {
+			t.Fatalf("bare bob: got %v, want only HOST\\bob", matches)
+		}
+	})
+
+	t.Run("no match stays empty", func(t *testing.T) {
+		if matches := localGroupMemberNameMatches(members, "carol"); len(matches) != 0 {
+			t.Fatalf("unknown carol: got %v, want no matches", matches)
+		}
+		if matches := localGroupMemberNameMatches(members, `CORP\bob`); len(matches) != 0 {
+			t.Fatalf("qualified CORP\\bob vs HOST\\bob: got %v, want no matches (#547)", matches)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

@@ -184,7 +184,7 @@ output "app_config_effective_dacl" {
 
 Required:
 
-- `identity` (String) Trustee, as a SID (`S-1-5-32-544`), a qualified name (`DOMAIN\user`, `NT AUTHORITY\SYSTEM`) or a bare local name. It is resolved on the target and compared by SID, so renaming or re-qualifying an account does not produce a spurious diff.
+- `identity` (String) Trustee, as a SID (`S-1-5-32-544`), a qualified name (`DOMAIN\user`, `NT AUTHORITY\SYSTEM`) or a bare local name. It is resolved on the target and compared by SID, so renaming or re-qualifying an account spelled as a SID (which matches regardless of its current name or qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a qualified identity does produce a diff.
 - `rights` (Set of String) Rights granted or denied, from the `FileSystemRights` enumeration. Composite values overlap (`Modify` includes `Read`), and comparison is done on the resulting access mask, not on the keywords.
 
 Optional:

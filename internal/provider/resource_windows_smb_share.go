@@ -221,8 +221,11 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				MarkdownDescription: "Trustees granted full share access, as SIDs (`S-1-5-32-544`), qualified names " +
 					"(`BUILTIN\\Administrators`, `DOMAIN\\user`) or bare local names. Compared by SID: renaming or " +
-					"re-qualifying an account does not produce a spurious diff. Authoritative when any access set is " +
-					"configured; unmanaged when all four are omitted.",
+					"re-qualifying an account spelled as a SID (which matches regardless of its current name or " +
+					"qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. " +
+					"A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a " +
+					"qualified identity does produce a diff. Authoritative when any access set is configured; " +
+					"unmanaged when all four are omitted.",
 			},
 			"change_access": schema.SetAttribute{
 				Optional:    true,
@@ -658,8 +661,12 @@ func smbShareSetConfigured(s types.Set) bool {
 // smbShareIdentityMatches compares a declared trustee against an observed one.
 //
 // The SID is authoritative. Names are compared case-insensitively, and a bare
-// name is accepted against a qualified one: the machine name of the host is
-// not something a configuration should have to spell out.
+// declared name is accepted against a qualified observed one: the machine
+// name of the host is not something a configuration should have to spell out.
+// The fallback is one-way (#547): a qualified declared name
+// ("DOMAINE1\svc-app") must match the observed name exactly — it never
+// matches the same account name under a different qualifier, which may be a
+// different trustee.
 func smbShareIdentityMatches(declared, observedName, observedSID string) bool {
 	d := strings.TrimSpace(declared)
 	if d == "" {
@@ -670,6 +677,11 @@ func smbShareIdentityMatches(declared, observedName, observedSID string) bool {
 	}
 	// A SID that does not match the observed SID is never the same trustee.
 	if strings.HasPrefix(strings.ToUpper(d), "S-1-") {
+		return false
+	}
+	// A qualified declared name matches only the exact observed name (or
+	// SID) above; there is no bare fallback for it (#547).
+	if strings.Contains(d, `\`) {
 		return false
 	}
 	return strings.EqualFold(smbShareBareName(d), smbShareBareName(observedName))
