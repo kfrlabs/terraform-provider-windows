@@ -67,7 +67,14 @@ function Read-OSInfo {
   try { $installDate = ([Management.ManagementDateTimeConverter]::ToDateTime($os.InstallDate)).ToUniversalTime().ToString('o') } catch { $installDate = "" }
   try { $lastBoot = ([Management.ManagementDateTimeConverter]::ToDateTime($os.LastBootUpTime)).ToUniversalTime().ToString('o') } catch { $lastBoot = "" }
   $psVersion = $PSVersionTable.PSVersion.ToString()
-  try { $osLang = (Get-Culture).Name } catch { $osLang = "" }
+  # #570: the envelope prelude pins CurrentCulture to InvariantCulture,
+  # so the session-culture name is always "" here. Read the system locale
+  # instead (culture-independent, same source language_pack uses for
+  # SystemUILanguage), falling back to the Win32 OSLanguage LCID.
+  try { $osLang = [string](Get-WinSystemLocale -ErrorAction Stop).Name } catch { $osLang = "" }
+  if ([string]::IsNullOrEmpty($osLang)) {
+    try { $osLang = [CultureInfo]::GetCultureInfo([int]$os.OSLanguage).Name } catch { $osLang = "" }
+  }
   try { $mid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid } catch { $mid = "" }
   try { $build = [int64]$cv.CurrentBuild } catch { $build = [int64]0 }
   try { $ubr = [int64]$cv.UBR } catch { $ubr = [int64]0 }

@@ -37,6 +37,8 @@ func TestAccWindowsOSInfoDataSource_Basic(t *testing.T) {
 					resource.TestCheckResourceAttrSet("data.windows_os_info.test", "version"),
 					resource.TestCheckResourceAttrSet("data.windows_os_info.test", "build_number"),
 					resource.TestCheckResourceAttrSet("data.windows_os_info.test", "edition_id"),
+					// #570: os_language must be populated (was always "" under the InvariantCulture pin).
+					resource.TestCheckResourceAttrSet("data.windows_os_info.test", "os_language"),
 				),
 			},
 		},

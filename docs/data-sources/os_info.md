@@ -79,7 +79,7 @@ check "supported_os" {
 - `is_server` (Boolean) True when the product type is DomainController or Server; false otherwise, including unknown values.
 - `is_server_core` (Boolean) True when the installation type is Server Core.
 - `last_boot_time` (String) Last boot time in UTC RFC 3339; empty when unavailable.
-- `os_language` (String) OS culture name; empty when unavailable.
+- `os_language` (String) OS system-locale culture name (from `Get-WinSystemLocale`, falling back to the install-language LCID); empty when unavailable.
 - `powershell_version` (String) Responding PowerShell engine version.
 - `product_name` (String) OS caption (Win32_OperatingSystem.Caption).
 - `product_type` (String) Product type name: Workstation, DomainController or Server; empty when unknown.

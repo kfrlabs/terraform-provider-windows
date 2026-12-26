@@ -117,7 +117,10 @@ type OSInfo struct {
 	// WindowsDirectory is the Windows directory
 	// (Win32_OperatingSystem.WindowsDirectory).
 	WindowsDirectory string
-	// OSLanguage is the OS culture name (Get-Culture); "" when unavailable.
+	// OSLanguage is the OS system-locale culture name
+	// (Get-WinSystemLocale, falling back to the Win32 OSLanguage LCID
+	// via CultureInfo; #570 — never Get-Culture, which the envelope
+	// prelude pins to InvariantCulture); "" when unavailable.
 	OSLanguage string
 	// PowerShellVersion is the responding engine version
 	// ($PSVersionTable.PSVersion).
