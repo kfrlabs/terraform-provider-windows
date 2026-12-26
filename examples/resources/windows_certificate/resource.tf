@@ -40,10 +40,10 @@ resource "windows_certificate" "web" {
 # Import a PFX bundle with an exportable private key. The bundle and password
 # are WriteOnly: they never reach state or logs. Rotation is driven by
 # pfx_wo_version: bump it and re-apply with the new bundle.
-# Note: terraform import always records exportable = false in state. After
-# importing a PFX-backed certificate, set exportable in configuration to match
-# the host before the first apply (exportable forces replacement when it
-# differs).
+# Note: terraform import records the exportability observed on the host in
+# state. After importing a PFX-backed certificate, set exportable in
+# configuration to match the host before the first apply (exportable forces
+# replacement when it differs).
 resource "windows_certificate" "web_pfx" {
   pfx_base64_wo   = filebase64("${path.module}/web.pfx")
   pfx_password_wo = var.pfx_password

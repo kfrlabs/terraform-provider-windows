@@ -245,7 +245,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.RequiresReplace(),
 				},
-				Description: "Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`.",
+				Description: "Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`. The exportability observed on the host is read back into state, so adopting a certificate whose key exportability differs from this value surfaces as drift and forces replacement.",
 			},
 
 			"friendly_name": schema.StringAttribute{
@@ -307,7 +307,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 
 			"has_private_key": schema.BoolAttribute{
 				Computed:    true,
-				Description: "Whether the stored certificate carries a private key, as observed on the host.",
+				Description: "Whether the stored certificate carries a private key, as observed on the host. If a PFX-sourced certificate (`pfx_wo_version` set) loses its private key out-of-band, the next plan forces replacement to re-import the configured bundle.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -691,6 +691,21 @@ func (r *windowsCertificateResource) ModifyPlan(ctx context.Context, req resourc
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Key loss on a PFX-sourced certificate forces replacement so the
+	// configured bundle is re-imported: the private key may have been
+	// deleted out-of-band (e.g. certutil -delkey) after the last refresh
+	// recorded has_private_key = true, and only a replacement re-import
+	// restores it. PEM-sourced certificates have no pfx_wo_version in
+	// state and a PFX certificate that still carries its key is
+	// untouched; only a known false has_private_key fires.
+	if !state.PFXWOVersion.IsNull() && !state.PFXWOVersion.IsUnknown() &&
+		state.HasPrivateKey.Equal(types.BoolValue(false)) {
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("pfx_wo_version"))
+		resp.Diagnostics.AddWarning(
+			"Private key missing; replacement forced",
+			"The previously imported PFX certificate no longer has its private key on the host (deleted out-of-band, e.g. certutil -delkey); replacement will re-import it from the configured bundle.",
+		)
+	}
 	if plan.CertificatePEM.IsNull() || plan.CertificatePEM.IsUnknown() ||
 		state.CertificatePEM.IsNull() || state.CertificatePEM.IsUnknown() {
 		return // PFX path or incomplete values: nothing to compare
@@ -794,11 +809,20 @@ func certificateStateToModel(ctx context.Context, plan windowsCertificateModel, 
 	if diags.HasError() {
 		return windowsCertificateModel{}, diags
 	}
+	// Exportability is observed state: a non-nil host report wins over the
+	// planned value so adopting an exportable key under exportable = false
+	// drifts (and, via RequiresReplace, replaces) on the next plan. A nil
+	// report (keyless certificate, or a host that did not probe) keeps the
+	// planned value.
+	exportable := plan.Exportable
+	if info.Exportable != nil {
+		exportable = types.BoolValue(*info.Exportable)
+	}
 	m := windowsCertificateModel{
 		ID:               types.StringValue(certificateID(info.StoreLocation, info.StoreName, info.Thumbprint)),
 		StoreLocation:    types.StringValue(info.StoreLocation),
 		StoreName:        types.StringValue(info.StoreName),
-		Exportable:       plan.Exportable,
+		Exportable:       exportable,
 		FriendlyName:     types.StringValue(info.FriendlyName),
 		DeletePrivateKey: plan.DeletePrivateKey,
 		Thumbprint:       types.StringValue(info.Thumbprint),
@@ -1136,8 +1160,9 @@ func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.De
 // `<store_location>/<store_name>/<thumbprint>`. A certificate carrying a
 // private key is assumed PFX-backed and imports with pfx_wo_version = 1:
 // add the bundle and password back in configuration before the next apply.
-// Import always records exportable = false in state: reconcile exportable in
-// configuration before the first apply (it forces replacement when changed).
+// Import records the exportability observed on the host (false when the
+// host does not report it): reconcile exportable in configuration before
+// the first apply (it forces replacement when changed).
 // A keyless certificate imports with its normalised PEM in certificate_pem.
 func (r *windowsCertificateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	location, store, thumbprint, err := splitCertificateID(strings.TrimSpace(req.ID))
@@ -1186,10 +1211,14 @@ func (r *windowsCertificateResource) ImportState(ctx context.Context, req resour
 		return
 	}
 
+	importedExportable := false
+	if info.Exportable != nil {
+		importedExportable = *info.Exportable
+	}
 	plan := windowsCertificateModel{
 		StoreLocation:    types.StringValue(location),
 		StoreName:        types.StringValue(store),
-		Exportable:       types.BoolValue(false),
+		Exportable:       types.BoolValue(importedExportable),
 		FriendlyName:     types.StringValue(info.FriendlyName),
 		DeletePrivateKey: types.BoolValue(true),
 		Timeouts:         certificateNullTimeouts(),

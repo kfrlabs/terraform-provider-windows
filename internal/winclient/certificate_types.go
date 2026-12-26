@@ -50,6 +50,14 @@ const (
 	// requested thumbprint (or subject) is present.
 	CertificateErrorNotFound = "not_found"
 
+	// CertificateErrorNoPrivateKey is returned when a PFX bundle contains
+	// no certificate carrying a private key (#562): a PFX-backed resource
+	// must import a key, so keyless (public-only) material belongs in
+	// certificate_pem instead. Importing it anyway would leave a
+	// keyless PFX-sourced certificate that the key-loss plan check then
+	// replaces forever.
+	CertificateErrorNoPrivateKey = "certificate_no_private_key"
+
 	// CertificateErrorKeyDeleteFailed is returned when the private-key
 	// container cannot be opened or deleted at step delete_key (e.g. an
 	// unopenable CurrentUser PFX key: "Keyset does not exist" under
@@ -101,6 +109,7 @@ var (
 	ErrCertificateAccessDenied       = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorAccessDenied}
 	ErrCertificateAlreadyExists      = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorAlreadyExists}
 	ErrCertificateNotFound           = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorNotFound}
+	ErrCertificateNoPrivateKey       = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorNoPrivateKey}
 	ErrCertificateKeyDeleteFailed    = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorKeyDeleteFailed}
 	ErrCertificateInteractiveUI      = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorInteractiveUIRequired}
 	ErrCertificateUnknown            = &CertificateError{Resource: "windows_certificate", Kind: CertificateErrorUnknown}
@@ -197,6 +206,11 @@ type CertificateInfo struct {
 	// HasPrivateKey reports whether the stored certificate carries a
 	// private key.
 	HasPrivateKey bool
+
+	// Exportable reports whether the private key can be exported, as
+	// observed on the host. Nil means unknown: no private key, or the
+	// host did not report exportability.
+	Exportable *bool
 
 	// FriendlyName is the display name, as observed on the host (possibly
 	// empty).

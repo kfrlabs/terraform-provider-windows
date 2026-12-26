@@ -301,6 +301,10 @@ func TestAccWindowsCertificate_PFX(t *testing.T) {
 				Config: cfg,
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_certificate.test", "has_private_key", "true"),
+					// The minted key is created -KeyExportPolicy Exportable
+					// and the config sets exportable = true, so the observed
+					// state must read back true (#562).
+					resource.TestCheckResourceAttr("windows_certificate.test", "exportable", "true"),
 					resource.TestCheckResourceAttr("windows_certificate.test", "thumbprint", minted.Thumbprint),
 					resource.TestCheckResourceAttr("windows_certificate.test", "subject", minted.Subject),
 					resource.TestCheckResourceAttr("windows_certificate.test", "pfx_wo_version", "1"),
@@ -309,15 +313,13 @@ func TestAccWindowsCertificate_PFX(t *testing.T) {
 			{
 				// Import round-trip: the keyed certificate imports with
 				// pfx_wo_version = 1, matching the configuration.
-				// Exportability is not observable on the host, so the
-				// imported exportable = false is ignored.
+				// Exportability is observed on the host (#562), so the
+				// imported exportable = true matches the configuration
+				// and needs no ImportStateVerifyIgnore.
 				ResourceName:      "windows_certificate.test",
 				ImportState:       true,
 				ImportStateId:     "LocalMachine/My/" + minted.Thumbprint,
 				ImportStateVerify: true,
-				ImportStateVerifyIgnore: []string{
-					"exportable",
-				},
 			},
 		},
 	})

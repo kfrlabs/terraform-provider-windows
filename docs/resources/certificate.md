@@ -67,10 +67,10 @@ resource "windows_certificate" "web" {
 # Import a PFX bundle with an exportable private key. The bundle and password
 # are WriteOnly: they never reach state or logs. Rotation is driven by
 # pfx_wo_version: bump it and re-apply with the new bundle.
-# Note: terraform import always records exportable = false in state. After
-# importing a PFX-backed certificate, set exportable in configuration to match
-# the host before the first apply (exportable forces replacement when it
-# differs).
+# Note: terraform import records the exportability observed on the host in
+# state. After importing a PFX-backed certificate, set exportable in
+# configuration to match the host before the first apply (exportable forces
+# replacement when it differs).
 resource "windows_certificate" "web_pfx" {
   pfx_base64_wo   = filebase64("${path.module}/web.pfx")
   pfx_password_wo = var.pfx_password
@@ -98,7 +98,7 @@ output "web_thumbprint" {
 
 - `certificate_pem` (String) PEM-encoded certificate (the CERTIFICATE block; surrounding text such as a chain or private key is ignored, only the first certificate is imported). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. Stored in state in normalised form. Changing it replaces the certificate.
 - `delete_private_key` (Boolean) Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy.
-- `exportable` (Boolean) Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`.
+- `exportable` (Boolean) Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`. The exportability observed on the host is read back into state, so adopting a certificate whose key exportability differs from this value surfaces as drift and forces replacement.
 - `friendly_name` (String) Display name of the certificate. The only attribute updated in place; setting it to `""` clears the display name.
 - `pfx_base64_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only base64-encoded PFX/PKCS#12 bundle (TPF v1.14+ WriteOnly). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. The plaintext is never persisted in state; rotation is driven exclusively by `pfx_wo_version`. Changing only the bundle without bumping the version is a no-op.
 - `pfx_password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only password decrypting the PFX bundle (TPF v1.14+ WriteOnly). Omit for an unprotected bundle. The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
@@ -110,7 +110,7 @@ output "web_thumbprint" {
 ### Read-Only
 
 - `dns_names` (List of String) DNS entries of the subject-alternative-name extension, as observed on the host (possibly empty).
-- `has_private_key` (Boolean) Whether the stored certificate carries a private key, as observed on the host.
+- `has_private_key` (Boolean) Whether the stored certificate carries a private key, as observed on the host. If a PFX-sourced certificate (`pfx_wo_version` set) loses its private key out-of-band, the next plan forces replacement to re-import the configured bundle.
 - `id` (String) Resource identifier: `<store_location>/<store_name>/<thumbprint>`.
 - `issuer` (String) Distinguished name of the issuer, as observed on the host.
 - `not_after` (String) End of the validity period (RFC 3339 UTC), as observed on the host.
@@ -142,8 +142,8 @@ The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/c
 # pfx_wo_version = 1: add the bundle and password back in configuration before
 # the next apply. A keyless certificate imports with its normalised PEM in
 # certificate_pem.
-# Note: import always sets exportable = false in state. If the private key was
-# imported as exportable, set exportable = true in configuration before the
-# first apply so the plan matches the host (exportable forces replacement).
+# Note: import records the exportability observed on the host in state. Set
+# exportable in configuration to match the host before the first apply so
+# the plan matches (exportable forces replacement when it differs).
 terraform import windows_certificate.web "LocalMachine/My/A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
 ```

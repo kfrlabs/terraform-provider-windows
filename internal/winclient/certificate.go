@@ -326,7 +326,12 @@ function Classify-Certificate([object]$Rec) {
   return 'unknown'
 }
 
-function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name) {
+# $SkipExportProbe skips the per-certificate exportability probe below:
+# subject-lookup callers enumerate every match and their consumer (the
+# data source) ignores exportability, so probing each key is wasted work
+# (and can touch keys the caller never asked about). Read/Create/
+# SetFriendly keep the probe: the resource consumes the observed value.
+function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name, [switch]$SkipExportProbe) {
   $dns = @()
   try {
     foreach ($ext in $C.Extensions) {
@@ -350,6 +355,8 @@ function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name) {
   try { $na = $C.NotAfter.ToUniversalTime().ToString('o') } catch { }
   $friendly = ''
   try { if ($null -ne $C.FriendlyName) { $friendly = [string]$C.FriendlyName } } catch { }
+  # exportability probe (#562): classification is RSA-verified; ECDSA CNG ExportParameters behavior is lab-pending.
+  $exp = $null; if (-not $SkipExportProbe -and $C.HasPrivateKey) { try { $null = $C.PrivateKey.ExportParameters($true); $exp = $true } catch { $exp = $false } }
   return [ordered]@{
     store_location    = $Loc
     store_name        = $Name
@@ -362,6 +369,7 @@ function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name) {
     not_after         = $na
     dns_names         = $dns
     has_private_key   = [bool]$C.HasPrivateKey
+    exportable        = $exp
     friendly_name     = $friendly
     raw_base64        = $rawB64
   }
@@ -752,10 +760,13 @@ $friendlyName = %s
 // is unambiguous.
 //
 // Only the certificate(s) carrying a private key are added to the store
-// (the leaf; $coll[0] as a fallback when none reports HasPrivateKey).
-// Chain intermediates from the bundle are intentionally not added, so
-// Delete (which removes the tracked leaf thumbprint) removes exactly what
-// Create added.
+// (the leaf). Chain intermediates from the bundle are intentionally not
+// added, so Delete (which removes the tracked leaf thumbprint) removes
+// exactly what Create added. A bundle with no keyed certificate at all
+// is rejected (certificate_no_private_key, #562): importing it would
+// leave a keyless PFX-sourced resource that the provider's key-loss
+// plan check then replaces on every plan; public-only material belongs
+// in certificate_pem.
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
 	return psCertificateHeader + fmt.Sprintf(`
 $storeLocation = %s
@@ -788,7 +799,10 @@ $friendlyName = %s
   }
   try {
     $keyed = @($coll | Where-Object { $_.HasPrivateKey })
-    if ($keyed.Count -eq 0) { $keyed = @($coll[0]) }
+    if ($keyed.Count -eq 0) {
+      Emit-Err 'certificate_no_private_key' 'The PFX bundle contains no certificate with a private key: a PFX-backed certificate must carry its private key. Use certificate_pem for keyless (public-only) material.' @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
+      return
+    }
     $thumbs = @(foreach ($kc in $keyed) { [string]$kc.Thumbprint })
     $dupes = @($store.Certificates | Where-Object { $thumbs -contains $_.Thumbprint } | ForEach-Object { [string]$_.Thumbprint })
     if ($dupes.Count -gt 0) {
@@ -837,6 +851,8 @@ $thumbprint = %s
 // buildCertificateLookupScript renders the subject lookup. Exact -eq match
 // (case-insensitive, never wildcard); zero matches emit not_found and the
 // whole match set is returned so the data source can pick most_recent.
+// Serialisation passes -SkipExportProbe: the data source ignores
+// exportability, so the per-certificate export probe is skipped (#562).
 func buildCertificateLookupScript(location, store, subject string) string {
 	return psCertificateHeader + fmt.Sprintf(`
 $storeLocation = %s
@@ -856,7 +872,7 @@ $subject = %s
     return
   }
   $out = @()
-  foreach ($m in $matches) { $out += (ConvertTo-CertificateJson $m $storeLocation $storeName) }
+  foreach ($m in $matches) { $out += (ConvertTo-CertificateJson $m $storeLocation $storeName -SkipExportProbe) }
   Emit-OK $out
 }
 `, psQuote(location), psQuote(store), psQuote(subject))
@@ -971,6 +987,7 @@ type certificateJSON struct {
 	NotAfter      string   `json:"not_after"`
 	DNSNames      []string `json:"dns_names"`
 	HasPrivateKey bool     `json:"has_private_key"`
+	Exportable    *bool    `json:"exportable"`
 	FriendlyName  string   `json:"friendly_name"`
 	RawBase64     string   `json:"raw_base64"`
 }
@@ -996,6 +1013,7 @@ func parseCertificateInfo(raw json.RawMessage, host string) (*CertificateInfo, e
 		NotAfter:         normalizeCertificateTime(j.NotAfter),
 		DNSNames:         j.DNSNames,
 		HasPrivateKey:    j.HasPrivateKey,
+		Exportable:       j.Exportable,
 		FriendlyName:     j.FriendlyName,
 	}
 	if info.DNSNames == nil {
@@ -1063,6 +1081,7 @@ func mapCertificateKind(k string) CertificateErrorKind {
 		CertificateErrorAccessDenied,
 		CertificateErrorAlreadyExists,
 		CertificateErrorNotFound,
+		CertificateErrorNoPrivateKey,
 		CertificateErrorInteractiveUIRequired,
 		CertificateErrorKeyDeleteFailed:
 		return CertificateErrorKind(k)

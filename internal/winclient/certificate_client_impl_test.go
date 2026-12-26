@@ -170,6 +170,7 @@ func TestCertificateError(t *testing.T) {
 		{ErrCertificateAccessDenied, CertificateErrorAccessDenied},
 		{ErrCertificateAlreadyExists, CertificateErrorAlreadyExists},
 		{ErrCertificateNotFound, CertificateErrorNotFound},
+		{ErrCertificateNoPrivateKey, CertificateErrorNoPrivateKey},
 		{ErrCertificateKeyDeleteFailed, CertificateErrorKeyDeleteFailed},
 		{ErrCertificateInteractiveUI, CertificateErrorInteractiveUIRequired},
 		{ErrCertificateUnknown, CertificateErrorUnknown},
@@ -195,6 +196,7 @@ func TestMapCertificateKind(t *testing.T) {
 		CertificateErrorAccessDenied,
 		CertificateErrorAlreadyExists,
 		CertificateErrorNotFound,
+		CertificateErrorNoPrivateKey,
 		CertificateErrorInteractiveUIRequired,
 		CertificateErrorKeyDeleteFailed,
 	} {
@@ -440,6 +442,142 @@ func TestParseCertificateInfo(t *testing.T) {
 	}
 }
 
+// The exportable probe (#562): ConvertTo-CertificateJson must attempt a
+// private export only when a key is present, and emit the verdict as
+// `exportable` alongside has_private_key ($null stays unknown when keyless).
+// Subject lookup opts out via -SkipExportProbe (the data source ignores
+// exportability); Read/Create/SetFriendly keep probing.
+func TestCertificateSerializer_ExportableProbe(t *testing.T) {
+	s := buildCertificateReadScript("LocalMachine", "My", "AB")
+	for _, want := range []string{
+		"[switch]$SkipExportProbe",
+		"$exp = $null",
+		"-not $SkipExportProbe -and $C.HasPrivateKey",
+		"$C.PrivateKey.ExportParameters($true)",
+		"$exp = $true",
+		"$exp = $false",
+		"has_private_key",
+		"exportable",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("read script must contain %q", want)
+		}
+	}
+	probe := strings.Index(s, "$C.PrivateKey.ExportParameters($true)")
+	gated := strings.Index(s, "-not $SkipExportProbe -and $C.HasPrivateKey")
+	payload := strings.Index(s, "return [ordered]@{")
+	keyLine := strings.Index(s, "exportable        = $exp")
+	if gated < 0 || probe <= gated || payload <= probe {
+		t.Error("exportable probe must be gated on HasPrivateKey and precede the payload")
+	}
+	if keyLine <= payload {
+		t.Error("exportable key must be emitted in the payload")
+	}
+	// The probe lives in the shared header, so every serializer caller
+	// carries it; the consuming callers (create/read/update) invoke the
+	// serializer without the opt-out switch.
+	for _, other := range []string{
+		buildCertificateCreatePEM("LocalMachine", "My", ""),
+		buildCertificateCreatePFX("LocalMachine", "My", "", false),
+		buildCertificateSetFriendlyScript("LocalMachine", "My", "AB", "f"),
+		buildCertificateReadScript("LocalMachine", "My", "AB"),
+	} {
+		if !strings.Contains(other, "$C.PrivateKey.ExportParameters($true)") || !strings.Contains(other, "exportable") {
+			t.Error("consuming certificate scripts must carry the exportable probe")
+		}
+		if strings.Contains(other, " -SkipExportProbe)") {
+			t.Error("consuming certificate scripts must not skip the exportable probe")
+		}
+	}
+	// Lookup (data source) opts out at the invocation: its body (everything
+	// after the shared header) must not execute the probe at all.
+	lookup := buildCertificateLookupScript("LocalMachine", "My", "CN=x")
+	if !strings.Contains(lookup, "ConvertTo-CertificateJson $m $storeLocation $storeName -SkipExportProbe") {
+		t.Error("lookup must invoke the serializer with -SkipExportProbe")
+	}
+	bodyIdx := strings.Index(lookup, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("lookup script missing body")
+	}
+	if body := lookup[bodyIdx:]; strings.Contains(body, "ExportParameters") {
+		t.Error("lookup body must not contain the exportable probe")
+	}
+}
+
+// #562 (review MEDIUM): a PFX bundle with no keyed certificate must be
+// rejected at Create (certificate_no_private_key) instead of falling back
+// to $coll[0] — a keyless PFX-sourced resource would otherwise be
+// replaced on every plan by the key-loss check. The guard fires only when
+// the whole bundle has no keyed cert; chain appends with a keyed leaf are
+// unaffected, and the PEM path has no such guard.
+func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
+	for _, exportable := range []bool{false, true} {
+		s := buildCertificateCreatePFX("LocalMachine", "My", "", exportable)
+		for _, want := range []string{
+			"$keyed = @($coll | Where-Object { $_.HasPrivateKey })",
+			"if ($keyed.Count -eq 0)",
+			"Emit-Err 'certificate_no_private_key'",
+			"Use certificate_pem for keyless (public-only) material",
+			"foreach ($kc in $keyed) { $store.Add($kc) }",
+		} {
+			if !strings.Contains(s, want) {
+				t.Errorf("exportable=%v: PFX create must contain %q", exportable, want)
+			}
+		}
+		if strings.Contains(s, "$keyed = @($coll[0])") {
+			t.Errorf("exportable=%v: keyless fallback to $coll[0] must be gone", exportable)
+		}
+		// The guard must precede any store mutation.
+		guard := strings.Index(s, "Emit-Err 'certificate_no_private_key'")
+		add := strings.Index(s, "foreach ($kc in $keyed) { $store.Add($kc) }")
+		if guard < 0 || add <= guard {
+			t.Errorf("exportable=%v: keyless guard must precede store.Add", exportable)
+		}
+	}
+	// PEM path unaffected: no keyless-bundle guard there.
+	if strings.Contains(buildCertificateCreatePEM("LocalMachine", "My", ""), "certificate_no_private_key") {
+		t.Error("PEM create must not carry the PFX keyless-bundle guard")
+	}
+	// The typed kind round-trips through the envelope mapping and sentinel.
+	if got := mapCertificateKind("certificate_no_private_key"); got != CertificateErrorNoPrivateKey {
+		t.Errorf("mapCertificateKind = %q, want %q", got, CertificateErrorNoPrivateKey)
+	}
+	if !IsCertificateError(ErrCertificateNoPrivateKey, CertificateErrorNoPrivateKey) {
+		t.Error("ErrCertificateNoPrivateKey sentinel must match its kind")
+	}
+}
+
+func TestParseCertificateInfo_Exportable(t *testing.T) {
+	_, der := certMintSelfSigned(t)
+	for _, tc := range []struct {
+		name string
+		set  func(map[string]any)
+		want *bool
+	}{
+		{"true", func(j map[string]any) { j["exportable"] = true }, BoolPtr(true)},
+		{"false", func(j map[string]any) { j["exportable"] = false }, BoolPtr(false)},
+		{"null", func(j map[string]any) { j["exportable"] = nil }, nil},
+		{"absent", func(j map[string]any) { delete(j, "exportable") }, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := certTestJSON(der)
+			tc.set(j)
+			raw, _ := json.Marshal(j)
+			info, err := parseCertificateInfo(raw, "h")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if tc.want == nil {
+				if info.Exportable != nil {
+					t.Errorf("Exportable = %v, want nil (unknown)", *info.Exportable)
+				}
+			} else if info.Exportable == nil || *info.Exportable != *tc.want {
+				t.Errorf("Exportable = %v, want %v", info.Exportable, *tc.want)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Script builders: quoting, stdin, no exit
 // ---------------------------------------------------------------------------
@@ -639,15 +777,16 @@ func TestCertificateEnvelopeMapping(t *testing.T) {
 		t.Errorf("no envelope: want unknown, got %v", err)
 	}
 	for kind, want := range map[string]CertificateErrorKind{
-		"store_not_found":         CertificateErrorStoreNotFound,
-		"invalid_password":        CertificateErrorInvalidPassword,
-		"corrupt_certificate":     CertificateErrorCorruptCertificate,
-		"access_denied":           CertificateErrorAccessDenied,
-		"already_exists":          CertificateErrorAlreadyExists,
-		"not_found":               CertificateErrorNotFound,
-		"interactive_ui_required": CertificateErrorInteractiveUIRequired,
-		"key_delete_failed":       CertificateErrorKeyDeleteFailed,
-		"weird_kind":              CertificateErrorUnknown,
+		"store_not_found":            CertificateErrorStoreNotFound,
+		"invalid_password":           CertificateErrorInvalidPassword,
+		"corrupt_certificate":        CertificateErrorCorruptCertificate,
+		"access_denied":              CertificateErrorAccessDenied,
+		"already_exists":             CertificateErrorAlreadyExists,
+		"not_found":                  CertificateErrorNotFound,
+		"certificate_no_private_key": CertificateErrorNoPrivateKey,
+		"interactive_ui_required":    CertificateErrorInteractiveUIRequired,
+		"key_delete_failed":          CertificateErrorKeyDeleteFailed,
+		"weird_kind":                 CertificateErrorUnknown,
 	} {
 		err := run([]frResponse{{stdout: certErr(t, kind, "m")}})
 		if !IsCertificateError(err, want) {
