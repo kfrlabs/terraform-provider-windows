@@ -125,8 +125,9 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 			"the directory entry. NTFS permissions stay with `windows_file_acl`; Windows evaluates share and NTFS " +
 			"permissions together, the most restrictive winning.\n\n" +
 			"When all four of `full_access`, `change_access`, `read_access` and `no_access` are omitted, the host access " +
-			"list is unmanaged: it is left untouched and never diffed. When at least one is configured, all four become " +
-			"authoritative: an empty set revokes every entry at that level, and any out-of-band entry (including the " +
+			"list is unmanaged: it is left untouched and never diffed, and the plan warns that the Windows " +
+			"default `Everyone:Read` grant remains. When at least one is configured, all four become authoritative: " +
+			"an empty set revokes every entry at that level, and any out-of-band entry (including the " +
 			"`Everyone:Read` entry `New-SmbShare` creates by default) is revoked as stale. A principal may belong to at " +
 			"most one set.\n\n" +
 			"`encrypt_data` defaults to `false`, matching the Windows default; enabling it (`true`) is recommended " +
@@ -225,7 +226,9 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					"qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. " +
 					"A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a " +
 					"qualified identity does produce a diff. Authoritative when any access set is configured; " +
-					"unmanaged when all four are omitted.",
+					"unmanaged when all four are omitted, which emits a plan warning: the Windows default " +
+					"`Everyone:Read` grant then remains on the share. Configure at least one set (an empty set " +
+					"manages authoritatively to no access at that level) to control access explicitly.",
 			},
 			"change_access": schema.SetAttribute{
 				Optional:    true,
@@ -234,6 +237,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 				MarkdownDescription: "Trustees granted change share access. Same identity semantics as `full_access`. " +
+					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains. " +
 					"Granting `Everyone` or `Authenticated Users` here warns (but still applies): prefer least privilege.",
 			},
 			"read_access": schema.SetAttribute{
@@ -242,7 +246,8 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 				Validators: []validator.Set{
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
-				MarkdownDescription: "Trustees granted read share access. Same identity semantics as `full_access`.",
+				MarkdownDescription: "Trustees granted read share access. Same identity semantics as `full_access`. " +
+					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains.",
 			},
 			"no_access": schema.SetAttribute{
 				Optional:    true,
@@ -251,7 +256,8 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 				MarkdownDescription: "Trustees explicitly denied share access (`Block-SmbShareAccess`). Same identity " +
-					"semantics as `full_access`.",
+					"semantics as `full_access`. When all four access sets are omitted, the plan warns that the Windows " +
+					"default `Everyone:Read` grant remains.",
 			},
 
 			"special": schema.BoolAttribute{
@@ -432,6 +438,28 @@ func (v smbShareConfigValidator) ValidateResource(ctx context.Context, req resou
 		}
 		resp.Diagnostics.AddError("Invalid windows_smb_share configuration", err.Error())
 		return
+	}
+
+	// No access set configured (#557): the access list stays unmanaged and
+	// the Windows default Everyone:Read grant remains on the share, so warn
+	// loudly instead of silently keeping it. The unknown deferrals above
+	// (whole-set unknowns and unknown elements) have already returned, so
+	// this only fires when all four sets are known null; an empty but
+	// configured set is non-null and manages authoritatively, so it does
+	// not warn. Anchored to full_access like the broad-grant warnings
+	// below (path.Root of the primary access attribute); the detail names
+	// all four sets, so the path is an anchor, not a single culprit.
+	if cfg.FullAccess.IsNull() && cfg.ChangeAccess.IsNull() &&
+		cfg.ReadAccess.IsNull() && cfg.NoAccess.IsNull() {
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("full_access"),
+			"No access set configured: Everyone:Read default remains",
+			"No access set is configured (full_access, change_access, read_access and no_access are all "+
+				"omitted), so the share's access list is unmanaged and the Windows default Everyone:Read "+
+				"grant will remain on the share. Configure at least one of full_access, change_access, "+
+				"read_access or no_access to control access explicitly; an empty set (e.g. read_access = []) "+
+				"manages authoritatively to no access at that level.",
+		)
 	}
 
 	// Over-broad grants are flagged rather than rejected: an operator who

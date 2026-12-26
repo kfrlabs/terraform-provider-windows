@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Manages a single SMB share on a remote Windows host over SSH + PowerShell: the share itself (New-SmbShare / Set-SmbShare / Remove-SmbShare) plus its share-level access entries (Grant-SmbShareAccess / Block-SmbShareAccess / Revoke-SmbShareAccess).
   The shared directory itself is never created here: pair this resource with windows_directory, which owns the directory entry. NTFS permissions stay with windows_file_acl; Windows evaluates share and NTFS permissions together, the most restrictive winning.
-  When all four of full_access, change_access, read_access and no_access are omitted, the host access list is unmanaged: it is left untouched and never diffed. When at least one is configured, all four become authoritative: an empty set revokes every entry at that level, and any out-of-band entry (including the Everyone:Read entry New-SmbShare creates by default) is revoked as stale. A principal may belong to at most one set.
+  When all four of full_access, change_access, read_access and no_access are omitted, the host access list is unmanaged: it is left untouched and never diffed, and the plan warns that the Windows default Everyone:Read grant remains. When at least one is configured, all four become authoritative: an empty set revokes every entry at that level, and any out-of-band entry (including the Everyone:Read entry New-SmbShare creates by default) is revoked as stale. A principal may belong to at most one set.
   encrypt_data defaults to false, matching the Windows default; enabling it (true) is recommended whenever the share carries sensitive data, so traffic cannot be read off the wire.
   Partial failures: if creation fails after the share was already registered on the host, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after Windows applied part of the change (share properties or access entries), the provider saves the observed partial state before reporting the error. Fix the cause and run terraform apply again to reconcile.
   A nil state on error does not guarantee nothing was created: a failure that returns no state leaves an orphaned share that must be removed with Remove-SmbShare or re-adopted with terraform import.
@@ -17,7 +17,7 @@ Manages a single SMB share on a remote Windows host over SSH + PowerShell: the s
 
 The shared directory itself is never created here: pair this resource with `windows_directory`, which owns the directory entry. NTFS permissions stay with `windows_file_acl`; Windows evaluates share and NTFS permissions together, the most restrictive winning.
 
-When all four of `full_access`, `change_access`, `read_access` and `no_access` are omitted, the host access list is unmanaged: it is left untouched and never diffed. When at least one is configured, all four become authoritative: an empty set revokes every entry at that level, and any out-of-band entry (including the `Everyone:Read` entry `New-SmbShare` creates by default) is revoked as stale. A principal may belong to at most one set.
+When all four of `full_access`, `change_access`, `read_access` and `no_access` are omitted, the host access list is unmanaged: it is left untouched and never diffed, and the plan warns that the Windows default `Everyone:Read` grant remains. When at least one is configured, all four become authoritative: an empty set revokes every entry at that level, and any out-of-band entry (including the `Everyone:Read` entry `New-SmbShare` creates by default) is revoked as stale. A principal may belong to at most one set.
 
 `encrypt_data` defaults to `false`, matching the Windows default; enabling it (`true`) is recommended whenever the share carries sensitive data, so traffic cannot be read off the wire.
 
@@ -44,8 +44,9 @@ resource "windows_smb_share" "finance" {
 }
 
 # An unmanaged share: with all four access sets omitted the host access list
-# is left untouched and never diffed. Declare any of the sets to take over
-# authoritatively (empty = revoke everything at that level).
+# is left untouched and never diffed, and the plan warns that the Windows
+# default `Everyone:Read` grant remains. Declare any of the sets to take
+# over authoritatively (empty = revoke everything at that level).
 resource "windows_smb_share" "scratch" {
   name = "Scratch"
   path = "D:\\Shares\\Scratch"
@@ -73,14 +74,14 @@ resource "windows_smb_share" "scratch" {
 ### Optional
 
 - `caching_mode` (String) Offline file caching mode: `None`, `Manual` (the default), `Programs`, `Documents` or `BranchCache`.
-- `change_access` (Set of String) Trustees granted change share access. Same identity semantics as `full_access`. Granting `Everyone` or `Authenticated Users` here warns (but still applies): prefer least privilege.
+- `change_access` (Set of String) Trustees granted change share access. Same identity semantics as `full_access`. When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains. Granting `Everyone` or `Authenticated Users` here warns (but still applies): prefer least privilege.
 - `concurrent_user_limit` (Number) Maximum number of concurrent users (0 means no limit).
 - `description` (String) Free-form description of the share (≤256 characters).
 - `encrypt_data` (Boolean) Whether SMB encryption is required for the share. Defaults to `false`; enabling it (`true`) is recommended whenever the share carries sensitive data.
 - `folder_enumeration_mode` (String) Whether users see only the files they can read (`AccessBased`) or everything (`Unrestricted`, the default).
-- `full_access` (Set of String) Trustees granted full share access, as SIDs (`S-1-5-32-544`), qualified names (`BUILTIN\Administrators`, `DOMAIN\user`) or bare local names. Compared by SID: renaming or re-qualifying an account spelled as a SID (which matches regardless of its current name or qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a qualified identity does produce a diff. Authoritative when any access set is configured; unmanaged when all four are omitted.
-- `no_access` (Set of String) Trustees explicitly denied share access (`Block-SmbShareAccess`). Same identity semantics as `full_access`.
-- `read_access` (Set of String) Trustees granted read share access. Same identity semantics as `full_access`.
+- `full_access` (Set of String) Trustees granted full share access, as SIDs (`S-1-5-32-544`), qualified names (`BUILTIN\Administrators`, `DOMAIN\user`) or bare local names. Compared by SID: renaming or re-qualifying an account spelled as a SID (which matches regardless of its current name or qualifier) or a bare name (which matches any qualifier) does not produce a spurious diff. A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a qualified identity does produce a diff. Authoritative when any access set is configured; unmanaged when all four are omitted, which emits a plan warning: the Windows default `Everyone:Read` grant then remains on the share. Configure at least one set (an empty set manages authoritatively to no access at that level) to control access explicitly.
+- `no_access` (Set of String) Trustees explicitly denied share access (`Block-SmbShareAccess`). Same identity semantics as `full_access`. When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains.
+- `read_access` (Set of String) Trustees granted read share access. Same identity semantics as `full_access`. When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only

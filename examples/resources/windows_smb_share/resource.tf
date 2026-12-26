@@ -14,8 +14,9 @@ resource "windows_smb_share" "finance" {
 }
 
 # An unmanaged share: with all four access sets omitted the host access list
-# is left untouched and never diffed. Declare any of the sets to take over
-# authoritatively (empty = revoke everything at that level).
+# is left untouched and never diffed, and the plan warns that the Windows
+# default `Everyone:Read` grant remains. Declare any of the sets to take
+# over authoritatively (empty = revoke everything at that level).
 resource "windows_smb_share" "scratch" {
   name = "Scratch"
   path = "D:\\Shares\\Scratch"

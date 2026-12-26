@@ -418,6 +418,89 @@ func TestSmbShareConfigValidator_BroadGrantWarns(t *testing.T) {
 	}
 }
 
+func TestSmbShareConfigValidator_NoAccessWarns(t *testing.T) {
+	// #557: with all four access sets omitted the share is unmanaged and
+	// the Windows default Everyone:Read grant silently remains, so the
+	// validator must warn loudly (without erroring).
+	allNull := func() map[string]tftypes.Value {
+		return map[string]tftypes.Value{
+			"full_access":   smbNullSet(),
+			"change_access": smbNullSet(),
+			"read_access":   smbNullSet(),
+			"no_access":     smbNullSet(),
+		}
+	}
+	diags := smbValidatorDiags(t, allNull())
+	if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 0 || gotWarn != 1 {
+		t.Errorf("all-null access sets should warn once without erroring, got errors=%d warnings=%d: %v",
+			gotErr, gotWarn, smbDiagSummaries(diags))
+	}
+	joined := ""
+	for _, s := range smbDiagSummaries(diags) {
+		joined += s
+	}
+	if !contains(joined, "Everyone:Read") {
+		t.Errorf("warning must name the Everyone:Read default that remains, got: %s", joined)
+	}
+	if !contains(joined, "empty set") {
+		t.Errorf("warning must give the empty-set opt-in guidance, got: %s", joined)
+	}
+	// Anchored to full_access, like the broad-grant warnings.
+	anchored := false
+	for _, d := range diags {
+		if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("full_access")) {
+			anchored = true
+		}
+	}
+	if !anchored {
+		t.Errorf("warning must be anchored to path.Root(%q), got: %v", "full_access", smbDiagSummaries(diags))
+	}
+
+	// Any one configured set suppresses the warning.
+	for _, tc := range []struct{ attr, principal string }{
+		{"full_access", `BUILTIN\Administrators`},
+		{"change_access", `BUILTIN\Administrators`},
+		{"read_access", `BUILTIN\Administrators`},
+		{"no_access", "Everyone"},
+	} {
+		overrides := allNull()
+		overrides[tc.attr] = smbStrSet(tc.principal)
+		diags = smbValidatorDiags(t, overrides)
+		if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 0 || gotWarn != 0 {
+			t.Errorf("%s configured should not warn, got errors=%d warnings=%d: %v",
+				tc.attr, gotErr, gotWarn, smbDiagSummaries(diags))
+		}
+	}
+
+	// An empty but configured set is managed (non-null), so it must not warn.
+	overrides := allNull()
+	overrides["read_access"] = smbStrSet()
+	diags = smbValidatorDiags(t, overrides)
+	if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 0 || gotWarn != 0 {
+		t.Errorf("empty-but-configured read_access should not warn, got errors=%d warnings=%d: %v",
+			gotErr, gotWarn, smbDiagSummaries(diags))
+	}
+
+	// An unknown element defers: no warning until the value resolves.
+	unknownElem := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	overrides = allNull()
+	overrides["change_access"] = tftypes.NewValue(smbSetType(), []tftypes.Value{unknownElem})
+	diags = smbValidatorDiags(t, overrides)
+	if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 0 || gotWarn != 0 {
+		t.Errorf("unknown element should defer without the no-access warning, got errors=%d warnings=%d: %v",
+			gotErr, gotWarn, smbDiagSummaries(diags))
+	}
+
+	// A wholly unknown set defers the same way.
+	overrides = allNull()
+	overrides["full_access"] = tftypes.NewValue(smbSetType(), tftypes.UnknownValue)
+	diags = smbValidatorDiags(t, overrides)
+	if gotErr, gotWarn := smbDiagCounts(diags); gotErr != 0 || gotWarn != 0 {
+		t.Errorf("unknown set should defer without the no-access warning, got errors=%d warnings=%d: %v",
+			gotErr, gotWarn, smbDiagSummaries(diags))
+	}
+}
+
 func TestWindowsSmbShareResource_ConfigValidatorsPresent(t *testing.T) {
 	smbRes, ok := NewWindowsSmbShareResource().(*windowsSmbShareResource)
 	if !ok {
