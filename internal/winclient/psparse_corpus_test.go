@@ -154,6 +154,8 @@ func psParseSubstitute(body, adv string) string {
 		"@@URL@@", psQuote(adv),
 		"@@RESULT_INBOUND@@", psQuote(adv),
 		"@@RESULT_ALLOW_INBOUND@@", psQuote(adv),
+		"@@RESULT_ALLOW_LOCAL@@", psQuote(adv),
+		"@@RESULT_ENABLED@@", psQuote(adv),
 	).Replace(body)
 }
 
@@ -642,16 +644,14 @@ func psParseRegistry() []psParseBuilder {
 		}},
 		{Name: "fpApplyBody", Render: func(s string) (string, error) {
 			return fpPsHeader + "\n" + strings.NewReplacer(
-				"@@SSHPORT@@", "22",
-				"@@SSHPROFILE@@", sshProfilePSFragment,
-				"@@RESULT_INBOUND@@", psQuote(s),
-				"@@RESULT_ALLOW_INBOUND@@", psQuote(s),
+				"@@GUARD@@", buildFirewallProfileGuard(22, s, s, s, s),
 				"@@PARAMS@@", buildFirewallProfileParams(s, FirewallProfileSettings{Enabled: BoolPtr(true)}),
 			).Replace(buildFirewallProfileReplacer(s).Replace(fpApplyBody)), nil
 		}},
 		{Name: "fpRestoreBody", Render: func(s string) (string, error) {
-			snap := FirewallProfileState{Enabled: true, DefaultInboundAction: "Block", DefaultOutboundAction: "Allow"}
+			snap := FirewallProfileState{Enabled: true, DefaultInboundAction: "Block", DefaultOutboundAction: "Allow", AllowInboundRules: "False", AllowLocalFirewallRules: "False"}
 			return fpPsHeader + "\n" + strings.NewReplacer(
+				"@@GUARD@@", buildFirewallProfileGuard(22, snap.DefaultInboundAction, snap.AllowInboundRules, snap.AllowLocalFirewallRules, "True"),
 				"@@PARAMS@@", buildFirewallProfileRestoreParams(s, snap),
 			).Replace(buildFirewallProfileReplacer(s).Replace(fpRestoreBody)), nil
 		}},

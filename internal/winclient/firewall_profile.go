@@ -138,24 +138,187 @@ $profileName = @@NAME@@
 // Apply body (Create and Update share it: profiles always exist)
 // ---------------------------------------------------------------------------
 
-// fpApplyBody guards against SSH lockout fail-closed, then writes only the
-// configured attributes via Set-NetFirewallProfile -PolicyStore
-// PersistentStore, then emits the read-back state.
-// Placeholders: @@NAME@@, @@PARAMS@@ (Go-built $params entries, possibly
-// empty), @@SSHPORT@@, @@RESULT_INBOUND@@, @@RESULT_ALLOW_INBOUND@@.
-// The RESULT_* placeholders carry the effective post-apply values the guard
-// reasons about: the configured value when set, otherwise the token
-// CURRENT (resolved from $cur inside the script).
-const fpApplyBody = `
-$profileName = @@NAME@@
-$sshPort     = @@SSHPORT@@
+// ---------------------------------------------------------------------------
+// Lockout guard fragment (shared by Apply and Restore)
+// ---------------------------------------------------------------------------
 
-& {
-  try {
-    $cur = Get-NetFirewallProfile -Name $profileName -ErrorAction Stop
-  } catch {
-    Emit-Err (Classify-FirewallProfile $_) ([string]$_.Exception.Message) @{ profile = $profileName; step = 'preflight' }
-    return
+// fpGuardFragment is the SSH lockout guard shared by fpApplyBody and
+// fpRestoreBody. Go includes it before any Set-NetFirewallProfile call
+// unless the caller opted out (unsafe_skip_management_check), so Apply and
+// Restore are guarded in lockstep; with the opt-out the fragment is absent
+// entirely. It expects $profileName and $cur (the live target profile) from
+// the embedding body. Placeholders: @@SSHPORT@@, @@SSHPROFILE@@ (the shared
+// sshProfilePSFragment), @@RESULT_INBOUND@@, @@RESULT_ALLOW_INBOUND@@,
+// @@RESULT_ALLOW_LOCAL@@, @@RESULT_ENABLED@@. The RESULT_* placeholders
+// carry the effective post-apply values: the configured value when set
+// (for Restore, the snapshot value verbatim), otherwise the token CURRENT
+// (resolved from $cur inside the script). RESULT_ENABLED is the RESULTING
+// Enabled value ('True'/'False', or CURRENT = the live profile's): the
+// NotConfigured-inbound clause reasons about the profile as the change
+// leaves it, never its pre-change Enabled state.
+//
+// A change is risky when inbound would be blocked by default (Block, or
+// NotConfigured on an enabled profile, whose default action effectively
+// blocks) or when inbound rules would no longer be honoured
+// (AllowInboundRules False). For a risky change on the profile carrying
+// this SSH session, coverage requires an enabled inbound Allow rule that
+// truly admits this session (see Test-FirewallRuleCoversSSH below) and no
+// enabled inbound Block rule that likewise admits it. Failure to prove
+// coverage refuses fail-closed with kind would_lock_out before anything is
+// written.
+const fpGuardFragment = `
+  # --- SSH lockout guard (shared Apply/Restore) ---
+  $sshPort = @@SSHPORT@@
+
+  function Compare-FirewallIPBytes([byte[]]$A, [byte[]]$B) {
+    $n = [Math]::Min($A.Count, $B.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+      if ($A[$i] -lt $B[$i]) { return -1 }
+      if ($A[$i] -gt $B[$i]) { return 1 }
+    }
+    if ($A.Count -lt $B.Count) { return -1 }
+    if ($A.Count -gt $B.Count) { return 1 }
+    return 0
+  }
+
+  # True when any address token covers $WantIP: Any/*, an exact IP literal,
+  # a CIDR containing it, or an inclusive ip-ip range containing it.
+  # Keyword tokens (LocalSubnet, Internet, Intranet, Remoteinternet, DNS,
+  # DHCP, WINS, DefaultGateway, ...) never count as covering: their
+  # expansion depends on host state this guard cannot prove, so the guard
+  # stays conservative and refuses instead of guessing.
+  function Test-FirewallAddressCovers([object]$Tokens, [string]$WantIP) {
+    if ([string]::IsNullOrWhiteSpace($WantIP)) { return $false }
+    $want = $null
+    try { $want = [System.Net.IPAddress]::Parse($WantIP) } catch { return $false }
+    foreach ($raw in @($Tokens)) {
+      foreach ($token in @(([string]$raw) -split '[,\s]+' | Where-Object { $_ -ne '' })) {
+        if ($token -eq 'Any' -or $token -eq '*') { return $true }
+        if ($token -match '/') {
+          $cidrParts = @($token -split '/')
+          $prefix = 0
+          if ($cidrParts.Count -eq 2 -and [int]::TryParse($cidrParts[1].Trim(), [ref]$prefix)) {
+            try {
+              $net = [System.Net.IPAddress]::Parse($cidrParts[0].Trim())
+              if ($net.AddressFamily -eq $want.AddressFamily) {
+                $netBytes = $net.GetAddressBytes()
+                $wantBytes = $want.GetAddressBytes()
+                if ($prefix -ge 0 -and $prefix -le ($netBytes.Count * 8)) {
+                  $fullBytes = [int]($prefix / 8)
+                  $remBits = $prefix % 8
+                  $inside = $true
+                  for ($i = 0; $i -lt $fullBytes; $i++) {
+                    if ($netBytes[$i] -ne $wantBytes[$i]) { $inside = $false; break }
+                  }
+                  if ($inside -and $remBits -gt 0 -and $fullBytes -lt $netBytes.Count) {
+                    $mask = (0xFF -shl (8 - $remBits)) -band 0xFF
+                    if (($netBytes[$fullBytes] -band $mask) -ne ($wantBytes[$fullBytes] -band $mask)) { $inside = $false }
+                  }
+                  if ($inside) { return $true }
+                }
+              }
+            } catch { }
+          }
+          continue
+        }
+        if ($token -match '^(.+)-(.+)$') {
+          try {
+            $rangeLo = [System.Net.IPAddress]::Parse($Matches[1].Trim())
+            $rangeHi = [System.Net.IPAddress]::Parse($Matches[2].Trim())
+            if ($rangeLo.AddressFamily -eq $want.AddressFamily -and $rangeHi.AddressFamily -eq $want.AddressFamily) {
+              $wantBytes = $want.GetAddressBytes()
+              $loBytes = $rangeLo.GetAddressBytes()
+              $hiBytes = $rangeHi.GetAddressBytes()
+              if ((Compare-FirewallIPBytes $wantBytes $loBytes) -ge 0 -and (Compare-FirewallIPBytes $wantBytes $hiBytes) -le 0) { return $true }
+            }
+          } catch { }
+          continue
+        }
+        try {
+          $literal = [System.Net.IPAddress]::Parse($token)
+          if ($literal.Equals($want)) { return $true }
+        } catch { }
+      }
+    }
+    return $false
+  }
+
+  # True when one candidate rule (an Allow providing coverage, or a Block
+  # competing with it) truly admits this SSH session: policy store, profile,
+  # TCP/Any port, remote/local address, application, service and
+  # interface-type scoping must all admit the session. The per-candidate
+  # filter cmdlets run only after the cheap store/profile/port checks pass,
+  # bounding the cost on hosts with many rules.
+  #
+  # Policy store: when local firewall rules are not honoured
+  # (AllowLocalFirewallRules effectively False), only rules from a non-local
+  # store count. 'PersistentStore' is the local store; RSOP/GPO stores
+  # count. A missing PolicyStore property fails closed (treated as local).
+  # Interface type: only Any/empty counts. A specific interface type is
+  # treated as not covering because mapping the session interface to a
+  # firewall interface type (Wired/Wireless/RemoteAccess) is unreliable
+  # here; the guard stays conservative on that axis.
+  function Test-FirewallRuleCoversSSH([object]$Rule, [int]$Port, [string]$ClientIP, [string]$ServerIP, [string]$AllowLocal, [string]$SshProfile) {
+    if ($AllowLocal -eq 'False') {
+      $storeProp = $Rule.PSObject.Properties['PolicyStore']
+      if ($null -eq $storeProp) { return $false }
+      if ([string]$storeProp.Value -eq 'PersistentStore') { return $false }
+    }
+    $ruleProfiles = @([string]$Rule.Profile -split ',\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    $applies = ($ruleProfiles.Count -eq 0)
+    foreach ($rp in $ruleProfiles) {
+      if ($rp -eq 'Any' -or $rp -eq $SshProfile) { $applies = $true }
+    }
+    if (-not $applies) { return $false }
+    $portOk = $false
+    foreach ($f in @($Rule | Get-NetFirewallPortFilter -ErrorAction Stop)) {
+      if (([string]$f.Protocol -eq 'TCP' -or [string]$f.Protocol -eq 'Any' -or [string]$f.Protocol -eq '6') -and (Test-FirewallPortCovers $f.LocalPort $Port)) {
+        $portOk = $true
+        break
+      }
+    }
+    if (-not $portOk) { return $false }
+    $addrFilters = @($Rule | Get-NetFirewallAddressFilter -ErrorAction Stop)
+    $remoteOk = $false
+    foreach ($af in $addrFilters) {
+      if (Test-FirewallAddressCovers $af.RemoteAddress $ClientIP) { $remoteOk = $true; break }
+    }
+    if (-not $remoteOk) { return $false }
+    $localOk = $false
+    foreach ($af in $addrFilters) {
+      if (Test-FirewallAddressCovers $af.LocalAddress $ServerIP) { $localOk = $true; break }
+    }
+    if (-not $localOk) { return $false }
+    $appOk = $false
+    foreach ($apf in @($Rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)) {
+      $app = ''
+      $progProp = $apf.PSObject.Properties['Program']
+      if ($null -ne $progProp) { $app = [string]$progProp.Value }
+      if ($app -eq '') {
+        $appProp = $apf.PSObject.Properties['Application']
+        if ($null -ne $appProp) { $app = [string]$appProp.Value }
+      }
+      if ($app -eq '' -or $app -eq 'Any' -or $app -eq '*') { $appOk = $true; break }
+      $appLeaf = ($app -split '[\\/]')[-1]
+      if ($appLeaf -eq 'sshd.exe') { $appOk = $true; break }
+    }
+    if (-not $appOk) { return $false }
+    $svcOk = $false
+    foreach ($sf in @($Rule | Get-NetFirewallServiceFilter -ErrorAction Stop)) {
+      $svc = [string]$sf.Service
+      if ($svc -eq '' -or $svc -eq 'Any' -or $svc -eq '*' -or $svc -eq 'sshd') { $svcOk = $true; break }
+    }
+    if (-not $svcOk) { return $false }
+    $itOk = $false
+    foreach ($itf in @($Rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop)) {
+      $itStr = [string]$itf.InterfaceType
+      if ($itStr -eq '' -or $itStr -eq 'Any' -or $itStr -eq '*') { $itOk = $true; break }
+      $itInt = -1
+      try { $itInt = [int]$itf.InterfaceType } catch { $itInt = -1 }
+      if ($itInt -eq 0) { $itOk = $true; break }
+    }
+    if (-not $itOk) { return $false }
+    return $true
   }
 
   # Effective post-apply values: configured values win, otherwise current.
@@ -163,10 +326,24 @@ $sshPort     = @@SSHPORT@@
   if ($wantInbound -eq 'CURRENT') { $wantInbound = [string]$cur.DefaultInboundAction }
   $wantAllowInbound = @@RESULT_ALLOW_INBOUND@@
   if ($wantAllowInbound -eq 'CURRENT') { $wantAllowInbound = [string]$cur.AllowInboundRules }
+  $wantAllowLocal = @@RESULT_ALLOW_LOCAL@@
+  if ($wantAllowLocal -eq 'CURRENT') { $wantAllowLocal = [string]$cur.AllowLocalFirewallRules }
+  $wantEnabled = @@RESULT_ENABLED@@
 
   # A change is risky when inbound would be blocked by default or inbound
-  # rules would no longer be honoured.
-  $risky = ($wantInbound -eq 'Block') -or ($wantAllowInbound -eq 'False')
+  # rules would no longer be honoured. A NotConfigured default inbound
+  # action on a resulting-enabled profile effectively blocks, so it is
+  # risky too. Enabled is the RESULTING value (configured Enabled wins,
+  # otherwise the live profile's): a change that enables a disabled
+  # profile must not slip past the guard on the pre-change Enabled state,
+  # and disabling a profile must not demand coverage it does not need.
+  $profEnabled = $false
+  if ($wantEnabled -eq 'CURRENT') {
+    $profEnabled = ($cur.Enabled -eq $true) -or ([string]$cur.Enabled -eq 'True')
+  } else {
+    $profEnabled = ($wantEnabled -eq 'True')
+  }
+  $risky = ($wantInbound -eq 'Block') -or ($wantInbound -eq 'NotConfigured' -and $profEnabled) -or ($wantAllowInbound -eq 'False')
 
   if ($risky) {
     @@SSHPROFILE@@
@@ -178,35 +355,57 @@ $sshPort     = @@SSHPORT@@
 
     if ([string]$profileName -eq [string]$sshProfile) {
       # This profile carries the SSH session: an enabled inbound Allow rule
-      # for the provider port must exist or this apply severs the session.
+      # admitting this session for the provider port must exist, and no
+      # enabled inbound Block rule may admit it, or this change severs the
+      # session wherever the default action would block it.
       $covered = $false
       try {
-        $rules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction Stop)
-        foreach ($r in $rules) {
-          $ruleProfiles = @([string]$r.Profile -split ',\s*' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
-          $applies = ($ruleProfiles.Count -eq 0)
-          foreach ($rp in $ruleProfiles) {
-            if ($rp -eq 'Any' -or $rp -eq $sshProfile) { $applies = $true }
+        $allowRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction Stop)
+        foreach ($r in $allowRules) {
+          if (Test-FirewallRuleCoversSSH $r $sshPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile) {
+            $covered = $true
+            break
           }
-          if (-not $applies) { continue }
-          foreach ($f in @($r | Get-NetFirewallPortFilter -ErrorAction Stop)) {
-            if (([string]$f.Protocol -eq 'TCP' -or [string]$f.Protocol -eq 'Any') -and (Test-FirewallPortCovers $f.LocalPort $sshPort)) {
-              $covered = $true
+        }
+        if ($covered) {
+          $blockRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Block -ErrorAction Stop)
+          foreach ($r in $blockRules) {
+            if (Test-FirewallRuleCoversSSH $r $sshPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile) {
+              $covered = $false
               break
             }
           }
-          if ($covered) { break }
         }
       } catch {
         Emit-Err 'would_lock_out' ('Refusing to tighten firewall profile ' + $profileName + ': the change would block inbound traffic or disable inbound rules, and inbound Allow coverage for the SSH port could not be verified (' + [string]$_.Exception.Message + '). Nothing was applied.') @{ profile = $profileName; step = 'guard' }
         return
       }
       if (-not $covered) {
-        Emit-Err 'would_lock_out' ('Refusing to tighten firewall profile ' + $profileName + ': the change would block inbound traffic or disable inbound rules on the profile carrying this SSH session, and no enabled inbound Allow TCP rule for port ' + [string]$sshPort + ' covers that profile. Add one with windows_firewall_rule first (for example an OpenSSH-Server-In-TCP style rule), then re-apply. Nothing was applied.') @{ profile = $profileName; step = 'guard'; ssh_profile = [string]$sshProfile; ssh_port = [string]$sshPort }
+        Emit-Err 'would_lock_out' ('Refusing to tighten firewall profile ' + $profileName + ': the change would block inbound traffic or disable inbound rules on the profile carrying this SSH session, and no enabled inbound Allow TCP rule for port ' + [string]$sshPort + ' covers that profile without a competing covering Block rule. Add one with windows_firewall_rule first (for example an OpenSSH-Server-In-TCP style rule), then re-apply. Nothing was applied.') @{ profile = $profileName; step = 'guard'; ssh_profile = [string]$sshProfile; ssh_port = [string]$sshPort }
         return
       }
     }
   }
+`
+
+// fpApplyBody guards against SSH lockout fail-closed (see fpGuardFragment,
+// included via @@GUARD@@ unless unsafe_skip_management_check is set), then
+// writes only the configured attributes via Set-NetFirewallProfile
+// -PolicyStore PersistentStore, then emits the read-back state.
+// Placeholders: @@NAME@@, @@PARAMS@@ (Go-built $params entries, possibly
+// empty), @@GUARD@@.
+const fpApplyBody = `
+$profileName = @@NAME@@
+
+& {
+  try {
+    $cur = Get-NetFirewallProfile -Name $profileName -ErrorAction Stop
+  } catch {
+    Emit-Err (Classify-FirewallProfile $_) ([string]$_.Exception.Message) @{ profile = $profileName; step = 'preflight' }
+    return
+  }
+
+  @@GUARD@@
 
   @@PARAMS@@
 
@@ -252,13 +451,25 @@ $sshPort     = @@SSHPORT@@
 // Restore body (Delete with restore_on_destroy)
 // ---------------------------------------------------------------------------
 
-// fpRestoreBody re-applies a captured snapshot verbatim.
-// Placeholders: @@NAME@@, @@PARAMS@@ (Go-built $params entries covering every
-// snapshot field, including NotConfigured tri-states).
+// fpRestoreBody re-applies a captured snapshot verbatim, guarded by the
+// same lockout guard as Apply (see fpGuardFragment, included via @@GUARD@@
+// unless unsafe_skip_management_check is set): a snapshot that would lock
+// out the SSH session is refused fail-closed before anything is written.
+// Placeholders: @@NAME@@, @@GUARD@@, @@PARAMS@@ (Go-built $params entries
+// covering every snapshot field, including NotConfigured tri-states).
 const fpRestoreBody = `
 $profileName = @@NAME@@
 
 & {
+  try {
+    $cur = Get-NetFirewallProfile -Name $profileName -ErrorAction Stop
+  } catch {
+    Emit-Err (Classify-FirewallProfile $_) ([string]$_.Exception.Message) @{ profile = $profileName; step = 'preflight' }
+    return
+  }
+
+  @@GUARD@@
+
   @@PARAMS@@
 
   try {
@@ -466,21 +677,53 @@ func buildFirewallProfileRestoreParams(name string, snap FirewallProfileState) s
 
 // effectiveGuardInputs resolves the post-apply inbound values the guard
 // reasons about: the configured value when set, otherwise the CURRENT token
-// the script resolves from the live profile.
-func effectiveGuardInputs(s FirewallProfileSettings) (inbound, allowInbound string) {
+// the script resolves from the live profile. allowLocal is the effective
+// AllowLocalFirewallRules value ("True"/"False"/CURRENT): when it resolves
+// to False, locally stored (PersistentStore) rules no longer count as SSH
+// coverage inside the guard. enabled is the RESULTING Enabled value
+// ("True"/"False"/CURRENT from settings.Enabled): the guard's
+// NotConfigured-inbound clause must reason about the profile as the change
+// leaves it — enabling a disabled profile is risky, disabling an enabled
+// one is not — never about the pre-change live Enabled.
+func effectiveGuardInputs(s FirewallProfileSettings) (inbound, allowInbound, allowLocal, enabled string) {
 	inbound = "CURRENT"
 	if s.DefaultInboundAction != nil {
 		inbound = *s.DefaultInboundAction
 	}
-	allowInbound = "CURRENT"
-	if s.AllowInboundRules != nil {
-		if *s.AllowInboundRules {
-			allowInbound = "True"
-		} else {
-			allowInbound = "False"
+	boolToken := func(b *bool) string {
+		if b == nil {
+			return "CURRENT"
 		}
+		if *b {
+			return "True"
+		}
+		return "False"
 	}
-	return inbound, allowInbound
+	allowInbound = boolToken(s.AllowInboundRules)
+	allowLocal = boolToken(s.AllowLocalFirewallRules)
+	enabled = boolToken(s.Enabled)
+	return inbound, allowInbound, allowLocal, enabled
+}
+
+// buildFirewallProfileGuard renders fpGuardFragment with the effective
+// post-apply (Apply) or snapshot (Restore) values. A "CURRENT" value is
+// emitted as the quoted token the script resolves from $cur; every other
+// value is a quoted literal via psQuote.
+func buildFirewallProfileGuard(sshPort int, resultInbound, resultAllowInbound, resultAllowLocal, resultEnabled string) string {
+	quoted := func(v string) string {
+		if v == "CURRENT" {
+			return "'CURRENT'"
+		}
+		return psQuote(v)
+	}
+	return strings.NewReplacer(
+		"@@SSHPORT@@", strconv.Itoa(sshPort),
+		"@@SSHPROFILE@@", sshProfilePSFragment,
+		"@@RESULT_INBOUND@@", quoted(resultInbound),
+		"@@RESULT_ALLOW_INBOUND@@", quoted(resultAllowInbound),
+		"@@RESULT_ALLOW_LOCAL@@", quoted(resultAllowLocal),
+		"@@RESULT_ENABLED@@", quoted(resultEnabled),
+	).Replace(fpGuardFragment)
 }
 
 // runFirewallProfileEnvelope executes script (prefixed with fpPsHeader) and
@@ -745,19 +988,14 @@ func (c *FirewallProfileClient) Apply(ctx context.Context, name string, settings
 	if !settings.FirewallProfileConfigured() {
 		return c.Read(ctx, canonical)
 	}
-	inbound, allowInbound := effectiveGuardInputs(settings)
-	quoted := func(v string) string {
-		if v == "CURRENT" {
-			return "'CURRENT'"
-		}
-		return psQuote(v)
+	guard := ""
+	if !settings.UnsafeSkipManagementCheck {
+		inbound, allowInbound, allowLocal, enabled := effectiveGuardInputs(settings)
+		guard = buildFirewallProfileGuard(sshProviderPort(c.c.cfg.Port), inbound, allowInbound, allowLocal, enabled)
 	}
 	script := strings.NewReplacer(
 		"@@NAME@@", psQuote(canonical),
-		"@@SSHPORT@@", strconv.Itoa(sshProviderPort(c.c.cfg.Port)),
-		"@@SSHPROFILE@@", sshProfilePSFragment,
-		"@@RESULT_INBOUND@@", quoted(inbound),
-		"@@RESULT_ALLOW_INBOUND@@", quoted(allowInbound),
+		"@@GUARD@@", guard,
 		"@@PARAMS@@", buildFirewallProfileParams(canonical, settings),
 	).Replace(fpApplyBody)
 
@@ -773,14 +1011,29 @@ func (c *FirewallProfileClient) Apply(ctx context.Context, name string, settings
 // ---------------------------------------------------------------------------
 
 // Restore re-applies a previously captured snapshot verbatim (Delete with
-// restore_on_destroy), then returns the read-back state.
-func (c *FirewallProfileClient) Restore(ctx context.Context, snapshot FirewallProfileState) (*FirewallProfileState, error) {
+// restore_on_destroy), then returns the read-back state. Unless
+// unsafeSkipManagementCheck is set, the shared lockout guard runs first
+// with the snapshot's own tri-state values as the effective inputs: a
+// snapshot that would lock out the SSH session is refused fail-closed
+// (would_lock_out, nothing applied).
+func (c *FirewallProfileClient) Restore(ctx context.Context, snapshot FirewallProfileState, unsafeSkipManagementCheck bool) (*FirewallProfileState, error) {
 	if err := ValidateFirewallProfileName(snapshot.Name); err != nil {
 		return nil, err
 	}
 	canonical := canonicalFirewallProfileName(snapshot.Name)
+	guard := ""
+	if !unsafeSkipManagementCheck {
+		snapEnabled := "False"
+		if snapshot.Enabled {
+			snapEnabled = "True"
+		}
+		guard = buildFirewallProfileGuard(sshProviderPort(c.c.cfg.Port),
+			snapshot.DefaultInboundAction, snapshot.AllowInboundRules, snapshot.AllowLocalFirewallRules,
+			snapEnabled)
+	}
 	script := strings.NewReplacer(
 		"@@NAME@@", psQuote(canonical),
+		"@@GUARD@@", guard,
 		"@@PARAMS@@", buildFirewallProfileRestoreParams(canonical, snapshot),
 	).Replace(fpRestoreBody)
 

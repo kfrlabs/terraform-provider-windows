@@ -279,25 +279,40 @@ func TestSSHProviderPort(t *testing.T) {
 
 func TestEffectiveGuardInputs(t *testing.T) {
 	allow := "Allow"
-	// Nothing configured: both resolve live on the host.
-	in, ai := effectiveGuardInputs(FirewallProfileSettings{})
-	if in != "CURRENT" || ai != "CURRENT" {
-		t.Errorf("empty settings = (%q, %q), want (CURRENT, CURRENT)", in, ai)
+	// Nothing configured: all four resolve live on the host.
+	in, ai, al, en := effectiveGuardInputs(FirewallProfileSettings{})
+	if in != "CURRENT" || ai != "CURRENT" || al != "CURRENT" || en != "CURRENT" {
+		t.Errorf("empty settings = (%q, %q, %q, %q), want (CURRENT, CURRENT, CURRENT, CURRENT)", in, ai, al, en)
 	}
-	// Risky pair: Block + disabled inbound rules.
+	// Risky quadruple: Block + disabled inbound rules + local rules
+	// disabled + profile being enabled.
 	f := false
-	in, _ = effectiveGuardInputs(FirewallProfileSettings{DefaultInboundAction: &allow, AllowInboundRules: &f})
-	_ = in
 	block := "Block"
-	in, ai = effectiveGuardInputs(FirewallProfileSettings{DefaultInboundAction: &block, AllowInboundRules: &f})
-	if in != "Block" || ai != "False" {
-		t.Errorf("risky settings = (%q, %q), want (Block, False)", in, ai)
-	}
-	// Safe pair stays safe.
 	tr := true
-	in, ai = effectiveGuardInputs(FirewallProfileSettings{DefaultInboundAction: &allow, AllowInboundRules: &tr})
-	if in != "Allow" || ai != "True" {
-		t.Errorf("safe settings = (%q, %q), want (Allow, True)", in, ai)
+	in, ai, al, en = effectiveGuardInputs(FirewallProfileSettings{
+		DefaultInboundAction: &block, AllowInboundRules: &f, AllowLocalFirewallRules: &f, Enabled: &tr,
+	})
+	if in != "Block" || ai != "False" || al != "False" || en != "True" {
+		t.Errorf("risky settings = (%q, %q, %q, %q), want (Block, False, False, True)", in, ai, al, en)
+	}
+	// Safe quadruple stays safe; resulting Enabled=false forwards False
+	// (the guard must not demand coverage for a profile being disabled).
+	in, ai, al, en = effectiveGuardInputs(FirewallProfileSettings{
+		DefaultInboundAction: &allow, AllowInboundRules: &tr, AllowLocalFirewallRules: &tr, Enabled: &f,
+	})
+	if in != "Allow" || ai != "True" || al != "True" || en != "False" {
+		t.Errorf("safe settings = (%q, %q, %q, %q), want (Allow, True, True, False)", in, ai, al, en)
+	}
+	// allow_local=false alone forwards False while the others keep
+	// resolving live; enabled=true alone forwards True (enabling a
+	// disabled profile is exactly the case the pre-change Enabled missed).
+	in, ai, al, en = effectiveGuardInputs(FirewallProfileSettings{AllowLocalFirewallRules: &f})
+	if in != "CURRENT" || ai != "CURRENT" || al != "False" || en != "CURRENT" {
+		t.Errorf("allow_local-only settings = (%q, %q, %q, %q), want (CURRENT, CURRENT, False, CURRENT)", in, ai, al, en)
+	}
+	in, ai, al, en = effectiveGuardInputs(FirewallProfileSettings{Enabled: &tr})
+	if in != "CURRENT" || ai != "CURRENT" || al != "CURRENT" || en != "True" {
+		t.Errorf("enabled-only settings = (%q, %q, %q, %q), want (CURRENT, CURRENT, CURRENT, True)", in, ai, al, en)
 	}
 }
 
@@ -850,7 +865,7 @@ func TestFirewallProfileRestore_HappyPath(t *testing.T) {
 		LogAllowed:          "False", LogBlocked: "False", LogIgnored: "False",
 		DisabledInterfaceAliases: []string{},
 	}
-	if _, err := c.Restore(context.Background(), snap); err != nil {
+	if _, err := c.Restore(context.Background(), snap, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !strings.Contains(gotScript, "Set-NetFirewallProfile") {
@@ -860,7 +875,189 @@ func TestFirewallProfileRestore_HappyPath(t *testing.T) {
 
 func TestFirewallProfileRestore_InvalidName(t *testing.T) {
 	c := fpNewClient(t)
-	if _, err := c.Restore(context.Background(), FirewallProfileState{Name: "Bogus"}); !IsFirewallProfileError(err, FirewallProfileErrorInvalidProfile) {
+	if _, err := c.Restore(context.Background(), FirewallProfileState{Name: "Bogus"}, false); !IsFirewallProfileError(err, FirewallProfileErrorInvalidProfile) {
 		t.Errorf("expected invalid_profile, got %v", err)
+	}
+}
+
+// fpRiskySnapshot is a snapshot whose restore the guard must evaluate:
+// Block default inbound, inbound rules disabled, local rules disabled.
+func fpRiskySnapshot() FirewallProfileState {
+	return FirewallProfileState{
+		Name: "Public", Enabled: true,
+		DefaultInboundAction: "Block", DefaultOutboundAction: "Allow",
+		AllowInboundRules: "False", AllowLocalFirewallRules: "False",
+		AllowLocalIPsecRules: "NotConfigured", AllowUnicastResponseToMulticast: "NotConfigured",
+		NotifyOnListen: false, LogFileName: `%systemroot%\system32\LogFiles\Firewall\pfirewall.log`,
+		LogMaxSizeKilobytes: 4096,
+		LogAllowed:          "False", LogBlocked: "False", LogIgnored: "False",
+		DisabledInterfaceAliases: []string{},
+	}
+}
+
+// fpAssertGuardShipped pins the shared guard contract on an emitted
+// Apply/Restore script: every scoping filter is consulted, the
+// would_lock_out refusal precedes the Set call, and no @@ placeholder
+// survives rendering.
+func fpAssertGuardShipped(t *testing.T, script string) {
+	t.Helper()
+	for _, want := range []string{
+		"Get-NetFirewallAddressFilter",
+		"Get-NetFirewallApplicationFilter",
+		"Get-NetFirewallServiceFilter",
+		"Get-NetFirewallInterfaceTypeFilter",
+		"Get-NetFirewallPortFilter",
+		"Test-FirewallRuleCoversSSH",
+		"Test-FirewallAddressCovers",
+		"PersistentStore",
+		"$sshClientIP = $sshTokens[0]",
+		"$wantAllowLocal",
+		"$wantEnabled = ",
+		"if ($wantEnabled -eq 'CURRENT')",
+		"$profEnabled = ($wantEnabled -eq 'True')",
+		"without a competing covering Block rule",
+		"would_lock_out",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("guard script missing %q", want)
+		}
+	}
+	if strings.Contains(script, "@@") {
+		t.Errorf("no @@ placeholder may survive rendering, got:\n%s", script)
+	}
+	guardAt := strings.Index(script, "would_lock_out")
+	setAt := strings.Index(script, "Set-NetFirewallProfile @params")
+	if guardAt < 0 || setAt < 0 || guardAt > setAt {
+		t.Errorf("the would_lock_out refusal must precede the Set call (guard=%d set=%d)", guardAt, setAt)
+	}
+}
+
+// fpAssertGuardAbsent pins the opt-out contract: with
+// unsafe_skip_management_check the guard fragment is not shipped at all.
+func fpAssertGuardAbsent(t *testing.T, script string) {
+	t.Helper()
+	for _, absent := range []string{
+		"Get-NetFirewallAddressFilter",
+		"Test-FirewallRuleCoversSSH",
+		"would_lock_out",
+		"@@GUARD@@",
+		"@@RESULT_ALLOW_LOCAL@@",
+		"@@RESULT_ENABLED@@",
+	} {
+		if strings.Contains(script, absent) {
+			t.Errorf("unsafe skip must omit the guard fragment; found %q", absent)
+		}
+	}
+	if !strings.Contains(script, "Set-NetFirewallProfile @params") {
+		t.Error("the Set call itself must still ship with the opt-out")
+	}
+}
+
+func TestFirewallProfileApply_GuardFragmentShipped(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	block := "Block"
+	f := false
+	tr := true
+	if _, err := c.Apply(context.Background(), "Public", FirewallProfileSettings{
+		DefaultInboundAction: &block, AllowInboundRules: &f, AllowLocalFirewallRules: &f, Enabled: &tr,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fpAssertGuardShipped(t, gotScript)
+	// The effective allow_local=false and resulting enabled=true values
+	// reach the guard, and a NotConfigured default inbound on a
+	// resulting-enabled profile counts risky.
+	if !strings.Contains(gotScript, "$wantAllowLocal = 'False'") {
+		t.Errorf("guard must receive the effective allow_local value, got:\n%s", gotScript)
+	}
+	if !strings.Contains(gotScript, "$wantEnabled = 'True'") {
+		t.Errorf("guard must receive the resulting enabled value, got:\n%s", gotScript)
+	}
+	if !strings.Contains(gotScript, "$wantInbound -eq 'NotConfigured'") {
+		t.Errorf("guard must treat NotConfigured inbound as risky on an enabled profile, got:\n%s", gotScript)
+	}
+}
+
+func TestFirewallProfileRestore_GuardFragmentShipped(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	if _, err := c.Restore(context.Background(), fpRiskySnapshot(), false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fpAssertGuardShipped(t, gotScript)
+	// Restore feeds the snapshot tri-states into the guard verbatim.
+	if !strings.Contains(gotScript, "$wantAllowLocal = 'False'") {
+		t.Errorf("restore guard must receive the snapshot allow_local value, got:\n%s", gotScript)
+	}
+	if !strings.Contains(gotScript, "$wantInbound = 'Block'") {
+		t.Errorf("restore guard must receive the snapshot inbound action, got:\n%s", gotScript)
+	}
+	// fpRiskySnapshot carries Enabled=true: the restore guard receives the
+	// snapshot's resulting enabled value, not the live profile's.
+	if !strings.Contains(gotScript, "$wantEnabled = 'True'") {
+		t.Errorf("restore guard must receive the snapshot enabled value, got:\n%s", gotScript)
+	}
+}
+
+func TestFirewallProfileApply_UnsafeSkipOmitsGuard(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	block := "Block"
+	f := false
+	if _, err := c.Apply(context.Background(), "Public", FirewallProfileSettings{
+		DefaultInboundAction: &block, AllowInboundRules: &f,
+		UnsafeSkipManagementCheck: true,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fpAssertGuardAbsent(t, gotScript)
+}
+
+func TestFirewallProfileRestore_UnsafeSkipOmitsGuard(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	if _, err := c.Restore(context.Background(), fpRiskySnapshot(), true); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	fpAssertGuardAbsent(t, gotScript)
+}
+
+func TestFirewallProfileRestore_WouldLockOut(t *testing.T) {
+	restore := fpStubSequence([]frResponse{{stdout: fpErr(t, "would_lock_out", "Refusing to tighten firewall profile Public"), stderr: "", err: nil}})
+	defer restore()
+
+	c := fpNewClient(t)
+	_, err := c.Restore(context.Background(), fpRiskySnapshot(), false)
+	if !IsFirewallProfileError(err, FirewallProfileErrorWouldLockOut) {
+		t.Errorf("expected would_lock_out from a refused restore, got %v", err)
 	}
 }

@@ -71,9 +71,10 @@ type fakeFirewallProfileClient struct {
 	applyErr   error
 	applyCalls int
 
-	restoreIn  winclient.FirewallProfileState
-	restoreOut *winclient.FirewallProfileState
-	restoreErr error
+	restoreIn     winclient.FirewallProfileState
+	restoreUnsafe bool
+	restoreOut    *winclient.FirewallProfileState
+	restoreErr    error
 }
 
 func (f *fakeFirewallProfileClient) Read(_ context.Context, name string) (*winclient.FirewallProfileState, error) {
@@ -89,8 +90,9 @@ func (f *fakeFirewallProfileClient) Apply(_ context.Context, name string, s winc
 	return f.applyOut, f.applyErr
 }
 
-func (f *fakeFirewallProfileClient) Restore(_ context.Context, snap winclient.FirewallProfileState) (*winclient.FirewallProfileState, error) {
+func (f *fakeFirewallProfileClient) Restore(_ context.Context, snap winclient.FirewallProfileState, unsafeSkip bool) (*winclient.FirewallProfileState, error) {
 	f.restoreIn = snap
+	f.restoreUnsafe = unsafeSkip
 	return f.restoreOut, f.restoreErr
 }
 
@@ -143,6 +145,7 @@ func fpObjType() tftypes.Object {
 		"log_ignored":                         tftypes.Bool,
 		"disabled_interface_aliases":          fpSetType(),
 		"restore_on_destroy":                  tftypes.Bool,
+		"unsafe_skip_management_check":        tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -185,6 +188,7 @@ func fpObjBase() map[string]tftypes.Value {
 		"log_ignored":                         fpNullBool(),
 		"disabled_interface_aliases":          fpNullSet(),
 		"restore_on_destroy":                  tftypes.NewValue(tftypes.Bool, false),
+		"unsafe_skip_management_check":        tftypes.NewValue(tftypes.Bool, false),
 		"timeouts":                            fpNullTimeouts(),
 	}
 }
@@ -259,7 +263,7 @@ func TestWindowsFirewallProfileResource_Schema(t *testing.T) {
 		"allow_inbound_rules", "allow_local_firewall_rules", "allow_local_ipsec_rules",
 		"allow_unicast_response_to_multicast", "notify_on_listen",
 		"log_file_name", "log_max_size_kilobytes", "log_allowed", "log_blocked", "log_ignored",
-		"disabled_interface_aliases", "restore_on_destroy", "timeouts",
+		"disabled_interface_aliases", "restore_on_destroy", "unsafe_skip_management_check", "timeouts",
 	} {
 		if _, ok := s.Attributes[name]; !ok {
 			t.Errorf("schema missing attribute %q", name)
@@ -1310,6 +1314,118 @@ func TestWindowsFirewallProfileResource_Delete_Restore(t *testing.T) {
 	}
 	if fc.restoreIn.Name != "Public" || fc.restoreIn.Enabled != false || fc.restoreIn.LogMaxSizeKilobytes != 8192 {
 		t.Errorf("restore must re-apply the captured snapshot verbatim, got %+v", fc.restoreIn)
+	}
+}
+
+func TestFirewallProfileSchema_UnsafeSkipDefaults(t *testing.T) {
+	a, ok := windowsFirewallProfileSchemaDefinition(context.Background()).Attributes["unsafe_skip_management_check"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("unsafe_skip_management_check must be a schema.BoolAttribute")
+	}
+	if !a.Optional || !a.Computed || a.Default == nil {
+		t.Error("unsafe_skip_management_check must be Optional+Computed with a default")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Create_UnsafeSkipThreaded(t *testing.T) {
+	fc := &fakeFirewallProfileClient{applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: fpPlan(t, map[string]tftypes.Value{
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	})}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.applyIn.UnsafeSkipManagementCheck {
+		t.Error("plan unsafe_skip_management_check must flow to the client Apply settings")
+	}
+	var model windowsFirewallProfileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if !model.UnsafeSkipManagementCheck.ValueBool() {
+		t.Error("unsafe_skip_management_check must be preserved in state")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Update_UnsafeSkipThreaded(t *testing.T) {
+	fc := &fakeFirewallProfileClient{applyOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+	overrides := map[string]tftypes.Value{
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(context.Background())}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan:  fpPlan(t, overrides),
+		State: fpState(t, nil),
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.applyIn.UnsafeSkipManagementCheck {
+		t.Error("plan unsafe_skip_management_check must flow to the client Apply settings on update")
+	}
+	var model windowsFirewallProfileModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if !model.UnsafeSkipManagementCheck.ValueBool() {
+		t.Error("unsafe_skip_management_check must be preserved in state on update")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Delete_UnsafeSkipThreaded(t *testing.T) {
+	fc := &fakeFirewallProfileClient{restoreOut: okFirewallProfileState("Public")}
+	r := &windowsFirewallProfileResource{fp: fc}
+	snap, _ := json.Marshal(okFirewallProfileState("Public"))
+	state := fpState(t, map[string]tftypes.Value{
+		"restore_on_destroy":           tftypes.NewValue(tftypes.Bool, true),
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.DeleteRequest{State: state}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), firewallProfilePrivateKey, snap); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.restoreUnsafe {
+		t.Error("state unsafe_skip_management_check must flow to the client Restore call")
+	}
+}
+
+func TestWindowsFirewallProfileResource_Delete_RestoreRefusalErrors(t *testing.T) {
+	// A restore the guard refuses (would_lock_out) surfaces as an error
+	// diagnostic: Delete fails and the resource stays in state so the
+	// strike can be inspected/reconciled instead of silently dropping.
+	fc := &fakeFirewallProfileClient{
+		restoreOut: okFirewallProfileState("Public"),
+		restoreErr: winclient.NewFirewallProfileError(
+			winclient.FirewallProfileErrorWouldLockOut,
+			"Refusing to tighten firewall profile Public: no enabled inbound Allow TCP rule for port 22 covers that profile. Nothing was applied.",
+			nil, nil),
+	}
+	r := &windowsFirewallProfileResource{fp: fc}
+	snap, _ := json.Marshal(okFirewallProfileState("Public"))
+	state := fpState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.DeleteRequest{State: state}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), firewallProfilePrivateKey, snap); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	resp := &resource.DeleteResponse{}
+	r.Delete(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("a refused restore must error the delete (state retained), not silently succeed")
+	}
+	joined := strings.Join(fpDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "would_lock_out") {
+		t.Errorf("restore refusal diagnostic must name would_lock_out, got:\n%s", joined)
+	}
+	if fc.restoreUnsafe {
+		t.Error("restore without the opt-out must reach the client as skip=false")
 	}
 }
 

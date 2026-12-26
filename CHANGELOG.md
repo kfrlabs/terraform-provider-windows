@@ -89,6 +89,24 @@ All notable changes to this project will be documented in this file.
   failure during create (site `serverAutoStart`) is no longer swallowed:
   the binding is still created and recorded in state, and the failure
   surfaces as a `Site auto-start failed` warning carrying the start error.
+- `windows_firewall_profile` (#545): the SSH lockout guard is stricter and
+  now also covers `restore_on_destroy`. Coverage requires an enabled
+  inbound `Allow` rule that truly admits the provider session: with
+  `allow_local_firewall_rules = false` only non-local (Group Policy)
+  store rules count, remote/local address scoping must cover the SSH
+  client/server addresses (keywords such as `LocalSubnet` are treated
+  conservatively as not covering), program scoping must admit `sshd`,
+  service scoping must admit `Any`/`sshd`, interface-type scoping must be
+  `Any`, and a covering enabled inbound `Block` rule defeats coverage. A
+  `NotConfigured` default inbound action on an enabled profile is now
+  treated as effectively blocking. A restore that would lock out the
+  session is refused fail-closed (`would_lock_out`, nothing applied,
+  resource state retained) instead of being applied blind. This can
+  newly refuse applies that previously passed (for example tightening a
+  profile whose only SSH allowance is a locally stored rule while
+  `allow_local_firewall_rules = false`). The new
+  `unsafe_skip_management_check` attribute (default `false`, matching
+  `windows_firewall_rule`) bypasses the guard on apply and on restore.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The
