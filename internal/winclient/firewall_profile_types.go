@@ -107,6 +107,12 @@ type FirewallProfileSettings struct {
 	LogIgnored                      *bool
 	DisabledInterfaceAliases        []string
 	DisabledInterfaceAliasesSet     bool
+	// UnsafeSkipManagementCheck bypasses the SSH lockout guard entirely
+	// (unsafe_skip_management_check): Apply ships no guard fragment and the
+	// change may sever the provider's own SSH session. It is deliberately
+	// NOT counted by FirewallProfileConfigured: setting it alone writes
+	// nothing, so Apply short-circuits to Read.
+	UnsafeSkipManagementCheck bool
 }
 
 // FirewallProfileConfigured reports whether at least one attribute is
@@ -188,8 +194,13 @@ type WindowsFirewallProfileClient interface {
 	// lockout guard passes, then reads back the full state.
 	Apply(ctx context.Context, name string, settings FirewallProfileSettings) (*FirewallProfileState, error)
 
-	// Restore re-applies a previously captured snapshot verbatim.
-	Restore(ctx context.Context, snapshot FirewallProfileState) (*FirewallProfileState, error)
+	// Restore re-applies a previously captured snapshot verbatim. The same
+	// lockout guard as Apply runs first (fail-closed): a snapshot that would
+	// block inbound traffic on the profile carrying the SSH session without
+	// covering Allow coverage returns FirewallProfileErrorWouldLockOut and
+	// applies nothing, unless unsafeSkipManagementCheck is set
+	// (unsafe_skip_management_check).
+	Restore(ctx context.Context, snapshot FirewallProfileState, unsafeSkipManagementCheck bool) (*FirewallProfileState, error)
 
 	// SSHProfile resolves which firewall profile carries the provider's own
 	// SSH session ($env:SSH_CONNECTION mapped through Get-NetIPAddress to

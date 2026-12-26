@@ -48,7 +48,7 @@ func (f *fakeFirewallProfileClientDS) Apply(_ context.Context, _ string, _ wincl
 	panic("Apply not used in data source")
 }
 
-func (f *fakeFirewallProfileClientDS) Restore(_ context.Context, _ winclient.FirewallProfileState) (*winclient.FirewallProfileState, error) {
+func (f *fakeFirewallProfileClientDS) Restore(_ context.Context, _ winclient.FirewallProfileState, _ bool) (*winclient.FirewallProfileState, error) {
 	panic("Restore not used in data source")
 }
 

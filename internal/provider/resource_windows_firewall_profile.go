@@ -105,6 +105,7 @@ type windowsFirewallProfileModel struct {
 	LogIgnored                      types.Bool     `tfsdk:"log_ignored"`
 	DisabledInterfaceAliases        types.Set      `tfsdk:"disabled_interface_aliases"`
 	RestoreOnDestroy                types.Bool     `tfsdk:"restore_on_destroy"`
+	UnsafeSkipManagementCheck       types.Bool     `tfsdk:"unsafe_skip_management_check"`
 	Timeouts                        timeouts.Value `tfsdk:"timeouts"`
 }
 
@@ -146,7 +147,14 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 			"inbound by default, or disabling inbound rules) without an enabled inbound `Allow` TCP rule for " +
 			"the provider port is refused fail-closed before anything is applied. When you manage that " +
 			"profile, declare the SSH allowance first and add `depends_on = [windows_firewall_rule.ssh]` so " +
-			"the rule exists before the profile tightens. Disabling a profile (`enabled = false`) turns the " +
+			"the rule exists before the profile tightens. Coverage must truly admit this SSH session: an " +
+			"`Allow` rule scoped away from the provider's source or destination address, program, service " +
+			"or interface type does not count, a covering enabled inbound `Block` defeats coverage, and " +
+			"with `allow_local_firewall_rules = false` locally stored rules no longer count (only " +
+			"Group Policy rules do). The same guard runs before a `restore_on_destroy` restore. " +
+			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply and still " +
+			"end in an apply error (transport lost, timeout), and the host must stay reachable at the " +
+			"provider `host` address afterwards. Disabling a profile (`enabled = false`) turns the " +
 			"firewall off for that network location and is only ever appropriate on hosts that are otherwise " +
 			"isolated.\n\n" +
 			"Import format: `<Domain|Private|Public>`.",
@@ -220,7 +228,7 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Whether locally created firewall rules are honoured for this profile.",
+				Description: "Whether locally created firewall rules are honoured for this profile. Setting it to `false` stops locally stored rules from counting as SSH coverage in the lockout guard (only Group Policy rules count then).",
 			},
 
 			"allow_local_ipsec_rules": schema.BoolAttribute{
@@ -315,7 +323,16 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values.",
+				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values. A restore that would lock out the SSH session is refused fail-closed unless `unsafe_skip_management_check` is set.",
+			},
+
+			"unsafe_skip_management_check": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Bypasses the management-path lockout guard entirely. The change may apply and " +
+					"still end in an apply error (transport lost, timeout); the host must stay reachable " +
+					"at the provider `host` address afterwards. Defaults to `false`.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -509,6 +526,7 @@ func (r *windowsFirewallProfileResource) Create(ctx context.Context, req resourc
 	// fields, and Set overwrites the full state.
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	m.Name = plan.Name
 	m.ID = types.StringValue(name)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -564,6 +582,7 @@ func (r *windowsFirewallProfileResource) Read(ctx context.Context, req resource.
 	}
 	m.Timeouts = state.Timeouts
 	m.RestoreOnDestroy = state.RestoreOnDestroy
+	m.UnsafeSkipManagementCheck = state.UnsafeSkipManagementCheck
 	m.Name = state.Name
 	m.ID = state.ID
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -662,6 +681,7 @@ func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resourc
 	}
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	m.Name = plan.Name
 	m.ID = prior.ID
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -720,7 +740,7 @@ func (r *windowsFirewallProfileResource) Delete(ctx context.Context, req resourc
 		return
 	}
 
-	if _, err := r.fp.Restore(ctx, *snap); err != nil {
+	if _, err := r.fp.Restore(ctx, *snap, state.UnsafeSkipManagementCheck.ValueBool()); err != nil {
 		addFirewallProfileDiag(&resp.Diagnostics, "Error restoring Windows Firewall profile", err)
 	}
 }
@@ -781,6 +801,7 @@ func (r *windowsFirewallProfileResource) ImportState(ctx context.Context, req re
 	// subsequent Read fills in the configured values).
 	m.Timeouts = fwProfileNullTimeouts()
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.UnsafeSkipManagementCheck = types.BoolValue(false)
 	m.Name = types.StringValue(fpState.Name)
 	m.ID = types.StringValue(fpState.Name)
 	// Import starts with the alias list unmanaged (null): declaring it takes
@@ -839,6 +860,10 @@ func modelToFirewallProfileSettings(ctx context.Context, m windowsFirewallProfil
 	s.LogAllowed = boolPtr(m.LogAllowed)
 	s.LogBlocked = boolPtr(m.LogBlocked)
 	s.LogIgnored = boolPtr(m.LogIgnored)
+	// unsafe_skip_management_check is guard control, not a host setting:
+	// forward it verbatim (null/unknown read as false) without marking any
+	// profile attribute configured.
+	s.UnsafeSkipManagementCheck = m.UnsafeSkipManagementCheck.ValueBool()
 
 	if !m.DisabledInterfaceAliases.IsNull() && !m.DisabledInterfaceAliases.IsUnknown() {
 		var aliases []string

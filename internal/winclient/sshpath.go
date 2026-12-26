@@ -27,11 +27,17 @@ import (
 // guard).
 //
 // Placeholders: none. The fragment defines Get-SSHProfileArtifact-free
-// locals only ($sshConn, $sshTokens, $sshServerIP, $sshAlias, $sshProfile,
-// $sshProfileError) so embedding scripts can invoke it inline.
+// locals only ($sshConn, $sshTokens, $sshClientIP, $sshServerIP, $sshAlias,
+// $sshProfile, $sshProfileError) so embedding scripts can invoke it inline.
+// $sshClientIP (token 0) is extracted additively alongside the server IP:
+// assignments emit nothing to stdout, so existing consumers parsing the
+// fragment's outputs are unaffected, while lockout guards can scope remote
+// address filters against the provider's own source address.
 const sshProfilePSFragment = `
 $sshProfile = $null
 $sshProfileError = $null
+$sshClientIP = $null
+$sshServerIP = $null
 $sshConn = [string]$env:SSH_CONNECTION
 if ([string]::IsNullOrWhiteSpace($sshConn)) {
   $sshProfileError = 'SSH_CONNECTION is not set or empty; cannot determine which firewall profile carries this session'
@@ -40,6 +46,7 @@ if ([string]::IsNullOrWhiteSpace($sshConn)) {
   if ($sshTokens.Count -lt 4) {
     $sshProfileError = ('SSH_CONNECTION has an unexpected shape (want "<client IP> <client port> <server IP> <server port>"): ' + $sshConn)
   } else {
+    $sshClientIP = $sshTokens[0]
     $sshServerIP = $sshTokens[2]
     try {
       $sshAddr = Get-NetIPAddress -IPAddress $sshServerIP -ErrorAction Stop | Select-Object -First 1
