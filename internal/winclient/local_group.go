@@ -249,11 +249,18 @@ try {
         $entry = [ordered]@{ Name = $g.Name; Description = $g.Description; SID = @{ Value = $sidVal }; Members = $null }
         if ($wantMembers) {
             $res = Get-LgmMembers $sidVal
-            if ($res.ok) {
+            if ($res.ContainsKey('allFailed') -and $res.allFailed) {
+                # Total member-read failure (#561): surface it for the whole
+                # inventory instead of fabricating an empty membership.
+                # The outer catch classifies and carries $res.message,
+                # which joins the per-tier errors.
+                throw $res.message
+            } elseif ($res.ok) {
                 $entry.Members = $res.members
             } else {
-                # The group vanished between enumeration and member read —
-                # degrade to empty membership (conservative, ADR-LGM-5).
+                # The group vanished between enumeration and member read
+                # (notFound) — degrade to empty membership (conservative,
+                # ADR-LGM-5 kept for the vanished-group race only).
                 $entry.Members = @()
             }
         }

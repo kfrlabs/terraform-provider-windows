@@ -372,6 +372,20 @@ func TestLocalGroupList_Script(t *testing.T) {
 		"Microsoft.PowerShell.LocalAccounts module not available",
 		"function Get-LgmMembers",
 		"Get-LgmMembers $sidVal",
+		// #561: a total member-read failure (allFailed) throws so the
+		// whole inventory errors instead of fabricating empty members;
+		// only the notFound (vanished group) path degrades to empty.
+		"$res.ContainsKey('allFailed')",
+		"throw $res.message",
+		// Tier 2 (#561 review): REFERENCES OF the Win32_Group key path
+		// (association instances), built from the fetched group's
+		// Domain/Name with .NET Replace escaping — not ASSOCIATORS.
+		"$grpPath  = 'Win32_Group.Domain=\"{0}\",Name=\"{1}\"' -f $escDom, $escName",
+		"Get-CimInstance -Query \"REFERENCES OF {$grpPath} WHERE ResultClass = Win32_GroupUser Role = GroupComponent\" -ErrorAction Stop",
+		"throw \"Win32_Group key property empty for SID $GroupSID\"",
+		"unparseable Win32_GroupUser reference:",
+		"$netExit = $LASTEXITCODE",
+		"$sawSeparator = $true",
 		"foreach ($g in $groups)",
 		"Where-Object",
 		"Emit-OK $out",
@@ -403,6 +417,15 @@ func TestLocalGroupList_Script(t *testing.T) {
 	if n := strings.Count(script, "function Get-LgmMembers"); n != 1 {
 		t.Errorf("List script defines Get-LgmMembers %d times, want exactly 1", n)
 	}
+	// #561: the legacy WMI cmdlet is dead on PowerShell 7 and must not
+	// appear anywhere on the pwsh path (built by concatenation so this
+	// test file carries no literal match either).
+	if strings.Contains(script, "Get-"+"WmiObject") {
+		t.Error("List script still contains the legacy WMI cmdlet (dead on pwsh 7)")
+	}
+	if strings.Contains(script, "-Query \"ASSOCIATORS OF") {
+		t.Error("List script still queries ASSOCIATORS OF (endpoint instances, no PartComponent)")
+	}
 	// Line-anchored, case-insensitive: a bare exit would kill the shared
 	// persistent session (#81). Substring matching would false-fail on
 	// words like "complexity" in the shared classifier.
@@ -412,5 +435,45 @@ func TestLocalGroupList_Script(t *testing.T) {
 			strings.HasPrefix(trimmed, "exit;") || strings.HasPrefix(trimmed, "exit\t") {
 			t.Errorf("List script contains an exit statement: %q", line)
 		}
+	}
+}
+
+// TestLocalGroupList_IncludeMembersAllFailed561 pins #561 for the
+// inventory path: when Get-LgmMembers reports allFailed for a group, the
+// script throws $res.message (outer catch classifies) so the whole List
+// errors instead of fabricating empty members — while the notFound
+// (vanished group) path still degrades to empty members.
+func TestLocalGroupList_IncludeMembersAllFailed561(t *testing.T) {
+	script := buildLocalGroupListScript(nil, nil, true)
+	if !strings.Contains(script, "throw $res.message") {
+		t.Fatal("inventory script must throw on allFailed member enumeration (#561)")
+	}
+	if !strings.Contains(script, "$entry.Members = @()") {
+		t.Error("inventory script must keep the notFound degrade-to-empty path")
+	}
+	if throwIdx, okIdx := strings.Index(script, "throw $res.message"), strings.Index(script, "$entry.Members = $res.members"); throwIdx < 0 || okIdx < 0 || throwIdx > okIdx {
+		t.Error("allFailed throw must precede the ok-members assignment")
+	}
+
+	// Fake-envelope level: the throw surfaces through the outer catch as
+	// an Emit-Err (Classify-LG on the joined tier message; the stub tiers
+	// match no classifier pattern, hence unknown) and List returns it
+	// whole — no partial inventory with fabricated empty members.
+	const tierMsg = "all member enumeration tiers failed for SID S-1-5-32-544; " +
+		"tier1(Get-LocalGroupMember): tier1 boom; tier2(CIM): tier2 boom; tier3(net localgroup): tier3 boom"
+	lc := NewLocalGroupClient(newLGTestClient(t))
+	defer stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lgErr(t, "unknown", tierMsg), "", nil
+	})()
+	list, err := lc.List(context.Background(), LocalGroupFilter{IncludeBuiltin: true, IncludeMembers: true})
+	if err == nil {
+		t.Fatalf("#561: include_members allFailed must error the whole List, got list=%v", list)
+	}
+	if list != nil {
+		t.Errorf("#561: List on allFailed = %v, want nil (no partial inventory)", list)
+	}
+	if !strings.Contains(err.Error(), "tier2(CIM): tier2 boom") ||
+		!strings.Contains(err.Error(), "tier3(net localgroup): tier3 boom") {
+		t.Errorf("#561: List error must carry the per-tier messages, got %q", err.Error())
 	}
 }

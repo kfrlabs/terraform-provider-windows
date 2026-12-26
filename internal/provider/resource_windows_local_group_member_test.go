@@ -747,6 +747,30 @@ func TestLocalGroupMemberRead_Error(t *testing.T) {
 	}
 }
 
+func TestLocalGroupMemberRead_EnumerationFailed561_StateKept(t *testing.T) {
+	// #561: a total member-read failure is an error diagnostic and the
+	// prior state is kept — NOT RemoveResource. Contrast EC-4 above,
+	// where (nil, nil) membership-absent removes state.
+	fake := &fakeLocalGroupMemberClient{
+		getErr: winclient.NewLocalGroupMemberError(
+			winclient.LocalGroupMemberErrorEnumerationFailed,
+			"all member enumeration tiers failed; tier2(CIM): boom; tier3(net localgroup): boom",
+			nil, nil,
+		),
+	}
+	r := &windowsLocalGroupMemberResource{member: fake}
+	prior := lgmState("S-1-5-32-544", "Administrators")
+	resp := &resource.ReadResponse{State: prior}
+
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("#561: enumeration_failed must produce an error diagnostic")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Error("#561: enumeration_failed must NOT remove state (RemoveResource not called); prior state kept")
+	}
+}
+
 func TestLocalGroupMemberRead_MemberPreservedAsSupplied_ADR_LGM4(t *testing.T) {
 	// ADR-LGM-4: member attribute must NOT be overwritten by the Read path.
 	// The operator supplied "alice@corp.example.com" but Windows returns

@@ -6,6 +6,18 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_local_group_member` / `windows_local_groups` (#561): a total
+  member-read failure now errors (`enumeration_failed`, state preserved)
+  instead of collapsing to an empty member list that removed the resource
+  from state as if the membership were absent; a tier that
+  authoritatively reports a confirmed-empty group still reads empty.
+  The dead WMI tiers (the legacy WMI cmdlet is unavailable on PowerShell
+  7) are replaced by CIM (`REFERENCES OF` `Win32_GroupUser` against the
+  `Win32_Group` key path, plus a CIM group-name fallback), the
+  `net localgroup` tier now checks its exit code and its member
+  separator line, and `windows_local_groups` with `include_members` surfaces the
+  failure instead of fabricating empty members (only a group that
+  vanishes mid-read still degrades to empty). No schema change.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

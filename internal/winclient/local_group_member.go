@@ -18,9 +18,14 @@
 // The three-tier orphaned-SID fallback for List (EC-6, ADR-LGM-5):
 //
 //	Tier 1 — Get-LocalGroupMember -SID (primary)
-//	Tier 2 — Win32_GroupUser WMI (orphan-resilient)
+//	Tier 2 — CIM REFERENCES OF Win32_GroupUser (orphan-resilient; the
+//	         legacy WMI cmdlet is unavailable on PowerShell 7, so the
+//	         dead WMI tiers were replaced by CIM in #561)
 //	Tier 3 — net localgroup (last resort text parsing)
-//	All-fail — empty slice returned, no error (conservative)
+//	All-fail — enumeration_failed error (#561 supersedes the ADR-LGM-5
+//	           conservative-empty collapse in this one respect: a total
+//	           read failure is not a confirmed-empty group, and returning
+//	           an empty list made Read remove state as if absent)
 package winclient
 
 import (
@@ -63,6 +68,8 @@ func mapLGMKind(k string) LocalGroupMemberErrorKind {
 		return LocalGroupMemberErrorNotFound
 	case "permission_denied":
 		return LocalGroupMemberErrorPermission
+	case "enumeration_failed":
+		return LocalGroupMemberErrorEnumerationFailed
 	default:
 		return LocalGroupMemberErrorUnknown
 	}
@@ -127,8 +134,9 @@ func (mc *LocalGroupMemberClient) runLGMEnvelope(ctx context.Context, op, key, s
 // by ClientLocalGroupMember.List and LocalGroupClient.List (issue #298).
 // It takes a group SID string and returns a hashtable:
 //
-//	@{ ok = $true; tier = 'primary'|'wmi'|'net_localgroup'|'all_failed'; members = @(...) }
+//	@{ ok = $true; tier = 'primary'|'cim'|'net_localgroup'|'all_failed'; members = @(...) }
 //	@{ ok = $false; notFound = $true; message = <Get-LocalGroupMember error> }
+//	@{ ok = $false; allFailed = $true; tier = 'all_failed'; message = <joined per-tier errors> }
 //
 // Tier 1 (Get-LocalGroupMember) captures the live ObjectClass and the raw
 // Name (possibly empty for orphaned SIDs — the ""-to-SID coercion lives
@@ -165,56 +173,89 @@ function Get-LgmMembers([string]$GroupSID) {
         return @{ ok = $false; notFound = $true; message = $t1Err.Exception.Message }
     }
 
-    # ─── Tier 2: Win32_GroupUser WMI ────────────────────────────────────────
+    # ─── Tier 2: CIM REFERENCES OF Win32_Group ──────────────────────────────
+    # REFERENCES (unlike ASSOCIATORS, which returns endpoint instances)
+    # returns the Win32_GroupUser association instances, whose
+    # GroupComponent/PartComponent references allow orphan-resilient
+    # parsing. The live CIM result shape on pwsh 5.1/7 hosts cannot be
+    # proven by string pins; CI/lab verification remains pending.
+    $t2Err = $null
     try {
-        $grpWMI = @(Get-WmiObject -Class Win32_Group |
-                     Where-Object { $_.SID -eq $GroupSID })
-        if ($grpWMI.Count -eq 0) { throw "SID $GroupSID not found in Win32_Group" }
-        $grpPath = $grpWMI[0].__PATH
-        $rels    = @(Get-WmiObject -Class Win32_GroupUser |
-                      Where-Object { $_.GroupComponent -eq $grpPath })
+        $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'" -ErrorAction Stop)
+        if ($grpCIM.Count -eq 0) { throw "SID $GroupSID not found in Win32_Group" }
+        $grp      = $grpCIM[0]
+        if ([string]::IsNullOrEmpty($grp.Domain) -or [string]::IsNullOrEmpty($grp.Name)) { throw "Win32_Group key property empty for SID $GroupSID" }
+        $escDom   = ([string]$grp.Domain).Replace('\','\\').Replace('"','\"')
+        $escName  = ([string]$grp.Name).Replace('\','\\').Replace('"','\"')
+        $grpPath  = 'Win32_Group.Domain="{0}",Name="{1}"' -f $escDom, $escName
+        $rels     = @(Get-CimInstance -Query "REFERENCES OF {$grpPath} WHERE ResultClass = Win32_GroupUser Role = GroupComponent" -ErrorAction Stop)
         $members = @()
         foreach ($rel in $rels) {
-            $pc = $rel.PartComponent
-            if ($pc -match "\.Domain='([^']+)',Name='([^']+)'") {
-                $dom = $Matches[1]; $nm = $Matches[2]
-                $dn  = "$dom\$nm"
-                $sid = $dn
-                try {
-                    $ntAcc = New-Object System.Security.Principal.NTAccount($dom, $nm)
-                    $sid   = $ntAcc.Translate(
-                                 [System.Security.Principal.SecurityIdentifier]).Value
-                } catch {}
-                $members += [ordered]@{
-                    SID             = $sid
-                    Name            = $dn
-                    PrincipalSource = 'Unknown'
-                    ObjectClass     = 'Unknown'
+            # REFERENCES OF {$grpPath} scopes to this group in any role;
+            # the Role filter keeps only rows where it is the
+            # GroupComponent, restoring the pre-CIM WMI tier's client-side
+            # GroupComponent/__PATH filter semantics server-side (a group
+            # nested in another group must not appear as its own member).
+            $pcRef = $rel.PartComponent
+            $dom = $null; $nm = $null
+            if ($pcRef -and $pcRef -isnot [string]) {
+                $pcProps = @($pcRef.PSObject.Properties.Name)
+                if ($pcProps -contains 'Domain' -and $pcProps -contains 'Name') {
+                    $dom = [string]$pcRef.Domain
+                    $nm  = [string]$pcRef.Name
+                    if ([string]::IsNullOrEmpty($dom) -or [string]::IsNullOrEmpty($nm)) { $dom = $null; $nm = $null }
                 }
             }
+            if (-not $dom) {
+                if (([string]$pcRef) -match '\.Domain=["'']([^"'']+)["''],Name=["'']([^"'']+)["'']') {
+                    $dom = $Matches[1]; $nm = $Matches[2]
+                }
+            }
+            if (-not $dom -or -not $nm) { throw "unparseable Win32_GroupUser reference: $([string]$pcRef)" }
+            $dn  = "$dom\$nm"
+            $sid = $dn
+            try {
+                $ntAcc = New-Object System.Security.Principal.NTAccount($dom, $nm)
+                $sid   = $ntAcc.Translate(
+                             [System.Security.Principal.SecurityIdentifier]).Value
+            } catch {}
+            $members += [ordered]@{
+                SID             = $sid
+                Name            = $dn
+                PrincipalSource = 'Unknown'
+                ObjectClass     = 'Unknown'
+            }
         }
-        return @{ ok = $true; tier = 'wmi'; members = $members }
-    } catch {}
+        return @{ ok = $true; tier = 'cim'; members = $members }
+    } catch {
+        $t2Err = $_.Exception.Message
+    }
 
     # ─── Tier 3: net localgroup ─────────────────────────────────────────────
+    $t3Err = $null
     try {
         $grpName = ''
         try {
             $grpName = (Get-LocalGroup -SID $GroupSID -ErrorAction Stop).Name
         } catch {}
         if ($grpName -eq '') {
-            $w = @(Get-WmiObject -Class Win32_Group |
-                    Where-Object { $_.SID -eq $GroupSID })
-            if ($w.Count -gt 0) { $grpName = $w[0].Name }
+            $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'" -ErrorAction Stop)
+            if ($grpCIM.Count -gt 0) { $grpName = $grpCIM[0].Name }
         }
         if ($grpName -eq '') { throw "Cannot resolve group name for SID $GroupSID" }
 
         $output  = & net localgroup $grpName 2>&1
+        $netExit = $LASTEXITCODE
+        if ($netExit -ne 0) {
+            $tail = (($output | Select-Object -Last 5) -join ' ')
+            throw "net localgroup $grpName failed with exit code ${netExit}: $tail"
+        }
         $members = @()
         $inSect  = $false
+        $sawSeparator = $false
         foreach ($line in $output) {
             $s = [string]$line
-            if ($s -match '^-+')                   { $inSect = $true;  continue }
+            if ($s -match '^-+')                   { $inSect = $true; $sawSeparator = $true; continue }
             if ($s -match 'The command completed') { break }
             if (-not $inSect)                     { continue }
             $name = $s.Trim()
@@ -234,11 +275,19 @@ function Get-LgmMembers([string]$GroupSID) {
                 ObjectClass     = 'Unknown'
             }
         }
+        if (-not $sawSeparator) { throw "net localgroup $grpName output contained no member separator line" }
         return @{ ok = $true; tier = 'net_localgroup'; members = $members }
-    } catch {}
+    } catch {
+        $t3Err = $_.Exception.Message
+    }
 
-    # All tiers failed — conservative empty response (ADR-LGM-5)
-    return @{ ok = $true; tier = 'all_failed'; members = @() }
+    # All tiers failed — total read failure, not a confirmed-empty group
+    # (#561 supersedes the ADR-LGM-5 conservative-empty collapse here).
+    $t1Msg  = if ($t1Err) { [string]$t1Err.Exception.Message } else { 'no error recorded' }
+    $t2Msg  = if ($t2Err) { [string]$t2Err } else { 'no error recorded' }
+    $t3Msg  = if ($t3Err) { [string]$t3Err } else { 'no error recorded' }
+    $allMsg = "all member enumeration tiers failed for SID $GroupSID; tier1(Get-LocalGroupMember): $t1Msg; tier2(CIM): $t2Msg; tier3(net localgroup): $t3Msg"
+    return @{ ok = $false; allFailed = $true; tier = 'all_failed'; message = $allMsg }
 }
 `
 
@@ -265,18 +314,25 @@ type lgmListData struct {
 // Implementation applies the three-tier orphan-SID fallback (EC-6, ADR-LGM-5):
 //
 //	Tier 1 — Get-LocalGroupMember -SID <groupSID> (primary)
-//	Tier 2 — Win32_GroupUser WMI query (orphan-resilient)
+//	Tier 2 — CIM REFERENCES OF Win32_GroupUser query (orphan-resilient)
 //	Tier 3 — net localgroup text parsing (last resort)
-//	All-fail — returns empty slice, no error (conservative, ADR-LGM-5)
+//	All-fail — enumeration_failed error carrying the per-tier messages
+//	           (#561; supersedes ADR-LGM-5 conservative-empty)
 //
 // Returns (nil, ErrLocalGroupMemberGroupNotFound) when the group itself is
-// absent (EC-5). Returns (nil, ErrLocalGroupMemberPermission) on AccessDenied.
+// absent (EC-5). Returns (nil, ErrLocalGroupMemberEnumerationFailed) when
+// every tier fails (#561). Returns (nil, ErrLocalGroupMemberPermission) on
+// AccessDenied.
 func (mc *LocalGroupMemberClient) List(ctx context.Context, groupSID string) ([]*LocalGroupMemberState, error) {
 	qSID := psQuote(groupSID)
 
 	script := fmt.Sprintf(`
 $gSID = %s
 $res = Get-LgmMembers $gSID
+if ($res.ContainsKey('allFailed') -and $res.allFailed) {
+    Emit-Err 'enumeration_failed' $res.message @{ group_sid = $gSID; tier = $res.tier; message = $res.message }
+    return
+}
 if (-not $res.ok) {
     Emit-Err 'group_not_found' $res.message @{ group_sid = $gSID }
     return
@@ -335,6 +391,7 @@ Emit-OK @{ tier = $res.tier; members = $res.members }
 //	(*LocalGroupMemberState, nil) — membership exists and was read.
 //	(nil, nil)                    — membership absent; group exists (EC-4 drift).
 //	(nil, *LocalGroupMemberError{GroupNotFound}) — group absent (EC-5 drift).
+//	(nil, *LocalGroupMemberError{EnumerationFailed}) — total read failure (#561).
 func (mc *LocalGroupMemberClient) Get(ctx context.Context, groupSID string, memberSID string) (*LocalGroupMemberState, error) {
 	members, err := mc.List(ctx, groupSID)
 	if err != nil {

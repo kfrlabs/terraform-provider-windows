@@ -1242,7 +1242,12 @@ try {
 			return psHeader + "\n" + script, nil
 		}},
 		{Name: "representative/local_group_member_list", Render: func(s string) (string, error) {
-			script := fmt.Sprintf("\n$gSID = %s\n$res = Get-LgmMembers $gSID\nEmit-OK @{ tier = $res.tier; members = $res.members }\n", psQuote(s))
+			// Hand copy of the current ClientLocalGroupMember.List wrapper
+			// in local_group_member.go (allFailed branch before
+			// group_not_found, then Emit-OK); keep verbatim in sync — the
+			// lgmMembersPsFunction fragment itself is the real production
+			// string, as with the previous representative shape.
+			script := fmt.Sprintf("\n$gSID = %s\n$res = Get-LgmMembers $gSID\nif ($res.ContainsKey('allFailed') -and $res.allFailed) {\n    Emit-Err 'enumeration_failed' $res.message @{ group_sid = $gSID; tier = $res.tier; message = $res.message }\n    return\n}\nif (-not $res.ok) {\n    Emit-Err 'group_not_found' $res.message @{ group_sid = $gSID }\n    return\n}\nEmit-OK @{ tier = $res.tier; members = $res.members }\n", psQuote(s))
 			return lgPsHeader + "\n" + lgmMembersPsFunction + "\n" + script, nil
 		}},
 		{Name: "representative/local_group_member_resolve", Render: func(s string) (string, error) {
