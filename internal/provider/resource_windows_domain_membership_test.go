@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -887,6 +888,203 @@ func TestDomainMembershipUpdate_ReadError(t *testing.T) {
 	}
 }
 
+// dmStateCredential decodes the join_credential object persisted in an
+// Update response state.
+func dmStateCredential(t *testing.T, m windowsDomainMembershipModel) windowsDomainMembershipCredentialModel {
+	t.Helper()
+	var cred windowsDomainMembershipCredentialModel
+	diags := m.JoinCredential.As(context.Background(), &cred, basetypes.ObjectAsOptions{
+		UnhandledNullAsEmpty:    true,
+		UnhandledUnknownAsEmpty: true,
+	})
+	if diags.HasError() {
+		t.Fatalf("decode state join_credential: %v", diags)
+	}
+	return cred
+}
+
+// TestDomainMembershipUpdate_CredentialRotationIsStateOnly pins issue
+// #541: rotating username+password on an already-joined host must be an
+// in-place, state-only update — no Join/Unjoin (never already_joined, no
+// reboot) — and the rotated values must be persisted so a future destroy
+// with unjoin_on_destroy=true uses them.
+func TestDomainMembershipUpdate_CredentialRotationIsStateOnly(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("corp.example.com", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	planRaw := dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("rotated-joiner", "new-pw", ""),
+	})
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "old-pw", ""),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: plan, State: priorState, Config: dmConfig(t, *schemaResp, planRaw),
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("credential rotation must succeed in place: %v", resp.Diagnostics)
+	}
+	if fake.joinCalls != 0 || fake.unjoinCalls != 0 {
+		t.Errorf("credential rotation must not mutate remotely (join=%d unjoin=%d)", fake.joinCalls, fake.unjoinCalls)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	cred := dmStateCredential(t, m)
+	if cred.Username.ValueString() != "rotated-joiner" {
+		t.Errorf("state username = %q, want rotated value persisted", cred.Username.ValueString())
+	}
+	if cred.Password.IsNull() || cred.Password.IsUnknown() || cred.Password.ValueString() != "new-pw" {
+		t.Errorf("state password = %v (%q), want rotated new-pw persisted", cred.Password, cred.Password.ValueString())
+	}
+	if !cred.PasswordWO.IsNull() {
+		t.Errorf("state password_wo must be null, got %v", cred.PasswordWO)
+	}
+}
+
+// TestDomainMembershipUpdate_PasswordWOPurgesStatePassword pins the
+// password -> password_wo switch: the prior persisted password must be
+// purged (never resurrected) once password_wo is the configured
+// credential, because WriteOnly values are not persisted to state.
+func TestDomainMembershipUpdate_PasswordWOPurgesStatePassword(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("corp.example.com", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	// Plan carries null password/password_wo (WriteOnly is null in plan at
+	// apply); config carries password_wo, mirroring
+	// TestDomainMembershipCreate_PasswordWOFromConfig.
+	planRaw := dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "", ""),
+	})
+	configRaw := dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "", "wo-secret"),
+	})
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "old-pw", ""),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: plan, State: priorState, Config: dmConfig(t, *schemaResp, configRaw),
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("password_wo switch must succeed in place: %v", resp.Diagnostics)
+	}
+	if fake.joinCalls != 0 || fake.unjoinCalls != 0 {
+		t.Errorf("password_wo switch must not mutate remotely (join=%d unjoin=%d)", fake.joinCalls, fake.unjoinCalls)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	cred := dmStateCredential(t, m)
+	if !cred.Password.IsNull() {
+		t.Errorf("state password must be purged when password_wo is configured, got %v (%q)", cred.Password, cred.Password.ValueString())
+	}
+	if !cred.PasswordWO.IsNull() {
+		t.Errorf("state password_wo must be null, got %v", cred.PasswordWO)
+	}
+}
+
+// TestDomainMembershipUpdate_PasswordSwitchBackFromWO pins the reverse
+// switch: a host joined with password_wo (no persisted password) that
+// switches back to password must persist the new password to state.
+func TestDomainMembershipUpdate_PasswordSwitchBackFromWO(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("corp.example.com", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	planRaw := dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "new-pw", ""),
+	})
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "", ""),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: plan, State: priorState, Config: dmConfig(t, *schemaResp, planRaw),
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("password switch-back must succeed in place: %v", resp.Diagnostics)
+	}
+	if fake.joinCalls != 0 || fake.unjoinCalls != 0 {
+		t.Errorf("password switch-back must not mutate remotely (join=%d unjoin=%d)", fake.joinCalls, fake.unjoinCalls)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	cred := dmStateCredential(t, m)
+	if cred.Password.IsNull() || cred.Password.IsUnknown() || cred.Password.ValueString() != "new-pw" {
+		t.Errorf("state password = %v (%q), want new-pw persisted after switch-back", cred.Password, cred.Password.ValueString())
+	}
+	if !cred.PasswordWO.IsNull() {
+		t.Errorf("state password_wo must be null, got %v", cred.PasswordWO)
+	}
+}
+
+// TestDomainMembershipUpdate_PriorPasswordKeptWithoutConfig pins the
+// default/fallback branch of domainMembershipCredentialForState: with a
+// null plan password and no Config at all (zero tfsdk.Config, exercising
+// the !req.Config.Raw.IsNull() guard), the prior persisted password is
+// kept instead of being purged or lost.
+func TestDomainMembershipUpdate_PriorPasswordKeptWithoutConfig(t *testing.T) {
+	fake := &fakeDomainMembershipClient{
+		readOut: fakeDMState("corp.example.com", true, false),
+	}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "", ""),
+	})}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"join_credential": dmCredentialValue("joiner", "old-pw", ""),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	// No Config: zero tfsdk.Config with a null Raw.
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: priorState}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("fallback update must succeed: %v", resp.Diagnostics)
+	}
+	if fake.joinCalls != 0 || fake.unjoinCalls != 0 {
+		t.Errorf("fallback update must not mutate remotely (join=%d unjoin=%d)", fake.joinCalls, fake.unjoinCalls)
+	}
+	var m windowsDomainMembershipModel
+	resp.State.Get(context.Background(), &m)
+	cred := dmStateCredential(t, m)
+	if cred.Password.IsNull() || cred.Password.IsUnknown() || cred.Password.ValueString() != "old-pw" {
+		t.Errorf("state password = %v (%q), want prior old-pw kept by the fallback branch", cred.Password, cred.Password.ValueString())
+	}
+	if !cred.PasswordWO.IsNull() {
+		t.Errorf("state password_wo must be null, got %v", cred.PasswordWO)
+	}
+}
+
 // -----------------------------------------------------------------------------
 // Delete handler
 // -----------------------------------------------------------------------------
@@ -1110,28 +1308,74 @@ func TestDomainMembershipImportState_DomainMismatch(t *testing.T) {
 // Schema ForceNew (ou_path / server create-only)
 // -----------------------------------------------------------------------------
 
-func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
-	s := windowsDomainMembershipSchemaDefinition(context.Background())
-	requiresReplace := func(attr schema.Attribute) bool {
-		sa, ok := attr.(schema.StringAttribute)
-		if !ok {
-			return false
-		}
-		for _, m := range sa.PlanModifiers {
-			// RequiresReplace() describes itself as destroy-and-recreate.
-			if strings.Contains(strings.ToLower(m.Description(context.Background())), "recreate") {
-				return true
-			}
-		}
+// dmAttrRequiresReplace reports whether a schema string attribute carries
+// a RequiresReplace plan modifier. RequiresReplace() describes itself as
+// destroy-and-recreate.
+func dmAttrRequiresReplace(attr schema.Attribute) bool {
+	sa, ok := attr.(schema.StringAttribute)
+	if !ok {
 		return false
 	}
+	for _, m := range sa.PlanModifiers {
+		if strings.Contains(strings.ToLower(m.Description(context.Background())), "recreate") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
+	s := windowsDomainMembershipSchemaDefinition(context.Background())
 	for _, name := range []string{"ou_path", "server"} {
 		a, ok := s.Attributes[name]
 		if !ok {
 			t.Fatalf("schema missing attribute %q", name)
 		}
-		if !requiresReplace(a) {
+		if !dmAttrRequiresReplace(a) {
 			t.Errorf("%s must be ForceNew (RequiresReplace)", name)
+		}
+	}
+}
+
+// TestDomainMembershipSchema_CredentialDoesNotRequireReplace pins issue
+// #541: the join credential is an action input, not desired host state,
+// so rotating username/password/password_wo must be an in-place
+// update, never a replacement (which would re-join an already-joined
+// host and fail with already_joined). domain/ou_path/server keep
+// RequiresReplace.
+func TestDomainMembershipSchema_CredentialDoesNotRequireReplace(t *testing.T) {
+	s := windowsDomainMembershipSchemaDefinition(context.Background())
+	// domain, ou_path and server still force replacement.
+	for _, name := range []string{"domain", "ou_path", "server"} {
+		a, ok := s.Attributes[name]
+		if !ok {
+			t.Fatalf("schema missing attribute %q", name)
+		}
+		if !dmAttrRequiresReplace(a) {
+			t.Errorf("%s must keep ForceNew (RequiresReplace)", name)
+		}
+	}
+	// No credential attribute may force replacement.
+	nested, ok := s.Attributes["join_credential"].(schema.SingleNestedAttribute)
+	if !ok {
+		t.Fatalf("join_credential must be a SingleNestedAttribute, got %T", s.Attributes["join_credential"])
+	}
+	for _, name := range []string{"username", "password", "password_wo"} {
+		a, ok := nested.Attributes[name]
+		if !ok {
+			t.Fatalf("join_credential missing attribute %q", name)
+		}
+		if dmAttrRequiresReplace(a) {
+			t.Errorf("join_credential.%s must not force replacement (credential rotation is in-place)", name)
+		}
+		sa, ok := a.(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("join_credential.%s must be a StringAttribute, got %T", name, a)
+		}
+		for _, desc := range []string{sa.Description, sa.MarkdownDescription} {
+			if strings.Contains(desc, "ForceNew") {
+				t.Errorf("join_credential.%s description must not claim ForceNew: %q", name, desc)
+			}
 		}
 	}
 }

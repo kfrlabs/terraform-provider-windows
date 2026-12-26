@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `windows_domain_membership` (#541): rotating
+  `join_credential.username`, `join_credential.password` or
+  `join_credential.password_wo` no longer forces replacement. The
+  credential is an action input (used to join/unjoin), not desired host
+  state, so rotation is now an in-place, state-only update with no
+  remote change or reboot — previously replacement re-joined an
+  already-joined host and failed with `already_joined`. The rotated
+  `password` is persisted to state so a future destroy with
+  `unjoin_on_destroy = true` uses it; switching to `password_wo` purges
+  any previously persisted password. `domain`, `ou_path` and `server`
+  still force replacement.
+
 ## [0.7.0] - 2026-12-24
 
 ### Resources

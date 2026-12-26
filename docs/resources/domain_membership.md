@@ -138,7 +138,7 @@ output "domain_pending_reboot" {
 ### Required
 
 - `domain` (String) DNS name of the Active Directory domain to join (e.g. `corp.example.com`). **ForceNew.** The resource `id` is the lower-cased form.
-- `join_credential` (Attributes) Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set. (see [below for nested schema](#nestedatt--join_credential))
+- `join_credential` (Attributes) Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot. (see [below for nested schema](#nestedatt--join_credential))
 
 ### Optional
 
@@ -161,14 +161,14 @@ output "domain_pending_reboot" {
 
 Required:
 
-- `username` (String) Domain account for the join (UPN or `DOMAIN\user`). **ForceNew.**
+- `username` (String) Domain account for the join (UPN or `DOMAIN\user`). Action input only — rotating it is an in-place, state-only update with no remote change or reboot.
 
 Optional:
 
-- `password` (String, Sensitive) Domain password. Sensitive on the wire but persisted in `terraform.tfstate`. Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. **ForceNew.**
+- `password` (String, Sensitive) Domain password. Sensitive on the wire but persisted in `terraform.tfstate`. Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. Action input only — rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when `unjoin_on_destroy` is `true`.
 
 The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
-- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only domain password (TPF v1.14+ WriteOnly). The plaintext is never persisted in `terraform.tfstate` — the framework drops it from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). **ForceNew.**
+- `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only domain password (TPF v1.14+ WriteOnly). The plaintext is never persisted in `terraform.tfstate` — the framework drops it from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). Action input only — changing it no longer forces replacement; on its own it produces no plan change and has no remote effect.
 
 The value must not contain carriage return or line feed characters (rejected at plan time against the configured value): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
 
