@@ -722,7 +722,7 @@ func TestLanguagePackDelete_HappyPath(t *testing.T) {
 	var captured string
 	defer stubLPRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		return lpOKEnvelope(t, map[string]any{"removed": true, "reason": "removed", "language": "fr-FR"}), "", nil
+		return lpOKEnvelope(t, map[string]any{"removed": true, "installed": false, "reason": "removed", "language": "fr-FR"}), "", nil
 	})()
 	lp := newLPTestClient(t)
 	if err := lp.Delete(context.Background(), "fr-FR"); err != nil {
@@ -785,6 +785,146 @@ func TestLanguagePackDelete_MissingEnvelope(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// #556 post-conditions
+// ---------------------------------------------------------------------------
+
+// Fake live payload installed=false after Add must fail as install_failed
+// (Go-side defence in depth behind the script postcheck) on both Create
+// and Update.
+func TestLanguagePackApply_NotInstalledAfterApply556(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lpOKEnvelope(t, lpLiveData("fr-FR", false)), "", nil
+	})()
+	lp := newLPTestClient(t)
+	if _, err := lp.Create(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true}); !IsLanguagePackError(err, LanguagePackErrorInstallFailed) {
+		t.Errorf("Create with installed=false live payload must be install_failed, got %v", err)
+	}
+	if _, err := lp.Update(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true}); !IsLanguagePackError(err, LanguagePackErrorInstallFailed) {
+		t.Errorf("Update with installed=false live payload must be install_failed, got %v", err)
+	}
+}
+
+// Delete payload reporting still-installed=true must fail as remove_failed.
+func TestLanguagePackDelete_StillInstalled556(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lpOKEnvelope(t, map[string]any{"removed": true, "installed": true, "reason": "removed", "language": "fr-FR"}), "", nil
+	})()
+	lp := newLPTestClient(t)
+	if err := lp.Delete(context.Background(), "fr-FR"); !IsLanguagePackError(err, LanguagePackErrorRemoveFailed) {
+		t.Errorf("Delete with installed=true payload must be remove_failed, got %v", err)
+	}
+}
+
+// Delete payload WITHOUT the post-check `installed` flag (non-null
+// payload) must be a typed `unknown` error, not silently decoded to
+// converged=false (#556 LOW6).
+func TestLanguagePackDelete_MissingInstalledFlag556(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lpOKEnvelope(t, map[string]any{"removed": true, "reason": "removed", "language": "fr-FR"}), "", nil
+	})()
+	lp := newLPTestClient(t)
+	if err := lp.Delete(context.Background(), "fr-FR"); !IsLanguagePackError(err, LanguagePackErrorUnknown) {
+		t.Errorf("Delete with payload missing `installed` must be unknown, got %v", err)
+	}
+}
+
+// Script-content pins (#556): apply postcheck Emit-Err before Emit-OK $live,
+// delete collects optional/DISM failures (no bare catch{} left in the
+// delete body) and post-delete-verifies, and both DISM match sites require
+// the LanguagePack token in addition to the tag substring.
+func TestLanguagePackScripts_PostConditions556(t *testing.T) {
+	postIdx := strings.Index(psLanguagePackApplyBody, "phase = 'postcheck'")
+	emitIdx := strings.Index(psLanguagePackApplyBody, "Emit-OK $live")
+	if postIdx < 0 || emitIdx < 0 || postIdx > emitIdx {
+		t.Errorf("apply body must Emit-Err install_failed/postcheck before Emit-OK $live (post=%d emit=%d)", postIdx, emitIdx)
+	}
+	if !strings.Contains(psLanguagePackApplyBody, "Emit-Err 'install_failed'") {
+		t.Error("apply postcheck must emit install_failed")
+	}
+
+	if strings.Contains(psLanguagePackDeleteBody, "catch {}") {
+		t.Error("delete body must not swallow failures with bare catch{} (#556)")
+	}
+	for _, want := range []string{"$removeFailures +=", "Emit-Err 'remove_failed'", "phase = 'postcheck'", "Get-LanguagePackLive -Tag $Tag"} {
+		if !strings.Contains(psLanguagePackDeleteBody, want) {
+			t.Errorf("delete body is missing %q (#556)", want)
+		}
+	}
+	delPostIdx := strings.Index(psLanguagePackDeleteBody, "phase = 'postcheck'")
+	delEmitIdx := strings.Index(psLanguagePackDeleteBody, "Emit-OK ([ordered]@{ removed = [bool]$removed")
+	if delPostIdx < 0 || delEmitIdx < 0 || delPostIdx > delEmitIdx {
+		t.Errorf("delete postcheck must precede the success Emit-OK (post=%d emit=%d)", delPostIdx, delEmitIdx)
+	}
+
+	// Retry-leak restructure (#556 MEDIUM 2): the optional-FoD and DISM
+	// cleanup loops run BEFORE the not-installed early Emit-OK, so a
+	// retry with the Basic capability already gone still converges
+	// residue instead of leaking it behind an early success. Enumerations
+	// feed the failure collectors with -ErrorAction Stop (no reachable-
+	// only catch via SilentlyContinue).
+	earlyIdx := strings.Index(psLanguagePackDeleteBody, "reason = 'not_installed'")
+	if earlyIdx < 0 {
+		t.Fatal("delete body is missing the not-installed early Emit-OK")
+	}
+	for _, marker := range []string{
+		"$opt in @('Language.Speech~~~'",
+		"Remove-WindowsPackage -Online -PackageName $p.PackageName",
+		"$cap = Get-WindowsCapability -Online -Name $capName -ErrorAction Stop",
+		"$oc = Get-WindowsCapability -Online -Name $opt -ErrorAction Stop",
+	} {
+		idx := strings.Index(psLanguagePackDeleteBody, marker)
+		if idx < 0 || idx > earlyIdx {
+			t.Errorf("cleanup marker %q (idx %d) must appear before the not-installed early Emit-OK (idx %d) (#556 MEDIUM 2)", marker, idx, earlyIdx)
+		}
+	}
+	if strings.Contains(psLanguagePackDeleteBody, "SilentlyContinue") {
+		t.Error("delete body enumerations must use -ErrorAction Stop inside collecting try blocks, no SilentlyContinue remains (#556 MEDIUM 2)")
+	}
+
+	// Exact-names DISM postcheck + optional-flag postcheck (#556 MEDIUM 3):
+	// removed DISM names are collected and re-enumerated by exact name;
+	// speech/handwriting/ocr live flags gate the success return.
+	for _, want := range []string{
+		"$removedDisms += [string]$p.PackageName",
+		"$removedDisms.Count -gt 0",
+		"$pkgsAfter = Get-WindowsPackage -Online -ErrorAction Stop",
+		"$stillPresent",
+		"$liveAfter['speech_installed']",
+		"$liveAfter['handwriting_installed']",
+		"$liveAfter['ocr_installed']",
+	} {
+		if !strings.Contains(psLanguagePackDeleteBody, want) {
+			t.Errorf("delete body is missing %q (#556 MEDIUM 3 postcheck)", want)
+		}
+	}
+	postRegion := psLanguagePackDeleteBody[strings.Index(psLanguagePackDeleteBody, "$liveAfter = Get-LanguagePackLive"):]
+	for _, want := range []string{"speech_installed", "handwriting_installed", "ocr_installed", "removedDisms"} {
+		if !strings.Contains(postRegion, want) {
+			t.Errorf("delete postcheck region is missing %q (#556 MEDIUM 3)", want)
+		}
+	}
+
+	// The `installed` post-check flag is present on BOTH success Emit-OK
+	// sites (#556 LOW6 script pin).
+	for _, want := range []string{
+		"@{ removed = $false; installed = $false; reason = 'not_installed'",
+		"@{ removed = [bool]$removed; installed = [bool]$liveAfter['installed']; reason = 'removed'",
+	} {
+		if !strings.Contains(psLanguagePackDeleteBody, want) {
+			t.Errorf("delete body success payload is missing %q (#556 LOW6)", want)
+		}
+	}
+
+	narrowed := "($_.PackageName -like ('*' + $Tag + '*')) -and ($_.PackageName -like '*Language*Pack*')"
+	if !strings.Contains(psLanguagePackRemainder, narrowed) {
+		t.Error("Get-LanguagePackLive DISM match must require tag AND Language*Pack token (#556 MEDIUM 3)")
+	}
+	if !strings.Contains(psLanguagePackDeleteBody, narrowed) {
+		t.Error("delete DISM match must require tag AND Language*Pack token (#556 MEDIUM 3)")
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Script invariants (persistent-session safety)
 // ---------------------------------------------------------------------------
 
@@ -817,7 +957,7 @@ func TestLanguagePackDelete_RemovesOptionalFoDs(t *testing.T) {
 	var captured string
 	defer stubLPRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		captured = script
-		return lpOKEnvelope(t, map[string]any{"removed": true, "reason": "removed", "language": "fr-FR"}), "", nil
+		return lpOKEnvelope(t, map[string]any{"removed": true, "installed": false, "reason": "removed", "language": "fr-FR"}), "", nil
 	})()
 	lp := newLPTestClient(t)
 	if err := lp.Delete(context.Background(), "fr-FR"); err != nil {

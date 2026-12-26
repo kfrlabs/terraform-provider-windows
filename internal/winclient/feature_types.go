@@ -21,7 +21,15 @@ const (
 	FeatureErrorUnsupportedSKU    = "unsupported_sku"
 	FeatureErrorTimeout           = "timeout"
 	FeatureErrorInvalidParameter  = "invalid_parameter"
-	FeatureErrorUnknown           = "unknown"
+	// FeatureErrorInstallFailed is returned when Install-WindowsFeature
+	// reports Success=false or the post-install re-read does not show the
+	// feature Installed (#556).
+	FeatureErrorInstallFailed = "install_failed"
+	// FeatureErrorUninstallFailed is returned when Uninstall-WindowsFeature
+	// reports Success=false or the post-uninstall re-read still shows the
+	// feature Installed (#556).
+	FeatureErrorUninstallFailed = "uninstall_failed"
+	FeatureErrorUnknown         = "unknown"
 )
 
 // FeatureError is the structured error type returned by WindowsFeatureClient.
@@ -46,6 +54,8 @@ var (
 	ErrFeatureUnsupportedSKU    = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnsupportedSKU}
 	ErrFeatureTimeout           = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorTimeout}
 	ErrFeatureInvalidParameter  = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInvalidParameter}
+	ErrFeatureInstallFailed     = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInstallFailed}
+	ErrFeatureUninstallFailed   = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUninstallFailed}
 	ErrFeatureUnknown           = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnknown}
 )
 

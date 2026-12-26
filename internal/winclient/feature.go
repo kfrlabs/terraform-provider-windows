@@ -130,7 +130,9 @@ func mapFeatureKind(k string) FeatureErrorKind {
 		string(FeatureErrorDependencyMissing),
 		string(FeatureErrorUnsupportedSKU),
 		string(FeatureErrorTimeout),
-		string(FeatureErrorInvalidParameter):
+		string(FeatureErrorInvalidParameter),
+		string(FeatureErrorInstallFailed),
+		string(FeatureErrorUninstallFailed):
 		return FeatureErrorKind(k)
 	default:
 		return FeatureErrorUnknown
@@ -314,7 +316,22 @@ func (f *FeatureClient) Install(ctx context.Context, in FeatureInput) (*FeatureI
 	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
 		return nil, nil, NewFeatureError(FeatureErrorUnknown, "failed to parse install payload", jerr, map[string]string{"name": in.Name})
 	}
-	return toFeatureInfo(payload.Feature), &InstallResult{
+	info := toFeatureInfo(payload.Feature)
+	// #556 post-condition: the script always Emit-OKs with the cmdlet Result
+	// (Success/ExitCode) plus a post-install re-read, so Go must fail loudly
+	// when the cmdlet reported failure or the feature is not Installed.
+	// Recording a not-installed feature as applied would leave a state lie
+	// with an empty next plan that never retries the install.
+	if !payload.Success || info == nil || !info.Installed {
+		ectx := map[string]string{"name": in.Name, "exit_code": payload.ExitCode, "install_state": "<missing>"}
+		if info != nil {
+			ectx["install_state"] = info.InstallState
+		}
+		return nil, nil, NewFeatureError(FeatureErrorInstallFailed,
+			fmt.Sprintf("install of feature %q did not converge: Success=%v, ExitCode=%q, observed install_state=%q (retry the apply; if it persists, check the ServerManager/DISM logs on the host)", in.Name, payload.Success, payload.ExitCode, ectx["install_state"]),
+			nil, ectx)
+	}
+	return info, &InstallResult{
 		RestartNeeded:   payload.RestartNeeded,
 		Success:         payload.Success,
 		ExitCode:        payload.ExitCode,
@@ -421,7 +438,21 @@ func (f *FeatureClient) Uninstall(ctx context.Context, in FeatureInput) (*Featur
 	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
 		return nil, nil, NewFeatureError(FeatureErrorUnknown, "failed to parse uninstall payload", jerr, map[string]string{"name": in.Name})
 	}
-	return toFeatureInfo(payload.Feature), &InstallResult{
+	info := toFeatureInfo(payload.Feature)
+	// #556 post-condition: fail loudly when the cmdlet reported failure or
+	// the post-uninstall re-read still shows the feature Installed. A nil
+	// info with Success=true is the already-absent no-op path and stays a
+	// success (idempotent Delete).
+	if !payload.Success || (info != nil && info.Installed) {
+		ectx := map[string]string{"name": in.Name, "exit_code": payload.ExitCode, "install_state": "<missing>"}
+		if info != nil {
+			ectx["install_state"] = info.InstallState
+		}
+		return nil, nil, NewFeatureError(FeatureErrorUninstallFailed,
+			fmt.Sprintf("uninstall of feature %q did not converge: Success=%v, ExitCode=%q, observed install_state=%q (retry the apply; if it persists, check the ServerManager/DISM logs on the host)", in.Name, payload.Success, payload.ExitCode, ectx["install_state"]),
+			nil, ectx)
+	}
+	return info, &InstallResult{
 		RestartNeeded:   payload.RestartNeeded,
 		Success:         payload.Success,
 		ExitCode:        payload.ExitCode,

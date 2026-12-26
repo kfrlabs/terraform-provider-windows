@@ -580,7 +580,8 @@ func TestLPDeleteScript_VerifiesExeRemoval(t *testing.T) {
 
 func TestLPCreate_ThreadsDisplayNameMatch(t *testing.T) {
 	for _, want := range []string{
-		"$searchMode = [string]$cfg.display_name_match",
+		"$lpSearchMode = [string]$cfg.display_name_match",
+		"$searchMode = $lpSearchMode",
 		"-MatchMode $searchMode",
 		"Emit-Err 'invalid_parameter' (\"invalid display_name_pattern '\"",
 		"display_name_match = $searchMode",

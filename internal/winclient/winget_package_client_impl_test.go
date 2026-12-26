@@ -249,6 +249,8 @@ func TestWPMapKind_AllKnown(t *testing.T) {
 		{"source_unreachable", WingetPackageErrorSourceUnreachable},
 		{"catalog_error", WingetPackageErrorCatalogError},
 		{"resource_in_use", WingetPackageErrorResourceInUse},
+		{"upgrade_not_converged", WingetPackageErrorUpgradeNotConverged},
+		{"install_not_converged", WingetPackageErrorInstallNotConverged},
 	}
 	for _, tc := range cases {
 		got := wpMapKind(tc.in)
@@ -1506,6 +1508,162 @@ func TestWPUpdate_NotConvergedIsLoudError(t *testing.T) {
 	}
 	if !IsWingetPackageError(err, WingetPackageErrorUpgradeNotConverged) {
 		t.Errorf("expected upgrade_not_converged, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #556 Install/Update post-conditions
+// ---------------------------------------------------------------------------
+
+func TestWPInstall_EmptyVersionNotConverged556(t *testing.T) {
+	wp := wpNewClient(t)
+	// Fabricated empty re-read: install script's Get-WPState missed, so
+	// installed_version is "" despite a benign winget exit.
+	data := wpStateData("Microsoft.PowerShell", "winget", "", "")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget", Version: "7.7.0",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorInstallNotConverged) {
+		t.Fatalf("expected install_not_converged for empty installed version, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("error should be *WingetPackageError, got %T", err)
+	}
+	if we.Context["detected"] != "false" {
+		t.Errorf("fabricated-empty context detected = %q, want false (%v)", we.Context["detected"], we.Context)
+	}
+	if !strings.Contains(we.Message, "not detected after install") {
+		t.Errorf("fabricated-empty message must be the not-detected variant, got %q", we.Message)
+	}
+}
+
+func TestWPInstall_NullStateNotConverged556(t *testing.T) {
+	wp := wpNewClient(t)
+	defer wpStubSequence([]wpResponse{{stdout: wpOKNull()}})()
+
+	_, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorInstallNotConverged) {
+		t.Fatalf("expected install_not_converged for null state, got %v", err)
+	}
+}
+
+// Detected-but-undetectable (#556 LOW7): a present row (Name set) whose
+// version winget cannot report must carry detected=true and the
+// "could not be determined / will fail every install until detectable"
+// remediation, distinct from the fabricated-empty not-detected message.
+func TestWPInstall_DetectedUndetectableVersion556(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateData("Microsoft.PowerShell", "winget", "", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorInstallNotConverged) {
+		t.Fatalf("expected install_not_converged, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("error should be *WingetPackageError, got %T", err)
+	}
+	if we.Context["detected"] != "true" {
+		t.Errorf("detected-undetectable context detected = %q, want true (%v)", we.Context["detected"], we.Context)
+	}
+	if !strings.Contains(we.Message, "detected but its installed version could not be determined") ||
+		!strings.Contains(we.Message, "will fail every install until the version is detectable") {
+		t.Errorf("detected-undetectable message mismatch: %q", we.Message)
+	}
+}
+
+func TestWPUpdate_DetectedUndetectableVersion556(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateData("Microsoft.PowerShell", "winget", "", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorUpgradeNotConverged) {
+		t.Fatalf("expected upgrade_not_converged, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("error should be *WingetPackageError, got %T", err)
+	}
+	if we.Context["detected"] != "true" {
+		t.Errorf("detected-undetectable context detected = %q, want true (%v)", we.Context["detected"], we.Context)
+	}
+	if !strings.Contains(we.Message, "will fail every upgrade until the version is detectable") {
+		t.Errorf("detected-undetectable message mismatch: %q", we.Message)
+	}
+}
+
+func TestWPInstall_PinMismatchNotConverged556(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateData("Microsoft.PowerShell", "winget", "7.4.6.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget", Version: "7.7.0",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorInstallNotConverged) {
+		t.Fatalf("expected install_not_converged for pin mismatch, got %v", err)
+	}
+	var we *WingetPackageError
+	if errors.As(err, &we) {
+		if we.Context["desired_version"] != "7.7.0" || we.Context["installed_version"] != "7.4.6.0" {
+			t.Errorf("install post-condition context = %v, want desired 7.7.0 / installed 7.4.6.0", we.Context)
+		}
+	} else {
+		t.Errorf("error should be *WingetPackageError, got %T", err)
+	}
+}
+
+func TestWPInstall_PinMatchNormalizedSucceeds556(t *testing.T) {
+	wp := wpNewClient(t)
+	// Pin "7.7" vs installed "7.7.0": numerically equal, must succeed.
+	data := wpStateData("Microsoft.PowerShell", "winget", "7.7.0", "PowerShell 7-x64")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	st, err := wp.Install(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget", Version: "7.7",
+	})
+	if err != nil {
+		t.Fatalf("pin-match (normalized) Install must succeed, got %v", err)
+	}
+	if st == nil || st.InstalledVersion != "7.7.0" {
+		t.Errorf("expected installed 7.7.0, got %+v", st)
+	}
+}
+
+func TestWPUpdate_FabricatedEmptyNotConverged556(t *testing.T) {
+	// Pinned: empty after upgrade must fail (previously the
+	// InstalledVersion != "" guard let it slip through as converged).
+	wp := wpNewClient(t)
+	empty := wpStateData("Microsoft.PowerShell", "winget", "", "")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, empty)}})()
+
+	_, err := wp.Update(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget", Version: "7.7.0",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorUpgradeNotConverged) {
+		t.Fatalf("pinned Update with empty installed version must be upgrade_not_converged, got %v", err)
+	}
+
+	// Unpinned (deliberately changed #556 semantics): empty after upgrade
+	// is also upgrade_not_converged — the upgrade did nothing detectable.
+	wp2 := wpNewClient(t)
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, empty)}})()
+	_, err = wp2.Update(context.Background(), WingetPackageInput{
+		PackageID: "Microsoft.PowerShell", Source: "winget",
+	})
+	if !IsWingetPackageError(err, WingetPackageErrorUpgradeNotConverged) {
+		t.Fatalf("unpinned Update with empty installed version must be upgrade_not_converged, got %v", err)
 	}
 }
 

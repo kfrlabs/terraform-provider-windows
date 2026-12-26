@@ -208,38 +208,55 @@ func (r *windowsFeatureResource) ModifyPlan(ctx context.Context, req resource.Mo
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.Name.IsNull() || plan.Name.IsUnknown() ||
-		state.Name.IsNull() || state.Name.IsUnknown() {
-		return
-	}
-	if plan.Name.ValueString() == state.Name.ValueString() ||
-		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
-		return // identical or genuine rename: flows through untouched
-	}
-	// Case-only difference. Fold ONLY when no other configured attribute
+	dirty := false
+	// Case-only fold (#549/#577). Fold ONLY when the planned name differs
+	// from the state name solely by case and no other configured attribute
 	// changes (unknown counts as changing): a pending real change must keep
 	// the config-spelled name in the plan so Update persists it into state.
-	if plan.IncludeSubFeatures.IsUnknown() || state.IncludeSubFeatures.IsUnknown() ||
-		!plan.IncludeSubFeatures.Equal(state.IncludeSubFeatures) ||
-		plan.IncludeManagementTools.IsUnknown() || state.IncludeManagementTools.IsUnknown() ||
-		!plan.IncludeManagementTools.Equal(state.IncludeManagementTools) ||
-		plan.Source.IsUnknown() || state.Source.IsUnknown() ||
-		!plan.Source.Equal(state.Source) ||
-		plan.Restart.IsUnknown() || state.Restart.IsUnknown() ||
-		!plan.Restart.Equal(state.Restart) {
-		return
+	// Identical or genuinely different names skip the fold.
+	if !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!state.Name.IsNull() && !state.Name.IsUnknown() &&
+		plan.Name.ValueString() != state.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) &&
+		!plan.IncludeSubFeatures.IsUnknown() && !state.IncludeSubFeatures.IsUnknown() &&
+		plan.IncludeSubFeatures.Equal(state.IncludeSubFeatures) &&
+		!plan.IncludeManagementTools.IsUnknown() && !state.IncludeManagementTools.IsUnknown() &&
+		plan.IncludeManagementTools.Equal(state.IncludeManagementTools) &&
+		!plan.Source.IsUnknown() && !state.Source.IsUnknown() &&
+		plan.Source.Equal(state.Source) &&
+		!plan.Restart.IsUnknown() && !state.Restart.IsUnknown() &&
+		plan.Restart.Equal(state.Restart) {
+		// Full fold: restore the name AND the pure-Computed values from
+		// state (core blanked them on the RequiresReplace trigger); the
+		// folded plan then equals the prior state and is empty.
+		plan.Name = state.Name
+		plan.DisplayName = state.DisplayName
+		plan.Description = state.Description
+		plan.Installed = state.Installed
+		plan.InstallState = state.InstallState
+		plan.RestartPending = state.RestartPending
+		plan.ID = state.ID
+		dirty = true
 	}
-	// Full fold: restore the name AND the pure-Computed values from state
-	// (core blanked them on the RequiresReplace trigger); the folded plan
-	// then equals the prior state and is empty.
-	plan.Name = state.Name
-	plan.DisplayName = state.DisplayName
-	plan.Description = state.Description
-	plan.Installed = state.Installed
-	plan.InstallState = state.InstallState
-	plan.RestartPending = state.RestartPending
-	plan.ID = state.ID
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	// #556 drift: state knows the feature is not installed (Available or
+	// Removed persisted, e.g. an out-of-band uninstall after a previously
+	// green apply). Without this the next plan is empty and the feature is
+	// never reinstalled. Marking the pure-Computed attributes the re-apply
+	// will repopulate unknown forces a non-empty Update -> idempotent
+	// Install (mirrors windows_winget_package / windows_powershell_module).
+	// Steady Installed=true is untouched (the case-fold above must stay
+	// plan-empty), and an unknown/null state installed is untouched too.
+	if !state.Installed.IsNull() && !state.Installed.IsUnknown() && !state.Installed.ValueBool() {
+		plan.DisplayName = types.StringUnknown()
+		plan.Description = types.StringUnknown()
+		plan.Installed = types.BoolUnknown()
+		plan.InstallState = types.StringUnknown()
+		plan.RestartPending = types.BoolUnknown()
+		dirty = true
+	}
+	if dirty {
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
 }
 
 // ImportState lets `terraform import windows_feature.foo Web-Server` work.
