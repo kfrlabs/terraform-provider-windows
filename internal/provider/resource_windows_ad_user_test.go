@@ -490,7 +490,10 @@ func TestADUserSchema_PasswordWoRequiresVersion(t *testing.T) {
 
 func TestADUserSchema_PasswordWoVersionRange(t *testing.T) {
 	s := adUserTestSchema(t)
-	ver := s.Attributes["password_wo_version"].(rschema.Int64Attribute)
+	ver, ok := s.Attributes["password_wo_version"].(rschema.Int64Attribute)
+	if !ok {
+		t.Fatalf("password_wo_version is %T, want Int64Attribute", s.Attributes["password_wo_version"])
+	}
 	for _, tc := range []struct {
 		val     types.Int64
 		wantErr bool

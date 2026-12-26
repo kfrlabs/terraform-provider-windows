@@ -632,9 +632,9 @@ func TestBuildADUserPhaseBodies(t *testing.T) {
 	if !strings.Contains(set, "if ($__params.Count -gt 0) { Set-ADUser @__AdCommon -Identity '"+adUserTestGUID+"' @__params") {
 		t.Error("set body missing guarded Set-ADUser")
 	}
-	clear := buildADUserClearBody(adUserTestGUID, []string{"title", "accountExpires"})
-	if !strings.Contains(clear, "-Clear @('title','accountExpires')") {
-		t.Errorf("clear body wrong: %q", clear)
+	clearBody := buildADUserClearBody(adUserTestGUID, []string{"title", "accountExpires"})
+	if !strings.Contains(clearBody, "-Clear @('title','accountExpires')") {
+		t.Errorf("clear body wrong: %q", clearBody)
 	}
 	cpl := buildADUserChangePasswordAtLogonBody(adUserTestGUID, true)
 	if !strings.Contains(cpl, "-ChangePasswordAtLogon $true") {

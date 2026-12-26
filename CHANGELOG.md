@@ -25,6 +25,19 @@ All notable changes to this project will be documented in this file.
   without this block AD cmdlets only work when the SSH target is
   itself a domain controller.
 
+### Resources
+
+#### Added
+
+- `windows_ad_user` resource: manages an Active Directory user object
+  via the RSAT ActiveDirectory module in Windows PowerShell 5.1
+  (ADR-0015) — identity (`name`, `sam_account_name`, UPN, `path`),
+  account flags, organization/contact/address/profile attributes,
+  account expiry and logon workstations, with a WriteOnly `password_wo`
+  rotated by `password_wo_version`. The Terraform ID is the objectGUID,
+  stable across rename/move; import by objectGUID, DN or
+  sAMAccountName.
+
 ### Fixed
 
 - `winclient` (#565): a REPL request write that fails after a partial
