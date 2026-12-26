@@ -681,17 +681,94 @@ func TestIISBindingConfigValidator(t *testing.T) {
 	if d := run("https", true, "", ""); !d.HasError() {
 		t.Error("require_sni without a host must fail")
 	}
+	// #571: https without a certificate thumbprint is rejected at plan
+	// time on certificate_thumbprint (http without one stays legal).
+	d := run("https", false, "example.com", "")
+	if !d.HasError() {
+		t.Error("https without a certificate_thumbprint must fail")
+	} else {
+		found := false
+		for _, e := range d.Errors() {
+			if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) && dp.Summary() == "https needs a certificate" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("https-without-certificate error must land on certificate_thumbprint, got %v", bindingDiagSummaries(d))
+		}
+	}
+	// Value-based shapes the string helper cannot express.
+	runVal := func(proto string, sni bool, host string, thumbVal tftypes.Value) diag.Diagnostics {
+		over := map[string]tftypes.Value{
+			"protocol":               tftypes.NewValue(tftypes.String, proto),
+			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
+			"host_header":            tftypes.NewValue(tftypes.String, host),
+			"certificate_thumbprint": thumbVal,
+		}
+		req := resource.ValidateConfigRequest{Config: bindingConfig(t, over)}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		return resp.Diagnostics
+	}
+	unknownThumb := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	if d := runVal("https", false, "example.com", unknownThumb); d.HasError() {
+		t.Errorf("https with an unknown thumbprint must defer to apply, got %v", bindingDiagSummaries(d))
+	}
+	if d := runVal("https", false, "example.com", tftypes.NewValue(tftypes.String, "")); !d.HasError() {
+		t.Error("https with an empty-string thumbprint must fail like an omitted one")
+	}
+	// The certless hostile-SNI exception (#571, F20 fixture): require_sni
+	// with a hostile host header cannot carry a certificate, so no
+	// thumbprint stays legal there.
+	if d := runVal("https", true, "qu`ote.example.com", bindingNullStr()); d.HasError() {
+		t.Errorf("certless hostile-SNI https must stay legal, got %v", bindingDiagSummaries(d))
+	}
+	// Deferral branches of the #571 check: an unknown host header with
+	// require_sni = true may still resolve to a hostile header (the
+	// exception), and an unknown require_sni may still resolve to true —
+	// both defer to apply instead of erroring, so no certificate error
+	// (and no other diagnostic) may surface for either shape.
+	runValFull := func(sniVal, hostVal, thumbVal tftypes.Value) diag.Diagnostics {
+		over := map[string]tftypes.Value{
+			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"require_sni":            sniVal,
+			"host_header":            hostVal,
+			"certificate_thumbprint": thumbVal,
+		}
+		req := resource.ValidateConfigRequest{Config: bindingConfig(t, over)}
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		return resp.Diagnostics
+	}
+	assertNoCertError := func(name string, d diag.Diagnostics) {
+		t.Helper()
+		if d.HasError() {
+			t.Errorf("%s must defer, got %v", name, bindingDiagSummaries(d))
+		}
+		for _, e := range d.Errors() {
+			if e.Summary() == "https needs a certificate" {
+				t.Errorf("%s must not raise the https-needs-a-certificate error, got %v", name, bindingDiagSummaries(d))
+			}
+		}
+	}
+	assertNoCertError("https with SNI and an unknown host header",
+		runValFull(tftypes.NewValue(tftypes.Bool, true), unknownThumb, bindingNullStr()))
+	assertNoCertError("https with an unknown require_sni and a hostile host header",
+		runValFull(tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), tftypes.NewValue(tftypes.String, "qu`ote.example.com"), bindingNullStr()))
 }
 
 func TestIISBindingConfigValidator_StoreWithoutThumbprint(t *testing.T) {
 	v := iisBindingConfigValidator{}
-	run := func(thumb, store string) diag.Diagnostics {
+	// The certless cases run on http: since #571 an https config without a
+	// thumbprint is a plan error, which would mask the store warning this
+	// test isolates (the warning itself is protocol-independent).
+	run := func(proto, thumb, store string) diag.Diagnostics {
 		thumbVal := bindingNullStr()
 		if thumb != "" {
 			thumbVal = tftypes.NewValue(tftypes.String, thumb)
 		}
 		over := map[string]tftypes.Value{
-			"protocol":               tftypes.NewValue(tftypes.String, "https"),
+			"protocol":               tftypes.NewValue(tftypes.String, proto),
 			"require_sni":            tftypes.NewValue(tftypes.Bool, false),
 			"host_header":            tftypes.NewValue(tftypes.String, "example.com"),
 			"certificate_thumbprint": thumbVal,
@@ -703,13 +780,13 @@ func TestIISBindingConfigValidator_StoreWithoutThumbprint(t *testing.T) {
 		return resp.Diagnostics
 	}
 	thumb := strings.Repeat("A", 40)
-	if d := run(thumb, "WebHosting"); d.HasError() {
+	if d := run("https", thumb, "WebHosting"); d.HasError() {
 		t.Errorf("store with a certificate must pass, got %v", bindingDiagSummaries(d))
 	}
-	if d := run("", "My"); d.HasError() {
+	if d := run("http", "", "My"); d.HasError() {
 		t.Errorf("default store without a certificate must pass, got %v", bindingDiagSummaries(d))
 	}
-	d := run("", "WebHosting")
+	d := run("http", "", "WebHosting")
 	if d.HasError() {
 		t.Errorf("non-default store without a certificate must warn, not error, got %v", bindingDiagSummaries(d))
 	}
@@ -865,6 +942,43 @@ func TestWindowsIISBindingResource_Create_HappyPath(t *testing.T) {
 	}
 	if model.CertificateThumbprint.ValueString() != strings.Repeat("A", 40) {
 		t.Errorf("thumbprint = %q", model.CertificateThumbprint.ValueString())
+	}
+}
+
+// #571: a failed auto-start (serverAutoStart) must surface as a warning on
+// Create while the binding still lands in state.
+func TestWindowsIISBindingResource_Create_SiteStartFailedWarns(t *testing.T) {
+	startErr := "The site is stopped and could not be started (boom)"
+	out := okIISBindingState()
+	out.SiteStartFailed = true
+	out.SiteStartError = &startErr
+	fc := &fakeIISBindingClient{createOut: out}
+	r := &windowsIISBindingResource{binding: fc}
+
+	req := resource.CreateRequest{Plan: bindingPlan(t)}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("a start failure must warn, not error, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	found := false
+	for _, w := range resp.Diagnostics.Warnings() {
+		if w.Summary() == "Site auto-start failed" &&
+			strings.Contains(w.Detail(), "auto-start check or start failed") &&
+			strings.Contains(w.Detail(), startErr) &&
+			strings.Contains(w.Detail(), "*:443:example.com") &&
+			strings.Contains(w.Detail(), "start the site out-of-band once the cause is fixed") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Create must warn 'Site auto-start failed' with the start error, binding identity and out-of-band advice, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsIISBindingModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.ID.ValueString() != "web|https|*:443:example.com" {
+		t.Errorf("binding must still be recorded in state, got id %q", model.ID.ValueString())
 	}
 }
 
@@ -1074,12 +1188,14 @@ func TestIISBindingConfigValidator_RequireSNIHostOmission(t *testing.T) {
 	// default and must trip the SNI rule exactly like the explicit-empty
 	// spelling; only unknown defers to the apply-side check.
 	v := iisBindingConfigValidator{}
+	// A valid thumbprint is set throughout so the #571 https-needs-a-
+	// certificate rule cannot mask the host-header rule isolated here.
 	run := func(sni bool, hostVal tftypes.Value) diag.Diagnostics {
 		over := map[string]tftypes.Value{
 			"protocol":               tftypes.NewValue(tftypes.String, "https"),
 			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
 			"host_header":            hostVal,
-			"certificate_thumbprint": bindingNullStr(),
+			"certificate_thumbprint": tftypes.NewValue(tftypes.String, strings.Repeat("A", 40)),
 		}
 		req := resource.ValidateConfigRequest{Config: bindingConfig(t, over)}
 		resp := &resource.ValidateConfigResponse{}

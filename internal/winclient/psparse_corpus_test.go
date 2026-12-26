@@ -1177,12 +1177,63 @@ try {
 		}},
 		{Name: "representative/iis_binding_create", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com"}
+			// The tail mirrors the real Create body verbatim from
+			// New-WebBinding through the tolerant read-back and Emit-OK,
+			// including the #571 auto-start recording block and both
+			// payload shapes (normal index assignment + hostile ordered
+			// hashtable), sans the F20 bind/fresh and rollback phases the
+			// miniature omits. $wantedBI stands in for the real body's
+			// earlier assignment so the ordered shape stays parseable.
 			script := bindingScriptVars(in, false) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + "\n" +
-				fmt.Sprintf("New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop\nEmit-OK (Get-BindingData $Name $Protocol $BindingInfo)\n",
-					psQuote(psEscapeWildcard(s)))
+				fmt.Sprintf(`New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
+$siteStartFailed = $false
+$siteStartError = $null
+try {
+  $siteProps = Get-ItemProperty ('IIS:\Sites\' + $Name) -ErrorAction Stop
+  if ($siteProps.serverAutoStart) { Start-Website -Name %s -ErrorAction Stop }
+} catch {
+  $siteStartFailed = $true
+  $siteStartError = [string]$_.Exception.Message
+}
+$readBack = $null
+try {
+  $readBack = Get-BindingData $Name $Protocol $BindingInfo
+  if ($null -ne $readBack) {
+    $readBack['site_start_failed'] = $siteStartFailed
+    $readBack['site_start_error'] = $siteStartError
+  }
+} catch {
+  $readErr = [string]$_.Exception.Message
+  if ($readErr -notmatch 'Value does not fall within the expected range|Input string was not in a correct format') { throw }
+  $readBack = $null
+}
+if ($null -eq $readBack) {
+  $wantedBI = Get-BindingParts $BindingInfo
+  $vSni = $false
+  if (($SslFlags -band 1) -ne 0) { $vSni = $true }
+  $vThumbOut = ''
+  $vStoreOut = ''
+  if ($Thumb -ne '') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+  $readBack = [ordered]@{
+    protocol = $Protocol
+    binding_information = $BindingInfo
+    ip_address = [string]$wantedBI.ip
+    port = [int]$wantedBI.port
+    host_header = [string]$wantedBI.host_header
+    ssl_flags = $SslFlags
+    require_sni = $vSni
+    certificate_thumbprint = $vThumbOut
+    certificate_store_name = $vStoreOut
+    site_start_failed = $siteStartFailed
+    site_start_error = $siteStartError
+  }
+}
+Emit-OK ($readBack)
+`,
+					psQuote(psEscapeWildcard(s)), psQuote(psEscapeWildcard(s)))
 			return psIISHeader + "\n" + script, nil
 		}},
 		{Name: "representative/iis_binding_read", Render: func(s string) (string, error) {

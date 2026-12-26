@@ -58,6 +58,17 @@ All notable changes to this project will be documented in this file.
   version with a new `password_wo` value remains a no-op by design, as
   on all sibling resources: the version counter, not the (undiffable)
   WriteOnly value, drives rotation.
+- `windows_iis_binding` (#571): breaking validation — an `https` binding
+  without `certificate_thumbprint` is now rejected at plan time (and by
+  the winclient Create path) instead of creating a certless TLS listener.
+  Configurations that relied on a certificate bound out-of-band (e.g. via
+  `netsh http add sslcert`) must now set `certificate_thumbprint` to bring
+  the certificate under management. The certless hostile-SNI shape
+  (`require_sni = true` with a hostile host header, which cannot carry a
+  certificate) remains legal by design. Separately, a `Start-Website`
+  failure during create (site `serverAutoStart`) is no longer swallowed:
+  the binding is still created and recorded in state, and the failure
+  surfaces as a `Site auto-start failed` warning carrying the start error.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

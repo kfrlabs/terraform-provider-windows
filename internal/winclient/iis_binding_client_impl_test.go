@@ -150,6 +150,18 @@ func TestIISBindingScripts_ShipPreludeAndGate(t *testing.T) {
 		"Remove-WebBinding",
 		"Start-Website",
 		"serverAutoStart",
+		// #571: a failed auto-start is recorded, never swallowed.
+		"$siteStartFailed = $false",
+		"$siteStartError = $null",
+		"$siteStartFailed = $true",
+		"$siteStartError = [string]$_.Exception.Message",
+		// Both success payloads carry the start result: the normal
+		// read-back (index assignment) and the hostile XML-verified
+		// ordered hashtable (appended fields).
+		"$readBack['site_start_failed'] = $siteStartFailed",
+		"$readBack['site_start_error'] = $siteStartError",
+		"site_start_failed = $siteStartFailed",
+		"site_start_error = $siteStartError",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("create script missing %q", want)
@@ -159,7 +171,8 @@ func TestIISBindingScripts_ShipPreludeAndGate(t *testing.T) {
 		"Get-Website -Name",
 		"Get-WebBinding -Name $Name",
 		"Get-WebBinding -Name $Protocol",
-		"'([*?\\[\\]])'", // pre-#555 class without backtick
+		"'([*?\\[\\]])'",                           // pre-#555 class without backtick
+		"catch {\n    }\n    # Tolerant read-back", // pre-#571 empty catch around Start-Website
 	} {
 		if strings.Contains(gotScript, absent) {
 			t.Errorf("create script must not pass raw variables to -Name (wildcard expansion), found %q", absent)
@@ -688,6 +701,89 @@ func TestIISBindingValidation_ShortCircuits(t *testing.T) {
 	}
 	if called {
 		t.Error("validation failures must not run any script")
+	}
+}
+
+// #571 (Create-only defence-in-depth): https without a thumbprint is
+// refused before any script runs; the certless hostile-SNI shape is the
+// sole exception and still dispatches. Update keeps nil-thumbprint
+// "no change" semantics (ValidateIISBindingInput matrix pins that).
+func TestIISBindingCreate_HTTPSNeedsCertificate(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	var called bool
+	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		called = true
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	noSNI := false
+	for _, tc := range []struct {
+		name string
+		in   IISBindingInput
+	}{
+		{"nil thumbprint", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &noSNI}},
+		{"empty thumbprint", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &noSNI, CertificateThumbprint: new(string)}},
+		{"hostile header without SNI", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "qu`ote.example.com"}},
+	} {
+		called = false
+		_, err := c.Create(context.Background(), tc.in)
+		if !IsIISBindingError(err, IISBindingErrorUnknown) || !strings.Contains(err.Error(), "certificate_thumbprint is required for protocol https") {
+			t.Errorf("%s: https without a thumbprint must fail the Create guard, got %v", tc.name, err)
+		}
+		if called {
+			t.Errorf("%s: the guard must refuse before any script runs", tc.name)
+		}
+	}
+
+	// Certless hostile-SNI passes the guard and reaches script dispatch.
+	sni := true
+	in := IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "qu`ote.example.com", RequireSNI: &sni}
+	called = false
+	if _, err := c.Create(context.Background(), in); err != nil {
+		t.Errorf("certless hostile-SNI https must pass the Create guard, got %v", err)
+	}
+	if !called {
+		t.Error("certless hostile-SNI https must reach script dispatch")
+	}
+}
+
+// #571: a site_start_failed payload parses into the returned state; absent
+// fields (plain payloads) default to false/nil.
+func TestIISBindingCreate_SiteStartFailedPayload(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	payload := testIISBindingState()
+	payload["site_start_failed"] = true
+	payload["site_start_error"] = "boom-start"
+	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		return iisBindingOK(t, payload), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	got, err := c.Create(context.Background(), iisBindingCreateInput())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !got.SiteStartFailed {
+		t.Error("site_start_failed=true must set SiteStartFailed")
+	}
+	if got.SiteStartError == nil || *got.SiteStartError != "boom-start" {
+		t.Errorf("site_start_error must parse into SiteStartError, got %v", got.SiteStartError)
+	}
+
+	// A payload without the start fields (every other shape) defaults.
+	restore2 := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore2()
+	got, err = c.Create(context.Background(), iisBindingCreateInput())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.SiteStartFailed || got.SiteStartError != nil {
+		t.Errorf("absent start fields must default false/nil, got %+v", got)
 	}
 }
 
