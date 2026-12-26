@@ -289,11 +289,40 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 		cfg.MaxSessions = int(data.MaxSessions.ValueInt64())
 	}
 
+	// An attribute set in HCL — including to an empty string or other zero
+	// value — must not inherit its environment fallback (issue #552): an
+	// aliased provider that deliberately sets password = "" or host_key = ""
+	// would otherwise silently gain the credential (or host pin) Configure
+	// copied from the environment, and could offer one host's credential to
+	// another. ValueString()/ValueInt64() collapse null and empty to the same
+	// zero value, so record setness from IsNull() before ResolveFromEnv. The
+	// bool attributes need no entry: their nil-pointer seeding above already
+	// distinguishes unset from an explicit false. Keys match winclient's
+	// EnvError.Attr names.
+	explicit := make(map[string]bool)
+	for name, value := range map[string]attr.Value{
+		"host":                   data.Host,
+		"port":                   data.Port,
+		"username":               data.Username,
+		"password":               data.Password,
+		"timeout":                data.Timeout,
+		"private_key":            data.PrivateKey,
+		"private_key_path":       data.PrivateKeyPath,
+		"private_key_passphrase": data.PrivateKeyPassphrase,
+		"known_hosts_path":       data.KnownHostsPath,
+		"host_key":               data.HostKey,
+		"max_sessions":           data.MaxSessions,
+	} {
+		if !value.IsNull() {
+			explicit[name] = true
+		}
+	}
+
 	// Explicit HCL wins over the environment: ResolveFromEnv only validates
-	// and applies a variable when its attribute is unset (null). A
-	// set-but-malformed variable is an error rather than a silent fallback,
-	// mapped back to its attribute path.
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	// and applies a variable when its attribute is unset (null) and not
+	// otherwise explicitly set. A set-but-malformed variable is an error
+	// rather than a silent fallback, mapped back to its attribute path.
+	if err := winclient.ResolveFromEnv(&cfg, explicit); err != nil {
 		var envErr *winclient.EnvError
 		if errors.As(err, &envErr) {
 			resp.Diagnostics.AddAttributeError(pathAttr(envErr.Attr), "Invalid environment configuration",

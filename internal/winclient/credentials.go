@@ -132,13 +132,26 @@ func lookupEnv(key string) (string, bool) {
 // WINDOWS_MAX_SESSIONS, WINDOWS_USE_AGENT or
 // WINDOWS_INSECURE_IGNORE_HOST_KEY is an error rather than a silent fallback,
 // so a typo cannot silently dial the wrong port or disable verification.
-func ResolveFromEnv(cfg *Config) error {
-	if cfg.Host == "" {
+//
+// explicit names the provider attributes the caller set in HCL, keyed by the
+// same attribute names used in EnvError.Attr (for example "password" or
+// "host_key"). Only an entry explicit[key] == true marks a field as set,
+// even when its value is the zero value ("" for strings, 0 for
+// port/timeout/max_sessions, nil for the bool pointers): its environment
+// variable is neither applied nor validated. A false entry is equivalent to
+// an absent key, and a nil map is equivalent to all keys absent — in both
+// cases the field falls back to the environment, exactly as the plain
+// zero-value fallback did before. This is what keeps an aliased provider's
+// explicit empty or opt-out value from silently inheriting a credential
+// from the environment (issue #552); callers that cannot distinguish null
+// from empty (tests, acceptance helpers) pass nil.
+func ResolveFromEnv(cfg *Config, explicit map[string]bool) error {
+	if cfg.Host == "" && !explicit["host"] {
 		if v, ok := lookupEnv(EnvHost); ok {
 			cfg.Host = v
 		}
 	}
-	if cfg.Port == 0 {
+	if cfg.Port == 0 && !explicit["port"] {
 		if raw, ok := lookupEnv(EnvPort); ok {
 			v, err := strconv.Atoi(raw)
 			if err != nil || v < 1 || v > 65535 {
@@ -147,32 +160,32 @@ func ResolveFromEnv(cfg *Config) error {
 			cfg.Port = v
 		}
 	}
-	if cfg.Username == "" {
+	if cfg.Username == "" && !explicit["username"] {
 		if v, ok := lookupEnv(EnvUsername); ok {
 			cfg.Username = v
 		}
 	}
-	if cfg.Password == "" {
+	if cfg.Password == "" && !explicit["password"] {
 		if v, ok := lookupEnv(EnvPassword); ok {
 			cfg.Password = v
 		}
 	}
-	if cfg.PrivateKey == "" {
+	if cfg.PrivateKey == "" && !explicit["private_key"] {
 		if v, ok := lookupEnv(EnvPrivateKey); ok {
 			cfg.PrivateKey = v
 		}
 	}
-	if cfg.PrivateKeyPath == "" {
+	if cfg.PrivateKeyPath == "" && !explicit["private_key_path"] {
 		if v, ok := lookupEnv(EnvPrivateKeyPath); ok {
 			cfg.PrivateKeyPath = v
 		}
 	}
-	if cfg.PrivateKeyPassphrase == "" {
+	if cfg.PrivateKeyPassphrase == "" && !explicit["private_key_passphrase"] {
 		if v, ok := lookupEnv(EnvPrivateKeyPassphrase); ok {
 			cfg.PrivateKeyPassphrase = v
 		}
 	}
-	if cfg.UseAgent == nil {
+	if cfg.UseAgent == nil && !explicit["use_agent"] {
 		if raw, ok := lookupEnv(EnvUseAgent); ok {
 			v, err := strconv.ParseBool(raw)
 			if err != nil {
@@ -181,17 +194,17 @@ func ResolveFromEnv(cfg *Config) error {
 			cfg.UseAgent = &v
 		}
 	}
-	if cfg.KnownHostsPath == "" {
+	if cfg.KnownHostsPath == "" && !explicit["known_hosts_path"] {
 		if v, ok := lookupEnv(EnvKnownHosts); ok {
 			cfg.KnownHostsPath = v
 		}
 	}
-	if cfg.HostKey == "" {
+	if cfg.HostKey == "" && !explicit["host_key"] {
 		if v, ok := lookupEnv(EnvHostKey); ok {
 			cfg.HostKey = v
 		}
 	}
-	if cfg.InsecureIgnoreHostKey == nil {
+	if cfg.InsecureIgnoreHostKey == nil && !explicit["insecure_ignore_host_key"] {
 		if raw, ok := lookupEnv(EnvInsecureIgnoreHostKey); ok {
 			v, err := strconv.ParseBool(raw)
 			if err != nil {
@@ -200,7 +213,7 @@ func ResolveFromEnv(cfg *Config) error {
 			cfg.InsecureIgnoreHostKey = &v
 		}
 	}
-	if cfg.Timeout == 0 {
+	if cfg.Timeout == 0 && !explicit["timeout"] {
 		if raw, ok := lookupEnv(EnvTimeout); ok {
 			v, err := time.ParseDuration(raw)
 			if err != nil || v <= 0 {
@@ -209,7 +222,7 @@ func ResolveFromEnv(cfg *Config) error {
 			cfg.Timeout = v
 		}
 	}
-	if cfg.MaxSessions == 0 {
+	if cfg.MaxSessions == 0 && !explicit["max_sessions"] {
 		if raw, ok := lookupEnv(EnvMaxSessions); ok {
 			v, err := strconv.Atoi(raw)
 			if err != nil || v < 1 {

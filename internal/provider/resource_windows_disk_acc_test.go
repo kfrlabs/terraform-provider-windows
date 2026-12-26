@@ -59,7 +59,7 @@ func testAccDiskPreCheck(t *testing.T) {
 func accDiskClient(t *testing.T) *winclient.Client {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
@@ -161,7 +161,7 @@ if (-not $disk) {
 func testAccCheckDiskAdoptionReleased(uniqueID string) resource.TestCheckFunc {
 	return func(s *terraform.State) error {
 		cfg := winclient.Config{Timeout: 60 * time.Second}
-		if err := winclient.ResolveFromEnv(&cfg); err != nil {
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 			return err
 		}
 		if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

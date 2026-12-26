@@ -50,7 +50,7 @@ func testAccNetRouteTarget(t *testing.T) string {
 		alias = "Loopback Pseudo-Interface 1"
 	}
 	cfg := winclient.Config{}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	c, err := winclient.New(cfg)
@@ -137,7 +137,7 @@ func TestAccWindowsNetRoute_Basic(t *testing.T) {
 func testAccNetRoutePersistentStore(alias, prefix, nextHop string) resource.TestCheckFunc {
 	return func(_ *terraform.State) error {
 		cfg := winclient.Config{}
-		if err := winclient.ResolveFromEnv(&cfg); err != nil {
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 			return err
 		}
 		c, err := winclient.New(cfg)
@@ -166,7 +166,7 @@ func TestAccWindowsNetRoute_GuardRefusesManagementRoute(t *testing.T) {
 	testAccNetRoutePreCheck(t)
 
 	cfg := winclient.Config{}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	c, err := winclient.New(cfg)

@@ -42,7 +42,7 @@ func testAccFirewallProfilePreCheck(t *testing.T) {
 func accFirewallProfileClient(t *testing.T) *winclient.FirewallProfileClient {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

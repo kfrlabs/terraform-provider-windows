@@ -132,9 +132,14 @@ Every connection attribute has an environment fallback (`WINDOWS_HOST`,
 `WINDOWS_USE_AGENT`, `WINDOWS_KNOWN_HOSTS`, `WINDOWS_HOST_KEY`,
 `WINDOWS_INSECURE_IGNORE_HOST_KEY`, `WINDOWS_MAX_SESSIONS`), which keeps secrets out of `.tf` files and
 out of Terraform state. Precedence is explicit HCL > set environment variable
-> built-in default; a set-but-malformed `WINDOWS_PORT`, `WINDOWS_TIMEOUT`,
+> built-in default; only an attribute left unset in HCL falls back to its
+environment variable. An attribute set in HCL — including to an empty string
+(`password = ""`, `host_key = ""`) — wins over the environment and is never
+refilled from it, so an aliased provider cannot inherit a credential meant
+for another host. A set-but-malformed `WINDOWS_PORT`, `WINDOWS_TIMEOUT`,
 `WINDOWS_MAX_SESSIONS`, `WINDOWS_USE_AGENT` or
-`WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather than a silent fallback.
+`WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather than a silent fallback,
+unless the corresponding attribute is set in HCL.
 
 ## Host key verification
 

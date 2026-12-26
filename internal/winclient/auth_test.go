@@ -422,7 +422,7 @@ func TestResolveFromEnvNewFields(t *testing.T) {
 	t.Setenv(EnvInsecureIgnoreHostKey, "true")
 
 	var cfg Config
-	if err := ResolveFromEnv(&cfg); err != nil {
+	if err := ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("ResolveFromEnv: %v", err)
 	}
 
@@ -457,7 +457,7 @@ func TestResolveFromEnvDoesNotOverrideExplicitValues(t *testing.T) {
 
 	no := false
 	cfg := Config{PrivateKey: "from-config", UseAgent: &no, InsecureIgnoreHostKey: &no}
-	if err := ResolveFromEnv(&cfg); err != nil {
+	if err := ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("ResolveFromEnv: %v", err)
 	}
 
@@ -472,6 +472,133 @@ func TestResolveFromEnvDoesNotOverrideExplicitValues(t *testing.T) {
 	}
 }
 
+// Issue #552: an explicitly set attribute must not inherit its environment
+// fallback even when the explicit value is the zero value. The provider
+// collapses null and "" to the same Go string, so setness travels in the
+// explicit map: a true entry (even with a "" value in cfg) blocks the env
+// fill, while an absent or false entry (including a nil map) still falls
+// back exactly as before.
+func TestResolveFromEnvExplicitEmptyStrings(t *testing.T) {
+	fields := []struct {
+		name   string
+		attr   string
+		envVar string
+		envVal string
+		get    func(*Config) string
+	}{
+		{"host", "host", EnvHost, "env-host", func(c *Config) string { return c.Host }},
+		{"username", "username", EnvUsername, "env-user", func(c *Config) string { return c.Username }},
+		{"password", "password", EnvPassword, "env-password", func(c *Config) string { return c.Password }},
+		{"private_key", "private_key", EnvPrivateKey, "env-key", func(c *Config) string { return c.PrivateKey }},
+		{"private_key_path", "private_key_path", EnvPrivateKeyPath, "/env/key", func(c *Config) string { return c.PrivateKeyPath }},
+		{"private_key_passphrase", "private_key_passphrase", EnvPrivateKeyPassphrase, "env-passphrase", func(c *Config) string { return c.PrivateKeyPassphrase }},
+		{"known_hosts_path", "known_hosts_path", EnvKnownHosts, "/env/known_hosts", func(c *Config) string { return c.KnownHostsPath }},
+		{"host_key", "host_key", EnvHostKey, "ssh-ed25519 AAAAenv", func(c *Config) string { return c.HostKey }},
+	}
+	for _, f := range fields {
+		t.Run(f.name+" explicit empty blocks env", func(t *testing.T) {
+			t.Setenv(f.envVar, f.envVal)
+			var cfg Config
+			if err := ResolveFromEnv(&cfg, map[string]bool{f.attr: true}); err != nil {
+				t.Fatalf("ResolveFromEnv: %v", err)
+			}
+			if got := f.get(&cfg); got != "" {
+				t.Errorf("%s = %q, want explicit empty to block %s refill", f.name, got, f.envVar)
+			}
+		})
+		t.Run(f.name+" absent from explicit falls back", func(t *testing.T) {
+			t.Setenv(f.envVar, f.envVal)
+			var cfg Config
+			if err := ResolveFromEnv(&cfg, map[string]bool{}); err != nil {
+				t.Fatalf("ResolveFromEnv: %v", err)
+			}
+			if got := f.get(&cfg); got != f.envVal {
+				t.Errorf("%s = %q, want %q from %s", f.name, got, f.envVal, f.envVar)
+			}
+		})
+		// Only a true entry counts as set: a false entry is equivalent to
+		// an absent key and must still fall back (a presence-based check
+		// would wrongly block the fill here).
+		t.Run(f.name+" false entry in explicit falls back", func(t *testing.T) {
+			t.Setenv(f.envVar, f.envVal)
+			var cfg Config
+			if err := ResolveFromEnv(&cfg, map[string]bool{f.attr: false}); err != nil {
+				t.Fatalf("ResolveFromEnv: %v", err)
+			}
+			if got := f.get(&cfg); got != f.envVal {
+				t.Errorf("%s = %q, want %q from %s (false entry must not block fallback)", f.name, got, f.envVal, f.envVar)
+			}
+		})
+	}
+}
+
+// Issue #552, numeric and bool fields: an explicit zero (port/timeout/
+// max_sessions) or nil bool named in explicit skips both the env fill and
+// env validation, so a malformed variable cannot error an aliased provider
+// that deliberately set the attribute.
+func TestResolveFromEnvExplicitZeroSkipsEnv(t *testing.T) {
+	t.Run("port explicit zero wins over valid env", func(t *testing.T) {
+		t.Setenv(EnvPort, "2222")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"port": true}); err != nil {
+			t.Fatalf("ResolveFromEnv: %v", err)
+		}
+		if cfg.Port != 0 {
+			t.Errorf("Port = %d, want 0 (explicit zero blocks WINDOWS_PORT)", cfg.Port)
+		}
+	})
+	t.Run("port explicit zero wins over malformed env", func(t *testing.T) {
+		t.Setenv(EnvPort, "not-a-port")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"port": true}); err != nil {
+			t.Fatalf("explicit port must skip env validation, got: %v", err)
+		}
+		if cfg.Port != 0 {
+			t.Errorf("Port = %d, want 0", cfg.Port)
+		}
+	})
+	t.Run("timeout explicit zero wins over malformed env", func(t *testing.T) {
+		t.Setenv(EnvTimeout, "soon")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"timeout": true}); err != nil {
+			t.Fatalf("explicit timeout must skip env validation, got: %v", err)
+		}
+		if cfg.Timeout != 0 {
+			t.Errorf("Timeout = %v, want 0", cfg.Timeout)
+		}
+	})
+	t.Run("max_sessions explicit zero wins over malformed env", func(t *testing.T) {
+		t.Setenv(EnvMaxSessions, "many")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"max_sessions": true}); err != nil {
+			t.Fatalf("explicit max_sessions must skip env validation, got: %v", err)
+		}
+		if cfg.MaxSessions != 0 {
+			t.Errorf("MaxSessions = %d, want 0", cfg.MaxSessions)
+		}
+	})
+	t.Run("use_agent explicit wins over malformed env", func(t *testing.T) {
+		t.Setenv(EnvUseAgent, "yes-please")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"use_agent": true}); err != nil {
+			t.Fatalf("explicit use_agent must skip env validation, got: %v", err)
+		}
+		if cfg.UseAgent != nil {
+			t.Error("UseAgent must stay nil when explicitly set")
+		}
+	})
+	t.Run("insecure_ignore_host_key explicit wins over malformed env", func(t *testing.T) {
+		t.Setenv(EnvInsecureIgnoreHostKey, "maybe")
+		var cfg Config
+		if err := ResolveFromEnv(&cfg, map[string]bool{"insecure_ignore_host_key": true}); err != nil {
+			t.Fatalf("explicit insecure_ignore_host_key must skip env validation, got: %v", err)
+		}
+		if cfg.InsecureIgnoreHostKey != nil {
+			t.Error("InsecureIgnoreHostKey must stay nil when explicitly set")
+		}
+	})
+}
+
 // WINDOWS_PORT fills in only when no port was configured. A set-but-malformed
 // or out-of-range value is an error rather than a silent fallback to 22, and
 // an explicit port wins even over a malformed variable.
@@ -479,7 +606,7 @@ func TestResolveFromEnvPort(t *testing.T) {
 	t.Run("fills empty port", func(t *testing.T) {
 		t.Setenv(EnvPort, "2222")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.Port != 2222 {
@@ -490,7 +617,7 @@ func TestResolveFromEnvPort(t *testing.T) {
 	t.Run("explicit port wins", func(t *testing.T) {
 		t.Setenv(EnvPort, "2222")
 		cfg := Config{Port: 2200}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.Port != 2200 {
@@ -501,7 +628,7 @@ func TestResolveFromEnvPort(t *testing.T) {
 	t.Run("explicit port wins over malformed env", func(t *testing.T) {
 		t.Setenv(EnvPort, "not-a-port")
 		cfg := Config{Port: 2200}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("explicit port must skip env validation, got: %v", err)
 		}
 		if cfg.Port != 2200 {
@@ -512,7 +639,7 @@ func TestResolveFromEnvPort(t *testing.T) {
 	t.Run("empty means unset", func(t *testing.T) {
 		t.Setenv(EnvPort, "")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("empty WINDOWS_PORT must count as unset, got: %v", err)
 		}
 		if cfg.Port != 0 {
@@ -524,7 +651,7 @@ func TestResolveFromEnvPort(t *testing.T) {
 		t.Run("rejects "+bad, func(t *testing.T) {
 			t.Setenv(EnvPort, bad)
 			var cfg Config
-			err := ResolveFromEnv(&cfg)
+			err := ResolveFromEnv(&cfg, nil)
 			if err == nil {
 				t.Fatalf("WINDOWS_PORT=%q should be an error, got Port=%d", bad, cfg.Port)
 			}
@@ -544,7 +671,7 @@ func TestResolveFromEnvTimeout(t *testing.T) {
 	t.Run("fills empty timeout", func(t *testing.T) {
 		t.Setenv(EnvTimeout, "45s")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.Timeout != 45*time.Second {
@@ -555,7 +682,7 @@ func TestResolveFromEnvTimeout(t *testing.T) {
 	t.Run("explicit timeout wins", func(t *testing.T) {
 		t.Setenv(EnvTimeout, "45s")
 		cfg := Config{Timeout: 15 * time.Second}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.Timeout != 15*time.Second {
@@ -566,7 +693,7 @@ func TestResolveFromEnvTimeout(t *testing.T) {
 	t.Run("explicit timeout wins over malformed env", func(t *testing.T) {
 		t.Setenv(EnvTimeout, "soon")
 		cfg := Config{Timeout: 15 * time.Second}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("explicit timeout must skip env validation, got: %v", err)
 		}
 		if cfg.Timeout != 15*time.Second {
@@ -577,7 +704,7 @@ func TestResolveFromEnvTimeout(t *testing.T) {
 	t.Run("empty means unset", func(t *testing.T) {
 		t.Setenv(EnvTimeout, "")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("empty WINDOWS_TIMEOUT must count as unset, got: %v", err)
 		}
 		if cfg.Timeout != 0 {
@@ -589,7 +716,7 @@ func TestResolveFromEnvTimeout(t *testing.T) {
 		t.Run("rejects "+bad, func(t *testing.T) {
 			t.Setenv(EnvTimeout, bad)
 			var cfg Config
-			err := ResolveFromEnv(&cfg)
+			err := ResolveFromEnv(&cfg, nil)
 			if err == nil {
 				t.Fatalf("WINDOWS_TIMEOUT=%q should be an error, got Timeout=%v", bad, cfg.Timeout)
 			}
@@ -610,7 +737,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 	t.Run("fills empty pool size", func(t *testing.T) {
 		t.Setenv(EnvMaxSessions, "2")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.MaxSessions != 2 {
@@ -621,7 +748,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 	t.Run("explicit pool size wins", func(t *testing.T) {
 		t.Setenv(EnvMaxSessions, "2")
 		cfg := Config{MaxSessions: 6}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.MaxSessions != 6 {
@@ -632,7 +759,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 	t.Run("explicit pool size wins over malformed env", func(t *testing.T) {
 		t.Setenv(EnvMaxSessions, "soon")
 		cfg := Config{MaxSessions: 6}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("explicit pool size must skip env validation, got: %v", err)
 		}
 		if cfg.MaxSessions != 6 {
@@ -643,7 +770,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 	t.Run("empty means unset", func(t *testing.T) {
 		t.Setenv(EnvMaxSessions, "")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("empty WINDOWS_MAX_SESSIONS must count as unset, got: %v", err)
 		}
 		if cfg.MaxSessions != 0 {
@@ -654,7 +781,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 	t.Run("above MaxMaxSessions applies for caller to reject", func(t *testing.T) {
 		t.Setenv(EnvMaxSessions, "33")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("ResolveFromEnv: %v", err)
 		}
 		if cfg.MaxSessions != 33 {
@@ -666,7 +793,7 @@ func TestResolveFromEnvMaxSessions(t *testing.T) {
 		t.Run("rejects "+bad, func(t *testing.T) {
 			t.Setenv(EnvMaxSessions, bad)
 			var cfg Config
-			err := ResolveFromEnv(&cfg)
+			err := ResolveFromEnv(&cfg, nil)
 			if err == nil {
 				t.Fatalf("WINDOWS_MAX_SESSIONS=%q should be an error, got MaxSessions=%d", bad, cfg.MaxSessions)
 			}
@@ -685,7 +812,7 @@ func TestResolveFromEnvRejectsMalformedBools(t *testing.T) {
 	t.Run("malformed use_agent is an error", func(t *testing.T) {
 		t.Setenv(EnvUseAgent, "yes-please")
 		var cfg Config
-		err := ResolveFromEnv(&cfg)
+		err := ResolveFromEnv(&cfg, nil)
 		if err == nil {
 			t.Fatal("malformed WINDOWS_USE_AGENT should be an error")
 		}
@@ -698,7 +825,7 @@ func TestResolveFromEnvRejectsMalformedBools(t *testing.T) {
 	t.Run("malformed insecure is an error", func(t *testing.T) {
 		t.Setenv(EnvInsecureIgnoreHostKey, "maybe")
 		var cfg Config
-		err := ResolveFromEnv(&cfg)
+		err := ResolveFromEnv(&cfg, nil)
 		if err == nil {
 			t.Fatal("malformed WINDOWS_INSECURE_IGNORE_HOST_KEY should be an error")
 		}
@@ -712,7 +839,7 @@ func TestResolveFromEnvRejectsMalformedBools(t *testing.T) {
 		t.Setenv(EnvUseAgent, "")
 		t.Setenv(EnvInsecureIgnoreHostKey, "")
 		var cfg Config
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("empty bool env must count as unset, got: %v", err)
 		}
 		if cfg.UseAgent != nil {
@@ -728,7 +855,7 @@ func TestResolveFromEnvRejectsMalformedBools(t *testing.T) {
 		t.Setenv(EnvInsecureIgnoreHostKey, "maybe")
 		no := false
 		cfg := Config{UseAgent: &no, InsecureIgnoreHostKey: &no}
-		if err := ResolveFromEnv(&cfg); err != nil {
+		if err := ResolveFromEnv(&cfg, nil); err != nil {
 			t.Fatalf("explicit false must skip env validation, got: %v", err)
 		}
 		if cfg.UseAgent == nil || *cfg.UseAgent {

@@ -169,7 +169,7 @@ func TestAccWindowsSmbShare_Import(t *testing.T) {
 func accSmbShareClient(t *testing.T) *winclient.SmbShareClientImpl {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {

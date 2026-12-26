@@ -48,7 +48,7 @@ func testAccCertificatePreCheck(t *testing.T) {
 func accCertificateClient(t *testing.T) (*winclient.Client, *winclient.CertificateClientImpl) {
 	t.Helper()
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		t.Fatalf("winclient.ResolveFromEnv: %v", err)
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
@@ -203,7 +203,7 @@ resource "windows_certificate" "test" {
 // gone from the store.
 func testAccCheckWindowsCertificateDestroy(s *terraform.State) error {
 	cfg := winclient.Config{Timeout: 60 * time.Second}
-	if err := winclient.ResolveFromEnv(&cfg); err != nil {
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return err
 	}
 	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
