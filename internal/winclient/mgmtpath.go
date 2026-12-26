@@ -389,9 +389,23 @@ const mgmtPathPSBody = `
 // fallback source port in the probe script. buildMgmtPathScript leaves it in
 // place; Client.run and Client.runOneShot replace it with the executing
 // session's own source port (see substituteSessionPort) just before the
-// script runs. It must stay a string no legitimate script contains, and no
-// other script builder may emit it.
+// script runs. No other script builder may emit it.
+//
+// #564: the substitution is scoped to the probe's exact assignment
+// line (mgmtPathLocalPortAssignment), never a bare-token replace over
+// the whole script — user data (registry values, environment
+// variables, descriptions, file content...) routinely embeds the
+// literal token and must round-trip byte-for-byte. Only a value
+// containing the exact indented assignment line inside a multi-line
+// quoted literal could still collide; that residual is accepted and
+// documented rather than guarded by a runtime-random placeholder,
+// which would complicate every script builder and test corpus.
 const mgmtPathLocalPortPlaceholder = "@@LOCALPORT@@"
+
+// mgmtPathLocalPortAssignment is the exact probe line carrying the
+// placeholder (two-space indent, newline-anchored), as emitted in
+// mgmtPathPSBody. substituteSessionPort replaces only this form.
+const mgmtPathLocalPortAssignment = "\n  $localPort = " + mgmtPathLocalPortPlaceholder + "\n"
 
 // buildMgmtPathScript renders the probe with the sshd port. The Go-side
 // source port is intentionally not rendered here: it is the execution-time

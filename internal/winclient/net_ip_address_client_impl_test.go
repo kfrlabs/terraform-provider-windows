@@ -955,6 +955,24 @@ func TestSubstituteSessionPort(t *testing.T) {
 	if got := sessionSourcePort(nil); got != 0 {
 		t.Errorf("nil address must yield port 0, got %d", got)
 	}
+	// #564: a bare @@LOCALPORT@@ token in user data (registry value,
+	// environment variable, description, file content...) must
+	// round-trip byte-for-byte — substitution is scoped to the probe's
+	// exact assignment line, never a global token replace.
+	for _, userScript := range []string{
+		"Set-ItemProperty -Path 'HKLM:\\X' -Name v -Value '@@LOCALPORT@@'",
+		"$v = 'prefix @@LOCALPORT@@ suffix'",
+		"$v = '$localPort = @@LOCALPORT@@'", // assignment text mid-line, quoted
+		"Write-Output \"@@LOCALPORT@@ @@LOCALPORT@@\"",
+	} {
+		if got := substituteSessionPort(userScript, 49890); got != userScript {
+			t.Errorf("user-data script must pass through unchanged (#564):\n got %q\nwant %q", got, userScript)
+		}
+	}
+	// The probe assignment still renders, exactly once replaced.
+	if n := strings.Count(rendered, "$localPort = 49890"); n != 1 {
+		t.Errorf("probe assignment must render exactly once, got %d in %q", n, rendered)
+	}
 }
 
 func TestNetIPAddressDelete_HappyPath(t *testing.T) {
