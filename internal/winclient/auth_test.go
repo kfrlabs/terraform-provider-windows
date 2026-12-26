@@ -1,21 +1,28 @@
 package winclient
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
@@ -1076,4 +1083,490 @@ func TestExplainKnownHostsErrorDistinguishesKeyType(t *testing.T) {
 			t.Errorf("different-type key must carry ssh-keyscan guidance, got: %v", err)
 		}
 	})
+}
+
+// -----------------------------------------------------------------------------
+// agentConnGuard deadlines (#573)
+// -----------------------------------------------------------------------------
+
+// testAgentGuard builds a guard around an already-connected pipe end
+// (the production constructor dials SSH_AUTH_SOCK via agentAuthMethod).
+func testAgentGuard(conn net.Conn, timeout time.Duration) *agentConnGuard {
+	g := &agentConnGuard{timeout: timeout, client: agent.NewClient(conn)}
+	g.connPtr.Store(&conn)
+	return g
+}
+
+// deadlineRecordingConn records SetDeadline calls while delegating to the
+// underlying pipe connection.
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineRecordingConn) recorded() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.deadlines...)
+}
+
+// A wedged agent (accepts the connection, never answers) must fail the
+// Signers round-trip at the operation deadline instead of hanging the
+// handshake forever (#573).
+func TestAgentGuardWedgedAgentSignersDeadline(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer serverEnd.Close()
+	defer clientEnd.Close()
+	go func() { _, _ = io.Copy(io.Discard, serverEnd) }() // drain requests, never reply
+
+	guard := testAgentGuard(clientEnd, 150*time.Millisecond)
+	done := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("wedged agent Signers must error at the deadline")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Signers against a wedged agent hung past the operation deadline (#573)")
+	}
+}
+
+// The happy path sets a deadline for the round-trip and clears it
+// afterwards, so an idle agent socket carries no stale expiry.
+func TestAgentGuardSignersSetsAndClearsDeadline(t *testing.T) {
+	clientPipe, serverPipe := net.Pipe()
+	defer serverPipe.Close()
+	conn := &deadlineRecordingConn{Conn: clientPipe}
+	defer conn.Close()
+
+	go func() {
+		// Answer one SSH_AGENTC_REQUEST_IDENTITIES with an empty list.
+		hdr := make([]byte, 4)
+		if _, err := io.ReadFull(serverPipe, hdr); err != nil {
+			return
+		}
+		n := binary.BigEndian.Uint32(hdr)
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(serverPipe, payload); err != nil {
+			return
+		}
+		resp := make([]byte, 4+5)
+		binary.BigEndian.PutUint32(resp, 5)
+		resp[4] = 12 // SSH_AGENT_IDENTITIES_ANSWER
+		_, _ = serverPipe.Write(resp)
+	}()
+
+	guard := testAgentGuard(conn, 5*time.Second)
+	signers, err := guard.signers()
+	if err != nil {
+		t.Fatalf("signers: %v", err)
+	}
+	if len(signers) != 0 {
+		t.Errorf("empty agent must yield zero signers, got %d", len(signers))
+	}
+	deadlines := conn.recorded()
+	if len(deadlines) != 2 {
+		t.Fatalf("expected set+clear deadline calls, got %d: %v", len(deadlines), deadlines)
+	}
+	if deadlines[0].IsZero() || time.Until(deadlines[0]) < 4*time.Second {
+		t.Errorf("operation deadline = %v, want ~now+5s", deadlines[0])
+	}
+	if !deadlines[1].IsZero() {
+		t.Errorf("deadline must be cleared after the round-trip, got %v", deadlines[1])
+	}
+}
+
+type fakeAgentSigner struct {
+	pub ssh.PublicKey
+	sig *ssh.Signature
+}
+
+func (f *fakeAgentSigner) PublicKey() ssh.PublicKey { return f.pub }
+
+func (f *fakeAgentSigner) Sign(_ io.Reader, _ []byte) (*ssh.Signature, error) {
+	return f.sig, nil
+}
+
+// Wrapped signers bound their Sign round-trip through the guard and
+// pass PublicKey through untouched (#573).
+func TestAgentSignerWrapperSignBounded(t *testing.T) {
+	_, _, pub := newTestKey(t)
+	want := &ssh.Signature{Format: pub.Type(), Blob: []byte("sig")}
+	clientPipe, _ := net.Pipe()
+	conn := &deadlineRecordingConn{Conn: clientPipe}
+	defer conn.Close()
+	guard := testAgentGuard(conn, 5*time.Second)
+	w := &agentSignerWrapper{signer: &fakeAgentSigner{pub: pub, sig: want}, guard: guard}
+
+	if got := w.PublicKey(); !bytes.Equal(got.Marshal(), pub.Marshal()) {
+		t.Error("PublicKey must pass through to the wrapped signer")
+	}
+	got, err := w.Sign(strings.NewReader(""), []byte("challenge"))
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	if got != want {
+		t.Errorf("Sign = %+v, want the wrapped signer's signature", got)
+	}
+	deadlines := conn.recorded()
+	if len(deadlines) != 2 || deadlines[0].IsZero() || !deadlines[1].IsZero() {
+		t.Errorf("Sign must set then clear the connection deadline, got %v", deadlines)
+	}
+}
+
+// noteDialContext bounds operations by the earlier of the dial context
+// deadline and now+timeout (#573 acceptance: context cancellation
+// bounds agent interaction).
+func TestAgentGuardDialContextBound(t *testing.T) {
+	guard := &agentConnGuard{timeout: 30 * time.Second}
+
+	undoBg := guard.noteDialContext(context.Background())
+	if got := time.Until(guard.opDeadline()); got < 25*time.Second {
+		t.Errorf("opDeadline with background ctx = %v away, want ~30s (cfg timeout)", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	undoShort := guard.noteDialContext(ctx)
+	if got := time.Until(guard.opDeadline()); got > 2*time.Second {
+		t.Errorf("opDeadline with 150ms ctx bound = %v away, want <= ~150ms", got)
+	}
+	undoShort()
+	undoBg()
+}
+
+// #573 review (High): the wrapper must preserve ssh.AlgorithmSigner —
+// stripping it made RSA agent keys advertise only legacy ssh-rsa
+// (SHA-1), which modern servers reject.
+type fakeAlgoSigner struct {
+	pub     ssh.PublicKey
+	gotAlgo string
+}
+
+func (f *fakeAlgoSigner) PublicKey() ssh.PublicKey { return f.pub }
+
+func (f *fakeAlgoSigner) Sign(_ io.Reader, _ []byte) (*ssh.Signature, error) {
+	return &ssh.Signature{Format: f.pub.Type(), Blob: []byte("plain")}, nil
+}
+
+func (f *fakeAlgoSigner) SignWithAlgorithm(_ io.Reader, _ []byte, algorithm string) (*ssh.Signature, error) {
+	f.gotAlgo = algorithm
+	format := algorithm
+	if format == "" {
+		format = f.pub.Type()
+	}
+	return &ssh.Signature{Format: format, Blob: []byte("algo")}, nil
+}
+
+func TestAgentSignerWrapperForwardsAlgorithm(t *testing.T) {
+	_, _, pub := newTestKey(t)
+	clientPipe, _ := net.Pipe()
+	defer clientPipe.Close()
+	guard := testAgentGuard(clientPipe, 5*time.Second)
+	underlying := &fakeAlgoSigner{pub: pub}
+	w := &agentSignerWrapper{signer: underlying, guard: guard}
+
+	var _ ssh.AlgorithmSigner = w
+
+	sig, err := w.SignWithAlgorithm(strings.NewReader(""), []byte("challenge"), "rsa-sha2-256")
+	if err != nil {
+		t.Fatalf("SignWithAlgorithm: %v", err)
+	}
+	if underlying.gotAlgo != "rsa-sha2-256" {
+		t.Errorf("algorithm not forwarded: got %q, want rsa-sha2-256", underlying.gotAlgo)
+	}
+	if sig.Format != "rsa-sha2-256" {
+		t.Errorf("signature format = %q, want rsa-sha2-256", sig.Format)
+	}
+
+	// Plain signers (no AlgorithmSigner) fall back to Sign.
+	plain := &agentSignerWrapper{signer: &fakeAgentSigner{pub: pub, sig: &ssh.Signature{Format: pub.Type(), Blob: []byte("x")}}, guard: guard}
+	sig2, err := plain.SignWithAlgorithm(strings.NewReader(""), []byte("c"), "rsa-sha2-512")
+	if err != nil {
+		t.Fatalf("SignWithAlgorithm fallback: %v", err)
+	}
+	if string(sig2.Blob) != "x" {
+		t.Errorf("fallback must delegate to plain Sign, got %+v", sig2)
+	}
+}
+
+// #573 review (High): a timeout on the pipelined agent client is
+// terminal for that connection — the guard must re-dial lazily and
+// recover against a healthy agent instead of failing forever.
+func TestAgentGuardRecoversAfterTimeout(t *testing.T) {
+	var healthy atomic.Bool
+	dialFn := func() (net.Conn, error) {
+		clientEnd, serverEnd := net.Pipe()
+		if !healthy.Load() {
+			// Wedged: drain requests, never reply.
+			go func() { _, _ = io.Copy(io.Discard, serverEnd) }()
+			t.Cleanup(func() { _ = serverEnd.Close() })
+			return clientEnd, nil
+		}
+		// Healthy: answer identities with an empty list.
+		go func() {
+			defer serverEnd.Close()
+			hdr := make([]byte, 4)
+			if _, err := io.ReadFull(serverEnd, hdr); err != nil {
+				return
+			}
+			n := binary.BigEndian.Uint32(hdr)
+			if _, err := io.ReadFull(serverEnd, make([]byte, n)); err != nil {
+				return
+			}
+			resp := make([]byte, 9)
+			binary.BigEndian.PutUint32(resp, 5)
+			resp[4] = 12
+			_, _ = serverEnd.Write(resp)
+		}()
+		return clientEnd, nil
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 150 * time.Millisecond, dialFn: dialFn}
+	defer guard.Close()
+
+	if _, err := guard.signers(); err == nil {
+		t.Fatal("first signers against wedged agent must time out")
+	}
+	healthy.Store(true)
+	signers, err := guard.signers()
+	if err != nil {
+		t.Fatalf("guard must recover by re-dialing after a timeout: %v", err)
+	}
+	if len(signers) != 0 {
+		t.Errorf("healthy empty agent must yield zero signers, got %d", len(signers))
+	}
+}
+
+// #573 review (Medium): dial-bound hints are earliest-wins across
+// concurrent dials and cleared by the owning dial's undo.
+func TestAgentGuardDialBoundEarliestWinsAndUndo(t *testing.T) {
+	guard := &agentConnGuard{timeout: 30 * time.Second}
+
+	undoLong := guard.noteDialContext(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	undoShort := guard.noteDialContext(ctx)
+
+	if got := time.Until(guard.opDeadline()); got > 2*time.Second {
+		t.Errorf("earliest-wins: opDeadline = %v away, want <= ~150ms (short ctx must win over background)", got)
+	}
+	undoShort()
+	if got := time.Until(guard.opDeadline()); got < 25*time.Second {
+		t.Errorf("after undoing the short bound, opDeadline = %v away, want ~30s cfg timeout", got)
+	}
+	undoLong() // must be a safe no-op after the short undo cleared the hint
+}
+
+// #573 review (Medium): interrupt() ends an in-flight round-trip
+// promptly (the context.AfterFunc wiring in Client.dial).
+func TestAgentGuardInterruptUnblocksWedgedOp(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer serverEnd.Close()
+	defer clientEnd.Close()
+	go func() { _, _ = io.Copy(io.Discard, serverEnd) }()
+
+	guard := testAgentGuard(clientEnd, 30*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	guard.interrupt()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("interrupted signers must error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("interrupt() did not unblock the wedged round-trip")
+	}
+}
+
+// #573 review (Medium): a stale interrupt poison (cancelled dial that
+// never reached agent auth) must be superseded by the next dial's
+// bound, not wedge every later operation.
+func TestAgentGuardPoisonSupersededByFreshDial(t *testing.T) {
+	guard := &agentConnGuard{timeout: 30 * time.Second}
+	guard.interrupt() // no op in flight; poison only
+	if got := guard.dialBound.Load(); got != 1 {
+		t.Fatalf("interrupt must poison the hint to 1, got %d", got)
+	}
+	undo := guard.noteDialContext(context.Background())
+	defer undo()
+	if got := time.Until(guard.opDeadline()); got < 25*time.Second {
+		t.Errorf("fresh dial bound must supersede stale poison: opDeadline %v away, want ~30s", got)
+	}
+}
+
+// #573 review (Medium): an operation started AFTER an interrupt (its
+// dial was cancelled before auth) aborts immediately via the poison
+// re-check instead of running to a fresh timeout.
+func TestAgentGuardPoisonedOpAbortsImmediately(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer serverEnd.Close()
+	defer clientEnd.Close()
+	go func() { _, _ = io.Copy(io.Discard, serverEnd) }()
+	guard := testAgentGuard(clientEnd, 30*time.Second)
+
+	guard.interrupt()
+	start := time.Now()
+	if _, err := guard.signers(); err == nil {
+		t.Fatal("poisoned signers must error immediately")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("poisoned op took %v, want immediate abort", elapsed)
+	}
+}
+
+// #573 review (Medium): an op queued on mu while its dial is cancelled
+// fails fast via the interrupt generation instead of running to a
+// fresh timeout after the in-flight op it interrupted completes.
+func TestAgentGuardQueuedOpFailsFastOnInterrupt(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer serverEnd.Close()
+	defer clientEnd.Close()
+	go func() { _, _ = io.Copy(io.Discard, serverEnd) }() // wedged: never replies
+	guard := testAgentGuard(clientEnd, 30*time.Second)
+
+	first := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		first <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // first op in flight, holding mu
+
+	second := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		second <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // second op queued on mu
+	guard.interrupt()
+
+	for name, ch := range map[string]chan error{"first": first, "second": second} {
+		select {
+		case err := <-ch:
+			if err == nil {
+				t.Errorf("%s op must error after interrupt", name)
+			}
+		case <-time.After(3 * time.Second):
+			t.Errorf("%s op did not return promptly after interrupt", name)
+		}
+	}
+}
+
+// fakeAgentServer serves one identities answer (one key) then answers
+// sign requests with a fixed signature blob.
+func serveFakeAgent(t *testing.T, conn net.Conn, pub ssh.PublicKey) {
+	t.Helper()
+	go func() {
+		defer conn.Close()
+		for {
+			hdr := make([]byte, 4)
+			if _, err := io.ReadFull(conn, hdr); err != nil {
+				return
+			}
+			n := binary.BigEndian.Uint32(hdr)
+			payload := make([]byte, n)
+			if _, err := io.ReadFull(conn, payload); err != nil || n == 0 {
+				return
+			}
+			var resp []byte
+			switch payload[0] {
+			case 11: // SSH_AGENTC_REQUEST_IDENTITIES
+				blob := pub.Marshal()
+				resp = make([]byte, 4+1+4+4+len(blob)+4)
+				binary.BigEndian.PutUint32(resp, uint32(len(resp)-4))
+				resp[4] = 12
+				binary.BigEndian.PutUint32(resp[5:], 1)
+				binary.BigEndian.PutUint32(resp[9:], uint32(len(blob)))
+				copy(resp[13:], blob)
+				// trailing comment: empty string (length already zero)
+			case 13: // SSH_AGENTC_SIGN_REQUEST
+				sigBlob := []byte("sig")
+				inner := make([]byte, 4+len(sigBlob))
+				binary.BigEndian.PutUint32(inner, uint32(len(sigBlob)))
+				copy(inner[4:], sigBlob)
+				resp = make([]byte, 4+1+4+len(inner))
+				binary.BigEndian.PutUint32(resp, uint32(len(resp)-4))
+				resp[4] = 14
+				binary.BigEndian.PutUint32(resp[5:], uint32(len(inner)))
+				copy(resp[9:], inner)
+			default:
+				return
+			}
+			if _, err := conn.Write(resp); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// #573 review (Low): a stale wrapper (previous connection generation)
+// failing must not tear down the healthy re-dialed connection.
+func TestAgentGuardStaleWrapperDoesNotKillLiveConn(t *testing.T) {
+	_, _, pub := newTestKey(t)
+
+	gen := atomic.Int32{}
+	var mu sync.Mutex
+	var ends []net.Conn
+	dialFn := func() (net.Conn, error) {
+		clientEnd, serverEnd := net.Pipe()
+		serveFakeAgent(t, serverEnd, pub)
+		mu.Lock()
+		ends = append(ends, clientEnd)
+		mu.Unlock()
+		gen.Add(1)
+		return clientEnd, nil
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 5 * time.Second, dialFn: dialFn}
+	defer guard.Close()
+
+	stale, err := guard.signers()
+	if err != nil || len(stale) != 1 {
+		t.Fatalf("first signers: %v (n=%d)", err, len(stale))
+	}
+	liveConn := guard.curConn()
+
+	// Force a kill+redial cycle via a fresh signers call after breaking
+	// the live connection externally: close the client end. The first
+	// call fails on the dead pipelined client (and kills/redials
+	// lazily); the NEXT call succeeds on the re-dialed connection.
+	_ = liveConn.Close()
+	if _, err := guard.signers(); err == nil {
+		t.Fatal("first signers on the externally-closed conn must fail")
+	}
+	if _, err := guard.signers(); err != nil {
+		t.Fatalf("redialed signers: %v", err)
+	}
+	newConn := guard.curConn()
+	if newConn == nil || newConn == liveConn {
+		t.Fatal("guard should have re-dialed onto a fresh connection")
+	}
+
+	// The stale wrapper's Sign fails against its dead pipelined client;
+	// that failure must not kill the new healthy connection.
+	if _, err := stale[0].Sign(strings.NewReader(""), []byte("x")); err == nil {
+		t.Fatal("stale wrapper Sign must fail")
+	}
+	if guard.curConn() != newConn {
+		t.Error("stale wrapper failure killed the healthy re-dialed connection")
+	}
+	if guard.broken {
+		t.Error("guard must remain usable after a stale-wrapper failure")
+	}
+	_ = ends
 }
