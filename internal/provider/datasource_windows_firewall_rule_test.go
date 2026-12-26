@@ -60,7 +60,7 @@ func (f *fakeFirewallClientDS) Read(ctx context.Context, name, policyStore strin
 func (f *fakeFirewallClientDS) Update(_ context.Context, _ string, _ string, _ winclient.FirewallRuleInput) (*winclient.FirewallRuleState, error) {
 	panic("Update not used in data source")
 }
-func (f *fakeFirewallClientDS) Delete(_ context.Context, _ string, _ string) error {
+func (f *fakeFirewallClientDS) Delete(_ context.Context, _ string, _ string, _ bool) error {
 	panic("Delete not used in data source")
 }
 

@@ -6,6 +6,26 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#544): a management-path lockout guard now
+  refuses, fail-closed (`management_path_at_risk` /
+  `management_path_unknown`, nothing applied), creating or updating an
+  enabled inbound `Block` rule covering the SSH port the provider session
+  arrived on, and disabling or deleting the inbound `Allow` rule covering
+  it. This is breaking by design for configurations that would have cut
+  the provider's own SSH session: such applies now error instead of
+  severing the transport mid-apply. The new
+  `unsafe_skip_management_check` attribute (default `false`, matching
+  `windows_net_route` / `windows_net_ip_address`) bypasses the guard
+  entirely. The guard is profile-blind — it does not determine which
+  firewall profile the SSH session uses, so it can refuse a rule scoped
+  to a profile that would not have blocked the session — and it likewise
+  ignores local/remote address, program, service and interface-type
+  scoping (a scoping-narrowing update to a covering `Allow` may pass
+  unrefused, while a scoped `Block` may be refused despite not covering
+  the session). A covering
+  `Allow` is refused on removal without enumerating other rules, so a
+  redundant second `Allow` for the SSH port cannot be proven to exist and
+  the removal is refused anyway; set the opt-out for deliberate removals.
 - `windows_local_group_member` / `windows_local_groups` (#561): a total
   member-read failure now errors (`enumeration_failed`, state preserved)
   instead of collapsing to an empty member list that removed the resource

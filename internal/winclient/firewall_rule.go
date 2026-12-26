@@ -39,6 +39,12 @@ func NewFirewallRuleClient(c *Client) *FirewallRuleClient {
 	return &FirewallRuleClient{c: c}
 }
 
+// firewallRuleManagementPath is the package-level indirection for the shared
+// management-path probe. Tests may override it; production code must not.
+var firewallRuleManagementPath = func(ctx context.Context, c *Client) (*ManagementPath, error) {
+	return c.ManagementPath(ctx)
+}
+
 // ---------------------------------------------------------------------------
 // PowerShell header
 // ---------------------------------------------------------------------------
@@ -239,7 +245,9 @@ func mapFirewallKind(k string) FirewallRuleErrorKind {
 		FirewallRuleErrorAlreadyExists,
 		FirewallRuleErrorPermission,
 		FirewallRuleErrorReadOnlyStore,
-		FirewallRuleErrorInvalidInput:
+		FirewallRuleErrorInvalidInput,
+		FirewallRuleErrorMgmtAtRisk,
+		FirewallRuleErrorMgmtUnknown:
 		return FirewallRuleErrorKind(k)
 	default:
 		return FirewallRuleErrorUnknown
@@ -384,6 +392,366 @@ func (c *FirewallRuleClient) runFirewallEnvelope(ctx context.Context, op, name, 
 	}
 	kind := mapFirewallKind(eerr.RemoteKind)
 	return resp, NewFirewallRuleError(kind, eerr.Message, nil, eerr.Context)
+}
+
+// ---------------------------------------------------------------------------
+// Management-path guard
+// ---------------------------------------------------------------------------
+//
+// A firewall rule can sever the very SSH session Terraform uses: an enabled
+// inbound Block rule covering the sshd port kills inbound SSH, and under a
+// Block-default profile the matching inbound Allow rule may be the only
+// thing letting SSH through. The guard below mirrors the shared
+// management-path pattern (mgmtpath.go, net_route.go) adapted to that
+// shape:
+//
+//   - Classification is shape-first and pure Go: the port-independent
+//     Block/Allow SHAPE (direction, action, enabled, protocol) decides
+//     whether the ManagementPath probe runs at all, and port coverage is
+//     evaluated only against the probed server port — never against the
+//     configured provider port, which can differ from the port the
+//     session actually arrived on (classifying against the configured
+//     port first would fail open in that mismatch direction). Shapes
+//     that cannot affect SSH over TCP never probe.
+//   - The predicate is profile-blind by design: the session's firewall
+//     profile is never determined (no SSHProfile lookup), so a rule scoped
+//     to a profile the session does not use can still be refused. That
+//     deliberate over-refusal is traded against failing open on a guessed
+//     profile; unsafe_skip_management_check is the documented escape.
+//   - Update and Delete classify the PRIOR rule (read back by name, one
+//     extra round trip that is not a probe; Update pays it for every
+//     non-Block operation, since prior coverage can only be judged
+//     against the probed port): any covering inbound Allow whose
+//     coverage the operation would remove is refused without enumerating
+//     other rules — without enumeration there is no way to prove a
+//     redundant Allow exists, so the guard assumes this rule may be
+//     load-bearing.
+//   - Fail closed: an undeterminable management path (or an unreadable
+//     prior rule) refuses risky operations with management_path_unknown.
+
+// firewallInputEnabled reports whether a FirewallRuleInput describes an
+// enabled rule. A nil Enabled counts as enabled: New-NetFirewallRule
+// defaults to True and an omitted -Enabled on Set-NetFirewallRule leaves
+// the prior value in place.
+func firewallInputEnabled(input FirewallRuleInput) bool {
+	return input.Enabled == nil || *input.Enabled
+}
+
+// firewallProtocolCoversTCP reports whether a protocol value includes TCP
+// traffic. Empty covers: the parameter is omitted host-side, which means
+// Any on Create and "unchanged" on Update. "Any" covers every protocol
+// and numeric 6 folds to TCP via CanonicalFirewallProtocol. Anything else
+// (UDP, ICMP, other numerics) cannot carry SSH.
+func firewallProtocolCoversTCP(protocol string) bool {
+	switch CanonicalFirewallProtocol(protocol) {
+	case "", "Any", "TCP":
+		return true
+	}
+	return false
+}
+
+// firewallPortCovers reports whether a local-port filter covers port. An
+// empty filter covers every port: the parameter is omitted host-side and
+// New-NetFirewallRule then defaults LocalPort to Any. On Update an omitted
+// LocalPort instead RETAINS the prior ports, so treating empty as covering
+// can false-refuse a Block update whose retained ports do not cover the
+// probed port — an accepted residual in the safe direction (refusal, not
+// lockout). Tokens are canonicalised first (see
+// CanonicalFirewallPortList) and may themselves be comma-joined: "Any"
+// covers, numeric singles match exactly and inclusive ranges a-b match
+// inclusively. Invariant: a token whose coverage semantics cannot be
+// disproven counts as covering — keywords such as RPC or LocalSubnet,
+// "*", service names, unparseable singles or ranges, out-of-range numerics
+// (single port 0 or >65535, range bounds outside 1-65535) and reversed
+// ranges (lo > hi) all fail closed as covering.
+func firewallPortCovers(localPort []string, port int) bool {
+	seen := false
+	for _, tok := range CanonicalFirewallPortList(localPort) {
+		for _, sub := range strings.Split(tok, ",") {
+			sub = strings.TrimSpace(sub)
+			if sub == "" {
+				continue
+			}
+			seen = true
+			if strings.EqualFold(sub, "Any") {
+				return true
+			}
+			if lo, hi, hasDash := strings.Cut(sub, "-"); hasDash {
+				loN, loErr := strconv.Atoi(strings.TrimSpace(lo))
+				hiN, hiErr := strconv.Atoi(strings.TrimSpace(hi))
+				if loErr != nil || hiErr != nil || loN < 1 || hiN > 65535 || loN > hiN {
+					return true // unparseable or out-of-bounds range: cannot disprove coverage
+				}
+				if port >= loN && port <= hiN {
+					return true
+				}
+				continue
+			}
+			n, err := strconv.Atoi(sub)
+			if err != nil || n < 1 || n > 65535 {
+				return true // keyword, unparseable or out-of-range token: cannot disprove coverage
+			}
+			if n == port {
+				return true
+			}
+		}
+	}
+	// No usable token at all is the empty-filter case above: covering.
+	return !seen
+}
+
+// The guard predicates split into port-independent SHAPES (direction,
+// action, enabled, protocol — decidable before any probe) and AT helpers
+// that additionally require the local-port filter to cover a specific
+// port (only ever evaluated against the probed server port). Classifying
+// against the configured provider port first would fail open whenever the
+// configured port differs from the port the session actually arrived on.
+
+// firewallBlockShape reports whether input describes an enabled inbound
+// Block rule over TCP (or any protocol), regardless of its ports.
+func firewallBlockShape(input FirewallRuleInput) bool {
+	return strings.EqualFold(strings.TrimSpace(input.Direction), "Inbound") &&
+		strings.EqualFold(strings.TrimSpace(input.Action), "Block") &&
+		firewallInputEnabled(input) &&
+		firewallProtocolCoversTCP(input.Protocol)
+}
+
+// firewallAllowingShape reports whether input describes an enabled
+// inbound Allow rule over TCP (or any protocol), regardless of its ports.
+func firewallAllowingShape(input FirewallRuleInput) bool {
+	return strings.EqualFold(strings.TrimSpace(input.Direction), "Inbound") &&
+		strings.EqualFold(strings.TrimSpace(input.Action), "Allow") &&
+		firewallInputEnabled(input) &&
+		firewallProtocolCoversTCP(input.Protocol)
+}
+
+// firewallPriorAllowingShape reports whether the observed prior rule has
+// the enabling Allow shape, regardless of its ports. A nil prior (rule
+// absent) never has the shape.
+func firewallPriorAllowingShape(prior *FirewallRuleState) bool {
+	if prior == nil || !prior.Enabled {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(prior.Direction), "Inbound") &&
+		strings.EqualFold(strings.TrimSpace(prior.Action), "Allow") &&
+		firewallProtocolCoversTCP(prior.Protocol)
+}
+
+// firewallBlocksAt reports whether input blocks port: Block shape plus a
+// local-port filter covering port.
+func firewallBlocksAt(input FirewallRuleInput, port int) bool {
+	return firewallBlockShape(input) && firewallPortCovers(input.LocalPort, port)
+}
+
+// firewallAllowsAt reports whether input keeps an inbound Allow on port:
+// Allow shape plus a local-port filter covering port.
+func firewallAllowsAt(input FirewallRuleInput, port int) bool {
+	return firewallAllowingShape(input) && firewallPortCovers(input.LocalPort, port)
+}
+
+// firewallPriorAllowsAt reports whether the observed prior rule allows
+// SSH traffic on port: Allow shape plus a local-port filter covering it.
+func firewallPriorAllowsAt(prior *FirewallRuleState, port int) bool {
+	return firewallPriorAllowingShape(prior) && firewallPortCovers(prior.LocalPort, port)
+}
+
+// newFirewallRuleMgmtUnknownError builds the fail-closed
+// management_path_unknown refusal shared by the probe and prior-read
+// failure paths.
+func (c *FirewallRuleClient) newFirewallRuleMgmtUnknownError(op, name, cause string) *FirewallRuleError {
+	return NewFirewallRuleError(FirewallRuleErrorMgmtUnknown,
+		formatFirewallRuleUnknownMessage(op, name, c.c.cfg.Host, cause),
+		nil, map[string]string{
+			"host": c.c.cfg.Host, "operation": op, "rule": name,
+		})
+}
+
+// resolveFirewallRuleManagementPath resolves the management path once per
+// operation, fail-closed. Callers gate unsafe_skip_management_check
+// before probing (a skipped guard never reaches this helper) and must
+// reuse the returned path for every guard decision in the same operation
+// instead of probing again. A probe that returns (nil, nil) is treated
+// exactly like a probe failure: on success the returned path is never
+// nil, so callers need no nil check.
+func (c *FirewallRuleClient) resolveFirewallRuleManagementPath(ctx context.Context, op, name string) (*ManagementPath, error) {
+	mp, err := firewallRuleManagementPath(ctx, c.c)
+	if err != nil {
+		return nil, c.newFirewallRuleMgmtUnknownError(op, name, managementPathCause(err))
+	}
+	if mp == nil {
+		return nil, c.newFirewallRuleMgmtUnknownError(op, name, "management path probe returned no result")
+	}
+	return mp, nil
+}
+
+// formatFirewallRuleUnknownMessage renders the fail-closed unknown-path
+// message, shared by every mutating operation.
+func formatFirewallRuleUnknownMessage(op, name, host, cause string) string {
+	return fmt.Sprintf("cannot determine the management path for this SSH session, refusing %s of firewall rule %q fail-closed. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail. Cause: %s",
+		op, name, host, cause)
+}
+
+// newFirewallRuleBlockAtRiskError builds the refusal for an operation
+// whose resulting shape blocks the SSH port.
+func newFirewallRuleBlockAtRiskError(op, name, host string, mp *ManagementPath) *FirewallRuleError {
+	return NewFirewallRuleError(FirewallRuleErrorMgmtAtRisk,
+		fmt.Sprintf("refusing %s of firewall rule %q: it is an enabled inbound Block rule covering TCP port %d, the SSH port this session arrived on (server %s:%d via %s). Applying it would block the management path and cut the provider connection. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+			op, name, mp.ServerPort, mp.ServerIP, mp.ServerPort, mp.Source, host),
+		nil, map[string]string{
+			"host": host, "operation": op, "rule": name,
+			"management_server_ip":   mp.ServerIP.String(),
+			"management_server_port": strconv.Itoa(mp.ServerPort),
+			"management_source":      mp.Source,
+		})
+}
+
+// newFirewallRuleAllowRemovalAtRiskError builds the refusal for an
+// operation that would remove the inbound Allow coverage of the SSH port.
+func newFirewallRuleAllowRemovalAtRiskError(op, name, host string, mp *ManagementPath) *FirewallRuleError {
+	return NewFirewallRuleError(FirewallRuleErrorMgmtAtRisk,
+		fmt.Sprintf("refusing %s of firewall rule %q: it is an enabled inbound Allow rule covering TCP port %d, the SSH port this session arrived on (server %s:%d via %s). Removing that Allow coverage would cut the provider connection wherever the default profile action is Block. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+			op, name, mp.ServerPort, mp.ServerIP, mp.ServerPort, mp.Source, host),
+		nil, map[string]string{
+			"host": host, "operation": op, "rule": name,
+			"management_server_ip":   mp.ServerIP.String(),
+			"management_server_port": strconv.Itoa(mp.ServerPort),
+			"management_source":      mp.Source,
+		})
+}
+
+// ensureFirewallRuleManagementSafeForCreate refuses, fail-closed, a Create
+// whose shape would block the SSH port. Classification is shape-first and
+// port-independent: only a Block-shaped rule (enabled inbound Block over
+// TCP/Any) probes at all, and refusal then requires the local-port filter
+// to cover the PROBED server port — the configured provider port is never
+// consulted, so a configured/actual port mismatch cannot fail open.
+// Nothing is applied when it returns an error.
+func (c *FirewallRuleClient) ensureFirewallRuleManagementSafeForCreate(ctx context.Context, input FirewallRuleInput) error {
+	if input.UnsafeSkipManagementCheck {
+		return nil
+	}
+	if !firewallBlockShape(input) {
+		return nil
+	}
+	mp, err := c.resolveFirewallRuleManagementPath(ctx, "create", input.Name)
+	if err != nil {
+		return err
+	}
+	if !firewallBlocksAt(input, mp.ServerPort) {
+		return nil
+	}
+	return newFirewallRuleBlockAtRiskError("create", input.Name, c.c.cfg.Host, mp)
+}
+
+// ensureFirewallRuleManagementSafeForUpdate refuses, fail-closed, an
+// Update that would block the SSH port or strip its inbound Allow
+// coverage. Classification is shape-first (see the guard section header)
+// and the management path is probed at most once per operation: the
+// probed path is reused by every check below.
+//
+//  1. Block shape: an enabled inbound Block over TCP/Any probes once and
+//     is refused iff its ports cover the probed server port. When they
+//     do not, the update does NOT skip the prior check: it falls through
+//     to step 2 reusing the probed path, so flipping a load-bearing
+//     Allow rule to Block on other ports (which removes the Allow
+//     coverage without blocking the probed port) is still refused.
+//  2. Prior check (every update not refused by step 1): the prior rule
+//     is read back (one extra round trip, not a probe — acceptable
+//     because prior coverage can only be judged against the probed port,
+//     so no port-independent short-circuit is sound). An absent prior
+//     proceeds (the host Set errors as it did before the guard); a prior
+//     without the Allow shape proceeds; an Allow-shaped prior is
+//     refused iff it covers the probed port while the new shape does
+//     not (disabled, flipped to Block, port/protocol/direction moved
+//     away, ...; for a Block-shaped input allowsAt is false by shape).
+//     The probe runs here only when step 1 did not already probe. A
+//     prior that cannot be read fails closed as management_path_unknown.
+//
+// unsafe_skip_management_check bypasses the guard entirely (no prior
+// read, no probe). Nothing is applied when it returns an error.
+func (c *FirewallRuleClient) ensureFirewallRuleManagementSafeForUpdate(ctx context.Context, name, policyStore string, input FirewallRuleInput) error {
+	if input.UnsafeSkipManagementCheck {
+		return nil
+	}
+
+	var mp *ManagementPath
+	probed := false
+	if firewallBlockShape(input) {
+		resolved, err := c.resolveFirewallRuleManagementPath(ctx, "update", name)
+		if err != nil {
+			return err
+		}
+		mp = resolved
+		probed = true
+		if firewallBlocksAt(input, mp.ServerPort) {
+			return newFirewallRuleBlockAtRiskError("update", name, c.c.cfg.Host, mp)
+		}
+		// Not blocking the probed port: fall through to the prior check
+		// reusing mp — flipping a covering Allow to Block on other ports
+		// removes its coverage and must still be refused there.
+	}
+
+	prior, err := c.Read(ctx, name, policyStore)
+	if err != nil {
+		if IsFirewallRuleError(err, FirewallRuleErrorNotFound) {
+			return nil
+		}
+		return c.newFirewallRuleMgmtUnknownError("update", name, err.Error())
+	}
+	if !firewallPriorAllowingShape(prior) {
+		return nil // absent or not an enabled inbound Allow: nothing to lose
+	}
+
+	if !probed {
+		resolved, err := c.resolveFirewallRuleManagementPath(ctx, "update", name)
+		if err != nil {
+			return err
+		}
+		mp = resolved
+	}
+	if !firewallPriorAllowsAt(prior, mp.ServerPort) || firewallAllowsAt(input, mp.ServerPort) {
+		return nil
+	}
+	return newFirewallRuleAllowRemovalAtRiskError("update", name, c.c.cfg.Host, mp)
+}
+
+// ensureFirewallRuleManagementSafeForDelete refuses, fail-closed, a Delete
+// of the inbound Allow rule covering the SSH port. The prior rule is read
+// back first: an absent rule proceeds (Delete stays idempotent), a prior
+// without the Allow shape proceeds without probing, and an Allow-shaped
+// prior probes once and is refused iff its ports cover the probed server
+// port. A prior that cannot be read fails closed as
+// management_path_unknown. unsafe_skip_management_check bypasses the
+// guard entirely (no prior read, no probe). Nothing is applied when it
+// returns an error.
+func (c *FirewallRuleClient) ensureFirewallRuleManagementSafeForDelete(ctx context.Context, name, policyStore string, unsafeSkip bool) error {
+	if unsafeSkip {
+		return nil
+	}
+
+	prior, err := c.Read(ctx, name, policyStore)
+	if err != nil {
+		if IsFirewallRuleError(err, FirewallRuleErrorNotFound) {
+			return nil
+		}
+		return NewFirewallRuleError(FirewallRuleErrorMgmtUnknown,
+			formatFirewallRuleUnknownMessage("delete", name, c.c.cfg.Host, err.Error()),
+			nil, map[string]string{
+				"host": c.c.cfg.Host, "operation": "delete", "rule": name,
+			})
+	}
+	if !firewallPriorAllowingShape(prior) {
+		return nil // absent or not an enabled inbound Allow: nothing to lose
+	}
+
+	mp, err := c.resolveFirewallRuleManagementPath(ctx, "delete", name)
+	if err != nil {
+		return err
+	}
+	if !firewallPriorAllowsAt(prior, mp.ServerPort) {
+		return nil
+	}
+	return newFirewallRuleAllowRemovalAtRiskError("delete", name, c.c.cfg.Host, mp)
 }
 
 // ---------------------------------------------------------------------------
@@ -634,12 +1002,18 @@ func parseFirewallRuleState(resp *psResponse, policyStore string) (*FirewallRule
 // ---------------------------------------------------------------------------
 
 // Create adds a new Windows Defender Firewall rule via New-NetFirewallRule,
-// then calls Read to populate all computed filter attributes.
+// then calls Read to populate all computed filter attributes. The
+// management-path guard runs before the script is built or dispatched, so
+// a lockout shape is refused without touching the host (beyond at most one
+// probe).
 func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput) (*FirewallRuleState, error) {
 	if err := ValidateFirewallRuleName(input.Name); err != nil {
 		return nil, err
 	}
 	if err := checkWritableStore(input.PolicyStore); err != nil {
+		return nil, err
+	}
+	if err := c.ensureFirewallRuleManagementSafeForCreate(ctx, input); err != nil {
 		return nil, err
 	}
 
@@ -687,7 +1061,9 @@ func (c *FirewallRuleClient) Read(ctx context.Context, name, policyStore string)
 // ---------------------------------------------------------------------------
 
 // Update applies in-place changes to an existing firewall rule via a single
-// Set-NetFirewallRule call.
+// Set-NetFirewallRule call. The management-path guard runs before the
+// script is built or dispatched (it may read the prior rule and probe at
+// most once, see ensureFirewallRuleManagementSafeForUpdate).
 func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error) {
 	if err := ValidateFirewallRuleName(name); err != nil {
 		return nil, err
@@ -696,6 +1072,9 @@ func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore strin
 		return nil, err
 	}
 	if err := checkWritableStore(policyStore); err != nil {
+		return nil, err
+	}
+	if err := c.ensureFirewallRuleManagementSafeForUpdate(ctx, name, policyStore, input); err != nil {
 		return nil, err
 	}
 
@@ -717,13 +1096,18 @@ func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore strin
 // Delete
 // ---------------------------------------------------------------------------
 
-// Delete removes the firewall rule via Remove-NetFirewallRule.
+// Delete removes the firewall rule via Remove-NetFirewallRule after the
+// management-path guard passes (see
+// ensureFirewallRuleManagementSafeForDelete).
 // ItemNotFoundException is treated as success (idempotency).
-func (c *FirewallRuleClient) Delete(ctx context.Context, name, policyStore string) error {
+func (c *FirewallRuleClient) Delete(ctx context.Context, name, policyStore string, unsafeSkip bool) error {
 	if err := ValidateFirewallRuleName(name); err != nil {
 		return err
 	}
 	if err := checkWritableStore(policyStore); err != nil {
+		return err
+	}
+	if err := c.ensureFirewallRuleManagementSafeForDelete(ctx, name, policyStore, unsafeSkip); err != nil {
 		return err
 	}
 

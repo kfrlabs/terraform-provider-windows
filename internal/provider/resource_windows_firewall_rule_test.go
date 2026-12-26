@@ -65,7 +65,7 @@ func TestFirewallRuleResource_Schema_AllAttributes(t *testing.T) {
 		"profile", "edge_traversal_policy", "group", "policy_store",
 		"protocol", "local_port", "remote_port",
 		"local_address", "remote_address",
-		"program", "service", "interface_type",
+		"program", "service", "interface_type", "unsafe_skip_management_check",
 		"timeouts",
 	}
 	for _, k := range wantAttrs {
@@ -73,8 +73,8 @@ func TestFirewallRuleResource_Schema_AllAttributes(t *testing.T) {
 			t.Errorf("schema missing attribute %q", k)
 		}
 	}
-	if len(s.Attributes) != 20 {
-		t.Errorf("expected 20 attributes (id + 18 user-facing + timeouts), got %d", len(s.Attributes))
+	if len(s.Attributes) != 21 {
+		t.Errorf("expected 21 attributes (id + 19 user-facing + timeouts), got %d", len(s.Attributes))
 	}
 }
 
@@ -957,26 +957,27 @@ func fwObj(overrides map[string]tftypes.Value) tftypes.Value {
 		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil)
 	}
 	base := map[string]tftypes.Value{
-		"id":                    tftypes.NewValue(tftypes.String, nil),
-		"name":                  tftypes.NewValue(tftypes.String, nil),
-		"display_name":          tftypes.NewValue(tftypes.String, nil),
-		"description":           tftypes.NewValue(tftypes.String, nil),
-		"enabled":               tftypes.NewValue(tftypes.Bool, nil),
-		"direction":             tftypes.NewValue(tftypes.String, nil),
-		"action":                tftypes.NewValue(tftypes.String, nil),
-		"profile":               strList(),
-		"edge_traversal_policy": tftypes.NewValue(tftypes.String, nil),
-		"group":                 tftypes.NewValue(tftypes.String, nil),
-		"policy_store":          tftypes.NewValue(tftypes.String, nil),
-		"protocol":              tftypes.NewValue(tftypes.String, nil),
-		"local_port":            strList(),
-		"remote_port":           strList(),
-		"local_address":         strList(),
-		"remote_address":        strList(),
-		"program":               tftypes.NewValue(tftypes.String, nil),
-		"service":               tftypes.NewValue(tftypes.String, nil),
-		"interface_type":        tftypes.NewValue(tftypes.String, nil),
-		"timeouts":              fwNullTimeoutsValue(),
+		"id":                           tftypes.NewValue(tftypes.String, nil),
+		"name":                         tftypes.NewValue(tftypes.String, nil),
+		"display_name":                 tftypes.NewValue(tftypes.String, nil),
+		"description":                  tftypes.NewValue(tftypes.String, nil),
+		"enabled":                      tftypes.NewValue(tftypes.Bool, nil),
+		"direction":                    tftypes.NewValue(tftypes.String, nil),
+		"action":                       tftypes.NewValue(tftypes.String, nil),
+		"profile":                      strList(),
+		"edge_traversal_policy":        tftypes.NewValue(tftypes.String, nil),
+		"group":                        tftypes.NewValue(tftypes.String, nil),
+		"policy_store":                 tftypes.NewValue(tftypes.String, nil),
+		"protocol":                     tftypes.NewValue(tftypes.String, nil),
+		"local_port":                   strList(),
+		"remote_port":                  strList(),
+		"local_address":                strList(),
+		"remote_address":               strList(),
+		"program":                      tftypes.NewValue(tftypes.String, nil),
+		"service":                      tftypes.NewValue(tftypes.String, nil),
+		"interface_type":               tftypes.NewValue(tftypes.String, nil),
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, nil),
+		"timeouts":                     fwNullTimeoutsValue(),
 	}
 	for k, v := range overrides {
 		base[k] = v
@@ -988,26 +989,27 @@ func fwObj(overrides map[string]tftypes.Value) tftypes.Value {
 func fwObjectType() tftypes.Object {
 	strList := func() tftypes.Type { return tftypes.List{ElementType: tftypes.String} }
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                    tftypes.String,
-		"name":                  tftypes.String,
-		"display_name":          tftypes.String,
-		"description":           tftypes.String,
-		"enabled":               tftypes.Bool,
-		"direction":             tftypes.String,
-		"action":                tftypes.String,
-		"profile":               strList(),
-		"edge_traversal_policy": tftypes.String,
-		"group":                 tftypes.String,
-		"policy_store":          tftypes.String,
-		"protocol":              tftypes.String,
-		"local_port":            strList(),
-		"remote_port":           strList(),
-		"local_address":         strList(),
-		"remote_address":        strList(),
-		"program":               tftypes.String,
-		"service":               tftypes.String,
-		"interface_type":        tftypes.String,
-		"timeouts":              fwTimeoutsObjectType(),
+		"id":                           tftypes.String,
+		"name":                         tftypes.String,
+		"display_name":                 tftypes.String,
+		"description":                  tftypes.String,
+		"enabled":                      tftypes.Bool,
+		"direction":                    tftypes.String,
+		"action":                       tftypes.String,
+		"profile":                      strList(),
+		"edge_traversal_policy":        tftypes.String,
+		"group":                        tftypes.String,
+		"policy_store":                 tftypes.String,
+		"protocol":                     tftypes.String,
+		"local_port":                   strList(),
+		"remote_port":                  strList(),
+		"local_address":                strList(),
+		"remote_address":               strList(),
+		"program":                      tftypes.String,
+		"service":                      tftypes.String,
+		"interface_type":               tftypes.String,
+		"unsafe_skip_management_check": tftypes.Bool,
+		"timeouts":                     fwTimeoutsObjectType(),
 	}}
 }
 
@@ -1021,9 +1023,14 @@ type fakeFwClient struct {
 	updateOut *winclient.FirewallRuleState
 	updateErr error
 	deleteErr error
+
+	createIn     winclient.FirewallRuleInput
+	updateIn     winclient.FirewallRuleInput
+	deleteUnsafe bool
 }
 
-func (f *fakeFwClient) Create(_ context.Context, _ winclient.FirewallRuleInput) (*winclient.FirewallRuleState, error) {
+func (f *fakeFwClient) Create(_ context.Context, in winclient.FirewallRuleInput) (*winclient.FirewallRuleState, error) {
+	f.createIn = in
 	return f.createOut, f.createErr
 }
 
@@ -1032,11 +1039,15 @@ func (f *fakeFwClient) Read(_ context.Context, _, _ string) (*winclient.Firewall
 	return f.readOut, f.readErr
 }
 
-func (f *fakeFwClient) Update(_ context.Context, _, _ string, _ winclient.FirewallRuleInput) (*winclient.FirewallRuleState, error) {
+func (f *fakeFwClient) Update(_ context.Context, _, _ string, in winclient.FirewallRuleInput) (*winclient.FirewallRuleState, error) {
+	f.updateIn = in
 	return f.updateOut, f.updateErr
 }
 
-func (f *fakeFwClient) Delete(_ context.Context, _, _ string) error { return f.deleteErr }
+func (f *fakeFwClient) Delete(_ context.Context, _, _ string, unsafe bool) error {
+	f.deleteUnsafe = unsafe
+	return f.deleteErr
+}
 
 // hangFwClient simulates the stalled/severed transport from issue #122:
 // Create blocks until the passed context is done, then returns the context
@@ -1730,5 +1741,154 @@ func TestFirewallRuleModifyPlan_DegenerateRangeDedupFoldsToPrior(t *testing.T) {
 
 	if gotLocal := fwListStrings(t, got.LocalPort); !reflect.DeepEqual(gotLocal, []string{"80", "55014"}) {
 		t.Errorf("degenerate/dedup local_port must fold to prior order: got %v", gotLocal)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Management-path guard (#544)
+// ---------------------------------------------------------------------------
+
+func fwDiagText(diags diag.Diagnostics) string {
+	var sb strings.Builder
+	for _, d := range diags {
+		sb.WriteString(d.Summary())
+		sb.WriteString("\n")
+		sb.WriteString(d.Detail())
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func TestFirewallRuleSchema_UnsafeSkipDefaults(t *testing.T) {
+	a, ok := windowsFirewallRuleSchemaDefinition(context.Background()).Attributes["unsafe_skip_management_check"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("unsafe_skip_management_check must be a schema.BoolAttribute")
+	}
+	if !a.Optional || !a.Computed || a.Default == nil {
+		t.Error("unsafe_skip_management_check must be Optional+Computed with a default")
+	}
+}
+
+func TestFirewallRuleCreate_GuardRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  winclient.FirewallRuleErrorKind
+		check string
+	}{
+		{"at risk", winclient.FirewallRuleErrorMgmtAtRisk, "management_path_at_risk"},
+		{"unknown", winclient.FirewallRuleErrorMgmtUnknown, "management_path_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeFwClient{createErr: winclient.NewFirewallRuleError(tc.kind,
+				"refusing create of firewall rule \"LOCKOUT\". Set unsafe_skip_management_check = true to proceed anyway.", nil, nil)}
+			r := &windowsFirewallRuleResource{fw: fake}
+			schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+			plan := tfsdk.Plan{Schema: schemaDef, Raw: fwObj(map[string]tftypes.Value{
+				"name":         tftypes.NewValue(tftypes.String, "LOCKOUT"),
+				"display_name": tftypes.NewValue(tftypes.String, "Lockout"),
+				"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+				"action":       tftypes.NewValue(tftypes.String, "Block"),
+			})}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaDef, Raw: fwObj(nil)}}
+
+			r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("expected a guard diagnostic")
+			}
+			joined := fwDiagText(resp.Diagnostics)
+			if !strings.Contains(joined, tc.check) || !strings.Contains(joined, "unsafe_skip_management_check") {
+				t.Errorf("refusal diagnostic must name %q and the escape hatch, got:\n%s", tc.check, joined)
+			}
+			if fake.createIn.UnsafeSkipManagementCheck {
+				t.Error("plan unsafe_skip_management_check=false must reach the client as false")
+			}
+		})
+	}
+}
+
+func TestFirewallRuleCreate_UnsafeSkipThreaded(t *testing.T) {
+	fake := &fakeFwClient{createOut: &winclient.FirewallRuleState{
+		Name: "fw-acc", DisplayName: "FW Acc", Enabled: true,
+		Direction: "Inbound", Action: "Block", PolicyStore: "PersistentStore",
+	}}
+	r := &windowsFirewallRuleResource{fw: fake}
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	plan := tfsdk.Plan{Schema: schemaDef, Raw: fwObj(map[string]tftypes.Value{
+		"name":                         tftypes.NewValue(tftypes.String, "fw-acc"),
+		"display_name":                 tftypes.NewValue(tftypes.String, "FW Acc"),
+		"direction":                    tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":                       tftypes.NewValue(tftypes.String, "Block"),
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaDef, Raw: fwObj(nil)}}
+
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create: %v", resp.Diagnostics)
+	}
+	if !fake.createIn.UnsafeSkipManagementCheck {
+		t.Error("plan unsafe_skip_management_check must flow to the client Create input")
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.UnsafeSkipManagementCheck.ValueBool() {
+		t.Error("unsafe_skip_management_check must be preserved in state")
+	}
+}
+
+func TestFirewallRuleUpdate_UnsafeSkipThreaded(t *testing.T) {
+	fake := &fakeFwClient{updateOut: &winclient.FirewallRuleState{
+		Name: "fw-acc", DisplayName: "FW Acc", Enabled: true,
+		Direction: "Inbound", Action: "Allow", PolicyStore: "PersistentStore",
+	}}
+	r := &windowsFirewallRuleResource{fw: fake}
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	raw := fwObj(map[string]tftypes.Value{
+		"name":                         tftypes.NewValue(tftypes.String, "fw-acc"),
+		"display_name":                 tftypes.NewValue(tftypes.String, "FW Acc"),
+		"direction":                    tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":                       tftypes.NewValue(tftypes.String, "Allow"),
+		"policy_store":                 tftypes.NewValue(tftypes.String, "PersistentStore"),
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	})
+	prior := tfsdk.State{Schema: schemaDef, Raw: raw}
+	plan := tfsdk.Plan{Schema: schemaDef, Raw: raw}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: raw}}
+
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update: %v", resp.Diagnostics)
+	}
+	if !fake.updateIn.UnsafeSkipManagementCheck {
+		t.Error("plan unsafe_skip_management_check must flow to the client Update input")
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.UnsafeSkipManagementCheck.ValueBool() {
+		t.Error("unsafe_skip_management_check must be preserved in state")
+	}
+}
+
+func TestFirewallRuleDelete_UnsafeSkipThreaded(t *testing.T) {
+	fake := &fakeFwClient{}
+	r := &windowsFirewallRuleResource{fw: fake}
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	state := tfsdk.State{Schema: schemaDef, Raw: fwObj(map[string]tftypes.Value{
+		"name":                         tftypes.NewValue(tftypes.String, "fw-acc"),
+		"policy_store":                 tftypes.NewValue(tftypes.String, "PersistentStore"),
+		"unsafe_skip_management_check": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.DeleteResponse{}
+
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete: %v", resp.Diagnostics)
+	}
+	if !fake.deleteUnsafe {
+		t.Error("state unsafe_skip_management_check must flow to the client Delete call")
 	}
 }
