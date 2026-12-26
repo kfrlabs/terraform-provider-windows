@@ -6,6 +6,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_certificate` (#554): a PFX bundle with several
+  private-key-carrying certificates now imports only the tracked
+  leaf. Previously every keyed certificate was added to the store
+  but only the first was recorded in state, leaving the rest as
+  untracked orphans (never removed at destroy, exportable when
+  `exportable = true`), and a partial failure mid-loop orphaned the
+  ones already added. Additional keyed certificates are now reported
+  at apply as a warning naming their thumbprints; this resource does
+  not store them, and their persisted private keys are removed
+  best-effort after the leaf import (a key shared with a stored
+  certificate is kept). A failed create leaves no certificate
+  behind. Note for
+  upgraders: bundles relying on the extra keyed certificates having
+  been silently installed must split the bundle or use separate
+  resources.
 - `windows_legacy_package` (#553): `uninstall_args`,
   `uninstall_command` and the discovery-only `display_name_pattern`
   are now updatable in place instead of ForceNew. Correcting a wrong
