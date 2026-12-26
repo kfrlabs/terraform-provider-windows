@@ -114,7 +114,10 @@ func TestSchema_ResourceLevelCall(t *testing.T) {
 // no static Default can express) and dependencies are observed from
 // sc.exe, so both carry UseStateForUnknown. service_account defaults to
 // LocalSystem on Create (winclient.ServiceInput), expressed as a static
-// Default.
+// Default. status (issue #551) is Optional+Computed with
+// UseStateForUnknown so the observed writeback never perpetually diffs
+// for observe-only (unconfigured) users while still diffing against a
+// configured desired state.
 func TestSchema_OptionalComputedPlanModifiers(t *testing.T) {
 	s := windowsServiceSchemaDefinition(context.Background())
 	displayAttr, ok := s.Attributes["display_name"].(schema.StringAttribute)
@@ -154,6 +157,19 @@ func TestSchema_OptionalComputedPlanModifiers(t *testing.T) {
 	}
 	if len(depsAttr.Validators) != 1 {
 		t.Errorf("dependencies must carry exactly the fail-closed whitespace validator, got %v", depsAttr.Validators)
+	}
+	statusAttr, ok := s.Attributes["status"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("status: expected schema.StringAttribute, got %T", s.Attributes["status"])
+	}
+	if !statusAttr.Optional || !statusAttr.Computed {
+		t.Error("status must be Optional+Computed (issue #551: observed writeback)")
+	}
+	if len(statusAttr.PlanModifiers) != 1 || !reflect.DeepEqual(statusAttr.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
+		t.Errorf("status must carry exactly UseStateForUnknown (issue #551), got %v", statusAttr.PlanModifiers)
+	}
+	if len(statusAttr.Validators) != 1 {
+		t.Errorf("status must keep exactly the OneOf validator, got %v", statusAttr.Validators)
 	}
 }
 
@@ -336,8 +352,14 @@ func TestModelFromState_NullDescriptionPreserved(t *testing.T) {
 	if !got.Description.IsNull() {
 		t.Errorf("Description should stay null when prior is null and observed is empty")
 	}
-	if got.Status.ValueString() != "Running" {
-		t.Errorf("Status must be preserved from prior (desired state), got %q", got.Status.ValueString())
+	// Issue #551: status is written back from the observed state, not
+	// echoed from prior — the prior desired Running must not mask the
+	// observed Stopped, or out-of-band drift is invisible to plan.
+	if got.Status.ValueString() != "Stopped" {
+		t.Errorf("Status must be the observed state (issue #551), got %q", got.Status.ValueString())
+	}
+	if got.CurrentStatus.ValueString() != "Stopped" {
+		t.Errorf("CurrentStatus must be the observed state, got %q", got.CurrentStatus.ValueString())
 	}
 	if got.ServicePassword.ValueString() != "keep-me" {
 		t.Errorf("ServicePassword must be preserved from prior state (SS6), got %q",
@@ -2092,5 +2114,276 @@ func TestSchema_DescriptionOptionalComputed(t *testing.T) {
 	}
 	if len(descAttr.PlanModifiers) != 1 || !reflect.DeepEqual(descAttr.PlanModifiers[0], stringplanmodifier.UseStateForUnknown()) {
 		t.Errorf("description must carry exactly UseStateForUnknown, got %v", descAttr.PlanModifiers)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Status drift writeback (issue #551): Read must surface the observed
+// runtime state in `status` so a plan diffs against the configured desired
+// state and re-enforces it. Previously modelFromState echoed the prior
+// desired value, making out-of-band stops/starts invisible.
+// -----------------------------------------------------------------------------
+
+// TestModelFromState_StatusObservedWriteback (issue #551): status always
+// carries the observed CurrentStatus, whatever the prior desired value
+// was — including a null prior (observe-only / first Read after import).
+func TestModelFromState_StatusObservedWriteback(t *testing.T) {
+	cases := []struct {
+		name     string
+		prior    types.String
+		observed string
+		want     string
+	}{
+		{"prior Running, observed Stopped (stopped out-of-band)", types.StringValue("Running"), "Stopped", "Stopped"},
+		{"prior Stopped, observed Running (started out-of-band)", types.StringValue("Stopped"), "Running", "Running"},
+		{"prior null, observed Paused", types.StringNull(), "Paused", "Paused"},
+		{"prior null, observed Running", types.StringNull(), "Running", "Running"},
+		{"prior Running, observed Running (steady, no drift)", types.StringValue("Running"), "Running", "Running"},
+		{"prior Stopped, observed Stopped (steady, no drift)", types.StringValue("Stopped"), "Stopped", "Stopped"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := stateOK()
+			s.CurrentStatus = c.observed
+			prior := windowsServiceModel{Status: c.prior}
+			got := modelFromState(s, prior)
+			if got.Status.ValueString() != c.want {
+				t.Errorf("Status = %q, want observed %q", got.Status.ValueString(), c.want)
+			}
+			if got.CurrentStatus.ValueString() != c.want {
+				t.Errorf("CurrentStatus = %q, want observed %q", got.CurrentStatus.ValueString(), c.want)
+			}
+		})
+	}
+}
+
+// TestModelFromState_EmptyObservedStatusKeepsPrior (issue #551 review):
+// an empty observed CurrentStatus must not be written into `status`
+// (outside the OneOf set); the prior status is kept instead, mirroring
+// the null-preserving Description pattern.
+func TestModelFromState_EmptyObservedStatusKeepsPrior(t *testing.T) {
+	s := stateOK()
+	s.CurrentStatus = ""
+	prior := windowsServiceModel{Status: types.StringValue("Running")}
+	got := modelFromState(s, prior)
+	if got.Status.ValueString() != "Running" {
+		t.Errorf("Status = %q, want prior %q kept when observed is empty", got.Status.ValueString(), "Running")
+	}
+	if got.CurrentStatus.ValueString() != "" {
+		t.Errorf("CurrentStatus = %q, want empty (projection unchanged)", got.CurrentStatus.ValueString())
+	}
+}
+
+// svcReadDrift builds a prior state with the given status ("" = status
+// omitted/null, the first-Read-after-import shape) and drives one Read
+// against a fake client returning the given observed status, returning
+// the refreshed state model (issue #551 chain helper).
+func svcReadDrift(t *testing.T, priorStatus, observedStatus string) windowsServiceModel {
+	t.Helper()
+	obs := stateOK()
+	obs.CurrentStatus = observedStatus
+	fake := &fakeSvcClient{readOut: obs}
+	r := &windowsServiceResource{svc: fake}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	overrides := map[string]tftypes.Value{
+		"id":           tftypes.NewValue(tftypes.String, "svc"),
+		"name":         tftypes.NewValue(tftypes.String, "svc"),
+		"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+		"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+	}
+	if priorStatus != "" {
+		overrides["status"] = tftypes.NewValue(tftypes.String, priorStatus)
+	}
+	priorState := tfsdk.State{
+		Schema: schemaDef,
+		Raw:    svcObj(overrides),
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: priorState.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: priorState}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", resp.Diagnostics)
+	}
+	var m windowsServiceModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	return m
+}
+
+// TestRead_Handler_StatusDrift (issue #551): a refreshed state whose
+// observed runtime state diverged from the prior desired status must
+// carry the observed value in BOTH `status` and `current_status`, in
+// either direction — that is what makes the next plan non-empty.
+func TestRead_Handler_StatusDrift(t *testing.T) {
+	cases := []struct {
+		name     string
+		prior    string
+		observed string
+	}{
+		{"Running configured, stopped out-of-band", "Running", "Stopped"},
+		{"Stopped configured, started out-of-band", "Stopped", "Running"},
+		{"status omitted (null prior, first Read after import)", "", "Running"},
+		{"status omitted (null prior), observed Paused", "", "Paused"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := svcReadDrift(t, c.prior, c.observed)
+			if m.Status.ValueString() != c.observed {
+				t.Errorf("refreshed status = %q, want observed %q (drift must surface)", m.Status.ValueString(), c.observed)
+			}
+			if m.CurrentStatus.ValueString() != c.observed {
+				t.Errorf("refreshed current_status = %q, want observed %q", m.CurrentStatus.ValueString(), c.observed)
+			}
+		})
+	}
+}
+
+// TestUpdate_AfterStatusDrift_ForwardsDesiredStatus (issue #551): after a
+// drifted Read (state now carries the observed value), the following
+// Update with the still-configured desired status must forward that
+// desired status to winclient and land back in the desired state —
+// i.e. apply restarts a service stopped out-of-band (and stops one
+// started out-of-band). The fake records the forwarded input.
+func TestUpdate_AfterStatusDrift_ForwardsDesiredStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		config     string // still-configured desired status
+		observed   string // out-of-band runtime state after drift
+		reconciled string // fake Update outcome (winclient re-read)
+	}{
+		{"stopped out-of-band, config Running restarts it", "Running", "Stopped", "Running"},
+		{"started out-of-band, config Stopped stops it", "Stopped", "Running", "Stopped"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// Step 1: drifted Read rewrites state status to observed.
+			drifted := svcReadDrift(t, c.config, c.observed)
+			if drifted.Status.ValueString() != c.observed {
+				t.Fatalf("precondition: drifted state status = %q, want %q", drifted.Status.ValueString(), c.observed)
+			}
+
+			// Step 2: Update with plan = config, prior = drifted state.
+			fake := &fakeSvcClient{}
+			out := stateOK()
+			out.CurrentStatus = c.reconciled
+			fake.updateOut = out
+			r := &windowsServiceResource{svc: fake}
+			schemaDef := windowsServiceSchemaDefinition(context.Background())
+			plan := tfsdk.Plan{
+				Schema: schemaDef,
+				Raw: svcObj(map[string]tftypes.Value{
+					"name":         tftypes.NewValue(tftypes.String, "svc"),
+					"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+					"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+					"status":       tftypes.NewValue(tftypes.String, c.config),
+				}),
+			}
+			priorState := tfsdk.State{
+				Schema: schemaDef,
+				Raw: svcObj(map[string]tftypes.Value{
+					"id":           tftypes.NewValue(tftypes.String, "svc"),
+					"name":         tftypes.NewValue(tftypes.String, "svc"),
+					"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+					"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+					"status":       tftypes.NewValue(tftypes.String, drifted.Status.ValueString()),
+				}),
+			}
+			// Explicit Config mirroring the real handler signature: the
+			// configured status is what Update forwards (issue #551).
+			cfg := tfsdk.Config{
+				Schema: schemaDef,
+				Raw: svcObj(map[string]tftypes.Value{
+					"name":         tftypes.NewValue(tftypes.String, "svc"),
+					"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+					"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+					"status":       tftypes.NewValue(tftypes.String, c.config),
+				}),
+			}
+			resp := &resource.UpdateResponse{
+				State: tfsdk.State{Schema: schemaDef, Raw: priorState.Raw.Copy()},
+			}
+			r.Update(context.Background(),
+				resource.UpdateRequest{Plan: plan, State: priorState, Config: cfg}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Update: %v", resp.Diagnostics)
+			}
+			if fake.updateIn.DesiredStatus != c.config {
+				t.Errorf("Update must forward configured DesiredStatus %q after drift, got %q",
+					c.config, fake.updateIn.DesiredStatus)
+			}
+			var m windowsServiceModel
+			if d := resp.State.Get(context.Background(), &m); d.HasError() {
+				t.Fatalf("State.Get: %v", d)
+			}
+			if m.Status.ValueString() != c.reconciled {
+				t.Errorf("post-apply status = %q, want %q", m.Status.ValueString(), c.reconciled)
+			}
+		})
+	}
+}
+
+// TestUpdate_ObserveOnly_DoesNotForwardStatus (issue #551 review): when
+// `status` is not configured, the plan carries the observed state copied
+// by UseStateForUnknown — that copy must NOT be forwarded as a desired
+// status. Update forwards DesiredStatus "" (exact pre-#551 semantics:
+// winclient skips the reconcile), avoiding a needless round-trip and a
+// spurious Paused failure. The observed writeback still lands in state.
+func TestUpdate_ObserveOnly_DoesNotForwardStatus(t *testing.T) {
+	fake := &fakeSvcClient{}
+	out := stateOK()
+	out.CurrentStatus = "Paused"
+	fake.updateOut = out
+	r := &windowsServiceResource{svc: fake}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+
+	// Plan status = Paused is what UseStateForUnknown copies from the
+	// observed prior; Config status is null (observe-only).
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+			"status":       tftypes.NewValue(tftypes.String, "Paused"),
+		}),
+	}
+	cfg := tfsdk.Config{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+			// status omitted -> null in config (observe-only).
+		}),
+	}
+	priorState := tfsdk.State{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, "svc"),
+			"name":         tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":  tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"display_name": tftypes.NewValue(tftypes.String, "Svc"),
+			"status":       tftypes.NewValue(tftypes.String, "Paused"),
+		}),
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: priorState.Raw.Copy()},
+	}
+	r.Update(context.Background(),
+		resource.UpdateRequest{Plan: plan, State: priorState, Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update: %v", resp.Diagnostics)
+	}
+	if fake.updateIn.DesiredStatus != "" {
+		t.Errorf("observe-only Update must forward DesiredStatus=\"\", got %q", fake.updateIn.DesiredStatus)
+	}
+	var m windowsServiceModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.Status.ValueString() != "Paused" {
+		t.Errorf("post-apply status = %q, want observed %q written back", m.Status.ValueString(), "Paused")
 	}
 }
