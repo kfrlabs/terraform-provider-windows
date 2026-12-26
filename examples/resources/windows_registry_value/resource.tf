@@ -46,9 +46,9 @@ resource "windows_registry_value" "reg_expand_sz" {
   value_string = "%ProgramFiles%\\MyApp"
 
   # expand_environment_variables = false  (default)
-  # Set to true to read the expanded path; note this may cause perpetual
-  # plan diffs if the expansion changes between reads (e.g. drive letter
-  # change after OS reinstall).
+  # Set to true to also populate the computed value_string_expanded
+  # (the host-expanded form, e.g. C:\Program Files\MyApp); value_string
+  # always stays raw, so this causes no perpetual plan diff.
 }
 
 # ---------------------------------------------------------------------------

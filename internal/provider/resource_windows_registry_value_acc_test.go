@@ -14,6 +14,7 @@ package provider
 
 import (
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -147,27 +148,54 @@ resource "windows_registry_value" "bin" {
 	})
 }
 
-// TestAccWindowsRegistryValue_ExpandSZ — REG_EXPAND_SZ with expansion on read.
+// TestAccWindowsRegistryValue_ExpandSZ — REG_EXPAND_SZ. With
+// expand_environment_variables=true (#560), value_string stays raw (so the
+// follow-up plan is empty) and the expanded form lands in the computed
+// value_string_expanded.
 func TestAccWindowsRegistryValue_ExpandSZ(t *testing.T) {
 	testAccRegistryValuePreCheck(t)
 
-	resource.Test(t, resource.TestCase{
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{
-			{
-				Config: `
+	cfg := func(expand bool) string {
+		expandLine := ""
+		if expand {
+			expandLine = "\n  expand_environment_variables = true"
+		}
+		return `
 resource "windows_registry_value" "expand" {
   hive         = "HKLM"
   path         = "` + regTestPath + `"
   name         = "TestExpand"
   type         = "REG_EXPAND_SZ"
-  value_string = "%SystemRoot%\\notepad.exe"
+  value_string = "%SystemRoot%\\notepad.exe"` + expandLine + `
 }
-`,
+`
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(false),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_registry_value.expand", "type", "REG_EXPAND_SZ"),
 					resource.TestCheckResourceAttr("windows_registry_value.expand", "value_string", "%SystemRoot%\\notepad.exe"),
 				),
+			},
+			{
+				// #560: turning expansion on must keep value_string raw and
+				// expose the expanded form only in value_string_expanded.
+				Config: cfg(true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_registry_value.expand", "value_string", "%SystemRoot%\\notepad.exe"),
+					resource.TestCheckResourceAttrSet("windows_registry_value.expand", "value_string_expanded"),
+					resource.TestMatchResourceAttr("windows_registry_value.expand", "value_string_expanded",
+						regexp.MustCompile(`^[^%]+\\notepad\.exe$`)),
+				),
+			},
+			{
+				// #560 convergence: raw state equals raw config, so the
+				// second plan is empty (PlanOnly fails on a non-empty plan).
+				Config:   cfg(true),
+				PlanOnly: true,
 			},
 		},
 	})

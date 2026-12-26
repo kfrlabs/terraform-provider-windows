@@ -114,6 +114,23 @@ All notable changes to this project will be documented in this file.
   shape matching is evaluated at the live effective port (port 22 on
   destroy when no config is present), so a legacy rule left over from
   a previous port is not shape-matched. No schema change.
+- `windows_registry_value` (#560): `expand_environment_variables = true`
+  now converges. `value_string` always holds the raw (unexpanded) value,
+  and the expanded form is exposed in the new computed
+  `value_string_expanded` attribute (null when the flag is off).
+  Previously Read returned the expanded value into `value_string`, so a
+  `%VAR%`-style config produced a perpetual diff. Switching
+  `value_string` back to the raw `%VAR%` form converges on refresh with
+  no registry write; keeping the expanded form in config instead earns
+  one in-place update that rewrites the registry value to that literal
+  (losing the `%VAR%` token). Values created directly with an expanded
+  config are unaffected (the registry already holds that literal, so
+  raw state equals config). The data source now accepts `name = ""`
+  to read the Default (unnamed) value (only the NUL-byte restriction of
+  the resource applies), and its `value_string`, `value_strings` and
+  `value_binary` attributes are now Sensitive (display change only);
+  its `expand_environment_variables` semantics are unchanged (the
+  expanded form is selected into `value_string` when the flag is on).
 
 ## [0.7.0] - 2026-12-24
 

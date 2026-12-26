@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -27,15 +31,23 @@ type fakeRegistryValueClientDS struct {
 	readOut *winclient.RegistryValueState
 	readErr error
 
-	deadline time.Time
-	ok       bool
+	deadline   time.Time
+	ok         bool
+	lastHive   string
+	lastPath   string
+	lastName   string
+	lastExpand bool
 }
 
 func (f *fakeRegistryValueClientDS) Set(_ context.Context, _ winclient.RegistryValueInput) (*winclient.RegistryValueState, error) {
 	panic("Set not used in data source")
 }
-func (f *fakeRegistryValueClientDS) Read(ctx context.Context, _, _, _ string, _ bool) (*winclient.RegistryValueState, error) {
+func (f *fakeRegistryValueClientDS) Read(ctx context.Context, hive, path, name string, expand bool) (*winclient.RegistryValueState, error) {
 	f.deadline, f.ok = ctx.Deadline()
+	f.lastHive = hive
+	f.lastPath = path
+	f.lastName = name
+	f.lastExpand = expand
 	return f.readOut, f.readErr
 }
 func (f *fakeRegistryValueClientDS) Delete(_ context.Context, _, _, _ string) error {
@@ -73,6 +85,29 @@ func regValueDSConfig(path, name string) tfsdk.Config {
 			"path":                         tftypes.NewValue(tftypes.String, path),
 			"name":                         tftypes.NewValue(tftypes.String, name),
 			"expand_environment_variables": tftypes.NewValue(tftypes.Bool, nil),
+			"type":                         tftypes.NewValue(tftypes.String, nil),
+			"value_string":                 tftypes.NewValue(tftypes.String, nil),
+			"value_strings":                tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+			"value_binary":                 tftypes.NewValue(tftypes.String, nil),
+			"timeouts":                     dsNullTimeoutsValue(),
+		}),
+	}
+}
+
+// regValueDSConfigExpand is regValueDSConfig with an explicit
+// expand_environment_variables value (for the #560 expanded-selection tests).
+func regValueDSConfigExpand(path, name string, expand bool) tfsdk.Config {
+	d := &windowsRegistryValueDataSource{}
+	sr := datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, &sr)
+	return tfsdk.Config{
+		Schema: sr.Schema,
+		Raw: tftypes.NewValue(regValueDSObjType(), map[string]tftypes.Value{
+			"id":                           tftypes.NewValue(tftypes.String, nil),
+			"hive":                         tftypes.NewValue(tftypes.String, "HKLM"),
+			"path":                         tftypes.NewValue(tftypes.String, path),
+			"name":                         tftypes.NewValue(tftypes.String, name),
+			"expand_environment_variables": tftypes.NewValue(tftypes.Bool, expand),
 			"type":                         tftypes.NewValue(tftypes.String, nil),
 			"value_string":                 tftypes.NewValue(tftypes.String, nil),
 			"value_strings":                tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
@@ -159,6 +194,65 @@ func TestRegistryValueDSSchema_ExpandEnvVarsOptional(t *testing.T) {
 	oc, ok := attr.(optionalChecker)
 	if !ok || !oc.IsOptional() {
 		t.Error("expand_environment_variables must be Optional")
+	}
+}
+
+// #560: the three value attributes are Sensitive, mirroring the resource —
+// registry values may carry secrets and must be masked in displays.
+func TestRegistryValueDSSchema_ValueAttrsSensitive(t *testing.T) {
+	d := &windowsRegistryValueDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+	for _, name := range []string{"value_string", "value_binary"} {
+		strAttr, ok := resp.Schema.Attributes[name].(dsschema.StringAttribute)
+		if !ok {
+			t.Fatalf("attribute %q must be a StringAttribute, got %T", name, resp.Schema.Attributes[name])
+		}
+		if !strAttr.Sensitive {
+			t.Errorf("attribute %q must be Sensitive (#560)", name)
+		}
+	}
+	listAttr, ok := resp.Schema.Attributes["value_strings"].(dsschema.ListAttribute)
+	if !ok {
+		t.Fatalf("value_strings must be a ListAttribute, got %T", resp.Schema.Attributes["value_strings"])
+	}
+	if !listAttr.Sensitive {
+		t.Error("value_strings must be Sensitive (#560)")
+	}
+}
+
+// #560: name="" (the Default value) is accepted — the old LengthAtLeast(1)
+// validator wrongly rejected it. The mirrored resource NUL regex still
+// rejects names containing NUL bytes, and name stays Required.
+func TestRegistryValueDSSchema_NameValidatorAllowsEmptyDefault(t *testing.T) {
+	d := &windowsRegistryValueDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	nameAttr, ok := resp.Schema.Attributes["name"].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("name must be a StringAttribute, got %T", resp.Schema.Attributes["name"])
+	}
+	if !nameAttr.Required {
+		t.Error("name must stay Required (#560)")
+	}
+	for _, val := range []string{"", "Version", "Path Value"} {
+		for _, v := range nameAttr.Validators {
+			r := &validator.StringResponse{}
+			v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("name"), ConfigValue: types.StringValue(val)}, r)
+			if r.Diagnostics.HasError() {
+				t.Errorf("name %q should pass validation (#560 Default value), got: %v", val, r.Diagnostics)
+			}
+		}
+	}
+	for _, v := range nameAttr.Validators {
+		r := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("name"), ConfigValue: types.StringValue("bad\x00name")}, r)
+		if !r.Diagnostics.HasError() {
+			t.Error("name containing NUL must be rejected by the mirrored regex validator (#560)")
+		}
 	}
 }
 
@@ -347,6 +441,141 @@ func TestRegistryValueDSRead_GenericError(t *testing.T) {
 	d.Read(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — Default value name="" (#560)
+// ---------------------------------------------------------------------------
+
+func TestRegistryValueDSRead_DefaultValueEmptyName(t *testing.T) {
+	val := "DefaultContent"
+	fake := &fakeRegistryValueClientDS{
+		readOut: &winclient.RegistryValueState{
+			Hive:        "HKLM",
+			Path:        "SOFTWARE\\MyApp",
+			Name:        "",
+			Kind:        winclient.RegistryValueKindString,
+			ValueString: &val,
+		},
+	}
+	d := &windowsRegistryValueDataSource{client: fake}
+	cfg := regValueDSConfig("SOFTWARE\\MyApp", "")
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	if fake.lastName != "" {
+		t.Errorf("client Read name = %q, want \"\" for the Default value (#560)", fake.lastName)
+	}
+	var state windowsRegistryValueDataSourceModel
+	resp.State.Get(context.Background(), &state)
+	if state.Name.ValueString() != "" {
+		t.Errorf("state Name = %q, want \"\"", state.Name.ValueString())
+	}
+	if state.ValueString.ValueString() != "DefaultContent" {
+		t.Errorf("ValueString = %q, want the Default value content", state.ValueString.ValueString())
+	}
+	if want := "HKLM\\SOFTWARE\\MyApp\\"; state.ID.ValueString() != want {
+		t.Errorf("ID = %q, want trailing-backslash Default ID %q", state.ID.ValueString(), want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Read — expand flag selects the expanded form (#560)
+// ---------------------------------------------------------------------------
+
+func TestRegistryValueDSRead_ExpandTrue_SelectsExpanded(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	expanded := `C:\Windows\tfacc`
+	fake := &fakeRegistryValueClientDS{
+		readOut: &winclient.RegistryValueState{
+			Hive:                "HKLM",
+			Path:                "SOFTWARE\\MyApp",
+			Name:                "Env",
+			Kind:                winclient.RegistryValueKindExpandString,
+			ValueString:         &raw,
+			ExpandedValueString: &expanded,
+		},
+	}
+	d := &windowsRegistryValueDataSource{client: fake}
+	cfg := regValueDSConfigExpand("SOFTWARE\\MyApp", "Env", true)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	if !fake.lastExpand {
+		t.Error("client Read must receive expand=true (#560)")
+	}
+	var state windowsRegistryValueDataSourceModel
+	resp.State.Get(context.Background(), &state)
+	if state.ValueString.ValueString() != expanded {
+		t.Errorf("ValueString = %q, want expanded %q (DS preserves expanded semantics, #560)", state.ValueString.ValueString(), expanded)
+	}
+}
+
+func TestRegistryValueDSRead_ExpandFalse_SelectsRaw(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	expanded := `C:\Windows\tfacc`
+	fake := &fakeRegistryValueClientDS{
+		readOut: &winclient.RegistryValueState{
+			Hive:                "HKLM",
+			Path:                "SOFTWARE\\MyApp",
+			Name:                "Env",
+			Kind:                winclient.RegistryValueKindExpandString,
+			ValueString:         &raw,
+			ExpandedValueString: &expanded,
+		},
+	}
+	d := &windowsRegistryValueDataSource{client: fake}
+	cfg := regValueDSConfigExpand("SOFTWARE\\MyApp", "Env", false)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	if fake.lastExpand {
+		t.Error("client Read must receive expand=false")
+	}
+	var state windowsRegistryValueDataSourceModel
+	resp.State.Get(context.Background(), &state)
+	if state.ValueString.ValueString() != raw {
+		t.Errorf("ValueString = %q, want raw %q when flag off", state.ValueString.ValueString(), raw)
+	}
+}
+
+// #560 review nit: the expanded selection is kind-gated like the resource —
+// a DWORD with the flag on and a preset ExpandedValueString (fake artefact)
+// must still surface the raw decimal in value_string.
+func TestRegistryValueDSRead_ExpandTrue_DWORDIgnoresExpanded(t *testing.T) {
+	raw := "42"
+	bogus := "expanded-must-be-ignored"
+	fake := &fakeRegistryValueClientDS{
+		readOut: &winclient.RegistryValueState{
+			Hive:                "HKLM",
+			Path:                "SOFTWARE\\MyApp",
+			Name:                "Count",
+			Kind:                winclient.RegistryValueKindDWord,
+			ValueString:         &raw,
+			ExpandedValueString: &bogus,
+		},
+	}
+	d := &windowsRegistryValueDataSource{client: fake}
+	cfg := regValueDSConfigExpand("SOFTWARE\\MyApp", "Count", true)
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	var state windowsRegistryValueDataSourceModel
+	resp.State.Get(context.Background(), &state)
+	if state.Type.ValueString() != "REG_DWORD" {
+		t.Errorf("Type = %q, want REG_DWORD", state.Type.ValueString())
+	}
+	if state.ValueString.ValueString() != "42" {
+		t.Errorf("ValueString = %q, want raw decimal %q (expanded ignored for DWORD, #560)", state.ValueString.ValueString(), "42")
 	}
 }
 

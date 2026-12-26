@@ -222,12 +222,35 @@ func TestAdversarialHelpersUnicodeAndLongNames(t *testing.T) {
 // Exceptions (empty is a legitimate configured value there) are allowlisted
 // with justification:
 //   - windows_environment_variable.value: Windows supports empty env values.
+//   - windows_registry_value.name (data source only, #560): "" selects the
+//     Default (unnamed) registry value; the resource attribute is
+//     Optional+Computed with a "" default, so it never reaches this walk.
 func TestAdversarialAllResourcesRequiredStringsRejectEmpty(t *testing.T) {
 	ctx := context.Background()
 	p := New("test")()
 
 	emptyAllowed := map[string]bool{
 		"windows_environment_variable.value": true,
+		"windows_registry_value.name":        true,
+	}
+
+	// Latent guard for the #560 allowlist entry above: the key
+	// "windows_registry_value.name" is shared by the resource and data
+	// source walks. The resource attribute is Optional+Computed (skipped
+	// by checkAttrs before the allowlist is consulted), so today the
+	// entry only exempts the data source. If the resource name ever
+	// became Required, the allowlist would silently exempt it from the
+	// empty-rejection check below — pin it non-Required so that can't
+	// happen unnoticed.
+	{
+		rvSchema := windowsRegistryValueSchemaDefinition(ctx)
+		nameAttr, ok := rvSchema.Attributes["name"].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("windows_registry_value resource name must be a StringAttribute, got %T", rvSchema.Attributes["name"])
+		}
+		if nameAttr.Required || !nameAttr.Optional {
+			t.Errorf("windows_registry_value resource name must stay Optional (not Required): the shared #560 allowlist entry would otherwise silently exempt a Required resource attribute")
+		}
 	}
 
 	// checkAttr runs every validator of one Required string attribute

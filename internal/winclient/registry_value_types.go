@@ -67,14 +67,20 @@ type RegistryValueInput struct {
 }
 
 // RegistryValueState is the observed state of a Windows registry value.
+//
+// ValueString is always the raw (unexpanded) string. ExpandedValueString is
+// the environment-expanded form of ValueString, populated only for REG_SZ /
+// REG_EXPAND_SZ values when the caller requested expansion; it is nil
+// otherwise (flag off, or a non-string kind) (#560).
 type RegistryValueState struct {
-	Hive         string
-	Path         string
-	Name         string
-	Kind         RegistryValueKind
-	ValueString  *string
-	ValueStrings []string
-	ValueBinary  *string
+	Hive                string
+	Path                string
+	Name                string
+	Kind                RegistryValueKind
+	ValueString         *string
+	ExpandedValueString *string
+	ValueStrings        []string
+	ValueBinary         *string
 }
 
 // RegistryValueClient manages Windows registry values over SSH using
