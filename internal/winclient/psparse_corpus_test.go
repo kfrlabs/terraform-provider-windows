@@ -886,6 +886,25 @@ func psParseRegistry() []psParseBuilder {
 			return buildUpdateSettingsSetScript(UpdateSettingsInput{WSUSServerURL: &s, TargetGroup: &s})
 		}},
 
+		// Active Directory foundation (issue #531): the full composed
+		// script (header with server + credential, module check,
+		// Ping body) with a representative cfg. The password never
+		// reaches the script, so the dummy below is inert.
+		{Name: "buildActiveDirectoryScript", Unseeded: true, Render: func(string) (string, error) {
+			return buildActiveDirectoryScript(ActiveDirectoryConfig{
+				Server:   "dc01.example.test",
+				Username: "EXAMPLE\\svc-terraform",
+				Password: "seed-password",
+			}, psActiveDirectoryPingBody), nil
+		}},
+		{Name: "psActiveDirectoryPingBody", Unseeded: true, Render: func(string) (string, error) {
+			return buildActiveDirectoryScript(ActiveDirectoryConfig{
+				Server:   "dc01.example.test",
+				Username: "EXAMPLE\\svc-terraform",
+				Password: "seed-password",
+			}, psActiveDirectoryPingBody), nil
+		}},
+
 		// Representative extras for resources whose scripts are composed
 		// inline in methods (no Body const / build*Script func). Each uses
 		// the existing builders and production call shapes with the seed;

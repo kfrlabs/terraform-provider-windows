@@ -104,6 +104,9 @@ func New(cfg Config) (*Client, error) {
 	if cfg.MaxSessions < 1 || cfg.MaxSessions > MaxMaxSessions {
 		return nil, fmt.Errorf("winclient: max_sessions must be between 1 and %d, got %d", MaxMaxSessions, cfg.MaxSessions)
 	}
+	if err := cfg.ActiveDirectory.Validate(); err != nil {
+		return nil, fmt.Errorf("winclient: invalid active_directory configuration: %w", err)
+	}
 
 	auth, agentConn, err := buildAuthMethods(cfg)
 	if err != nil {

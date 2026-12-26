@@ -59,6 +59,14 @@ type Config struct {
 	// limit callers wait until a slot frees or ctx is done. Zero means
 	// DefaultMaxSessions (applied by New and ResolveFromEnv callers).
 	MaxSessions int
+
+	// ActiveDirectory carries the optional second-hop AD settings
+	// (issue #531, ADR-0015): the -Server pin and the service
+	// credential every AD cmdlet receives. Empty means AD cmdlets
+	// run under the SSH session identity against default DC
+	// discovery — only sound when the SSH target is itself a domain
+	// controller.
+	ActiveDirectory ActiveDirectoryConfig
 }
 
 // Environment variable names used as fallback when provider attributes are
@@ -81,6 +89,13 @@ const (
 	// EnvMaxSessions bounds the client session pool (issue #180) as a
 	// positive integer string (e.g. "4").
 	EnvMaxSessions = "WINDOWS_MAX_SESSIONS"
+	// EnvActiveDirectoryServer is the domain controller pinned with
+	// -Server for AD cmdlets (issue #531).
+	EnvActiveDirectoryServer = "WINDOWS_AD_SERVER"
+	// EnvActiveDirectoryUsername is the AD service account user name.
+	EnvActiveDirectoryUsername = "WINDOWS_AD_USERNAME"
+	// EnvActiveDirectoryPassword is the AD service account password.
+	EnvActiveDirectoryPassword = "WINDOWS_AD_PASSWORD" //nolint:gosec // name of env var, not a secret
 )
 
 // DefaultMaxSessions is the pool size used when neither the provider
@@ -220,6 +235,27 @@ func ResolveFromEnv(cfg *Config, explicit map[string]bool) error {
 				return &EnvError{Var: EnvTimeout, Attr: "timeout", Value: raw, Msg: "must be a positive Go duration string (e.g. 30s, 2m)"}
 			}
 			cfg.Timeout = v
+		}
+	}
+	// Active Directory second-hop settings (issue #531). The explicit
+	// keys are the dotted block attribute names: a provider block
+	// attribute set in HCL — even to an empty string — blocks its
+	// environment fallback, so an aliased provider cannot silently
+	// gain another block's DC or service credential (issue #552
+	// precedent).
+	if cfg.ActiveDirectory.Server == "" && !explicit["active_directory.server"] {
+		if v, ok := lookupEnv(EnvActiveDirectoryServer); ok {
+			cfg.ActiveDirectory.Server = v
+		}
+	}
+	if cfg.ActiveDirectory.Username == "" && !explicit["active_directory.username"] {
+		if v, ok := lookupEnv(EnvActiveDirectoryUsername); ok {
+			cfg.ActiveDirectory.Username = v
+		}
+	}
+	if cfg.ActiveDirectory.Password == "" && !explicit["active_directory.password"] {
+		if v, ok := lookupEnv(EnvActiveDirectoryPassword); ok {
+			cfg.ActiveDirectory.Password = v
 		}
 	}
 	if cfg.MaxSessions == 0 && !explicit["max_sessions"] {

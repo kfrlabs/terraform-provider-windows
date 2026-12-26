@@ -2,12 +2,12 @@
 page_title: "windows Provider"
 subcategory: ""
 description: |-
-  The windows provider manages Windows resources over SSH (the target host's OpenSSH Server, invoking PowerShell). It supports public-key, ssh-agent and password authentication, and verifies the server's host key by default.
+  The windows provider manages Windows resources over SSH (the target host's OpenSSH Server, invoking PowerShell). It supports public-key, ssh-agent and password authentication, and verifies the server's host key by default. An optional active_directory block carries the second-hop settings for the windows_ad_* resources.
 ---
 
 # windows Provider
 
-The windows provider manages Windows resources over SSH (the target host's OpenSSH Server, invoking PowerShell). It supports public-key, ssh-agent and password authentication, and verifies the server's host key by default.
+The windows provider manages Windows resources over SSH (the target host's OpenSSH Server, invoking PowerShell). It supports public-key, ssh-agent and password authentication, and verifies the server's host key by default. An optional active_directory block carries the second-hop settings for the windows_ad_* resources.
 
 ## Requirements
 
@@ -108,6 +108,25 @@ provider "windows" {
   password         = var.windows_password
   known_hosts_path = "/etc/ssh/known_hosts"
 }
+
+# Active Directory second hop (ADR-0015): needed by the windows_ad_*
+# resources whenever the SSH target is a member server rather than a
+# domain controller, because a public-key SSH session carries no
+# network credentials. The target also needs the RSAT-AD-PowerShell
+# module. The password is sent on stdin only, never stored in state.
+provider "windows" {
+  alias = "ad"
+
+  host             = var.windows_host
+  username         = var.windows_username
+  private_key_path = "~/.ssh/id_ed25519"
+
+  active_directory {
+    server   = "dc01.example.test"
+    username = "EXAMPLE\\svc-terraform"
+    password = var.windows_ad_password
+  }
+}
 ```
 
 ## Authentication
@@ -141,6 +160,40 @@ for another host. A set-but-malformed `WINDOWS_PORT`, `WINDOWS_TIMEOUT`,
 `WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather than a silent fallback,
 unless the corresponding attribute is set in HCL.
 
+## Active Directory settings (`windows_ad_*`)
+
+The future `windows_ad_*` resources run RSAT `ActiveDirectory`
+cmdlets in Windows PowerShell 5.1 on the target host. An SSH
+session opened with a public key carries no network credentials,
+so on a member server those cmdlets cannot reach a domain
+controller without a second-hop credential. The optional
+`active_directory` block pins the domain controller (`-Server`)
+and the service credential (`-Credential`) used by every AD
+cmdlet; `username` and `password` must be set together, and the
+password travels on stdin only — never in a script or state.
+Environment fallbacks are `WINDOWS_AD_SERVER`,
+`WINDOWS_AD_USERNAME` and `WINDOWS_AD_PASSWORD`, with the same
+explicit-HCL-wins rule as the SSH attributes. Without the block,
+AD cmdlets run under the SSH identity against default DC
+discovery (only sound when the SSH target is itself a domain
+controller). The target host needs the RSAT-AD-PowerShell module;
+its absence is reported as a typed `module_missing` error. See
+ADR-0015 in the repository.
+
+```hcl
+provider "windows" {
+  host             = var.windows_host
+  username         = var.windows_username
+  private_key_path = "~/.ssh/id_ed25519"
+
+  active_directory {
+    server   = "dc01.example.test"
+    username = "EXAMPLE\\svc-terraform"
+    password = var.windows_ad_password
+  }
+}
+```
+
 ## Host key verification
 
 The provider verifies the server's host key **by default**. Without it,
@@ -171,6 +224,7 @@ a trusted network.
 
 ### Optional
 
+- `active_directory` (Block, Optional) Active Directory second-hop settings for the windows_ad_* resources (issue #531, ADR-0015): the domain controller pinned with -Server and the service credential passed with -Credential onto every AD cmdlet. Without this block, AD cmdlets run under the SSH session identity against default DC discovery, which only works when the SSH target is itself a domain controller. May also be set via WINDOWS_AD_SERVER, WINDOWS_AD_USERNAME and WINDOWS_AD_PASSWORD; explicit block values win. (see [below for nested schema](#nestedblock--active_directory))
 - `host` (String) Hostname or IP address of the target Windows host. May also be set via WINDOWS_HOST.
 - `host_key` (String) The server's expected public key in authorized_keys form (e.g. 'ssh-ed25519 AAAAC3Nz...'), pinned directly instead of consulting a known_hosts file. Useful in CI or Terraform Cloud, where no known_hosts exists. Mutually exclusive with known_hosts_path. May also be set via WINDOWS_HOST_KEY.
 - `insecure_ignore_host_key` (Boolean) Disable host key verification entirely. This exposes every connection to man-in-the-middle interception and should only be used against disposable hosts on a trusted network. Defaults to false. May also be set via WINDOWS_INSECURE_IGNORE_HOST_KEY. Precedence: explicit HCL > set WINDOWS_INSECURE_IGNORE_HOST_KEY > default false, so an explicit false keeps verification on even when the variable is true. A set-but-malformed variable is an error.
@@ -184,3 +238,12 @@ a trusted network.
 - `timeout` (String) Timeout for establishing the SSH connection (TCP dial plus handshake), as a Go duration string (e.g. 30s, 2m). Default: 30s. This does NOT bound how long a PowerShell operation may run: use the per-resource timeouts block for that. May also be set via WINDOWS_TIMEOUT. Precedence: explicit HCL > set WINDOWS_TIMEOUT > default 30s. A set-but-malformed WINDOWS_TIMEOUT is an error.
 - `use_agent` (Boolean) Whether to authenticate through the ssh-agent advertised by SSH_AUTH_SOCK. When unset, the agent is used if SSH_AUTH_SOCK is present. Unavailable when Terraform itself runs on Windows, where the agent is a named pipe rather than a Unix socket: use private_key_path there. May also be set via WINDOWS_USE_AGENT. Precedence: explicit HCL > set WINDOWS_USE_AGENT > SSH_AUTH_SOCK default. A set-but-malformed WINDOWS_USE_AGENT is an error.
 - `username` (String) SSH username. May also be set via WINDOWS_USERNAME.
+
+<a id="nestedblock--active_directory"></a>
+### Nested Schema for `active_directory`
+
+Optional:
+
+- `password` (String, Sensitive) Service account password. Sent to the host on stdin only — never in a script, command line, log or state. Must be set together with username. Prefer a sensitive variable or WINDOWS_AD_PASSWORD.
+- `server` (String) Domain controller host name pinned with -Server on every AD cmdlet, so all operations of one resource reach the same DC. May also be set via WINDOWS_AD_SERVER.
+- `username` (String) Service account user name for the -Credential PSCredential (e.g. 'EXAMPLE\\svc-terraform'). Must be set together with password. May also be set via WINDOWS_AD_USERNAME.

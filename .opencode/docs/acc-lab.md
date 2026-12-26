@@ -63,8 +63,27 @@ provider "windows" {
   port             = 22
   username         = "adminlocalecritel"
   private_key_path = "C:/Users/adminlocalecritel/.ssh/id_lab203_rsa"
+
+  # AD second hop (ADR-0015, #531): pin the DC and supply a domain
+  # service credential when the SSH target is a member server.
+  # Targeting 204 directly, the SSH identity is already a domain
+  # account, so the credential half is optional there.
+  active_directory {
+    server   = "172.18.122.204"
+    username = "LAB\\svc-terraform"
+    password = var.ad_password
+  }
 }
 ```
+
+Verified 2026-12-26 (foundation #531): 204 has **no `pwsh.exe`** — the
+`ActiveDirectory` module (1.0.1.0) is present in Windows PowerShell 5.1
+only, which is why AD cmdlets run through the one-shot 5.1 transport
+(ADR-0015). LAB 203 (`WIN-G6T8CUJDV62`) is **not** domain-joined
+(`WORKGROUP`, `PartOfDomain=False`) but also has the 5.1
+`ActiveDirectory` module 1.0.1.0, making it a usable second-hop test
+host: SSH to 203 with a local key, then `-Server 172.18.122.204` plus a
+domain `-Credential` reaches `lab.priv` without a join.
 
 **AD-specific guardrails**
 
