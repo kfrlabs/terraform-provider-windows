@@ -149,7 +149,7 @@ func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.Schem
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
 			// Added per provider convention (mirrors windows_feature /
 			// windows_language_pack); not a spec attribute.
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

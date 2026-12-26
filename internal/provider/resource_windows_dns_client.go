@@ -257,7 +257,7 @@ func windowsDNSClientSchemaDefinition(ctx context.Context) schema.Schema {
 			// dnsClientDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, dnsClientTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, dnsClientTimeoutsOpts),
 		},
 	}
 }

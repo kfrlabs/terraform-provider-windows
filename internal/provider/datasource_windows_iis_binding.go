@@ -117,7 +117,7 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 				Computed:            true,
 				MarkdownDescription: "Valeur SslFlags observee (bit 0 = SNI).",
 			},
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

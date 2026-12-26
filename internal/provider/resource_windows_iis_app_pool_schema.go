@@ -20,7 +20,6 @@ package provider
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -360,7 +359,7 @@ func windowsIISAppPoolSchemaDefinition(ctx context.Context) schema.Schema {
 			// iisAppPoolDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, iisAppPoolTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, iisAppPoolTimeoutsOpts),
 		},
 	}
 }

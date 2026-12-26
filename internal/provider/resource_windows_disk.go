@@ -221,7 +221,7 @@ func windowsDiskSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
-			"timeouts": timeouts.Attributes(ctx, diskTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, diskTimeoutsOpts),
 		},
 	}
 }

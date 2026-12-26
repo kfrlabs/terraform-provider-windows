@@ -512,7 +512,7 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 			// localUserDefaultTimeout so a stalled account operation
 			// surfaces a timeout diagnostic instead of blocking Terraform
 			// indefinitely (issue #133).
-			"timeouts": timeouts.Attributes(ctx, luTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, luTimeoutsOpts),
 		},
 	}
 }
@@ -1105,6 +1105,10 @@ func (r *windowsLocalUserResource) Delete(
 func (r *windowsLocalUserResource) ImportState(
 	ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse,
 ) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, localUserDefaultTimeout)
+	defer cancel()
+
 	importID := req.ID
 
 	var us *winclient.UserState

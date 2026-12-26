@@ -221,7 +221,7 @@ func (d *windowsInstalledSoftwareDataSource) Schema(ctx context.Context, _ datas
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to
 			// installedSoftwareDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

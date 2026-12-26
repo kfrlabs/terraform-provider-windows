@@ -339,7 +339,7 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 
 			// ---- Per-operation timeouts (terraform-plugin-framework-timeouts) ----
 
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,
@@ -957,6 +957,10 @@ func (r *windowsPowershellProfileResource) Delete(ctx context.Context, req resou
 // content is left unset and a warning explains that the first plan will
 // show the diff — import never silently adopts empty content.
 func (r *windowsPowershellProfileResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, powershellProfileDefaultTimeout)
+	defer cancel()
+
 	id := strings.TrimSpace(req.ID)
 	if id == "" || !powershellProfileIDRegex.MatchString(id) {
 		resp.Diagnostics.AddError("Invalid import ID",

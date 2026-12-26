@@ -74,6 +74,7 @@ resource "windows_language_pack" "de" {
 - `set_as_system_ui_language` (Boolean) When true call Set-WinSystemLocale for this language. Takes effect after reboot and sets reboot_required. Global host setting: enable on at most one windows_language_pack instance (last-apply-wins when several instances set it).
 - `set_as_user_ui_language` (Boolean) When true make this language the preferred user UI language via Set-WinUserLanguageList / Set-WinUILanguageOverride. No reboot.
 - `source` (String) Local .cab path on the target used with DISM Add-WindowsPackage when install_via_capability is false (e.g. D:\LangPacks\fr-FR.cab). Ignored for FoD installs. **ForceNew:** changing `source` destroys the old pack and creates a new one.
+- `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `type` (String) Pack flavour. LanguagePack is a full LP; LanguageInterfacePack is a partial LIP; FeatureOnDemand installs only the Basic FoD without DISM fallback. **ForceNew:** changing `type` destroys the old pack and creates a new one.
 - `user` (String) Target user for set_as_user_ui_language. Per-user targeting is not supported over SSH: leave `user` empty to use the SSH connection user. Any non-empty value is rejected at plan time.
 
@@ -89,6 +90,16 @@ resource "windows_language_pack" "de" {
 - `speech_installed` (Boolean) True when Language.Speech~~~<tag> is installed.
 - `system_ui_language` (String) Live system UI language from Get-WinSystemLocale.
 - `user_ui_languages` (List of String) Live per-user preferred UI language tag list from Get-WinUserLanguageList.
+
+<a id="nestedatt--timeouts"></a>
+### Nested Schema for `timeouts`
+
+Optional:
+
+- `create` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).
+- `delete` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours). Setting a timeout for a Delete operation is only applicable if changes are saved into state before the destroy operation occurs.
+- `read` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours). Read operations occur during any refresh or planning operation when refresh is enabled.
+- `update` (String) A string that can be [parsed as a duration](https://pkg.go.dev/time#ParseDuration) consisting of numbers and unit suffixes, such as "30s" or "2h45m". Valid time units are "s" (seconds), "m" (minutes), "h" (hours).
 
 ## Import
 

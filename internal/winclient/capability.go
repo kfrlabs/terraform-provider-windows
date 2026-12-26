@@ -195,7 +195,7 @@ func (c *CapabilityClientImpl) runCapabilityEnvelope(ctx context.Context, op, na
 	// Context cancellation keeps the CapabilityErrorTimeout kind and a
 	// message explaining that capability installs can take many minutes.
 	if eerr.Stage == EnvelopeStageTimeout {
-		eerr.Message = fmt.Sprintf("operation %q on capability %q timed out or was cancelled (capability installs can take many minutes; consider increasing the provider timeout)", op, name)
+		eerr.Message = fmt.Sprintf("operation %q on capability %q timed out or was cancelled (capability installs can take many minutes; consider increasing the resource timeouts block, e.g. timeouts.create — the provider timeout only bounds connection establishment)", op, name)
 		return nil, NewCapabilityError(CapabilityErrorTimeout, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	if eerr.Stage != EnvelopeStageRemote {

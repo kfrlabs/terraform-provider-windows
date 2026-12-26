@@ -156,7 +156,7 @@ func (d *windowsDiskDataSource) Schema(ctx context.Context, _ datasource.SchemaR
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever.
 			// Absent configuration falls back to diskDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

@@ -280,7 +280,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
-			"timeouts": timeouts.Attributes(ctx, partitionTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, partitionTimeoutsOpts),
 		},
 	}
 }

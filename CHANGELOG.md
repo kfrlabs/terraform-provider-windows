@@ -27,6 +27,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `timeouts` (#568): timeout validation and coverage are now
+  consistent across the provider. Every resource and data-source
+  `timeouts {}` block is built through a shared helper that appends
+  the positivity validator (`timeoutDurationValidator`), so
+  `create = "0s"` or negative durations are rejected at plan time on
+  all resources instead of expiring misleadingly at apply (previously
+  wired only on the provider timeout and `windows_domain_membership`).
+  `windows_language_pack` — the only resource without a `timeouts {}`
+  block — now exposes one (create/read/update/delete, default 30m),
+  honoured by its CRUD handlers. The capability / language-pack /
+  PowerShell-module timeout diagnostics now name the resource
+  `timeouts` block instead of the provider timeout, which only bounds
+  connection establishment. The directory, environment_variable,
+  file, local_group, local_group_member, local_user and
+  powershell_profile `ImportState` implementations now run under the
+  resource-default deadline instead of blocking indefinitely on a
+  hung session. A schema-wide coverage test
+  (`TestTimeoutsValidatorCoverage`) guards against regressions.
 - `winclient` (#565): a REPL request write that fails after a partial
   write is no longer retried on a fresh session. Previously every
   write error was classified as "never reached the REPL", but a

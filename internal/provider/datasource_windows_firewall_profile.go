@@ -154,7 +154,7 @@ func (d *windowsFirewallProfileDataSource) Schema(ctx context.Context, _ datasou
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever.
 			// Absent configuration falls back to firewallProfileDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

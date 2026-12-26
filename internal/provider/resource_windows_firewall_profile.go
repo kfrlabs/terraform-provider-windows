@@ -340,7 +340,7 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 			// firewallProfileDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, fwProfileTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, fwProfileTimeoutsOpts),
 		},
 	}
 }

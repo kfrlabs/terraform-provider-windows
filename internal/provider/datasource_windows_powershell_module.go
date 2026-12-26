@@ -143,7 +143,7 @@ func (d *windowsPowershellModuleDataSource) Schema(ctx context.Context, _ dataso
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever. Absent
 			// configuration falls back to powershellModuleDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

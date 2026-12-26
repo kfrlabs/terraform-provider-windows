@@ -196,7 +196,7 @@ func (l *LanguagePackClientImpl) runLanguagePackEnvelope(ctx context.Context, op
 		return resp, nil
 	}
 	if eerr.Stage == EnvelopeStageTimeout {
-		eerr.Message = fmt.Sprintf("operation %q on language pack %q timed out or was cancelled (language installs can take 10+ minutes; consider increasing the provider timeout)", op, language)
+		eerr.Message = fmt.Sprintf("operation %q on language pack %q timed out or was cancelled (language installs can take 10+ minutes; consider increasing the resource timeouts block, e.g. timeouts.create — the provider timeout only bounds connection establishment)", op, language)
 		return nil, NewLanguagePackError(LanguagePackErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	if eerr.Stage != EnvelopeStageRemote {
