@@ -356,7 +356,25 @@ func buildSettingsFragment(s *ScheduledTaskSettingsInput, enabled bool) string {
 }
 
 // buildOnEventFragment returns a PS fragment that injects OnEvent triggers via XML.
+// Existing EventTrigger nodes are removed first (#550): on the Update
+// path without a non-event trigger, Set-ScheduledTask is called without
+// -Trigger, so the exported XML still carries the previously registered
+// event triggers and a bare AppendChild would accumulate duplicates on
+// every update.
 func buildOnEventFragment(taskName, taskPath string, triggers []ScheduledTaskTriggerInput) string {
+	return buildOnEventFragmentMode(taskName, taskPath, triggers, false)
+}
+
+// buildOnEventFragmentMode is buildOnEventFragment with an optional
+// purge-all mode: when purgeAll is set, every existing trigger element
+// is removed before appending, not only EventTrigger ones. Update uses
+// it for the OnEvent-only case, where Set-ScheduledTask ran without
+// -Trigger and may have left non-event triggers from an earlier mixed
+// configuration in place; the configured set is then exactly the
+// configured OnEvent triggers. Mixed updates do not purge-all: the
+// -Trigger reset already replaced the whole set host-side, and purging
+// the freshly set non-event triggers would destroy them.
+func buildOnEventFragmentMode(taskName, taskPath string, triggers []ScheduledTaskTriggerInput, purgeAll bool) string {
 	var sb strings.Builder
 	// Build the PS array literal for the event triggers
 	sb.WriteString("$_stEvtTriggers = @(\n")
@@ -377,6 +395,26 @@ func buildOnEventFragment(taskName, taskPath string, triggers []ScheduledTaskTri
 			psQuote(t.ExecutionTimeLimit))
 	}
 	sb.WriteString(")\n")
+	purge := `
+# Remove previously registered triggers so the append below replaces
+# rather than accumulates (#550).
+foreach ($_stOldEt in @($_stTrigNode.ChildNodes)) {
+  if ($null -ne $_stOldEt -and $_stOldEt.LocalName -eq 'EventTrigger') {
+    $_stTrigNode.RemoveChild($_stOldEt) | Out-Null
+  }
+}
+`
+	if purgeAll {
+		purge = `
+# Remove every previously registered trigger so the append below leaves
+# exactly the configured OnEvent set (#550).
+foreach ($_stOldEt in @($_stTrigNode.ChildNodes)) {
+  if ($null -ne $_stOldEt -and $_stOldEt.NodeType -eq 'Element') {
+    $_stTrigNode.RemoveChild($_stOldEt) | Out-Null
+  }
+}
+`
+	}
 	fmt.Fprintf(&sb, `
 $_stXml = $null
 try { $_stXml = Export-ScheduledTask -TaskName %s -TaskPath %s -ErrorAction Stop } catch {
@@ -392,7 +430,7 @@ if ($null -eq $_stTrigNode) {
   if ($_stActNode) { $_stTask.InsertBefore($_stTrigNode, $_stActNode) | Out-Null }
   else             { $_stTask.AppendChild($_stTrigNode) | Out-Null }
 }
-foreach ($_stEt in $_stEvtTriggers) {
+%sforeach ($_stEt in $_stEvtTriggers) {
   $_stEtNode = $_stDoc.CreateElement('EventTrigger', $_stNs)
   $_stEnNode = $_stDoc.CreateElement('Enabled', $_stNs)
   $_stEnNode.InnerText = if ($_stEt.enabled) { 'true' } else { 'false' }
@@ -426,7 +464,7 @@ $_stNewXml = $_stDoc.OuterXml
 try { Register-ScheduledTask -Xml $_stNewXml -TaskName %s -TaskPath %s -Force -ErrorAction Stop | Out-Null } catch {
   Emit-Err 'unknown' ('XML re-register failed: ' + $_.Exception.Message) @{}; return
 }
-`, psQuote(taskName), psQuote(taskPath), psQuote(taskName), psQuote(taskPath))
+`, psQuote(taskName), psQuote(taskPath), purge, psQuote(taskName), psQuote(taskPath))
 	return sb.String()
 }
 

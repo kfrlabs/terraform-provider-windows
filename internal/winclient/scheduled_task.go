@@ -267,9 +267,13 @@ try {
 }
 `)
 
-	// OnEvent XML injection (ADR-ST-5)
+	// OnEvent XML injection (ADR-ST-5). #550: purge-all when no
+	// non-event trigger was reset via Set-ScheduledTask -Trigger above,
+	// so leftovers from an earlier mixed configuration cannot survive;
+	// mixed updates keep the event-only purge because -Trigger already
+	// replaced the non-event set.
 	if hasOnEventTrigger(input.Triggers) {
-		sb.WriteString(buildOnEventFragment(taskName, taskPath, input.Triggers))
+		sb.WriteString(buildOnEventFragmentMode(taskName, taskPath, input.Triggers, !hasNonEventTrigger(input.Triggers)))
 	}
 
 	// Read-back

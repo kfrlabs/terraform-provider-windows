@@ -401,6 +401,36 @@ resource "windows_scheduled_task" "on_event" {
 					}),
 				),
 			},
+			// #550: updating an OnEvent-only task must replace the
+			// trigger set, not append to it — after this step the task
+			// still has exactly one trigger (2+ would mean the old
+			// EventTrigger accumulated).
+			{
+				Config: `
+resource "windows_scheduled_task" "on_event" {
+  name    = "TF-OnEvent-Task"
+  path    = "\\TF\\"
+  enabled = true
+  actions = [{ execute = "cmd.exe" }]
+  triggers = [{
+    type         = "OnEvent"
+    subscription = <<-XML
+      <QueryList>
+        <Query Id="0" Path="System">
+          <Select Path="System">*[System[EventID=1075]]</Select>
+        </Query>
+      </QueryList>
+    XML
+  }]
+}
+`,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_scheduled_task.on_event", "triggers.#", "1"),
+					resource.TestCheckTypeSetElemNestedAttrs("windows_scheduled_task.on_event", "triggers.*", map[string]string{
+						"type": "OnEvent",
+					}),
+				),
+			},
 		},
 	})
 }
