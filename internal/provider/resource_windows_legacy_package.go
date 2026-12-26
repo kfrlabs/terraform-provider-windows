@@ -359,11 +359,8 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 
 			"display_name_pattern": schema.StringAttribute{
 				Optional:            true,
-				Description:         "Pattern matched against DisplayName under HKLM Uninstall (and Wow6432Node) to locate EXE installs. Interpretation is controlled by display_name_match. Required for exe when uninstall_command is empty.",
-				MarkdownDescription: "Pattern matched against `DisplayName` under `HKLM:\\SOFTWARE\\...\\Uninstall\\*` (and `Wow6432Node`) to locate EXE installs. Interpretation is controlled by `display_name_match`. Required for `installer_type=exe` when `uninstall_command` is empty. Immutable (ForceNew).",
-				PlanModifiers: []planmodifier.String{
-					legacyPackageStringRequiresReplaceOnKnownPriorState(),
-				},
+				Description:         "Pattern matched against DisplayName under HKLM Uninstall (and Wow6432Node) to locate EXE installs. Interpretation is controlled by display_name_match. Required for exe when uninstall_command is empty. Discovery-only: changing the pattern is applied in place without reinstalling (identity is the resolved DisplayName in the resource ID).",
+				MarkdownDescription: "Pattern matched against `DisplayName` under `HKLM:\\SOFTWARE\\...\\Uninstall\\*` (and `Wow6432Node`) to locate EXE installs. Interpretation is controlled by `display_name_match`. Required for `installer_type=exe` when `uninstall_command` is empty. Discovery-only: changing the pattern is applied in place without reinstalling (identity is the resolved `DisplayName` in the resource ID).",
 			},
 
 			"display_name_match": schema.StringAttribute{
@@ -414,18 +411,14 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 			"uninstall_args": schema.ListAttribute{
 				ElementType:         types.StringType,
 				Optional:            true,
-				Description:         "Extra args for uninstallation. MSI default ['/x',<product_id>,'/qn','/norestart']; appended to UninstallString for EXE. Values appear in plan output and state: never put secrets here. The MSI uninstall log is deleted after a successful uninstall unless keep_log is true.",
-				MarkdownDescription: "Extra arguments for uninstallation. MSI default `['/x', <product_id>, '/qn', '/norestart']`; appended to `UninstallString` for EXE. Immutable (ForceNew).\n\n**Warning:** values appear in plan output and state. Never put secrets here: unlike install arguments there is no WriteOnly companion (WriteOnly values are unavailable at destroy time), and a verbose MSI log records public property values.",
-				PlanModifiers:       []planmodifier.List{legacyPackageListRequiresReplaceOnKnownPriorState()},
+				Description:         "Extra args for uninstallation. MSI default ['/x',<product_id>,'/qn','/norestart']; appended to UninstallString for EXE. Updatable in place: changing it only records the new value in state for the next uninstall, without reinstalling the package. Values appear in plan output and state: never put secrets here. The MSI uninstall log is deleted after a successful uninstall unless keep_log is true.",
+				MarkdownDescription: "Extra arguments for uninstallation. MSI default `['/x', <product_id>, '/qn', '/norestart']`; appended to `UninstallString` for EXE. **Updatable in place**: changing it only records the new value in state for the next uninstall, without reinstalling the package.\n\n**Warning:** values appear in plan output and state. Never put secrets here: unlike install arguments there is no WriteOnly companion (WriteOnly values are unavailable at destroy time), and a verbose MSI log records public property values.",
 			},
 
 			"uninstall_command": schema.StringAttribute{
 				Optional:            true,
-				Description:         "Explicit EXE uninstall command when registry UninstallString is unreliable.",
-				MarkdownDescription: "Explicit EXE uninstall command when registry `UninstallString` is unreliable. Immutable (ForceNew).",
-				PlanModifiers: []planmodifier.String{
-					legacyPackageStringRequiresReplaceOnKnownPriorState(),
-				},
+				Description:         "Explicit EXE uninstall command when registry UninstallString is unreliable. Updatable in place: changing it only records the new value in state for the next uninstall, without reinstalling the package.",
+				MarkdownDescription: "Explicit EXE uninstall command when registry `UninstallString` is unreliable. **Updatable in place**: changing it only records the new value in state for the next uninstall, without reinstalling the package.",
 			},
 
 			"valid_exit_codes": schema.ListAttribute{
@@ -544,8 +537,8 @@ func (r *windowsLegacyPackageResource) Configure(_ context.Context, req resource
 //
 //   - Exactly one of source_path / source_url must be set.
 //   - For installer_type=exe, at least one of display_name_pattern or
-//     uninstall_command must be set (validated at Create by ProviderCoder, as
-//     framework lacks a native conditional validator on a sibling enum value).
+//     uninstall_command must be set (plan-time validator below; Create
+//     re-checks as defence in depth).
 func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
 		resourcevalidator.ExactlyOneOf(
@@ -556,6 +549,7 @@ func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []res
 		// checksum is a remote-code-execution vector (issue #175).
 		legacyPackageSourceValidator{},
 		legacyPackageDisplayNameMatchValidator{},
+		legacyPackageExeDiscoveryValidator{},
 	}
 }
 
@@ -714,6 +708,46 @@ func (v legacyPackageDisplayNameMatchValidator) ValidateResource(ctx context.Con
 				"Ambiguous display_name_pattern",
 				"display_name_pattern contains characters that are regex metacharacters but literal under wildcard matching, so -like and -match may disagree under the default legacy mode. Set display_name_match explicitly to wildcard, regex or exact.")
 		}
+	}
+}
+
+// legacyPackageExeDiscoveryValidator enforces EXE discovery coherence
+// at plan time (#553): installer_type="exe" requires display_name_pattern
+// or uninstall_command. Create has always rejected the neither-set
+// combination, but since #553 both attributes are removable in place,
+// so without this validator an in-place edit could persist a config
+// that only fails at the next recreate. Unknown values skip validation
+// (undecidable at plan time).
+type legacyPackageExeDiscoveryValidator struct{}
+
+func (v legacyPackageExeDiscoveryValidator) Description(_ context.Context) string {
+	return "validates installer_type=exe discovery inputs (display_name_pattern or uninstall_command)"
+}
+
+func (v legacyPackageExeDiscoveryValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v legacyPackageExeDiscoveryValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var installerType, pattern, command types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("installer_type"), &installerType)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("display_name_pattern"), &pattern)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("uninstall_command"), &command)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if installerType.IsNull() || installerType.IsUnknown() || installerType.ValueString() != "exe" {
+		return
+	}
+	if pattern.IsUnknown() || command.IsUnknown() {
+		return
+	}
+	patternSet := !pattern.IsNull() && strings.TrimSpace(pattern.ValueString()) != ""
+	commandSet := !command.IsNull() && strings.TrimSpace(command.ValueString()) != ""
+	if !patternSet && !commandSet {
+		resp.Diagnostics.AddAttributeError(path.Root("display_name_pattern"),
+			"EXE installs require display_name_pattern or uninstall_command",
+			"installer_type = \"exe\" requires either display_name_pattern (to locate the install in the Uninstall registry) or uninstall_command (an explicit uninstall command) to be set.")
 	}
 }
 
@@ -947,11 +981,15 @@ func (r *windowsLegacyPackageResource) Read(ctx context.Context, req resource.Re
 }
 
 // Update applies the in-place mutable attributes (valid_exit_codes,
-// timeout_seconds, log_path, environment). All other attributes are ForceNew
-// at the schema level and never reach this method. No Windows action is
-// required: the new values affect future invocations only. The current
-// observed state is refreshed via the client's Read helper to keep the
-// computed attributes consistent.
+// timeout_seconds, log_path, environment, and the uninstall-time inputs
+// uninstall_args / uninstall_command / display_name_pattern, which only
+// parameterise a future uninstall or discovery — #553: correcting a
+// wrong uninstall command must not plan a replacement whose Delete step
+// would run the old, wrong command from state). All other attributes
+// are ForceNew at the schema level and never reach this method. No
+// Windows action is required: the new values affect future invocations
+// only. The current observed state is refreshed via the client's Read
+// helper to keep the computed attributes consistent.
 func (r *windowsLegacyPackageResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsLegacyPackageModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -991,7 +1029,13 @@ func (r *windowsLegacyPackageResource) Update(ctx context.Context, req resource.
 		// fields (valid_exit_codes, timeout_seconds, environment, log_path,
 		// keep_log) are restored from prior state: the in-place change may not have
 		// applied, so the plan values must not overwrite the last-applied
-		// configuration.
+		// configuration. The uninstall-time inputs (uninstall_args,
+		// uninstall_command, display_name_pattern) are deliberately NOT
+		// restored (#553): they are never applied remotely, only
+		// recorded for the next uninstall, so persisting the planned
+		// (corrected) value is the point of the in-place correction —
+		// a later destroy must use the corrected command even when this
+		// update failed for an unrelated reason.
 		if remote != nil {
 			plan.ID = prior.ID
 			if plan.ProductID.IsUnknown() || plan.ProductID.IsNull() {

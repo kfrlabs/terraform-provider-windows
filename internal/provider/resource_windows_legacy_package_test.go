@@ -138,6 +138,50 @@ func TestLegacyPackageForceNewModifiersAdoptImportedAttributes(t *testing.T) {
 	}
 }
 
+// #553: uninstall-time inputs (uninstall_args, uninstall_command) and
+// the discovery-only display_name_pattern must NOT force replacement:
+// correcting a wrong uninstall command previously planned a replace
+// whose Delete step ran the old, wrong command from state. Identity /
+// installed-content attributes keep their ForceNew modifier.
+func TestLegacyPackageUninstallInputsUpdatableInPlace(t *testing.T) {
+	r := &windowsLegacyPackageResource{}
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+
+	noModifiers := []string{"uninstall_args", "uninstall_command", "display_name_pattern"}
+	for _, name := range noModifiers {
+		attr := resp.Schema.Attributes[name]
+		var n int
+		switch a := attr.(type) {
+		case schema.StringAttribute:
+			n = len(a.PlanModifiers)
+		case schema.ListAttribute:
+			n = len(a.PlanModifiers)
+		default:
+			t.Fatalf("attribute %q: unexpected type %T", name, attr)
+		}
+		if n != 0 {
+			t.Errorf("attribute %q must carry no ForceNew plan modifier (updatable in place), got %d", name, n)
+		}
+	}
+	// Spot-check that identity/install-content attributes stay ForceNew.
+	for _, name := range []string{"name", "installer_type", "source_path", "install_args"} {
+		attr := resp.Schema.Attributes[name]
+		var n int
+		switch a := attr.(type) {
+		case schema.StringAttribute:
+			n = len(a.PlanModifiers)
+		case schema.ListAttribute:
+			n = len(a.PlanModifiers)
+		default:
+			t.Fatalf("attribute %q: unexpected type %T", name, attr)
+		}
+		if n == 0 {
+			t.Errorf("attribute %q must keep its ForceNew plan modifier", name)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Pre-compiled regexes
 // ---------------------------------------------------------------------------
@@ -1134,16 +1178,18 @@ func TestLegacyPackageUpdate_PartialStateOnError(t *testing.T) {
 		"installer_type":    tftypes.NewValue(tftypes.String, "msi"),
 		"source_path":       tftypes.NewValue(tftypes.String, `C:\inst.msi`),
 		"product_id":        tftypes.NewValue(tftypes.String, id),
+		"uninstall_command": tftypes.NewValue(tftypes.String, `C:\old-uninstall.exe /S`),
 		"installed_version": tftypes.NewValue(tftypes.String, "1.0.0"),
 		"installed":         tftypes.NewValue(tftypes.Bool, true),
 		"install_date":      tftypes.NewValue(tftypes.String, "2026-01-15"),
 	})}
 	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
-		"id":              tftypes.NewValue(tftypes.String, id),
-		"name":            tftypes.NewValue(tftypes.String, "pkg"),
-		"installer_type":  tftypes.NewValue(tftypes.String, "msi"),
-		"source_path":     tftypes.NewValue(tftypes.String, `C:\inst.msi`),
-		"timeout_seconds": tftypes.NewValue(tftypes.Number, 600),
+		"id":                tftypes.NewValue(tftypes.String, id),
+		"name":              tftypes.NewValue(tftypes.String, "pkg"),
+		"installer_type":    tftypes.NewValue(tftypes.String, "msi"),
+		"source_path":       tftypes.NewValue(tftypes.String, `C:\inst.msi`),
+		"timeout_seconds":   tftypes.NewValue(tftypes.Number, 600),
+		"uninstall_command": tftypes.NewValue(tftypes.String, `C:\new-uninstall.exe /S`),
 	})}
 	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw}}
 
@@ -1161,6 +1207,132 @@ func TestLegacyPackageUpdate_PartialStateOnError(t *testing.T) {
 	}
 	if m.InstalledVersion.ValueString() != "9.9.9" {
 		t.Errorf("partial state must carry the observed installed_version (not prior 1.0.0), got %q", m.InstalledVersion.ValueString())
+	}
+	// #553 exemption: uninstall_* are state-only inputs for the next
+	// uninstall and are deliberately NOT restored from prior state on
+	// the partial-failure path — the corrected command must survive
+	// so a later destroy uses it.
+	if m.UninstallCommand.ValueString() != `C:\new-uninstall.exe /S` {
+		t.Errorf("partial state must carry the corrected uninstall_command, got %q", m.UninstallCommand.ValueString())
+	}
+}
+
+// TestLegacyPackageUpdate_UninstallCommandCorrectionPersisted is the
+// #553 acceptance path: correcting uninstall_command is an in-place
+// update whose new value lands in state (and is what the next Delete
+// will run), with no replacement.
+func TestLegacyPackageUpdate_UninstallCommandCorrectionPersisted(t *testing.T) {
+	ctx := context.Background()
+	id := "{01234567-89AB-CDEF-0123-456789ABCDEF}"
+	fake := &fakeLPClient{
+		updateOut: &winclient.LegacyPackageState{
+			ID:               id,
+			ProductID:        id,
+			InstalledVersion: "1.0.0",
+			Installed:        true,
+			InstallDate:      "2026-01-15",
+		},
+	}
+	r := &windowsLegacyPackageResource{lp: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+
+	prior := tfsdk.State{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
+		"id":                tftypes.NewValue(tftypes.String, id),
+		"name":              tftypes.NewValue(tftypes.String, "pkg"),
+		"installer_type":    tftypes.NewValue(tftypes.String, "exe"),
+		"source_path":       tftypes.NewValue(tftypes.String, `C:\inst.exe`),
+		"uninstall_command": tftypes.NewValue(tftypes.String, `C:\wrong-uninstall.exe`),
+		"installed_version": tftypes.NewValue(tftypes.String, "1.0.0"),
+		"installed":         tftypes.NewValue(tftypes.Bool, true),
+		"install_date":      tftypes.NewValue(tftypes.String, "2026-01-15"),
+	})}
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
+		"id":                tftypes.NewValue(tftypes.String, id),
+		"name":              tftypes.NewValue(tftypes.String, "pkg"),
+		"installer_type":    tftypes.NewValue(tftypes.String, "exe"),
+		"source_path":       tftypes.NewValue(tftypes.String, `C:\inst.exe`),
+		"uninstall_command": tftypes.NewValue(tftypes.String, `C:\correct-uninstall.exe /S`),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw}}
+
+	r.Update(ctx, resource.UpdateRequest{Plan: plan, State: prior}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("in-place uninstall_command correction must not error: %v", resp.Diagnostics)
+	}
+	var m windowsLegacyPackageModel
+	if d := resp.State.Get(ctx, &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.UninstallCommand.ValueString() != `C:\correct-uninstall.exe /S` {
+		t.Errorf("state must carry the corrected uninstall_command, got %q", m.UninstallCommand.ValueString())
+	}
+	if m.ID.ValueString() != id {
+		t.Errorf("in-place update must preserve the resource id, got %q", m.ID.ValueString())
+	}
+}
+
+// TestLegacyPackageExeDiscoveryValidator pins the #553 plan-time guard:
+// an exe config with neither display_name_pattern nor
+// uninstall_command is rejected at plan time (previously reachable only
+// at Create, now also reachable by in-place removal of both).
+func TestLegacyPackageExeDiscoveryValidator(t *testing.T) {
+	ctx := context.Background()
+	r := &windowsLegacyPackageResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+	var v legacyPackageExeDiscoveryValidator
+	found := false
+	for _, cv := range r.ConfigValidators(ctx) {
+		if ev, ok := cv.(legacyPackageExeDiscoveryValidator); ok {
+			v, found = ev, true
+		}
+	}
+	if !found {
+		t.Fatal("legacyPackageExeDiscoveryValidator missing from ConfigValidators")
+	}
+	strVal := func(s *string) tftypes.Value {
+		if s == nil {
+			return tftypes.NewValue(tftypes.String, nil)
+		}
+		return tftypes.NewValue(tftypes.String, *s)
+	}
+	sp := func(s string) *string { return &s }
+	unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	cases := []struct {
+		name          string
+		installerType *string
+		pattern       *string
+		command       *string
+		patternRaw    tftypes.Value // optional raw override (unknown cases)
+		wantErr       bool
+	}{
+		{"exe with neither errors", sp("exe"), nil, nil, tftypes.Value{}, true},
+		{"exe with blank pattern and no command errors", sp("exe"), sp("  "), nil, tftypes.Value{}, true},
+		{"exe with pattern is clean", sp("exe"), sp("My App*"), nil, tftypes.Value{}, false},
+		{"exe with command is clean", sp("exe"), nil, sp(`C:\u.exe`), tftypes.Value{}, false},
+		{"msi with neither is clean", sp("msi"), nil, nil, tftypes.Value{}, false},
+		{"unset installer_type is clean", nil, nil, nil, tftypes.Value{}, false},
+		{"exe with unknown pattern is clean (undecidable)", sp("exe"), nil, nil, unknown, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			patternVal := strVal(tc.pattern)
+			if tc.patternRaw.Type() != nil {
+				patternVal = tc.patternRaw
+			}
+			cfg := tfsdk.Config{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
+				"installer_type":       strVal(tc.installerType),
+				"display_name_pattern": patternVal,
+				"uninstall_command":    strVal(tc.command),
+			})}
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfg}, resp)
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Errorf("wantErr=%v, got %v", tc.wantErr, resp.Diagnostics)
+			}
+		})
 	}
 }
 

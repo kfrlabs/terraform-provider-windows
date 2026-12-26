@@ -170,8 +170,10 @@ type LegacyPackageClient interface {
 	Read(ctx context.Context, id string) (*LegacyPackageState, error)
 
 	// Update applies in-place mutations (valid_exit_codes, timeout_seconds,
-	// log_path, environment, keep_log). All other changes are ForceNew at the
-	// resource layer and never reach this method.
+	// log_path, environment, keep_log, and the uninstall-time inputs
+	// uninstall_args, uninstall_command and display_name_pattern — #553).
+	// All other changes are ForceNew at the resource layer and never reach
+	// this method.
 	Update(ctx context.Context, id string, in LegacyPackageInput) (*LegacyPackageState, error)
 
 	// Delete uninstalls the package. MSI uses msiexec /x; EXE prefers
@@ -308,9 +310,11 @@ func (l *LegacyPackageClientImpl) Read(ctx context.Context, id string) (*LegacyP
 }
 
 // Update is a no-op on the Windows host: only state-level fields
-// (valid_exit_codes, timeout_seconds, log_path, environment, keep_log) are
-// updatable in place and they affect future invocations only. The current
-// observed state is refreshed via Read.
+// (valid_exit_codes, timeout_seconds, log_path, environment, keep_log,
+// plus the uninstall-time inputs uninstall_args, uninstall_command and
+// display_name_pattern — #553) are updatable in place and they affect
+// future invocations only. The current observed state is refreshed via
+// Read.
 func (l *LegacyPackageClientImpl) Update(ctx context.Context, id string, _ LegacyPackageInput) (*LegacyPackageState, error) {
 	return l.Read(ctx, id)
 }
