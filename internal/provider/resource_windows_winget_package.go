@@ -435,8 +435,11 @@ func (r *windowsWingetPackageResource) Create(ctx context.Context, req resource.
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
-	// TrackLatest is informational on Install (the client ignores it; there
-	// is no install post-condition in either mode). Null/unknown reads false.
+	// TrackLatest is informational on Install (the client ignores it for
+	// convergence — being behind the latest available is not an install
+	// failure; the client's install post-condition #556 only rejects a
+	// package that is undetected after install or off-pin). Null/unknown
+	// reads false.
 	trackLatest := false
 	if !plan.TrackLatest.IsNull() && !plan.TrackLatest.IsUnknown() {
 		trackLatest = plan.TrackLatest.ValueBool()

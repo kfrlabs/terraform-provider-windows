@@ -144,6 +144,8 @@ func TestMapFeatureKind(t *testing.T) {
 		"unsupported_sku":    FeatureErrorUnsupportedSKU,
 		"timeout":            FeatureErrorTimeout,
 		"invalid_parameter":  FeatureErrorInvalidParameter,
+		"install_failed":     FeatureErrorInstallFailed,
+		"uninstall_failed":   FeatureErrorUninstallFailed,
 		"":                   FeatureErrorUnknown,
 		"weird_kind":         FeatureErrorUnknown,
 	}
@@ -473,6 +475,57 @@ func TestFeatureInstall_DependencyMissing_EC7(t *testing.T) {
 	}
 }
 
+// #556 post-condition: Success=false from the cmdlet must fail loudly as
+// install_failed (with exit_code + observed install_state in context),
+// even though the script Emit-OKs. A success=true payload whose re-read
+// still shows the feature not Installed (Available), or no feature at
+// all, must fail the same way.
+func TestFeatureInstall_NotConverged556(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+	}{
+		{"success false", func() map[string]any {
+			d := fakeInstallData("Web-Server", "Available", false, "Failed")
+			d["success"] = false
+			return d
+		}()},
+		{"success true but still available", fakeInstallData("Web-Server", "Available", false, "Success")},
+		{"success true but feature missing", map[string]any{
+			"feature": nil, "restart_needed": false, "success": true, "exit_code": "Success", "reboot_scheduled": false,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				return featOK(t, tc.data), "", nil
+			})
+			defer restore()
+			f := NewFeatureClient(newFeatTestClient(t))
+			info, result, err := f.Install(context.Background(), FeatureInput{Name: "Web-Server"})
+			if !IsFeatureError(err, FeatureErrorInstallFailed) {
+				t.Fatalf("expected install_failed, got info=%+v result=%+v err=%v", info, result, err)
+			}
+			if info != nil || result != nil {
+				t.Errorf("failed install must not claim success state, got info=%+v result=%+v", info, result)
+			}
+			var fe *FeatureError
+			if !errors.As(err, &fe) {
+				t.Fatalf("expected *FeatureError, got %T", err)
+			}
+			if fe.Context["exit_code"] == "" {
+				t.Errorf("context must carry exit_code, got %v", fe.Context)
+			}
+			if _, ok := fe.Context["install_state"]; !ok {
+				t.Errorf("context must carry observed install_state, got %v", fe.Context)
+			}
+			if !strings.Contains(fe.Message, "did not converge") {
+				t.Errorf("message must not claim success, got %q", fe.Message)
+			}
+		})
+	}
+}
+
 func TestFeatureInstall_BadPayload(t *testing.T) {
 	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		return `{"ok":true,"data":42}` + "\n", "", nil
@@ -564,6 +617,46 @@ func TestFeatureUninstall_PermissionDenied(t *testing.T) {
 	_, _, err := f.Uninstall(context.Background(), FeatureInput{Name: "Web-Server"})
 	if !IsFeatureError(err, FeatureErrorPermission) {
 		t.Errorf("expected permission_denied, got %v", err)
+	}
+}
+
+// #556 post-condition: Success=true but the re-read still shows the
+// feature Installed must fail as uninstall_failed; Success=false must
+// fail the same way even when the feature happens to be gone.
+func TestFeatureUninstall_NotConverged556(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+	}{
+		{"success true but still installed", fakeInstallData("Web-Server", "Installed", false, "Success")},
+		{"success false", func() map[string]any {
+			d := fakeInstallData("Web-Server", "Available", false, "Failed")
+			d["success"] = false
+			return d
+		}()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				return featOK(t, tc.data), "", nil
+			})
+			defer restore()
+			f := NewFeatureClient(newFeatTestClient(t))
+			info, result, err := f.Uninstall(context.Background(), FeatureInput{Name: "Web-Server"})
+			if !IsFeatureError(err, FeatureErrorUninstallFailed) {
+				t.Fatalf("expected uninstall_failed, got info=%+v result=%+v err=%v", info, result, err)
+			}
+			if info != nil || result != nil {
+				t.Errorf("failed uninstall must not claim success state, got info=%+v result=%+v", info, result)
+			}
+			var fe *FeatureError
+			if !errors.As(err, &fe) {
+				t.Fatalf("expected *FeatureError, got %T", err)
+			}
+			if fe.Context["exit_code"] == "" || fe.Context["install_state"] == "" {
+				t.Errorf("context must carry exit_code + observed install_state, got %v", fe.Context)
+			}
+		})
 	}
 }
 
@@ -714,7 +807,13 @@ func TestFeatureUninstall_RestartFlagForwarded(t *testing.T) {
 // for both Install and Uninstall (M2: schedule-failure warning source).
 func TestFeatureInstallUninstall_RebootScheduledParsed(t *testing.T) {
 	for _, op := range []string{"install", "uninstall"} {
-		data := fakeInstallData("Web-Server", "Installed", true, "SuccessRestartRequired")
+		// Uninstall must use the converged (Available) payload now that
+		// #556 rejects a still-Installed re-read as uninstall_failed.
+		state := "Installed"
+		if op == "uninstall" {
+			state = "Available"
+		}
+		data := fakeInstallData("Web-Server", state, true, "SuccessRestartRequired")
 		data["reboot_scheduled"] = true
 		restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 			return featOK(t, data), "", nil

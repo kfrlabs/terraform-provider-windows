@@ -408,6 +408,108 @@ func TestFeatureModifyPlan_CaseOnlyName(t *testing.T) {
 	}
 }
 
+// ModifyPlan drift (#556): a state that knows the feature is NOT
+// installed (Available/Removed persisted after an out-of-band uninstall)
+// must force a non-empty update so the next apply reinstalls, instead of
+// an empty plan against a lying state. Steady Installed=true stays
+// untouched (the #549/#577 case-fold must remain plan-empty) and an
+// unknown state installed is untouched. The drift marking composes AFTER
+// the case-fold: a case-only name with Installed=false folds the name but
+// still marks the computed attributes unknown.
+func TestFeatureModifyPlan_DriftNotInstalled556(t *testing.T) {
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	ctx := context.Background()
+	r := &windowsFeatureResource{}
+
+	run := func(planRaw, stateRaw tftypes.Value) windowsFeatureModel {
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+		}
+		var m windowsFeatureModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+	obj := func(name string, installed, installState tftypes.Value) tftypes.Value {
+		return featObj(map[string]tftypes.Value{
+			"id":              tftypes.NewValue(tftypes.String, "Web-Server"),
+			"name":            tftypes.NewValue(tftypes.String, name),
+			"display_name":    tftypes.NewValue(tftypes.String, "Web Server"),
+			"description":     tftypes.NewValue(tftypes.String, "IIS"),
+			"installed":       installed,
+			"install_state":   installState,
+			"restart_pending": tftypes.NewValue(tftypes.Bool, false),
+		})
+	}
+	knownFalse := tftypes.NewValue(tftypes.Bool, false)
+	knownTrue := tftypes.NewValue(tftypes.Bool, true)
+	available := tftypes.NewValue(tftypes.String, "Available")
+	installedState := tftypes.NewValue(tftypes.String, "Installed")
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+
+	// Drift: identical name, state knows installed=false (Available).
+	got := run(obj("Web-Server", knownFalse, available), obj("Web-Server", knownFalse, available))
+	if !got.Installed.IsUnknown() || !got.InstallState.IsUnknown() {
+		t.Errorf("drift (Available state) must mark installed+install_state unknown to force reinstall, got installed unknown=%v state=%q", got.Installed.IsUnknown(), got.InstallState.ValueString())
+	}
+	if !got.DisplayName.IsUnknown() || !got.Description.IsUnknown() || !got.RestartPending.IsUnknown() {
+		t.Errorf("drift must mark the other pure-Computed attrs unknown too, got %+v", got)
+	}
+
+	// Steady Installed=true: untouched.
+	got = run(obj("Web-Server", knownTrue, installedState), obj("Web-Server", knownTrue, installedState))
+	if got.Installed.IsUnknown() || !got.Installed.ValueBool() || got.InstallState.ValueString() != "Installed" {
+		t.Errorf("steady Installed must stay untouched, got %+v", got)
+	}
+
+	// Unknown state installed: untouched (install_state stays known).
+	got = run(obj("Web-Server", unkBool, available), obj("Web-Server", unkBool, available))
+	if !got.Installed.IsUnknown() || got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Available" {
+		t.Errorf("unknown state installed must be untouched, got %+v", got)
+	}
+
+	// Case-only fold when Installed=true: still folds to plan-empty (#577).
+	got = run(obj("web-server", unkBool, unkStr), obj("Web-Server", knownTrue, installedState))
+	if got.Name.ValueString() != "Web-Server" || got.Installed.IsUnknown() || !got.Installed.ValueBool() ||
+		got.InstallState.ValueString() != "Installed" {
+		t.Errorf("case-only fold with Installed=true must restore state values, got %+v", got)
+	}
+
+	// Null state installed (#556 LOW8): untouched — the plan's known
+	// values stay known (no computed marked unknown), for both an
+	// identical name and a case-only name (fold behaviour as existing:
+	// with computed values present in both plan and state, nothing is
+	// blanked by core here so the plan simply flows through).
+	nullBool := tftypes.NewValue(tftypes.Bool, nil)
+	got = run(obj("Web-Server", knownFalse, available), obj("Web-Server", nullBool, available))
+	if got.Installed.IsUnknown() || got.Installed.ValueBool() || got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Available" {
+		t.Errorf("null state installed must be untouched (plan keeps known false/Available), got %+v", got)
+	}
+	got = run(obj("web-server", knownFalse, available), obj("Web-Server", nullBool, available))
+	if got.Name.ValueString() != "Web-Server" {
+		t.Errorf("null state installed + case-only: name fold must still apply, got %q", got.Name.ValueString())
+	}
+	if got.Installed.IsUnknown() || got.InstallState.IsUnknown() {
+		t.Errorf("null state installed + case-only: computed must not be marked unknown by drift, got %+v", got)
+	}
+
+	// Case-only + drift: name folds, computed attributes marked unknown.
+	got = run(obj("web-server", unkBool, unkStr), obj("Web-Server", knownFalse, available))
+	if got.Name.ValueString() != "Web-Server" {
+		t.Errorf("case+drift: name must still fold to state spelling, got %q", got.Name.ValueString())
+	}
+	if !got.Installed.IsUnknown() || !got.InstallState.IsUnknown() {
+		t.Errorf("case+drift: installed+install_state must be unknown (forces reinstall update), got %+v", got)
+	}
+}
+
 // Second-plan lowercase test (#549): a Create with name="web-server"
 // against a host reporting canonical "Web-Server" must persist
 // name="web-server" (id="Web-Server"), so the next plan with the same

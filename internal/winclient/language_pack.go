@@ -115,7 +115,14 @@ function Get-LanguagePackLive([string]$Tag) {
   } catch {}
   if (-not $installed) {
     try {
-      $pkgs = Get-WindowsPackage -Online -ErrorAction Stop | Where-Object { $_.PackageName -like ('*' + $Tag + '*') }
+      # #556: narrowed from a bare tag substring (could hit unrelated
+      # packages whose name merely contains the tag): require BOTH the tag
+      # substring AND a Language*Pack token in PackageName (the * between
+      # the words allows LanguagePack, Language-Pack and Language Pack
+      # spellings). No real Get-WindowsPackage PackageName samples exist
+      # in this repo to pin an exact ~-delimited form — lab verification
+      # of the exact formats is a follow-up.
+      $pkgs = Get-WindowsPackage -Online -ErrorAction Stop | Where-Object { ($_.PackageName -like ('*' + $Tag + '*')) -and ($_.PackageName -like '*Language*Pack*') }
       if ($pkgs) { $installed = $true }
     } catch {}
   }
@@ -526,6 +533,14 @@ function Invoke-LanguagePackApply(
     }
 
     $live = Get-LanguagePackLive -Tag $Tag
+    # #556 post-condition: Add-WindowsCapability/Add-WindowsPackage may
+    # return without error yet leave the pack uninstalled; fail loudly
+    # instead of recording an installed=false state the next (empty) plan
+    # would never retry.
+    if (-not $live['installed']) {
+      Emit-Err 'install_failed' ('Language pack ' + $Tag + ' is not installed after apply (post-check). See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.') @{ language = $Tag; capability = $capName; phase = 'postcheck' }
+      return
+    }
     if ($reboot) { $live['reboot_required'] = $true }
     Emit-OK $live
   } catch {
@@ -572,6 +587,14 @@ func (l *LanguagePackClientImpl) Create(ctx context.Context, input LanguagePackI
 	if derr != nil {
 		return nil, derr
 	}
+	// #556 Go-side post-condition (defence in depth behind the script-side
+	// postcheck): a live payload reporting not-installed after apply must
+	// fail instead of being persisted as a converged state.
+	if !live.Installed {
+		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
+			fmt.Sprintf("language_pack create: language pack %q is not installed after apply (post-check)", input.Language),
+			nil, map[string]string{"language": input.Language, "phase": "postcheck"})
+	}
 	return stateFromLive(input, live), nil
 }
 
@@ -593,6 +616,12 @@ func (l *LanguagePackClientImpl) Update(ctx context.Context, input LanguagePackI
 	if derr != nil {
 		return nil, derr
 	}
+	// #556 Go-side post-condition, mirroring Create (see there).
+	if !live.Installed {
+		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
+			fmt.Sprintf("language_pack update: language pack %q is not installed after apply (post-check)", input.Language),
+			nil, map[string]string{"language": input.Language, "phase": "postcheck"})
+	}
 	return stateFromLive(input, live), nil
 }
 
@@ -612,18 +641,22 @@ function Remove-LanguagePack([string]$Tag) {
     }
     $capName = ('Language.Basic~~~' + $Tag + '~0.0.1.0')
     $live = Get-LanguagePackLive -Tag $Tag
-    if (-not $live['installed']) {
-      Emit-OK ([ordered]@{ removed = $false; reason = 'not_installed'; language = $Tag })
-      return
-    }
+    # Guards run BEFORE any cleanup loop (and before the not-installed
+    # early return below): a protected language (en-US above, or the
+    # active system UI language here) must never be partially stripped,
+    # including optional FoDs/DISM packages on a retry where the Basic
+    # capability is already gone. Previously the not-installed path
+    # returned success before this guard and before the cleanup loops,
+    # leaking optional FoDs/DISM residue on every retry.
     $sysNow = [string]$live['system_ui_language']
     if ($sysNow -ne '' -and ($sysNow -eq $Tag)) {
       Emit-Err 'remove_failed' ('Refusing to remove the active system UI language ' + $Tag + '. Change the system UI language first.') @{ language = $Tag }
       return
     }
     $removed = $false
+    $removeFailures = @()
     try {
-      $cap = Get-WindowsCapability -Online -Name $capName -ErrorAction SilentlyContinue
+      $cap = Get-WindowsCapability -Online -Name $capName -ErrorAction Stop
       if ($cap -and $cap.State -eq 'Installed') {
         $null = Remove-WindowsCapability -Online -Name $capName -ErrorAction Stop
         $removed = $true
@@ -632,25 +665,72 @@ function Remove-LanguagePack([string]$Tag) {
       Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; capability = $capName; phase = 'remove_capability' }
       return
     }
-    # Best-effort optional FoDs for this tag (installed via
+    # Optional FoDs for this tag (installed via
     # install_speech/install_handwriting/install_ocr): leaving them behind
     # would leak Language.Speech/Handwriting/OCR capabilities on destroy.
+    # #556: failures used to be swallowed by bare catch{} blocks; they are
+    # now collected and surfaced as remove_failed below. Enumerations use
+    # -ErrorAction Stop inside the collecting try blocks so enumeration
+    # failures surface too instead of making the catch unreachable (a
+    # catalog-absent per-name Get returns an empty-Name object rather than
+    # throwing — capability.go relies on the same signal — so absent
+    # optionals still skip cleanly). These loops run even when the Basic
+    # capability/DISM detection already reports not-installed, so a retry
+    # converges residue instead of leaking it behind an early success.
     foreach ($opt in @('Language.Speech~~~' + $Tag + '~0.0.1.0', 'Language.Handwriting~~~' + $Tag + '~0.0.1.0', 'Language.OCR~~~' + $Tag + '~0.0.1.0')) {
       try {
-        $oc = Get-WindowsCapability -Online -Name $opt -ErrorAction SilentlyContinue
+        $oc = Get-WindowsCapability -Online -Name $opt -ErrorAction Stop
         if ($oc -and $oc.State -eq 'Installed') {
-          try { $null = Remove-WindowsCapability -Online -Name $opt -ErrorAction Stop; $removed = $true } catch {}
+          try { $null = Remove-WindowsCapability -Online -Name $opt -ErrorAction Stop; $removed = $true } catch { $removeFailures += ($opt + ': ' + $_.Exception.Message) }
         }
-      } catch {}
+      } catch { $removeFailures += ($opt + ': ' + $_.Exception.Message) }
     }
-    # Best-effort DISM packages matching the tag (source installs).
+    # DISM packages matching the tag (source installs). Same #556
+    # narrowing as Get-LanguagePackLive: tag substring AND a
+    # Language*Pack token, never either alone on an unrelated package.
+    # Names actually removed are collected for the exact-names postcheck.
+    $removedDisms = @()
     try {
-      $pkgs = Get-WindowsPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.PackageName -like ('*' + $Tag + '*') }
+      $pkgs = Get-WindowsPackage -Online -ErrorAction Stop | Where-Object { ($_.PackageName -like ('*' + $Tag + '*')) -and ($_.PackageName -like '*Language*Pack*') }
       foreach ($p in $pkgs) {
-        try { $null = Remove-WindowsPackage -Online -PackageName $p.PackageName -NoRestart -ErrorAction Stop; $removed = $true } catch {}
+        try { $null = Remove-WindowsPackage -Online -PackageName $p.PackageName -NoRestart -ErrorAction Stop; $removed = $true; $removedDisms += [string]$p.PackageName } catch { $removeFailures += ([string]$p.PackageName + ': ' + $_.Exception.Message) }
       }
-    } catch {}
-    Emit-OK ([ordered]@{ removed = [bool]$removed; reason = 'removed'; language = $Tag })
+    } catch { $removeFailures += $_.Exception.Message }
+    if ($removeFailures.Count -gt 0) {
+      Emit-Err 'remove_failed' ('Failed to remove one or more optional/DISM components for language pack ' + $Tag + ': ' + ($removeFailures -join '; ') + '. See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.') @{ language = $Tag; phase = 'remove_optional'; failures = ($removeFailures -join '; ') }
+      return
+    }
+    # #556 post-delete verification: re-read live state; Basic, any
+    # optional FoD (speech/handwriting/OCR live flags — the same
+    # capability enumeration that removed them, so no separate name
+    # re-enumeration is needed for FoDs), or any DISM package name removed
+    # above that is still enumerated must fail loudly, not green-destroy.
+    $liveAfter = Get-LanguagePackLive -Tag $Tag
+    $stillPresent = @()
+    if ($liveAfter['installed']) { $stillPresent += $capName }
+    if ($liveAfter['speech_installed']) { $stillPresent += ('Language.Speech~~~' + $Tag + '~0.0.1.0') }
+    if ($liveAfter['handwriting_installed']) { $stillPresent += ('Language.Handwriting~~~' + $Tag + '~0.0.1.0') }
+    if ($liveAfter['ocr_installed']) { $stillPresent += ('Language.OCR~~~' + $Tag + '~0.0.1.0') }
+    if ($removedDisms.Count -gt 0) {
+      try {
+        $pkgsAfter = Get-WindowsPackage -Online -ErrorAction Stop
+        foreach ($rn in $removedDisms) {
+          if ($pkgsAfter | Where-Object { $_.PackageName -eq $rn }) { $stillPresent += $rn }
+        }
+      } catch { $removeFailures += $_.Exception.Message }
+    }
+    if ($stillPresent.Count -gt 0 -or $removeFailures.Count -gt 0) {
+      $postDetail = @()
+      if ($stillPresent.Count -gt 0) { $postDetail += ('still present: ' + ($stillPresent -join '; ')) }
+      if ($removeFailures.Count -gt 0) { $postDetail += ('DISM re-enumeration failed: ' + ($removeFailures -join '; ')) }
+      Emit-Err 'remove_failed' ('Language pack ' + $Tag + ' is still present after removal (post-check): ' + ($postDetail -join '; ') + '.') @{ language = $Tag; capability = $capName; phase = 'postcheck' }
+      return
+    }
+    if (-not $live['installed'] -and -not $removed) {
+      Emit-OK ([ordered]@{ removed = $false; installed = $false; reason = 'not_installed'; language = $Tag })
+      return
+    }
+    Emit-OK ([ordered]@{ removed = [bool]$removed; installed = [bool]$liveAfter['installed']; reason = 'removed'; language = $Tag })
   } catch {
     Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; phase = 'remove' }
   }
@@ -667,12 +747,37 @@ func (l *LanguagePackClientImpl) Delete(ctx context.Context, language string) er
 		return NewLanguagePackError(LanguagePackErrorInvalidLanguageTag, "language_pack: language tag is empty", nil, nil)
 	}
 	script := psLanguagePackDeleteBody + "\nRemove-LanguagePack -Tag " + psQuote(language) + "\n"
-	_, err := l.runLanguagePackEnvelope(ctx, "delete", language, script)
+	resp, err := l.runLanguagePackEnvelope(ctx, "delete", language, script)
 	if err != nil {
 		if IsLanguagePackError(err, LanguagePackErrorNotFound) || IsLanguagePackError(err, LanguagePackErrorNotInstalled) {
 			return nil
 		}
 		return fmt.Errorf("language_pack delete: %w", err)
+	}
+	// #556 Go-side post-condition (defence in depth behind the script-side
+	// postcheck): the delete script returns the post-delete live
+	// `installed` flag in its payload on every success path. Present-true
+	// is remove_failed; present-false passes. A non-null payload WITHOUT
+	// the flag is a malformed/incomplete post-check response — surfaced
+	// as `unknown` (the catch-all LanguagePackErrorKind) rather than
+	// silently decoded to false and treated as converged.
+	if resp != nil && len(resp.Data) > 0 && string(resp.Data) != "null" {
+		var payload struct {
+			Installed *bool `json:"installed"`
+		}
+		if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+			return NewLanguagePackError(LanguagePackErrorUnknown, "language_pack delete: failed to parse delete payload", jerr, map[string]string{"language": language})
+		}
+		if payload.Installed == nil {
+			return NewLanguagePackError(LanguagePackErrorUnknown,
+				fmt.Sprintf("language_pack delete: delete payload for %q is missing the post-check `installed` flag", language),
+				nil, map[string]string{"language": language, "phase": "postcheck"})
+		}
+		if *payload.Installed {
+			return NewLanguagePackError(LanguagePackErrorRemoveFailed,
+				fmt.Sprintf("language_pack delete: language pack %q is still installed after removal (post-check)", language),
+				nil, map[string]string{"language": language, "phase": "postcheck"})
+		}
 	}
 	return nil
 }

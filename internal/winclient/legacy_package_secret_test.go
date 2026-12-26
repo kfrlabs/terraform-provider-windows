@@ -110,6 +110,108 @@ func TestLPCreateScript_SecretMergeAndLogLifecycle(t *testing.T) {
 	}
 }
 
+// #556 post-conditions: an undetectable install (zero matched entries)
+// and an EXE adoption (matched set unchanged from the pre-install
+// snapshot) must fail loudly as install_not_detected and keep the log —
+// the failure branch emits before any log deletion and contains no
+// log-path deletion at all. The EXE snapshot is captured before the
+// installer executes; MSI (ProductCode-keyed) is exempt.
+func TestLPCreateScript_PostConditionInstallNotDetected556(t *testing.T) {
+	body := lpCreateScript()
+
+	zeroIdx := strings.Index(body, "if ($entries.Count -eq 0) {")
+	if zeroIdx < 0 {
+		t.Fatal("create script is missing the zero-entry branch")
+	}
+	adoptIdx := strings.Index(body, "$preInstallTuples.Count -gt 0")
+	if adoptIdx < 0 {
+		t.Fatal("create script is missing the EXE adoption guard")
+	}
+	zeroBranch := body[zeroIdx:adoptIdx]
+	if !strings.Contains(zeroBranch, `Emit-Err 'install_not_detected'`) {
+		t.Errorf("zero-entry branch must Emit-Err install_not_detected, got:\n%s", zeroBranch)
+	}
+	if !strings.Contains(zeroBranch, "log_path = $logPath") {
+		t.Errorf("zero-entry error must point at log_path, got:\n%s", zeroBranch)
+	}
+	if strings.Contains(zeroBranch, "Remove-Item -LiteralPath $logPath") {
+		t.Errorf("zero-entry branch must NOT delete the log (#556), got:\n%s", zeroBranch)
+	}
+
+	// Adoption guard: EXE-only, deterministic joined-tuple compare (not
+	// Compare-Object set semantics, which collapse duplicate tuples),
+	// keeps the log.
+	guard := body[adoptIdx : strings.Index(body[adoptIdx:], "if ($installerType -eq 'exe' -and $entries.Count -gt 1)")+adoptIdx]
+	for _, want := range []string{"$postTuples", "($preInstallTuples -join [Environment]::NewLine)", "-ceq ($postTuples -join [Environment]::NewLine)", `Emit-Err 'install_not_detected'`, "matches = $adoptNames", "log_path = $logPath"} {
+		if !strings.Contains(guard, want) {
+			t.Errorf("adoption guard is missing %q", want)
+		}
+	}
+	if strings.Contains(guard, "Compare-Object -ReferenceObject $preInstallTuples") {
+		t.Errorf("adoption compare must be the deterministic joined-tuple -ceq, not Compare-Object (#556 LOW5), got:\n%s", guard)
+	}
+	// Duplicate-tuple determinism: both tuple projections carry the
+	// registry key identity (PSChildName), so two entries with identical
+	// DisplayName/Version/Publisher but different keys form distinct
+	// tuples in both the snapshot and the post-install projection.
+	if n := strings.Count(body, "([string]$_.PSChildName) + '|' + ([string]$_.DisplayName)"); n != 2 {
+		t.Errorf("snapshot+post tuples must both include PSChildName key identity (found %d projections, want 2)", n)
+	}
+	if strings.Contains(guard, "Remove-Item -LiteralPath $logPath") {
+		t.Errorf("adoption guard must NOT delete the log (#556), got:\n%s", guard)
+	}
+	if !strings.Contains(body, "$installerType -eq 'exe' -and $preInstallTuples.Count -gt 0") {
+		t.Error("adoption guard must be EXE-only (MSI ProductCode path exempt)")
+	}
+
+	// Snapshot capture precedes the installer invocation and uses the
+	// same effective search as the post-install read-back.
+	snapIdx := strings.Index(body, "$preEntries = @(Get-LpUninstallEntry -Id $lpSearchId -Type 'exe' -Pattern $lpSearchPattern -MatchMode $lpSearchMode)")
+	execIdx := strings.Index(body, "$r = Invoke-LpProcess -FilePath $exe")
+	if snapIdx < 0 {
+		t.Fatal("create script is missing the pre-install EXE snapshot capture")
+	}
+	if execIdx < 0 || snapIdx > execIdx {
+		t.Errorf("EXE snapshot (idx %d) must be captured before installer exec (idx %d)", snapIdx, execIdx)
+	}
+	if !strings.Contains(body, "DisplayVersion") || !strings.Contains(body, "Publisher") {
+		t.Error("snapshot/post tuples must carry DisplayName+DisplayVersion+Publisher")
+	}
+
+	// Effective-search compat (#556 MEDIUM 1): with a pattern, the search
+	// is the pattern+mode search (unchanged); without one
+	// (uninstall_command-only installs), it falls back to the exact
+	// cfg.name search in BOTH the snapshot and the step-7 read-back.
+	for _, want := range []string{
+		"$lpSearchPattern = [string]$cfg.display_name_pattern",
+		"$lpSearchId = [string]$cfg.name",
+		"$searchId = $lpSearchId; $searchPattern = $lpSearchPattern",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("effective EXE search is missing %q (#556 compat fallback)", want)
+		}
+	}
+
+	// Snapshot failure cleanup (#556 LOW4): a downloaded installer is
+	// removed when the snapshot enumeration fails, mirroring the other
+	// pre-execution failure paths.
+	catchIdx := strings.Index(body, "invalid EXE install search")
+	envIdx := strings.Index(body, "# Environment overrides")
+	if catchIdx < 0 || envIdx < 0 || catchIdx > envIdx {
+		t.Fatal("snapshot catch region not found between snapshot and env overrides")
+	}
+	catchRegion := body[catchIdx:envIdx]
+	if !strings.Contains(catchRegion, "if ($downloaded) { Remove-LpDownload $installerPath }") {
+		t.Errorf("snapshot catch must Remove-LpDownload a downloaded installer before returning, got:\n%s", catchRegion)
+	}
+
+	// Both new failures precede the success-path log deletion (step 8).
+	delIdx := strings.LastIndex(body, "Remove-Item -LiteralPath $logPath")
+	if idx := strings.Index(body, `Emit-Err 'install_not_detected'`); idx < 0 || idx > delIdx {
+		t.Error("install_not_detected failures must precede the success log deletion")
+	}
+}
+
 func TestLPDeleteScript_HonorsKeepLog(t *testing.T) {
 	for _, want := range []string{
 		`if (-not $cfg.keep_log) {`,

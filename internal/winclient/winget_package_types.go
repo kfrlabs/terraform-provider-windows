@@ -65,6 +65,13 @@ const (
 	// the package is still behind the latest known catalog version.
 	WingetPackageErrorUpgradeNotConverged = "upgrade_not_converged"
 
+	// WingetPackageErrorInstallNotConverged is returned when Install
+	// completes without error but the package is not detected afterwards
+	// (empty installed version from the script's fabricated empty re-read)
+	// or the installed version does not match the pinned version (#556).
+	// The Install counterpart of upgrade_not_converged.
+	WingetPackageErrorInstallNotConverged = "install_not_converged"
+
 	// WingetPackageErrorUnknown is returned for unexpected PowerShell errors
 	// or SSH transport failures not matching any of the above categories.
 	WingetPackageErrorUnknown = "unknown"
@@ -111,6 +118,7 @@ var (
 	ErrWingetPackageCatalogError        = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorCatalogError}
 	ErrWingetPackageResourceInUse       = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorResourceInUse}
 	ErrWingetPackageUpgradeNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUpgradeNotConverged}
+	ErrWingetPackageInstallNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorInstallNotConverged}
 	ErrWingetPackageUnknown             = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUnknown}
 )
 

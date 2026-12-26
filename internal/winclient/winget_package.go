@@ -544,7 +544,8 @@ func wpMapKind(k string) WingetPackageErrorKind {
 		WingetPackageErrorSourceUnreachable,
 		WingetPackageErrorCatalogError,
 		WingetPackageErrorResourceInUse,
-		WingetPackageErrorUpgradeNotConverged:
+		WingetPackageErrorUpgradeNotConverged,
+		WingetPackageErrorInstallNotConverged:
 		return WingetPackageErrorKind(k)
 	default:
 		return WingetPackageErrorUnknown
@@ -670,6 +671,34 @@ func (w *WingetPackageClientImpl) runRetryable(ctx context.Context, op, pkgID, s
 // WingetPackageClient interface implementation
 // ---------------------------------------------------------------------------
 
+// wpEmptyVersionError builds the #556 empty-version post-condition error
+// for Install/Update (same kind per operation, distinct message/context).
+// The install/upgrade scripts fabricate an empty state (Name == "") when
+// their re-read misses the package entirely ("not detected" — retrying
+// the apply may converge). A present row whose version winget cannot
+// report (Name != "" but InstalledVersion == "", even after the export
+// fallback) is "detected but undetectable": retrying will keep failing
+// until the version becomes detectable, so the remediation differs. The
+// distinction rides on the parsed state's Name (the fabricated empty
+// state carries ""); the context records it as detected=true/false.
+func wpEmptyVersionError(op, pkgID, desired string, state *WingetPackageState, kind WingetPackageErrorKind) error {
+	detected := state != nil && state.Name != ""
+	ectx := map[string]string{
+		"package_id":        pkgID,
+		"installed_version": "",
+		"desired_version":   desired,
+		"detected":          fmt.Sprintf("%t", detected),
+	}
+	if detected {
+		return NewWingetPackageError(kind,
+			fmt.Sprintf("winget %s of %q did not converge: the package is detected but its installed version could not be determined (winget reported no version; this will fail every %s until the version is detectable — inspect \"winget list\" output on the host)", op, pkgID, op),
+			nil, ectx)
+	}
+	return NewWingetPackageError(kind,
+		fmt.Sprintf("winget %s of %q did not converge: the package is not detected after %s (installed version is empty; re-run terraform apply to retry, and if it persists check the winget output on the host)", op, pkgID, op),
+		nil, ectx)
+}
+
 // Install adds a new package via "winget install". The PowerShell script
 // includes EC-1 (winget pre-flight) and EC-2 (existence pre-flight). Always
 // uses --silent, --scope machine, and auto-accepts agreements.
@@ -683,7 +712,27 @@ func (w *WingetPackageClientImpl) Install(ctx context.Context, input WingetPacka
 	if err != nil {
 		return nil, err
 	}
-	return parseWPState(resp)
+	state, err := parseWPState(resp)
+	if err != nil {
+		return nil, err
+	}
+	// #556 post-condition (mirrors Update): winget can exit 0 (or a benign
+	// no-op code) yet leave the package undetected — the install script
+	// fabricates an empty installed_version when its re-read misses — or
+	// at a version other than the pin. Recording either as converged
+	// would leave a state lie followed by perpetual No changes plans, so
+	// both fail loudly as install_not_converged instead. TrackLatest
+	// stays informational on Install (never a post-condition here).
+	if state == nil || state.InstalledVersion == "" {
+		return nil, wpEmptyVersionError("install", input.PackageID, input.Version, state, WingetPackageErrorInstallNotConverged)
+	}
+	if input.Version != "" && !WingetVersionsEqual(input.Version, state.InstalledVersion) {
+		return nil, NewWingetPackageError(WingetPackageErrorInstallNotConverged,
+			fmt.Sprintf("winget install of %q did not converge: version %q requested but %q is installed (re-run terraform apply to retry; if it persists, uninstall the package and install the requested version)", input.PackageID, input.Version, state.InstalledVersion),
+			nil,
+			map[string]string{"package_id": input.PackageID, "installed_version": state.InstalledVersion, "desired_version": input.Version})
+	}
+	return state, nil
 }
 
 // Read retrieves the current installed state via "winget list --exact".
@@ -880,12 +929,25 @@ func (w *WingetPackageClientImpl) Update(ctx context.Context, input WingetPackag
 	if err != nil {
 		return nil, err
 	}
+	// #556: a fabricated-empty re-read (installed version empty or state
+	// missing) after upgrade means the upgrade did nothing detectable —
+	// pinned, tracked or legacy — so it fails loudly as
+	// upgrade_not_converged instead of slipping past the guarded checks
+	// below (which kept requiring InstalledVersion != ""). Previously an
+	// unpinned empty-after-upgrade result was recorded as converged.
+	if state == nil || state.InstalledVersion == "" {
+		desired := input.Version
+		if desired == "" {
+			desired = "latest"
+		}
+		return nil, wpEmptyVersionError("upgrade", input.PackageID, desired, state, WingetPackageErrorUpgradeNotConverged)
+	}
 	// Post-condition: winget reports benign no-op codes when it cannot
 	// move (e.g. installer-technology change requiring uninstall +
 	// reinstall). Recording the pin as satisfied would leave a state lie
 	// followed by perpetual No changes plans (aggressive CLI campaign,
 	// 2026-11-17), so a pin that is still unmet is a loud error instead.
-	if input.Version != "" && state != nil && state.InstalledVersion != "" &&
+	if input.Version != "" &&
 		!WingetVersionsEqual(input.Version, state.InstalledVersion) {
 		return nil, NewWingetPackageError(WingetPackageErrorUpgradeNotConverged,
 			fmt.Sprintf("winget upgrade of %q did not converge: version %q requested but %q is installed (winget cannot upgrade across installer technologies — uninstall the package and install the requested version)", input.PackageID, input.Version, state.InstalledVersion),
@@ -896,7 +958,8 @@ func (w *WingetPackageClientImpl) Update(ctx context.Context, input WingetPackag
 	// upgrade (Version == "" && TrackLatest). The pinned branch above wins
 	// whenever Version != "" (TrackLatest is ignored there), and a legacy
 	// Version == "" && !TrackLatest call keeps today's upgrade-to-latest
-	// behaviour with no post-condition. An empty AvailableVersion (probe
+	// behaviour with no post-condition except the missing/empty-version
+	// detection above (#556). An empty AvailableVersion (probe
 	// degraded / ARP-only) accepts: non-convergence cannot be proven.
 	if input.Version == "" && input.TrackLatest && state != nil && state.InstalledVersion != "" &&
 		state.AvailableVersion != "" && WingetVersionIsNewer(state.AvailableVersion, state.InstalledVersion) {

@@ -702,6 +702,49 @@ if ($cfg.valid_exit_codes -and (@($cfg.valid_exit_codes)).Count -gt 0) {
 $timeout = 1800
 if ($cfg.timeout_seconds -and [int]$cfg.timeout_seconds -gt 0) { $timeout = [int]$cfg.timeout_seconds }
 
+# 5b) EXE effective search + adoption snapshot (#556): the install
+# read-back in step 7 searches by display_name_pattern when one is set;
+# uninstall_command-only EXE installs (no pattern — a supported shape, see
+# the step-0 validation above and the provider's conditional rule) fall
+# back to an EXACT cfg.name DisplayName search, mirroring the pre-#556
+# idOut=cfg.name behaviour for that shape. Both the snapshot here and the
+# step-7 read-back use this same effective search ($lpSearchId /
+# $lpSearchPattern / $lpSearchMode) so the adoption comparison below stays
+# consistent. The snapshot records PSChildName|DisplayName|DisplayVersion|
+# Publisher tuples BEFORE the installer runs; the post-install check in
+# step 7 fails loudly when the matched set is exactly this pre-set, i.e.
+# the installer merely adopted a pre-existing entry instead of installing
+# anything new. Tradeoff (deliberate): a same-version in-place reinstall
+# over an existing entry also fails loudly rather than silently adopting
+# it — remove the pre-existing match or narrow the search first, then
+# re-apply. The tuple does not distinguish the 64-bit vs WOW6432Node hive
+# for identical keys, so a cross-hive duplicate compares equal and fails
+# loudly (the safe direction). MSI is exempt: its ProductCode-keyed
+# read-back cannot adopt an unrelated entry. Snapshot runs before the
+# environment overrides below so its failure return cannot leak overridden
+# variables into the persistent session.
+$lpSearchId = ''
+$lpSearchPattern = ''
+$lpSearchMode = [string]$cfg.display_name_match
+if ($installerType -eq 'exe') {
+  if (-not [string]::IsNullOrEmpty([string]$cfg.display_name_pattern)) {
+    $lpSearchPattern = [string]$cfg.display_name_pattern
+  } else {
+    $lpSearchId = [string]$cfg.name
+  }
+}
+$preInstallTuples = @()
+if ($installerType -eq 'exe') {
+  try {
+    $preEntries = @(Get-LpUninstallEntry -Id $lpSearchId -Type 'exe' -Pattern $lpSearchPattern -MatchMode $lpSearchMode)
+    $preInstallTuples = @($preEntries | ForEach-Object { ([string]$_.PSChildName) + '|' + ([string]$_.DisplayName) + '|' + ([string]$_.DisplayVersion) + '|' + ([string]$_.Publisher) } | Sort-Object)
+  } catch {
+    Emit-Err 'invalid_parameter' ("invalid EXE install search (pattern='" + $lpSearchPattern + "', exact_name='" + $lpSearchId + "', display_name_match='" + $lpSearchMode + "'): " + $_.Exception.Message) @{ pattern = $lpSearchPattern; display_name_match = $lpSearchMode }
+    if ($downloaded) { Remove-LpDownload $installerPath }
+    return
+  }
+}
+
 # Environment overrides (process scope; restored after exec)
 $envSnapshot = @{}
 if ($cfg.environment) {
@@ -756,8 +799,8 @@ if ($valid -notcontains $exitCode) {
 # before the success cleanup in step 8, keeping the log for troubleshooting.
 $searchId = ''
 $searchPattern = ''
-if ($installerType -eq 'msi') { $searchId = $productId } else { $searchPattern = [string]$cfg.display_name_pattern }
-$searchMode = [string]$cfg.display_name_match
+if ($installerType -eq 'msi') { $searchId = $productId } else { $searchId = $lpSearchId; $searchPattern = $lpSearchPattern }
+$searchMode = $lpSearchMode
 try { $entries = @(Get-LpUninstallEntry -Id $searchId -Type $installerType -Pattern $searchPattern -MatchMode $searchMode) }
 catch {
   Emit-Err 'invalid_parameter' ("invalid display_name_pattern '" + $searchPattern + "' for display_name_match '" + $searchMode + "': " + $_.Exception.Message) @{ pattern = $searchPattern; display_name_match = $searchMode }
@@ -765,25 +808,34 @@ catch {
 }
 
 if ($entries.Count -eq 0) {
-  # Installer reported success but the entry is not detectable. Surface a
-  # minimal state so Terraform records the resource and a subsequent Read
-  # can flag drift if needed.
+  # Installer reported success but the entry is not detectable (#556):
+  # fail loudly and keep the log (the error context points at log_path)
+  # instead of recording a phantom installed=false state and deleting the
+  # only troubleshooting evidence.
+  Emit-Err 'install_not_detected' ("installer reported success but no Uninstall registry entry for the expected product was detected after install (installer_type=" + $installerType + "); see the installer log for details") @{ log_path = $logPath }
   if ($downloaded -and (Test-Path -LiteralPath $installerPath)) {
     Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
   }
-  if (-not $cfg.keep_log) {
-    Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
-  }
-  $idOut = if ($installerType -eq 'msi') { $productId } else { [string]$cfg.name }
-  Emit-OK ([ordered]@{
-    id                = $idOut
-    product_id        = $productId
-    log_path          = $logPath
-    installed_version = ''
-    installed         = $false
-    install_date      = ''
-  })
   return
+}
+if ($installerType -eq 'exe' -and $preInstallTuples.Count -gt 0) {
+  # #556 adoption guard (EXE installs — pattern search or exact-name
+  # fallback; see the 5b snapshot): the matched set is exactly the
+  # pre-install set — no new or changed tuple — so the installer adopted
+  # a pre-existing entry (or changed nothing). Fail loudly and keep the
+  # log instead of green-lighting. Comparison is a deterministic join of
+  # the sorted tuples (multiset by construction, identical on PS 5.1 and
+  # pwsh) rather than Compare-Object set semantics, which would collapse
+  # duplicate tuples.
+  $postTuples = @($entries | ForEach-Object { ([string]$_.PSChildName) + '|' + ([string]$_.DisplayName) + '|' + ([string]$_.DisplayVersion) + '|' + ([string]$_.Publisher) } | Sort-Object)
+  if ((($preInstallTuples -join [Environment]::NewLine) -ceq ($postTuples -join [Environment]::NewLine))) {
+    $adoptNames = ($entries | ForEach-Object { [string]$_.DisplayName }) -join '; '
+    Emit-Err 'install_not_detected' ("installer reported success but the Uninstall registry entries matching the install search are unchanged from before the install — a pre-existing installation was adopted rather than a new install detected: " + $adoptNames + "; remove the pre-existing match or narrow the search (display_name_pattern), then re-apply; see the installer log for details") @{ log_path = $logPath; matches = $adoptNames }
+    if ($downloaded -and (Test-Path -LiteralPath $installerPath)) {
+      Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
+    }
+    return
+  }
 }
 if ($installerType -eq 'exe' -and $entries.Count -gt 1) {
   $names = ($entries | ForEach-Object { [string]$_.DisplayName }) -join '; '

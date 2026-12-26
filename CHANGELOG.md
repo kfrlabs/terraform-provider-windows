@@ -60,6 +60,34 @@ All notable changes to this project will be documented in this file.
   longer collapse onto a coexisting pool named `ab`. App-pool creation
   still receives the literal configured name. No schema change; names
   without a backtick are unaffected.
+- `windows_feature`, `windows_legacy_package`, `windows_language_pack`
+  and `windows_winget_package` (#556): apply/delete now fail loudly when
+  a post-condition is unmet instead of recording a false success.
+  `windows_feature`: a `Success=false` cmdlet result, a feature still not
+  `Installed` after install, or still `Installed` after uninstall is an
+  error (`install_failed` / `uninstall_failed`), and a persisted
+  not-installed state now forces a reinstall update on the next plan.
+  `windows_legacy_package`: an installer that reports success but leaves
+  no detectable Uninstall entry — including an EXE install that merely
+  adopts a pre-existing matching entry unchanged — is now
+  `install_not_detected` and keeps the installer log. EXE installs
+  configured with `uninstall_command` only (no `display_name_pattern`)
+  keep working: they are read back by an exact `name` match, and now fail
+  loudly only when no entry with that exact name is detected.
+  `windows_language_pack`:
+  Add is verified installed afterwards and Delete is verified removed
+  afterwards (`install_failed` / `remove_failed`); previously swallowed
+  optional-FoD/DISM removal errors now surface, and DISM package matching
+  requires both the tag and a `Language*Pack` token. Delete also cleans
+  up optional-FoD/DISM residue on retries where the pack itself is
+  already gone. `windows_winget_package`:
+  a package missing or off-pin after install is `install_not_converged`
+  (and an empty version after upgrade is `upgrade_not_converged` even
+  unpinned). Packages whose installed version winget cannot report will
+  now fail every install/upgrade until the version is detectable.
+  Breaking-ish: previously-green applies may now fail when
+  the post-condition is unmet; re-running `terraform apply` converges
+  once the cause is fixed. No schema change.
 
 ## [0.7.0] - 2026-12-24
 

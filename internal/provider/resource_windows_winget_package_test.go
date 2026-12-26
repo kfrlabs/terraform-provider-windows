@@ -1734,6 +1734,38 @@ func TestWingetPackageCreate_TrackLatestTranslation(t *testing.T) {
 	}
 }
 
+// #556: the winclient Install post-condition (install_not_converged when
+// the package is undetected or off-pin after install) must surface as a
+// Create error diagnostic — the provider needs no post-check of its own,
+// it already propagates client errors without writing state.
+func TestWingetPackageCreate_InstallNotConverged556(t *testing.T) {
+	schemaResp := wpTrackSchemaResp(t)
+	fake := &deadlineWPClient{
+		installErr: winclient.NewWingetPackageError(winclient.WingetPackageErrorInstallNotConverged,
+			"winget install of \"Microsoft.PowerShell\" did not converge: the package is not detected after install (installed version is empty)",
+			nil,
+			map[string]string{"package_id": "Microsoft.PowerShell", "installed_version": "", "desired_version": "7.7.0"}),
+	}
+	r := &windowsWingetPackageResource{wp: fake}
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: wpObj(wpTrackBase(map[string]tftypes.Value{
+		"version":      wpTrackStr("7.7.0"),
+		"track_latest": wpTrackBool(false),
+		"id":           tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	}))}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("install_not_converged from the client must surface as a Create error diagnostic")
+	}
+	detail := ""
+	for _, d := range resp.Diagnostics {
+		detail += d.Summary() + " / " + d.Detail() + "\n"
+	}
+	if !strings.Contains(detail, "install_not_converged") {
+		t.Errorf("error diag must carry the install_not_converged kind, got:\n%s", detail)
+	}
+}
+
 func wpTrackUpdateRun(t *testing.T, fake *deadlineWPClient, planOver, stateOver map[string]tftypes.Value) (*resource.UpdateResponse, windowsWingetPackageModel, bool) {
 	t.Helper()
 	schemaResp := wpTrackSchemaResp(t)
