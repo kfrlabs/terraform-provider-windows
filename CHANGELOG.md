@@ -18,8 +18,9 @@ All notable changes to this project will be documented in this file.
   `-Server` splatted onto every cmdlet, and a shared error
   taxonomy (`not_found`, `already_exists`, `permission_denied`,
   `server_unreachable`, `authentication_failed`, `invalid_input`,
-  `module_missing`, `unknown`). No `windows_ad_*` resource ships
-  yet — `windows_ad_organizational_unit` (#532) is first. The
+  `module_missing`, `unknown`). This foundation is the shared
+  prelude for the `windows_ad_*` resources; `windows_ad_user` is
+  the first of them to ship on it. The
   second hop is required when the SSH target is a member server:
   a public-key SSH session carries no network credentials, so
   without this block AD cmdlets only work when the SSH target is

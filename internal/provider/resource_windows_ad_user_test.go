@@ -556,10 +556,14 @@ func TestADUserAccountExpirationDateValidator(t *testing.T) {
 		v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("account_expiration_date"), ConfigValue: val}, resp)
 		return resp.Diagnostics.HasError()
 	}
-	for _, skip := range []types.String{types.StringNull(), types.StringUnknown(), types.StringValue("")} {
+	for _, skip := range []types.String{types.StringNull(), types.StringUnknown()} {
 		if run(skip) {
 			t.Errorf("value %v must skip validation", skip)
 		}
+	}
+	// "" is rejected: never-expires is expressed by omission/null.
+	if !run(types.StringValue("")) {
+		t.Error("empty account_expiration_date must error (omit the attribute for never-expires)")
 	}
 	if run(types.StringValue("2099-01-01T00:00:00Z")) {
 		t.Error("canonical Z timestamp must pass")
@@ -638,7 +642,9 @@ func TestADUserSchemaRegexValidators(t *testing.T) {
 		{"name", []string{"Jane Doe", "user-1"}, []string{"a/b", "a,b", "a=b", `a"b`, "a|b", "a[b"}},
 		{"sam_account_name", []string{"jdoe", "svc-1"}, []string{"a/b", "a,b", "a:b", "a+b"}},
 		{"user_principal_name", []string{"jdoe@lab.priv"}, []string{"no-at-sign", "a b@lab.priv", "@lab.priv"}},
-		{"manager", []string{"", "CN=Boss,OU=People,DC=lab,DC=priv"}, []string{"not-a-dn", "CN"}},
+		{"manager", []string{"", "CN=Boss,OU=People,DC=lab,DC=priv", `CN=Doe\, John,OU=People,DC=lab,DC=priv`, `CN=Boss,OU=Sales\, EMEA,DC=lab,DC=priv`}, []string{"not-a-dn", "CN", "CN=Doe, John,DC=lab,DC=priv"}},
+		{"path", []string{"OU=People,DC=lab,DC=priv"}, []string{""}},
+		{"display_name", []string{"Jane Doe"}, []string{""}},
 		{"country", []string{"", "FR", "us"}, []string{"FRA", "F1", "F"}},
 		{"home_drive", []string{"", "H:", "z:"}, []string{"H", "HH:", "1:"}},
 	}

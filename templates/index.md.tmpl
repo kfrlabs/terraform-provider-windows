@@ -103,7 +103,7 @@ unless the corresponding attribute is set in HCL.
 
 ## Active Directory settings (`windows_ad_*`)
 
-The future `windows_ad_*` resources run RSAT `ActiveDirectory`
+The `windows_ad_*` resources (beginning with `windows_ad_user`) run RSAT `ActiveDirectory`
 cmdlets in Windows PowerShell 5.1 on the target host. An SSH
 session opened with a public key carries no network credentials,
 so on a member server those cmdlets cannot reach a domain

@@ -165,7 +165,10 @@ var adUserUPNRegex = regexp.MustCompile(`^[^@\s]+@[^@\s]+$`)
 
 // adUserManagerDNRegex matches a non-empty DN-shaped manager value;
 // the empty string (the static default / clear) is also accepted.
-var adUserManagerDNRegex = regexp.MustCompile(`^([^=,]+=[^,]+(,[^=,]+=[^,]+)*)?$`)
+// RDN values may contain backslash-escaped characters (notably
+// `\,` for a literal comma, e.g. "CN=Doe\, John,DC=lab,DC=priv");
+// an unescaped comma is always an RDN separator.
+var adUserManagerDNRegex = regexp.MustCompile(`^([^=,]+=(\\.|[^,\\])+(,[^=,]+=(\\.|[^,\\])+)*)?$`)
 
 // adUserCountryRegex matches a two-letter country code when set; the
 // empty string (the static default / clear) is also accepted.
@@ -250,9 +253,8 @@ func (adUserAccountExpirationDateValidator) ValidateString(
 		return
 	}
 	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
+	// "" is rejected (it fails the regex below): never-expires is
+	// expressed by omitting/null, and "" would never converge.
 	if !adUserAccountExpirationRegex.MatchString(val) {
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
@@ -444,6 +446,9 @@ func (r *windowsADUserResource) Schema(
 				Optional:    true,
 				Computed:    true,
 				Description: "Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared.",
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -470,12 +475,15 @@ func (r *windowsADUserResource) Schema(
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Middle name / other name (-OtherName), static default \"\". Clear via -Clear otherName.",
+				Description: "Middle name / other name (-OtherName), static default \"\". Clear via -Clear middleName.",
 			},
 			"display_name": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "Display name (-DisplayName). AD generates one from name/given+surname when omitted, hence Computed with no default; cannot be cleared below the generated value.",
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -569,13 +577,13 @@ func (r *windowsADUserResource) Schema(
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Organization (-Organization), static default \"\". Clear via -Clear organizationName.",
+				Description: "Organization (-Organization), static default \"\". Clear via -Clear o.",
 			},
 			"office": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Office location (-Office), static default \"\". Clear via -Clear office.",
+				Description: "Office location (-Office), static default \"\". Clear via -Clear physicalDeliveryOfficeName.",
 			},
 			"employee_id": schema.StringAttribute{
 				Optional:    true,
@@ -718,7 +726,7 @@ func (r *windowsADUserResource) Schema(
 			"logon_workstations": schema.ListAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
-				Description: "Computer names this user may log on from (-LogonWorkstations string[]). Optional-only: null/omitted means unrestricted and clears via -Clear logonWorkstations; past an explicit value AD returns the list as stored. AD does not verify the named computers exist.",
+				Description: "Computer names this user may log on from (-LogonWorkstations comma-separated string). Optional-only: null/omitted means unrestricted and clears via -Clear userWorkStations; past an explicit value AD returns the list as stored. AD does not verify the named computers exist.",
 				Validators: []validator.List{
 					listvalidator.SizeAtLeast(1),
 					adUserLogonWorkstationsValidator{},

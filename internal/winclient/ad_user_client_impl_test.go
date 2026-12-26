@@ -401,6 +401,14 @@ func TestParseADUserPayload_ExpiryAndLogonWorkstationsShapes(t *testing.T) {
 		t.Errorf("logon_workstations = %v", st.LogonWorkstations)
 	}
 
+	// userWorkStations is a comma-separated string in AD: a bare
+	// comma-joined string splits into entries.
+	raw, _ = json.Marshal(adUserPayloadWith(map[string]any{"logon_workstations": "WS01,WS02"}))
+	st, err = parseADUserPayload("read", json.RawMessage(raw))
+	if err != nil || len(st.LogonWorkstations) != 2 || st.LogonWorkstations[0] != "WS01" || st.LogonWorkstations[1] != "WS02" {
+		t.Errorf("comma-string logon_workstations = %v, err %v", st.LogonWorkstations, err)
+	}
+
 	// PS5 ConvertTo-Json unwraps a single-element array into a bare string.
 	raw, _ = json.Marshal(adUserPayloadWith(map[string]any{"logon_workstations": "WS01"}))
 	st, err = parseADUserPayload("read", json.RawMessage(raw))
@@ -541,7 +549,8 @@ func TestBuildADUserCreateBody(t *testing.T) {
 		"SamAccountName = 'jdoe'",
 		"$__params['GivenName'] = 'Jane'",
 		"$__params['AccountExpirationDate'] = [DateTimeOffset]::Parse('2099-01-01T00:00:00Z').UtcDateTime",
-		"$__params['LogonWorkstations'] = @('WS01','WS02')",
+		"$__params['LogonWorkstations'] = 'WS01,WS02'",
+		"PassThru = $true", // New-ADUser must return the created object
 		"New-ADUser @__AdCommon @__params",
 		"Get-ADUserData $__fresh",
 		adUserPropertiesPS,
@@ -644,8 +653,9 @@ func TestBuildADUserPhaseBodies(t *testing.T) {
 	if !strings.Contains(del, "Remove-ADUser @__AdCommon -Identity '"+adUserTestGUID+"' -Confirm:$false") {
 		t.Error("delete body must use -Confirm:$false")
 	}
-	// Shared helpers carry the pwdLastSet derivation.
-	for _, want := range []string{"function Format-ADDateTime", "function Get-ADUserData", "1601", "password_last_set"} {
+	// Shared helpers carry the pwdLastSet derivation and split the
+	// comma-separated userWorkStations string.
+	for _, want := range []string{"function Format-ADDateTime", "function Get-ADUserData", "1601", "password_last_set", "-split ','"} {
 		if !strings.Contains(adUserPsHelpers, want) {
 			t.Errorf("adUserPsHelpers missing %q", want)
 		}
@@ -671,7 +681,7 @@ func TestADUserUpdateDiff(t *testing.T) {
 	in.Description = "new desc"
 	in.Title = "" // was "Manager" -> -Clear title
 	in.AccountExpirationDate = adUserStrPtr("2099-01-01T00:00:00Z")
-	in.LogonWorkstations = []string{"WS9"}
+	in.LogonWorkstations = []string{"WS9", "WS10"}
 	params, clears = adUserUpdateDiff(prior, in)
 	joined := strings.Join(params, "\n")
 	for _, want := range []string{
@@ -682,7 +692,7 @@ func TestADUserUpdateDiff(t *testing.T) {
 		"$__params['PasswordNeverExpires'] = $true",
 		"$__params['Description'] = 'new desc'",
 		"[DateTimeOffset]::Parse('2099-01-01T00:00:00Z')",
-		"$__params['LogonWorkstations'] = @('WS9')",
+		"$__params['LogonWorkstations'] = 'WS9,WS10'",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("diff params missing %q in:\n%s", want, joined)
@@ -703,8 +713,28 @@ func TestADUserUpdateDiff(t *testing.T) {
 	if len(params) != 0 {
 		t.Errorf("params = %v, want none (clears only)", params)
 	}
-	if len(clears) != 2 || clears[0] != "accountExpires" || clears[1] != "logonWorkstations" {
-		t.Errorf("clears = %v, want [accountExpires logonWorkstations]", clears)
+	if len(clears) != 2 || clears[0] != "accountExpires" || clears[1] != "userWorkStations" {
+		t.Errorf("clears = %v, want [accountExpires userWorkStations]", clears)
+	}
+
+	// LDAP display names for the remaining corrected clears:
+	// otherName -> middleName, organization -> o, office ->
+	// physicalDeliveryOfficeName.
+	in4 := adUserInputFromState(prior)
+	in4.OtherName = ""
+	in4.Organization = ""
+	in4.Office = ""
+	_, clears = adUserUpdateDiff(prior, in4)
+	for _, want := range []string{"middleName", "o", "physicalDeliveryOfficeName"} {
+		found := false
+		for _, c := range clears {
+			if c == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("clears = %v, want %q present", clears, want)
+		}
 	}
 
 	// Nil UPN/DisplayName (not configured) never produces a param, even
@@ -897,6 +927,31 @@ func TestADUserCreate_FinalReadFailureReturnsCreated(t *testing.T) {
 	}
 }
 
+func TestADUserCreate_EnvelopeFailureReadbackReturnsObserved(t *testing.T) {
+	// The create script bundles New-ADUser with a re-read; when that
+	// envelope fails but the object was created, Create must fall
+	// back to a by-sAMAccountName readback and return the observed
+	// state with the classified error (ADR-0012), not nil state.
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	stub := stubADUserQueue(t,
+		adUserErrResp(t, "server_unreachable", "The server is not operational"), // create envelope
+		adUserOKResp(t, adUserPayloadData()),                                    // by-sAM readback
+	)
+	st, err := impl.Create(context.Background(), adUserSampleInput(), "")
+	if !errors.Is(err, ErrADUserServerUnreachable) {
+		t.Fatalf("err = %v, want server_unreachable", err)
+	}
+	if st == nil || st.ID != adUserTestGUID {
+		t.Fatalf("state = %+v, want observed created account from readback", st)
+	}
+	if len(stub.calls) != 2 {
+		t.Fatalf("calls = %d, want 2 (create, readback)", len(stub.calls))
+	}
+	if !strings.Contains(stub.calls[1].script, "'jdoe'") {
+		t.Error("readback must look up by sAMAccountName")
+	}
+}
+
 func TestADUserCreate_MalformedPayload(t *testing.T) {
 	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
 	stubADUserQueue(t, adUserOKResp(t, map[string]any{"object_guid": ""}))
@@ -1085,6 +1140,35 @@ func TestADUserUpdate_HappyPathOrder(t *testing.T) {
 		if i > 0 && strings.Contains(c.stdin, adUserTestUserPassword) {
 			t.Errorf("call %d stdin unexpectedly carries the user password", i)
 		}
+	}
+}
+
+func TestADUserUpdate_RotationResendsChangePasswordAtLogon(t *testing.T) {
+	// prior=true, planned=true, with a same-apply password rotation:
+	// the reset clears pwdLastSet, so the trailing
+	// ChangePasswordAtLogon phase must still be sent even though
+	// planned == prior.
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	prior := adUserSampleState()
+	prior.ChangePasswordAtLogon = true
+	stub := stubADUserQueue(t,
+		adUserOKResp(t, map[string]any{"password_set": true}),                 // rotation
+		adUserOKResp(t, map[string]any{"change_password_at_logon_set": true}), // trailing phase
+		adUserOKResp(t, adUserPayloadData()),                                  // final read
+	)
+	in := adUserInputFromState(prior) // ChangePasswordAtLogon = true, no other diffs
+	st, err := impl.Update(context.Background(), prior.ID, prior, in, adUserTestUserPassword)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if st == nil || st.ID != adUserTestGUID {
+		t.Fatalf("state = %+v", st)
+	}
+	if len(stub.calls) != 3 {
+		t.Fatalf("calls = %d, want 3 (rotation, ChangePasswordAtLogon, read)", len(stub.calls))
+	}
+	if !strings.Contains(stub.calls[1].script, "-ChangePasswordAtLogon $true") {
+		t.Errorf("call 1 must re-send ChangePasswordAtLogon after rotation, got: %s", stub.calls[1].script)
 	}
 }
 

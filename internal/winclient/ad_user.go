@@ -159,7 +159,11 @@ function Get-ADUserData($User) {
     }
   }
   $lws = $null
-  if ($null -ne $User.LogonWorkstations) { $lws = @($User.LogonWorkstations) }
+  if ($null -ne $User.LogonWorkstations) {
+    if ($User.LogonWorkstations -is [string]) {
+      if ([string]$User.LogonWorkstations -ne '') { $lws = @(([string]$User.LogonWorkstations) -split ',') }
+    } else { $lws = @($User.LogonWorkstations) }
+  }
   return [ordered]@{
     object_guid               = $User.ObjectGuid.ToString('D')
     distinguished_name        = (Get-ADStr $User.DistinguishedName)
@@ -231,14 +235,14 @@ var adUserStringFields = []adUserStringField{
 	{func(i *ADUserInput) string { return i.GivenName }, func(s *ADUserState) string { return s.GivenName }, "GivenName", "givenName"},
 	{func(i *ADUserInput) string { return i.Surname }, func(s *ADUserState) string { return s.Surname }, "Surname", "sn"},
 	{func(i *ADUserInput) string { return i.Initials }, func(s *ADUserState) string { return s.Initials }, "Initials", "initials"},
-	{func(i *ADUserInput) string { return i.OtherName }, func(s *ADUserState) string { return s.OtherName }, "OtherName", "otherName"},
+	{func(i *ADUserInput) string { return i.OtherName }, func(s *ADUserState) string { return s.OtherName }, "OtherName", "middleName"},
 	{func(i *ADUserInput) string { return i.Description }, func(s *ADUserState) string { return s.Description }, "Description", "description"},
 	{func(i *ADUserInput) string { return i.Title }, func(s *ADUserState) string { return s.Title }, "Title", "title"},
 	{func(i *ADUserInput) string { return i.Department }, func(s *ADUserState) string { return s.Department }, "Department", "department"},
 	{func(i *ADUserInput) string { return i.Division }, func(s *ADUserState) string { return s.Division }, "Division", "division"},
 	{func(i *ADUserInput) string { return i.Company }, func(s *ADUserState) string { return s.Company }, "Company", "company"},
-	{func(i *ADUserInput) string { return i.Organization }, func(s *ADUserState) string { return s.Organization }, "Organization", "organizationName"},
-	{func(i *ADUserInput) string { return i.Office }, func(s *ADUserState) string { return s.Office }, "Office", "office"},
+	{func(i *ADUserInput) string { return i.Organization }, func(s *ADUserState) string { return s.Organization }, "Organization", "o"},
+	{func(i *ADUserInput) string { return i.Office }, func(s *ADUserState) string { return s.Office }, "Office", "physicalDeliveryOfficeName"},
 	{func(i *ADUserInput) string { return i.EmployeeID }, func(s *ADUserState) string { return s.EmployeeID }, "EmployeeID", "employeeID"},
 	{func(i *ADUserInput) string { return i.EmployeeNumber }, func(s *ADUserState) string { return s.EmployeeNumber }, "EmployeeNumber", "employeeNumber"},
 	{func(i *ADUserInput) string { return i.Manager }, func(s *ADUserState) string { return s.Manager }, "Manager", "manager"},
@@ -479,23 +483,45 @@ func parseADUserPayload(op string, data json.RawMessage) (*ADUserState, error) {
 	// an empty PasswordLastSet. The PS-emitted flag is advisory.
 	st.ChangePasswordAtLogon = st.PasswordLastSet == ""
 
-	// logon_workstations: PS5 ConvertTo-Json may unwrap a
-	// single-element array into a bare string; accept both shapes.
-	// null / empty means unrestricted (nil).
-	if len(p.LogonWorkstations) > 0 && string(p.LogonWorkstations) != "null" {
-		var arr []string
-		if err := json.Unmarshal(p.LogonWorkstations, &arr); err == nil {
-			if len(arr) > 0 {
-				st.LogonWorkstations = arr
-			}
-		} else {
-			var single string
-			if jerr := json.Unmarshal(p.LogonWorkstations, &single); jerr == nil && single != "" {
-				st.LogonWorkstations = []string{single}
+	// logon_workstations: userWorkStations is a single
+	// comma-separated string in AD; the PS projection splits it
+	// into an array, but PS5 ConvertTo-Json may unwrap a
+	// single-element array into a bare string. Accept an array, a
+	// comma-joined string, and a single string alike. null /
+	// empty means unrestricted (nil).
+	st.LogonWorkstations = parseADUserLogonWorkstations(p.LogonWorkstations)
+	return st, nil
+}
+
+// parseADUserLogonWorkstations decodes the logon_workstations JSON
+// payload: either an array of workstation names (each element may
+// itself be comma-joined) or a bare comma-separated string (the
+// PS5 single-element unwrap). Empty entries are dropped; a null,
+// empty or unparseable payload yields nil (unrestricted).
+func parseADUserLogonWorkstations(raw json.RawMessage) []string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var out []string
+	appendParts := func(s string) {
+		for _, part := range strings.Split(s, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
 			}
 		}
 	}
-	return st, nil
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		for _, elem := range arr {
+			appendParts(elem)
+		}
+		return out
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		appendParts(single)
+	}
+	return out
 }
 
 // adUserGUIDRegex recognises a bare GUID (hex groups, hyphenated),
@@ -595,9 +621,10 @@ func adUserBoolLit(b bool) string {
 // sam preflight by -Identity, optional UPN preflight by escaped
 // -LDAPFilter, then New-ADUser always -Enabled:$false and WITHOUT
 // -Password (the password phase is separate so its policy outcome
-// is deterministic). Empty-string parameters are omitted. On
-// success the freshly created object is re-read with the full
-// property list and emitted.
+// is deterministic). Empty-string parameters are omitted. New-ADUser
+// runs with -PassThru so the created object (and its ObjectGuid) is
+// available; on success the freshly created object is re-read with
+// the full property list and emitted.
 func buildADUserCreateBody(input ADUserInput) string {
 	var b strings.Builder
 	b.WriteString(adUserPsHelpers)
@@ -619,7 +646,7 @@ func buildADUserCreateBody(input ADUserInput) string {
 		b.WriteString("if ($null -ne $__byUpn) { Emit-Err 'already_exists' 'a user with the same userPrincipalName already exists in Active Directory; use terraform import to bring it under management instead of creating a duplicate' @{ step = 'preflight_upn' }; return }\n")
 	}
 
-	fmt.Fprintf(&b, "$__params = @{ Name = %s; SamAccountName = %s; Enabled = $false; ErrorAction = 'Stop' }\n",
+	fmt.Fprintf(&b, "$__params = @{ Name = %s; SamAccountName = %s; Enabled = $false; PassThru = $true; ErrorAction = 'Stop' }\n",
 		psQuote(input.Name), psQuote(input.SamAccountName))
 	addParam := func(param, lit string) {
 		fmt.Fprintf(&b, "$__params[%s] = %s\n", psQuote(param), lit)
@@ -647,7 +674,9 @@ func buildADUserCreateBody(input ADUserInput) string {
 		addParam("AccountExpirationDate", "[DateTimeOffset]::Parse("+psQuote(*input.AccountExpirationDate)+").UtcDateTime")
 	}
 	if len(input.LogonWorkstations) > 0 {
-		addParam("LogonWorkstations", psQuoteList(input.LogonWorkstations))
+		// -LogonWorkstations takes a single comma-separated string
+		// (userWorkStations), not a string array.
+		addParam("LogonWorkstations", psQuote(strings.Join(input.LogonWorkstations, ",")))
 	}
 
 	b.WriteString("$__created = New-ADUser @__AdCommon @__params\n")
@@ -823,10 +852,12 @@ func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []strin
 
 	if input.LogonWorkstations != nil {
 		if !adUserStringSlicesEqual(input.LogonWorkstations, prior.LogonWorkstations) {
-			addSet("LogonWorkstations", psQuoteList(input.LogonWorkstations))
+			// -LogonWorkstations takes a single comma-separated
+			// string (userWorkStations), not a string array.
+			addSet("LogonWorkstations", psQuote(strings.Join(input.LogonWorkstations, ",")))
 		}
 	} else if len(prior.LogonWorkstations) > 0 {
-		clears = append(clears, "logonWorkstations")
+		clears = append(clears, "userWorkStations")
 	}
 
 	return paramLines, clears
@@ -880,14 +911,26 @@ func (a *ADUserClientImpl) Create(ctx context.Context, input ADUserInput, passwo
 
 	resp, aerr := a.runADUserEnvelope(ctx, "create", buildADUserCreateBody(input), a.adUserStdin())
 	if aerr != nil {
-		// Failure before (or while) the object is created: no
-		// trustworthy observation exists — error-only (ADR-0012).
-		// This covers already_exists preflight hits with nil state.
-		return nil, aerr
+		if errors.Is(aerr, ErrADUserAlreadyExists) {
+			// Preflight/race already_exists: error-only, nil
+			// state (nothing new was created by this apply).
+			return nil, aerr
+		}
+		// Any other create-envelope failure may still have
+		// created the object (notably a failure of the bundled
+		// post-New-ADUser re-read). Per ADR-0012, attempt a
+		// by-sAMAccountName readback and return the observed
+		// state with the classified error when the object
+		// exists; a failed readback (object never created,
+		// target unreachable) falls back to error-only.
+		return a.observedOrErr(ctx, input.SamAccountName, nil, aerr)
 	}
 	created, err := parseADUserPayload("create", resp.Data)
 	if err != nil {
-		return nil, err
+		// The object was created (envelope succeeded) but its
+		// payload is unusable: the same observed-state readback
+		// keeps the caller from orphaning a live account.
+		return a.observedOrErr(ctx, input.SamAccountName, nil, asADUserError(err))
 	}
 
 	// Password phase (separate so a policy rejection is
@@ -981,9 +1024,13 @@ func (a *ADUserClientImpl) Update(ctx context.Context, id string, prior *ADUserS
 		}
 	}
 
-	// (5) ChangePasswordAtLogon last, only when the planned known
-	// value differs from prior state.
-	if input.ChangePasswordAtLogon != nil && *input.ChangePasswordAtLogon != prior.ChangePasswordAtLogon {
+	// (5) ChangePasswordAtLogon last, when the planned known value
+	// differs from prior state — or whenever a password rotation
+	// ran this apply: the reset clears pwdLastSet, so the observed
+	// flag no longer matches prior state and the planned value
+	// must be re-sent even when planned == prior (e.g. prior=true,
+	// planned=true with a same-apply rotation).
+	if input.ChangePasswordAtLogon != nil && (password != "" || *input.ChangePasswordAtLogon != prior.ChangePasswordAtLogon) {
 		if _, cerr := a.runADUserEnvelope(ctx, "update_change_password_at_logon", buildADUserChangePasswordAtLogonBody(guid, *input.ChangePasswordAtLogon), a.adUserStdin()); cerr != nil {
 			return a.observedOrErr(ctx, guid, nil, cerr)
 		}
