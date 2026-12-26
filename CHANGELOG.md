@@ -39,6 +39,16 @@ All notable changes to this project will be documented in this file.
   stable across rename/move; import by objectGUID, DN or
   sAMAccountName.
 
+### Data Sources
+
+#### Added
+
+- `windows_ad_user` data source: reads an existing Active Directory
+  user by `sam_account_name`, `distinguished_name` or `object_guid`
+  (exactly one required) without managing the object, exposing the
+  same non-secret attributes as the resource; the Terraform ID is
+  the objectGUID.
+
 ### Fixed
 
 - `winclient` (#565): a REPL request write that fails after a partial
