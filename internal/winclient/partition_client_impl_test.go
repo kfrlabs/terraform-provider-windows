@@ -511,6 +511,56 @@ func TestValidatePartitionCreateOptions(t *testing.T) {
 	if err := ValidatePartitionCreateOptions(bad); err == nil {
 		t.Error("use_maximum_size with an explicit size must fail (size is silently ignored)")
 	}
+	// #548: protected types (EFI/MSR/recovery GUIDs, MBR 0x27) must be
+	// refused up front: creating one succeeds host-side and is then
+	// refused by Read/Update/Delete, bricking the resource.
+	for _, gpt := range []string{"msr", "MSR", "recovery", GPTEFIPartitionGUID,
+		strings.ToLower(GPTEFIPartitionGUID), "{" + GPTMicrosoftReservedGUID + "}"} {
+		bad = okPartitionCreateOpts()
+		bad.GptType = gpt
+		if err := ValidatePartitionCreateOptions(bad); err == nil {
+			t.Errorf("protected gpt_type %q must fail validation", gpt)
+		} else if !IsPartitionError(err, PartitionErrorProtected) {
+			t.Errorf("protected gpt_type %q: want protected_storage kind, got %v", gpt, err)
+		}
+	}
+	for _, mbr := range []string{"0x27", "0X27", "39"} {
+		bad = okPartitionCreateOpts()
+		bad.MbrType = mbr
+		if err := ValidatePartitionCreateOptions(bad); err == nil {
+			t.Errorf("protected mbr_type %q must fail validation", mbr)
+		} else if !IsPartitionError(err, PartitionErrorProtected) {
+			t.Errorf("protected mbr_type %q: want protected_storage kind, got %v", mbr, err)
+		}
+	}
+}
+
+func TestProtectedPartitionTypeReason_Table(t *testing.T) {
+	cases := []struct {
+		gpt, mbr string
+		want     bool // protected?
+	}{
+		{"msr", "", true},
+		{"Recovery", "", true},
+		{GPTEFIPartitionGUID, "", true},
+		{strings.ToLower(GPTMicrosoftReservedGUID), "", true},
+		{"{" + GPTRecoveryPartitionGUID + "}", "", true},
+		{"", "0x27", true},
+		{"", "39", true},
+		{"basic_data", "", false},
+		{GPTBasicDataPartitionGUID, "", false},
+		{"", "0x07", false},
+		{"", "IFS", false},
+		{"", "", false},
+		{"not-a-guid", "", false}, // form validation owns malformed input
+		{"", "bogus", false},
+	}
+	for _, tc := range cases {
+		got := ProtectedPartitionTypeReason(tc.gpt, tc.mbr) != ""
+		if got != tc.want {
+			t.Errorf("ProtectedPartitionTypeReason(%q, %q): protected=%v, want %v", tc.gpt, tc.mbr, got, tc.want)
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,6 +1420,35 @@ func TestPartitionCreateScript_StyleMismatchGuards(t *testing.T) {
 	}
 	if errors.Is(err, ErrPartitionUnknown) {
 		t.Errorf("style mismatch must not match ErrPartitionUnknown, got %v", err)
+	}
+}
+
+// #548: the defence-in-depth protected-type guard in the create script
+// must keep its four fragments (EFI/MSR/recovery GUID prefixes, MBR
+// 0x27), each emitting protected_storage before New-Partition. The
+// Go-side ValidatePartitionCreateOptions pre-empts it on every current
+// path, but the layer must not regress silently if a future refactor
+// makes it load-bearing (same pinning style as the style-mismatch test).
+func TestPartitionCreateScript_ProtectedTypeGuards(t *testing.T) {
+	s := buildPartitionCreateScript(okPartitionCreateOpts())
+	for _, want := range []string{
+		"$gptType -like '*C12A7328*'",
+		"$gptType -like '*E3C9E316*'",
+		"$gptType -like '*DE94BBA4*'",
+		"$mbrType -eq '0x27'",
+		"Refusing to create a protected partition type",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("create script must contain the protected-type guard fragment %q", want)
+		}
+	}
+	// Each guard line emits the precise Kind, never the catch-all.
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, "Refusing to create a protected partition type") {
+			if !strings.Contains(l, "Emit-Err 'protected_storage'") {
+				t.Errorf("protected-type guard must emit protected_storage: %s", strings.TrimSpace(l))
+			}
+		}
 	}
 }
 

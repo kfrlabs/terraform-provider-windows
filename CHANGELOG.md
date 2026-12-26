@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_partition` (#548): protected partition types — the EFI
+  system GUID, `msr`, `recovery` (or its GUID) and MBR `0x27` — are now
+  rejected at plan time (provider validators, backed by a winclient
+  check and a host-side create guard). This is breaking by design for
+  configurations using those values: they previously applied and then
+  bricked the resource, because Read/Update/Delete refuse protected
+  partitions. Recovery for an already-bricked partition: remove the
+  resource from configuration/state (`terraform state rm`, since
+  `terraform destroy` is refused too) and remove or re-type the
+  partition out-of-band on the host (e.g. diskpart), then re-import or
+  recreate as a normal (`basic_data`) partition.
 - `windows_firewall_rule` (#544): a management-path lockout guard now
   refuses, fail-closed (`management_path_at_risk` /
   `management_path_unknown`, nothing applied), creating or updating an

@@ -267,6 +267,13 @@ const psPartitionCreateBody = `
     Emit-Err 'partition_style_mismatch' ('mbr_type ' + $mbrType + ' requires an MBR disk, but disk ' + [string]$d.UniqueId + ' carries partition style ' + [string]$d.PartitionStyle + '.') @{ unique_id = [string]$d.UniqueId; partition_style = [string]$d.PartitionStyle }
     return
   }
+  # Defence in depth (#548): the Go-side validators refuse protected types
+  # before any remote call, but a protected type created here would be
+  # refused by Read/Update/Delete and brick the resource.
+  if ($gptType -like '*C12A7328*') { Emit-Err 'protected_storage' 'Refusing to create a protected partition type: the partition type is the EFI system partition.' @{ unique_id = [string]$d.UniqueId }; return }
+  if ($gptType -like '*E3C9E316*') { Emit-Err 'protected_storage' 'Refusing to create a protected partition type: the partition type is a Microsoft reserved (MSR) partition.' @{ unique_id = [string]$d.UniqueId }; return }
+  if ($gptType -like '*DE94BBA4*') { Emit-Err 'protected_storage' 'Refusing to create a protected partition type: the partition type is a recovery partition.' @{ unique_id = [string]$d.UniqueId }; return }
+  if ($mbrType -eq '0x27') { Emit-Err 'protected_storage' 'Refusing to create a protected partition type: the partition type is a recovery partition (MBR type 0x27).' @{ unique_id = [string]$d.UniqueId }; return }
   $largest = 0
   try {
     # Unallocated bytes come from the Get-Disk object itself (total minus allocated).
