@@ -44,6 +44,20 @@ All notable changes to this project will be documented in this file.
   Offset and fractional forms remain accepted; the first plan after
   upgrading may show a one-time planned-value canonicalization. Stored
   instants are unchanged for plain-`Z` seconds configs.
+- `windows_local_user`, `windows_scheduled_task` (#569): breaking
+  validation — `password_wo` (and `principal.password_wo`) now requires
+  the matching `password_wo_version` at plan time, matching the
+  `windows_service` / `windows_file` siblings. Configurations that set a
+  WriteOnly password without its version counter previously planned
+  cleanly but could never rotate (and, on scheduled tasks, a defaulted
+  version of 0 masked the omission); they now fail validation with a
+  clear diagnostic. Create-time `password_wo` users must add
+  `password_wo_version = 1` (for scheduled tasks, any explicitly
+  configured version — presence, not value — satisfies the check).
+  Rotation with a version bump is unchanged, and reusing the same
+  version with a new `password_wo` value remains a no-op by design, as
+  on all sibling resources: the version counter, not the (undiffable)
+  WriteOnly value, drives rotation.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

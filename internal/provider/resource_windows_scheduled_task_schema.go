@@ -21,6 +21,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -226,6 +227,14 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 						Sensitive: true,
 						WriteOnly: true,
 						Validators: []validator.String{
+							// A WriteOnly value cannot be diffed, so the version
+							// counter is what drives rotation and is mandatory
+							// (windows_service service_password_wo precedent). Config
+							// validation runs before the version's Default(0) is
+							// applied at plan time, so an absent version still
+							// errors here; AlsoRequires checks presence only, so
+							// an explicit 0 in config satisfies it.
+							stringvalidator.AlsoRequires(path.MatchRoot("principal").AtName("password_wo_version")),
 							secretNoLineBreakValidator{},
 						},
 						MarkdownDescription: "Write-only account password (TPF v1.14+ WriteOnly). " +
@@ -240,7 +249,11 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 							"Mutually exclusive with `password`. Rotation is driven exclusively by " +
 							"`password_wo_version`: increment the version and re-apply with the new " +
 							"value. The provider re-registers the principal whenever the version " +
-							"changes between prior state and current plan.",
+							"changes between prior state and current plan. Setting `password_wo` " +
+							"requires `password_wo_version` to be set as well. Any explicitly " +
+							"configured version satisfies this, including `0` (presence in " +
+							"config counts; the planned default of `0` does not). Changing " +
+							"only `password_wo` without bumping the version is a silent no-op.",
 					},
 					"password_wo_version": schema.Int64Attribute{
 						Optional:            true,

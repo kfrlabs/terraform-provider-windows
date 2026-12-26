@@ -164,7 +164,7 @@ After `terraform import`, this attribute is `null`. Set it in HCL before the nex
 
 The value must not contain carriage return or line feed characters (rejected at plan time against the configured value): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
 
-Because the value is not in state, Terraform cannot detect changes to the password content. Rotation is driven exclusively by `password_wo_version`: increment the version and re-apply with the new password value. The provider calls `Set-LocalUser -Password` whenever the version changes between prior state and current plan.
+Because the value is not in state, Terraform cannot detect changes to the password content. Rotation is driven exclusively by `password_wo_version`: increment the version and re-apply with the new password value. The provider calls `Set-LocalUser -Password` whenever the version changes between prior state and current plan. Setting `password_wo` requires `password_wo_version` to be set as well. Changing only `password_wo` without bumping the version is a silent no-op.
 
 Mutually exclusive with `password`. After `terraform import`, this attribute is `null`; set it together with a fresh `password_wo_version` before the next apply (EC-11).
 - `password_wo_version` (Number) Monotonically increasing version counter for password rotation (EC-6). When this value changes between plan and apply, the provider re-applies the password via Set-LocalUser -Password regardless of whether the password value changed. Conventionally starts at 1. Must be a positive integer if set.

@@ -189,7 +189,7 @@ The value must not contain carriage return or line feed characters (rejected at 
 
 The value must not contain carriage return or line feed characters (rejected at plan time against the configured value): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
 
-Mutually exclusive with `password`. Rotation is driven exclusively by `password_wo_version`: increment the version and re-apply with the new value. The provider re-registers the principal whenever the version changes between prior state and current plan.
+Mutually exclusive with `password`. Rotation is driven exclusively by `password_wo_version`: increment the version and re-apply with the new value. The provider re-registers the principal whenever the version changes between prior state and current plan. Setting `password_wo` requires `password_wo_version` to be set as well. Any explicitly configured version satisfies this, including `0` (presence in config counts; the planned default of `0` does not). Changing only `password_wo` without bumping the version is a silent no-op.
 - `password_wo_version` (Number) Increment to rotate the password without task replacement (EC-6 / ADR-ST-3).
 - `run_level` (String) Privilege level: `Limited` (default) or `Highest`.
 - `user_id` (String) Account identifier. Defaults to `"SYSTEM"`.
