@@ -4,7 +4,7 @@
 //
 // File layout (this file only — no helpers):
 //
-//	LocalGroupMemberErrorKind  — string enum of typed error categories (6 kinds)
+//	LocalGroupMemberErrorKind  — string enum of typed error categories (7 kinds)
 //	LocalGroupMemberError      — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors            — pre-constructed *LocalGroupMemberError for errors.Is
 //	LocalGroupMemberInput      — parameters consumed by ClientLocalGroupMember.Add
@@ -64,6 +64,14 @@ const (
 	// or Remove-LocalGroupMember raises AccessDenied (EC-8).
 	LocalGroupMemberErrorPermission = "permission_denied"
 
+	// LocalGroupMemberErrorEnumerationFailed is returned when every
+	// member-enumeration tier fails (Tier 1 Get-LocalGroupMember, Tier 2
+	// CIM, Tier 3 net localgroup) so no authoritative member list exists
+	// (#561). It is deliberately distinct from a confirmed-empty group:
+	// collapsing it to an empty list made Read remove state as absent.
+	// Callers MUST surface it as an error and keep prior state.
+	LocalGroupMemberErrorEnumerationFailed = "enumeration_failed"
+
 	// LocalGroupMemberErrorUnknown is the catch-all for unrecognised
 	// PowerShell errors or SSH transport failures.
 	LocalGroupMemberErrorUnknown = "unknown"
@@ -119,6 +127,9 @@ var ErrLocalGroupMemberNotFound = &LocalGroupMemberError{Resource: "windows_loca
 
 // ErrLocalGroupMemberPermission is a sentinel for AccessDenied (EC-8).
 var ErrLocalGroupMemberPermission = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorPermission}
+
+// ErrLocalGroupMemberEnumerationFailed is a sentinel for total member-enumeration failure (#561).
+var ErrLocalGroupMemberEnumerationFailed = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorEnumerationFailed}
 
 // ErrLocalGroupMemberUnknown is a sentinel for unmapped errors.
 var ErrLocalGroupMemberUnknown = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnknown}
@@ -178,7 +189,7 @@ type LocalGroupMemberState struct {
 
 	// ObjectClass is the Windows account class as reported by
 	// Get-LocalGroupMember (e.g. "User", "Group"). Tier 2/3 fallbacks
-	// (Win32_GroupUser, net localgroup) cannot observe it and report
+	// (CIM Win32_Group association, net localgroup) cannot observe it and report
 	// "Unknown", as does the Add fallback state (issue #298). Empty when
 	// unset by older payloads; the List mapping normalises it to "Unknown".
 	ObjectClass string `json:"object_class"`
@@ -223,10 +234,14 @@ type ClientLocalGroupMember interface {
 	//   (*LocalGroupMemberState, nil) — membership exists.
 	//   (nil, nil)                    — membership absent; group exists (EC-4 drift).
 	//   (nil, ErrLocalGroupMemberGroupNotFound) — group absent (EC-5 drift).
+	//   (nil, ErrLocalGroupMemberEnumerationFailed) — total read failure (#561).
 	Get(ctx context.Context, groupSID string, memberSID string) (*LocalGroupMemberState, error)
 
 	// List returns all current members of the group, applying the three-tier
-	// orphan-SID fallback (EC-6). On all-tiers failure: returns empty slice.
+	// orphan-SID fallback (EC-6). On all-tiers failure: returns
+	// ErrLocalGroupMemberEnumerationFailed (#561) — never a fabricated
+	// empty list, which is reserved for a tier that authoritatively
+	// reports no members.
 	// Returns (nil, ErrLocalGroupMemberGroupNotFound) when the group is absent.
 	List(ctx context.Context, groupSID string) ([]*LocalGroupMemberState, error)
 }

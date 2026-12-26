@@ -11,9 +11,11 @@
 //	EC-3  Member identity unresolvable          → ErrLocalGroupMemberUnresolvable
 //	EC-4  Drift: membership removed externally  → Get returns (nil, nil)
 //	EC-5  Drift: group deleted externally       → List/Get returns GroupNotFound error
-//	EC-6  Orphaned AD SID — WMI fallback (tier2)
+//	EC-6  Orphaned AD SID — CIM fallback (tier2, #561)
 //	EC-6  Orphaned AD SID — net localgroup fallback (tier3)
-//	EC-6  All fallbacks fail → empty slice, no error
+//	EC-6  All fallbacks fail → enumeration_failed error (#561; previously
+//	      empty slice, no error — that collapse removed state on a total
+//	      read failure)
 //	EC-7  SID case-insensitive match in Get
 //	EC-8  Permission denied on Add
 //	      resolveMemberSID: 5 input formats (DOMAIN\u, MACHINE\u, u, u@d, S-1-5-… SID validation + existence probe, F01)
@@ -143,6 +145,7 @@ func TestLocalGroupMemberError_Sentinels(t *testing.T) {
 		ErrLocalGroupMemberUnresolvable,
 		ErrLocalGroupMemberNotFound,
 		ErrLocalGroupMemberPermission,
+		ErrLocalGroupMemberEnumerationFailed,
 		ErrLocalGroupMemberUnknown,
 	}
 	kinds := []LocalGroupMemberErrorKind{
@@ -151,6 +154,7 @@ func TestLocalGroupMemberError_Sentinels(t *testing.T) {
 		LocalGroupMemberErrorUnresolvable,
 		LocalGroupMemberErrorNotFound,
 		LocalGroupMemberErrorPermission,
+		LocalGroupMemberErrorEnumerationFailed,
 		LocalGroupMemberErrorUnknown,
 	}
 	for i, s := range sentinels {
@@ -171,6 +175,7 @@ func TestMapLGMKind(t *testing.T) {
 		"member_unresolvable":   LocalGroupMemberErrorUnresolvable,
 		"member_not_found":      LocalGroupMemberErrorNotFound,
 		"permission_denied":     LocalGroupMemberErrorPermission,
+		"enumeration_failed":    LocalGroupMemberErrorEnumerationFailed,
 		"unknown":               LocalGroupMemberErrorUnknown,
 		"":                      LocalGroupMemberErrorUnknown,
 		"totally_unknown_kind":  LocalGroupMemberErrorUnknown,
@@ -313,6 +318,9 @@ func TestLGMList_Primary_HappyPath(t *testing.T) {
 }
 
 func TestLGMList_Empty(t *testing.T) {
+	// Confirmed-empty pin (#561): a tier that authoritatively reports no
+	// members (tier1 primary, empty) still yields ([], nil) — distinct
+	// from the all-tiers-failed enumeration_failed error.
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		return lgOK(t, lgmListRespData("primary", nil)), "", nil
 	})
@@ -328,10 +336,10 @@ func TestLGMList_Empty(t *testing.T) {
 	}
 }
 
-func TestLGMList_WMIFallback_EC6(t *testing.T) {
-	// EC-6: orphaned SID — tier2 WMI fallback.
+func TestLGMList_CIMFallback_EC6(t *testing.T) {
+	// EC-6: orphaned SID — tier2 CIM fallback (#561 replaced the WMI tier).
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lgOK(t, lgmListRespData("wmi", []map[string]any{
+		return lgOK(t, lgmListRespData("cim", []map[string]any{
 			lgmMemberEntry("S-1-5-21-ORPHAN-999", "S-1-5-21-ORPHAN-999", "Unknown"),
 		})), "", nil
 	})
@@ -373,19 +381,151 @@ func TestLGMList_NetLocalGroupFallback_EC6(t *testing.T) {
 }
 
 func TestLGMList_AllFallbacksFail_EC6(t *testing.T) {
-	// EC-6: all tiers fail → empty slice, no error (conservative, ADR-LGM-5).
+	// EC-6/#561: all tiers fail → enumeration_failed error, never an empty
+	// slice. The stub mirrors the real script: Get-LgmMembers returns
+	// allFailed and the List script emits Emit-Err 'enumeration_failed'
+	// with the joined per-tier messages.
+	const tierMsg = "all member enumeration tiers failed for SID S-1-5-32-544; " +
+		"tier1(Get-LocalGroupMember): tier1 boom; tier2(CIM): tier2 boom; tier3(net localgroup): tier3 boom"
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return lgOK(t, lgmListRespData("all_failed", nil)), "", nil
+		return lgErr(t, "enumeration_failed", tierMsg), "", nil
 	})
 	defer restore()
 
 	mc := lgmNewClient(t)
 	members, err := mc.List(context.Background(), "S-1-5-32-544")
-	if err != nil {
-		t.Fatalf("all-failed should return ([], nil), got err=%v", err)
+	if err == nil {
+		t.Fatalf("all-failed must return an error, got members=%v err=nil", members)
 	}
-	if len(members) != 0 {
-		t.Errorf("all-failed should return empty slice, got %d members", len(members))
+	if members != nil {
+		t.Errorf("all-failed List members = %v, want nil (not an empty slice)", members)
+	}
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorEnumerationFailed) {
+		t.Errorf("all-failed List kind = %v, want enumeration_failed", err)
+	}
+	if !errors.Is(err, ErrLocalGroupMemberEnumerationFailed) {
+		t.Errorf("errors.Is(err, ErrLocalGroupMemberEnumerationFailed) = false: %v", err)
+	}
+	if !strings.Contains(err.Error(), "tier2(CIM): tier2 boom") ||
+		!strings.Contains(err.Error(), "tier3(net localgroup): tier3 boom") {
+		t.Errorf("enumeration_failed error must carry the per-tier messages, got %q", err.Error())
+	}
+
+	// Get must surface the same typed error, never (nil, nil) — a swallowed
+	// failure here is what removed state as membership-absent (#561).
+	state, err := mc.Get(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500")
+	if state != nil {
+		t.Errorf("all-failed Get state = %+v, want nil", state)
+	}
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorEnumerationFailed) {
+		t.Errorf("all-failed Get kind = %v, want enumeration_failed (not (nil, nil))", err)
+	}
+}
+
+// TestLGMList_Script561 pins the #561 script shape: CIM tiers replace the
+// dead WMI cmdlets (unavailable on PowerShell 7) — Tier 2 via REFERENCES
+// OF the Win32_Group key path with property-first reference parsing and a
+// loud unparseable throw — tier 3 checks the net exit code immediately
+// and requires the member separator line, every tier failure is captured,
+// the all-fail collapse returns allFailed with joined tier messages, and
+// the member List script emits enumeration_failed for it.
+func TestLGMList_Script561(t *testing.T) {
+	// The legacy cmdlet name is built by concatenation so this test file
+	// itself carries no literal match for the repo-wide grep guard.
+	legacyWMI := "Get-" + "WmiObject"
+	if strings.Contains(lgmMembersPsFunction, legacyWMI) {
+		t.Errorf("lgmMembersPsFunction still contains %s (dead on pwsh 7)", legacyWMI)
+	}
+	// ASSOCIATORS returns endpoint instances (no PartComponent); the
+	// Tier 2 query must be REFERENCES OF the group key path instead.
+	if strings.Contains(lgmMembersPsFunction, `Get-CimInstance -Query "ASSOCIATORS OF`) {
+		t.Error("lgmMembersPsFunction still queries ASSOCIATORS OF (endpoint instances, unparseable)")
+	}
+	for _, want := range []string{
+		// Tier 2: group existence by SID, key-path construction from the
+		// fetched object, and REFERENCES enumeration (association
+		// instances — ASSOCIATORS would return endpoint objects with no
+		// PartComponent to parse).
+		`Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'"`,
+		`$grp      = $grpCIM[0]`,
+		`$escDom   = ([string]$grp.Domain).Replace('\','\\').Replace('"','\"')`,
+		`$escName  = ([string]$grp.Name).Replace('\','\\').Replace('"','\"')`,
+		`$grpPath  = 'Win32_Group.Domain="{0}",Name="{1}"' -f $escDom, $escName`,
+		`Get-CimInstance -Query "REFERENCES OF {$grpPath} WHERE ResultClass = Win32_GroupUser Role = GroupComponent" -ErrorAction Stop`,
+		`throw "Win32_Group key property empty for SID $GroupSID"`,
+		// Tier 2 parser: property-first Domain/Name read, both-quote-style
+		// reference regex fallback, loud throw when neither yields a name.
+		`$pcProps -contains 'Domain'`,
+		`$dom = [string]$pcRef.Domain`,
+		`'\.Domain=["'']([^"'']+)["''],Name=["'']([^"'']+)["'']'`,
+		`throw "unparseable Win32_GroupUser reference: $([string]$pcRef)"`,
+		`tier = 'cim'`,
+		// Tier 3 separator guard (#561 review): no separator line in the
+		// net output is a tier failure, never an authoritative empty list.
+		`$sawSeparator = $false`,
+		`$sawSeparator = $true`,
+		`if (-not $sawSeparator) { throw "net localgroup $grpName output contained no member separator line" }`,
+		// Per-tier error capture.
+		`$t1Err = $_`,
+		`$t2Err = $_.Exception.Message`,
+		`$t3Err = $_.Exception.Message`,
+		// All-fail shape with joined tier messages.
+		`allFailed = $true`,
+		`tier1(Get-LocalGroupMember): $t1Msg`,
+		`tier2(CIM): $t2Msg`,
+		`tier3(net localgroup): $t3Msg`,
+	} {
+		if !strings.Contains(lgmMembersPsFunction, want) {
+			t.Errorf("lgmMembersPsFunction missing %q", want)
+		}
+	}
+	// Tier 3 name fallback is the second CIM Win32_Group lookup.
+	if n := strings.Count(lgmMembersPsFunction, `Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'"`); n != 2 {
+		t.Errorf("CIM Win32_Group-by-SID lookups = %d, want 2 (tier2 + tier3 name fallback)", n)
+	}
+	// Tier 3 must capture $LASTEXITCODE immediately after the net call,
+	// before any other native/cmdlet can overwrite it.
+	netIdx := strings.Index(lgmMembersPsFunction, "& net localgroup $grpName 2>&1")
+	if netIdx < 0 {
+		t.Fatal("lgmMembersPsFunction missing the net localgroup call")
+	}
+	rest := lgmMembersPsFunction[netIdx:]
+	rest = rest[strings.Index(rest, "\n")+1:]
+	nextLine := strings.TrimSpace(rest[:strings.Index(rest, "\n")])
+	if nextLine != "$netExit = $LASTEXITCODE" {
+		t.Errorf("line after net localgroup = %q, want %q (exit code checked immediately)", nextLine, "$netExit = $LASTEXITCODE")
+	}
+	if !strings.Contains(lgmMembersPsFunction, "if ($netExit -ne 0)") {
+		t.Error("lgmMembersPsFunction missing the tier3 exit-code check")
+	}
+
+	// The member List wrapper script (captured through the stub) must map
+	// allFailed to enumeration_failed ahead of the group_not_found branch,
+	// carrying the tier message in both Message and Context.
+	var script string
+	restore := stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		script = s
+		return lgErr(t, "enumeration_failed", "all tiers failed"), "", nil
+	})
+	defer restore()
+	mc := lgmNewClient(t)
+	_, _ = mc.List(context.Background(), "S-1-5-32-544")
+	if strings.Contains(script, legacyWMI) {
+		t.Errorf("captured List script still contains %s", legacyWMI)
+	}
+	for _, want := range []string{
+		"$res.ContainsKey('allFailed')",
+		"Emit-Err 'enumeration_failed' $res.message @{ group_sid = $gSID; tier = $res.tier; message = $res.message }",
+		"Emit-Err 'group_not_found' $res.message @{ group_sid = $gSID }",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("captured List script missing %q", want)
+		}
+	}
+	allFailedIdx := strings.Index(script, "enumeration_failed")
+	notFoundIdx := strings.Index(script, "'group_not_found'")
+	if allFailedIdx < 0 || notFoundIdx < 0 || allFailedIdx > notFoundIdx {
+		t.Error("enumeration_failed branch must precede the group_not_found branch in the List script")
 	}
 }
 
@@ -1108,6 +1248,30 @@ func TestLGMAdd_GroupNotFound_EC2_DuringList(t *testing.T) {
 	})
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorGroupNotFound) {
 		t.Errorf("EC-2: expected group_not_found from List, got %v", err)
+	}
+}
+
+func TestLGMAdd_EnumerationFailed_DuringList(t *testing.T) {
+	// #561: total member-read failure during the Add pre-flight duplicate
+	// check must fail loudly with enumeration_failed instead of proceeding
+	// on a fabricated empty member list.
+	seq := [][3]any{
+		{lgOK(t, lgmSIDRespData("S-1-5-21-100-200-300-500")), "", nil},
+		{lgErr(t, "enumeration_failed", "all member enumeration tiers failed; tier2(CIM): boom"), "", nil},
+	}
+	restore := stubLGSequence(seq...)
+	defer restore()
+
+	mc := lgmNewClient(t)
+	state, err := mc.Add(context.Background(), LocalGroupMemberInput{
+		GroupSID: "S-1-5-32-544",
+		Member:   "DOMAIN\\alice",
+	})
+	if state != nil {
+		t.Errorf("enumeration_failed during Add pre-check: state = %+v, want nil", state)
+	}
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorEnumerationFailed) {
+		t.Errorf("#561: expected enumeration_failed from List pre-check, got %v", err)
 	}
 }
 
