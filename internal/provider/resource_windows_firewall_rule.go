@@ -13,7 +13,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -330,7 +329,7 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 					// folds the plan back to the prior value when
 					// semantically equal (F08).
 				},
-				Description: "Local TCP/UDP port(s). Accepts numeric ports, ranges, and keywords. " +
+				Description: "Local TCP/UDP port(s). Accepts numeric ports, port ranges, and port keywords (`Any`, `RPC`, `RPCEPMap`, `Teredo`, `IPHTTPSIn`, `IPHTTPSOut`, `PlayToDiscovery`). " +
 					"Valid only when protocol is `TCP` or `UDP` (CV-2). Populated from Get-NetFirewallPortFilter.",
 				Validators: []validator.List{
 					listvalidator.ValueStringsAre(
@@ -368,7 +367,7 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 					// Combining `Any` with other addresses is rejected by
 					// CV-3 (Windows silently drops the combined `Any`).
 				},
-				Description: "Local IP addresses, CIDR ranges, or address keywords. " +
+				Description: "Local addresses: IP addresses, CIDR ranges, IP-IP ranges, or address keywords (`Any`, `LocalSubnet`, `DNS`, `DHCP`, `WINS`, `DefaultGateway`, `Internet`, `Intranet`, `IntranetRemoteAccess`, `PlayToDevice`, `CaptivePortal`; the keywords other than `Any` optionally suffixed with `4` or `6` to restrict the family, e.g. `LocalSubnet4`). " +
 					"Populated from Get-NetFirewallAddressFilter.",
 				Validators: []validator.List{
 					listvalidator.ValueStringsAre(
@@ -1056,19 +1055,15 @@ func addFirewallDiag(d *diag.Diagnostics, summary string, err error) {
 // Validators
 // ---------------------------------------------------------------------------
 
-// firewallPortRe accepts the NetFirewallRule port-filter grammar at plan
-// time (#324): the `Any` keyword (case-insensitive, as Windows reports
-// `Any`), a single numeric port, or a numeric range. Protocol scoping
-// (ports only valid with TCP/UDP) stays in firewallRulePortProtocolValidator
-// (CV-2); numeric bounds (0-65535) and reversed ranges are enforced by
-// firewallPortValidator at plan time.
-var firewallPortRe = regexp.MustCompile(`^(?i)(ANY|[0-9]+(-[0-9]+)?)$`)
+const firewallPortDesc = "must be `Any`, a port keyword (`RPC`, `RPCEPMap`, `Teredo`, `IPHTTPSIn`, `IPHTTPSOut`, `PlayToDiscovery`), a numeric port 0-65535 (e.g. `80`), or a numeric range within 0-65535 with start <= end (e.g. `8000-8100`)"
 
-const firewallPortDesc = "must be `Any`, a numeric port 0-65535 (e.g. `80`), or a numeric range within 0-65535 with start <= end (e.g. `8000-8100`)"
-
-// firewallPortValidator tightens firewallPortRe at plan time: `Any`
-// (case-insensitive), a single numeric port 0-65535, or a numeric range
-// where both ends are 0-65535 and start <= end (reversed ranges rejected).
+// firewallPortValidator enforces the full NetFirewallRule port-filter
+// grammar at plan time (#559): the winclient token grammar accepts the
+// keywords Read/import can produce (Any, RPC, RPCEPMap, Teredo,
+// IPHTTPSIn, IPHTTPSOut,
+// PlayToDiscovery) plus numeric ports/ranges with bounds and ordering
+// enforced. Protocol scoping (ports only valid with TCP/UDP) stays in
+// firewallRulePortProtocolValidator (CV-2).
 type firewallPortValidator struct{}
 
 func (v firewallPortValidator) Description(_ context.Context) string {
@@ -1084,46 +1079,24 @@ func (v firewallPortValidator) ValidateString(_ context.Context, req validator.S
 		return
 	}
 	val := req.ConfigValue.ValueString()
-	if strings.EqualFold(val, "Any") {
-		return
-	}
-	if !firewallPortRe.MatchString(val) {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid port value",
-			fmt.Sprintf("port %q "+firewallPortDesc+".", val))
-		return
-	}
-	if strings.Contains(val, "-") {
-		parts := strings.SplitN(val, "-", 2)
-		lo, errLo := strconv.Atoi(parts[0])
-		hi, errHi := strconv.Atoi(parts[1])
-		if errLo != nil || errHi != nil || lo < 0 || lo > 65535 || hi < 0 || hi > 65535 {
-			resp.Diagnostics.AddAttributeError(req.Path, "Invalid port value",
-				fmt.Sprintf("port range %q must have both ends within 0-65535.", val))
-			return
-		}
-		if lo > hi {
-			resp.Diagnostics.AddAttributeError(req.Path, "Invalid port value",
-				fmt.Sprintf("port range %q is reversed: start must be <= end.", val))
-			return
-		}
-		return
-	}
-	n, err := strconv.Atoi(val)
-	if err != nil || n < 0 || n > 65535 {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid port value",
-			fmt.Sprintf("port %q must be within 0-65535.", val))
-		return
+	if err := winclient.ValidateFirewallPortToken(val); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid port value", firewallTokenErrorDetail(err))
 	}
 }
 
-// firewallAddressValidator accepts `Any` (case-insensitive), a single IP
-// address, or a CIDR range. Anything else — including shell metacharacters
-// (`;`, `$`, `(`, `)`, quotes, backticks) — is rejected at plan time so a
+// firewallAddressValidator enforces the full NetFirewallRule
+// address-filter grammar at plan time (#559): the winclient token
+// grammar accepts address keywords (Any, LocalSubnet, DNS, DHCP,
+// WINS, DefaultGateway, Internet, Intranet, IntranetRemoteAccess,
+// PlayToDevice, CaptivePortal, plus 4/6-suffixed forms), single
+// IPs, CIDR ranges and IP-IP ranges — every token Read/import can
+// produce. Anything else — including shell metacharacters (`;`, `$`,
+// `(`, `)`, quotes, backticks) — is rejected at plan time so a
 // crafted address can never reach the PowerShell command line.
 type firewallAddressValidator struct{}
 
 func (v firewallAddressValidator) Description(_ context.Context) string {
-	return "Address must be `Any`, an IP address, or a CIDR range."
+	return "Address must be a keyword (`Any`, `LocalSubnet`, `DNS`, `DHCP`, `WINS`, `DefaultGateway`, `Internet`, `Intranet`, `IntranetRemoteAccess`, `PlayToDevice`, `CaptivePortal` — the keywords other than `Any` optionally suffixed with `4` or `6`), an IP address, a CIDR range, or an IP-IP range."
 }
 
 func (v firewallAddressValidator) MarkdownDescription(ctx context.Context) string {
@@ -1135,17 +1108,19 @@ func (v firewallAddressValidator) ValidateString(_ context.Context, req validato
 		return
 	}
 	val := req.ConfigValue.ValueString()
-	if strings.EqualFold(strings.TrimSpace(val), "Any") {
-		return
+	if err := winclient.ValidateFirewallAddressToken(val); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid address value", firewallTokenErrorDetail(err))
 	}
-	if ip := net.ParseIP(strings.TrimSpace(val)); ip != nil {
-		return
+}
+
+// firewallTokenErrorDetail unwraps a winclient token-validation error
+// to its bare message for a plan diagnostic.
+func firewallTokenErrorDetail(err error) string {
+	var fe *winclient.FirewallRuleError
+	if errors.As(err, &fe) && fe.Message != "" {
+		return fe.Message
 	}
-	if _, _, err := net.ParseCIDR(strings.TrimSpace(val)); err == nil {
-		return
-	}
-	resp.Diagnostics.AddAttributeError(req.Path, "Invalid address value",
-		fmt.Sprintf("address %q must be `Any`, an IP address, or a CIDR range.", val))
+	return err.Error()
 }
 
 // firewallRuleNameValidator rejects PowerShell wildcard characters

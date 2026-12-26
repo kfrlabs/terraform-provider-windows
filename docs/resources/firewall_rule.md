@@ -141,8 +141,8 @@ resource "windows_firewall_rule" "web_https" {
 - `enabled` (Boolean) Whether the rule is active. Defaults to true on creation.
 - `group` (String) Rule group (RuleGroup). Immutable after creation (ForceNew). Set-NetFirewallRule cannot rename a Group.
 - `interface_type` (String) Interface type. One of: `Any`, `Wireless`, `Wired`, `RemoteAccess`. Populated from Get-NetFirewallInterfaceTypeFilter.
-- `local_address` (List of String) Local IP addresses, CIDR ranges, or address keywords. Populated from Get-NetFirewallAddressFilter.
-- `local_port` (List of String) Local TCP/UDP port(s). Accepts numeric ports, ranges, and keywords. Valid only when protocol is `TCP` or `UDP` (CV-2). Populated from Get-NetFirewallPortFilter.
+- `local_address` (List of String) Local addresses: IP addresses, CIDR ranges, IP-IP ranges, or address keywords (`Any`, `LocalSubnet`, `DNS`, `DHCP`, `WINS`, `DefaultGateway`, `Internet`, `Intranet`, `IntranetRemoteAccess`, `PlayToDevice`, `CaptivePortal`; the keywords other than `Any` optionally suffixed with `4` or `6` to restrict the family, e.g. `LocalSubnet4`). Populated from Get-NetFirewallAddressFilter.
+- `local_port` (List of String) Local TCP/UDP port(s). Accepts numeric ports, port ranges, and port keywords (`Any`, `RPC`, `RPCEPMap`, `Teredo`, `IPHTTPSIn`, `IPHTTPSOut`, `PlayToDiscovery`). Valid only when protocol is `TCP` or `UDP` (CV-2). Populated from Get-NetFirewallPortFilter.
 - `policy_store` (String) Policy store the rule lives in. Defaults to `PersistentStore`. Immutable after creation (ForceNew). `GroupPolicy` and `RSOP` are read-only. One of: `PersistentStore`, `ActiveStore`, `GroupPolicy`, `RSOP`, `SystemDefaults`, `StaticServiceStore`, `ConfigurableServiceStore`.
 - `profile` (List of String) Network profiles the rule applies to. Valid elements: `Any`, `Domain`, `Private`, `Public`, `NotApplicable`. `Any` must appear alone (enforced in ConfigValidators CV-1).
 - `program` (String) Full path to the matched program executable, or `"Any"`. Populated from Get-NetFirewallApplicationFilter.

@@ -183,8 +183,9 @@ const fpGuardFragment = `
 
   # True when any address token covers $WantIP: Any/*, an exact IP literal,
   # a CIDR containing it, or an inclusive ip-ip range containing it.
-  # Keyword tokens (LocalSubnet, Internet, Intranet, Remoteinternet, DNS,
-  # DHCP, WINS, DefaultGateway, ...) never count as covering: their
+  # Keyword tokens (LocalSubnet incl. 4/6 forms, Internet, Intranet,
+  # IntranetRemoteAccess, PlayToDevice, CaptivePortal, DNS, DHCP, WINS,
+  # DefaultGateway) never count as covering: their
   # expansion depends on host state this guard cannot prove, so the guard
   # stays conservative and refuses instead of guessing.
   function Test-FirewallAddressCovers([object]$Tokens, [string]$WantIP) {

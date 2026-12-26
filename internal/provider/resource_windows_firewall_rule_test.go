@@ -1583,6 +1583,40 @@ func TestFirewallRuleModifyPlan_SemanticallyEqualFoldsToPrior(t *testing.T) {
 	}
 }
 
+// #559: keyword casing folds to prior state so an imported system
+// rule (LocalSubnet4 / RPCEPMap host spellings) converges with
+// any-casing configuration at the provider level, not only in the
+// winclient canonicaliser.
+func TestFirewallRuleModifyPlan_KeywordCasingFoldsToPrior(t *testing.T) {
+	planRaw := fwObj(map[string]tftypes.Value{
+		"name":           tftypes.NewValue(tftypes.String, "fw-kw"),
+		"display_name":   tftypes.NewValue(tftypes.String, "FW KW"),
+		"direction":      tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":         tftypes.NewValue(tftypes.String, "Allow"),
+		"protocol":       tftypes.NewValue(tftypes.String, "TCP"),
+		"local_port":     fwStrList("rpc-epmap"),
+		"remote_address": fwStrList("localsubnet4"),
+	})
+	stateRaw := fwObj(map[string]tftypes.Value{
+		"name":           tftypes.NewValue(tftypes.String, "fw-kw"),
+		"display_name":   tftypes.NewValue(tftypes.String, "FW KW"),
+		"direction":      tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":         tftypes.NewValue(tftypes.String, "Allow"),
+		"protocol":       tftypes.NewValue(tftypes.String, "TCP"),
+		"local_port":     fwStrList("RPCEPMap"),
+		"remote_address": fwStrList("LocalSubnet4"),
+	})
+
+	got := fwModifyPlan(t, planRaw, stateRaw)
+
+	if gotLocal := fwListStrings(t, got.LocalPort); !reflect.DeepEqual(gotLocal, []string{"RPCEPMap"}) {
+		t.Errorf("local_port keyword casing not folded to prior: got %v", gotLocal)
+	}
+	if gotRemote := fwListStrings(t, got.RemoteAddress); !reflect.DeepEqual(gotRemote, []string{"LocalSubnet4"}) {
+		t.Errorf("remote_address keyword casing not folded to prior: got %v", gotRemote)
+	}
+}
+
 // Genuinely different values must flow through untouched — folding must never
 // hide a real change.
 func TestFirewallRuleModifyPlan_GenuineChangeUntouched(t *testing.T) {
