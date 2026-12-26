@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -69,11 +70,21 @@ func dmOK(t *testing.T, data any) string {
 
 func dmErr(t *testing.T, kind, msg string) string {
 	t.Helper()
+	return dmErrCtx(t, kind, msg, nil)
+}
+
+// dmErrCtx is dmErr with an explicit Emit-Err context (e.g. the phase a
+// Join-Domain catch stamps on its failure).
+func dmErrCtx(t *testing.T, kind, msg string, ctx map[string]string) string {
+	t.Helper()
+	if ctx == nil {
+		ctx = map[string]string{}
+	}
 	b, err := json.Marshal(map[string]any{
 		"ok":      false,
 		"kind":    kind,
 		"message": msg,
-		"context": map[string]string{},
+		"context": ctx,
 	})
 	if err != nil {
 		t.Fatalf("marshal err: %v", err)
@@ -322,6 +333,223 @@ func TestDomainMembershipJoin_BadCredentials(t *testing.T) {
 	})
 	if !IsDomainMembershipError(err, DomainMembershipErrorBadCredentials) {
 		t.Errorf("want bad_credentials, got %v", err)
+	}
+}
+
+// dmClassifierRowLiterals extracts the single-quoted literals of the first
+// classifier-table line in psDomainMembershipRemainder containing needle.
+// The header regex is compiled with (?i) by callers, mirroring PowerShell
+// -match case-insensitivity (no PS runner in unit tests; same approach as
+// TestSSHServerClassify_SetownerDeniedIsPermissionDenied).
+func dmClassifierRowLiterals(t *testing.T, needle string) []string {
+	t.Helper()
+	for _, ln := range strings.Split(psDomainMembershipRemainder, "\n") {
+		if !strings.Contains(ln, needle) {
+			continue
+		}
+		var lits []string
+		rest := ln
+		for {
+			start := strings.Index(rest, "'")
+			if start < 0 {
+				break
+			}
+			rest = rest[start+1:]
+			end := strings.Index(rest, "'")
+			if end < 0 {
+				break
+			}
+			lits = append(lits, rest[:end])
+			rest = rest[end+1:]
+		}
+		if len(lits) == 0 {
+			t.Fatalf("classifier row %q carries no quoted literals: %q", needle, ln)
+		}
+		return lits
+	}
+	t.Fatalf("classifier row containing %q not found in psDomainMembershipRemainder", needle)
+	return nil
+}
+
+// TestDomainMembershipClassify_Cycle2VerbatimMessages pins the cycle-2
+// live Server 2025 Add-Computer texts (run 2612252011, scenario 10) to
+// their documented kinds (F01 bad_credentials, F02 domain_not_found).
+// Before the fix both messages classified as unknown because none of the
+// pre-existing patterns occurred in them.
+func TestDomainMembershipClassify_Cycle2VerbatimMessages(t *testing.T) {
+	// F01: wrong join password.
+	badCred := dmClassifierRowLiterals(t, "'bad_credentials'")
+	if len(badCred) < 1 {
+		t.Fatal("bad_credentials row must carry a pattern")
+	}
+	badCredRe := regexp.MustCompile("(?i)" + badCred[0])
+	verbatimBadPassword := "Computer 'WIN-G6T8CUJDV62' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The user name or password is incorrect."
+	if !badCredRe.MatchString(verbatimBadPassword) {
+		t.Errorf("verbatim bad-password message must match bad_credentials pattern %q: %q", badCred[0], verbatimBadPassword)
+	}
+	if !badCredRe.MatchString("Logon failure (1326)") {
+		t.Errorf("synthetic logon-failure fixture must keep matching bad_credentials pattern %q", badCred[0])
+	}
+	if badCredRe.MatchString("The specified server name tfacc-nonexistent-dc.invalid cannot be resolved.") {
+		t.Error("bad_credentials pattern must not swallow the domain_not_found text")
+	}
+
+	// F02: unresolvable -Server (DC-locator resolution failure). The row
+	// is an AND pair scoped with 'specified server name' so generic
+	// resolution texts do not classify as domain_not_found.
+	resolveRow := dmClassifierRowLiterals(t, "cannot be resolved")
+	if len(resolveRow) != 3 || resolveRow[2] != "domain_not_found" {
+		t.Fatalf("cannot-be-resolved row must be an AND pair for domain_not_found, got %v", resolveRow)
+	}
+	serverNameRe := regexp.MustCompile("(?i)" + resolveRow[0])
+	cannotResolveRe := regexp.MustCompile("(?i)" + resolveRow[1])
+	verbatimBogusServer := "The specified server name tfacc-nonexistent-dc.invalid cannot be resolved."
+	if !serverNameRe.MatchString(verbatimBogusServer) || !cannotResolveRe.MatchString(verbatimBogusServer) {
+		t.Errorf("verbatim bogus-server message must match both AND patterns %q + %q: %q", resolveRow[0], resolveRow[1], verbatimBogusServer)
+	}
+	if serverNameRe.MatchString("The host cannot be resolved.") {
+		t.Error("'specified server name' AND leg must not match a generic resolution text")
+	}
+	if cannotResolveRe.MatchString("The specified server name is busy.") {
+		t.Error("'cannot be resolved' AND leg must not match an unrelated server-name text")
+	}
+}
+
+// TestDomainMembershipClassify_Cycle3ParamIncorrect pins cycle-3 F01
+// (run 2612252050, scenario 05): a malformed/metachar OUPath is refused
+// by Add-Computer with Win32 87 "The parameter is incorrect." in
+// phase=join. Before the fix no classifier row matched that text, so it
+// classified as unknown. The scoped row maps the exact 87 phrasing to
+// invalid_parameter (windows_service precedent: service_types.go equates
+// error 87 "The parameter is incorrect" with invalid_parameter). The row
+// is deliberately LAST in the ordered table: Classify-ByPatterns is
+// first-match-wins, and the generic 87 text must not shadow more specific
+// kinds when a message carries both texts (e.g. OU wording +
+// "does not exist", or "user name or password is incorrect").
+func TestDomainMembershipClassify_Cycle3ParamIncorrect(t *testing.T) {
+	row := dmClassifierRowLiterals(t, "'invalid_parameter'")
+	if len(row) != 2 || row[1] != "invalid_parameter" {
+		t.Fatalf("invalid_parameter row must be a single pattern for invalid_parameter, got %v", row)
+	}
+	re := regexp.MustCompile("(?i)" + row[0])
+	verbatim := "Computer 'WIN-G6T8CUJDV62' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The parameter is incorrect."
+	if !re.MatchString(verbatim) {
+		t.Errorf("verbatim cycle-3 message must match invalid_parameter pattern %q: %q", row[0], verbatim)
+	}
+	if !re.MatchString("The parameter is incorrect.") {
+		t.Errorf("bare Win32 87 text must match invalid_parameter pattern %q", row[0])
+	}
+	// The 87 pattern must not swallow more specific texts classified by
+	// earlier rows: bad_credentials ("...password is incorrect" is NOT
+	// "parameter is incorrect"), the well-formed nonexistent-OU generic
+	// text (ou_not_found via the cycle-2 F03 fallback), and the
+	// unresolvable-server domain_not_found text.
+	for _, other := range []string{
+		"The user name or password is incorrect.",
+		"The system cannot find the file specified.",
+		"The specified server name tfacc-nonexistent-dc.invalid cannot be resolved.",
+	} {
+		if re.MatchString(other) {
+			t.Errorf("invalid_parameter pattern %q must not match %q", row[0], other)
+		}
+	}
+	// Precedence pin: the invalid_parameter row must sit after every more
+	// specific kind row (checked against each kind's LAST occurrence, so
+	// multi-row kinds such as domain_not_found/access_denied are fully
+	// above it). That is what stops a combined message (specific text +
+	// "parameter is incorrect") from being shadowed to invalid_parameter.
+	idxParam := strings.Index(psDomainMembershipRemainder, "'invalid_parameter'")
+	if idxParam < 0 {
+		t.Fatal("invalid_parameter row not found in psDomainMembershipRemainder")
+	}
+	for _, specific := range []string{"'bad_credentials'", "'domain_not_found'", "'account_exists'", "'ou_not_found'", "'access_denied'", "'reboot_pending'"} {
+		idx := strings.LastIndex(psDomainMembershipRemainder, specific)
+		if idx < 0 || idx > idxParam {
+			t.Errorf("invalid_parameter row must be after the %s row(s) (specific kinds win), specific idx=%d param idx=%d", specific, idx, idxParam)
+		}
+	}
+	// And the verbatim 87 text must not itself match the bad_credentials
+	// pattern, i.e. it really reaches the invalid_parameter row under
+	// first-match ordering instead of being claimed earlier.
+	badCred := dmClassifierRowLiterals(t, "'bad_credentials'")
+	badCredRe := regexp.MustCompile("(?i)" + badCred[0])
+	if badCredRe.MatchString(verbatim) {
+		t.Errorf("verbatim 87 message must not match bad_credentials pattern %q (would shadow invalid_parameter)", badCred[0])
+	}
+}
+
+// TestDomainMembershipJoin_OUPathGenericFileNotFound pins the F03
+// Join-context-aware remap: a nonexistent OU is refused by the DC with
+// only the generic "The system cannot find the file specified." text
+// (kind unknown out of PowerShell). With an OUPath supplied to Join the
+// Go layer remaps it to ou_not_found keeping the message; without an
+// OUPath it stays unknown; an explicit bad_credentials kind wins over
+// the fallback (precedence). Likewise an explicit invalid_parameter
+// kind (cycle-3 F01: Win32 87 "The parameter is incorrect." from a
+// malformed OUPath DN, phase=join) must NOT be remapped to ou_not_found:
+// the fallback only fires on unknown, so explicit kinds always win. The
+// isolating invalid_parameter case below carries the generic
+// file-not-found message itself, proving the unknown-kind gate
+// (domain_membership.go:250-252) alone — independent of the message
+// gate — blocks the remap.
+//
+// The remap is gated on Context["phase"] == "join" (stamped only by the
+// Add-Computer catch in Join-Domain): a phase=preflight failure, or an
+// error carrying no phase at all, keeps the generic text unknown even
+// with an OUPath supplied.
+func TestDomainMembershipJoin_OUPathGenericFileNotFound(t *testing.T) {
+	generic := "Computer 'WIN01' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The system cannot find the file specified."
+	paramIncorrect := "Computer 'WIN-G6T8CUJDV62' failed to join domain 'lab.priv' from its current workgroup 'WORKGROUP' with following error message: The parameter is incorrect."
+	cases := []struct {
+		name   string
+		phase  string
+		ouPath string
+		kind   string
+		msg    string
+		want   DomainMembershipErrorKind
+	}{
+		{name: "with OUPath generic becomes ou_not_found", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorOuNotFound},
+		{name: "without OUPath generic stays unknown", phase: "join", ouPath: "", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},
+		{name: "with OUPath explicit bad_credentials wins", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "bad_credentials", msg: "The user name or password is incorrect.", want: DomainMembershipErrorBadCredentials},
+		{name: "with OUPath explicit invalid_parameter (Win32 87) wins over fallback", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "invalid_parameter", msg: paramIncorrect, want: DomainMembershipErrorInvalidParameter},
+		{name: "with OUPath explicit invalid_parameter with generic file-not-found message wins (kind gate)", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "invalid_parameter", msg: "The system cannot find the file specified.", want: DomainMembershipErrorInvalidParameter},
+		{name: "with OUPath unrelated unknown stays unknown", phase: "join", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: "some unexpected failure", want: DomainMembershipErrorUnknown},
+		{name: "preflight phase generic stays unknown despite OUPath", phase: "preflight", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},
+		{name: "no phase generic stays unknown despite OUPath", phase: "", ouPath: "OU=tfacc-nonexistent,DC=lab,DC=priv", kind: "unknown", msg: generic, want: DomainMembershipErrorUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDMTestClient(t)
+			restore, _, _ := stubDMRun(t, func(_, _ string) (string, string, error) {
+				var ctx map[string]string
+				if tc.phase != "" {
+					ctx = map[string]string{"phase": tc.phase}
+				}
+				return dmErrCtx(t, tc.kind, tc.msg, ctx), "", nil
+			})
+			defer restore()
+
+			dm := NewDomainMembershipClient(c)
+			_, _, err := dm.Join(context.Background(), DomainJoinInput{
+				Domain: "lab.priv", OUPath: tc.ouPath, Username: "u", Password: "p",
+			})
+			if !IsDomainMembershipError(err, tc.want) {
+				t.Fatalf("want kind %s, got %v", tc.want, err)
+			}
+			var de *DomainMembershipError
+			if !errors.As(err, &de) {
+				t.Fatalf("error must stay a *DomainMembershipError, got %T", err)
+			}
+			if de.Message != tc.msg {
+				t.Errorf("original message must be preserved: got %q, want %q", de.Message, tc.msg)
+			}
+			if tc.want == DomainMembershipErrorOuNotFound && de.Context["ou_path"] != tc.ouPath {
+				t.Errorf("ou_not_found context must carry the supplied OUPath, got %v", de.Context)
+			}
+			if tc.want != DomainMembershipErrorOuNotFound && de.Context["ou_path"] != "" {
+				t.Errorf("non-remapped error must not carry ou_path, got %v", de.Context)
+			}
+		})
 	}
 }
 

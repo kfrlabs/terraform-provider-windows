@@ -119,6 +119,73 @@ func TestToDomainMembershipState_Joined(t *testing.T) {
 	}
 }
 
+func TestQualifyDNSHostName_Table(t *testing.T) {
+	cases := []struct {
+		name         string
+		host         string
+		domain       string
+		partOfDomain bool
+		want         string
+	}{
+		{"joined short name is suffixed", "WIN01", "lab.priv", true, "WIN01.lab.priv"},
+		{"joined short name keeps host case", "win01", "Corp.Example.Com", true, "win01.Corp.Example.Com"},
+		{"joined already FQDN unchanged", "win01.corp.example.com", "corp.example.com", true, "win01.corp.example.com"},
+		{"joined already FQDN trailing dot unchanged", "win01.corp.example.com.", "corp.example.com", true, "win01.corp.example.com."},
+		{"joined already FQDN different case unchanged", "WIN01.CORP.EXAMPLE.COM", "corp.example.com", true, "WIN01.CORP.EXAMPLE.COM"},
+		{"joined already qualified other suffix unchanged", "win01.other.example.com", "corp.example.com", true, "win01.other.example.com"},
+		{"joined trailing dot short is suffixed", "win01.", "corp.example.com", true, "win01.corp.example.com"},
+		{"joined empty domain unchanged", "WIN01", "", true, "WIN01"},
+		{"joined empty host unchanged", "", "corp.example.com", true, ""},
+		{"workgroup short unchanged", "WIN01", "WORKGROUP", false, "WIN01"},
+		{"workgroup ignores domain suffixing", "WIN01", "corp.example.com", false, "WIN01"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := qualifyDNSHostName(tc.host, tc.domain, tc.partOfDomain); got != tc.want {
+				t.Errorf("qualifyDNSHostName(%q, %q, %v) = %q, want %q", tc.host, tc.domain, tc.partOfDomain, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestToDomainMembershipState_ShortDNSHostNameIsQualified is F02 at the
+// projection layer: WMI reports the short name even when joined.
+func TestToDomainMembershipState_ShortDNSHostNameIsQualified(t *testing.T) {
+	p := &domainMembershipStatePayload{
+		Domain:          "lab.priv",
+		PartOfDomain:    true,
+		ComputerName:    "WIN01",
+		DNSHostName:     "WIN01",
+		DomainRole:      3,
+		MachineID:       "machine-guid-123",
+		SecureChannelOk: boolPtr(t, true),
+	}
+	st, err := toDomainMembershipState(p)
+	if err != nil {
+		t.Fatalf("toDomainMembershipState: %v", err)
+	}
+	if st.DNSHostName != "WIN01.lab.priv" {
+		t.Errorf("DNSHostName = %q, want WIN01.lab.priv", st.DNSHostName)
+	}
+
+	// The lenient (Join/Unjoin) projection must qualify identically.
+	lenient := toDomainMembershipStateLenient(p)
+	if lenient == nil || lenient.DNSHostName != "WIN01.lab.priv" {
+		t.Errorf("lenient DNSHostName = %+v, want WIN01.lab.priv", lenient)
+	}
+
+	// Workgroup hosts keep the short name verbatim.
+	p.PartOfDomain = false
+	p.DNSHostName = "WIN01"
+	st, err = toDomainMembershipState(p)
+	if err != nil {
+		t.Fatalf("toDomainMembershipState workgroup: %v", err)
+	}
+	if st.DNSHostName != "WIN01" {
+		t.Errorf("workgroup DNSHostName = %q, want WIN01 unchanged", st.DNSHostName)
+	}
+}
+
 func TestToDomainMembershipState_Workgroup(t *testing.T) {
 	p := &domainMembershipStatePayload{
 		Domain:          "WORKGROUP",
@@ -243,6 +310,30 @@ func TestDomainMembershipReadWithOptions_SkipsProbe(t *testing.T) {
 	}
 	if st.DomainRole != "MemberServer" || st.MachineID != "machine-guid-123" {
 		t.Errorf("unexpected state: %+v", st)
+	}
+}
+
+// TestDomainMembershipReadWithOptions_ShortDNSHostNameIsQualified is F02
+// end-to-end at the client layer: a joined payload whose DNSHostName is
+// the short WMI name must surface as an FQDN, so the data source's
+// dns_host_name and fqdn alias (both copies of this field) agree.
+func TestDomainMembershipReadWithOptions_ShortDNSHostNameIsQualified(t *testing.T) {
+	c := newDMTestClient(t)
+	data := fullDMState()
+	data["domain"] = "lab.priv"
+	data["dns_host_name"] = "WIN01"
+	restore, _, _ := stubDMRun(t, func(_, _ string) (string, string, error) {
+		return dmOK(t, data), "", nil
+	})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	st, err := dm.ReadWithOptions(context.Background(), DomainMembershipReadOptions{CheckSecureChannel: true})
+	if err != nil {
+		t.Fatalf("ReadWithOptions: %v", err)
+	}
+	if st.DNSHostName != "WIN01.lab.priv" {
+		t.Errorf("DNSHostName = %q, want WIN01.lab.priv", st.DNSHostName)
 	}
 }
 

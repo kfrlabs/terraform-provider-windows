@@ -303,8 +303,10 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 				MarkdownDescription: "`Test-ComputerSecureChannel` result. Informational only — never drives a diff (may be `false` while a join reboot is pending).",
 			},
 
-			// Per-operation timeouts (terraform-plugin-framework-timeouts).
-			"timeouts": timeouts.Attributes(ctx, dmTimeoutsOpts),
+			// Per-operation timeouts (terraform-plugin-framework-timeouts),
+			// with the positivity validator appended (see
+			// dmTimeoutsAttribute).
+			"timeouts": dmTimeoutsAttribute(ctx),
 		},
 	}
 }
@@ -585,6 +587,12 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 			return
 		}
 	}
+	// final.ID came from prior.ID above; heal a null/unknown/empty prior
+	// ID (e.g. state persisted by an earlier Read bug) from the joined
+	// domain so Update never persists a null id for a joined host.
+	if final.ID.IsNull() || final.ID.IsUnknown() || strings.TrimSpace(final.ID.ValueString()) == "" {
+		final.ID = domainMembershipFallbackID(plan.Domain, live)
+	}
 	final.ComputerName = types.StringValue(live.ComputerName)
 	final.PendingReboot = types.BoolValue(live.PendingReboot)
 	final.SecureChannelOk = types.BoolValue(live.SecureChannelOk)
@@ -768,6 +776,33 @@ var dmTimeoutsOpts = timeouts.Opts{
 	Delete: true,
 }
 
+// dmTimeoutsAttribute returns the framework-timeouts attribute with the
+// provider's positivity validator (timeoutDurationValidator, the same one
+// guarding the provider-level `timeout` attribute) appended to every
+// nested per-operation attribute. The upstream framework-timeouts
+// validator only checks that each value parses as a Go duration, so
+// "-5m" and "0s" would otherwise plan cleanly and only expire the
+// operation context at apply time (cycle-2 finding F04). The generated
+// attribute is a schema.SingleNestedAttribute whose nested string
+// attributes already carry the upstream parse validator; appending ours
+// keeps that behaviour and rejects non-positive durations at plan time.
+func dmTimeoutsAttribute(ctx context.Context) schema.Attribute {
+	attrValue := timeouts.Attributes(ctx, dmTimeoutsOpts)
+	nested, ok := attrValue.(schema.SingleNestedAttribute)
+	if !ok {
+		return attrValue
+	}
+	for name, sub := range nested.Attributes {
+		sa, ok := sub.(schema.StringAttribute)
+		if !ok {
+			continue
+		}
+		sa.Validators = append(sa.Validators, timeoutDurationValidator{})
+		nested.Attributes[name] = sa
+	}
+	return nested
+}
+
 // domainMembershipNullTimeouts returns a null timeouts value carrying the
 // schema's attribute types. The zero timeouts.Value wraps an object with NO
 // attribute types, which the framework rejects on State.Set — the failure
@@ -841,12 +876,45 @@ func effectiveDomainPassword(ctx context.Context, config windowsDomainMembership
 	return "", pwPath
 }
 
+// domainMembershipFallbackID synthesizes the resource ID (the
+// lower-cased domain DNS name) when the prior ID is null/unknown/empty.
+// The live domain is the fallback in the normal joined case, where it
+// matches the configured/state domain; the configured/state domain wins
+// when a live mismatch is being tolerated (pending reboot), and the
+// live domain is the last resort when no prior domain is known.
+func domainMembershipFallbackID(priorDomain types.String, live *winclient.DomainMembershipState) types.String {
+	liveDomain := ""
+	if live != nil {
+		liveDomain = strings.TrimSpace(live.Domain)
+	}
+	priorDomainStr := ""
+	if !priorDomain.IsNull() && !priorDomain.IsUnknown() {
+		priorDomainStr = strings.TrimSpace(priorDomain.ValueString())
+	}
+	if live != nil && live.PartOfDomain && liveDomain != "" &&
+		(priorDomainStr == "" || strings.EqualFold(liveDomain, priorDomainStr)) {
+		return types.StringValue(strings.ToLower(liveDomain))
+	}
+	if priorDomainStr != "" {
+		return types.StringValue(strings.ToLower(priorDomainStr))
+	}
+	if liveDomain != "" {
+		return types.StringValue(strings.ToLower(liveDomain))
+	}
+	return types.StringNull()
+}
+
 // domainMembershipModelFromState projects a winclient.DomainMembershipState
 // onto a windowsDomainMembershipModel, preserving operator-managed fields
 // (domain spelling, ou_path, server, credential, restart, unjoin behaviour,
-// timeouts) from the prior plan/state.
+// timeouts) from the prior plan/state. The ID is preserved from the prior
+// plan/state; only when it is null/unknown/empty is it synthesized from
+// the domain (see domainMembershipFallbackID), so a joined host never
+// refreshes to a null id. Callers that legitimately remove the resource
+// (Read on a workgroup/drifted host) return before this projection.
 func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMembershipState, prior windowsDomainMembershipModel) windowsDomainMembershipModel {
 	out := windowsDomainMembershipModel{
+		ID:              prior.ID,
 		Domain:          prior.Domain,
 		OUPath:          prior.OUPath,
 		Server:          prior.Server,
@@ -855,6 +923,9 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 		UnjoinOnDestroy: prior.UnjoinOnDestroy,
 		UnjoinWorkgroup: prior.UnjoinWorkgroup,
 		Timeouts:        prior.Timeouts,
+	}
+	if out.ID.IsNull() || out.ID.IsUnknown() || strings.TrimSpace(out.ID.ValueString()) == "" {
+		out.ID = domainMembershipFallbackID(prior.Domain, live)
 	}
 	if out.Restart.IsNull() || out.Restart.IsUnknown() {
 		out.Restart = types.BoolValue(false)
