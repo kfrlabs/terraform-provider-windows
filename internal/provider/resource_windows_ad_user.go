@@ -20,6 +20,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -30,6 +31,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -40,6 +43,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -50,6 +54,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsADUserResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsADUserResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsADUserResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsADUserResource)(nil)
 	_ resource.ConfigValidator              = adUserConfigValidator{}
 )
 
@@ -793,42 +798,661 @@ func (r *windowsADUserResource) Configure(
 }
 
 // ---------------------------------------------------------------------------
-// Create / Read / Update / Delete / ImportState — STUBS
-// (Step 2 scaffolding: replaced by the provider-coder step.)
+// ModifyPlan — create-scoped enabled-without-password guard
 // ---------------------------------------------------------------------------
 
-// Create creates the Active Directory user.
+// ModifyPlan rejects, at plan time and on CREATE only (prior state is
+// null), a configuration that enables the account with no password
+// material: enabled=true requires password_wo (with
+// password_wo_version), or password_not_required=true, or
+// enabled=false. A plain ConfigValidator cannot express this: it
+// also runs on updates, where enabling an account whose password was
+// set by an earlier apply is legitimate even when password_wo is no
+// longer in config. The Create handler repeats the check as a
+// pre-flight guard before any remote call (defense in depth for
+// callers that bypass planning).
+func (r *windowsADUserResource) ModifyPlan(
+	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
+) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy
+	}
+	if !req.State.Raw.IsNull() {
+		return // update: the create-scoped guard does not apply
+	}
+
+	var plan, config windowsADUserModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if adUserEnabledWithoutPassword(plan.Enabled, plan.PasswordNotRequired) &&
+		effectiveADUserPassword(plan, config) == "" {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("enabled"),
+			"enabled account requires a password at create time",
+			"enabled = true at create requires either password_wo together with "+
+				"password_wo_version, or password_not_required = true. "+
+				"Otherwise set enabled = false and enable the account in a later apply "+
+				"once a password has been set.",
+		)
+	}
+}
+
+// adUserEnabledWithoutPassword reports whether the planned account
+// is enabled while password_not_required is not known-true.
+func adUserEnabledWithoutPassword(enabled, passwordNotRequired types.Bool) bool {
+	if enabled.IsNull() || enabled.IsUnknown() || !enabled.ValueBool() {
+		return false
+	}
+	return passwordNotRequired.IsNull() || passwordNotRequired.IsUnknown() || !passwordNotRequired.ValueBool()
+}
+
+// effectiveADUserPassword returns the WriteOnly password material
+// for Create/Update. WriteOnly values are null in the plan handed
+// to ApplyResourceChange, so the config value is authoritative; the
+// plan value is consulted as a fallback for callers that bypass
+// Config (unit tests driving Plan only). The value is never logged
+// or placed in diagnostics.
+func effectiveADUserPassword(plan, config windowsADUserModel) string {
+	if !config.PasswordWO.IsNull() && !config.PasswordWO.IsUnknown() {
+		if v := config.PasswordWO.ValueString(); v != "" {
+			return v
+		}
+	}
+	if !plan.PasswordWO.IsNull() && !plan.PasswordWO.IsUnknown() {
+		if v := plan.PasswordWO.ValueString(); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// adUserPasswordVersionChanged reports whether password_wo_version
+// changed between prior state and plan. Unknown values (first
+// apply, import paths) never count as a change.
+func adUserPasswordVersionChanged(plan, prior windowsADUserModel) bool {
+	if plan.PasswordWoVersion.IsUnknown() || prior.PasswordWoVersion.IsUnknown() {
+		return false
+	}
+	return !plan.PasswordWoVersion.Equal(prior.PasswordWoVersion)
+}
+
+// ---------------------------------------------------------------------------
+// Create
+// ---------------------------------------------------------------------------
+
+// Create creates the Active Directory user via the winclient phased
+// flow (preflight, New-ADUser disabled without -Password, optional
+// stdin password reset, finalize). Partial failures persist the
+// observed state (tainted) without advancing password_wo_version
+// from null, so fixing the cause and re-applying converges
+// (ADR-0012).
 func (r *windowsADUserResource) Create(
-	_ context.Context, _ resource.CreateRequest, resp *resource.CreateResponse,
+	ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse,
 ) {
-	resp.Diagnostics.AddError("Not implemented", "windows_ad_user Create is not implemented yet.")
+	var plan, config windowsADUserModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	createTimeout, diags := plan.Timeouts.Create(ctx, adUserDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+
+	tflog.Debug(ctx, "windows_ad_user Create", map[string]interface{}{
+		"name":                plan.Name.ValueString(),
+		"sam_account_name":    plan.SamAccountName.ValueString(),
+		"enabled":             plan.Enabled.ValueBool(),
+		"password_wo_version": plan.PasswordWoVersion.ValueInt64(),
+	})
+
+	password := effectiveADUserPassword(plan, config)
+
+	// Pre-flight (mirrors the ModifyPlan create guard): no remote
+	// call is made for an enabled account with no password path.
+	if adUserEnabledWithoutPassword(plan.Enabled, plan.PasswordNotRequired) && password == "" {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("enabled"),
+			"enabled account requires a password at create time",
+			"enabled = true at create requires either password_wo together with "+
+				"password_wo_version, or password_not_required = true. "+
+				"Otherwise set enabled = false and enable the account in a later apply "+
+				"once a password has been set.",
+		)
+		return
+	}
+
+	input, idiags := planToADUserInput(ctx, plan)
+	resp.Diagnostics.Append(idiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	st, err := r.client.Create(ctx, input, password)
+	if err != nil {
+		if st != nil {
+			// Partial failure (ADR-0012): persist the observed
+			// (disabled, possibly password-less) account as
+			// tainted. password_wo_version is NOT advanced from
+			// null so the retry still diffs the password phase.
+			next := adUserModelFromState(st)
+			next.PasswordWoVersion = types.Int64Null()
+			next.Timeouts = plan.Timeouts
+			resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+		}
+		addADUserDiag(&resp.Diagnostics, "Create windows_ad_user failed", err)
+		return
+	}
+
+	next := adUserModelFromState(st)
+	next.PasswordWoVersion = plan.PasswordWoVersion
+	next.Timeouts = plan.Timeouts
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
-// Read refreshes the Terraform state from Active Directory.
+// ---------------------------------------------------------------------------
+// Read
+// ---------------------------------------------------------------------------
+
+// Read refreshes state from Active Directory. A missing user
+// removes the resource from state; password_wo_version and
+// timeouts are preserved from prior state (AD cannot return them).
 func (r *windowsADUserResource) Read(
-	_ context.Context, _ resource.ReadRequest, resp *resource.ReadResponse,
+	ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse,
 ) {
-	resp.Diagnostics.AddError("Not implemented", "windows_ad_user Read is not implemented yet.")
+	var state windowsADUserModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := state.Timeouts.Read(ctx, adUserDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	id := state.ID.ValueString()
+	tflog.Debug(ctx, "windows_ad_user Read", map[string]interface{}{
+		"id":                 id,
+		"sam_account_name":   state.SamAccountName.ValueString(),
+		"distinguished_name": state.DistinguishedName.ValueString(),
+	})
+
+	st, err := r.client.Read(ctx, id)
+	if err != nil {
+		addADUserDiag(&resp.Diagnostics, "Read windows_ad_user failed", err)
+		return
+	}
+	if st == nil {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+
+	next := adUserModelFromState(st)
+	next.PasswordWoVersion = state.PasswordWoVersion
+	next.Timeouts = state.Timeouts
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
-// Update applies in-place changes to the Active Directory user.
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+// Update applies in-place changes (nothing is ForceNew). Password
+// rotation fires only when password_wo_version differs from prior
+// state; requesting a rotation without password_wo material (e.g.
+// right after import) is a pre-flight error before any remote call.
+// On partial failure the observed state is persisted with
+// password_wo_version restored from prior state so the retry still
+// diffs the rotation (ADR-0012).
 func (r *windowsADUserResource) Update(
-	_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse,
+	ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
 ) {
-	resp.Diagnostics.AddError("Not implemented", "windows_ad_user Update is not implemented yet.")
+	var plan, prior, config windowsADUserModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	updateTimeout, diags := plan.Timeouts.Update(ctx, adUserDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+
+	id := prior.ID.ValueString()
+	tflog.Debug(ctx, "windows_ad_user Update", map[string]interface{}{
+		"id":                        id,
+		"prior_sam_account_name":    prior.SamAccountName.ValueString(),
+		"plan_sam_account_name":     plan.SamAccountName.ValueString(),
+		"plan_password_wo_version":  plan.PasswordWoVersion.ValueInt64(),
+		"prior_password_wo_version": prior.PasswordWoVersion.ValueInt64(),
+	})
+
+	rotationPassword := ""
+	if adUserPasswordVersionChanged(plan, prior) {
+		rotationPassword = effectiveADUserPassword(plan, config)
+		if rotationPassword == "" {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("password_wo"),
+				"password rotation requested without password material",
+				"password_wo_version changed, but password_wo is not set. "+
+					"Set password_wo together with the new password_wo_version before applying "+
+					"(right after terraform import, password_wo is null in state and must be supplied in configuration).",
+			)
+			return
+		}
+	}
+
+	input, idiags := planToADUserInput(ctx, plan)
+	resp.Diagnostics.Append(idiags...)
+	priorState, pdiags := adUserStateFromModel(ctx, prior)
+	resp.Diagnostics.Append(pdiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	st, err := r.client.Update(ctx, id, priorState, input, rotationPassword)
+	if err != nil {
+		if st != nil {
+			next := adUserModelFromState(st)
+			// Restore the version marker from PRIOR state: a
+			// failed rotation must never advance it (ADR-0012).
+			next.PasswordWoVersion = prior.PasswordWoVersion
+			next.Timeouts = plan.Timeouts
+			resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+		}
+		addADUserDiag(&resp.Diagnostics, "Update windows_ad_user failed", err)
+		return
+	}
+
+	next := adUserModelFromState(st)
+	next.PasswordWoVersion = plan.PasswordWoVersion
+	next.Timeouts = plan.Timeouts
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 }
 
-// Delete removes the Active Directory user.
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+// Delete removes the Active Directory user by objectGUID.
+// not_found is treated as success (already gone).
 func (r *windowsADUserResource) Delete(
-	_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse,
+	ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 ) {
-	resp.Diagnostics.AddError("Not implemented", "windows_ad_user Delete is not implemented yet.")
+	var state windowsADUserModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	deleteTimeout, diags := state.Timeouts.Delete(ctx, adUserDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
+	defer cancel()
+
+	id := state.ID.ValueString()
+	tflog.Debug(ctx, "windows_ad_user Delete", map[string]interface{}{"id": id})
+
+	if err := r.client.Delete(ctx, id); err != nil {
+		if winclient.IsADUserError(err, winclient.ADUserErrorNotFound) {
+			return // already gone
+		}
+		addADUserDiag(&resp.Diagnostics, "Delete windows_ad_user failed", err)
+	}
 }
 
-// ImportState imports an existing Active Directory user by
-// objectGUID, distinguished name or sAMAccountName.
+// ---------------------------------------------------------------------------
+// ImportState
+// ---------------------------------------------------------------------------
+
+// ImportState imports an existing user by objectGUID (braced or
+// unbraced), distinguished name, or sAMAccountName — a single
+// Get-ADUser -Identity lookup resolves all three. The state id is
+// always the unbraced lowercase objectGUID; password_wo and
+// password_wo_version start null.
 func (r *windowsADUserResource) ImportState(
-	_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse,
+	ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse,
 ) {
-	resp.Diagnostics.AddError("Not implemented", "windows_ad_user ImportState is not implemented yet.")
+	if r.client == nil {
+		resp.Diagnostics.AddError("Provider not configured",
+			"ImportState needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry the import.")
+		return
+	}
+
+	identity := strings.TrimSpace(req.ID)
+	if identity == "" {
+		resp.Diagnostics.AddError("Import failed: empty identity",
+			"Provide the objectGUID, distinguished name (DN), or sAMAccountName of the windows_ad_user to import.")
+		return
+	}
+
+	st, err := r.client.Import(ctx, identity)
+	if err != nil {
+		addADUserDiag(&resp.Diagnostics,
+			fmt.Sprintf("Cannot import windows_ad_user %q", identity), err)
+		return
+	}
+	if st == nil {
+		resp.Diagnostics.AddError(
+			"Import failed: user not found",
+			fmt.Sprintf("No Active Directory user found with identity %q.", identity),
+		)
+		return
+	}
+
+	next := adUserModelFromState(st)
+	next.PasswordWoVersion = types.Int64Null()
+	next.Timeouts = adUserNullTimeouts()
+	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// adUserNullTimeouts returns a null timeouts value carrying the
+// schema's attribute types (import starts from no prior state; the
+// zero timeouts.Value wraps an object with no attribute types,
+// which the framework rejects on State.Set — windows_local_user
+// luNullTimeouts precedent).
+func adUserNullTimeouts() timeouts.Value {
+	attrTypes := map[string]attr.Type{}
+	if adUserTimeoutsOpts.Create {
+		attrTypes["create"] = types.StringType
+	}
+	if adUserTimeoutsOpts.Read {
+		attrTypes["read"] = types.StringType
+	}
+	if adUserTimeoutsOpts.Update {
+		attrTypes["update"] = types.StringType
+	}
+	if adUserTimeoutsOpts.Delete {
+		attrTypes["delete"] = types.StringType
+	}
+	return timeouts.Value{Object: types.ObjectNull(attrTypes)}
+}
+
+// adUserModelFromState converts observed winclient state into the
+// Terraform model. PasswordWoVersion and Timeouts are intentionally
+// left unset — callers preserve or set them per operation
+// (ADR-LU-3-style contract: AD cannot return them). Plain strings
+// keep "" (the static-default clear value); account_expiration_date
+// and logon_workstations map "" / nil to null.
+func adUserModelFromState(st *winclient.ADUserState) windowsADUserModel {
+	m := windowsADUserModel{
+		ID:                     types.StringValue(st.ID),
+		Name:                   types.StringValue(st.Name),
+		SamAccountName:         types.StringValue(st.SamAccountName),
+		UserPrincipalName:      types.StringValue(st.UserPrincipalName),
+		Path:                   types.StringValue(st.Path),
+		GivenName:              types.StringValue(st.GivenName),
+		Surname:                types.StringValue(st.Surname),
+		Initials:               types.StringValue(st.Initials),
+		OtherName:              types.StringValue(st.OtherName),
+		DisplayName:            types.StringValue(st.DisplayName),
+		Description:            types.StringValue(st.Description),
+		Enabled:                types.BoolValue(st.Enabled),
+		ChangePasswordAtLogon:  types.BoolValue(st.ChangePasswordAtLogon),
+		CannotChangePassword:   types.BoolValue(st.CannotChangePassword),
+		PasswordNeverExpires:   types.BoolValue(st.PasswordNeverExpires),
+		PasswordNotRequired:    types.BoolValue(st.PasswordNotRequired),
+		SmartcardLogonRequired: types.BoolValue(st.SmartcardLogonRequired),
+		AccountNotDelegated:    types.BoolValue(st.AccountNotDelegated),
+		Title:                  types.StringValue(st.Title),
+		Department:             types.StringValue(st.Department),
+		Division:               types.StringValue(st.Division),
+		Company:                types.StringValue(st.Company),
+		Organization:           types.StringValue(st.Organization),
+		Office:                 types.StringValue(st.Office),
+		EmployeeID:             types.StringValue(st.EmployeeID),
+		EmployeeNumber:         types.StringValue(st.EmployeeNumber),
+		Manager:                types.StringValue(st.Manager),
+		EmailAddress:           types.StringValue(st.EmailAddress),
+		OfficePhone:            types.StringValue(st.OfficePhone),
+		MobilePhone:            types.StringValue(st.MobilePhone),
+		HomePhone:              types.StringValue(st.HomePhone),
+		Fax:                    types.StringValue(st.Fax),
+		HomePage:               types.StringValue(st.HomePage),
+		StreetAddress:          types.StringValue(st.StreetAddress),
+		POBox:                  types.StringValue(st.POBox),
+		City:                   types.StringValue(st.City),
+		State:                  types.StringValue(st.State),
+		PostalCode:             types.StringValue(st.PostalCode),
+		Country:                types.StringValue(st.Country),
+		HomeDirectory:          types.StringValue(st.HomeDirectory),
+		HomeDrive:              types.StringValue(st.HomeDrive),
+		ProfilePath:            types.StringValue(st.ProfilePath),
+		ScriptPath:             types.StringValue(st.ScriptPath),
+		DistinguishedName:      types.StringValue(st.DistinguishedName),
+		SID:                    types.StringValue(st.SID),
+	}
+
+	if st.AccountExpirationDate != "" {
+		m.AccountExpirationDate = types.StringValue(st.AccountExpirationDate)
+	} else {
+		m.AccountExpirationDate = types.StringNull()
+	}
+
+	if st.LogonWorkstations == nil {
+		m.LogonWorkstations = types.ListNull(types.StringType)
+	} else {
+		elems := make([]attr.Value, 0, len(st.LogonWorkstations))
+		for _, v := range st.LogonWorkstations {
+			elems = append(elems, types.StringValue(v))
+		}
+		m.LogonWorkstations = types.ListValueMust(types.StringType, elems)
+	}
+
+	return m
+}
+
+// planToADUserInput converts a plan model into winclient desired
+// state. Pointer fields (user_principal_name, path, display_name,
+// account_expiration_date, change_password_at_logon) are set only
+// for known, non-empty planned values: null/unknown means "not
+// configured" (AD default / no diff), never an explicit clear —
+// clearing is expressed by the static-default "" plain strings and
+// by account_expiration_date / logon_workstations going null.
+func planToADUserInput(ctx context.Context, m windowsADUserModel) (winclient.ADUserInput, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	in := winclient.ADUserInput{
+		Name:                   m.Name.ValueString(),
+		SamAccountName:         m.SamAccountName.ValueString(),
+		GivenName:              m.GivenName.ValueString(),
+		Surname:                m.Surname.ValueString(),
+		Initials:               m.Initials.ValueString(),
+		OtherName:              m.OtherName.ValueString(),
+		Description:            m.Description.ValueString(),
+		Enabled:                m.Enabled.ValueBool(),
+		CannotChangePassword:   m.CannotChangePassword.ValueBool(),
+		PasswordNeverExpires:   m.PasswordNeverExpires.ValueBool(),
+		PasswordNotRequired:    m.PasswordNotRequired.ValueBool(),
+		SmartcardLogonRequired: m.SmartcardLogonRequired.ValueBool(),
+		AccountNotDelegated:    m.AccountNotDelegated.ValueBool(),
+		Title:                  m.Title.ValueString(),
+		Department:             m.Department.ValueString(),
+		Division:               m.Division.ValueString(),
+		Company:                m.Company.ValueString(),
+		Organization:           m.Organization.ValueString(),
+		Office:                 m.Office.ValueString(),
+		EmployeeID:             m.EmployeeID.ValueString(),
+		EmployeeNumber:         m.EmployeeNumber.ValueString(),
+		Manager:                m.Manager.ValueString(),
+		EmailAddress:           m.EmailAddress.ValueString(),
+		OfficePhone:            m.OfficePhone.ValueString(),
+		MobilePhone:            m.MobilePhone.ValueString(),
+		HomePhone:              m.HomePhone.ValueString(),
+		Fax:                    m.Fax.ValueString(),
+		HomePage:               m.HomePage.ValueString(),
+		StreetAddress:          m.StreetAddress.ValueString(),
+		POBox:                  m.POBox.ValueString(),
+		City:                   m.City.ValueString(),
+		State:                  m.State.ValueString(),
+		PostalCode:             m.PostalCode.ValueString(),
+		Country:                m.Country.ValueString(),
+		HomeDirectory:          m.HomeDirectory.ValueString(),
+		HomeDrive:              m.HomeDrive.ValueString(),
+		ProfilePath:            m.ProfilePath.ValueString(),
+		ScriptPath:             m.ScriptPath.ValueString(),
+	}
+
+	if !m.UserPrincipalName.IsNull() && !m.UserPrincipalName.IsUnknown() {
+		if v := m.UserPrincipalName.ValueString(); v != "" {
+			in.UserPrincipalName = &v
+		}
+	}
+	if !m.Path.IsNull() && !m.Path.IsUnknown() {
+		if v := m.Path.ValueString(); v != "" {
+			in.Path = &v
+		}
+	}
+	if !m.DisplayName.IsNull() && !m.DisplayName.IsUnknown() {
+		if v := m.DisplayName.ValueString(); v != "" {
+			in.DisplayName = &v
+		}
+	}
+	if !m.AccountExpirationDate.IsNull() && !m.AccountExpirationDate.IsUnknown() {
+		if v := m.AccountExpirationDate.ValueString(); v != "" {
+			in.AccountExpirationDate = &v
+		}
+	}
+	if !m.ChangePasswordAtLogon.IsNull() && !m.ChangePasswordAtLogon.IsUnknown() {
+		v := m.ChangePasswordAtLogon.ValueBool()
+		in.ChangePasswordAtLogon = &v
+	}
+	if !m.LogonWorkstations.IsNull() && !m.LogonWorkstations.IsUnknown() {
+		var elems []types.String
+		diags.Append(m.LogonWorkstations.ElementsAs(ctx, &elems, false)...)
+		if !diags.HasError() && len(elems) > 0 {
+			strs := make([]string, 0, len(elems))
+			for _, e := range elems {
+				strs = append(strs, e.ValueString())
+			}
+			in.LogonWorkstations = strs
+		}
+	}
+
+	return in, diags
+}
+
+// adUserStateFromModel reconstructs the prior observed winclient
+// state from Terraform state, for the winclient Update diff. Only
+// fields the diff reads are populated beyond identity.
+func adUserStateFromModel(ctx context.Context, m windowsADUserModel) (*winclient.ADUserState, diag.Diagnostics) {
+	var diags diag.Diagnostics
+
+	st := &winclient.ADUserState{
+		ID:                     m.ID.ValueString(),
+		Name:                   m.Name.ValueString(),
+		SamAccountName:         m.SamAccountName.ValueString(),
+		UserPrincipalName:      m.UserPrincipalName.ValueString(),
+		Path:                   m.Path.ValueString(),
+		GivenName:              m.GivenName.ValueString(),
+		Surname:                m.Surname.ValueString(),
+		Initials:               m.Initials.ValueString(),
+		OtherName:              m.OtherName.ValueString(),
+		DisplayName:            m.DisplayName.ValueString(),
+		Description:            m.Description.ValueString(),
+		Enabled:                m.Enabled.ValueBool(),
+		AccountExpirationDate:  m.AccountExpirationDate.ValueString(),
+		ChangePasswordAtLogon:  m.ChangePasswordAtLogon.ValueBool(),
+		CannotChangePassword:   m.CannotChangePassword.ValueBool(),
+		PasswordNeverExpires:   m.PasswordNeverExpires.ValueBool(),
+		PasswordNotRequired:    m.PasswordNotRequired.ValueBool(),
+		SmartcardLogonRequired: m.SmartcardLogonRequired.ValueBool(),
+		AccountNotDelegated:    m.AccountNotDelegated.ValueBool(),
+		Title:                  m.Title.ValueString(),
+		Department:             m.Department.ValueString(),
+		Division:               m.Division.ValueString(),
+		Company:                m.Company.ValueString(),
+		Organization:           m.Organization.ValueString(),
+		Office:                 m.Office.ValueString(),
+		EmployeeID:             m.EmployeeID.ValueString(),
+		EmployeeNumber:         m.EmployeeNumber.ValueString(),
+		Manager:                m.Manager.ValueString(),
+		EmailAddress:           m.EmailAddress.ValueString(),
+		OfficePhone:            m.OfficePhone.ValueString(),
+		MobilePhone:            m.MobilePhone.ValueString(),
+		HomePhone:              m.HomePhone.ValueString(),
+		Fax:                    m.Fax.ValueString(),
+		HomePage:               m.HomePage.ValueString(),
+		StreetAddress:          m.StreetAddress.ValueString(),
+		POBox:                  m.POBox.ValueString(),
+		City:                   m.City.ValueString(),
+		State:                  m.State.ValueString(),
+		PostalCode:             m.PostalCode.ValueString(),
+		Country:                m.Country.ValueString(),
+		HomeDirectory:          m.HomeDirectory.ValueString(),
+		HomeDrive:              m.HomeDrive.ValueString(),
+		ProfilePath:            m.ProfilePath.ValueString(),
+		ScriptPath:             m.ScriptPath.ValueString(),
+		DistinguishedName:      m.DistinguishedName.ValueString(),
+		SID:                    m.SID.ValueString(),
+	}
+
+	if !m.LogonWorkstations.IsNull() && !m.LogonWorkstations.IsUnknown() {
+		var elems []types.String
+		diags.Append(m.LogonWorkstations.ElementsAs(ctx, &elems, false)...)
+		if !diags.HasError() && len(elems) > 0 {
+			strs := make([]string, 0, len(elems))
+			for _, e := range elems {
+				strs = append(strs, e.ValueString())
+			}
+			st.LogonWorkstations = strs
+		}
+	}
+
+	return st, diags
+}
+
+// addADUserDiag converts a winclient AD user error into a TPF
+// diagnostic (kind, message, context map, cause — never secrets).
+func addADUserDiag(diags *diag.Diagnostics, summary string, err error) {
+	var aue *winclient.ADUserError
+	if errors.As(err, &aue) {
+		detail := aue.Message
+		if len(aue.Context) > 0 {
+			detail += "\n\nContext:"
+			for k, v := range aue.Context {
+				detail += fmt.Sprintf("\n  %s = %s", k, v)
+			}
+		}
+		if aue.Cause != nil {
+			detail += "\n\nCause: " + aue.Cause.Error()
+		}
+		if aue.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", aue.Kind)
+		}
+		diags.AddError(summary, detail)
+		return
+	}
+	diags.AddError(summary, err.Error())
 }
