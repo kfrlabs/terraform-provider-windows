@@ -75,7 +75,9 @@ func (d *windowsLocalUserDataSource) Schema(ctx context.Context, _ datasource.Sc
 			"its lifecycle. Exactly one of `name` or `sid` must be provided as the lookup key.\n\n" +
 			"Write-only attributes (`password`, `password_wo_version`) are intentionally absent — " +
 			"Windows cannot return plaintext passwords.\n\n" +
-			"Returns an error when no matching account is found on the target host.",
+			"Returns an error when no matching account is found on the target host.\n\n" +
+			"Not supported on domain controllers: operations fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or workstation instead.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

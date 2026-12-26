@@ -61,9 +61,10 @@ const (
 	// No host call is made in that case.
 	LocalGroupErrorInvalidParameter = "invalid_parameter"
 
-	// LocalGroupErrorUnsupportedOnDC is returned when List runs on a domain
-	// controller (Win32_ComputerSystem DomainRole >= 4), where the
-	// LocalAccounts cmdlets address the domain database, not local groups.
+	// LocalGroupErrorUnsupportedOnDC is returned when any operation runs
+	// on a domain controller (Win32_ComputerSystem DomainRole >= 4), where
+	// the LocalAccounts cmdlets address the domain database, not local
+	// groups.
 	LocalGroupErrorUnsupportedOnDC = "unsupported_on_domain_controller"
 
 	// LocalGroupErrorUnknown is returned for unrecognised PowerShell errors
@@ -125,7 +126,7 @@ var ErrLocalGroupInvalidName = &LocalGroupError{Resource: "windows_local_group",
 // ErrLocalGroupInvalidParameter is a sentinel for invalid List filters.
 var ErrLocalGroupInvalidParameter = &LocalGroupError{Resource: "windows_local_group", Kind: LocalGroupErrorInvalidParameter}
 
-// ErrLocalGroupUnsupportedOnDC is a sentinel for List on a domain controller.
+// ErrLocalGroupUnsupportedOnDC is a sentinel for any operation on a domain controller.
 var ErrLocalGroupUnsupportedOnDC = &LocalGroupError{Resource: "windows_local_group", Kind: LocalGroupErrorUnsupportedOnDC}
 
 // ErrLocalGroupUnknown is a sentinel for unexpected errors.

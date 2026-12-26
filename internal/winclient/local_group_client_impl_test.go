@@ -896,3 +896,99 @@ func TestLocalGroupCreate_AlreadyExists_NoRawInterpolation(t *testing.T) {
 		t.Errorf("script must not interpolate the raw input name into a double-quoted message, got:\n%s", script)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Domain-controller guard on every operation (issue #546)
+// -----------------------------------------------------------------------------
+
+// TestLocalGroupDCGuard_AllOperations pins both halves of the #546 contract
+// for windows_local_group: every script body (CRUD, import and inventory
+// List) carries the DC guard exactly once, before the module guard / first
+// mutation marker, and a stubbed unsupported_on_domain_controller envelope
+// surfaces as ErrLocalGroupUnsupportedOnDC from every operation.
+func TestLocalGroupDCGuard_AllOperations(t *testing.T) {
+	const sid = "S-1-5-21-111-222-333-1001"
+	cases := []struct {
+		name   string
+		marker string // first module-guard/mutation marker the guard must precede
+		call   func(lc *LocalGroupClient) error
+	}{
+		{"Create", "Get-Command New-LocalGroup", func(lc *LocalGroupClient) error {
+			_, err := lc.Create(context.Background(), GroupInput{Name: "AppAdmins"})
+			return err
+		}},
+		{"Read", "Get-LocalGroup -SID", func(lc *LocalGroupClient) error {
+			_, err := lc.Read(context.Background(), sid)
+			return err
+		}},
+		{"Update", "Get-LocalGroup -SID", func(lc *LocalGroupClient) error {
+			_, err := lc.Update(context.Background(), sid, GroupInput{Name: "AppAdmins", Description: "desc"})
+			return err
+		}},
+		{"Delete", "Remove-LocalGroup -SID", func(lc *LocalGroupClient) error {
+			return lc.Delete(context.Background(), sid)
+		}},
+		{"ImportByName", "Get-LocalGroup -Name", func(lc *LocalGroupClient) error {
+			_, err := lc.ImportByName(context.Background(), "AppAdmins")
+			return err
+		}},
+		{"ImportBySID", "Get-LocalGroup -SID", func(lc *LocalGroupClient) error {
+			_, err := lc.ImportBySID(context.Background(), sid)
+			return err
+		}},
+		{"List", "Get-Command Get-LocalGroup", func(lc *LocalGroupClient) error {
+			_, err := lc.List(context.Background(), LocalGroupFilter{IncludeBuiltin: true})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := NewLocalGroupClient(newLGTestClient(t))
+			var script string
+			defer stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return lgErr(t, "unsupported_on_domain_controller", "not supported on a domain controller"), "", nil
+			})()
+
+			err := tc.call(lc)
+			if err == nil {
+				t.Fatal("expected unsupported_on_domain_controller error")
+			}
+			if !errors.Is(err, ErrLocalGroupUnsupportedOnDC) {
+				t.Errorf("errors.Is(err, ErrLocalGroupUnsupportedOnDC) = false: %v", err)
+			}
+			if !IsLocalGroupError(err, LocalGroupErrorUnsupportedOnDC) {
+				t.Errorf("error kind = %v, want unsupported_on_domain_controller", err)
+			}
+
+			if script == "" {
+				t.Fatal("no script captured")
+			}
+			for _, want := range []string{
+				"Get-CimInstance Win32_ComputerSystem",
+				"$domainRole -ge 4",
+				"unsupported_on_domain_controller",
+				"domain_role",
+				"step = 'dc_guard'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s script missing DC guard fragment %q", tc.name, want)
+				}
+			}
+			if n := strings.Count(script, "if ($domainRole -ge 4)"); n != 1 {
+				t.Errorf("%s script has %d DC guards, want exactly 1 (no double-run)", tc.name, n)
+			}
+			if n := strings.Count(script, "unsupported_on_domain_controller"); n != 1 {
+				t.Errorf("%s script emits unsupported_on_domain_controller %d times, want exactly 1", tc.name, n)
+			}
+			guardIdx := strings.Index(script, "unsupported_on_domain_controller")
+			markerIdx := strings.Index(script, tc.marker)
+			if markerIdx < 0 {
+				t.Fatalf("%s script missing marker %q", tc.name, tc.marker)
+			}
+			if guardIdx >= markerIdx {
+				t.Errorf("%s: DC guard (%d) must precede %q (%d)", tc.name, guardIdx, tc.marker, markerIdx)
+			}
+		})
+	}
+}

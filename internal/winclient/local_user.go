@@ -48,6 +48,37 @@ var runPSInput = func(ctx context.Context, c *Client, script, stdin string) (str
 	return c.RunPowerShellWithInput(ctx, script, stdin)
 }
 
+// localAccountDCGuardTemplate is the shared domain-controller refusal
+// fragment prepended to the body of every windows_local_user /
+// windows_local_group script (issue #546). On a domain controller
+// (Win32_ComputerSystem DomainRole >= 4: BackupDomainController /
+// PrimaryDomainController) the Microsoft.PowerShell.LocalAccounts cmdlets
+// address the domain database, not local accounts, so every operation
+// refuses fail-fast with unsupported_on_domain_controller — mirroring the
+// inventory guard the List scripts already carried. There is no opt-out.
+//
+// The fragment lives in the script BODY, not in luPsHeader/lgPsHeader:
+// the headers are prepended to internal helper scripts too (e.g.
+// ResolveGroup, used by windows_local_group_member which is out of scope
+// for #546), and a header guard would double-run in List (whose body
+// carries this fragment) and guard those helpers undesirably.
+// @@DC_LABEL@@ is replaced per resource/inventory via localAccountDCGuard.
+const localAccountDCGuardTemplate = `
+# DC guard: on a domain controller the LocalAccounts cmdlets address the
+# domain database, not local accounts (issue #546).
+$domainRole = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).DomainRole
+if ($domainRole -ge 4) {
+    Emit-Err 'unsupported_on_domain_controller' ("@@DC_LABEL@@ is not supported on a domain controller (DomainRole " + $domainRole + "); run against a member server or workstation instead") @{ domain_role = "$domainRole"; step = 'dc_guard' }
+    return
+}
+`
+
+// localAccountDCGuard renders localAccountDCGuardTemplate for label
+// ("windows_local_user", "local user inventory", ...).
+func localAccountDCGuard(label string) string {
+	return strings.Replace(localAccountDCGuardTemplate, "@@DC_LABEL@@", label, 1)
+}
+
 // ---------------------------------------------------------------------------
 // PowerShell header — Emit-OK, Emit-Err, Classify-LU, Format-PSDate, Get-UserData
 // ---------------------------------------------------------------------------
@@ -356,7 +387,7 @@ func (lc *LocalUserClientImpl) Create(ctx context.Context, input UserInput, pass
 		optParts.WriteString("\n    $params['Disabled'] = $true")
 	}
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 # Module guard
 if (-not (Get-Command New-LocalUser -ErrorAction SilentlyContinue)) {
     Emit-Err 'unknown' 'Microsoft.PowerShell.LocalAccounts module not available; requires Windows Server 2016 / Windows 10 or later' @{}
@@ -417,7 +448,7 @@ try {
 func (lc *LocalUserClientImpl) Read(ctx context.Context, sid string) (*UserState, error) {
 	qSID := psQuote(sid)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     $user = Get-LocalUser -SID %s -ErrorAction Stop
     $data = Get-UserData $user
@@ -477,7 +508,7 @@ func (lc *LocalUserClientImpl) Update(ctx context.Context, sid string, input Use
 		expiryBlock = "# account expiry: no change requested"
 	}
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     $params = @{
         SID = %s
@@ -515,7 +546,7 @@ func (lc *LocalUserClientImpl) Rename(ctx context.Context, sid, newName string) 
 	qSID := psQuote(sid)
 	qName := psQuote(newName)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     Rename-LocalUser -SID %s -NewName %s -ErrorAction Stop
     Emit-OK @{ renamed = $true }
@@ -544,7 +575,7 @@ func (lc *LocalUserClientImpl) SetPassword(ctx context.Context, sid, password st
 	}
 	qSID := psQuote(sid)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 # Read password from stdin (plaintext never in script body, ADR-LU-3)
 $PlainPassword = [Console]::In.ReadLine()
 $SecurePassword = ConvertTo-SecureString -String $PlainPassword -AsPlainText -Force
@@ -568,7 +599,7 @@ try {
 // Enable enables the account via Enable-LocalUser -SID.
 func (lc *LocalUserClientImpl) Enable(ctx context.Context, sid string) error {
 	qSID := psQuote(sid)
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     Enable-LocalUser -SID %s -ErrorAction Stop
     Emit-OK @{ enabled = $true }
@@ -584,7 +615,7 @@ try {
 // Disable disables the account via Disable-LocalUser -SID.
 func (lc *LocalUserClientImpl) Disable(ctx context.Context, sid string) error {
 	qSID := psQuote(sid)
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     Disable-LocalUser -SID %s -ErrorAction Stop
     Emit-OK @{ disabled = $true }
@@ -631,7 +662,7 @@ func (lc *LocalUserClientImpl) Delete(ctx context.Context, sid string) error {
 	}
 
 	qSID := psQuote(sid)
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     Remove-LocalUser -SID %s -ErrorAction Stop
     Emit-OK @{ deleted = $true }
@@ -657,7 +688,7 @@ try {
 // Returns ErrLocalUserNotFound when no user with the given name exists.
 func (lc *LocalUserClientImpl) ImportByName(ctx context.Context, name string) (*UserState, error) {
 	qName := psQuote(name)
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     $user = Get-LocalUser -Name %s -ErrorAction Stop
     $data = Get-UserData $user
@@ -679,7 +710,7 @@ try {
 // Returns ErrLocalUserNotFound when no user with the given SID exists.
 func (lc *LocalUserClientImpl) ImportBySID(ctx context.Context, sid string) (*UserState, error) {
 	qSID := psQuote(sid)
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
 try {
     $user = Get-LocalUser -SID %s -ErrorAction Stop
     $data = Get-UserData $user
@@ -724,15 +755,7 @@ func IsBuiltinLocalUserSID(sid string) bool {
 // identical message), then Get-LocalUser over all accounts projected through
 // the shared Get-UserData hashtable — the exact projection Read uses.
 func buildLocalUserListScript() string {
-	return `
-# DC guard (must run first): on a domain controller the LocalAccounts
-# cmdlets address the domain database, so a local-user inventory is meaningless.
-$domainRole = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).DomainRole
-if ($domainRole -ge 4) {
-    Emit-Err 'unsupported_on_domain_controller' ("local user inventory is not supported on a domain controller (DomainRole " + $domainRole + "); run this data source against a member server or workstation instead") @{ domain_role = "$domainRole"; step = 'dc_guard' }
-    return
-}
-
+	return localAccountDCGuard("local user inventory") + `
 # Module guard (same check and message as Create; probes the cmdlet List uses).
 if (-not (Get-Command Get-LocalUser -ErrorAction SilentlyContinue)) {
     Emit-Err 'unknown' 'Microsoft.PowerShell.LocalAccounts module not available; requires Windows Server 2016 / Windows 10 or later' @{}

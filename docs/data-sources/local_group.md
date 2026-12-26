@@ -6,6 +6,7 @@ description: |-
   Reads the observed state of a Windows local group without managing its lifecycle.
   Exactly one of name or sid must be provided as the lookup key. The other attribute is populated from the resolved group state.
   Returns an error when no matching group is found on the target host.
+  Not supported on domain controllers: operations fail with unsupported_on_domain_controller when DomainRole >= 4; run against a member server or workstation instead.
 ---
 
 # windows_local_group (Data Source)
@@ -15,6 +16,8 @@ Reads the observed state of a Windows local group without managing its lifecycle
 Exactly one of `name` or `sid` must be provided as the lookup key. The other attribute is populated from the resolved group state.
 
 Returns an error when no matching group is found on the target host.
+
+Not supported on domain controllers: operations fail with `unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or workstation instead.
 
 ## Example Usage
 

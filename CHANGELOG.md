@@ -107,6 +107,27 @@ All notable changes to this project will be documented in this file.
   `allow_local_firewall_rules = false`). The new
   `unsafe_skip_management_check` attribute (default `false`, matching
   `windows_firewall_rule`) bypasses the guard on apply and on restore.
+- `windows_local_user`, `windows_local_group` (#546): host-side
+  operations — create, read, update, password rotation,
+  enable/disable, delete, import and both singular data sources —
+  now refuse on a domain controller (`DomainRole >= 4`) with a typed
+  `unsupported_on_domain_controller` error, mirroring the inventory
+  data sources (`windows_local_users` / `windows_local_groups`), which
+  already refused. Pre-existing Go-side validations (e.g. CRLF
+  password, built-in account) retain their existing errors. On a
+  domain controller the `Microsoft.PowerShell.LocalAccounts` cmdlets
+  address the domain database, not local accounts, so managing them
+  there was never valid.
+  There is no opt-out attribute. This is breaking for configurations
+  targeting a domain controller: apply, refresh, import, the singular
+  data sources and even `terraform destroy` now fail fast instead of
+  acting on domain accounts. A refresh failure keeps the existing
+  state (it is not treated as drift/removal); to retire a pre-fix
+  resource recorded in state against a domain controller, run
+  `terraform state rm` on it and remove it from configuration —
+  `terraform destroy` will refuse. Member servers and workstations are
+  unchanged: the guard only fires at `DomainRole >= 4`. Out of scope:
+  `windows_local_group_member` is unaffected by this change.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The

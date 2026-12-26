@@ -1264,3 +1264,120 @@ func TestLocalUserClient_Create_AlreadyExists_NoRawInterpolation(t *testing.T) {
 		t.Errorf("script must not interpolate the raw input name into a double-quoted message, got:\n%s", script)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Domain-controller guard on every operation (issue #546)
+// -----------------------------------------------------------------------------
+
+// TestLocalUserDCGuard_AllOperations pins both halves of the #546 contract
+// for windows_local_user: every script body (CRUD, password, enable/disable,
+// import and inventory List) carries the DC guard exactly once, before the
+// module guard / first mutation marker, and a stubbed
+// unsupported_on_domain_controller envelope surfaces as
+// ErrLocalUserUnsupportedOnDC from every operation.
+func TestLocalUserDCGuard_AllOperations(t *testing.T) {
+	const sid = "S-1-5-21-111-222-333-1001"
+	cases := []struct {
+		name     string
+		marker   string // first module-guard/mutation marker the guard must precede
+		useInput bool   // Create/SetPassword ride runPSInput, the rest runPowerShell
+		call     func(lc *LocalUserClientImpl) error
+	}{
+		{"Create", "Get-Command New-LocalUser", true, func(lc *LocalUserClientImpl) error {
+			_, err := lc.Create(context.Background(), UserInput{Name: "svc", Enabled: true}, "P@ssw0rd!")
+			return err
+		}},
+		{"Read", "Get-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			_, err := lc.Read(context.Background(), sid)
+			return err
+		}},
+		{"Update", "Set-LocalUser @params", false, func(lc *LocalUserClientImpl) error {
+			_, err := lc.Update(context.Background(), sid, UserInput{Name: "alice", Enabled: true})
+			return err
+		}},
+		{"Rename", "Rename-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			return lc.Rename(context.Background(), sid, "alice-new")
+		}},
+		{"SetPassword", "[Console]::In.ReadLine()", true, func(lc *LocalUserClientImpl) error {
+			return lc.SetPassword(context.Background(), sid, "P@ssw0rd!")
+		}},
+		{"Enable", "Enable-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			return lc.Enable(context.Background(), sid)
+		}},
+		{"Disable", "Disable-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			return lc.Disable(context.Background(), sid)
+		}},
+		{"Delete", "Remove-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			return lc.Delete(context.Background(), sid)
+		}},
+		{"ImportByName", "Get-LocalUser -Name", false, func(lc *LocalUserClientImpl) error {
+			_, err := lc.ImportByName(context.Background(), "alice")
+			return err
+		}},
+		{"ImportBySID", "Get-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
+			_, err := lc.ImportBySID(context.Background(), sid)
+			return err
+		}},
+		{"List", "Get-Command Get-LocalUser", false, func(lc *LocalUserClientImpl) error {
+			_, err := lc.List(context.Background(), LocalUserFilter{IncludeBuiltin: true})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := newLUClient(t)
+			var script string
+			if tc.useInput {
+				defer stubLUInput(func(_ context.Context, _ *Client, s, _ string) (string, string, error) {
+					script = s
+					return luErr(t, "unsupported_on_domain_controller", "not supported on a domain controller"), "", nil
+				})()
+			} else {
+				defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+					script = s
+					return luErr(t, "unsupported_on_domain_controller", "not supported on a domain controller"), "", nil
+				})()
+			}
+
+			err := tc.call(lc)
+			if err == nil {
+				t.Fatal("expected unsupported_on_domain_controller error")
+			}
+			if !errors.Is(err, ErrLocalUserUnsupportedOnDC) {
+				t.Errorf("errors.Is(err, ErrLocalUserUnsupportedOnDC) = false: %v", err)
+			}
+			if !IsLocalUserError(err, LocalUserErrorUnsupportedOnDC) {
+				t.Errorf("error kind = %v, want unsupported_on_domain_controller", err)
+			}
+
+			if script == "" {
+				t.Fatal("no script captured")
+			}
+			for _, want := range []string{
+				"Get-CimInstance Win32_ComputerSystem",
+				"$domainRole -ge 4",
+				"unsupported_on_domain_controller",
+				"domain_role",
+				"step = 'dc_guard'",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s script missing DC guard fragment %q", tc.name, want)
+				}
+			}
+			if n := strings.Count(script, "if ($domainRole -ge 4)"); n != 1 {
+				t.Errorf("%s script has %d DC guards, want exactly 1 (no double-run)", tc.name, n)
+			}
+			if n := strings.Count(script, "unsupported_on_domain_controller"); n != 1 {
+				t.Errorf("%s script emits unsupported_on_domain_controller %d times, want exactly 1", tc.name, n)
+			}
+			guardIdx := strings.Index(script, "unsupported_on_domain_controller")
+			markerIdx := strings.Index(script, tc.marker)
+			if markerIdx < 0 {
+				t.Fatalf("%s script missing marker %q", tc.name, tc.marker)
+			}
+			if guardIdx >= markerIdx {
+				t.Errorf("%s: DC guard (%d) must precede %q (%d)", tc.name, guardIdx, tc.marker, markerIdx)
+			}
+		})
+	}
+}

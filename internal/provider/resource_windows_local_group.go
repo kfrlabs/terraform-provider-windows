@@ -211,7 +211,10 @@ func windowsLocalGroupSchemaDefinition(ctx context.Context) schema.Schema {
 			"for *local* group management (EC-9).\n\n" +
 			"~> **Built-in groups:** Attempting to `terraform destroy` a built-in group " +
 			"(SID prefix `S-1-5-32-*`, e.g. Administrators, Users, Guests) results in a " +
-			"**hard error** — not a warning (ADR-LG-2, EC-2).",
+			"**hard error** — not a warning (ADR-LG-2, EC-2).\n\n" +
+			"~> **Domain controllers:** Not supported on domain controllers: operations fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or " +
+			"workstation instead.",
 
 		Attributes: map[string]schema.Attribute{
 			// id — computed only, equal to sid (ADR-LG-1)

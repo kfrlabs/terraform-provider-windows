@@ -296,7 +296,10 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 			"failed rotation still diffs on retry. Fix the cause and run `terraform apply` again to reconcile.\n\n" +
 			"A nil state on error does not guarantee nothing was created: a failure that returns no state " +
 			"leaves an orphaned account that must be removed with `Remove-LocalUser` or re-adopted " +
-			"with `terraform import`.",
+			"with `terraform import`.\n\n" +
+			"~> **Domain controllers:** Not supported on domain controllers: operations fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`; run against a member server or " +
+			"workstation instead.",
 
 		Attributes: map[string]schema.Attribute{
 			// ---- Terraform ID / SID ----

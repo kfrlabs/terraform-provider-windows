@@ -1896,3 +1896,33 @@ func TestLocalUserUpdate_PartialStateOnError_RestoresVersion(t *testing.T) {
 		t.Errorf("failed update must restore password from prior state, got %q", got.Password.ValueString())
 	}
 }
+
+// TestLocalUserRead_UnsupportedOnDC_StatePreserved pins #546: a DC refusal
+// on refresh is an error diagnostic, not drift — prior state must be kept
+// (contrast EC-3 removal above), so pre-fix state survives until the
+// operator runs `terraform state rm` and removes the config.
+func TestLocalUserRead_UnsupportedOnDC_StatePreserved(t *testing.T) {
+	fake := &fakeLocalUserClient{
+		readErr: winclient.NewLocalUserError(winclient.LocalUserErrorUnsupportedOnDC,
+			"windows_local_user is not supported on a domain controller", nil,
+			map[string]string{"domain_role": "4", "step": "dc_guard"}),
+	}
+	r := &windowsLocalUserResource{user: fake}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+
+	rawState := luObj(map[string]tftypes.Value{
+		"sid": tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":  tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+	})
+	st := tfsdk.State{Schema: s, Raw: rawState}
+	req := resource.ReadRequest{State: st}
+	resp := &resource.ReadResponse{State: st}
+
+	r.Read(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic for unsupported_on_domain_controller read failure")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Error("#546: state must NOT be removed on DC refusal (contrast EC-3 drift removal)")
+	}
+}

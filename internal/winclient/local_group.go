@@ -221,15 +221,8 @@ func buildLocalGroupListScript(names, sids []string, includeMembers bool) string
 	} else {
 		b.WriteString("$wantMembers = $false\n")
 	}
+	b.WriteString(localAccountDCGuard("local group inventory"))
 	b.WriteString(`
-# DC guard (must run first): on a domain controller the LocalAccounts
-# cmdlets address the domain database, so a local-group inventory is meaningless.
-$domainRole = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).DomainRole
-if ($domainRole -ge 4) {
-    Emit-Err 'unsupported_on_domain_controller' ("local group inventory is not supported on a domain controller (DomainRole " + $domainRole + "); run this data source against a member server or workstation instead") @{ domain_role = "$domainRole"; step = 'dc_guard' }
-    return
-}
-
 # Module guard (same check and message as Create; probes the cmdlet List uses).
 if (-not (Get-Command Get-LocalGroup -ErrorAction SilentlyContinue)) {
     Emit-Err 'unknown' 'Microsoft.PowerShell.LocalAccounts module not available; requires Windows Server 2016 / Windows 10 or later' @{}
@@ -369,7 +362,7 @@ func (lc *LocalGroupClient) Create(ctx context.Context, input GroupInput) (*Grou
 	qName := psQuote(input.Name)
 	qDesc := psQuote(input.Description)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 # Module guard (EC-9: requires Windows Server 2016 / Windows 10+)
 if (-not (Get-Command New-LocalGroup -ErrorAction SilentlyContinue)) {
     Emit-Err 'unknown' 'Microsoft.PowerShell.LocalAccounts module not available; requires Windows Server 2016 / Windows 10 or later' @{}
@@ -422,7 +415,7 @@ try {
 func (lc *LocalGroupClient) Read(ctx context.Context, sid string) (*GroupState, error) {
 	qSID := psQuote(sid)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 try {
     $group = Get-LocalGroup -SID %s -ErrorAction Stop
     Emit-OK $group
@@ -485,7 +478,7 @@ func (lc *LocalGroupClient) Update(ctx context.Context, sid string, input GroupI
     Set-LocalGroup -SID %s -Description %s -ErrorAction Stop`, qSID, psQuote(input.Description))
 	}
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 try {
     # Read current state
     $current = Get-LocalGroup -SID %s -ErrorAction Stop
@@ -548,7 +541,7 @@ func (lc *LocalGroupClient) Delete(ctx context.Context, sid string) error {
 
 	qSID := psQuote(sid)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 try {
     Remove-LocalGroup -SID %s -ErrorAction Stop
     Emit-OK @{ deleted = $true }
@@ -577,7 +570,7 @@ try {
 func (lc *LocalGroupClient) ImportByName(ctx context.Context, name string) (*GroupState, error) {
 	qName := psQuote(name)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 try {
     $group = Get-LocalGroup -Name %s -ErrorAction Stop
     Emit-OK $group
@@ -604,7 +597,7 @@ try {
 func (lc *LocalGroupClient) ImportBySID(ctx context.Context, sid string) (*GroupState, error) {
 	qSID := psQuote(sid)
 
-	script := fmt.Sprintf(`
+	script := localAccountDCGuard("windows_local_group") + fmt.Sprintf(`
 try {
     $group = Get-LocalGroup -SID %s -ErrorAction Stop
     Emit-OK $group
