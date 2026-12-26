@@ -49,6 +49,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsCapabilityResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsCapabilityResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsCapabilityResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsCapabilityResource)(nil)
 )
 
 // NewWindowsCapabilityResource is the constructor registered in provider.go.
@@ -104,7 +105,7 @@ func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.Schem
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
-				Description: "Exact capability name as enumerated by Get-WindowsCapability, usually Name~~~~Version (e.g. OpenSSH.Server~~~~0.0.1.0, Rsat.Dns.Tools~~~~0.0.1.0, Language.Basic~~~fr-FR~0.0.1.0). Wildcards, whitespace and empty names are rejected; the version segment is not enforced because the host catalog is authoritative. On Read, id and name are set from the host-returned Name (canonical casing wins). **ForceNew:** changing `name` destroys the old capability and creates a new one.",
+				Description: "Exact capability name as enumerated by Get-WindowsCapability, usually Name~~~~Version (e.g. OpenSSH.Server~~~~0.0.1.0, Rsat.Dns.Tools~~~~0.0.1.0, Language.Basic~~~fr-FR~0.0.1.0). Wildcards, whitespace and empty names are rejected; the version segment is not enforced because the host catalog is authoritative. Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling never forces replacement. **ForceNew:** changing `name` destroys the old capability and creates a new one.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -208,6 +209,31 @@ func (v capabilityConfigValidator) ValidateResource(ctx context.Context, req res
 // ConfigValidators returns the resource-level cross-field validators.
 func (r *windowsCapabilityResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{capabilityConfigValidator{}}
+}
+
+// ModifyPlan folds a planned name that differs from the state name only by
+// case back to the state spelling: name is RequiresReplace, so a case-only
+// config spelling ("openssh.server~~~~0.0.1.0" vs state
+// "OpenSSH.Server~~~~0.0.1.0") would otherwise force a perpetual replacement
+// even though host matching is case-insensitive (mirrors
+// windows_powershell_module).
+func (r *windowsCapabilityResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsCapabilityModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!state.Name.IsNull() && !state.Name.IsUnknown() &&
+		plan.Name.ValueString() != state.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		plan.Name = state.Name
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	}
 }
 
 // ImportState lets `terraform import windows_capability.foo OpenSSH.Server~~~~0.0.1.0`
@@ -440,10 +466,16 @@ func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.Del
 // validated here, not by a schema validator: install_state is
 // pure-Computed, so an unexpected host spelling must surface as a
 // Read-time error diagnostic, never as plan-time schema rejection. The
-// host-returned canonical Name wins for both id and name, verbatim: an
-// empty host Name is the catalog-absent signal (the name is in no host
-// catalog, unlike a catalog-known NotPresent capability which returns
-// its real Name), so it errors here instead of falling back to the
+// host-returned canonical Name wins for id only: when the prior
+// (config/state) spelling matches the host name case-insensitively
+// (strings.EqualFold), name preserves that prior spelling — name is
+// RequiresReplace, so overwriting it with canonical host casing would
+// force a perpetual replacement on the next plan for any config whose
+// casing differs from the host's (hostname pattern, mirrors
+// windows_powershell_module). An empty host Name is the catalog-absent
+// signal (the name is in no host catalog, unlike a catalog-known
+// NotPresent capability which returns its real Name), so it errors here
+// instead of falling back to the
 // configured/prior name and persisting a fabricated state. Callers
 // (Create/Read/Update) abort on this diagnostic without setting state.
 func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityModel) (windowsCapabilityModel, diag.Diagnostics) {
@@ -472,12 +504,20 @@ func modelFromCapability(st *winclient.CapabilityState, prior windowsCapabilityM
 		)
 	}
 	name := st.Name
+	// Preserve the config/state spelling of name when it denotes the same
+	// capability modulo case; canonical host casing lives only in id. A
+	// prior name that is null/unknown/empty (or denotes a different
+	// capability) falls back to the canonical host spelling.
+	if priorName := prior.Name.ValueString(); !prior.Name.IsNull() && !prior.Name.IsUnknown() &&
+		priorName != "" && strings.EqualFold(priorName, name) {
+		name = priorName
+	}
 	installed := st.Installed
 	if st.InstallState != "" {
 		installed = st.InstallState == winclient.CapabilityInstallStateInstalled
 	}
 	out := windowsCapabilityModel{
-		ID:             types.StringValue(name),
+		ID:             types.StringValue(st.Name),
 		Name:           types.StringValue(name),
 		DisplayName:    types.StringValue(st.DisplayName),
 		Installed:      types.BoolValue(installed),

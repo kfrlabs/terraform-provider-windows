@@ -45,6 +45,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -310,13 +311,20 @@ func checkAccCapabilityGone(name string) resource.TestCheckFunc {
 	}
 }
 
-// TestAccWindowsCapability_Basic — Create + Read + idempotency.
+// TestAccWindowsCapability_Basic — Create + Read + idempotency. Step 1
+// deliberately uses a lowercase config spelling (#549): `id` must carry
+// the canonical host casing while `name` preserves the configured
+// spelling, so the lowercase follow-up plan is empty; the final
+// canonical-spelling PlanOnly step proves ModifyPlan folds a case-only
+// config/state difference back to the state spelling (no perpetual
+// RequiresReplace), mirroring TestAccWindowsPowershellModule_Basic.
 func TestAccWindowsCapability_Basic(t *testing.T) {
 	testAccCapabilityPreCheck(t)
 	name := capabilityName()
 	requireCapabilityFoDInstall(t, name)
 
-	cfg := capabilityAccConfig(name)
+	lowerName := strings.ToLower(name)
+	cfg := capabilityAccConfig(lowerName)
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		CheckDestroy:             checkAccCapabilityGone(name),
@@ -325,7 +333,7 @@ func TestAccWindowsCapability_Basic(t *testing.T) {
 				Config: cfg,
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_capability.acc", "id", name),
-					resource.TestCheckResourceAttr("windows_capability.acc", "name", name),
+					resource.TestCheckResourceAttr("windows_capability.acc", "name", lowerName),
 					resource.TestCheckResourceAttr("windows_capability.acc", "installed", "true"),
 					resource.TestCheckResourceAttr("windows_capability.acc", "install_state", "Installed"),
 					resource.TestCheckResourceAttrSet("windows_capability.acc", "display_name"),
@@ -333,6 +341,13 @@ func TestAccWindowsCapability_Basic(t *testing.T) {
 			},
 			{
 				Config:   cfg,
+				PlanOnly: true,
+			},
+			{
+				// Canonical config spelling vs lowercase state spelling:
+				// ModifyPlan folds the case-only difference to the state
+				// spelling, so this plan must also be empty (#549).
+				Config:   capabilityAccConfig(name),
 				PlanOnly: true,
 			},
 		},

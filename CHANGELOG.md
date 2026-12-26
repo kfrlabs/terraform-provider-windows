@@ -31,6 +31,16 @@ All notable changes to this project will be documented in this file.
   exact filter (`Get-NetFirewallRule | Where-Object Name -eq '<literal>' |
   Remove-NetFirewallRule`), then recreate or re-import it under a
   wildcard-free name. Names without the rejected characters are unaffected.
+- `windows_feature`, `windows_capability` and
+  `windows_legacy_package` (#549): a configured `name` (feature and
+  capability) or `product_id` (legacy package) whose casing differs from
+  the host-reported canonical casing no longer breaks apply with an
+  "inconsistent result after apply" error or loops on perpetual
+  replacement. `id` keeps the canonical host casing, while `name` and
+  `product_id` preserve the configured spelling when it matches the host
+  value case-insensitively, and a case-only spelling change no longer
+  forces replacement. Existing state converges on the next apply without
+  recreation.
 
 ## [0.7.0] - 2026-12-24
 
