@@ -161,7 +161,7 @@ variable "agent_license_key" {
 
 Required with an `http://` `source_url`, strongly recommended otherwise (see `source_url` threat model). Prefer `sha256` or `sha512`: `md5` and `sha1` are cryptographically broken for integrity purposes and trigger a deprecation warning. When `WINDOWS_REQUIRE_CHECKSUM` is set to `1`/`true`/`yes`, `md5` and `sha1` are rejected as errors.
 - `display_name_match` (String) How `display_name_pattern` is evaluated: `legacy` (default, `-like` then `-match` union for backwards compatibility), `wildcard` (`-like` only), `regex` (`-match` only, unanchored — anchor with `^...$` for a full match, e.g. `^VLC media player$`) or `exact` (`-ceq`). Discovery-only: changing the mode is applied in place without reinstalling. Ignored when `installer_type` is `msi`.
-- `display_name_pattern` (String) Pattern matched against `DisplayName` under `HKLM:\SOFTWARE\...\Uninstall\*` (and `Wow6432Node`) to locate EXE installs. Interpretation is controlled by `display_name_match`. Required for `installer_type=exe` when `uninstall_command` is empty. Immutable (ForceNew).
+- `display_name_pattern` (String) Pattern matched against `DisplayName` under `HKLM:\SOFTWARE\...\Uninstall\*` (and `Wow6432Node`) to locate EXE installs. Interpretation is controlled by `display_name_match`. Required for `installer_type=exe` when `uninstall_command` is empty. Discovery-only: changing the pattern is applied in place without reinstalling (identity is the resolved `DisplayName` in the resource ID).
 - `environment` (Map of String, Sensitive) Extra environment variables injected into the installer process. **Updatable in place**; marked **sensitive** (may carry license keys / proxy credentials).
 - `insecure_skip_verify` (Boolean) Disable TLS certificate validation when fetching `source_url`. **Not recommended** — use only for internal CAs. Immutable (ForceNew).
 - `install_args` (List of String) Extra arguments to the installer. MSI defaults injected by provider (`/i`, `/qn`, `/norestart`, `/l*v <log>`); EXE has no defaults. Immutable (ForceNew).
@@ -180,10 +180,10 @@ Required with an `http://` `source_url`, strongly recommended otherwise (see `so
 **Threat model:** the downloaded installer is executed as the SSH user (typically an administrator). An `http://` URL **requires** `checksum`: without integrity verification anyone on the network path can substitute the binary (remote code execution on the managed host). Even over HTTPS, always pin `checksum` so a compromised mirror or account cannot ship a trojaned installer unnoticed. When `WINDOWS_REQUIRE_CHECKSUM` is set to `1`/`true`/`yes`, a missing `checksum` is rejected as an error even over HTTPS.
 - `timeout_seconds` (Number) Hard timeout (seconds) for install/uninstall. Default `1800`. **Updatable in place**. Range: 1–86400.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
-- `uninstall_args` (List of String) Extra arguments for uninstallation. MSI default `['/x', <product_id>, '/qn', '/norestart']`; appended to `UninstallString` for EXE. Immutable (ForceNew).
+- `uninstall_args` (List of String) Extra arguments for uninstallation. MSI default `['/x', <product_id>, '/qn', '/norestart']`; appended to `UninstallString` for EXE. **Updatable in place**: changing it only records the new value in state for the next uninstall, without reinstalling the package.
 
 **Warning:** values appear in plan output and state. Never put secrets here: unlike install arguments there is no WriteOnly companion (WriteOnly values are unavailable at destroy time), and a verbose MSI log records public property values.
-- `uninstall_command` (String) Explicit EXE uninstall command when registry `UninstallString` is unreliable. Immutable (ForceNew).
+- `uninstall_command` (String) Explicit EXE uninstall command when registry `UninstallString` is unreliable. **Updatable in place**: changing it only records the new value in state for the next uninstall, without reinstalling the package.
 - `valid_exit_codes` (List of Number) Exit codes treated as success. Default `[0, 3010]`. **Updatable in place** (only affects future runs).
 - `working_directory` (String) Working directory for the installer process. Defaults to the parent directory of the resolved installer. Immutable (ForceNew).
 

@@ -6,6 +6,26 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_legacy_package` (#553): `uninstall_args`,
+  `uninstall_command` and the discovery-only `display_name_pattern`
+  are now updatable in place instead of ForceNew. Correcting a wrong
+  uninstall command previously planned a replacement whose Delete
+  step ran the old, wrong command from state and blocked the apply;
+  the corrected value is now recorded in state and used by the next
+  uninstall. No schema attribute was added or removed. An `exe`
+  configuration with neither `display_name_pattern` nor
+  `uninstall_command` is now rejected at plan time (previously only
+  at Create — so an import-adopted EXE resource whose config sets
+  neither must now declare one, e.g. `display_name_pattern` set to
+  the imported DisplayName, which is discovery-only and harmless),
+  since both are now removable in place. Audit of the
+  related ForceNew attributes: `windows_service.binary_path` stays
+  ForceNew (the winclient Update path cannot change a service binary
+  path in place), `windows_feature.include_sub_features` /
+  `include_management_tools` stay ForceNew (they change the installed
+  feature set), `windows_winget_package.override` stays ForceNew
+  (install-time only; upgrades never re-apply it), and
+  `windows_language_pack.source` stays ForceNew (install provenance).
 - `windows_scheduled_task` (#550): updating a task whose triggers are
   exclusively `OnEvent` no longer accumulates `EventTrigger` XML nodes
   on every apply. The XML injection fragment now removes previously
