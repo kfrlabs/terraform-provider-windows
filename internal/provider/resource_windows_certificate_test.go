@@ -743,6 +743,142 @@ func TestCertificateModifyPlan_DifferentCertUntouched(t *testing.T) {
 		t.Error("different certificate must leave the planned PEM untouched")
 	}
 }
+
+// #562: a PFX-sourced certificate whose private key was deleted
+// out-of-band (state has_private_key flips to a known false after refresh)
+// must force replacement via pfx_wo_version so the bundle is re-imported.
+// A still-present key, the PEM path (no pfx_wo_version in state), and an
+// unknown/null has_private_key never fire.
+func TestCertificateModifyPlan_KeyLossForcesReplacement(t *testing.T) {
+	r := &windowsCertificateResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	ctx := context.Background()
+	str := func(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	version1 := tftypes.NewValue(tftypes.Number, 1)
+	nullVersion := tftypes.NewValue(tftypes.Number, nil)
+	unknownVersion := tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
+	unknownBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	nullBool := tftypes.NewValue(tftypes.Bool, nil)
+
+	mk := func(pem tftypes.Value, version, hasKey tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(certObjectType(), map[string]tftypes.Value{
+			"id":                 str("LocalMachine/My/THUMB"),
+			"store_location":     str("LocalMachine"),
+			"store_name":         str("My"),
+			"certificate_pem":    pem,
+			"pfx_base64_wo":      tftypes.NewValue(tftypes.String, nil),
+			"pfx_password_wo":    tftypes.NewValue(tftypes.String, nil),
+			"pfx_wo_version":     version,
+			"exportable":         boolVal(false),
+			"friendly_name":      str("aggr2-test"),
+			"delete_private_key": boolVal(true),
+			"thumbprint":         str("THUMB"),
+			"thumbprint_sha256":  str("SHA256"),
+			"subject":            str("CN=aggr2-test"),
+			"issuer":             str("CN=aggr2-test"),
+			"serial_number":      str("SERIAL"),
+			"not_before":         str("2026-01-01T00:00:00Z"),
+			"not_after":          str("2027-01-01T00:00:00Z"),
+			"dns_names": tftypes.NewValue(tftypes.List{ElementType: tftypes.String},
+				[]tftypes.Value{str("aggr2-test")}),
+			"has_private_key": hasKey,
+			"timeouts":        certNullTimeouts(),
+		})
+	}
+
+	pemText := certFixturePEM(t)
+	for _, tc := range []struct {
+		name        string
+		pem         tftypes.Value
+		version     tftypes.Value
+		stateHasKey tftypes.Value
+		wantReplace bool
+	}{
+		{"PFX key lost", tftypes.NewValue(tftypes.String, nil), version1, boolVal(false), true},
+		{"PFX key present", tftypes.NewValue(tftypes.String, nil), version1, boolVal(true), false},
+		{"PEM keyless", str(pemText), nullVersion, boolVal(false), false},
+		{"PFX has_private_key unknown", tftypes.NewValue(tftypes.String, nil), version1, unknownBool, false},
+		{"PFX has_private_key null", tftypes.NewValue(tftypes.String, nil), version1, nullBool, false},
+		{"PFX version unknown", tftypes.NewValue(tftypes.String, nil), unknownVersion, boolVal(false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			planRaw := mk(tc.pem, tc.version, unknownBool)
+			stateRaw := mk(tc.pem, tc.version, tc.stateHasKey)
+			resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw.Copy()}}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Plan:  tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw.Copy()},
+				State: tfsdk.State{Schema: schemaResp.Schema, Raw: stateRaw.Copy()},
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+			}
+			found := false
+			for _, p := range resp.RequiresReplace {
+				if p.Equal(path.Root("pfx_wo_version")) {
+					found = true
+				}
+			}
+			if tc.wantReplace && !found {
+				t.Errorf("RequiresReplace must include pfx_wo_version, got %v", resp.RequiresReplace)
+			}
+			if !tc.wantReplace && len(resp.RequiresReplace) != 0 {
+				t.Errorf("must not force replacement, got %v", resp.RequiresReplace)
+			}
+			// The key-loss replacement carries a warning naming the missing
+			// private key; non-firing cases stay warning-free.
+			warnings := resp.Diagnostics.Warnings()
+			if tc.wantReplace && len(warnings) == 0 {
+				t.Error("key-loss replacement must carry a warning diagnostic")
+			}
+			if !tc.wantReplace && len(warnings) != 0 {
+				t.Errorf("must not warn, got %v", warnings)
+			}
+			for _, w := range warnings {
+				if !strings.Contains(w.Summary(), "Private key missing") || !strings.Contains(w.Detail(), "private key") {
+					t.Errorf("warning must name the missing private key, got %q: %q", w.Summary(), w.Detail())
+				}
+			}
+		})
+	}
+}
+
+// #562: observed exportability wins over the planned value in state (so an
+// adopted exportable key under exportable = false drifts on the next plan
+// and RequiresReplace fires); a nil observation (keyless / unprobed) keeps
+// the planned value.
+func TestCertificateStateToModel_ExportableObservedWins(t *testing.T) {
+	pemText := certFixturePEM(t)
+	for _, tc := range []struct {
+		name     string
+		plan     bool
+		observed *bool
+		want     bool
+	}{
+		{"observed true wins over plan false", false, winclient.BoolPtr(true), true},
+		{"observed false wins over plan true", true, winclient.BoolPtr(false), false},
+		{"nil observed keeps plan true", true, nil, true},
+		{"nil observed keeps plan false", false, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := okCertificateInfo(pemText)
+			info.Exportable = tc.observed
+			plan := windowsCertificateModel{
+				Exportable:     types.BoolValue(tc.plan),
+				CertificatePEM: certificatePEMNull(),
+			}
+			m, d := certificateStateToModel(context.Background(), plan, info)
+			if d.HasError() {
+				t.Fatalf("certificateStateToModel diagnostics: %v", d)
+			}
+			if m.Exportable.ValueBool() != tc.want {
+				t.Errorf("Exportable = %v, want %v", m.Exportable.ValueBool(), tc.want)
+			}
+		})
+	}
+}
+
 func TestCertificatePEMValueEqualIsDERAware(t *testing.T) {
 	pemText := certFixturePEM(t)
 	// Rewrap the same DER at a different line width: textually different,
@@ -1294,6 +1430,41 @@ func TestWindowsCertificateResource_ImportState_PFX(t *testing.T) {
 	}
 	if model.StoreLocation.ValueString() != "LocalMachine" {
 		t.Errorf("location must canonicalise, got %q", model.StoreLocation.ValueString())
+	}
+}
+
+// #562: import records the exportability observed on the host (true for an
+// adopted exportable key) and falls back to false when unreported.
+func TestWindowsCertificateResource_ImportState_ExportableObserved(t *testing.T) {
+	pemText := certFixturePEM(t)
+	for _, tc := range []struct {
+		name     string
+		observed *bool
+		want     bool
+	}{
+		{"observed true", winclient.BoolPtr(true), true},
+		{"observed nil falls back to false", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := okCertificateInfo(pemText)
+			info.HasPrivateKey = true
+			info.NormalizedPEM = ""
+			info.Exportable = tc.observed
+			fc := &fakeCertificateClient{readOut: info}
+			r := &windowsCertificateResource{certs: fc}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+			r.ImportState(context.Background(), resource.ImportStateRequest{
+				ID: "LocalMachine/My/A1B2C3D4E5F60718293A4B5C6D7E8F9012345678",
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diagnostics: %v", certDiagSummaries(resp.Diagnostics))
+			}
+			var model windowsCertificateModel
+			resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+			if model.Exportable.ValueBool() != tc.want {
+				t.Errorf("Exportable = %v, want %v", model.Exportable.ValueBool(), tc.want)
+			}
+		})
 	}
 }
 

@@ -168,6 +168,20 @@ All notable changes to this project will be documented in this file.
   manages authoritatively to no access at that level — to control access
   explicitly and silence the warning. Configurations that set at least one
   access set behave as before.
+- `windows_certificate` (#562): `exportable` is now observed from the host
+  on read-back instead of echoing the planned value, so adopting a
+  certificate whose private key is exportable under `exportable = false`
+  (including via `terraform import`) shows as drift and forces replacement
+  through the existing `RequiresReplace` modifier; a keyless or unreported
+  key keeps the configured/default `false`. If a PFX-sourced certificate
+  loses its private key out-of-band (e.g. `certutil -delkey`),
+  `has_private_key` refreshes to `false` and the next plan forces
+  replacement on `pfx_wo_version` to re-import the configured bundle.
+  PEM-sourced certificates and PFX certificates that still carry their key
+  are unchanged. A PFX bundle containing no private key is now rejected at
+  create (`certificate_no_private_key`) instead of importing keyless —
+  such a resource would be replaced on every plan — so public-only
+  material must use `certificate_pem`.
 - `windows_domain_membership` (#541): rotating
   `join_credential.username`, `join_credential.password` or
   `join_credential.password_wo` no longer forces replacement. The
