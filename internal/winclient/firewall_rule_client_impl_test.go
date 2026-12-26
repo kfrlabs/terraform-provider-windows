@@ -285,6 +285,38 @@ func TestCheckWritableStore_Writable(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// ValidateFirewallRuleName (#543)
+// ---------------------------------------------------------------------------
+
+func TestValidateFirewallRuleName(t *testing.T) {
+	valid := []string{
+		"tf-acc-fw-allow-8080",
+		"TEST-RULE-01",
+		"{8B2C4D6E-1234-4ABC-9DEF-0123456789AB}",
+		"My Rule 1",
+	}
+	for _, n := range valid {
+		if err := ValidateFirewallRuleName(n); err != nil {
+			t.Errorf("name %q should be valid, got %v", n, err)
+		}
+	}
+	invalid := []string{
+		"ZZZ*", "a?b", "[abc]", "a[b", "a]b", "*", "?", "[]", "a*b?c[d]",
+		// Backtick is the PowerShell wildcard escape character (#543 rev.1).
+		"a`b", "`id`", "`*",
+	}
+	for _, n := range invalid {
+		err := ValidateFirewallRuleName(n)
+		if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("name %q should yield invalid_input, got %v", n, err)
+		}
+		if !errors.Is(err, ErrFirewallRuleInvalidInput) {
+			t.Errorf("name %q should match ErrFirewallRuleInvalidInput, got %v", n, err)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // normaliseStrArr
 // ---------------------------------------------------------------------------
 
@@ -790,6 +822,35 @@ func TestFirewallCreate_InvalidInput(t *testing.T) {
 	}
 }
 
+func TestFirewallCreate_WildcardName_RejectedBeforeDispatch(t *testing.T) {
+	// #543: a wildcard name must be refused before any script is built or
+	// dispatched, so -Name can never expand to unmanaged rules.
+	fw := frNewClient(t)
+	called := false
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	})()
+
+	input := FirewallRuleInput{
+		Name:        "ZZZ*",
+		DisplayName: "R",
+		Direction:   "Inbound",
+		Action:      "Allow",
+		PolicyStore: "PersistentStore",
+	}
+	_, err := fw.Create(context.Background(), input)
+	if err == nil {
+		t.Fatal("expected error for wildcard name")
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+		t.Errorf("expected invalid_input, got %v", err)
+	}
+	if called {
+		t.Error("runPowerShell should not be called for wildcard name")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
@@ -872,6 +933,31 @@ func TestFirewallRead_MalformedStateJSON(t *testing.T) {
 	_, err := fw.Read(context.Background(), "RULE", "PersistentStore")
 	if err == nil {
 		t.Fatal("expected error for malformed state JSON")
+	}
+}
+
+func TestFirewallRead_WildcardName_NotGuarded(t *testing.T) {
+	// #543: winclient Read is deliberately not guarded by
+	// ValidateFirewallRuleName so the resource Read path can refresh a
+	// legacy rule whose literal name contains wildcard characters. The
+	// mutating paths refuse such names, and the data source handler
+	// validates before calling Read.
+	fw := frNewClient(t)
+	called := false
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return frOK(t, testFRStateData), "", nil
+	})()
+
+	state, err := fw.Read(context.Background(), "ZZZ*", "PersistentStore")
+	if err != nil {
+		t.Fatalf("Read error (wildcard names must not be guarded on Read): %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected non-nil state")
+	}
+	if !called {
+		t.Error("runPowerShell should be called for Read")
 	}
 }
 
@@ -976,6 +1062,46 @@ func TestFirewallUpdate_ReadOnlyStore(t *testing.T) {
 	}
 }
 
+func TestFirewallUpdate_WildcardName_RejectedBeforeDispatch(t *testing.T) {
+	// #543 rev.1: Update guards both name carriers independently — a
+	// wildcard in either the name argument (the dispatched -Name) or in
+	// input.Name must be refused before any script is dispatched.
+	for _, tc := range []struct {
+		name      string // Update name argument
+		inputName string // FirewallRuleInput.Name
+	}{
+		{name: "ZZZ*", inputName: "VALID-RULE"},
+		{name: "VALID-RULE", inputName: "ZZZ*"},
+	} {
+		t.Run("name="+tc.name+"/input.Name="+tc.inputName, func(t *testing.T) {
+			fw := frNewClient(t)
+			called := false
+			defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				called = true
+				return "", "", nil
+			})()
+
+			input := FirewallRuleInput{
+				Name:        tc.inputName,
+				DisplayName: "R",
+				Direction:   "Inbound",
+				Action:      "Allow",
+				PolicyStore: "PersistentStore",
+			}
+			_, err := fw.Update(context.Background(), tc.name, "PersistentStore", input)
+			if err == nil {
+				t.Fatal("expected error for wildcard name")
+			}
+			if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+				t.Errorf("expected invalid_input, got %v", err)
+			}
+			if called {
+				t.Error("runPowerShell should not be called for wildcard name")
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Delete
 // ---------------------------------------------------------------------------
@@ -1022,6 +1148,26 @@ func TestFirewallDelete_ReadOnlyStore(t *testing.T) {
 	}
 	if called {
 		t.Error("runPowerShell should not be called for read-only store")
+	}
+}
+
+func TestFirewallDelete_WildcardName_RejectedBeforeDispatch(t *testing.T) {
+	fw := frNewClient(t)
+	called := false
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		called = true
+		return "", "", nil
+	})()
+
+	err := fw.Delete(context.Background(), "ZZZ*", "PersistentStore")
+	if err == nil {
+		t.Fatal("expected error for wildcard name")
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+		t.Errorf("expected invalid_input, got %v", err)
+	}
+	if called {
+		t.Error("runPowerShell should not be called for wildcard name")
 	}
 }
 

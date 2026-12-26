@@ -129,7 +129,7 @@ resource "windows_firewall_rule" "web_https" {
 - `action` (String) Action taken on matching traffic. One of: `Allow`, `Block`, `NotConfigured`.
 - `direction` (String) Traffic direction. One of: `Inbound`, `Outbound`.
 - `display_name` (String) Human-readable name shown in the Windows Firewall UI. Must be non-empty.
-- `name` (String) Stable technical identifier of the firewall rule (InstanceID). Used as the Terraform resource ID. Immutable after creation (ForceNew). Max 1024 characters; null bytes are not permitted.
+- `name` (String) Stable technical identifier of the firewall rule (InstanceID). Used as the Terraform resource ID. Immutable after creation (ForceNew). Max 1024 characters; null bytes are not permitted. Must not contain PowerShell wildcard characters (`*`, `?`, `[`, `]`, backtick): the `NetFirewallRule -Name` parameters expand them as wildcards and could match unmanaged rules.
 
 ### Optional
 

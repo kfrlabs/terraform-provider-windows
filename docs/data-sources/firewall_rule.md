@@ -48,7 +48,7 @@ data "windows_firewall_rule" "gp_rule" {
 
 ### Required
 
-- `name` (String) Stable technical identifier of the firewall rule (InstanceID) to look up.
+- `name` (String) Stable technical identifier of the firewall rule (InstanceID) to look up. Must not contain PowerShell wildcard characters (`*`, `?`, `[`, `]`, backtick).
 
 ### Optional
 

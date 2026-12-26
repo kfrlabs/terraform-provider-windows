@@ -6,6 +6,8 @@ package winclient
 
 import (
 	"context"
+	"fmt"
+	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -72,6 +74,31 @@ var (
 	ErrFirewallRuleInvalidInput  = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorInvalidInput}
 	ErrFirewallRuleUnknown       = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorUnknown}
 )
+
+// ValidateFirewallRuleName rejects names containing PowerShell wildcard
+// characters (* ? [ ] `): the wildcard introducers plus backtick, the
+// PowerShell wildcard escape character (see psEscapeWildcard). The
+// NetFirewallRule cmdlets treat -Name as a wildcard pattern, so a name
+// like "ZZZ*" would match (and Create/Update/Delete could then modify or
+// remove) unmanaged rules instead of one exact rule. The provider schema
+// enforces the same rule at plan time; this is the defence-in-depth check
+// shared by the mutating paths (Create, Update, Delete), by resource
+// ImportState, and by the data source Read handler. The resource Read
+// path deliberately does not call it (winclient Read itself is unguarded):
+// refreshing an existing rule whose literal name contains these characters
+// must keep working. Length and null-byte rules stay with the provider
+// schema.
+func ValidateFirewallRuleName(name string) error {
+	if strings.ContainsAny(name, "*?[]`") {
+		return NewFirewallRuleError(
+			FirewallRuleErrorInvalidInput,
+			fmt.Sprintf("firewall rule name %q must not contain PowerShell wildcard characters (* ? [ ] `); -Name parameters interpret them as wildcards and could match unmanaged rules", name),
+			nil,
+			map[string]string{"name": name},
+		)
+	}
+	return nil
+}
 
 // ---------------------------------------------------------------------------
 // FirewallRuleInput

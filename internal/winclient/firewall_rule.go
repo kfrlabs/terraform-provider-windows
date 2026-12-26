@@ -636,6 +636,9 @@ func parseFirewallRuleState(resp *psResponse, policyStore string) (*FirewallRule
 // Create adds a new Windows Defender Firewall rule via New-NetFirewallRule,
 // then calls Read to populate all computed filter attributes.
 func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput) (*FirewallRuleState, error) {
+	if err := ValidateFirewallRuleName(input.Name); err != nil {
+		return nil, err
+	}
 	if err := checkWritableStore(input.PolicyStore); err != nil {
 		return nil, err
 	}
@@ -661,6 +664,12 @@ func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput
 // Read retrieves the current state of the named firewall rule using
 // Get-NetFirewallRule piped into all associated Get-NetFirewall*Filter cmdlets.
 // Returns (nil, nil) when the rule does not exist (ItemNotFoundException).
+//
+// Read itself is deliberately not guarded by ValidateFirewallRuleName:
+// the resource Read path uses it to refresh a legacy rule whose literal
+// name contains wildcard characters. The mutating paths
+// (Create/Update/Delete) refuse such names, as does the data source
+// handler, which validates before calling Read.
 func (c *FirewallRuleClient) Read(ctx context.Context, name, policyStore string) (*FirewallRuleState, error) {
 	script := buildFirewallReplacer(name, policyStore).Replace(frReadBody)
 	resp, err := c.runFirewallEnvelope(ctx, "Read", name, script)
@@ -680,6 +689,12 @@ func (c *FirewallRuleClient) Read(ctx context.Context, name, policyStore string)
 // Update applies in-place changes to an existing firewall rule via a single
 // Set-NetFirewallRule call.
 func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error) {
+	if err := ValidateFirewallRuleName(name); err != nil {
+		return nil, err
+	}
+	if err := ValidateFirewallRuleName(input.Name); err != nil {
+		return nil, err
+	}
 	if err := checkWritableStore(policyStore); err != nil {
 		return nil, err
 	}
@@ -705,6 +720,9 @@ func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore strin
 // Delete removes the firewall rule via Remove-NetFirewallRule.
 // ItemNotFoundException is treated as success (idempotency).
 func (c *FirewallRuleClient) Delete(ctx context.Context, name, policyStore string) error {
+	if err := ValidateFirewallRuleName(name); err != nil {
+		return err
+	}
 	if err := checkWritableStore(policyStore); err != nil {
 		return err
 	}

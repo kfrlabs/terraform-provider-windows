@@ -6,6 +6,8 @@
 //     metacharacters (`;`, `$()`, quotes, backticks).
 //   - firewallSafeStringValidator (program/service/group): rejects line
 //     breaks, null bytes and shell/PowerShell metacharacters.
+//   - firewallRuleNameValidator (name): rejects PowerShell wildcard
+//     characters (* ? [ ] `) (#543).
 package provider
 
 import (
@@ -94,6 +96,31 @@ func TestFirewallSafeStringValidator_RejectsInjection(t *testing.T) {
 	} {
 		if !validateFWString(t, v, bad) {
 			t.Errorf("value %q should be rejected", bad)
+		}
+	}
+}
+
+func TestFirewallRuleNameValidator_RejectsWildcards(t *testing.T) {
+	// #543: PowerShell wildcard characters must be rejected at plan time;
+	// literal names (including GUID-brace InstanceIDs) stay accepted.
+	v := firewallRuleNameValidator{}
+	for _, bad := range []string{
+		"ZZZ*", "a?b", "[abc]", "a[b", "a]b", "*", "?", "[]",
+		// Backtick is the PowerShell wildcard escape character (#543 rev.1).
+		"a`b", "`id`",
+	} {
+		if !validateFWString(t, v, bad) {
+			t.Errorf("name %q should be rejected", bad)
+		}
+	}
+	for _, ok := range []string{
+		"tf-acc-fw-allow-8080",
+		"TEST-RULE-01",
+		"{8B2C4D6E-1234-4ABC-9DEF-0123456789AB}",
+		"My Rule 1",
+	} {
+		if validateFWString(t, v, ok) {
+			t.Errorf("name %q should be accepted", ok)
 		}
 	}
 }
