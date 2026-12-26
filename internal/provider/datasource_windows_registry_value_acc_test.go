@@ -47,6 +47,51 @@ data "windows_registry_value" "os_name" {
 	})
 }
 
+// TestAccWindowsRegistryValueDataSource_DefaultValue (#560) reads the
+// unnamed Default value (name = "") of a key this test creates via the
+// sibling resource, since no well-known host key guarantees a Default
+// value. Previously the data source rejected name="" at plan time.
+func TestAccWindowsRegistryValueDataSource_DefaultValue(t *testing.T) {
+	testAccRegistryValueDSPreCheck(t)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `
+resource "windows_registry_value" "def" {
+  hive         = "HKLM"
+  path         = "SOFTWARE\\TF-Acc-Test-Registry"
+  type         = "REG_SZ"
+  value_string = "DefaultContent560"
+}
+`,
+			},
+			{
+				Config: `
+resource "windows_registry_value" "def" {
+  hive         = "HKLM"
+  path         = "SOFTWARE\\TF-Acc-Test-Registry"
+  type         = "REG_SZ"
+  value_string = "DefaultContent560"
+}
+
+data "windows_registry_value" "def" {
+  hive       = "HKLM"
+  path       = "SOFTWARE\\TF-Acc-Test-Registry"
+  name       = ""
+  depends_on = [windows_registry_value.def]
+}
+`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("data.windows_registry_value.def", "name", ""),
+					resource.TestCheckResourceAttr("data.windows_registry_value.def", "value_string", "DefaultContent560"),
+					resource.TestCheckResourceAttr("data.windows_registry_value.def", "id", `HKLM\SOFTWARE\TF-Acc-Test-Registry\`),
+				),
+			},
+		},
+	})
+}
+
 // TestAccWindowsRegistryValueDataSource_NotFound verifies that a missing value
 // returns an error.
 func TestAccWindowsRegistryValueDataSource_NotFound(t *testing.T) {

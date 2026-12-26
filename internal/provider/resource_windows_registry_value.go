@@ -68,6 +68,7 @@ type windowsRegistryValueModel struct {
 	Name                       types.String   `tfsdk:"name"`
 	Type                       types.String   `tfsdk:"type"`
 	ValueString                types.String   `tfsdk:"value_string"`
+	ValueStringExpanded        types.String   `tfsdk:"value_string_expanded"`
 	ValueStrings               types.List     `tfsdk:"value_strings"`
 	ValueBinary                types.String   `tfsdk:"value_binary"`
 	ExpandEnvironmentVariables types.Bool     `tfsdk:"expand_environment_variables"`
@@ -170,7 +171,12 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 			"value_string": schema.StringAttribute{
 				Optional:    true,
 				Sensitive:   true,
-				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Always the raw (unexpanded) value. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+			},
+			"value_string_expanded": schema.StringAttribute{
+				Computed:    true,
+				Sensitive:   true,
+				Description: "Expanded form of value_string when expand_environment_variables=true (host environment expansion); null otherwise. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
 			},
 			"value_strings": schema.ListAttribute{
 				ElementType: types.StringType,
@@ -194,7 +200,7 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When true, Read returns expanded REG_EXPAND_SZ values. Only valid with type=REG_EXPAND_SZ (CV-7).",
+				Description: "When true, Read returns the raw value in value_string and the expanded form in value_string_expanded. Only valid with type=REG_EXPAND_SZ (CV-7).",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -786,8 +792,11 @@ func applyRVState(m *windowsRegistryValueModel, rv *winclient.RegistryValueState
 	// zero-byte value_binary round-trips as observed.
 	wasBinaryNull := m.ValueBinary.IsNull()
 
-	// Reset all value fields.
+	// Reset all value fields. value_string always receives the raw value
+	// (#560); the expanded form lives in value_string_expanded and stays
+	// null unless the winclient fetched it (expand flag on, string kind).
 	m.ValueString = types.StringNull()
+	m.ValueStringExpanded = types.StringNull()
 	m.ValueStrings = types.ListNull(types.StringType)
 	m.ValueBinary = types.StringNull()
 
@@ -831,6 +840,9 @@ func applyRVState(m *windowsRegistryValueModel, rv *winclient.RegistryValueState
 	default:
 		if rv.ValueString != nil {
 			m.ValueString = types.StringValue(*rv.ValueString)
+		}
+		if (rv.Kind == winclient.RegistryValueKindString || rv.Kind == winclient.RegistryValueKindExpandString) && rv.ExpandedValueString != nil {
+			m.ValueStringExpanded = types.StringValue(*rv.ExpandedValueString)
 		}
 	}
 }

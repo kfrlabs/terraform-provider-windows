@@ -92,6 +92,19 @@ func rvFoundData(kind, valueString string) map[string]any {
 	}
 }
 
+// rvFoundExpanded returns a PS Set/Read data payload carrying both the raw
+// value_string and the expanded value_string_expanded (#560).
+func rvFoundExpanded(kind, raw, expanded string) map[string]any {
+	return map[string]any{
+		"found":                 true,
+		"kind":                  kind,
+		"value_string":          raw,
+		"value_string_expanded": expanded,
+		"value_strings":         nil,
+		"value_binary":          nil,
+	}
+}
+
 // rvFoundBinary returns a PS Set/Read data payload for binary/none values.
 func rvFoundBinary(kind, hexVal string) map[string]any {
 	return map[string]any{
@@ -639,6 +652,54 @@ func TestParseDataPayload_REG_EXPAND_SZ(t *testing.T) {
 	}
 }
 
+// #560: a payload carrying both forms maps raw -> ValueString and expanded
+// -> ExpandedValueString.
+func TestParseDataPayload_REG_EXPAND_SZ_RawAndExpanded(t *testing.T) {
+	rv := newRVTestClient(t)
+	raw, _ := json.Marshal(rvFoundExpanded("REG_EXPAND_SZ", `%SystemRoot%\system32`, `C:\Windows\system32`))
+	state, err := rv.parseDataPayload(json.RawMessage(raw), "HKLM", `SOFTWARE\Test`, "Path")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.ValueString == nil || *state.ValueString != `%SystemRoot%\system32` {
+		t.Errorf("ValueString = %v, want the raw %%SystemRoot%% form", state.ValueString)
+	}
+	if state.ExpandedValueString == nil || *state.ExpandedValueString != `C:\Windows\system32` {
+		t.Errorf("ExpandedValueString = %v, want the expanded form", state.ExpandedValueString)
+	}
+}
+
+// #560: when the expand flag is off the script emits no expanded value, so
+// ExpandedValueString stays nil (absent field).
+func TestParseDataPayload_REG_EXPAND_SZ_ExpandedFlagOff(t *testing.T) {
+	rv := newRVTestClient(t)
+	raw, _ := json.Marshal(rvFoundData("REG_EXPAND_SZ", `%SystemRoot%\system32`))
+	state, err := rv.parseDataPayload(json.RawMessage(raw), "HKLM", `SOFTWARE\Test`, "Path")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.ExpandedValueString != nil {
+		t.Errorf("ExpandedValueString = %v, want nil when flag off / field absent", *state.ExpandedValueString)
+	}
+}
+
+// #560: expanded is only meaningful for string kinds — a DWORD payload must
+// never carry it into state even if the field is present.
+func TestParseDataPayload_REG_DWORD_ExpandedSuppressed(t *testing.T) {
+	rv := newRVTestClient(t)
+	raw, _ := json.Marshal(rvFoundExpanded("REG_DWORD", "42", "42"))
+	state, err := rv.parseDataPayload(json.RawMessage(raw), "HKLM", `SOFTWARE\Test`, "Count")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if state.ExpandedValueString != nil {
+		t.Errorf("ExpandedValueString = %v, want nil for REG_DWORD", *state.ExpandedValueString)
+	}
+	if state.ValueString == nil || *state.ValueString != "42" {
+		t.Errorf("ValueString = %v", state.ValueString)
+	}
+}
+
 func TestParseDataPayload_REG_DWORD(t *testing.T) {
 	rv := newRVTestClient(t)
 	raw, _ := json.Marshal(rvFoundData("REG_DWORD", "12345"))
@@ -1050,15 +1111,17 @@ func TestRegistryValueSet_HappyPath_DefaultValue(t *testing.T) {
 	}
 }
 
-// F03: Set post-write read-back must stay raw (unexpanded) even when
-// expand_environment_variables=true, so Create/Update state matches the
-// plan. Read honours the flag; Set must not.
+// F03 (#560): Set post-write read-back must stay raw in ValueString even
+// when expand_environment_variables=true, so Create/Update state matches
+// the plan. The expanded form is fetched separately into
+// ExpandedValueString, gated by the flag and the string kinds.
 func TestRegistryValueSet_ExpandTrue_ReadBackIsRaw(t *testing.T) {
 	raw := `%SystemRoot%\tfacc-f03`
+	expanded := `C:\Windows\tfacc-f03`
 	var capturedScript string
 	defer stubRVRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
 		capturedScript = script
-		return rvOKEnvelope(t, rvFoundData("REG_EXPAND_SZ", raw)), "", nil
+		return rvOKEnvelope(t, rvFoundExpanded("REG_EXPAND_SZ", raw, expanded)), "", nil
 	})()
 	rv := newRVTestClient(t)
 	state, err := rv.Set(context.Background(), RegistryValueInput{
@@ -1078,11 +1141,17 @@ func TestRegistryValueSet_ExpandTrue_ReadBackIsRaw(t *testing.T) {
 	if state.ValueString == nil || *state.ValueString != raw {
 		t.Errorf("Set must return raw value_string %q, got %v", raw, state.ValueString)
 	}
+	if state.ExpandedValueString == nil || *state.ExpandedValueString != expanded {
+		t.Errorf("Set with expand=true must also return expanded %q, got %v", expanded, state.ExpandedValueString)
+	}
 	if !strings.Contains(capturedScript, "DoNotExpandEnvironmentNames") {
 		t.Error("Set post-write read-back must use DoNotExpandEnvironmentNames (raw)")
 	}
-	if strings.Contains(capturedScript, "RegistryValueOptions::None") {
-		t.Error("Set post-write read-back must not use RegistryValueOptions::None (expanded)")
+	if !strings.Contains(capturedScript, "$true -and ($postKindStr -eq 'REG_SZ' -or $postKindStr -eq 'REG_EXPAND_SZ')") {
+		t.Error("Set expanded fetch must be gated by the expand flag and string kinds (#560)")
+	}
+	if !strings.Contains(capturedScript, "value_string_expanded") {
+		t.Error("Set script must emit value_string_expanded via Build-DataResult (#560)")
 	}
 }
 
@@ -1111,8 +1180,11 @@ func TestRegistryValueSet_ExpandFalse_ReadBackIsRaw(t *testing.T) {
 	if state.ValueString == nil || *state.ValueString != raw {
 		t.Errorf("Set must return raw value_string %q, got %v", raw, state.ValueString)
 	}
-	if strings.Contains(capturedScript, "RegistryValueOptions::None") {
-		t.Error("Set post-write read-back must not use RegistryValueOptions::None (expanded)")
+	if state.ExpandedValueString != nil {
+		t.Errorf("Set with expand=false must leave ExpandedValueString nil, got %v", *state.ExpandedValueString)
+	}
+	if !strings.Contains(capturedScript, "$false -and ($postKindStr -eq 'REG_SZ' -or $postKindStr -eq 'REG_EXPAND_SZ')") {
+		t.Error("Set expanded fetch must be gated off when expand=false (#560)")
 	}
 }
 
@@ -1318,6 +1390,63 @@ func TestRegistryValueRead_ScriptContainsExpandTrueFlag(t *testing.T) {
 	if !strings.Contains(script, "$true") {
 		end := rvMax(0, len(script)-200)
 		t.Errorf("expand=true should produce '$true' in script (tail: ...%s)", script[end:])
+	}
+}
+
+// #560: with expand=true, Read returns BOTH the raw value_string and the
+// expanded value_string_expanded (string kinds only); the script always
+// fetches raw via DoNotExpandEnvironmentNames and fetches expanded via
+// RegistryValueOptions::None behind the flag+kind gate.
+func TestRegistryValueRead_ExpandTrue_ReturnsRawAndExpanded(t *testing.T) {
+	var script string
+	defer stubRVRun(func(_ context.Context, _ *Client, s, _ string) (string, string, error) {
+		script = s
+		return rvOKEnvelope(t, rvFoundExpanded("REG_EXPAND_SZ", `%SystemRoot%\tfacc`, `C:\Windows\tfacc`)), "", nil
+	})()
+	rv := newRVTestClient(t)
+	state, err := rv.Read(context.Background(), "HKLM", `SOFTWARE\Test`, "Env", true)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if state.ValueString == nil || *state.ValueString != `%SystemRoot%\tfacc` {
+		t.Errorf("ValueString = %v, want the raw %%SystemRoot%% form", state.ValueString)
+	}
+	if state.ExpandedValueString == nil || *state.ExpandedValueString != `C:\Windows\tfacc` {
+		t.Errorf("ExpandedValueString = %v, want the expanded form", state.ExpandedValueString)
+	}
+	for _, want := range []string{
+		"[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames",
+		"[Microsoft.Win32.RegistryValueOptions]::None",
+		"$true -and ($kindStr -eq 'REG_SZ' -or $kindStr -eq 'REG_EXPAND_SZ')",
+		"value_string_expanded",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("Read script (expand=true) missing %q", want)
+		}
+	}
+}
+
+// #560: with expand=false, ExpandedValueString stays nil and the expanded
+// fetch is gated off in the script.
+func TestRegistryValueRead_ExpandFalse_ExpandedNil(t *testing.T) {
+	var script string
+	defer stubRVRun(func(_ context.Context, _ *Client, s, _ string) (string, string, error) {
+		script = s
+		return rvOKEnvelope(t, rvFoundData("REG_EXPAND_SZ", `%SystemRoot%\tfacc`)), "", nil
+	})()
+	rv := newRVTestClient(t)
+	state, err := rv.Read(context.Background(), "HKLM", `SOFTWARE\Test`, "Env", false)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if state.ExpandedValueString != nil {
+		t.Errorf("ExpandedValueString = %v, want nil when flag off", *state.ExpandedValueString)
+	}
+	if !strings.Contains(script, "$false -and ($kindStr -eq 'REG_SZ' -or $kindStr -eq 'REG_EXPAND_SZ')") {
+		t.Error("Read expanded fetch must be gated off when expand=false (#560)")
+	}
+	if !strings.Contains(script, "value_string_expanded") {
+		t.Error("Build-DataResult must always emit the value_string_expanded field (#560)")
 	}
 }
 

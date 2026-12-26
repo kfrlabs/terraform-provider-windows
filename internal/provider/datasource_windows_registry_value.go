@@ -9,6 +9,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -96,7 +97,10 @@ func (d *windowsRegistryValueDataSource) Schema(ctx context.Context, _ datasourc
 			"name": schema.StringAttribute{
 				Required: true,
 				Validators: []validator.String{
-					stringvalidator.LengthAtLeast(1),
+					stringvalidator.RegexMatches(
+						regexp.MustCompile(`^[^\x00]*$`),
+						"value name must not contain NUL bytes",
+					),
 				},
 				Description: "Value name. Use \"\" (empty string) to read the Default (unnamed) value.",
 			},
@@ -110,16 +114,19 @@ func (d *windowsRegistryValueDataSource) Schema(ctx context.Context, _ datasourc
 			},
 			"value_string": schema.StringAttribute{
 				Computed:    true,
-				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64).",
+				Sensitive:   true,
+				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
 			},
 			"value_strings": schema.ListAttribute{
 				ElementType: types.StringType,
 				Computed:    true,
-				Description: "Multi-string value for REG_MULTI_SZ.",
+				Sensitive:   true,
+				Description: "Multi-string value for REG_MULTI_SZ. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
 			},
 			"value_binary": schema.StringAttribute{
 				Computed:    true,
-				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string.",
+				Sensitive:   true,
+				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
 			},
 			// Read timeout (terraform-plugin-framework-timeouts): bounds the
 			// remote lookup so a stalled session surfaces a timeout
@@ -250,7 +257,16 @@ func applyRVStateDS(m *windowsRegistryValueDataSourceModel, rv *winclient.Regist
 		m.ValueBinary = types.StringNull()
 
 	default:
-		if rv.ValueString != nil {
+		// Preserve the data source's historical semantics (#560): with
+		// expand_environment_variables=true, value_string carries the
+		// expanded form; otherwise the raw form. The winclient always
+		// returns both (expanded only when the flag is set, string kinds).
+		// The kind gate mirrors the resource's applyRVState so numeric
+		// kinds never select an expanded form.
+		if m.ExpandEnvironmentVariables.ValueBool() && rv.ExpandedValueString != nil &&
+			(rv.Kind == winclient.RegistryValueKindString || rv.Kind == winclient.RegistryValueKindExpandString) {
+			m.ValueString = types.StringValue(*rv.ExpandedValueString)
+		} else if rv.ValueString != nil {
 			m.ValueString = types.StringValue(*rv.ValueString)
 		}
 	}

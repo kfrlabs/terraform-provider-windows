@@ -61,9 +61,9 @@ resource "windows_registry_value" "reg_expand_sz" {
   value_string = "%ProgramFiles%\\MyApp"
 
   # expand_environment_variables = false  (default)
-  # Set to true to read the expanded path; note this may cause perpetual
-  # plan diffs if the expansion changes between reads (e.g. drive letter
-  # change after OS reinstall).
+  # Set to true to also populate the computed value_string_expanded
+  # (the host-expanded form, e.g. C:\Program Files\MyApp); value_string
+  # always stays raw, so this causes no perpetual plan diff.
 }
 
 # ---------------------------------------------------------------------------
@@ -148,16 +148,17 @@ resource "windows_registry_value" "default_value" {
 
 ### Optional
 
-- `expand_environment_variables` (Boolean) When true, Read returns expanded REG_EXPAND_SZ values. Only valid with type=REG_EXPAND_SZ (CV-7).
+- `expand_environment_variables` (Boolean) When true, Read returns the raw value in value_string and the expanded form in value_string_expanded. Only valid with type=REG_EXPAND_SZ (CV-7).
 - `name` (String) Value name ("" = Default value). ForceNew.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `value_binary` (String, Sensitive) Binary value for REG_BINARY/REG_NONE as a lowercase hex string (e.g. "deadbeef", "" for zero bytes). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
-- `value_string` (String, Sensitive) String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
+- `value_string` (String, Sensitive) String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Always the raw (unexpanded) value. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
 - `value_strings` (List of String, Sensitive) Multi-string value for REG_MULTI_SZ. Empty list [] is valid (EC-10). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
 
 ### Read-Only
 
 - `id` (String) Composite ID: "<HIVE>\<PATH>\<NAME>". Trailing backslash when name="" (Default value).
+- `value_string_expanded` (String, Sensitive) Expanded form of value_string when expand_environment_variables=true (host environment expansion); null otherwise. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`

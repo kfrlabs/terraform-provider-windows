@@ -58,21 +58,23 @@ type fakeRegistryValueClient struct {
 	readErr   error
 	deleteErr error
 
-	lastSetInput winclient.RegistryValueInput
-	lastReadHive string
-	lastReadPath string
-	lastReadName string
-	deleteCalled bool
+	lastSetInput   winclient.RegistryValueInput
+	lastReadHive   string
+	lastReadPath   string
+	lastReadName   string
+	lastReadExpand bool
+	deleteCalled   bool
 }
 
 func (f *fakeRegistryValueClient) Set(_ context.Context, input winclient.RegistryValueInput) (*winclient.RegistryValueState, error) {
 	f.lastSetInput = input
 	return f.setOut, f.setErr
 }
-func (f *fakeRegistryValueClient) Read(_ context.Context, hive, path, name string, _ bool) (*winclient.RegistryValueState, error) {
+func (f *fakeRegistryValueClient) Read(_ context.Context, hive, path, name string, expand bool) (*winclient.RegistryValueState, error) {
 	f.lastReadHive = hive
 	f.lastReadPath = path
 	f.lastReadName = name
+	f.lastReadExpand = expand
 	return f.readOut, f.readErr
 }
 func (f *fakeRegistryValueClient) Delete(_ context.Context, _, _, _ string) error {
@@ -92,6 +94,7 @@ func registryValueObjectType() tftypes.Object {
 		"name":                         tftypes.String,
 		"type":                         tftypes.String,
 		"value_string":                 tftypes.String,
+		"value_string_expanded":        tftypes.String,
 		"value_strings":                tftypes.List{ElementType: tftypes.String},
 		"value_binary":                 tftypes.String,
 		"expand_environment_variables": tftypes.Bool,
@@ -113,6 +116,7 @@ func rvObjBase() map[string]tftypes.Value {
 		"name":                         tftypes.NewValue(tftypes.String, "Version"),
 		"type":                         tftypes.NewValue(tftypes.String, "REG_SZ"),
 		"value_string":                 tftypes.NewValue(tftypes.String, "1.0.0"),
+		"value_string_expanded":        tftypes.NewValue(tftypes.String, nil),
 		"value_strings":                tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
 		"value_binary":                 tftypes.NewValue(tftypes.String, nil),
 		"expand_environment_variables": tftypes.NewValue(tftypes.Bool, false),
@@ -180,7 +184,7 @@ func TestRegistryValueSchema_HasRequiredAttributes(t *testing.T) {
 	s := windowsRegistryValueSchemaDefinition(context.Background())
 	for _, k := range []string{
 		"id", "hive", "path", "name", "type",
-		"value_string", "value_strings", "value_binary",
+		"value_string", "value_string_expanded", "value_strings", "value_binary",
 		"expand_environment_variables", "timeouts",
 	} {
 		if _, ok := s.Attributes[k]; !ok {
@@ -224,6 +228,29 @@ func TestRegistryValueSchema_SecretValuesSensitive(t *testing.T) {
 		if !strAttr.Optional {
 			t.Errorf("attribute %q must stay Optional", name)
 		}
+	}
+}
+
+// #560: value_string_expanded is Computed + Sensitive (never configured),
+// mirroring value_string's sensitivity because it carries the same payload.
+func TestRegistryValueSchema_ValueStringExpandedComputedSensitive(t *testing.T) {
+	s := windowsRegistryValueSchemaDefinition(context.Background())
+	attr, ok := s.Attributes["value_string_expanded"]
+	if !ok {
+		t.Fatal("schema missing attribute value_string_expanded (#560)")
+	}
+	strAttr, ok := attr.(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("value_string_expanded must be a StringAttribute, got %T", attr)
+	}
+	if !strAttr.Computed {
+		t.Error("value_string_expanded must be Computed")
+	}
+	if strAttr.Optional || strAttr.Required {
+		t.Error("value_string_expanded must be neither Optional nor Required")
+	}
+	if !strAttr.Sensitive {
+		t.Error("value_string_expanded must be Sensitive (#560)")
 	}
 }
 
@@ -1182,6 +1209,67 @@ func TestApplyRVState_REG_NONE_ExplicitEmptyBinary(t *testing.T) {
 	}
 }
 
+// #560: value_string always receives the raw form; the expanded form lands
+// in value_string_expanded. This is what makes a %VAR%-style config
+// converge: refreshed state equals config on the configured attribute.
+func TestApplyRVState_REG_EXPAND_SZ_RawAndExpanded(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	expanded := `C:\Windows\tfacc`
+	rv := &winclient.RegistryValueState{
+		Kind:                winclient.RegistryValueKindExpandString,
+		ValueString:         &raw,
+		ExpandedValueString: &expanded,
+	}
+	m := &windowsRegistryValueModel{}
+	var diags diag.Diagnostics
+	applyRVState(m, rv, &diags)
+	if diags.HasError() {
+		t.Fatalf("applyRVState: %v", diags)
+	}
+	if m.ValueString.ValueString() != raw {
+		t.Errorf("ValueString = %q, want raw %q", m.ValueString.ValueString(), raw)
+	}
+	if m.ValueStringExpanded.IsNull() || m.ValueStringExpanded.ValueString() != expanded {
+		t.Errorf("ValueStringExpanded = %v, want %q", m.ValueStringExpanded, expanded)
+	}
+}
+
+func TestApplyRVState_REG_EXPAND_SZ_NoExpanded_StaysNull(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	rv := &winclient.RegistryValueState{
+		Kind:        winclient.RegistryValueKindExpandString,
+		ValueString: &raw,
+	}
+	m := &windowsRegistryValueModel{ValueStringExpanded: types.StringValue("stale")}
+	var diags diag.Diagnostics
+	applyRVState(m, rv, &diags)
+	if diags.HasError() {
+		t.Fatalf("applyRVState: %v", diags)
+	}
+	if !m.ValueStringExpanded.IsNull() {
+		t.Errorf("ValueStringExpanded should reset to null when no expanded form, got %v", m.ValueStringExpanded)
+	}
+}
+
+// #560: numeric kinds never surface an expanded form.
+func TestApplyRVState_REG_DWORD_ExpandedSuppressed(t *testing.T) {
+	v := "42"
+	rv := &winclient.RegistryValueState{
+		Kind:                winclient.RegistryValueKindDWord,
+		ValueString:         &v,
+		ExpandedValueString: &v,
+	}
+	m := &windowsRegistryValueModel{}
+	var diags diag.Diagnostics
+	applyRVState(m, rv, &diags)
+	if diags.HasError() {
+		t.Fatalf("applyRVState: %v", diags)
+	}
+	if !m.ValueStringExpanded.IsNull() {
+		t.Errorf("ValueStringExpanded should be null for REG_DWORD, got %v", m.ValueStringExpanded)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // addRVDiag — diagnostic helper
 // ---------------------------------------------------------------------------
@@ -1378,6 +1466,50 @@ func TestRegistryValueCreate_HappyPath_REG_SZ(t *testing.T) {
 	}
 }
 
+// #560: the Set post-write read-back (symmetric expanded fetch in the
+// winclient) populates value_string_expanded on Create, with value_string
+// remaining raw so the created state matches the plan.
+func TestRegistryValueCreate_ExpandTrue_PopulatesExpandedAttr(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	expanded := `C:\Windows\tfacc`
+	fake := &fakeRegistryValueClient{setOut: &winclient.RegistryValueState{
+		Hive:                "HKLM",
+		Path:                `SOFTWARE\MyApp`,
+		Name:                "Env",
+		Kind:                winclient.RegistryValueKindExpandString,
+		ValueString:         &raw,
+		ExpandedValueString: &expanded,
+	}}
+	r := &windowsRegistryValueResource{client: fake}
+	s := windowsRegistryValueSchemaDefinition(context.Background())
+
+	rawPlan := rvObj(map[string]tftypes.Value{
+		"name":                         tftypes.NewValue(tftypes.String, "Env"),
+		"type":                         tftypes.NewValue(tftypes.String, "REG_EXPAND_SZ"),
+		"value_string":                 tftypes.NewValue(tftypes.String, raw),
+		"expand_environment_variables": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: rawPlan}}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create: %v", rvDiagSummaries(resp.Diagnostics))
+	}
+	if !fake.lastSetInput.ExpandEnvironmentVariables {
+		t.Error("Create must forward expand_environment_variables=true in the Set input (#560)")
+	}
+	var m windowsRegistryValueModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if m.ValueString.ValueString() != raw {
+		t.Errorf("value_string = %q, want raw %q", m.ValueString.ValueString(), raw)
+	}
+	if m.ValueStringExpanded.ValueString() != expanded {
+		t.Errorf("value_string_expanded = %q, want %q", m.ValueStringExpanded.ValueString(), expanded)
+	}
+}
+
 func TestRegistryValueCreate_EC3_TypeConflict(t *testing.T) {
 	fake := &fakeRegistryValueClient{
 		setErr: winclient.NewRegistryValueError(winclient.RegistryValueErrorTypeConflict,
@@ -1452,6 +1584,96 @@ func TestRegistryValueRead_HappyPath(t *testing.T) {
 	r.Read(context.Background(), req, resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("Read: %v", rvDiagSummaries(resp.Diagnostics))
+	}
+}
+
+// #560 convergence (unit-level): with expand_environment_variables=true
+// the resource passes the flag to the winclient, stores the RAW form in
+// value_string (equal to the %VAR%-style config, so the follow-up plan is
+// empty for that attribute) and the expanded form in
+// value_string_expanded. No second-plan harness exists in this file, so
+// this asserts the projection equality directly.
+func TestRegistryValueRead_ExpandTrue_RawStateExpandedAttrConverges(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	expanded := `C:\Windows\tfacc`
+	fake := &fakeRegistryValueClient{readOut: &winclient.RegistryValueState{
+		Hive:                "HKLM",
+		Path:                `SOFTWARE\MyApp`,
+		Name:                "Env",
+		Kind:                winclient.RegistryValueKindExpandString,
+		ValueString:         &raw,
+		ExpandedValueString: &expanded,
+	}}
+	r := &windowsRegistryValueResource{client: fake}
+	s := windowsRegistryValueSchemaDefinition(context.Background())
+
+	rawState := rvObj(map[string]tftypes.Value{
+		"id":                           tftypes.NewValue(tftypes.String, `HKLM\SOFTWARE\MyApp\Env`),
+		"name":                         tftypes.NewValue(tftypes.String, "Env"),
+		"type":                         tftypes.NewValue(tftypes.String, "REG_EXPAND_SZ"),
+		"value_string":                 tftypes.NewValue(tftypes.String, raw),
+		"expand_environment_variables": tftypes.NewValue(tftypes.Bool, true),
+	})
+	st := tfsdk.State{Schema: s, Raw: rawState}
+	resp := &resource.ReadResponse{State: st}
+	r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", rvDiagSummaries(resp.Diagnostics))
+	}
+	if !fake.lastReadExpand {
+		t.Error("resource Read must pass expand_environment_variables=true to the winclient (#560)")
+	}
+	var m windowsRegistryValueModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if m.ValueString.ValueString() != raw {
+		t.Errorf("refreshed value_string = %q, want raw config value %q (convergence)", m.ValueString.ValueString(), raw)
+	}
+	if m.ValueStringExpanded.ValueString() != expanded {
+		t.Errorf("value_string_expanded = %q, want %q", m.ValueStringExpanded.ValueString(), expanded)
+	}
+}
+
+// #560: with the flag off the winclient returns no expanded form and the
+// attribute stays null; the flag is still forwarded (false) on Read.
+func TestRegistryValueRead_ExpandFalse_ExpandedNull(t *testing.T) {
+	raw := `%SystemRoot%\tfacc`
+	fake := &fakeRegistryValueClient{readOut: &winclient.RegistryValueState{
+		Hive:        "HKLM",
+		Path:        `SOFTWARE\MyApp`,
+		Name:        "Env",
+		Kind:        winclient.RegistryValueKindExpandString,
+		ValueString: &raw,
+	}}
+	r := &windowsRegistryValueResource{client: fake}
+	s := windowsRegistryValueSchemaDefinition(context.Background())
+
+	rawState := rvObj(map[string]tftypes.Value{
+		"id":                           tftypes.NewValue(tftypes.String, `HKLM\SOFTWARE\MyApp\Env`),
+		"name":                         tftypes.NewValue(tftypes.String, "Env"),
+		"type":                         tftypes.NewValue(tftypes.String, "REG_EXPAND_SZ"),
+		"value_string":                 tftypes.NewValue(tftypes.String, raw),
+		"expand_environment_variables": tftypes.NewValue(tftypes.Bool, false),
+	})
+	st := tfsdk.State{Schema: s, Raw: rawState}
+	resp := &resource.ReadResponse{State: st}
+	r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read: %v", rvDiagSummaries(resp.Diagnostics))
+	}
+	if fake.lastReadExpand {
+		t.Error("resource Read must forward expand_environment_variables=false (#560)")
+	}
+	var m windowsRegistryValueModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if m.ValueString.ValueString() != raw {
+		t.Errorf("value_string = %q, want raw %q", m.ValueString.ValueString(), raw)
+	}
+	if !m.ValueStringExpanded.IsNull() {
+		t.Errorf("value_string_expanded should be null with flag off, got %v", m.ValueStringExpanded)
 	}
 }
 

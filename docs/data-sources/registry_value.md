@@ -76,9 +76,9 @@ output "windir_expanded" {
 
 - `id` (String) Composite ID: "<HIVE>\<PATH>\<NAME>". Trailing backslash when name is the Default value.
 - `type` (String) Registry value type: REG_SZ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_DWORD, REG_QWORD, REG_BINARY, or REG_NONE.
-- `value_binary` (String) Binary value for REG_BINARY/REG_NONE as a lowercase hex string.
-- `value_string` (String) String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64).
-- `value_strings` (List of String) Multi-string value for REG_MULTI_SZ.
+- `value_binary` (String, Sensitive) Binary value for REG_BINARY/REG_NONE as a lowercase hex string. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
+- `value_string` (String, Sensitive) String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
+- `value_strings` (List of String, Sensitive) Multi-string value for REG_MULTI_SZ. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`

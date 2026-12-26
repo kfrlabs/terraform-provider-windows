@@ -84,14 +84,20 @@ function RVK-To-Kind([int]$RVK) {
     default { return 'REG_NONE' }
   }
 }
-function Build-DataResult([string]$KindStr, [object]$RawVal) {
+function Build-DataResult([string]$KindStr, [object]$RawVal, [object]$ExpandedVal = $null) {
   $data = [ordered]@{
     found = $true; kind = $KindStr
-    value_string = $null; value_strings = $null; value_binary = $null
+    value_string = $null; value_string_expanded = $null; value_strings = $null; value_binary = $null
   }
   switch ($KindStr) {
-    'REG_SZ'        { $data['value_string'] = [string]$RawVal }
-    'REG_EXPAND_SZ' { $data['value_string'] = [string]$RawVal }
+    'REG_SZ'        {
+      $data['value_string'] = [string]$RawVal
+      if ($null -ne $ExpandedVal) { $data['value_string_expanded'] = [string]$ExpandedVal }
+    }
+    'REG_EXPAND_SZ' {
+      $data['value_string'] = [string]$RawVal
+      if ($null -ne $ExpandedVal) { $data['value_string_expanded'] = [string]$ExpandedVal }
+    }
     'REG_DWORD'     {
       $b4 = [System.BitConverter]::GetBytes([int]$RawVal)
       $data['value_string'] = ([System.BitConverter]::ToUInt32($b4, 0)).ToString()
@@ -124,13 +130,15 @@ function Build-DataResult([string]$KindStr, [object]$RawVal) {
 // payload arrives as JSON on stdin ($rvInput, decoded with
 // ReadToEnd+ConvertFrom-Json) and is materialised into the .NET-typed
 // $valData here; only hive/path/name/kind travel in the script body.
-// Placeholders @@HIVE@@, @@PATH@@, @@NAME@@, @@KIND@@ are
+// Placeholders @@HIVE@@, @@PATH@@, @@NAME@@, @@KIND@@, @@EXPAND@@ are
 // replaced by strings.NewReplacer. A stdin JSON parse failure is
 // invalid_input and never echoes the payload.
 // The post-write read-back always uses
-// RegistryValueOptions::DoNotExpandEnvironmentNames (raw) so Create/Update
-// state matches the plan when expand_environment_variables=true (F03);
-// flag-dependent expansion applies to Read only.
+// RegistryValueOptions::DoNotExpandEnvironmentNames (raw) for value_string
+// so Create/Update state matches the plan when
+// expand_environment_variables=true (F03). When the flag is set, the Set
+// script additionally fetches the expanded form into value_string_expanded
+// (string kinds only, #560); Read does the same.
 const psRegistryValueSetBody = `
 & {
   $_rvKey = $null
@@ -220,11 +228,17 @@ const psRegistryValueSetBody = `
     }
     $_rvKey.SetValue(@@NAME@@, $valData, $rvk)
     $postKindStr = RVK-To-Kind ([int]$_rvKey.GetValueKind(@@NAME@@))
-    # F03: always read back the raw (unexpanded) value so Create/Update
-    # state matches the plan when expand_environment_variables=true.
-    # Expansion honours the flag in Read only.
+    # F03: always read back the raw (unexpanded) value into value_string so
+    # Create/Update state matches the plan when
+    # expand_environment_variables=true (#560). The expanded form is fetched
+    # separately into value_string_expanded, only when the flag is set and
+    # the kind is a string kind.
     $postRaw = $_rvKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    Emit-OK (Build-DataResult $postKindStr $postRaw)
+    $postExpanded = $null
+    if (@@EXPAND@@ -and ($postKindStr -eq 'REG_SZ' -or $postKindStr -eq 'REG_EXPAND_SZ')) {
+      $postExpanded = $_rvKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::None)
+    }
+    Emit-OK (Build-DataResult $postKindStr $postRaw $postExpanded)
   } catch [System.UnauthorizedAccessException] {
     Emit-Err 'permission_denied' $_.Exception.Message @{}
   } catch {
@@ -255,9 +269,16 @@ const psRegistryValueReadBody = `
       return
     }
     $kindStr = RVK-To-Kind ([int]$kindEnum)
-    $opts = if (@@EXPAND@@) { [Microsoft.Win32.RegistryValueOptions]::None } else { [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames }
-    $rawVal = $_rvKey.GetValue(@@NAME@@, $null, $opts)
-    Emit-OK (Build-DataResult $kindStr $rawVal)
+    # #560: value_string is always the raw (unexpanded) value. When
+    # @@EXPAND@@ is set, additionally fetch the expanded form into
+    # value_string_expanded for string kinds only; the provider decides
+    # which form each surface exposes.
+    $rawVal = $_rvKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $expandedVal = $null
+    if (@@EXPAND@@ -and ($kindStr -eq 'REG_SZ' -or $kindStr -eq 'REG_EXPAND_SZ')) {
+      $expandedVal = $_rvKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::None)
+    }
+    Emit-OK (Build-DataResult $kindStr $rawVal $expandedVal)
   } catch [System.UnauthorizedAccessException] {
     Emit-Err 'permission_denied' $_.Exception.Message @{}
   } catch {
@@ -311,11 +332,12 @@ type rvPSResponse = Envelope
 // ValueStrings is json.RawMessage to handle the PowerShell ConvertTo-Json
 // quirk where a single-element [string[]] may be serialised as a scalar string.
 type rvDataPayload struct {
-	Found        bool            `json:"found"`
-	Kind         string          `json:"kind"`
-	ValueString  *string         `json:"value_string"`
-	ValueStrings json.RawMessage `json:"value_strings"`
-	ValueBinary  *string         `json:"value_binary"`
+	Found               bool            `json:"found"`
+	Kind                string          `json:"kind"`
+	ValueString         *string         `json:"value_string"`
+	ValueStringExpanded *string         `json:"value_string_expanded"`
+	ValueStrings        json.RawMessage `json:"value_strings"`
+	ValueBinary         *string         `json:"value_binary"`
 }
 
 // runScript executes a PS script and parses the JSON envelope through the
@@ -516,6 +538,12 @@ func (r *RegistryValueClientImpl) parseDataPayload(raw json.RawMessage, hive, re
 
 	default:
 		state.ValueString = payload.ValueString
+		// #560: the expanded form is meaningful only for string kinds.
+		// Gate here as well as in the script so numeric kinds never carry
+		// a stale expanded value.
+		if state.Kind == RegistryValueKindString || state.Kind == RegistryValueKindExpandString {
+			state.ExpandedValueString = payload.ValueStringExpanded
+		}
 	}
 
 	return state, nil
@@ -526,9 +554,10 @@ func (r *RegistryValueClientImpl) parseDataPayload(raw json.RawMessage, hive, re
 // Creates missing parent keys (EC-1), enforces type-conflict guard (EC-3),
 // writes the value, and returns the post-write state. The secret value
 // payload travels as JSON on stdin, never in the script body. The
-// post-write read-back is always raw (DoNotExpandEnvironmentNames) so
-// expand_environment_variables=true does not leak the expanded value into
-// Terraform state (F03); Read honours the expand flag.
+// post-write read-back is always raw (DoNotExpandEnvironmentNames) into
+// ValueString so expand_environment_variables=true does not leak the
+// expanded value into the configured attribute (F03, #560); when the flag
+// is set the expanded form rides alongside in ExpandedValueString.
 func (r *RegistryValueClientImpl) Set(ctx context.Context, input RegistryValueInput) (*RegistryValueState, error) {
 	stdin, err := buildRVSetStdin(input)
 	if err != nil {
@@ -540,6 +569,7 @@ func (r *RegistryValueClientImpl) Set(ctx context.Context, input RegistryValueIn
 		"@@PATH@@", psQuote(input.Path),
 		"@@NAME@@", psQuote(input.Name),
 		"@@KIND@@", psQuote(string(input.Kind)),
+		"@@EXPAND@@", "$"+psBool(input.ExpandEnvironmentVariables),
 	)
 
 	script := psRegistryValueHeader + "\n" + repl.Replace(psRegistryValueSetBody)
@@ -556,6 +586,8 @@ func (r *RegistryValueClientImpl) Set(ctx context.Context, input RegistryValueIn
 //
 // Returns (nil, nil) when the key or value does not exist (EC-4).
 // The resource Read handler must call resp.State.RemoveResource() in that case.
+// ValueString is always raw; when expandEnvVars is set, the expanded form
+// rides alongside in ExpandedValueString for string kinds (#560).
 func (r *RegistryValueClientImpl) Read(ctx context.Context, hive, regPath, name string, expandEnvVars bool) (*RegistryValueState, error) {
 	repl := strings.NewReplacer(
 		"@@HIVE@@", psQuote(hive),
