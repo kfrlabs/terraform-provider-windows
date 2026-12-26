@@ -977,6 +977,22 @@ func validateSSHServerUsername(u string) error {
 // PowerShell header: shared helpers (envelope + classifier + sshd helpers)
 // ---------------------------------------------------------------------------
 
+// Firewall rule identity for windows_ssh_server (#558). The managed rule is
+// addressed exclusively by its deterministic unique Name
+// (sshServerFirewallRuleName); the human-readable DisplayName is kept for
+// continuity with rules created before #558. Legacy rules carry only the
+// shared DisplayName plus a host-generated GUID Name and are migrated away
+// (see Get-FwLegacyManagedRules in psSSHServerRemainder). The PS-quoted
+// forms are the single source interpolated into the Read/Apply/Delete
+// script consts; both plain values contain no single quote, so the quoted
+// form is a plain single-quoted literal.
+const (
+	sshServerFirewallDisplayName   = "Terraform windows_ssh_server sshd"
+	sshServerFirewallRuleName      = "Terraform.windows_ssh_server.sshd"
+	sshServerFirewallDisplayNamePS = "'" + sshServerFirewallDisplayName + "'"
+	sshServerFirewallRuleNamePS    = "'" + sshServerFirewallRuleName + "'"
+)
+
 // psSSHServerHeader composes the shared envelope/classifier preludes with the
 // resource-specific Classify-SSHServer function and the sshd helpers used by
 // every script body. Bodies must never redefine Emit-OK/Emit-Err.
@@ -1463,21 +1479,92 @@ function Get-ServiceInfo {
   return @{ Startup = $startup; State = $state }
 }
 
-function Get-FirewallPresent([string]$FwName, [int]$Port) {
+function Test-FwRuleNotFound([string]$Msg) {
+  # Not-found detection for NetFirewallRule lookups (#558), mirroring the
+  # firewall_rule.go Classify-FR 'not_found' message pattern
+  # ('No MSFT_NetFirewallRule|ObjectNotFound|ItemNotFoundException|not
+  # exist') extended with 'specified name|not found'. -match is
+  # case-insensitive in PowerShell. Locale reliance: on a localized host
+  # whose error text matches none of these fragments a legitimately
+  # absent rule is NOT treated as absent — the lookup throws and the
+  # outer script catch emits Emit-Err (fail loud), never a silently
+  # wrong present/absent verdict.
+  return ($Msg -match 'No MSFT_NetFirewallRule|No NetFirewallRule|ObjectNotFound|ItemNotFoundException|not exist|specified name|not found')
+}
+
+function Get-FwRuleByName([string]$RuleName) {
+  # Returns the single rule addressed by its unique -Name, or $null when
+  # provably absent (not-found message pattern above). Any other error
+  # throws into the caller's catch (Emit-Err).
+  try {
+    return (Get-NetFirewallRule -Name $RuleName -ErrorAction Stop)
+  } catch {
+    if (Test-FwRuleNotFound ([string]$_.Exception.Message)) { return $null }
+    throw
+  }
+}
+
+function Test-FwLegacyManagedShape($Rule, [int]$Port) {
+  # Managed shape of a pre-#558 legacy rule: Inbound + TCP + Allow with a
+  # port filter whose LocalPort contains the effective port (the same
+  # exact-string port match Get-FirewallPresent has always used).
+  # Enabled is deliberately NOT part of the shape: disabled duplicates
+  # are migrated away too. Port-filter errors throw (fail loud).
+  if ([string]$Rule.Direction -ne 'Inbound') { return $false }
+  if ([string]$Rule.Action -ne 'Allow') { return $false }
+  $filters = @($Rule | Get-NetFirewallPortFilter -ErrorAction Stop)
+  foreach ($f in $filters) {
+    if ([string]$f.Protocol -ne 'TCP') { continue }
+    foreach ($lp in @($f.LocalPort)) {
+      if ([string]$lp -eq [string]$Port) { return $true }
+    }
+  }
+  return $false
+}
+
+function Get-FwLegacyManagedRules([string]$FwName, [string]$FwRuleName, [int]$Port) {
+  # Legacy (pre-#558) duplicates: rules stamped only with the shared
+  # DisplayName plus a host-generated GUID Name. The unique rule
+  # (Name = $FwRuleName) is excluded — it is addressed by -Name
+  # elsewhere and must never be removed by the migration. A not-found
+  # enumeration means nothing to migrate; any other enumeration error
+  # throws. .Name is the only identity callers may remove by.
+  $out = @()
   try {
     $rules = @(Get-NetFirewallRule -DisplayName $FwName -ErrorAction Stop)
-    if ($rules.Count -eq 0) { return $false }
-    foreach ($r in $rules) {
-      try { $filters = @($r | Get-NetFirewallPortFilter -ErrorAction Stop) }
-      catch { continue }
-      foreach ($f in $filters) {
-        foreach ($lp in @($f.LocalPort)) {
-          if ([string]$lp -eq [string]$Port) { return $true }
-        }
-      }
+  } catch {
+    if (Test-FwRuleNotFound ([string]$_.Exception.Message)) { return @() }
+    throw
+  }
+  foreach ($r in $rules) {
+    if ([string]$r.Name -eq $FwRuleName) { continue }
+    if (Test-FwLegacyManagedShape $r $Port) { $out += $r }
+  }
+  return @($out)
+}
+
+function Get-FirewallPresent([string]$FwRuleName, [int]$Port) {
+  # #558: presence is judged on the unique rule addressed by -Name only,
+  # and requires Enabled + Allow + Inbound + a TCP port filter whose
+  # LocalPort contains the effective port. A same-DisplayName duplicate
+  # (legacy or foreign) can no longer make this true while the managed
+  # rule is disabled, mis-scoped or absent. Not-found yields $false;
+  # lookup/port-filter errors other than not-found throw into the
+  # caller's catch (Emit-Err) instead of collapsing to $false.
+  $rule = Get-FwRuleByName $FwRuleName
+  if ($null -eq $rule) { return $false }
+  $enabled = ($rule.Enabled -eq $true -or [string]$rule.Enabled -eq 'True')
+  if (-not $enabled) { return $false }
+  if ([string]$rule.Action -ne 'Allow') { return $false }
+  if ([string]$rule.Direction -ne 'Inbound') { return $false }
+  $filters = @($rule | Get-NetFirewallPortFilter -ErrorAction Stop)
+  foreach ($f in $filters) {
+    if ([string]$f.Protocol -ne 'TCP') { continue }
+    foreach ($lp in @($f.LocalPort)) {
+      if ([string]$lp -eq [string]$Port) { return $true }
     }
-    return $false
-  } catch { return $false }
+  }
+  return $false
 }
 
 function Get-HostKeyFingerprints([string]$SSHDir, [string]$Keygen) {
@@ -1583,11 +1670,11 @@ function ConvertTo-MatchPayload([object[]]$Blocks) {
   return @($out)
 }
 
-function Get-ObservedData([hashtable]$Parsed, [string]$SSHDir, [string]$Keygen, [string]$AdminKeys, [string]$FwName) {
+function Get-ObservedData([hashtable]$Parsed, [string]$SSHDir, [string]$Keygen, [string]$AdminKeys, [string]$FwRuleName) {
   $eff = Get-EffectiveDirectives $Parsed
   $info = Get-ServiceInfo
   $fw = $false
-  if ($info) { $fw = Get-FirewallPresent $FwName $eff.Port }
+  if ($info) { $fw = Get-FirewallPresent $FwRuleName $eff.Port }
   $keys = Read-ManagedKeys $SSHDir $AdminKeys
   $paths = Get-AuthorizedKeysPaths $SSHDir $keys
   $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
@@ -2172,7 +2259,8 @@ const psSSHServerReadBody = `
     $CfgPath = Join-Path $env:ProgramData 'ssh\sshd_config'
     $SSHDir = Split-Path $CfgPath
     $AdminKeys = Join-Path $SSHDir 'administrators_authorized_keys'
-    $FwName = 'Terraform windows_ssh_server sshd'
+    $FwName = ` + sshServerFirewallDisplayNamePS + `
+    $FwRuleName = ` + sshServerFirewallRuleNamePS + `
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if ((-not $svc) -or (-not (Test-Path $CfgPath))) {
       Emit-OK @{ found = $false }
@@ -2181,7 +2269,7 @@ const psSSHServerReadBody = `
     $parsed = Get-SSHGlobals $CfgPath
     $info = Get-ServiceInfo
     if (-not $info) { Emit-OK @{ found = $false }; return }
-    $data = Get-ObservedData $parsed $SSHDir (Get-KeygenExePath) $AdminKeys $FwName
+    $data = Get-ObservedData $parsed $SSHDir (Get-KeygenExePath) $AdminKeys $FwRuleName
     Emit-OK $data
   } catch {
     Emit-Err (Classify-SSHServer $_.Exception.Message) $_.Exception.Message @{}
@@ -2208,7 +2296,8 @@ const psSSHServerApplyBody = `
     $CfgPath = Join-Path $env:ProgramData 'ssh\sshd_config'
     $SSHDir = Split-Path $CfgPath
     $AdminKeys = Join-Path $SSHDir 'administrators_authorized_keys'
-    $FwName = 'Terraform windows_ssh_server sshd'
+    $FwName = ` + sshServerFirewallDisplayNamePS + `
+    $FwRuleName = ` + sshServerFirewallRuleNamePS + `
     $DesiredPort = @@PORT@@
     $DesiredPW = @@PW@@
     $DesiredPub = @@PUB@@
@@ -2642,16 +2731,49 @@ const psSSHServerApplyBody = `
     }
 
     if ($null -ne $DesiredFW) {
-      $rules = @(Get-NetFirewallRule -DisplayName $FwName -ErrorAction SilentlyContinue)
+      # #558: the managed rule is addressed by its unique -Name only, so
+      # same-DisplayName duplicates are never modified or removed by the
+      # ensure/remove below (legacy migration is the one exception, and
+      # it removes each legacy rule by its own .Name). Lookup errors
+      # other than not-found, and removal failures, throw into the outer
+      # catch (Emit-Err) instead of being swallowed.
       if ($DesiredFW) {
-        if ($rules.Count -eq 0) {
-          New-NetFirewallRule -DisplayName $FwName -Direction Inbound -Protocol TCP -LocalPort $eff.Port -Action Allow -ErrorAction Stop | Out-Null
+        $uniqueFw = Get-FwRuleByName $FwRuleName
+        if ($null -eq $uniqueFw) {
+          New-NetFirewallRule -Name $FwRuleName -DisplayName $FwName -Direction Inbound -Protocol TCP -LocalPort $eff.Port -Action Allow -ErrorAction Stop | Out-Null
         } else {
-          Set-NetFirewallRule -DisplayName $FwName -LocalPort $eff.Port -ErrorAction Stop | Out-Null
+          Set-NetFirewallRule -Name $FwRuleName -LocalPort $eff.Port -Enabled True -ErrorAction Stop | Out-Null
+        }
+        # Legacy migration (#558): shape-matching duplicates are
+        # functionally the managed opening, so ONLY after the unique
+        # rule exists (create-before-remove avoids any SSH gap) remove
+        # each legacy rule individually by its .Name and verify it is
+        # gone. Runs on every DesiredFW=true apply, so a failed legacy
+        # removal (unique rule already present) reconverges on retry.
+        # Foreign same-DisplayName rules (non-matching shape) are
+        # untouched. A still-present legacy rule throws into the outer
+        # catch (Emit-Err).
+        $legacyFwRules = @(Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port)
+        foreach ($legacyFw in $legacyFwRules) {
+          Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop
+          if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }
         }
       } else {
-        if ($rules.Count -gt 0) {
-          Remove-NetFirewallRule -DisplayName $FwName -ErrorAction SilentlyContinue
+        $uniqueFw = Get-FwRuleByName $FwRuleName
+        if ($null -ne $uniqueFw) {
+          Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop
+          if ($null -ne (Get-FwRuleByName $FwRuleName)) { throw ('firewall rule still present after removal: ' + $FwRuleName) }
+        }
+        # #558 false-path legacy cleanup: a pre-#558 deployment whose
+        # first post-upgrade apply sets firewall_enabled=false must not
+        # keep a legacy GUID rule opening the port indefinitely while
+        # presence (judged by -Name only) already reads false. Remove
+        # each legacy shape-matching rule by its own .Name and verify
+        # absence, mirroring the DesiredFW=true migration above.
+        $legacyFwRules = @(Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port)
+        foreach ($legacyFw in $legacyFwRules) {
+          Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop
+          if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }
         }
       }
     }
@@ -2694,10 +2816,10 @@ const psSSHServerApplyBody = `
     $parsed2 = Get-SSHGlobals $CfgPath
     $eff2 = Get-EffectiveDirectives $parsed2
     $info = Get-ServiceInfo
-    $fw = Get-FirewallPresent $FwName $eff2.Port
+    $fw = Get-FirewallPresent $FwRuleName $eff2.Port
     $keys = Read-ManagedKeys $SSHDir $AdminKeys
     $fps = @(Get-HostKeyFingerprints $SSHDir $Keygen)
-    $data = Get-ObservedData $parsed2 $SSHDir $Keygen $AdminKeys $FwName
+    $data = Get-ObservedData $parsed2 $SSHDir $Keygen $AdminKeys $FwRuleName
     $data['restarted'] = $restarted
     # F23a: surface the detached intent explicitly (stop was previously
     # indistinguishable from none: $restarted stays $false for a stop).
@@ -2732,7 +2854,8 @@ const psSSHServerDeleteBody = `
     $CfgPath = Join-Path $env:ProgramData 'ssh\sshd_config'
     $SSHDir = Split-Path $CfgPath
     $AdminKeys = Join-Path $SSHDir 'administrators_authorized_keys'
-    $FwName = 'Terraform windows_ssh_server sshd'
+    $FwName = ` + sshServerFirewallDisplayNamePS + `
+    $FwRuleName = ` + sshServerFirewallRuleNamePS + `
     $pendingRestart = $false
     $Sshd = Get-SshdExePath
     if (-not $Sshd) { Emit-Err 'not_found' 'OpenSSH Server (sshd.exe) is not installed on the target host. Install OpenSSH Server first (e.g. via windows_capability OpenSSH.Server~~~~0.0.1.0); windows_ssh_server never installs or uninstalls OpenSSH.' @{}; return }
@@ -2891,8 +3014,28 @@ const psSSHServerDeleteBody = `
       }
     }
 
-    $rules = @(Get-NetFirewallRule -DisplayName $FwName -ErrorAction SilentlyContinue)
-    if ($rules.Count -gt 0) { Remove-NetFirewallRule -DisplayName $FwName -ErrorAction SilentlyContinue }
+    # Firewall teardown (#558): remove only rules addressed by their own
+    # -Name — the deterministic unique rule, then any legacy
+    # shape-matching duplicates (pre-#558 deployments that never applied
+    # with the unique-name code) individually by .Name. Removal failures
+    # throw into the outer catch (Emit-Err) and absence is re-verified
+    # by -Name; foreign same-DisplayName rules with a non-matching shape
+    # are untouched. The shape port is the effective port from the live
+    # config ($curEff, captured before the restore above), defaulting
+    # to 22 when no config was present. This stays at the historical
+    # firewall-removal position (R2 ordering preserved).
+    $legacyFwPort = 22
+    if ($null -ne $curEff) { $legacyFwPort = $curEff.Port }
+    $uniqueFw = Get-FwRuleByName $FwRuleName
+    if ($null -ne $uniqueFw) {
+      Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop
+      if ($null -ne (Get-FwRuleByName $FwRuleName)) { throw ('firewall rule still present after removal: ' + $FwRuleName) }
+    }
+    $legacyFwRules = @(Get-FwLegacyManagedRules $FwName $FwRuleName $legacyFwPort)
+    foreach ($legacyFw in $legacyFwRules) {
+      Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop
+      if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }
+    }
 
     $cur = Get-Service -Name sshd -ErrorAction SilentlyContinue
     if ($cur -and $cur.Status -ne 'Running') { Start-Service -Name sshd -ErrorAction Stop }
