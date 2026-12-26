@@ -48,7 +48,7 @@ resource "windows_capability" "rsat_dns" {
 
 ### Required
 
-- `name` (String) Exact capability name as enumerated by Get-WindowsCapability, usually Name~~~~Version (e.g. OpenSSH.Server~~~~0.0.1.0, Rsat.Dns.Tools~~~~0.0.1.0, Language.Basic~~~fr-FR~0.0.1.0). Wildcards, whitespace and empty names are rejected; the version segment is not enforced because the host catalog is authoritative. On Read, id and name are set from the host-returned Name (canonical casing wins). **ForceNew:** changing `name` destroys the old capability and creates a new one.
+- `name` (String) Exact capability name as enumerated by Get-WindowsCapability, usually Name~~~~Version (e.g. OpenSSH.Server~~~~0.0.1.0, Rsat.Dns.Tools~~~~0.0.1.0, Language.Basic~~~fr-FR~0.0.1.0). Wildcards, whitespace and empty names are rejected; the version segment is not enforced because the host catalog is authoritative. Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling never forces replacement. **ForceNew:** changing `name` destroys the old capability and creates a new one.
 
 ### Optional
 

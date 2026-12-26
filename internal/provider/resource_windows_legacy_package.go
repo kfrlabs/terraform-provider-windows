@@ -103,27 +103,46 @@ type windowsLegacyPackageResource struct {
 	lp winclient.LegacyPackageClient
 }
 
-type legacyPackageStringForceReplaceOnKnownPriorState struct{}
+type legacyPackageStringForceReplaceOnKnownPriorState struct {
+	// caseInsensitive treats values that differ only by letter case as
+	// equal (used for product_id, whose GUID hex casing is arbitrary and
+	// would otherwise force a perpetual replacement when the host reports a
+	// different casing than the explicit config).
+	caseInsensitive bool
+}
 
-func (legacyPackageStringForceReplaceOnKnownPriorState) Description(context.Context) string {
+func (m legacyPackageStringForceReplaceOnKnownPriorState) Description(context.Context) string {
 	return "Requires replacement when a known prior value changes."
 }
 
-func (legacyPackageStringForceReplaceOnKnownPriorState) MarkdownDescription(context.Context) string {
+func (m legacyPackageStringForceReplaceOnKnownPriorState) MarkdownDescription(context.Context) string {
 	return "Requires replacement when a known prior value changes. During import, unobservable installer configuration is adopted into state without reinstalling the package."
 }
 
-func (legacyPackageStringForceReplaceOnKnownPriorState) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+func (m legacyPackageStringForceReplaceOnKnownPriorState) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
 	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsUnknown() {
 		return
 	}
 	if !req.PlanValue.Equal(req.StateValue) {
+		if m.caseInsensitive && !req.PlanValue.IsNull() && !req.StateValue.IsNull() &&
+			strings.EqualFold(req.PlanValue.ValueString(), req.StateValue.ValueString()) {
+			return
+		}
 		resp.RequiresReplace = true
 	}
 }
 
 func legacyPackageStringRequiresReplaceOnKnownPriorState() planmodifier.String {
 	return legacyPackageStringForceReplaceOnKnownPriorState{}
+}
+
+// legacyPackageStringRequiresReplaceOnKnownPriorStateCaseInsensitive is the
+// EqualFold-aware variant used for product_id only: a GUID that differs from
+// the state value only by hex casing denotes the same product and must not
+// force replacement. All other string attributes keep the case-sensitive
+// generic modifier.
+func legacyPackageStringRequiresReplaceOnKnownPriorStateCaseInsensitive() planmodifier.String {
+	return legacyPackageStringForceReplaceOnKnownPriorState{caseInsensitive: true}
 }
 
 type legacyPackageBoolForceReplaceOnKnownPriorState struct{}
@@ -324,10 +343,10 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 			"product_id": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "MSI ProductCode GUID. Auto-extracted from the MSI at Create when omitted.",
-				MarkdownDescription: "MSI **ProductCode** GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`). Auto-extracted from the MSI at Create when omitted. Immutable (ForceNew).",
+				Description:         "MSI ProductCode GUID. Auto-extracted from the MSI at Create when omitted. Case-insensitive matching host-side; `product_id` preserves the configured spelling when it matches the host GUID case-insensitively, so a case-only spelling never forces replacement.",
+				MarkdownDescription: "MSI **ProductCode** GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`). Auto-extracted from the MSI at Create when omitted. Immutable (ForceNew). Case-insensitive matching host-side; `product_id` preserves the configured spelling when it matches the host GUID case-insensitively, so a case-only spelling never forces replacement.",
 				PlanModifiers: []planmodifier.String{
-					legacyPackageStringRequiresReplaceOnKnownPriorState(),
+					legacyPackageStringRequiresReplaceOnKnownPriorStateCaseInsensitive(),
 					stringplanmodifier.UseStateForUnknown(),
 				},
 				Validators: []validator.String{
@@ -1157,7 +1176,18 @@ func (r *windowsLegacyPackageResource) modelToInput(ctx context.Context, m windo
 // keeping the user-supplied attributes untouched.
 func (r *windowsLegacyPackageResource) applyState(m *windowsLegacyPackageModel, s *winclient.LegacyPackageState) {
 	m.ID = types.StringValue(s.ID)
-	m.ProductID = types.StringValue(s.ProductID)
+	// Preserve the configured/state spelling of product_id when it denotes
+	// the same GUID modulo hex casing: product_id is ForceNew, so writing
+	// the host-reported casing into state would force a perpetual
+	// replacement on the next plan for any explicit config whose casing
+	// differs from the host's. An omitted product_id (null/unknown plan)
+	// or a different GUID falls back to the host-reported value.
+	productID := s.ProductID
+	if prior := m.ProductID.ValueString(); !m.ProductID.IsNull() && !m.ProductID.IsUnknown() &&
+		prior != "" && strings.EqualFold(prior, s.ProductID) {
+		productID = prior
+	}
+	m.ProductID = types.StringValue(productID)
 	if s.LogPath != "" {
 		m.LogPath = types.StringValue(s.LogPath)
 	} else if m.LogPath.IsNull() || m.LogPath.IsUnknown() {

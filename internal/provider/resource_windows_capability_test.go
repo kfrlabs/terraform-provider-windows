@@ -11,7 +11,7 @@
 //	Configure                  — nil (no-op) / wrong type (error) / valid
 //	ConfigValidators           — limit_access requires source; unknowns defer
 //	capabilityInputFromModel   — defaults + passthrough
-//	modelFromCapability        — canonical name wins, installed derived,
+//	modelFromCapability        — canonical id, config name spelling kept,
 //	                             prior source/limit_access preserved, bad state
 //	addCapabilityDiag          — structured / plain errors
 //	addCapabilityRestartWarning — reboot warning only when pending
@@ -560,8 +560,13 @@ func TestModelFromCapability_AllFields(t *testing.T) {
 	if md.HasError() {
 		t.Fatalf("modelFromCapability diags: %v", md)
 	}
-	if got.ID.ValueString() != capTestName || got.Name.ValueString() != capTestName {
-		t.Errorf("canonical host name must win for id/name: %+v", got)
+	// #549: canonical host casing wins for id only; name preserves the
+	// prior (lowercase) config spelling.
+	if got.ID.ValueString() != capTestName {
+		t.Errorf("id must carry canonical host casing: %+v", got)
+	}
+	if got.Name.ValueString() != "openssh.server~~~~0.0.1.0" {
+		t.Errorf("name must preserve prior spelling: %+v", got)
 	}
 	if !got.Installed.ValueBool() || got.InstallState.ValueString() != "Installed" {
 		t.Errorf("installed/install_state mismatch: %+v", got)
@@ -574,6 +579,229 @@ func TestModelFromCapability_AllFields(t *testing.T) {
 	}
 	if got.RestartPending.ValueBool() {
 		t.Error("restart_pending must be false")
+	}
+}
+
+// Name casing (#549): canonical host casing lives only in id; name
+// preserves the prior (config/state) spelling when it matches the host name
+// case-insensitively, so a lowercase config never triggers RequiresReplace
+// on the next plan. A missing/different prior spelling falls back to the
+// canonical host spelling. The empty-host-name guard still runs first
+// (see TestModelFromCapability_EmptyHostNameErrors).
+func TestModelFromCapability_NameCasingPreserved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		priorName types.String
+		wantName  string
+	}{
+		{"lowercase prior preserved", types.StringValue("openssh.server~~~~0.0.1.0"), "openssh.server~~~~0.0.1.0"},
+		{"uppercase prior preserved", types.StringValue("OPENSSH.SERVER~~~~0.0.1.0"), "OPENSSH.SERVER~~~~0.0.1.0"},
+		{"canonical prior preserved", types.StringValue(capTestName), capTestName},
+		{"null prior falls back to host", types.StringNull(), capTestName},
+		{"unknown prior falls back to host", types.StringUnknown(), capTestName},
+		{"empty prior falls back to host", types.StringValue(""), capTestName},
+		{"different prior falls back to host", types.StringValue("Rsat.Dns.Tools~~~~0.0.1.0"), capTestName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := windowsCapabilityModel{Name: tc.priorName}
+			got, md := modelFromCapability(okCapabilityState(), prior)
+			if md.HasError() {
+				t.Fatalf("diags: %v", md)
+			}
+			if got.Name.ValueString() != tc.wantName {
+				t.Errorf("name = %q, want %q", got.Name.ValueString(), tc.wantName)
+			}
+			if got.ID.ValueString() != capTestName {
+				t.Errorf("id must carry canonical host casing, got %q", got.ID.ValueString())
+			}
+		})
+	}
+}
+
+// ModifyPlan (#549): a case-only planned name folds back to the state
+// spelling (no replacement) — a FULL fold that also restores the
+// pure-Computed attributes core blanks to (known after apply) on the
+// RequiresReplace trigger (windows_hostname attempt-2 residual; live CI
+// regression: name-only fold left a non-empty update plan). The fold fires
+// ONLY when no other configured attribute changes (unknown counts as
+// changing); otherwise, and for a genuinely different name, the plan flows
+// through untouched so RequiresReplace/Update persist the config spelling.
+// Null plan/state (create/destroy) is a no-op.
+func TestCapabilityModifyPlan_CaseOnlyName(t *testing.T) {
+	schemaDef := capabilityTestSchema(t)
+	ctx := context.Background()
+	r := &windowsCapabilityResource{}
+
+	run := func(planRaw, stateRaw tftypes.Value) windowsCapabilityModel {
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", capDiagStrings(resp.Diagnostics))
+		}
+		if planRaw.IsNull() {
+			return windowsCapabilityModel{} // null plan: nothing to decode
+		}
+		var m windowsCapabilityModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+	nameObj := func(name string) tftypes.Value {
+		return capabilityObj(t, map[string]tftypes.Value{
+			"id":           capStrVal(capTestName),
+			"name":         capStrVal(name),
+			"limit_access": capBoolVal(false), // realistic schema default
+		})
+	}
+
+	// Case-only difference folds to the state spelling.
+	if got := run(nameObj("openssh.server~~~~0.0.1.0"), nameObj(capTestName)); got.Name.ValueString() != capTestName {
+		t.Errorf("case-only planned name must fold to state spelling, got %q", got.Name.ValueString())
+	}
+
+	// Full-fold regression (live CI): core blanks the pure-Computed attrs
+	// to unknown on the RequiresReplace trigger; the fold must restore them
+	// from state so the folded plan equals prior state (empty plan).
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	fullObj := func(name string, computedUnknown bool, extra map[string]tftypes.Value) tftypes.Value {
+		vals := map[string]tftypes.Value{
+			"id":              capStrVal(capTestName),
+			"name":            capStrVal(name),
+			"limit_access":    capBoolVal(false), // realistic schema default
+			"display_name":    capStrVal("OpenSSH Server"),
+			"installed":       capBoolVal(true),
+			"install_state":   capStrVal("Installed"),
+			"restart_pending": capBoolVal(false),
+		}
+		if computedUnknown {
+			vals["display_name"] = unkStr
+			vals["installed"] = unkBool
+			vals["install_state"] = unkStr
+			vals["restart_pending"] = unkBool
+		}
+		for k, v := range extra {
+			vals[k] = v
+		}
+		return capabilityObj(t, vals)
+	}
+	got := run(fullObj("openssh.server~~~~0.0.1.0", true, nil), fullObj(capTestName, false, nil))
+	if got.Name.ValueString() != capTestName {
+		t.Errorf("full fold: name = %q, want state spelling %s", got.Name.ValueString(), capTestName)
+	}
+	if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "OpenSSH Server" ||
+		got.Installed.IsUnknown() || !got.Installed.ValueBool() ||
+		got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Installed" ||
+		got.RestartPending.IsUnknown() || got.RestartPending.ValueBool() {
+		t.Errorf("full fold must restore pure-Computed attrs from state, got %+v", got)
+	}
+
+	// Case-only name + another configured attr changed: NOT folded (the
+	// pending change must persist the config spelling via Update).
+	got = run(
+		fullObj("openssh.server~~~~0.0.1.0", true, map[string]tftypes.Value{"source": capStrVal(`C:\FoD`)}),
+		fullObj(capTestName, false, nil),
+	)
+	if got.Name.ValueString() != "openssh.server~~~~0.0.1.0" {
+		t.Errorf("case+change must not fold: name = %q, want config spelling openssh.server~~~~0.0.1.0", got.Name.ValueString())
+	}
+	if !got.DisplayName.IsUnknown() {
+		t.Errorf("case+change must leave computed attrs untouched (still unknown), got display_name=%q", got.DisplayName.ValueString())
+	}
+	if got.Source.ValueString() != `C:\FoD` {
+		t.Errorf("case+change: planned source must be preserved, got %q", got.Source.ValueString())
+	}
+
+	// Case-only name + another configured attr unknown: NOT folded.
+	got = run(
+		fullObj("openssh.server~~~~0.0.1.0", true, map[string]tftypes.Value{"limit_access": unkBool}),
+		fullObj(capTestName, false, nil),
+	)
+	if got.Name.ValueString() != "openssh.server~~~~0.0.1.0" || !got.DisplayName.IsUnknown() {
+		t.Errorf("case+unknown must not fold: name=%q display_name_unknown=%v", got.Name.ValueString(), got.DisplayName.IsUnknown())
+	}
+	// A genuinely different name must NOT fold (real rename still replaces).
+	if got := run(nameObj("Rsat.Dns.Tools~~~~0.0.1.0"), nameObj(capTestName)); got.Name.ValueString() != "Rsat.Dns.Tools~~~~0.0.1.0" {
+		t.Errorf("different planned name must be left untouched, got %q", got.Name.ValueString())
+	}
+	// Null plan (destroy) and null state (create) are no-ops.
+	nullRaw := tftypes.NewValue(capabilityObjType(t), nil)
+	if got := run(nullRaw, nameObj(capTestName)); !got.Name.IsNull() && got.Name.ValueString() != "" {
+		t.Errorf("null plan must be a no-op, got name %q", got.Name.ValueString())
+	}
+	if got := run(nameObj("openssh.server~~~~0.0.1.0"), nullRaw); got.Name.ValueString() != "openssh.server~~~~0.0.1.0" {
+		t.Errorf("null state must leave the plan untouched, got %q", got.Name.ValueString())
+	}
+}
+
+// Second-plan lowercase test (#549): a Create with a lowercase name against
+// a host reporting canonical casing must persist the config spelling in
+// name (canonical in id), so the next plan with the same lowercase config
+// sees planned == state and RequiresReplace does not fire.
+func TestCapabilitySecondPlan_LowercaseNameNoReplace(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeCapabilityClient{createOut: okCapabilityState()}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{
+		"name": capStrVal("openssh.server~~~~0.0.1.0"),
+	})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	created := capabilityModelFromState(t, resp.State)
+	if created.Name.ValueString() != "openssh.server~~~~0.0.1.0" || created.ID.ValueString() != capTestName {
+		t.Fatalf("created state must preserve config spelling in name, canonical in id: name=%q id=%q", created.Name.ValueString(), created.ID.ValueString())
+	}
+
+	schemaDef := capabilityTestSchema(t)
+	secondPlanRaw := capabilityObj(t, map[string]tftypes.Value{
+		"name": capStrVal("openssh.server~~~~0.0.1.0"),
+	})
+	mpResp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: secondPlanRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: secondPlanRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: resp.State.Raw.Copy()},
+	}, mpResp)
+	if mpResp.Diagnostics.HasError() {
+		t.Fatalf("second-plan ModifyPlan diags: %v", capDiagStrings(mpResp.Diagnostics))
+	}
+	var planned windowsCapabilityModel
+	if d := mpResp.Plan.Get(ctx, &planned); d.HasError() {
+		t.Fatalf("second-plan Get: %v", d)
+	}
+	if planned.Name.ValueString() != created.Name.ValueString() {
+		t.Errorf("second plan name %q must equal state name %q exactly (otherwise RequiresReplace fires on every apply)", planned.Name.ValueString(), created.Name.ValueString())
+	}
+}
+
+// Import with a lowercase ID (#549): ImportState seeds name=id with the
+// lowercase spelling and the first Read must preserve it in name
+// (canonical casing only in id), so the imported resource converges with
+// a lowercase config.
+func TestCapabilityImport_LowercaseIDReadPreservesSpelling(t *testing.T) {
+	schemaDef := capabilityTestSchema(t)
+	ctx := context.Background()
+	r := &windowsCapabilityResource{client: &fakeCapabilityClient{readOut: okCapabilityState()}}
+
+	importResp := &resource.ImportStateResponse{State: capabilityState(t, nil)}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "openssh.server~~~~0.0.1.0"}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState diags: %v", capDiagStrings(importResp.Diagnostics))
+	}
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef, Raw: importResp.State.Raw.Copy()}}
+	r.Read(ctx, resource.ReadRequest{State: importResp.State}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", capDiagStrings(readResp.Diagnostics))
+	}
+	m := capabilityModelFromState(t, readResp.State)
+	if m.Name.ValueString() != "openssh.server~~~~0.0.1.0" || m.ID.ValueString() != capTestName {
+		t.Errorf("after import+Read: name=%q id=%q, want name=openssh.server~~~~0.0.1.0 (import spelling) id=%s (canonical)", m.Name.ValueString(), m.ID.ValueString(), capTestName)
 	}
 }
 

@@ -173,7 +173,7 @@ Required with an `http://` `source_url`, strongly recommended otherwise (see `so
 - `log_path` (String) Path to MSI `/l*v` log or EXE stdout/stderr capture. Auto-generated under `$env:TEMP\windows_legacy_package\` when omitted. **Updatable in place**.
 
 **Warning:** a verbose MSI log records public property values in clear text. The log file is deleted after a successful run unless `keep_log` is `true`, and kept after failure for troubleshooting.
-- `product_id` (String) MSI **ProductCode** GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`). Auto-extracted from the MSI at Create when omitted. Immutable (ForceNew).
+- `product_id` (String) MSI **ProductCode** GUID (`{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`). Auto-extracted from the MSI at Create when omitted. Immutable (ForceNew). Case-insensitive matching host-side; `product_id` preserves the configured spelling when it matches the host GUID case-insensitively, so a case-only spelling never forces replacement.
 - `source_path` (String) Local path on the target Windows host to the `.msi`/`.exe` file. Mutually exclusive with `source_url`. Immutable (ForceNew).
 - `source_url` (String) HTTP/HTTPS URL fetched on the target host into `$env:TEMP` before exec. Mutually exclusive with `source_path`. Immutable (ForceNew).
 

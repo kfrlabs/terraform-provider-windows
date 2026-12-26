@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
@@ -40,6 +41,7 @@ var (
 	_ resource.Resource                = (*windowsFeatureResource)(nil)
 	_ resource.ResourceWithConfigure   = (*windowsFeatureResource)(nil)
 	_ resource.ResourceWithImportState = (*windowsFeatureResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*windowsFeatureResource)(nil)
 )
 
 // NewWindowsFeatureResource is the constructor registered in provider.go.
@@ -95,8 +97,11 @@ func windowsFeatureSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 			},
 			"name": schema.StringAttribute{
-				Required:    true,
-				Description: "Technical name of the Windows feature (e.g. Web-Server, DNS, RSAT-AD-PowerShell). ForceNew.",
+				Required: true,
+				Description: "Technical name of the Windows feature (e.g. Web-Server, DNS, RSAT-AD-PowerShell). " +
+					"Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the " +
+					"canonical host casing, while `name` preserves the configured/state spelling when it matches " +
+					"the host name case-insensitively, so a case-only spelling never forces replacement.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
@@ -179,6 +184,62 @@ func (r *windowsFeatureResource) Configure(_ context.Context, req resource.Confi
 		return
 	}
 	r.feat = winclient.NewFeatureClient(c)
+}
+
+// ModifyPlan folds a planned name that differs from the state name only by
+// case back to the state spelling: name is RequiresReplace, so a case-only
+// config spelling ("web-server" vs state "Web-Server") would otherwise force
+// a perpetual replacement even though host matching is case-insensitive
+// (mirrors windows_powershell_module). The fold is a *full* fold
+// (windows_hostname attempt-2 residual): core blanks the pure-Computed
+// attributes to (known after apply) when the RequiresReplace name "change"
+// triggers, so restoring the state name alone still leaves a non-empty
+// update plan. Restoring the computed values from state as well makes the
+// folded plan equal the prior state and the plan empty — but ONLY when no
+// other configured attribute changes; otherwise the plan flows through
+// untouched so Update persists the config spelling.
+func (r *windowsFeatureResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsFeatureModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if plan.Name.IsNull() || plan.Name.IsUnknown() ||
+		state.Name.IsNull() || state.Name.IsUnknown() {
+		return
+	}
+	if plan.Name.ValueString() == state.Name.ValueString() ||
+		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
+		return // identical or genuine rename: flows through untouched
+	}
+	// Case-only difference. Fold ONLY when no other configured attribute
+	// changes (unknown counts as changing): a pending real change must keep
+	// the config-spelled name in the plan so Update persists it into state.
+	if plan.IncludeSubFeatures.IsUnknown() || state.IncludeSubFeatures.IsUnknown() ||
+		!plan.IncludeSubFeatures.Equal(state.IncludeSubFeatures) ||
+		plan.IncludeManagementTools.IsUnknown() || state.IncludeManagementTools.IsUnknown() ||
+		!plan.IncludeManagementTools.Equal(state.IncludeManagementTools) ||
+		plan.Source.IsUnknown() || state.Source.IsUnknown() ||
+		!plan.Source.Equal(state.Source) ||
+		plan.Restart.IsUnknown() || state.Restart.IsUnknown() ||
+		!plan.Restart.Equal(state.Restart) {
+		return
+	}
+	// Full fold: restore the name AND the pure-Computed values from state
+	// (core blanked them on the RequiresReplace trigger); the folded plan
+	// then equals the prior state and is empty.
+	plan.Name = state.Name
+	plan.DisplayName = state.DisplayName
+	plan.Description = state.Description
+	plan.Installed = state.Installed
+	plan.InstallState = state.InstallState
+	plan.RestartPending = state.RestartPending
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 // ImportState lets `terraform import windows_feature.foo Web-Server` work.
@@ -380,6 +441,14 @@ func (r *windowsFeatureResource) Delete(ctx context.Context, req resource.Delete
 
 // modelFromFeature projects a winclient.FeatureInfo onto a windowsFeatureModel,
 // preserving desired-input fields (include_*, source, restart) from prior plan.
+// The canonical host Name wins for id only: when the prior (config/state)
+// spelling matches the host name case-insensitively (strings.EqualFold), name
+// preserves that prior spelling — name is RequiresReplace, so overwriting it
+// with canonical host casing would force a perpetual replacement on the next
+// plan for any config whose casing differs from the host's (hostname
+// pattern, mirrors windows_powershell_module). A prior name that is
+// null/unknown/empty (or denotes a different feature) falls back to the
+// canonical host spelling.
 // The host-reported InstallState is validated here, not by a schema
 // validator: install_state is pure-Computed, so an unexpected host spelling
 // must surface as a Read-time error diagnostic, never as schema rejection.
@@ -393,9 +462,14 @@ func modelFromFeature(info *winclient.FeatureInfo, prior windowsFeatureModel) (w
 			fmt.Sprintf("The host reported install state %q for feature %q; expected one of Installed, Available, Removed. Transitional states (e.g. InstallPending) appear while a previous install or uninstall is still settling — typically a pending reboot. Wait for the host to settle (reboot if one is pending) and retry.", info.InstallState, info.Name),
 		)
 	}
+	name := info.Name
+	if priorName := prior.Name.ValueString(); !prior.Name.IsNull() && !prior.Name.IsUnknown() &&
+		priorName != "" && strings.EqualFold(priorName, info.Name) {
+		name = priorName
+	}
 	out := windowsFeatureModel{
 		ID:                     types.StringValue(info.Name),
-		Name:                   types.StringValue(info.Name),
+		Name:                   types.StringValue(name),
 		DisplayName:            types.StringValue(info.DisplayName),
 		Description:            types.StringValue(info.Description),
 		Installed:              types.BoolValue(info.Installed),

@@ -927,6 +927,89 @@ func TestApplyState_KeepsUserLogPathWhenRemoteEmpty(t *testing.T) {
 	}
 }
 
+// ProductID casing (#549): an explicitly configured product_id whose GUID
+// hex casing differs from the host-reported value must keep the config
+// spelling in state (product_id is ForceNew, so overwriting it with the
+// host casing would force a perpetual replacement). An omitted product_id
+// (null/unknown) or a genuinely different GUID falls back to the host value.
+func TestApplyState_ProductIDCasingPreserved(t *testing.T) {
+	const (
+		hostGUID   = "{01234567-89AB-CDEF-0123-456789ABCDEF}"
+		configGUID = "{01234567-89ab-cdef-0123-456789abcdef}"
+		otherGUID  = "{11234567-89AB-CDEF-0123-456789ABCDEF}"
+	)
+	for _, tc := range []struct {
+		name     string
+		prior    types.String
+		wantProd string
+	}{
+		{"config spelling preserved modulo case", types.StringValue(configGUID), configGUID},
+		{"canonical prior preserved", types.StringValue(hostGUID), hostGUID},
+		{"null prior falls back to host", types.StringNull(), hostGUID},
+		{"unknown prior falls back to host", types.StringUnknown(), hostGUID},
+		{"empty prior falls back to host", types.StringValue(""), hostGUID},
+		{"different GUID falls back to host", types.StringValue(otherGUID), hostGUID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &windowsLegacyPackageResource{}
+			m := windowsLegacyPackageModel{ProductID: tc.prior}
+			r.applyState(&m, &winclient.LegacyPackageState{
+				ID:        hostGUID,
+				ProductID: hostGUID,
+				Installed: true,
+			})
+			if m.ProductID.ValueString() != tc.wantProd {
+				t.Errorf("ProductID = %q, want %q", m.ProductID.ValueString(), tc.wantProd)
+			}
+			if m.ID.ValueString() != hostGUID {
+				t.Errorf("ID must carry the host value, got %q", m.ID.ValueString())
+			}
+		})
+	}
+}
+
+// ProductID replace modifier (#549): the EqualFold-aware variant used for
+// product_id must not force replacement for a case-only GUID change, but a
+// genuinely different GUID still replaces. The generic string modifier
+// stays case-sensitive (it also guards name/source_url/etc.).
+func TestLegacyPackageProductIDModifier_CaseInsensitive(t *testing.T) {
+	ctx := context.Background()
+	const (
+		hostGUID   = "{01234567-89AB-CDEF-0123-456789ABCDEF}"
+		configGUID = "{01234567-89ab-cdef-0123-456789abcdef}"
+		otherGUID  = "{11234567-89AB-CDEF-0123-456789ABCDEF}"
+	)
+
+	run := func(mod planmodifier.String, plan, state types.String) bool {
+		resp := &planmodifier.StringResponse{}
+		mod.PlanModifyString(ctx, planmodifier.StringRequest{PlanValue: plan, StateValue: state}, resp)
+		return resp.RequiresReplace
+	}
+
+	ci := legacyPackageStringRequiresReplaceOnKnownPriorStateCaseInsensitive()
+	if run(ci, types.StringValue(configGUID), types.StringValue(hostGUID)) {
+		t.Error("case-only GUID change must not force replacement")
+	}
+	if run(ci, types.StringValue(hostGUID), types.StringValue(hostGUID)) {
+		t.Error("identical GUID must not force replacement")
+	}
+	if !run(ci, types.StringValue(otherGUID), types.StringValue(hostGUID)) {
+		t.Error("a different GUID must still force replacement")
+	}
+	if run(ci, types.StringValue(configGUID), types.StringNull()) {
+		t.Error("null state (import/adopt) must not force replacement")
+	}
+	if run(ci, types.StringUnknown(), types.StringValue(hostGUID)) {
+		t.Error("unknown plan (omitted product_id) must not force replacement")
+	}
+
+	// The generic modifier remains case-sensitive.
+	generic := legacyPackageStringRequiresReplaceOnKnownPriorState()
+	if !run(generic, types.StringValue(configGUID), types.StringValue(hostGUID)) {
+		t.Error("generic string modifier must stay case-sensitive")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Partial state on failure (ADR-0012): a (state, error) return persists the
 // observed state before the error diagnostic (tainted); a nil state stays

@@ -59,7 +59,7 @@ resource "windows_feature" "netfx3" {
 
 ### Required
 
-- `name` (String) Technical name of the Windows feature (e.g. Web-Server, DNS, RSAT-AD-PowerShell). ForceNew.
+- `name` (String) Technical name of the Windows feature (e.g. Web-Server, DNS, RSAT-AD-PowerShell). Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling never forces replacement.
 
 ### Optional
 

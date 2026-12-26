@@ -20,6 +20,7 @@ package provider
 import (
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -42,12 +43,24 @@ func featureName() string {
 }
 
 // TestAccWindowsFeature_Basic — install a feature, read back Installed state,
-// and confirm idempotency.
+// and confirm idempotency. Step 1 deliberately uses a lowercase config
+// spelling (#549): `id` must carry the canonical host casing while `name`
+// preserves the configured spelling, so the lowercase follow-up plan is
+// empty; the final canonical-spelling PlanOnly step proves ModifyPlan folds
+// a case-only config/state difference back to the state spelling (no
+// perpetual RequiresReplace), mirroring TestAccWindowsPowershellModule_Basic.
 func TestAccWindowsFeature_Basic(t *testing.T) {
 	testAccFeaturePreCheck(t)
 
 	name := featureName()
+	lowerName := strings.ToLower(name)
 	cfg := fmt.Sprintf(`
+resource "windows_feature" "acc" {
+  name    = %q
+  restart = false
+}
+`, lowerName)
+	canonicalCfg := fmt.Sprintf(`
 resource "windows_feature" "acc" {
   name    = %q
   restart = false
@@ -60,13 +73,20 @@ resource "windows_feature" "acc" {
 				Config: cfg,
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_feature.acc", "id", name),
-					resource.TestCheckResourceAttr("windows_feature.acc", "name", name),
+					resource.TestCheckResourceAttr("windows_feature.acc", "name", lowerName),
 					resource.TestCheckResourceAttr("windows_feature.acc", "installed", "true"),
 					resource.TestCheckResourceAttr("windows_feature.acc", "install_state", "Installed"),
 				),
 			},
 			{
 				Config:   cfg,
+				PlanOnly: true,
+			},
+			{
+				// Canonical config spelling vs lowercase state spelling:
+				// ModifyPlan folds the case-only difference to the state
+				// spelling, so this plan must also be empty (#549).
+				Config:   canonicalCfg,
 				PlanOnly: true,
 			},
 		},
