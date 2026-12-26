@@ -385,10 +385,13 @@ func sessionSourcePort(a net.Addr) int {
 
 // substituteSessionPort renders the management-path local-port placeholder
 // (mgmtPathLocalPortPlaceholder, emitted by buildMgmtPathScript) with the
-// source port of the session executing this call. Scripts without the
-// placeholder are returned unchanged.
+// source port of the session executing this call. The replacement is
+// scoped to the probe's exact assignment line
+// (mgmtPathLocalPortAssignment, #564): a bare @@LOCALPORT@@ token in
+// user data embedded in an unrelated script is never rewritten.
+// Scripts without the probe assignment pass through unchanged.
 func substituteSessionPort(script string, port int) string {
-	return strings.ReplaceAll(script, mgmtPathLocalPortPlaceholder, strconv.Itoa(port))
+	return strings.ReplaceAll(script, mgmtPathLocalPortAssignment, "\n  $localPort = "+strconv.Itoa(port)+"\n")
 }
 
 // borrow pops an idle session, or reports none. The caller owns the

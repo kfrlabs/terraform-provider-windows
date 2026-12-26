@@ -27,6 +27,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `winclient` (#564): the management-path `@@LOCALPORT@@` placeholder
+  is now substituted only on the probe script's exact assignment
+  line, instead of a global replace over every script. A user value
+  containing the literal token (registry value, environment
+  variable, description, file content) previously had it silently
+  rewritten to the session's ephemeral port; such values now
+  round-trip byte-for-byte. The probe still receives the executing
+  session's source port at execution time.
 - `windows_firewall_rule` (#559): the `local_address` /
   `remote_address` and `local_port` / `remote_port` validators now
   accept the full grammar Windows Firewall supports and Read/import
