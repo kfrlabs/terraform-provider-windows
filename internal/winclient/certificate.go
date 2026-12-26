@@ -759,14 +759,23 @@ $friendlyName = %s
 // password is validated plan-side to contain no line breaks, so the split
 // is unambiguous.
 //
-// Only the certificate(s) carrying a private key are added to the store
-// (the leaf). Chain intermediates from the bundle are intentionally not
-// added, so Delete (which removes the tracked leaf thumbprint) removes
-// exactly what Create added. A bundle with no keyed certificate at all
-// is rejected (certificate_no_private_key, #562): importing it would
-// leave a keyless PFX-sourced resource that the provider's key-loss
-// plan check then replaces on every plan; public-only material belongs
-// in certificate_pem.
+// Only the leaf — the first certificate carrying a private key — is
+// added to the store and tracked (#554). Additional keyed certificates
+// in the bundle are NOT added: previously every keyed certificate was
+// stored but only the first was tracked in state, leaving the rest as
+// untracked orphans (invisible to plan, never removed at destroy,
+// exportable). Their thumbprints are reported back in
+// additional_keyed_thumbprints so the provider layer can warn, and
+// their persisted private keys (Import runs with PersistKeySet) are
+// removed best-effort after the leaf Add, guarded by public key so a
+// key shared with a stored certificate is never deleted. Because
+// exactly one certificate is added, a failed Add leaves no partial
+// bundle behind. Chain
+// intermediates without keys are likewise not added. A bundle with no
+// keyed certificate at all is rejected (certificate_no_private_key,
+// #562): importing it would leave a keyless PFX-sourced resource that
+// the provider's key-loss plan check then replaces on every plan;
+// public-only material belongs in certificate_pem.
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
 	return psCertificateHeader + fmt.Sprintf(`
 $storeLocation = %s
@@ -803,21 +812,46 @@ $friendlyName = %s
       Emit-Err 'certificate_no_private_key' 'The PFX bundle contains no certificate with a private key: a PFX-backed certificate must carry its private key. Use certificate_pem for keyless (public-only) material.' @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
       return
     }
-    $thumbs = @(foreach ($kc in $keyed) { [string]$kc.Thumbprint })
-    $dupes = @($store.Certificates | Where-Object { $thumbs -contains $_.Thumbprint } | ForEach-Object { [string]$_.Thumbprint })
-    if ($dupes.Count -gt 0) {
-      Emit-Err 'already_exists' ('Certificate ' + [string]$dupes[0] + ' is already present in ' + $storeLocation + '\' + $storeName + '. Import it with terraform import <name> "' + $storeLocation + '/' + $storeName + '/' + [string]$dupes[0] + '".') @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$dupes[0] }
+    # Only the leaf is tracked, so only the leaf is added (#554):
+    # additional keyed certificates are reported, never stored.
+    $leaf = $keyed[0]
+    $existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $leaf.Thumbprint })
+    if ($existing.Count -gt 0) {
+      Emit-Err 'already_exists' ('Certificate ' + [string]$leaf.Thumbprint + ' is already present in ' + $storeLocation + '\' + $storeName + '. Import it with terraform import <name> "' + $storeLocation + '/' + $storeName + '/' + [string]$leaf.Thumbprint + '".') @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }
       return
     }
-    if ($friendlyName -ne '') { foreach ($kc in $keyed) { $kc.FriendlyName = $friendlyName } }
+    if ($friendlyName -ne '') { $leaf.FriendlyName = $friendlyName }
     try {
-      foreach ($kc in $keyed) { $store.Add($kc) }
+      $store.Add($leaf)
     } catch {
       Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'add' }
       return
     }
-    $leaf = $keyed[0]
-    Emit-OK (ConvertTo-CertificateJson $leaf $storeLocation $storeName)
+    # Best-effort key cleanup (#554): the collection Import above
+    # persisted every keyed certificate's private key (PersistKeySet),
+    # including the extras that are deliberately not stored as
+    # certificates. Remove their key containers so no exportable key
+    # material is left behind — unless the same key backs a
+    # certificate already in the store (the leaf included, or an
+    # extra managed by another resource), identified by public key.
+    # Failures here never fail the create: the leaf is already added
+    # and tracked, and erroring now would strand it.
+    if ($keyed.Count -gt 1) {
+      try {
+        $storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })
+        foreach ($extra in @($keyed | Select-Object -Skip 1)) {
+          try {
+            if ($storedPubKeys -contains $extra.GetPublicKeyString()) { continue }
+            Remove-CertificatePrivateKey $extra
+          } catch { }
+        }
+      } catch { }
+    }
+    $out = ConvertTo-CertificateJson $leaf $storeLocation $storeName
+    if ($keyed.Count -gt 1) {
+      $out['additional_keyed_thumbprints'] = @($keyed | Select-Object -Skip 1 | ForEach-Object { [string]$_.Thumbprint })
+    }
+    Emit-OK $out
   } finally { $store.Close() }
 }
 `, psQuote(location), psQuote(store), psQuote(friendlyName), certificateKeyFlags(location, exportable))
@@ -990,6 +1024,40 @@ type certificateJSON struct {
 	Exportable    *bool    `json:"exportable"`
 	FriendlyName  string   `json:"friendly_name"`
 	RawBase64     string   `json:"raw_base64"`
+	// AdditionalKeyedThumbprints is present only on the PFX create
+	// payload (#554): thumbprints of keyed certificates beyond the
+	// imported leaf, which were deliberately not added to the store.
+	AdditionalKeyedThumbprints flexibleStringList `json:"additional_keyed_thumbprints"`
+}
+
+// flexibleStringList unmarshals a JSON string array, a bare JSON
+// string, or null. PowerShell's ConvertTo-Json can collapse a
+// one-element array to a bare string on some hosts; the PFX create
+// payload carries additional_keyed_thumbprints (#554) and must never
+// fail to parse after the leaf was already added host-side (that
+// would strand an untracked certificate blocking retries).
+type flexibleStringList []string
+
+func (f *flexibleStringList) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*f = nil
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*f = arr
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err != nil {
+		return err
+	}
+	if single == "" {
+		*f = nil
+		return nil
+	}
+	*f = []string{single}
+	return nil
 }
 
 // parseCertificateInfo projects a certificateJSON payload onto a
@@ -1019,6 +1087,10 @@ func parseCertificateInfo(raw json.RawMessage, host string) (*CertificateInfo, e
 	if info.DNSNames == nil {
 		info.DNSNames = []string{}
 	}
+	for i, thumb := range j.AdditionalKeyedThumbprints {
+		j.AdditionalKeyedThumbprints[i] = normalizeCertificateThumbprint(thumb)
+	}
+	info.AdditionalKeyedThumbprints = []string(j.AdditionalKeyedThumbprints)
 	if j.RawBase64 != "" {
 		if der, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(j.RawBase64)); derr == nil && len(der) > 0 {
 			info.NormalizedPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
@@ -1097,9 +1169,10 @@ func mapCertificateKind(k string) CertificateErrorKind {
 // Create imports the certificate into the store: validates the input,
 // streams the payload on stdin, refuses an already-present thumbprint with
 // already_exists, adds it via X509Store.Add and reads the result back.
-// For PFX bundles only the certificate(s) carrying a private key (the leaf)
-// are added; chain intermediates are not stored, so Delete removes exactly
-// what Create added.
+// For PFX bundles only the leaf (the first certificate carrying a
+// private key) is added and tracked; additional keyed certificates are
+// reported via CertificateInfo.AdditionalKeyedThumbprints and never
+// stored (#554), so Delete removes exactly what Create added.
 func (n *CertificateClientImpl) Create(ctx context.Context, input CertificateInput) (*CertificateInfo, error) {
 	location, store, err := validateCertificateInput(input)
 	if err != nil {

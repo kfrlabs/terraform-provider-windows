@@ -220,6 +220,14 @@ type CertificateInfo struct {
 	// certificate (first CERTIFICATE block, standard 64-column base64).
 	// Empty when the host did not return the raw bytes.
 	NormalizedPEM string
+
+	// AdditionalKeyedThumbprints lists the thumbprints of keyed
+	// certificates found in a PFX bundle beyond the imported leaf
+	// (#554). Create-only signal: they were deliberately NOT added to
+	// the store (only the tracked leaf is), so the provider layer can
+	// warn instead of silently orphaning them. Empty on PEM creates
+	// and on every Read.
+	AdditionalKeyedThumbprints []string
 }
 
 // ---------------------------------------------------------------------------

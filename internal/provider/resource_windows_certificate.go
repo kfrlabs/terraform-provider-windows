@@ -206,7 +206,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 					stringvalidator.AlsoRequires(path.MatchRoot("pfx_wo_version")),
 					certificateBase64Validator{},
 				},
-				Description: "Write-only base64-encoded PFX/PKCS#12 bundle (TPF v1.14+ WriteOnly). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. The plaintext is never persisted in state; rotation is driven exclusively by `pfx_wo_version`. Changing only the bundle without bumping the version is a no-op.",
+				Description: "Write-only base64-encoded PFX/PKCS#12 bundle (TPF v1.14+ WriteOnly). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. Only the leaf (the first certificate carrying a private key) is imported and tracked; additional keyed certificates in the bundle are not imported by this resource and produce a warning at apply (#554). The plaintext is never persisted in state; rotation is driven exclusively by `pfx_wo_version`. Changing only the bundle without bumping the version is a no-op.",
 			},
 
 			"pfx_password_wo": schema.StringAttribute{
@@ -974,6 +974,19 @@ func (r *windowsCertificateResource) Create(ctx context.Context, req resource.Cr
 	if err != nil {
 		addCertificateDiag(&resp.Diagnostics, "Error creating Windows certificate", err)
 		return
+	}
+
+	// #554: a PFX bundle may carry several keyed certificates, but only
+	// the leaf is imported and tracked. Warn about the rest instead of
+	// silently dropping them (they were never added to the store, so
+	// nothing is orphaned — but the operator should know).
+	if len(info.AdditionalKeyedThumbprints) > 0 {
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("pfx_base64_wo"),
+			"PFX bundle contained additional keyed certificates",
+			fmt.Sprintf("The PFX bundle contained %d additional certificate(s) with a private key beyond the imported leaf (%s). Only the leaf is imported and tracked by this resource; this resource did not add the additional certificates (%s) to the store. Split the bundle or manage them with separate resources if they are needed.",
+				len(info.AdditionalKeyedThumbprints), info.Thumbprint, strings.Join(info.AdditionalKeyedThumbprints, ", ")),
+		)
 	}
 
 	m, md := certificateStateToModel(ctx, plan, info)

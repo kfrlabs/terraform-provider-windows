@@ -518,7 +518,7 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 			"if ($keyed.Count -eq 0)",
 			"Emit-Err 'certificate_no_private_key'",
 			"Use certificate_pem for keyless (public-only) material",
-			"foreach ($kc in $keyed) { $store.Add($kc) }",
+			"$store.Add($leaf)",
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("exportable=%v: PFX create must contain %q", exportable, want)
@@ -529,7 +529,7 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 		}
 		// The guard must precede any store mutation.
 		guard := strings.Index(s, "Emit-Err 'certificate_no_private_key'")
-		add := strings.Index(s, "foreach ($kc in $keyed) { $store.Add($kc) }")
+		add := strings.Index(s, "$store.Add($leaf)")
 		if guard < 0 || add <= guard {
 			t.Errorf("exportable=%v: keyless guard must precede store.Add", exportable)
 		}
@@ -544,6 +544,100 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 	}
 	if !IsCertificateError(ErrCertificateNoPrivateKey, CertificateErrorNoPrivateKey) {
 		t.Error("ErrCertificateNoPrivateKey sentinel must match its kind")
+	}
+}
+
+// #554: a multi-keyed-certificate PFX bundle must import ONLY the
+// tracked leaf — additional keyed certificates are reported via
+// additional_keyed_thumbprints, never added to the store (they were
+// previously stored untracked: invisible to plan, never deleted, and
+// a partial-Add failure orphaned the ones already added).
+func TestCertificateCreatePFX_OnlyLeafAdded(t *testing.T) {
+	s := buildCertificateCreatePFX("LocalMachine", "My", "friendly", true)
+	for _, want := range []string{
+		"$leaf = $keyed[0]",
+		"$store.Add($leaf)",
+		"$leaf.FriendlyName = $friendlyName",
+		"additional_keyed_thumbprints",
+		"$_.Thumbprint -eq $leaf.Thumbprint",
+		// #554 review: key cleanup for the unstored extras, guarded by
+		// public key so a key shared with a stored certificate (leaf
+		// included) is never deleted.
+		"Remove-CertificatePrivateKey $extra",
+		"$storedPubKeys -contains $extra.GetPublicKeyString()",
+		"foreach ($extra in @($keyed | Select-Object -Skip 1))",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("PFX create must contain %q", want)
+		}
+	}
+	for _, banned := range []string{
+		"foreach ($kc in $keyed) { $store.Add($kc) }",
+		"$thumbs -contains",
+		"foreach ($kc in $keyed) { $kc.FriendlyName = $friendlyName }",
+	} {
+		if strings.Contains(s, banned) {
+			t.Errorf("PFX create must not contain %q (untracked bundle members are never stored)", banned)
+		}
+	}
+	// The single Add is atomic: exactly one store mutation site.
+	if n := strings.Count(s, "$store.Add("); n != 1 {
+		t.Errorf("PFX create must have exactly one $store.Add site, got %d", n)
+	}
+	// The extra thumbprints are reported only when the bundle has more
+	// than one keyed certificate, after the Add.
+	rep := strings.Index(s, "additional_keyed_thumbprints")
+	add := strings.Index(s, "$store.Add($leaf)")
+	if add < 0 || rep <= add {
+		t.Errorf("additional_keyed_thumbprints reporting must follow the leaf Add (add=%d, report=%d)", add, rep)
+	}
+	// Key cleanup also follows the Add (the leaf must be in the store
+	// before its public key can protect a shared key), and precedes
+	// the emit so a cleanup throw cannot strand a tracked leaf.
+	clean := strings.Index(s, "Remove-CertificatePrivateKey $extra")
+	emit := strings.Index(s, "Emit-OK $out")
+	if add < 0 || clean <= add || emit <= clean {
+		t.Errorf("extra-key cleanup must sit between the leaf Add (%d) and Emit-OK (%d), got cleanup at %d", add, emit, clean)
+	}
+}
+
+func TestParseCertificateInfo_AdditionalKeyedThumbprints(t *testing.T) {
+	_, der := certMintSelfSigned(t)
+	j := certTestJSON(der)
+	j["additional_keyed_thumbprints"] = []string{"aabbcc", "DDEEFF"}
+	raw, _ := json.Marshal(j)
+	info, err := parseCertificateInfo(raw, "h")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(info.AdditionalKeyedThumbprints) != 2 {
+		t.Fatalf("AdditionalKeyedThumbprints = %v, want 2 entries", info.AdditionalKeyedThumbprints)
+	}
+	if info.AdditionalKeyedThumbprints[0] != "AABBCC" || info.AdditionalKeyedThumbprints[1] != "DDEEFF" {
+		t.Errorf("thumbprints must be normalised upper-case, got %v", info.AdditionalKeyedThumbprints)
+	}
+	// Absent field (every non-PFX-create payload) parses to empty.
+	j2 := certTestJSON(der)
+	raw2, _ := json.Marshal(j2)
+	info2, err := parseCertificateInfo(raw2, "h")
+	if err != nil {
+		t.Fatalf("parse absent: %v", err)
+	}
+	if len(info2.AdditionalKeyedThumbprints) != 0 {
+		t.Errorf("absent additional_keyed_thumbprints must parse empty, got %v", info2.AdditionalKeyedThumbprints)
+	}
+	// Bare-string collapse (#554 review): a host whose ConvertTo-Json
+	// emits a one-element array as a scalar must still parse — failing
+	// here would strand the already-added leaf.
+	j3 := certTestJSON(der)
+	j3["additional_keyed_thumbprints"] = "aabbcc"
+	raw3, _ := json.Marshal(j3)
+	info3, err := parseCertificateInfo(raw3, "h")
+	if err != nil {
+		t.Fatalf("parse bare string: %v", err)
+	}
+	if len(info3.AdditionalKeyedThumbprints) != 1 || info3.AdditionalKeyedThumbprints[0] != "AABBCC" {
+		t.Errorf("bare-string additional_keyed_thumbprints must parse as one entry, got %v", info3.AdditionalKeyedThumbprints)
 	}
 }
 
@@ -718,13 +812,18 @@ func TestCertificateScripts_KeyFlagsAndStoreOps(t *testing.T) {
 	if !strings.Contains(pfxExp, "Exportable") {
 		t.Error("exportable PFX create must set Exportable")
 	}
-	// Only the leaf (keyed) certificate is added, so Delete removes exactly
-	// what Create added; chain intermediates from the bundle stay out.
+	// Only the leaf certificate is added (#554), so Delete removes exactly
+	// what Create added; additional keyed certificates and chain
+	// intermediates from the bundle stay out (and are reported, never
+	// orphaned in the store).
 	if strings.Contains(pfxExp, "foreach ($cc in $coll) { $store.Add($cc) }") {
 		t.Error("PFX create must not add the whole collection to the store")
 	}
-	if !strings.Contains(pfxExp, "foreach ($kc in $keyed) { $store.Add($kc) }") {
-		t.Error("PFX create must add only the keyed (leaf) certificate(s)")
+	if !strings.Contains(pfxExp, "$store.Add($leaf)") {
+		t.Error("PFX create must add only the tracked leaf certificate")
+	}
+	if strings.Contains(pfxExp, "foreach ($kc in $keyed) { $store.Add($kc) }") {
+		t.Error("PFX create must not add every keyed certificate (#554 orphans)")
 	}
 	// Unknown key types warn instead of aborting the delete (DSA limitation).
 	rm := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
