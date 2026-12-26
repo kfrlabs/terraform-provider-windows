@@ -80,26 +80,27 @@ const firewallRuleDefaultTimeout = 10 * time.Minute
 // windows_firewall_rule. Every tfsdk tag matches an attribute key in
 // windowsFirewallRuleSchemaDefinition.
 type windowsFirewallRuleModel struct {
-	ID                  types.String               `tfsdk:"id"`
-	Name                types.String               `tfsdk:"name"`
-	DisplayName         types.String               `tfsdk:"display_name"`
-	Description         types.String               `tfsdk:"description"`
-	Enabled             types.Bool                 `tfsdk:"enabled"`
-	Direction           types.String               `tfsdk:"direction"`
-	Action              types.String               `tfsdk:"action"`
-	Profile             types.List                 `tfsdk:"profile"`
-	EdgeTraversalPolicy types.String               `tfsdk:"edge_traversal_policy"`
-	Group               types.String               `tfsdk:"group"`
-	PolicyStore         types.String               `tfsdk:"policy_store"`
-	Protocol            firewallProtocolValue      `tfsdk:"protocol"`
-	LocalPort           firewallCanonicalListValue `tfsdk:"local_port"`
-	RemotePort          firewallCanonicalListValue `tfsdk:"remote_port"`
-	LocalAddress        firewallCanonicalListValue `tfsdk:"local_address"`
-	RemoteAddress       firewallCanonicalListValue `tfsdk:"remote_address"`
-	Program             types.String               `tfsdk:"program"`
-	Service             types.String               `tfsdk:"service"`
-	InterfaceType       types.String               `tfsdk:"interface_type"`
-	Timeouts            timeouts.Value             `tfsdk:"timeouts"`
+	ID                        types.String               `tfsdk:"id"`
+	Name                      types.String               `tfsdk:"name"`
+	DisplayName               types.String               `tfsdk:"display_name"`
+	Description               types.String               `tfsdk:"description"`
+	Enabled                   types.Bool                 `tfsdk:"enabled"`
+	Direction                 types.String               `tfsdk:"direction"`
+	Action                    types.String               `tfsdk:"action"`
+	Profile                   types.List                 `tfsdk:"profile"`
+	EdgeTraversalPolicy       types.String               `tfsdk:"edge_traversal_policy"`
+	Group                     types.String               `tfsdk:"group"`
+	PolicyStore               types.String               `tfsdk:"policy_store"`
+	Protocol                  firewallProtocolValue      `tfsdk:"protocol"`
+	LocalPort                 firewallCanonicalListValue `tfsdk:"local_port"`
+	RemotePort                firewallCanonicalListValue `tfsdk:"remote_port"`
+	LocalAddress              firewallCanonicalListValue `tfsdk:"local_address"`
+	RemoteAddress             firewallCanonicalListValue `tfsdk:"remote_address"`
+	Program                   types.String               `tfsdk:"program"`
+	Service                   types.String               `tfsdk:"service"`
+	InterfaceType             types.String               `tfsdk:"interface_type"`
+	UnsafeSkipManagementCheck types.Bool                 `tfsdk:"unsafe_skip_management_check"`
+	Timeouts                  timeouts.Value             `tfsdk:"timeouts"`
 }
 
 // ---------------------------------------------------------------------------
@@ -121,7 +122,7 @@ func (r *windowsFirewallRuleResource) Schema(ctx context.Context, _ resource.Sch
 }
 
 // windowsFirewallRuleSchemaDefinition returns the complete TPF schema for
-// windows_firewall_rule (19 user-facing attributes + id + the
+// windows_firewall_rule (20 user-facing attributes + id + the
 // per-operation `timeouts` block).
 func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 	return schema.Schema{
@@ -137,6 +138,20 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"A nil state on error does not guarantee nothing was created: a failure that returns no state " +
 			"leaves an orphaned rule that must be removed with `Remove-NetFirewallRule` or re-adopted " +
 			"with `terraform import`.\n\n" +
+			"Safety — a firewall rule can sever the provider's own SSH session: creating or " +
+			"updating an enabled inbound `Block` rule covering the SSH port, or disabling or " +
+			"deleting the inbound `Allow` rule covering it, is refused fail-closed, as is any " +
+			"such operation when the management path cannot be determined. The guard is " +
+			"profile-blind: it does not determine which firewall profile the SSH session uses, " +
+			"so it can refuse a rule that would not actually have blocked this session. It " +
+			"likewise ignores `profile`, local/remote address, program, service and " +
+			"interface-type scoping: a scoping-narrowing update to a covering `Allow` may " +
+			"pass unrefused, while a scoped `Block` rule may be refused despite not covering " +
+			"this session. Deleting or disabling a covering `Allow` is refused without " +
+			"enumerating other rules, even if another `Allow` also covers the SSH port. " +
+			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply " +
+			"and still end in an apply error (transport lost, timeout), and the host must " +
+			"stay reachable at the provider `host` address afterwards.\n\n" +
 			"Import format: `<name>` (PersistentStore assumed) or `<policy_store>/<name>`.",
 
 		Attributes: map[string]schema.Attribute{
@@ -416,6 +431,15 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 			},
 
+			"unsafe_skip_management_check": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Bypasses the management-path guard entirely. The change may apply and " +
+					"still end in an apply error (transport lost, timeout); the host must stay reachable " +
+					"at the provider `host` address afterwards. Defaults to `false`.",
+			},
+
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
 			// Create/Read/Update/Delete each default to
 			// firewallRuleDefaultTimeout so a stalled or severed remote
@@ -498,6 +522,7 @@ func (r *windowsFirewallRuleResource) Create(ctx context.Context, req resource.C
 		if state != nil {
 			m := firewallStateToModel(state)
 			m.Timeouts = plan.Timeouts
+			m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 			resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 		}
 		addFirewallDiag(&resp.Diagnostics, "Error creating Windows Firewall rule", err)
@@ -508,6 +533,7 @@ func (r *windowsFirewallRuleResource) Create(ctx context.Context, req resource.C
 	// Preserve the user-configured per-operation timeouts: the projection
 	// covers only Win32-observed fields, and Set overwrites the full state.
 	m.Timeouts = plan.Timeouts
+	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -557,6 +583,7 @@ func (r *windowsFirewallRuleResource) Read(ctx context.Context, req resource.Rea
 
 	m := firewallStateToModel(fwState)
 	m.Timeouts = state.Timeouts
+	m.UnsafeSkipManagementCheck = state.UnsafeSkipManagementCheck
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -603,6 +630,7 @@ func (r *windowsFirewallRuleResource) Update(ctx context.Context, req resource.U
 		if fwState != nil {
 			m := firewallStateToModel(fwState)
 			m.Timeouts = plan.Timeouts
+			m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 			resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 		}
 		addFirewallDiag(&resp.Diagnostics, "Error updating Windows Firewall rule", err)
@@ -611,6 +639,7 @@ func (r *windowsFirewallRuleResource) Update(ctx context.Context, req resource.U
 
 	m := firewallStateToModel(fwState)
 	m.Timeouts = plan.Timeouts
+	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -642,7 +671,7 @@ func (r *windowsFirewallRuleResource) Delete(ctx context.Context, req resource.D
 		"policy_store": policyStore,
 	})
 
-	if err := r.fw.Delete(ctx, name, policyStore); err != nil {
+	if err := r.fw.Delete(ctx, name, policyStore, state.UnsafeSkipManagementCheck.ValueBool()); err != nil {
 		if winclient.IsFirewallRuleError(err, winclient.FirewallRuleErrorNotFound) {
 			return // already gone
 		}
@@ -823,6 +852,7 @@ func (r *windowsFirewallRuleResource) ImportState(ctx context.Context, req resou
 	// types and is rejected by State.Set — use a typed null instead (the
 	// subsequent Read fills in the configured values).
 	m.Timeouts = fwNullTimeouts()
+	m.UnsafeSkipManagementCheck = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -864,24 +894,25 @@ func modelToFirewallInput(ctx context.Context, m windowsFirewallRuleModel) (winc
 	// SemanticEquals on the custom types, so neither "invalid plan" nor
 	// "inconsistent result after apply" can fire here.
 	return winclient.FirewallRuleInput{
-		Name:                m.Name.ValueString(),
-		DisplayName:         m.DisplayName.ValueString(),
-		Description:         m.Description.ValueString(),
-		Enabled:             &enabled,
-		Direction:           m.Direction.ValueString(),
-		Action:              m.Action.ValueString(),
-		Profile:             profile,
-		EdgeTraversalPolicy: m.EdgeTraversalPolicy.ValueString(),
-		Group:               m.Group.ValueString(),
-		PolicyStore:         m.PolicyStore.ValueString(),
-		Protocol:            winclient.CanonicalFirewallProtocol(m.Protocol.ValueString()),
-		LocalPort:           winclient.CanonicalFirewallPortList(localPort),
-		RemotePort:          winclient.CanonicalFirewallPortList(remotePort),
-		LocalAddress:        winclient.CanonicalFirewallAddressList(localAddress),
-		RemoteAddress:       winclient.CanonicalFirewallAddressList(remoteAddress),
-		Program:             m.Program.ValueString(),
-		Service:             m.Service.ValueString(),
-		InterfaceType:       m.InterfaceType.ValueString(),
+		Name:                      m.Name.ValueString(),
+		DisplayName:               m.DisplayName.ValueString(),
+		Description:               m.Description.ValueString(),
+		Enabled:                   &enabled,
+		Direction:                 m.Direction.ValueString(),
+		Action:                    m.Action.ValueString(),
+		Profile:                   profile,
+		EdgeTraversalPolicy:       m.EdgeTraversalPolicy.ValueString(),
+		Group:                     m.Group.ValueString(),
+		PolicyStore:               m.PolicyStore.ValueString(),
+		Protocol:                  winclient.CanonicalFirewallProtocol(m.Protocol.ValueString()),
+		LocalPort:                 winclient.CanonicalFirewallPortList(localPort),
+		RemotePort:                winclient.CanonicalFirewallPortList(remotePort),
+		LocalAddress:              winclient.CanonicalFirewallAddressList(localAddress),
+		RemoteAddress:             winclient.CanonicalFirewallAddressList(remoteAddress),
+		Program:                   m.Program.ValueString(),
+		Service:                   m.Service.ValueString(),
+		InterfaceType:             m.InterfaceType.ValueString(),
+		UnsafeSkipManagementCheck: m.UnsafeSkipManagementCheck.ValueBool(),
 	}, diags
 }
 
@@ -952,6 +983,10 @@ func firewallStateToModel(s *winclient.FirewallRuleState) windowsFirewallRuleMod
 		Program:             types.StringValue(s.Program),
 		Service:             types.StringValue(s.Service),
 		InterfaceType:       types.StringValue(s.InterfaceType),
+		// Not host-observed: CRUD handlers overwrite this with the
+		// plan/state value they preserve (see Create/Update/Read); false
+		// is the safe default for any path that does not.
+		UnsafeSkipManagementCheck: types.BoolValue(false),
 	}
 	return m
 }

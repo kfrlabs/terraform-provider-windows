@@ -41,6 +41,17 @@ const (
 	// FirewallRuleErrorUnknown is returned for unexpected PowerShell errors
 	// or SSH transport failures.
 	FirewallRuleErrorUnknown = "unknown"
+
+	// FirewallRuleErrorMgmtAtRisk is returned, fail-closed, when the
+	// operation would block the SSH port this session arrived on, or remove
+	// the inbound Allow coverage for it. Nothing is applied.
+	FirewallRuleErrorMgmtAtRisk = "management_path_at_risk"
+
+	// FirewallRuleErrorMgmtUnknown is returned, fail-closed, when the
+	// management path cannot be determined for a risky operation (or the
+	// prior rule needed to classify an Update/Delete cannot be read).
+	// Nothing is applied.
+	FirewallRuleErrorMgmtUnknown = "management_path_unknown"
 )
 
 // ---------------------------------------------------------------------------
@@ -73,6 +84,8 @@ var (
 	ErrFirewallRuleReadOnlyStore = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorReadOnlyStore}
 	ErrFirewallRuleInvalidInput  = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorInvalidInput}
 	ErrFirewallRuleUnknown       = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorUnknown}
+	ErrFirewallRuleMgmtAtRisk    = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorMgmtAtRisk}
+	ErrFirewallRuleMgmtUnknown   = &FirewallRuleError{Resource: "windows_firewall_rule", Kind: FirewallRuleErrorMgmtUnknown}
 )
 
 // ValidateFirewallRuleName rejects names containing PowerShell wildcard
@@ -125,6 +138,10 @@ type FirewallRuleInput struct {
 	Program             string
 	Service             string
 	InterfaceType       string
+
+	// UnsafeSkipManagementCheck bypasses the management-path guard. The
+	// host must stay reachable at the provider host address afterwards.
+	UnsafeSkipManagementCheck bool
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +189,8 @@ type WindowsFirewallRuleClient interface {
 	// Update applies in-place changes to an existing firewall rule.
 	Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error)
 
-	// Delete removes the firewall rule. ItemNotFoundException is treated as success.
-	Delete(ctx context.Context, name, policyStore string) error
+	// Delete removes the firewall rule via Remove-NetFirewallRule after the
+	// management-path guard passes (a covering inbound Allow is refused
+	// unless unsafeSkip is set). ItemNotFoundException is treated as success.
+	Delete(ctx context.Context, name, policyStore string, unsafeSkip bool) error
 }

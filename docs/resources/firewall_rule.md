@@ -6,6 +6,7 @@ description: |-
   Manages a Windows Defender Firewall with Advanced Security rule on a remote Windows host via SSH and PowerShell (NetSecurity module). One Terraform resource maps to exactly one NetFirewallRule, keyed on its stable technical Name (InstanceID), which is distinct from display_name.
   Partial failures: if creation fails after the rule was already registered in the firewall policy store, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after Windows applied part of the change, the provider saves the observed partial state before reporting the error. Fix the cause and run terraform apply again to reconcile.
   A nil state on error does not guarantee nothing was created: a failure that returns no state leaves an orphaned rule that must be removed with Remove-NetFirewallRule or re-adopted with terraform import.
+  Safety — a firewall rule can sever the provider's own SSH session: creating or updating an enabled inbound Block rule covering the SSH port, or disabling or deleting the inbound Allow rule covering it, is refused fail-closed, as is any such operation when the management path cannot be determined. The guard is profile-blind: it does not determine which firewall profile the SSH session uses, so it can refuse a rule that would not actually have blocked this session. It likewise ignores profile, local/remote address, program, service and interface-type scoping: a scoping-narrowing update to a covering Allow may pass unrefused, while a scoped Block rule may be refused despite not covering this session. Deleting or disabling a covering Allow is refused without enumerating other rules, even if another Allow also covers the SSH port. unsafe_skip_management_check bypasses the guard entirely: the change may apply and still end in an apply error (transport lost, timeout), and the host must stay reachable at the provider host address afterwards.
   Import format: <name> (PersistentStore assumed) or <policy_store>/<name>.
 ---
 
@@ -16,6 +17,8 @@ Manages a Windows Defender Firewall with Advanced Security rule on a remote Wind
 **Partial failures:** if creation fails after the rule was already registered in the firewall policy store, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after Windows applied part of the change, the provider saves the observed partial state before reporting the error. Fix the cause and run `terraform apply` again to reconcile.
 
 A nil state on error does not guarantee nothing was created: a failure that returns no state leaves an orphaned rule that must be removed with `Remove-NetFirewallRule` or re-adopted with `terraform import`.
+
+Safety — a firewall rule can sever the provider's own SSH session: creating or updating an enabled inbound `Block` rule covering the SSH port, or disabling or deleting the inbound `Allow` rule covering it, is refused fail-closed, as is any such operation when the management path cannot be determined. The guard is profile-blind: it does not determine which firewall profile the SSH session uses, so it can refuse a rule that would not actually have blocked this session. It likewise ignores `profile`, local/remote address, program, service and interface-type scoping: a scoping-narrowing update to a covering `Allow` may pass unrefused, while a scoped `Block` rule may be refused despite not covering this session. Deleting or disabling a covering `Allow` is refused without enumerating other rules, even if another `Allow` also covers the SSH port. `unsafe_skip_management_check` bypasses the guard entirely: the change may apply and still end in an apply error (transport lost, timeout), and the host must stay reachable at the provider `host` address afterwards.
 
 Import format: `<name>` (PersistentStore assumed) or `<policy_store>/<name>`.
 
@@ -148,6 +151,7 @@ resource "windows_firewall_rule" "web_https" {
 - `remote_port` (List of String) Remote TCP/UDP port(s). Same constraints as local_port. Populated from Get-NetFirewallPortFilter.
 - `service` (String) Short name of the matched Windows service, or `"Any"`. Populated from Get-NetFirewallServiceFilter.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
+- `unsafe_skip_management_check` (Boolean) Bypasses the management-path guard entirely. The change may apply and still end in an apply error (transport lost, timeout); the host must stay reachable at the provider `host` address afterwards. Defaults to `false`.
 
 ### Read-Only
 

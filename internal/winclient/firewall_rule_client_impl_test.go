@@ -213,6 +213,8 @@ func TestSentinels_AllKinds(t *testing.T) {
 		{ErrFirewallRuleReadOnlyStore, FirewallRuleErrorReadOnlyStore},
 		{ErrFirewallRuleInvalidInput, FirewallRuleErrorInvalidInput},
 		{ErrFirewallRuleUnknown, FirewallRuleErrorUnknown},
+		{ErrFirewallRuleMgmtAtRisk, FirewallRuleErrorMgmtAtRisk},
+		{ErrFirewallRuleMgmtUnknown, FirewallRuleErrorMgmtUnknown},
 	}
 	for _, tc := range cases {
 		e := NewFirewallRuleError(tc.kind, "msg", nil, nil)
@@ -989,7 +991,15 @@ func TestFirewallUpdate_HappyPath(t *testing.T) {
 		"interface_type":        "Any",
 	}
 
+	// #544: the input must not be a lockout shape (the previous
+	// Block/Any-protocol/all-ports input is exactly what the guard now
+	// refuses), so this exercises a Block rule on UDP/53 — non-risky, but
+	// still not a covering Allow, so the guard reads the prior rule first
+	// (absent here) and never probes.
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
 	defer frStubSequence([]frResponse{
+		{stdout: frOKNull()},            // guard prior read: absent
 		{stdout: frOK(t, nil)},          // update script: Emit-OK $null
 		{stdout: frOK(t, updatedState)}, // read script: Emit-OK $state
 	})()
@@ -999,6 +1009,8 @@ func TestFirewallUpdate_HappyPath(t *testing.T) {
 		DisplayName: "Updated Display Name",
 		Direction:   "Inbound",
 		Action:      "Block",
+		Protocol:    "UDP",
+		LocalPort:   []string{"53"},
 		PolicyStore: "PersistentStore",
 	}
 	state, err := fw.Update(context.Background(), "TEST-RULE-01", "PersistentStore", input)
@@ -1010,6 +1022,9 @@ func TestFirewallUpdate_HappyPath(t *testing.T) {
 	}
 	if state.DisplayName != "Updated Display Name" {
 		t.Errorf("DisplayName = %q", state.DisplayName)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("non-risky update must not probe the management path, got %d probes", mgmtCalls)
 	}
 }
 
@@ -1112,7 +1127,7 @@ func TestFirewallDelete_HappyPath(t *testing.T) {
 		return frOK(t, nil), "", nil
 	})()
 
-	err := fw.Delete(context.Background(), "TEST-RULE-01", "PersistentStore")
+	err := fw.Delete(context.Background(), "TEST-RULE-01", "PersistentStore", false)
 	if err != nil {
 		t.Fatalf("Delete error: %v", err)
 	}
@@ -1125,7 +1140,7 @@ func TestFirewallDelete_Idempotent_NotFound(t *testing.T) {
 		return frOK(t, nil), "", nil
 	})()
 
-	err := fw.Delete(context.Background(), "ALREADY-GONE", "PersistentStore")
+	err := fw.Delete(context.Background(), "ALREADY-GONE", "PersistentStore", false)
 	if err != nil {
 		t.Fatalf("Delete idempotent error: %v", err)
 	}
@@ -1139,7 +1154,7 @@ func TestFirewallDelete_ReadOnlyStore(t *testing.T) {
 		return "", "", nil
 	})()
 
-	err := fw.Delete(context.Background(), "R", "GroupPolicy")
+	err := fw.Delete(context.Background(), "R", "GroupPolicy", false)
 	if err == nil {
 		t.Fatal("expected error for read-only store")
 	}
@@ -1159,7 +1174,7 @@ func TestFirewallDelete_WildcardName_RejectedBeforeDispatch(t *testing.T) {
 		return "", "", nil
 	})()
 
-	err := fw.Delete(context.Background(), "ZZZ*", "PersistentStore")
+	err := fw.Delete(context.Background(), "ZZZ*", "PersistentStore", false)
 	if err == nil {
 		t.Fatal("expected error for wildcard name")
 	}
@@ -1173,11 +1188,15 @@ func TestFirewallDelete_WildcardName_RejectedBeforeDispatch(t *testing.T) {
 
 func TestFirewallDelete_TransportError(t *testing.T) {
 	fw := frNewClient(t)
-	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return "", "", errors.New("connection reset")
+	// #544: Delete first reads the prior rule for the management-path
+	// guard (absent here, so it proceeds unprobed); the transport error
+	// then surfaces from the delete script itself.
+	defer frStubSequence([]frResponse{
+		{stdout: frOKNull()},
+		{err: errors.New("connection reset")},
 	})()
 
-	err := fw.Delete(context.Background(), "R", "PersistentStore")
+	err := fw.Delete(context.Background(), "R", "PersistentStore", false)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -1188,11 +1207,14 @@ func TestFirewallDelete_TransportError(t *testing.T) {
 
 func TestFirewallDelete_PermissionDenied(t *testing.T) {
 	fw := frNewClient(t)
-	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
-		return frErr(t, "permission_denied", "access denied"), "", nil
+	// #544: the guard's prior read sees an absent rule and proceeds; the
+	// permission error then surfaces from the delete script itself.
+	defer frStubSequence([]frResponse{
+		{stdout: frOKNull()},
+		{stdout: frErr(t, "permission_denied", "access denied")},
 	})()
 
-	err := fw.Delete(context.Background(), "R", "PersistentStore")
+	err := fw.Delete(context.Background(), "R", "PersistentStore", false)
 	if !IsFirewallRuleError(err, FirewallRuleErrorPermission) {
 		t.Errorf("expected permission_denied, got %v", err)
 	}
@@ -1427,5 +1449,781 @@ func TestBuildFirewallParams_CanonicalisesAddresses(t *testing.T) {
 	}
 	if !strings.Contains(got, "RemoteAddress = @('192.168.1.1','Any')") {
 		t.Errorf("remote addresses must be trimmed, folded and sorted:\n%s", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Management-path guard (#544)
+// ---------------------------------------------------------------------------
+
+// frStubManagementPath replaces the guard probe for one test and counts
+// calls so tests can assert the probe never runs for non-risky shapes.
+func frStubManagementPath(mp *ManagementPath, err error, calls *int) func() {
+	prev := firewallRuleManagementPath
+	firewallRuleManagementPath = func(_ context.Context, _ *Client) (*ManagementPath, error) {
+		if calls != nil {
+			*calls++
+		}
+		return mp, err
+	}
+	return func() { firewallRuleManagementPath = prev }
+}
+
+// frStubCountingRun stubs runPowerShell with a fixed ordered response list
+// (the last entry replays) and counts dispatches, so tests can prove a
+// refusal happens before the mutating script is dispatched.
+func frStubCountingRun(responses []frResponse, runs *int) func() {
+	i := 0
+	return stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		*runs++
+		r := responses[i]
+		if i < len(responses)-1 {
+			i++
+		}
+		return r.stdout, r.stderr, r.err
+	})
+}
+
+// frPriorStateJSON returns a prior-rule payload (enabled inbound Allow on
+// TCP/localPort) for guard classification tests.
+func frPriorAllowJSON(localPort string) map[string]any {
+	m := make(map[string]any, len(testFRStateData))
+	for k, v := range testFRStateData {
+		m[k] = v
+	}
+	m["local_port"] = []string{localPort}
+	return m
+}
+
+// frNewClientCfg2222 returns a FirewallRuleClient whose configured SSH
+// port is 2222, for configured-vs-actual port mismatch scenarios. The
+// guard classifies shape-first and never reads the configured port, so
+// these tests prove outcomes depend only on the probed server port.
+func frNewClientCfg2222(t *testing.T) *FirewallRuleClient {
+	t.Helper()
+	c, err := New(Config{Host: "winfw01", Port: 2222, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return NewFirewallRuleClient(c)
+}
+
+func TestFirewallPortCovers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ports []string
+		port  int
+		want  bool
+	}{
+		{"empty filter covers (omitted host-side)", nil, 22, true},
+		{"empty non-nil slice covers", []string{}, 22, true},
+		{"empty-string element covers (no usable token)", []string{""}, 22, true},
+		{"Any keyword covers", []string{"Any"}, 22, true},
+		{"any lowercase covers", []string{"any"}, 2222, true},
+		{"star fails closed as covering", []string{"*"}, 22, true},
+		{"single match", []string{"22"}, 22, true},
+		{"single miss", []string{"443"}, 22, false},
+		{"list match", []string{"80", "22"}, 22, true},
+		{"list miss", []string{"80", "443"}, 22, false},
+		{"range inclusive low", []string{"22-30"}, 22, true},
+		{"range inclusive high", []string{"20-22"}, 22, true},
+		{"range miss below", []string{"23-30"}, 22, false},
+		{"range miss above", []string{"1-21"}, 22, false},
+		{"degenerate range", []string{"22-22"}, 22, true},
+		{"comma joined element", []string{"80,22"}, 22, true},
+		{"whitespace trimmed", []string{" 22 "}, 22, true},
+		{"keyword token fails closed", []string{"RPC"}, 22, true},
+		{"LocalSubnet token fails closed", []string{"LocalSubnet"}, 22, true},
+		{"unparseable token fails closed", []string{"ssh"}, 22, true},
+		{"unparseable range fails closed", []string{"a-b"}, 22, true},
+		// Reversed/out-of-range numerics flipped from "miss" to covering:
+		// their semantics cannot be disproven, so the guard fails closed.
+		{"reversed range fails closed as covering", []string{"30-20"}, 22, true},
+		{"comma element with keyword token fails closed", []string{"80,RPC"}, 22, true},
+		{"port 0 fails closed as covering", []string{"0"}, 22, true},
+		{"port above 65535 fails closed as covering", []string{"65536"}, 22, true},
+		{"range with lo below 1 fails closed as covering", []string{"0-80"}, 443, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := firewallPortCovers(tc.ports, tc.port); got != tc.want {
+				t.Errorf("firewallPortCovers(%q, %d) = %v, want %v", tc.ports, tc.port, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirewallGuardPredicates(t *testing.T) {
+	// Shape predicates are port-independent: a Block-shaped rule probes
+	// even when its ports turn out not to cover the probed server port.
+	block := FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}}
+	for _, tc := range []struct {
+		name  string
+		input FirewallRuleInput
+		want  bool
+	}{
+		{"block TCP 22 nil enabled counts enabled", block, true},
+		{"block any-protocol", FirewallRuleInput{Direction: "inbound", Action: "BLOCK", Protocol: "Any", LocalPort: []string{"22"}}, true},
+		{"block empty protocol is Any", FirewallRuleInput{Direction: "Inbound", Action: "Block", LocalPort: []string{"22"}}, true},
+		{"block numeric protocol 6 is TCP", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "6", LocalPort: []string{"22"}}, true},
+		{"block disabled has no block shape", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(false)}, false},
+		{"block UDP has no block shape", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "UDP", LocalPort: []string{"22"}}, false},
+		{"block outbound has no block shape", FirewallRuleInput{Direction: "Outbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}}, false},
+		{"allow is not a block shape", FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}}, false},
+		{"block other port still has block shape", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"443"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := firewallBlockShape(tc.input); got != tc.want {
+				t.Errorf("firewallBlockShape(%+v) = %v, want %v", tc.input, got, tc.want)
+			}
+		})
+	}
+
+	// At helpers combine shape with port coverage at a specific port.
+	otherPortBlock := FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"443"}}
+	if firewallBlocksAt(otherPortBlock, 22) {
+		t.Error("Block on 443 must not block port 22")
+	}
+	if !firewallBlocksAt(otherPortBlock, 443) {
+		t.Error("Block on 443 must block port 443")
+	}
+	allow22 := FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}}
+	if !firewallAllowsAt(allow22, 22) || firewallAllowsAt(allow22, 2222) {
+		t.Error("Allow on 22 must allow only port 22")
+	}
+	prior := &FirewallRuleState{Enabled: true, Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}}
+	if !firewallPriorAllowingShape(prior) || !firewallPriorAllowsAt(prior, 22) || firewallPriorAllowsAt(prior, 443) {
+		t.Error("prior Allow on 22: shape true, allowsAt(22) true, allowsAt(443) false expected")
+	}
+	if firewallPriorAllowingShape(nil) {
+		t.Error("nil prior must never have the allowing shape")
+	}
+
+	for _, tc := range []struct {
+		protocol string
+		want     bool
+	}{
+		{"", true}, {"Any", true}, {"TCP", true}, {"tcp", true}, {"6", true},
+		{"UDP", false}, {"17", false}, {"ICMPv4", false}, {"47", false},
+	} {
+		if got := firewallProtocolCoversTCP(tc.protocol); got != tc.want {
+			t.Errorf("firewallProtocolCoversTCP(%q) = %v, want %v", tc.protocol, got, tc.want)
+		}
+	}
+}
+
+func TestFirewallCreate_GuardBlockCoveringRefused(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+	_, err := fw.Create(context.Background(), FirewallRuleInput{
+		Name: "LOCKOUT", DisplayName: "Lockout", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+	})
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+		t.Fatalf("expected management_path_at_risk, got %v", err)
+	}
+	if !errors.Is(err, ErrFirewallRuleMgmtAtRisk) {
+		t.Errorf("errors.Is must match the ErrFirewallRuleMgmtAtRisk sentinel: %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+		t.Errorf("refusal must name the escape hatch: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("one management probe per risky operation, got %d", mgmtCalls)
+	}
+	if runs != 0 {
+		t.Errorf("guard must refuse before the create script is dispatched, got %d dispatches", runs)
+	}
+}
+
+func TestFirewallCreate_GuardUnknownFailClosed(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+	defer frStubManagementPath(nil, NewManagementPathError(ManagementPathErrorUnknown, "no SSH_CONNECTION", nil, nil), nil)()
+
+	_, err := fw.Create(context.Background(), FirewallRuleInput{
+		Name: "LOCKOUT", DisplayName: "Lockout", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+	})
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtUnknown) {
+		t.Fatalf("expected management_path_unknown, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+		t.Errorf("refusal must name the escape hatch: %v", err)
+	}
+	if runs != 0 {
+		t.Errorf("unknown path must refuse before dispatch, got %d dispatches", runs)
+	}
+}
+
+func TestFirewallCreate_UnsafeSkipBypassesGuard(t *testing.T) {
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)},
+		{stdout: frOK(t, testFRStateData)},
+	})()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	state, err := fw.Create(context.Background(), FirewallRuleInput{
+		Name: "LOCKOUT", DisplayName: "Lockout", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+		UnsafeSkipManagementCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("Create with skip: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected state")
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("skip must bypass the probe entirely, got %d probes", mgmtCalls)
+	}
+}
+
+func TestFirewallCreate_GuardNonRiskyNoProbe(t *testing.T) {
+	// Only non-Block-shaped creates skip the probe. A Block-shaped rule
+	// on another port probes once and proceeds when the probed port is
+	// not covered (see TestFirewallCreate_GuardCfgPortDiffersFromActualPort
+	// and the reverse-mismatch test).
+	for _, tc := range []struct {
+		name  string
+		input FirewallRuleInput
+	}{
+		{"allow covering", FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}}},
+		{"block outbound", FirewallRuleInput{Direction: "Outbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}}},
+		{"block UDP", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "UDP", LocalPort: []string{"22"}}},
+		{"block disabled", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := frNewClient(t)
+			defer frStubSequence([]frResponse{
+				{stdout: frOK(t, nil)},
+				{stdout: frOK(t, testFRStateData)},
+			})()
+			var mgmtCalls int
+			defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+			tc.input.Name = "RULE"
+			tc.input.DisplayName = "Rule"
+			tc.input.PolicyStore = "PersistentStore"
+			if _, err := fw.Create(context.Background(), tc.input); err != nil {
+				t.Fatalf("non-risky Create: %v", err)
+			}
+			if mgmtCalls != 0 {
+				t.Errorf("non-risky create must not probe, got %d probes", mgmtCalls)
+			}
+		})
+	}
+}
+
+func TestFirewallCreate_GuardCfgPortDiffersFromActualPort(t *testing.T) {
+	// The configured port (22 here) is covered by the Block rule, but the
+	// session actually arrived on 2222: re-evaluation against the probed
+	// server port un-risks the create.
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)},
+		{stdout: frOK(t, testFRStateData)},
+	})()
+	mp := testManagementPath()
+	mp.ServerPort = 2222
+	var mgmtCalls int
+	defer frStubManagementPath(mp, nil, &mgmtCalls)()
+
+	if _, err := fw.Create(context.Background(), FirewallRuleInput{
+		Name: "RULE", DisplayName: "Rule", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+	}); err != nil {
+		t.Fatalf("block covering only the configured (not actual) port must proceed: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("Block shape probes once, got %d", mgmtCalls)
+	}
+}
+
+func TestFirewallUpdate_GuardRefusedTransitions(t *testing.T) {
+	priorCovering := frOK(t, frPriorAllowJSON("22"))
+	for _, tc := range []struct {
+		name     string
+		input    FirewallRuleInput
+		wantRuns int
+	}{
+		{"allow to block covering", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"22"}}, 0},
+		{"allow22 to block443 composed prior check (probe reused, prior read only)", FirewallRuleInput{Direction: "Inbound", Action: "Block", Protocol: "TCP", LocalPort: []string{"443"}}, 1},
+		{"allow disabled", FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(false)}, 1},
+		{"allow port moved away", FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"443"}, Enabled: BoolPtr(true)}, 1},
+		{"allow protocol moved to UDP", FirewallRuleInput{Direction: "Inbound", Action: "Allow", Protocol: "UDP", LocalPort: []string{"22"}, Enabled: BoolPtr(true)}, 1},
+		{"allow direction moved outbound", FirewallRuleInput{Direction: "Outbound", Action: "Allow", Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(true)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := frNewClient(t)
+			runs := 0
+			defer frStubCountingRun([]frResponse{{stdout: priorCovering}}, &runs)()
+			var mgmtCalls int
+			defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+			tc.input.Name = "SSH-ALLOW"
+			tc.input.DisplayName = "SSH Allow"
+			tc.input.PolicyStore = "PersistentStore"
+			_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", tc.input)
+			if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+				t.Fatalf("expected management_path_at_risk, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+				t.Errorf("refusal must name the escape hatch: %v", err)
+			}
+			if mgmtCalls != 1 {
+				t.Errorf("one management probe per risky operation, got %d", mgmtCalls)
+			}
+			if runs != tc.wantRuns {
+				t.Errorf("guard must refuse before the update script: want %d dispatches (prior reads only), got %d", tc.wantRuns, runs)
+			}
+		})
+	}
+}
+
+func TestFirewallUpdate_GuardSteadyAllowAbsentPriorNoProbe(t *testing.T) {
+	// Shape-first flow: every non-Block update reads the prior rule
+	// (dispatch 1). Here the stubbed prior is absent, so the update
+	// proceeds unprobed (probe == 0, dispatches = prior + update +
+	// read-back = 3). The genuine steady case with an Allow-shaped prior
+	// probes once and proceeds because the new shape still allows the
+	// probed port — see TestFirewallUpdate_GuardReverseMismatch.
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{
+		{stdout: frOKNull()}, // prior read: absent
+		{stdout: frOK(t, nil)},
+		{stdout: frOK(t, frPriorAllowJSON("22"))},
+	}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+		Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+	})
+	if err != nil {
+		t.Fatalf("steady covering Allow update: %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("absent prior must not probe, got %d probes", mgmtCalls)
+	}
+	if runs != 3 {
+		t.Errorf("non-Block update must read the prior rule first (prior + update + read-back = 3 dispatches), got %d", runs)
+	}
+}
+
+func TestFirewallUpdate_GuardPriorAbsentProceeds(t *testing.T) {
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOKNull()}, // prior read: absent
+		{stdout: frOK(t, nil)},
+		{stdout: frOK(t, frPriorAllowJSON("443"))},
+	})()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	// The new shape is an Allow on another port, but there is no prior
+	// rule to lose: proceed (the host Set errors as before the guard when
+	// the rule really is absent).
+	_, err := fw.Update(context.Background(), "GONE", "PersistentStore", FirewallRuleInput{
+		Name: "GONE", DisplayName: "Gone", Direction: "Inbound", Action: "Allow",
+		Protocol: "TCP", LocalPort: []string{"443"}, PolicyStore: "PersistentStore",
+	})
+	if err != nil {
+		t.Fatalf("absent prior must proceed: %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("absent prior must not probe, got %d probes", mgmtCalls)
+	}
+}
+
+func TestFirewallUpdate_GuardPriorReadErrorFailClosed(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frErr(t, "permission_denied", "access denied")}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+		Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+		Protocol: "TCP", LocalPort: []string{"443"}, PolicyStore: "PersistentStore",
+	})
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtUnknown) {
+		t.Fatalf("prior read failure must fail closed as management_path_unknown, got %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("prior read failure refuses before probing, got %d probes", mgmtCalls)
+	}
+	if runs != 1 {
+		t.Errorf("only the prior read may dispatch, got %d", runs)
+	}
+}
+
+func TestFirewallDelete_GuardCoveringAllowRefused(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+	err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", false)
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+		t.Fatalf("expected management_path_at_risk, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+		t.Errorf("refusal must name the escape hatch: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("one management probe per risky operation, got %d", mgmtCalls)
+	}
+	if runs != 1 {
+		t.Errorf("guard must refuse before the delete script (prior read only), got %d dispatches", runs)
+	}
+}
+
+func TestFirewallDelete_GuardNonCoveringAndAbsentProceed(t *testing.T) {
+	// An Allow-shaped prior on other ports probes once (shape is
+	// port-independent) and proceeds when the probed port is not covered;
+	// an absent prior proceeds unprobed.
+	for _, tc := range []struct {
+		name       string
+		prior      string
+		wantProbes int
+	}{
+		{"non-covering allow", frOK(t, frPriorAllowJSON("443")), 1},
+		{"absent rule", frOKNull(), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := frNewClient(t)
+			defer frStubSequence([]frResponse{
+				{stdout: tc.prior},
+				{stdout: frOK(t, nil)},
+			})()
+			var mgmtCalls int
+			defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+			if err := fw.Delete(context.Background(), "RULE", "PersistentStore", false); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			if mgmtCalls != tc.wantProbes {
+				t.Errorf("delete of %s: want %d probes, got %d", tc.name, tc.wantProbes, mgmtCalls)
+			}
+		})
+	}
+}
+
+func TestFirewallDelete_UnsafeSkipBypassesGuard(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOK(t, nil)}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	if err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", true); err != nil {
+		t.Fatalf("Delete with skip: %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("skip must bypass the probe entirely, got %d probes", mgmtCalls)
+	}
+	if runs != 1 {
+		t.Errorf("skip must not even read the prior rule (delete script only), got %d dispatches", runs)
+	}
+}
+
+func TestFirewallDelete_GuardPriorReadErrorFailClosed(t *testing.T) {
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{{stdout: frErr(t, "permission_denied", "access denied")}})()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", false)
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtUnknown) {
+		t.Fatalf("prior read failure must fail closed as management_path_unknown, got %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("prior read failure refuses before probing, got %d probes", mgmtCalls)
+	}
+}
+
+func TestFirewallDelete_GuardUnknownPathFailClosed(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+	defer frStubManagementPath(nil, NewManagementPathError(ManagementPathErrorUnknown, "no path", nil, nil), nil)()
+
+	err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", false)
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtUnknown) {
+		t.Fatalf("expected management_path_unknown, got %v", err)
+	}
+	if runs != 1 {
+		t.Errorf("unknown path must refuse before the delete script (prior read only), got %d dispatches", runs)
+	}
+}
+
+func TestFirewallDelete_GuardCfgPortDiffersFromActualPort(t *testing.T) {
+	// Prior Allow covers the configured port 22 but the session arrived on
+	// 2222: re-evaluation against the probed server port un-risks the
+	// delete.
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, frPriorAllowJSON("22"))},
+		{stdout: frOK(t, nil)},
+	})()
+	mp := testManagementPath()
+	mp.ServerPort = 2222
+	var mgmtCalls int
+	defer frStubManagementPath(mp, nil, &mgmtCalls)()
+
+	if err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", false); err != nil {
+		t.Fatalf("prior covering only the configured (not actual) port must proceed: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("Allow-shaped prior probes once, got %d", mgmtCalls)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Reverse configured/actual port mismatch (#544 review): the configured
+// port is 2222 while the session actually arrived on 22
+// (testManagementPath). Shape-first classification must probe and judge
+// coverage against the probed port 22 — the direction a
+// configured-port-first classification would fail open.
+// ---------------------------------------------------------------------------
+
+func TestFirewallCreate_GuardReverseMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		port     string
+		wantErr  bool
+		wantRuns int
+	}{
+		{"block actual port 22 refused", "22", true, 0},
+		{"block configured port 2222 only proceeds after probe", "2222", false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fw := frNewClientCfg2222(t)
+			runs := 0
+			defer frStubCountingRun([]frResponse{
+				{stdout: frOK(t, nil)},
+				{stdout: frOK(t, testFRStateData)},
+			}, &runs)()
+			var mgmtCalls int
+			defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+			_, err := fw.Create(context.Background(), FirewallRuleInput{
+				Name: "RULE", DisplayName: "Rule", Direction: "Inbound", Action: "Block",
+				Protocol: "TCP", LocalPort: []string{tc.port}, PolicyStore: "PersistentStore",
+			})
+			if tc.wantErr {
+				if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+					t.Fatalf("expected management_path_at_risk, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("block covering only the configured port must proceed after probe: %v", err)
+			}
+			if mgmtCalls != 1 {
+				t.Errorf("Block shape probes exactly once, got %d", mgmtCalls)
+			}
+			if runs != tc.wantRuns {
+				t.Errorf("want %d dispatches, got %d", tc.wantRuns, runs)
+			}
+		})
+	}
+}
+
+func TestFirewallUpdate_GuardReverseMismatch(t *testing.T) {
+	t.Run("disable covering allow refused", func(t *testing.T) {
+		fw := frNewClientCfg2222(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+		var mgmtCalls int
+		defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+		_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+			Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+			Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(false), PolicyStore: "PersistentStore",
+		})
+		if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+			t.Fatalf("expected management_path_at_risk, got %v", err)
+		}
+		if mgmtCalls != 1 {
+			t.Errorf("Allow-shaped prior probes exactly once, got %d", mgmtCalls)
+		}
+		if runs != 1 {
+			t.Errorf("guard must refuse before the update script (prior read only), got %d dispatches", runs)
+		}
+	})
+
+	t.Run("steady allow proceeds after probe", func(t *testing.T) {
+		fw := frNewClientCfg2222(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{
+			{stdout: frOK(t, frPriorAllowJSON("22"))}, // prior read
+			{stdout: frOK(t, nil)},                    // update script
+			{stdout: frOK(t, frPriorAllowJSON("22"))}, // read-back
+		}, &runs)()
+		var mgmtCalls int
+		defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+		_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+			Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Allow",
+			Protocol: "TCP", LocalPort: []string{"22"}, Enabled: BoolPtr(true), PolicyStore: "PersistentStore",
+		})
+		if err != nil {
+			t.Fatalf("steady Allow covering the probed port must proceed: %v", err)
+		}
+		if mgmtCalls != 1 {
+			t.Errorf("Allow-shaped prior probes exactly once, got %d", mgmtCalls)
+		}
+		if runs != 3 {
+			t.Errorf("want prior + update + read-back = 3 dispatches, got %d", runs)
+		}
+	})
+}
+
+func TestFirewallDelete_GuardReverseMismatch(t *testing.T) {
+	fw := frNewClientCfg2222(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+	err := fw.Delete(context.Background(), "SSH-ALLOW", "PersistentStore", false)
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+		t.Fatalf("expected management_path_at_risk, got %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("Allow-shaped prior probes exactly once, got %d", mgmtCalls)
+	}
+	if runs != 1 {
+		t.Errorf("guard must refuse before the delete script (prior read only), got %d dispatches", runs)
+	}
+}
+
+func TestFirewallUpdate_UnsafeSkipBypassesGuard(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{
+		{stdout: frOK(t, nil)},
+		{stdout: frOK(t, testFRStateData)},
+	}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, errors.New("must not be called"), &mgmtCalls)()
+
+	// Even a Block-shaped input bypasses entirely: no probe and no prior
+	// read — dispatches are the update script and its read-back only.
+	_, err := fw.Update(context.Background(), "LOCKOUT", "PersistentStore", FirewallRuleInput{
+		Name: "LOCKOUT", DisplayName: "Lockout", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+		UnsafeSkipManagementCheck: true,
+	})
+	if err != nil {
+		t.Fatalf("Update with skip: %v", err)
+	}
+	if mgmtCalls != 0 {
+		t.Errorf("skip must bypass the probe entirely, got %d probes", mgmtCalls)
+	}
+	if runs != 2 {
+		t.Errorf("skip must not read the prior rule (update + read-back = 2 dispatches), got %d", runs)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Composed Update Block branch (#544 review): a Block-shaped update that
+// does not cover the probed port must still face the prior-Allow check,
+// reusing the single probe.
+// ---------------------------------------------------------------------------
+
+func TestFirewallUpdate_GuardBlockOtherPortRemovesAllowRefused(t *testing.T) {
+	// Prior Allow on 22 is load-bearing; flipping it to Block on 443 does
+	// not block port 22 directly (blocksAt is false) but removes the
+	// Allow coverage, so the composed prior check must refuse — with
+	// exactly one probe and only the prior read dispatched.
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOK(t, frPriorAllowJSON("22"))}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+	_, err := fw.Update(context.Background(), "SSH-ALLOW", "PersistentStore", FirewallRuleInput{
+		Name: "SSH-ALLOW", DisplayName: "SSH Allow", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"443"}, PolicyStore: "PersistentStore",
+	})
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+		t.Fatalf("expected management_path_at_risk, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+		t.Errorf("refusal must name the escape hatch: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("composed guard must probe exactly once (reused for the prior check), got %d", mgmtCalls)
+	}
+	if runs != 1 {
+		t.Errorf("guard must refuse before the update script (prior read only), got %d dispatches", runs)
+	}
+}
+
+func TestFirewallUpdate_GuardBlockOtherPortPriorBlockProceeds(t *testing.T) {
+	// Prior is already Block on 443 (no Allow coverage to lose): the
+	// Block-shaped update probes once, does not cover the probed port,
+	// falls through to the prior check, and proceeds.
+	fw := frNewClient(t)
+	priorBlock := frPriorAllowJSON("443")
+	priorBlock["action"] = "Block"
+	runs := 0
+	defer frStubCountingRun([]frResponse{
+		{stdout: frOK(t, priorBlock)}, // prior read
+		{stdout: frOK(t, nil)},        // update script
+		{stdout: frOK(t, priorBlock)}, // read-back
+	}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(testManagementPath(), nil, &mgmtCalls)()
+
+	_, err := fw.Update(context.Background(), "BLOCK-RULE", "PersistentStore", FirewallRuleInput{
+		Name: "BLOCK-RULE", DisplayName: "Block Rule", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"443"}, PolicyStore: "PersistentStore",
+	})
+	if err != nil {
+		t.Fatalf("Block-on-other-ports update over a Block prior must proceed: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("Block shape probes exactly once, got %d", mgmtCalls)
+	}
+	if runs != 3 {
+		t.Errorf("want prior + update + read-back = 3 dispatches, got %d", runs)
+	}
+}
+
+func TestFirewallCreate_GuardNilManagementPathFailClosed(t *testing.T) {
+	// A probe returning (nil, nil) must fail closed as
+	// management_path_unknown, never proceed.
+	fw := frNewClient(t)
+	runs := 0
+	defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+	var mgmtCalls int
+	defer frStubManagementPath(nil, nil, &mgmtCalls)()
+
+	_, err := fw.Create(context.Background(), FirewallRuleInput{
+		Name: "LOCKOUT", DisplayName: "Lockout", Direction: "Inbound", Action: "Block",
+		Protocol: "TCP", LocalPort: []string{"22"}, PolicyStore: "PersistentStore",
+	})
+	if !IsFirewallRuleError(err, FirewallRuleErrorMgmtUnknown) {
+		t.Fatalf("nil management path must fail closed as management_path_unknown, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "unsafe_skip_management_check") {
+		t.Errorf("refusal must name the escape hatch: %v", err)
+	}
+	if mgmtCalls != 1 {
+		t.Errorf("one probe attempted, got %d", mgmtCalls)
+	}
+	if runs != 0 {
+		t.Errorf("nil path must refuse before dispatch, got %d dispatches", runs)
 	}
 }
