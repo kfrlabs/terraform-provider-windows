@@ -452,6 +452,13 @@ type IISBindingState struct {
 	CertificateStoreName  string
 	BindingInformation    string
 	SslFlags              int64
+	// SiteStartFailed and SiteStartError report an auto-start failure from
+	// Create (#571): the binding was created but Start-Website (gated on
+	// the site's serverAutoStart) failed. SiteStartFailed defaults false
+	// when the payload carries no start result (Read/Update payloads);
+	// SiteStartError is nil then, and on a successful start.
+	SiteStartFailed bool
+	SiteStartError  *string
 }
 
 // ---------------------------------------------------------------------------
@@ -554,7 +561,9 @@ type WindowsIISBindingClient interface {
 	// Create adds the binding (New-WebBinding -SslFlags), binds the
 	// certificate when configured (AddSslCertificate with binding
 	// rollback on failure), auto-starts the site when its serverAutoStart
-	// asks for it, and returns the read-back state.
+	// asks for it, and returns the read-back state. An auto-start failure
+	// does not fail the create: it is reported on the returned state
+	// (SiteStartFailed/SiteStartError, #571).
 	Create(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Read returns the exact binding match (site plus protocol plus

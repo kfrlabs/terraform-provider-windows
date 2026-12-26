@@ -132,7 +132,9 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			"and `host_header` identify the listener and are immutable after creation (ForceNew); `require_sni`, " +
 			"`certificate_thumbprint` and `certificate_store_name` are updated in place (the binding is removed " +
 			"and re-added with the new certificate/SNI pair in one script).\n\n" +
-			"`certificate_thumbprint` and `require_sni` need `protocol = \"https\"`; `require_sni = true` " +
+			"`certificate_thumbprint` and `require_sni` need `protocol = \"https\"`, and `protocol = \"https\"` " +
+			"requires `certificate_thumbprint` (except a certless hostile-SNI binding: `require_sni = true` with a " +
+			"hostile host header, which cannot carry a certificate); `require_sni = true` " +
 			"additionally needs a `host_header` (SNI selects the certificate by server name). Certificates live " +
 			"in `Cert:\\LocalMachine\\<store>` and are managed by `windows_certificate` — they are never created " +
 			"implicitly, and a certificate without a private key is refused.\n\n" +
@@ -223,7 +225,7 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 
 			"certificate_thumbprint": schema.StringAttribute{
 				Optional:    true,
-				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Omit (null) for no certificate. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces).",
+				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces).",
 				Validators: []validator.String{
 					iisBindingThumbprintValidator{},
 				},
@@ -401,14 +403,16 @@ func (v iisBindingThumbprintValidator) ValidateString(_ context.Context, req val
 }
 
 // iisBindingConfigValidator cross-checks the https-only matrix at plan
-// time: certificate_thumbprint and require_sni need protocol https, and
-// require_sni additionally needs a host header (SNI selects the
-// certificate by server name). Unknown values defer to the client-side
-// ValidateIISBindingInput check instead of erroring early.
+// time: certificate_thumbprint and require_sni need protocol https, https
+// bindings require a certificate_thumbprint (except certless hostile-SNI
+// bindings, whose hostname cannot carry a certificate), and require_sni
+// additionally needs a host header (SNI selects the certificate by server
+// name). Unknown values defer to the client-side check instead of erroring
+// early.
 type iisBindingConfigValidator struct{}
 
 func (v iisBindingConfigValidator) Description(_ context.Context) string {
-	return "Validates that certificate_thumbprint and require_sni are only set for https bindings, and that require_sni has a host header."
+	return "Validates that certificate_thumbprint and require_sni are only set for https bindings, that https bindings require certificate_thumbprint (except certless hostile-SNI bindings), and that require_sni has a host header."
 }
 
 func (v iisBindingConfigValidator) MarkdownDescription(ctx context.Context) string {
@@ -443,6 +447,25 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 	if thumbSet && proto != winclient.IISBindingProtocolHTTPS {
 		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "certificate_thumbprint needs https",
 			fmt.Sprintf("certificate_thumbprint requires protocol = \"https\" (SNI certificates cannot ride a clear-text binding); got protocol %q.", protocol.ValueString()))
+	}
+	// https needs a certificate (#571): a certless https binding serves no
+	// TLS (or silently inherits a netsh-managed HTTP.sys certificate this
+	// provider does not own), so fail at plan time instead of creating it.
+	// Sole exception: the certless hostile-SNI shape (require_sni = true
+	// with a hostile host header), whose hostname cannot carry a
+	// certificate at all (the F20 limitation below) — that shape stays
+	// legal. Unknown thumbprint/SNI/host values defer to the apply-side
+	// check (mirroring the unknown handling below) rather than erroring on
+	// a value that may still resolve to a certificate or to the exception.
+	if proto == winclient.IISBindingProtocolHTTPS && !thumbSet && !thumbprint.IsUnknown() {
+		hostileSNI := !requireSNI.IsNull() && !requireSNI.IsUnknown() && requireSNI.ValueBool() &&
+			!hostHeader.IsNull() && !hostHeader.IsUnknown() &&
+			winclient.IsIISBindingHostileHeader(hostHeader.ValueString())
+		hostileUnknown := !requireSNI.IsNull() && !requireSNI.IsUnknown() && requireSNI.ValueBool() && hostHeader.IsUnknown()
+		if !hostileSNI && !hostileUnknown && !requireSNI.IsUnknown() {
+			resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "https needs a certificate",
+				"https bindings require certificate_thumbprint: set it to the thumbprint of the certificate to bind (omit it only for http bindings; the certless hostile-SNI shape — require_sni = true with a hostile host header — is the sole exception).")
+		}
 	}
 	if requireSNI.IsNull() || requireSNI.IsUnknown() {
 		return
@@ -979,6 +1002,19 @@ func (r *windowsIISBindingResource) Create(ctx context.Context, req resource.Cre
 			fmt.Sprintf("IIS binding %q was not found on site %q after creation.", winclient.BuildIISBindingInformation(ip, port, host), plan.SiteName.ValueString()),
 		)
 		return
+	}
+
+	// #571: the binding was created, but the auto-start check/start of its
+	// site failed (serverAutoStart). The failure no longer silently
+	// swallows: surface it as a warning while still recording the binding
+	// in state.
+	if state.SiteStartFailed {
+		startCause := ""
+		if state.SiteStartError != nil && strings.TrimSpace(*state.SiteStartError) != "" {
+			startCause = ": " + strings.TrimSpace(*state.SiteStartError)
+		}
+		resp.Diagnostics.AddWarning("Site auto-start failed",
+			fmt.Sprintf("IIS binding %q on site %q was created, but the site auto-start check or start failed%s. The binding exists on the host; start the site out-of-band once the cause is fixed.", state.BindingInformation, plan.SiteName.ValueString(), startCause))
 	}
 
 	m := iisBindingStateToModel(plan, state)

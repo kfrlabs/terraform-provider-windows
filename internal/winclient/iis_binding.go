@@ -758,15 +758,17 @@ func (b *IISBindingClient) ensureIISBindingPortSafe(ctx context.Context, op stri
 
 // iisBindingJSON mirrors the JSON object returned by Get-BindingData.
 type iisBindingJSON struct {
-	Protocol              string `json:"protocol"`
-	BindingInformation    string `json:"binding_information"`
-	IPAddress             string `json:"ip_address"`
-	Port                  int64  `json:"port"`
-	HostHeader            string `json:"host_header"`
-	SslFlags              int64  `json:"ssl_flags"`
-	RequireSNI            bool   `json:"require_sni"`
-	CertificateThumbprint string `json:"certificate_thumbprint"`
-	CertificateStoreName  string `json:"certificate_store_name"`
+	Protocol              string  `json:"protocol"`
+	BindingInformation    string  `json:"binding_information"`
+	IPAddress             string  `json:"ip_address"`
+	Port                  int64   `json:"port"`
+	HostHeader            string  `json:"host_header"`
+	SslFlags              int64   `json:"ssl_flags"`
+	RequireSNI            bool    `json:"require_sni"`
+	CertificateThumbprint string  `json:"certificate_thumbprint"`
+	CertificateStoreName  string  `json:"certificate_store_name"`
+	SiteStartFailed       bool    `json:"site_start_failed"`
+	SiteStartError        *string `json:"site_start_error"`
 }
 
 // parseIISBindingState converts the envelope data into an IISBindingState.
@@ -829,6 +831,8 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 		CertificateStoreName:  store,
 		BindingInformation:    canonBI,
 		SslFlags:              j.SslFlags,
+		SiteStartFailed:       j.SiteStartFailed,
+		SiteStartError:        j.SiteStartError,
 	}, nil
 }
 
@@ -916,6 +920,25 @@ $ExcludeSelf = %s
 func (b *IISBindingClient) Create(ctx context.Context, in IISBindingInput) (*IISBindingState, error) {
 	if err := ValidateIISBindingInput(in); err != nil {
 		return nil, err
+	}
+	// #571 defence-in-depth (Create only; ValidateIISBindingInput stays
+	// shared with Update, where a nil thumbprint means "no certificate
+	// change"): https needs a certificate. The sole exception is the
+	// certless hostile-SNI shape (require_sni = true with a hostile host
+	// header), whose hostname cannot carry a certificate (F20). The
+	// provider validator enforces the same rule at plan time; this guard
+	// keeps direct client callers from creating a certless https binding.
+	if protocol, _ := CanonicalizeIISBindingProtocol(in.Protocol); protocol == IISBindingProtocolHTTPS {
+		thumb := ""
+		if in.CertificateThumbprint != nil {
+			thumb = strings.TrimSpace(*in.CertificateThumbprint)
+		}
+		hostileSNI := in.RequireSNI != nil && *in.RequireSNI && IsIISBindingHostileHeader(in.HostHeader)
+		if thumb == "" && !hostileSNI {
+			return nil, NewIISBindingError(IISBindingErrorUnknown,
+				"certificate_thumbprint is required for protocol https: https bindings require a certificate thumbprint (omit it only for http bindings; certless hostile-SNI bindings are the sole exception)",
+				nil, map[string]string{"site_name": in.SiteName})
+		}
 	}
 	if err := b.ensureIISBindingPortSafe(ctx, "create", in); err != nil {
 		return nil, err
@@ -1069,10 +1092,17 @@ try {
     # F14 heartbeat (2026-12-12, campagne 2612120534): the read-back is the
     # 'verify' phase of create (best-effort, file-only).
     try { Write-Heartbeat 'verify' } catch {}
+    # #571: a failed auto-start must not be swallowed — record it and
+    # thread it into the success payload below (the tolerant catch stays:
+    # the binding was created, so a start failure never rolls it back).
+    $siteStartFailed = $false
+    $siteStartError = $null
     try {
       $siteProps = Get-ItemProperty ('IIS:\Sites\' + $Name) -ErrorAction Stop
       if ($siteProps.serverAutoStart) { Start-Website -Name %s -ErrorAction Stop }
     } catch {
+      $siteStartFailed = $true
+      $siteStartError = [string]$_.Exception.Message
     }
     # Tolerant read-back (F20, mirror of the update hostile-path): the
     # Get-BindingData getters throw the same hostile limitation on https
@@ -1081,6 +1111,14 @@ try {
     $readBack = $null
     try {
       $readBack = Get-BindingData $Name $Protocol $BindingInfo
+      # #571: thread the auto-start result into the normal read-back
+      # payload (the XML-verified fallback below carries the same fields).
+      # Guarded: a $null read-back (binding absent) must fall through to
+      # the XML-verified fallback below, not throw on a null index.
+      if ($null -ne $readBack) {
+        $readBack['site_start_failed'] = $siteStartFailed
+        $readBack['site_start_error'] = $siteStartError
+      }
     } catch {
       $readErr = [string]$_.Exception.Message
       if ($readErr -notmatch 'Value does not fall within the expected range|Input string was not in a correct format') { throw }
@@ -1119,6 +1157,8 @@ try {
         require_sni = $vSni
         certificate_thumbprint = $vThumbOut
         certificate_store_name = $vStoreOut
+        site_start_failed = $siteStartFailed
+        site_start_error = $siteStartError
       }
     }
     Emit-OK ($readBack)
