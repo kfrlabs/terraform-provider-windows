@@ -287,6 +287,11 @@ var guidPattern = regexp.MustCompile(`^\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa
 // (upper-case, no braces): a known alias (basic_data, msr, recovery,
 // case-insensitive) maps to its well-known GUID, otherwise the value must
 // already be a GUID. The empty string passes through as "" (host default).
+// This is a purely syntactic normalisation: the MSR/recovery aliases (and
+// the EFI GUID) canonicalise successfully but are refused as protected
+// types by ProtectedPartitionTypeReason / ValidatePartitionCreateOptions,
+// because Test-PartitionProtected would brick a partition created with
+// them (Read/Update/Delete refuse it after a successful Create).
 func CanonicalizeGPTType(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -297,7 +302,7 @@ func CanonicalizeGPTType(raw string) (string, error) {
 	}
 	if !guidPattern.MatchString(s) {
 		return "", NewPartitionError(PartitionErrorUnknown,
-			fmt.Sprintf("invalid gpt_type %q: want basic_data, msr, recovery or a GUID", raw),
+			fmt.Sprintf("invalid gpt_type %q: want basic_data or a GUID", raw),
 			nil, map[string]string{"gpt_type": raw})
 	}
 	return strings.ToUpper(strings.Trim(s, "{}")), nil
@@ -348,6 +353,30 @@ func CanonicalizeMBRType(raw string) (string, error) {
 		return fmt.Sprintf("0x%02X", n), nil
 	}
 	return "", mbrTypeError(raw)
+}
+
+// ProtectedPartitionTypeReason reports why a requested partition type is
+// protected, or "" when it is not. It mirrors the type arm of the
+// host-side Test-PartitionProtected guard: the EFI system GUID, the MSR
+// GUID, the recovery GUID and MBR type 0x27. Inputs may use any accepted
+// spelling (alias, literal GUID with braces/case variants, hex or decimal
+// MBR byte); malformed inputs yield "" here because form validation
+// (CanonicalizeGPTType / CanonicalizeMBRType) owns that diagnostic.
+func ProtectedPartitionTypeReason(gptType, mbrType string) string {
+	if canon, err := CanonicalizeGPTType(gptType); err == nil && canon != "" {
+		switch canon {
+		case GPTEFIPartitionGUID:
+			return "the partition type is the EFI system partition"
+		case GPTMicrosoftReservedGUID:
+			return "the partition type is a Microsoft reserved (MSR) partition"
+		case GPTRecoveryPartitionGUID:
+			return "the partition type is a recovery partition"
+		}
+	}
+	if canon, err := CanonicalizeMBRType(mbrType); err == nil && canon == "0x27" {
+		return "the partition type is a recovery partition (MBR type 0x27)"
+	}
+	return ""
 }
 
 func mbrTypeError(raw string) *PartitionError {
@@ -496,6 +525,14 @@ func ValidatePartitionCreateOptions(opts PartitionCreateOptions) error {
 		if _, err := CanonicalizeMBRType(opts.MbrType); err != nil {
 			return err
 		}
+	}
+	// A protected type (EFI/MSR/recovery GUID, MBR 0x27) would be created
+	// successfully and then refused by Read/Update/Delete, bricking the
+	// resource: refuse it up front instead.
+	if reason := ProtectedPartitionTypeReason(opts.GptType, opts.MbrType); reason != "" {
+		return NewPartitionError(PartitionErrorProtected,
+			fmt.Sprintf("cannot create a partition with a protected type: %s. Protected partition types are refused so no apply can leave a partition the provider then refuses to read or delete.", reason),
+			nil, map[string]string{"gpt_type": opts.GptType, "mbr_type": opts.MbrType, "reason": reason})
 	}
 	return nil
 }

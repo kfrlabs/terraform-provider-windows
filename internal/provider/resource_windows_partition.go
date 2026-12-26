@@ -194,7 +194,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"gpt_type": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "GPT partition type: alias `basic_data` (default, `{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}`), `msr`, `recovery`, or a literal GUID. GPT disks only (validated against the disk style at apply). ForceNew. Conflicts with `mbr_type`. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical GUID lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
+				Description: "GPT partition type: alias `basic_data` (default, `{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}`) or a literal GUID. Protected types — the EFI system GUID, `msr` (Microsoft reserved) and `recovery` — are rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. GPT disks only (validated against the disk style at apply). ForceNew. Conflicts with `mbr_type`. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical GUID lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					partitionGPTTypeCanonicalizeModifier{},
@@ -202,12 +202,13 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					partitionProtectedGPTTypeValidator{},
 				},
 			},
 			"mbr_type": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "MBR partition type byte: alias `IFS` (default, `0x07`), `FAT32`, `FAT32_LBA`, `EXTENDED`, `NTFS`, a hex byte (`0x00`-`0xFF`) or a decimal byte (`0`-`255`). MBR disks only (validated against the disk style at apply). ForceNew. Conflicts with `gpt_type`. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical `0x..` form lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
+				Description: "MBR partition type byte: alias `IFS` (default, `0x07`), `FAT32`, `FAT32_LBA`, `EXTENDED`, `NTFS`, a hex byte (`0x00`-`0xFF`) or a decimal byte (`0`-`255`). The recovery type `0x27` is rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. MBR disks only (validated against the disk style at apply). ForceNew. Conflicts with `gpt_type`. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical `0x..` form lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					partitionMBRTypeCanonicalizeModifier{},
@@ -215,6 +216,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					partitionProtectedMBRTypeValidator{},
 				},
 			},
 			"is_hidden": schema.BoolAttribute{
@@ -366,6 +368,58 @@ func (v partitionSizeValidator) ValidateInt64(_ context.Context, req validator.I
 			"Invalid size_bytes",
 			fmt.Sprintf("size_bytes must be a multiple of %d (1 MiB); got %d.",
 				winclient.PartitionSizeAlignmentBytes, size),
+		)
+	}
+}
+
+// partitionProtectedGPTTypeValidator rejects protected GPT types at plan
+// time (#548): the EFI system GUID, MSR and recovery. Creating one would
+// succeed host-side and then be refused by Read/Update/Delete, bricking
+// the resource. Malformed GUIDs are left to the apply-time form check.
+type partitionProtectedGPTTypeValidator struct{}
+
+func (v partitionProtectedGPTTypeValidator) Description(_ context.Context) string {
+	return "gpt_type must not be a protected partition type (EFI system, MSR or recovery)."
+}
+
+func (v partitionProtectedGPTTypeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v partitionProtectedGPTTypeValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if reason := winclient.ProtectedPartitionTypeReason(req.ConfigValue.ValueString(), ""); reason != "" {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Protected GPT partition type",
+			fmt.Sprintf("gpt_type %q is protected: %s. Protected partition types are refused at plan time so no apply can leave a partition the provider then refuses to read or delete.", req.ConfigValue.ValueString(), reason),
+		)
+	}
+}
+
+// partitionProtectedMBRTypeValidator rejects the MBR recovery type 0x27 at
+// plan time (#548), for the same bricking reason as the GPT validator.
+type partitionProtectedMBRTypeValidator struct{}
+
+func (v partitionProtectedMBRTypeValidator) Description(_ context.Context) string {
+	return "mbr_type must not be the protected recovery type 0x27."
+}
+
+func (v partitionProtectedMBRTypeValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v partitionProtectedMBRTypeValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if reason := winclient.ProtectedPartitionTypeReason("", req.ConfigValue.ValueString()); reason != "" {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Protected MBR partition type",
+			fmt.Sprintf("mbr_type %q is protected: %s. Protected partition types are refused at plan time so no apply can leave a partition the provider then refuses to read or delete.", req.ConfigValue.ValueString(), reason),
 		)
 	}
 }

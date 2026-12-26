@@ -451,6 +451,90 @@ func TestPartitionSizeValidator(t *testing.T) {
 	}
 }
 
+// #548: protected partition types (msr/recovery/EFI GUID, MBR 0x27) must
+// be rejected at plan time: creating one bricks the resource because
+// Read/Update/Delete refuse protected partitions.
+func TestPartitionProtectedTypeValidators(t *testing.T) {
+	s := windowsPartitionSchemaDefinition(context.Background())
+	ctx := context.Background()
+
+	findStringValidator := func(attrName string, match func(validator.String) bool) validator.String {
+		attr, ok := s.Attributes[attrName].(rschema.StringAttribute)
+		if !ok {
+			t.Fatalf("expected rschema.StringAttribute, got %T", s.Attributes[attrName])
+		}
+		for _, v := range attr.Validators {
+			if match(v) {
+				return v
+			}
+		}
+		return nil
+	}
+	gptV := findStringValidator("gpt_type", func(v validator.String) bool {
+		_, ok := v.(partitionProtectedGPTTypeValidator)
+		return ok
+	})
+	if gptV == nil {
+		t.Fatal("gpt_type must carry partitionProtectedGPTTypeValidator")
+	}
+	mbrV := findStringValidator("mbr_type", func(v validator.String) bool {
+		_, ok := v.(partitionProtectedMBRTypeValidator)
+		return ok
+	})
+	if mbrV == nil {
+		t.Fatal("mbr_type must carry partitionProtectedMBRTypeValidator")
+	}
+
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{
+		{"msr", true},
+		{"recovery", true},
+		{winclient.GPTEFIPartitionGUID, true},
+		{strings.ToLower(winclient.GPTMicrosoftReservedGUID), true},
+		{"basic_data", false},
+		{winclient.GPTBasicDataPartitionGUID, false},
+		{"not-a-guid", false},
+	} {
+		resp := &validator.StringResponse{}
+		gptV.ValidateString(ctx, validator.StringRequest{
+			Path: path.Root("gpt_type"), ConfigValue: types.StringValue(tc.val),
+		}, resp)
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("gpt_type %q: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
+		}
+	}
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{
+		{"0x27", true},
+		{"39", true},
+		{"0x07", false},
+		{"IFS", false},
+		{"bogus", false},
+	} {
+		resp := &validator.StringResponse{}
+		mbrV.ValidateString(ctx, validator.StringRequest{
+			Path: path.Root("mbr_type"), ConfigValue: types.StringValue(tc.val),
+		}, resp)
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("mbr_type %q: wantErr=%v, got %v", tc.val, tc.wantErr, resp.Diagnostics)
+		}
+	}
+	// Null/unknown stay untouched on both validators.
+	for _, v := range []validator.String{gptV, mbrV} {
+		for _, val := range []types.String{types.StringNull(), types.StringUnknown()} {
+			resp := &validator.StringResponse{}
+			v.ValidateString(ctx, validator.StringRequest{Path: path.Root("gpt_type"), ConfigValue: val}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Errorf("null/unknown must not be rejected, got %v", resp.Diagnostics)
+			}
+		}
+	}
+}
+
 func partitionTestConfig(t *testing.T, overrides map[string]tftypes.Value) tfsdk.Config {
 	t.Helper()
 	s := windowsPartitionSchemaDefinition(context.Background())
