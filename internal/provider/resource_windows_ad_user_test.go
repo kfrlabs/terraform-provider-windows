@@ -517,6 +517,50 @@ func TestADUserSchema_PasswordWoVersionRange(t *testing.T) {
 	}
 }
 
+// TestADUserSchema_ClearLDAPNamesInDescriptions pins the -Clear LDAP
+// display names documented in the schema descriptions to the names
+// Set-ADUser -Clear actually accepts (review Medium 1): otherName is
+// middleName, organization is o, office is
+// physicalDeliveryOfficeName and logon_workstations clears via
+// userWorkStations as a comma-separated string.
+func TestADUserSchema_ClearLDAPNamesInDescriptions(t *testing.T) {
+	s := adUserTestSchema(t)
+	strDesc := func(name string) string {
+		a, ok := s.Attributes[name].(rschema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s is %T, want StringAttribute", name, s.Attributes[name])
+		}
+		return a.Description
+	}
+	for _, tc := range []struct {
+		attr, want, notWant string
+	}{
+		{"other_name", "Clear via -Clear middleName.", "Clear via -Clear otherName"},
+		{"organization", "Clear via -Clear o.", "Clear via -Clear organization"},
+		{"office", "Clear via -Clear physicalDeliveryOfficeName.", "Clear via -Clear office"},
+	} {
+		desc := strDesc(tc.attr)
+		if !strings.Contains(desc, tc.want) {
+			t.Errorf("%s description %q must contain %q", tc.attr, desc, tc.want)
+		}
+		if strings.Contains(desc, tc.notWant) {
+			t.Errorf("%s description %q must not contain the wrong LDAP name %q", tc.attr, desc, tc.notWant)
+		}
+	}
+	lw, ok := s.Attributes["logon_workstations"].(rschema.ListAttribute)
+	if !ok {
+		t.Fatalf("logon_workstations is %T, want ListAttribute", s.Attributes["logon_workstations"])
+	}
+	for _, want := range []string{"comma-separated string", "-Clear userWorkStations"} {
+		if !strings.Contains(lw.Description, want) {
+			t.Errorf("logon_workstations description %q must contain %q", lw.Description, want)
+		}
+	}
+	if strings.Contains(lw.Description, "string[]") {
+		t.Errorf("logon_workstations description %q must not claim string[] (AD stores one comma-separated string)", lw.Description)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Validators (direct + via schema)
 // ---------------------------------------------------------------------------

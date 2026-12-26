@@ -552,6 +552,7 @@ func TestBuildADUserCreateBody(t *testing.T) {
 		"$__params['LogonWorkstations'] = 'WS01,WS02'",
 		"PassThru = $true", // New-ADUser must return the created object
 		"New-ADUser @__AdCommon @__params",
+		"$__created.ObjectGuid", // re-read addresses the PassThru output by GUID
 		"Get-ADUserData $__fresh",
 		adUserPropertiesPS,
 	} {

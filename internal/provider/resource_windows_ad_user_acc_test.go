@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -168,11 +169,50 @@ func adUserAccInputFromState(st *winclient.ADUserState) winclient.ADUserInput {
 
 var adUserAccGUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+// accADUserDomainRootDN returns the longest suffix of dn made only of
+// DC= RDNs (the domain naming context), preserving the original DN
+// text. It splits on unescaped commas only, so an RDN value such as
+// "Sales\, EMEA" stays one segment. Returns "" when dn has no DC
+// suffix (not a DN under a domain root).
+func accADUserDomainRootDN(dn string) string {
+	type rdn struct {
+		text  string
+		start int
+	}
+	var rdns []rdn
+	segStart := 0
+	for i := 0; i < len(dn); i++ {
+		if dn[i] == '\\' {
+			i++
+			continue
+		}
+		if dn[i] == ',' {
+			rdns = append(rdns, rdn{text: dn[segStart:i], start: segStart})
+			segStart = i + 1
+		}
+	}
+	rdns = append(rdns, rdn{text: dn[segStart:], start: segStart})
+
+	start := len(rdns)
+	for start > 0 {
+		seg := strings.TrimSpace(rdns[start-1].text)
+		eq := strings.Index(seg, "=")
+		if eq <= 0 || !strings.EqualFold(seg[:eq], "DC") {
+			break
+		}
+		start--
+	}
+	if start >= len(rdns) {
+		return ""
+	}
+	return strings.TrimLeft(dn[rdns[start].start:], " ")
+}
+
 // TestAccWindowsADUser_Basic — create (disabled, WriteOnly password) + read
 // back of every computed identity attribute + empty second plan.
-// NOTE: change_password_at_logon is intentionally not configured/asserted
-// here; its pwdLastSet derivation needs LAB confirmation (spec settled
-// point 2) and is covered at unit level. Do not block on it in this suite.
+// NOTE: change_password_at_logon is intentionally not configured here;
+// its pwdLastSet derivation is asserted against a live DC in
+// TestAccWindowsADUser_ChangePasswordAtLogonRoundTrip.
 func TestAccWindowsADUser_Basic(t *testing.T) {
 	testAccADUserPreCheck(t)
 
@@ -626,6 +666,286 @@ resource "windows_ad_user" "bad" {
 }
 `, sam, sam),
 				ExpectError: regexp.MustCompile(`cannot both be true`),
+			},
+		},
+	})
+}
+
+// TestAccWindowsADUser_Move — a path change moves the object in place
+// via Move-ADObject: objectGUID and SID stay stable, the DN suffix
+// follows the new container, and moving back converges with an empty
+// plan. There is no windows_ad_organizational_unit resource in this
+// branch and the lab DC's containers cannot be assumed, so the two
+// containers are discovered first with a throwaway probe user created
+// through the winclient directly (its default container is where
+// New-ADUser without -Path lands users; the domain root is always a
+// valid Move-ADObject target distinct from it, or CN=Users,<root>
+// when the default already is the root).
+func TestAccWindowsADUser_Move(t *testing.T) {
+	testAccADUserPreCheck(t)
+
+	probeSAM := adUserAccSAM("mv0")
+	probeClient := accADUserClient(t)
+	probe, err := probeClient.Create(context.Background(), winclient.ADUserInput{
+		Name:                probeSAM,
+		SamAccountName:      probeSAM,
+		PasswordNotRequired: true,
+	}, "")
+	if err != nil || probe == nil {
+		t.Fatalf("move probe create: state=%v err=%v", probe, err)
+	}
+	defer func() {
+		if derr := probeClient.Delete(context.Background(), probe.ID); derr != nil {
+			t.Logf("move probe cleanup delete %q: %v", probe.ID, derr)
+		}
+	}()
+
+	homePath := probe.Path
+	rootDN := accADUserDomainRootDN(homePath)
+	if homePath == "" || rootDN == "" {
+		t.Skipf("move test: cannot derive a domain-root container from probe path %q", homePath)
+	}
+	targetPath := rootDN
+	if targetPath == homePath {
+		targetPath = "CN=Users," + rootDN
+	}
+	if targetPath == homePath {
+		t.Skipf("move test: no container distinct from probe path %q found", homePath)
+	}
+
+	sam := adUserAccSAM("mov")
+	var movedID, movedSID string
+	cfg := func(p string) string {
+		pathLine := ""
+		if p != "" {
+			pathLine = fmt.Sprintf("  path = %q\n", p)
+		}
+		return fmt.Sprintf(`
+resource "windows_ad_user" "mov" {
+  name                = %q
+  sam_account_name    = %q
+%s  enabled             = false
+  password_wo         = "Xq9!vB7#mZ2$pL8wQ3nR7"
+  password_wo_version = 1
+}
+`, sam, sam, pathLine)
+	}
+	checkStableIdentity := func(wantPath string) resource.TestCheckFunc {
+		return resource.ComposeTestCheckFunc(
+			resource.TestCheckResourceAttr("windows_ad_user.mov", "path", wantPath),
+			resource.TestCheckResourceAttrWith("windows_ad_user.mov", "distinguished_name", func(v string) error {
+				if !strings.HasSuffix(v, ","+wantPath) {
+					return fmt.Errorf("distinguished_name %q does not end with path %q", v, wantPath)
+				}
+				return nil
+			}),
+			resource.TestCheckResourceAttrWith("windows_ad_user.mov", "id", func(v string) error {
+				if movedID == "" {
+					movedID = v
+					return nil
+				}
+				if v != movedID {
+					return fmt.Errorf("objectGUID changed on move: %q -> %q", movedID, v)
+				}
+				return nil
+			}),
+			resource.TestCheckResourceAttrWith("windows_ad_user.mov", "sid", func(v string) error {
+				if movedSID == "" {
+					movedSID = v
+					return nil
+				}
+				if v != movedSID {
+					return fmt.Errorf("SID changed on move: %q -> %q", movedSID, v)
+				}
+				return nil
+			}),
+		)
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckADUserDestroyed,
+		Steps: []resource.TestStep{
+			{
+				// No path configured: AD's default container, which
+				// the probe showed is homePath.
+				Config: cfg(""),
+				Check:  checkStableIdentity(homePath),
+			},
+			{
+				// Move to the other discovered container.
+				Config: cfg(targetPath),
+				Check:  checkStableIdentity(targetPath),
+			},
+			{
+				// Move back home.
+				Config: cfg(homePath),
+				Check:  checkStableIdentity(homePath),
+			},
+			{
+				Config:   cfg(homePath),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsADUser_PasswordPolicyPartialFailure — a domain
+// password-policy rejection at create is the ADR-0012 partial
+// failure: New-ADUser has already created the (disabled) account
+// when Set-ADAccountPassword -Reset fails, so the provider persists
+// the observed disabled account with password_wo_version NOT
+// advanced (still null). The assertions are layered because
+// TestStep.Check does not run on an ExpectError step:
+//   - step 2 PreConfig reads the account back out-of-band and fails
+//     the test unless it exists and is disabled on the DC;
+//   - step 2 pairs the persisted state (enabled=false) with a
+//     config that only differs in password_wo_version (1), so
+//     ExpectNonEmptyPlan can only pass if the version marker stayed
+//     null — an advanced marker would produce an empty plan;
+//   - step 3 retries with a compliant password at the SAME version
+//     (1): it converges and enables the account only because the
+//     rotation still diffs. A recreate would fail already_exists.
+//
+// The weak password violates both the length and complexity parts
+// of the default domain policy on any stock DC.
+func TestAccWindowsADUser_PasswordPolicyPartialFailure(t *testing.T) {
+	testAccADUserPreCheck(t)
+
+	sam := adUserAccSAM("ppf")
+	cfg := func(pw string, enabled bool) string {
+		return fmt.Sprintf(`
+resource "windows_ad_user" "ppf" {
+  name                = %q
+  sam_account_name    = %q
+  enabled             = %t
+  password_wo         = %q
+  password_wo_version = 1
+}
+`, sam, sam, enabled, pw)
+	}
+	const strongPassword = "Xq9!vB7#mZ2$pL8wQ3nR7"
+	var probeID string
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckADUserDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config:      cfg("weak", true),
+				ExpectError: regexp.MustCompile(`(?i)password_policy|does not meet`),
+			},
+			{
+				PreConfig: func() {
+					c := accADUserClient(t)
+					st, err := c.Read(context.Background(), sam)
+					if err != nil || st == nil {
+						t.Fatalf("partial-failure probe read: state=%v err=%v", st, err)
+					}
+					probeID = st.ID
+					if st.Enabled {
+						t.Fatalf("persisted account must stay disabled after a password-policy rejection, got enabled=true (id %s)", st.ID)
+					}
+				},
+				// enabled=false matches the persisted disabled
+				// account, so the version marker (config 1 vs
+				// persisted null) is the only planned diff.
+				Config:             cfg(strongPassword, false),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfg(strongPassword, true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ad_user.ppf", "enabled", "true"),
+					resource.TestCheckResourceAttr("windows_ad_user.ppf", "password_wo_version", "1"),
+					resource.TestCheckNoResourceAttr("windows_ad_user.ppf", "password_wo"),
+					resource.TestCheckResourceAttrWith("windows_ad_user.ppf", "id", func(v string) error {
+						if probeID == "" {
+							return fmt.Errorf("partial-failure probe did not capture an id")
+						}
+						if v != probeID {
+							return fmt.Errorf("recovery recreated the account: probe id %q != state id %q", probeID, v)
+						}
+						return nil
+					}),
+				),
+			},
+			{
+				Config:   cfg(strongPassword, true),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsADUser_ChangePasswordAtLogonRoundTrip — explicit
+// change_password_at_logon round-trip against a live DC (review
+// Medium 3): true at create reads back true (pwdLastSet derivation),
+// toggling false/true applies in place, a same-apply password
+// rotation with planned=true re-sends the trailing
+// -ChangePasswordAtLogon phase (the reset alone would clear
+// must-change), and every step converges with an empty follow-up
+// plan. Nobody signs in during this test, so no post-logon
+// true->false diff can appear (spec settled point 2).
+func TestAccWindowsADUser_ChangePasswordAtLogonRoundTrip(t *testing.T) {
+	testAccADUserPreCheck(t)
+
+	sam := adUserAccSAM("cpl")
+	cfg := func(cpl bool, pw string, ver int) string {
+		return fmt.Sprintf(`
+resource "windows_ad_user" "cpl" {
+  name                     = %q
+  sam_account_name         = %q
+  enabled                  = false
+  change_password_at_logon = %t
+  password_wo              = %q
+  password_wo_version      = %d
+}
+`, sam, sam, cpl, pw, ver)
+	}
+	const strongPassword = "Xq9!vB7#mZ2$pL8wQ3nR7"
+	const rotatedPassword = "Zr4!kT8#wP5$vN2xQ9mL6"
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckADUserDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(true, strongPassword, 1),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ad_user.cpl", "change_password_at_logon", "true"),
+					resource.TestCheckResourceAttr("windows_ad_user.cpl", "password_wo_version", "1"),
+				),
+			},
+			{
+				// Second plan empty before any logon occurs.
+				Config:   cfg(true, strongPassword, 1),
+				PlanOnly: true,
+			},
+			{
+				Config: cfg(false, strongPassword, 1),
+				Check: resource.TestCheckResourceAttr(
+					"windows_ad_user.cpl", "change_password_at_logon", "false"),
+			},
+			{
+				Config: cfg(true, strongPassword, 1),
+				Check: resource.TestCheckResourceAttr(
+					"windows_ad_user.cpl", "change_password_at_logon", "true"),
+			},
+			{
+				// Rotation with planned=true (prior=true): the
+				// reset clears pwdLastSet, so the trailing phase
+				// must re-force must-change at next logon.
+				Config: cfg(true, rotatedPassword, 2),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ad_user.cpl", "change_password_at_logon", "true"),
+					resource.TestCheckResourceAttr("windows_ad_user.cpl", "password_wo_version", "2"),
+				),
+			},
+			{
+				Config:   cfg(true, rotatedPassword, 2),
+				PlanOnly: true,
 			},
 		},
 	})
