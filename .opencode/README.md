@@ -43,6 +43,20 @@ every criterion to the proof in the reports (`proven_lab` / `proven_unit` /
 the unproven criteria listed. When acceptance ran, the verdict is versioned
 as `test/acc/<r>/evidence-<n>.yaml` (schema in `docs/acc-lab.md`).
 
+## `/fix-issues` — queue of issues, one by one, to PR and merge
+
+Meta-command (`commands/fix-issues.md`), the issue-level counterpart of
+`/terraform/acc-all`: builds a queue from `ISSUES=<n,n,…>`, `LABEL=<label>`
+(`LIMIT=<n>`) or `RANGE=<a-b>`, then applies `/fix-issue` strictly one
+issue at a time — each PR waits for its required checks (bounded poll),
+passes a final residual-checklist review and the `closes_allowed`
+coherence check, and with `MERGE=auto` (default) is squash-merged and its
+branch deleted before the next issue branches from the synced `main`.
+`MERGE=manual` pauses at the open PR; `ON_FAILURE=stop|skip` (default
+`stop`) governs failures, which are never skipped silently. State lives in
+`work/fix-issues/<run>/queue.yaml` (gitignored); `RESUME=<run>` resumes
+without redoing merged issues, `DRY_RUN` only shows the queue.
+
 ## `/terraform/acc-resource` — acceptance campaign on one resource
 
 Orchestrator: `commands/terraform/acc-resource.md`. It runs a real Terraform CLI

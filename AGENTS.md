@@ -117,7 +117,12 @@ PowerShell, CIM, AD or a security guard closes its issue (`Closes #<n>`)
 only with traced lab proof or a versioned regression scenario
 (`test/acc/<r>/evidence-<n>.yaml`, `regress-*`); otherwise the PR uses
 `Refs #<n>` and lists the unproven criteria.** "Lab-verified" in a commit
-message is not proof.
+message is not proof. `/fix-issues ISSUES=<n,n,…>` (or `LABEL=`/`RANGE=`,
+`.opencode/commands/fix-issues.md`) chains several issues strictly one by
+one through `/fix-issue`, each PR carried through green required checks
+and final review to a squash merge before the next issue branches from
+the synced `main` (`MERGE=manual` pauses at the PR, `RESUME=<run>`
+resumes the queue).
 
 ### Acceptance campaign via `/terraform/acc-resource`
 `/terraform/acc-resource RESOURCE=windows_<name>` runs a real Terraform CLI campaign for one resource (and its twin data source) from LAB 201 against LAB 203, through the `acc/*` subagents (`lab-preflight`, `scenario-designer`, `lab-runner`, `bug-analyst`) plus `provider-coder` for fixes. Lab hosts, the Docker cross-compile recipe, the run layout and the lab safety rules live in `.opencode/docs/acc-lab.md`; regression scenarios are versioned under `test/acc/<r>/`. `/terraform/acc-cycles RESOURCE=windows_<name> [CYCLES=10]` chains several such campaigns on one branch with varied scenarios per cycle, one pushed commit per cycle and a single PR at the end.

@@ -1,6 +1,6 @@
 ---
 description: Fix ONE GitHub issue end to end (issue → risk tier → fix → tests → review → targeted acceptance → evidence verdict → PR) in an isolated worktree. The PR closes the issue only when every acceptance criterion is proven by a report, never by a claim.
-argument-hint: ISSUE=<n> [ACC=auto|true|false] [PR=true|false]
+argument-hint: ISSUE=<n> [ACC=auto|true|false] [PR=true|false] [QUEUE_RUN=<run>]
 ---
 
 You are the **orchestrator** for fixing a single GitHub issue in
@@ -28,6 +28,13 @@ Extract from `$ARGUMENTS` (a first word without `=` counts as `ISSUE`):
   Missing or non-numeric → STOP with the usage.
 - `ACC` — default `auto`. ∉ {`auto`,`true`,`false`} → STOP.
 - `PR` — default `true`.
+- `QUEUE_RUN` — driven mode, set only by `/fix-issues`
+  (`.opencode/commands/fix-issues.md`), which applies this command in
+  full per queued issue and owns the merge gate. In driven mode the
+  queue authorization replaces the one below, the worktree branches
+  from a freshly synced `main`, and the ```fix-status``` block is the
+  contract the queue parses. **`/fix-issue` never merges**, driven or
+  not: merging belongs to `/fix-issues` (or to the user by hand).
 
 Read the issue (read-only): `gh issue view <ISSUE> --json
 number,title,body,labels,state,url`. Closed issue, or an issue that is not
@@ -269,7 +276,9 @@ tier: <A|B|C>
 branch: <BRANCH>
 worktree: <WORKTREE>
 pr_url: <PR URL or empty>
+pr_number: <PR number or empty>
 closes_allowed: <bool>
+unproven_criteria: [<C ids with verdict not_proven>]
 criteria: [{id: C1, verdict: <proven_lab|proven_unit|proven_ci|not_proven|not_applicable>}]
 evidence_file: <test/acc/<r>/evidence-<ISSUE>.yaml or empty>
 leftovers: [<objects left on 203>]
