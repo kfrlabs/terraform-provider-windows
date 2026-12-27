@@ -78,6 +78,9 @@ type ManagementPath struct {
 	RouteInterfaceIndex int
 	// Source is "ssh_connection" or "tcp_connection".
 	Source string
+	// NetworkProfile is the firewall profile (Domain, Private or Public) of
+	// InterfaceIndex, empty when it could not be determined.
+	NetworkProfile string
 }
 
 // RouteCandidate describes a route about to be created or applied, for the
@@ -370,6 +373,16 @@ const mgmtPathPSBody = `
     return
   }
 
+  $netProfile = ''
+  try {
+    $connProfile = Get-NetConnectionProfile -InterfaceIndex $ipRow.InterfaceIndex -ErrorAction Stop | Select-Object -First 1
+    switch ([string]$connProfile.NetworkCategory) {
+      'Public'              { $netProfile = 'Public' }
+      'Private'             { $netProfile = 'Private' }
+      'DomainAuthenticated' { $netProfile = 'Domain' }
+    }
+  } catch { }
+
   Emit-OK ([ordered]@{
     client_ip                = [string]$clientIP
     client_port              = [int]$clientPort
@@ -381,6 +394,7 @@ const mgmtPathPSBody = `
     route_next_hop           = [string]$routeRow.NextHop
     route_interface_index    = [int]$routeRow.InterfaceIndex
     source                   = [string]$source
+    network_profile          = [string]$netProfile
   })
 }
 `
@@ -430,6 +444,7 @@ type mgmtPathJSON struct {
 	RouteNextHop           string `json:"route_next_hop"`
 	RouteInterfaceIndex    int    `json:"route_interface_index"`
 	Source                 string `json:"source"`
+	NetworkProfile         string `json:"network_profile"`
 }
 
 // ManagementPath resolves how the current SSH session reaches the host, as
@@ -528,5 +543,6 @@ func parseManagementPath(resp *Envelope, baseContext map[string]string) (*Manage
 		RouteNextHop:           j.RouteNextHop,
 		RouteInterfaceIndex:    j.RouteInterfaceIndex,
 		Source:                 j.Source,
+		NetworkProfile:         j.NetworkProfile,
 	}, nil
 }

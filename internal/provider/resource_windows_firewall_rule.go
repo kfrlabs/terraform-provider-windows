@@ -142,11 +142,14 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"deleting the inbound `Allow` rule covering it, is refused fail-closed, as is any " +
 			"such operation when the management path cannot be determined. The guard is " +
 			"profile-blind: it does not determine which firewall profile the SSH session uses, " +
-			"so it can refuse a rule that would not actually have blocked this session. It " +
-			"likewise ignores `profile`, local/remote address, program, service and " +
-			"interface-type scoping: a scoping-narrowing update to a covering `Allow` may " +
-			"pass unrefused, while a scoped `Block` rule may be refused despite not covering " +
-			"this session. Deleting or disabling a covering `Allow` is refused without " +
+			"so it can refuse a rule that would not actually have blocked this session. `Block` " +
+			"rules are also judged without local/remote address, program, service and " +
+			"interface-type scoping, so a scoped `Block` rule may be refused despite not covering " +
+			"this session. An update narrowing the scope of a covering `Allow` (`profile`, " +
+			"local/remote address, remote port, program, service or interface type) is refused " +
+			"unless the new value provably still admits this session; for `remote_port` only " +
+			"`Any` or a range containing the client port qualifies. " +
+			"Deleting or disabling a covering `Allow` is refused without " +
 			"enumerating other rules, even if another `Allow` also covers the SSH port. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply " +
 			"and still end in an apply error (transport lost, timeout), and the host must " +

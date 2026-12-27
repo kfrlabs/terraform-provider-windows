@@ -51,6 +51,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#648): the anti-lockout guard now refuses
+  updates that narrow the scope (profile, local/remote address, remote
+  port, program, service, interface type) of an inbound Allow rule
+  covering the SSH session, unless the new value provably still admits
+  it. Some updates that applied before are now refused;
+  `unsafe_skip_management_check = true` remains the opt-out.
 - `windows_environment_variable` (#574): `value` is now Sensitive on
   the resource and the data source (redacted in plan/apply output)
   and a write-only variant exists: `value_wo` + `value_wo_version`,
