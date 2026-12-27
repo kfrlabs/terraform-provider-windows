@@ -1,6 +1,7 @@
 // Scope-aware part of the windows_firewall_rule anti-lockout guard (#648):
 // narrowing a covering Allow by address, remote port, program, service,
-// profile or interface type cuts the SSH session just like deleting it.
+// profile, interface type or edge traversal policy cuts the SSH session
+// just like deleting it.
 package winclient
 
 import (
@@ -15,7 +16,11 @@ import (
 // false; keywords and unparseable tokens count as admitting. The service
 // axis never proves exclusion here: the running sshd may be served by a
 // service other than the conventional "sshd" name, so it stays admissible
-// and the new value is still judged provably in firewallNarrowedScope.
+// and the new value is still judged provably in firewallNarrowedScope. The
+// program axis likewise never proves exclusion (#684: spelling is not
+// identity — see firewallProgramMayAdmit). The address axes can prove
+// exclusion because their tokens are parsed semantically (literal IPs,
+// CIDRs and ranges), not compared as spellings.
 func firewallPriorScopeMayAdmit(prior *FirewallRuleState, mp *ManagementPath) bool {
 	return (prior.Program == "" || firewallProgramMayAdmit(prior.Program, mp)) &&
 		!firewallAddressesExclude(prior.RemoteAddress, mp.ClientIP) &&
@@ -53,7 +58,25 @@ func firewallNarrowedScope(prior *FirewallRuleState, input FirewallRuleInput, mp
 	add("interface_type",
 		input.InterfaceType != "" && !strings.EqualFold(input.InterfaceType, prior.InterfaceType),
 		strings.EqualFold(input.InterfaceType, "Any"))
+	// Edge traversal (#684): Allow -> Block (or to a deferring policy,
+	// whose decision is made outside this rule) cannot be proven to
+	// still admit the session, so it is a narrowing like every other
+	// axis. An empty input is retained host-side and unchanged. The
+	// reverse (Block -> Allow) widens and is not flagged.
+	add("edge_traversal_policy",
+		input.EdgeTraversalPolicy != "" &&
+			!strings.EqualFold(strings.TrimSpace(input.EdgeTraversalPolicy), strings.TrimSpace(prior.EdgeTraversalPolicy)),
+		firewallEdgeTraversalProvablyAdmits(input.EdgeTraversalPolicy))
 	return out
+}
+
+// firewallEdgeTraversalProvablyAdmits reports whether an edge traversal
+// policy provably admits edge-traversal traffic: only Allow does. Block
+// explicitly rejects it, and DeferToUser/DeferToApp defer the decision to
+// the user/application outside this rule, so neither proves the session
+// still gets through.
+func firewallEdgeTraversalProvablyAdmits(policy string) bool {
+	return strings.EqualFold(strings.TrimSpace(policy), "Allow")
 }
 
 func canonicalFirewallScopeAddress(v string) string {
@@ -66,11 +89,34 @@ func firewallListChanged(prior, input []string, canonicalise func(string) string
 }
 
 // firewallProgramMayAdmit is the conservative counterpart of
-// firewallProgramProvablyAdmits for the observed prior rule: exclusion is
-// only proven when the probed sshd path is known and the program is a
-// concrete path different from it. A missing probe, an unexpanded
-// %VAR% token, or a bare file name proves nothing (the running binary
-// may have been renamed), so those count as admitting.
+// firewallProgramProvablyAdmits for the observed prior rule (#684).
+//
+// Identity is not spelling. The management-path probe reports the sshd
+// path as a process-path spelling (the listener's (Get-Process).Path in
+// mgmtpath.go); a rule's program value is just another spelling stored
+// host-side. Two different spellings can name the same file: a junction
+// or other reparse directory (C:\Link\sshd.exe -> the real sshd
+// directory), a symlink or hardlink (C:\app.exe hardlinked to sshd.exe),
+// 8.3 short names (OPENSH~1, SSHD~1.EXE), forward slashes, \\?\ extended
+// prefixes, or drive/volume mount points. String inequality therefore
+// proves nothing about identity on the remote host.
+//
+// Proving a genuinely different program would require resolving both
+// files host-side (final-path / reparse resolution, e.g.
+// GetFinalPathNameByHandle, plus 8.3 expansion) where the filesystem
+// actually lives, falling back to may-admit on any resolution failure.
+// The shared probe does no such final-path resolution for arbitrary rule
+// programs, and this provider process does not run on that filesystem, so
+// no Go-side spelling comparison can disprove identity. Until a host-side
+// canonicaliser exists, every program counts as may-admit on the prior
+// side — mirroring the service axis, which likewise never proves
+// exclusion from a different name. The documented consequence (the
+// fail-closed trade-off of this tier-A guard): narrowing even a genuinely
+// different program's rule (e.g. remote_address on C:\Other\other.exe) is
+// refused when its ports cover the SSH port, unless
+// unsafe_skip_management_check is set. That over-refusal is safe; the
+// previous behaviour let an alias-spelled sshd rule be narrowed past the
+// guard and cut the session.
 func firewallProgramMayAdmit(program string, mp *ManagementPath) bool {
 	if strings.EqualFold(program, "Any") || program == "*" {
 		return true
@@ -78,15 +124,24 @@ func firewallProgramMayAdmit(program string, mp *ManagementPath) bool {
 	if firewallProgramProvablyAdmits(program, mp) {
 		return true
 	}
-	if mp.SSHDPath == "" || strings.Contains(program, "%") ||
-		!strings.ContainsAny(program, `\/`) {
-		return true
-	}
-	return false
+	// #684: fall through to may-admit. Inequality against the probed
+	// sshd spelling does NOT prove a different file (junction / 8.3 /
+	// slash / \\?\ aliases may still be the sshd binary), so exclusion
+	// is never proven here.
+	return true
 }
 
-// firewallProgramProvablyAdmits accepts Any or the full path of the sshd
-// serving the session; another file merely named sshd.exe proves nothing.
+// firewallProgramProvablyAdmits accepts Any or a spelling that is
+// lexically the full path of the sshd serving the session; another file
+// merely named sshd.exe proves nothing. Only lexical normalisations that
+// Windows treats as the same spelling (see
+// canonicalFirewallProgramSpelling) are applied, plus expansion of the
+// known %SystemRoot%/%windir%/%ProgramFiles% prefixes from the probe.
+// Positive proof only: equality after those normalisations proves the
+// same path, but inequality proves nothing — junction/8.3/hardlink
+// aliases of sshd do not admit provably here and are refused fail-closed
+// on the proposed side, while counting as may-admit on the prior side
+// (firewallProgramMayAdmit).
 func firewallProgramProvablyAdmits(program string, mp *ManagementPath) bool {
 	if strings.EqualFold(program, "Any") || program == "*" {
 		return true
@@ -99,7 +154,56 @@ func firewallProgramProvablyAdmits(program string, mp *ManagementPath) bool {
 			break
 		}
 	}
-	return mp.SSHDPath != "" && strings.EqualFold(program, mp.SSHDPath)
+	return mp.SSHDPath != "" &&
+		strings.EqualFold(canonicalFirewallProgramSpelling(program), canonicalFirewallProgramSpelling(mp.SSHDPath))
+}
+
+// canonicalFirewallProgramSpelling normalises only lexical spellings
+// Windows treats as the same path: forward slashes become backslashes,
+// the \\?\ and \\.\ extended-length prefixes (and \\?\UNC\) are stripped,
+// duplicate separators collapse, and a trailing separator is dropped.
+// It deliberately does NOT resolve junctions/reparse points, 8.3 short
+// names, symlinks/hardlinks or "." / ".." segments ('..' through a
+// junction resolves to the target's parent, not the lexical parent, so
+// lexical cleaning there would be unsound) — those need host-side
+// final-path resolution, and inequality after this normalisation proves
+// nothing about identity (#684).
+func canonicalFirewallProgramSpelling(p string) string {
+	p = strings.ReplaceAll(p, "/", `\`)
+	switch {
+	case strings.HasPrefix(p, `\\?\UNC\`):
+		p = `\\` + p[len(`\\?\UNC\`):]
+	case strings.HasPrefix(p, `\\?\`):
+		p = p[len(`\\?\`):]
+	case strings.HasPrefix(p, `\\.\`):
+		p = p[len(`\\.\`):]
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	prevSlash := false
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\\' {
+			if prevSlash && !(b.Len() == 1 && i == 1) {
+				continue // duplicate separator; the i==1 case keeps a leading UNC "\\"
+			}
+			prevSlash = true
+		} else {
+			prevSlash = false
+		}
+		b.WriteByte(c)
+	}
+	p = b.String()
+	for len(p) > 1 && strings.HasSuffix(p, `\`) {
+		if len(p) == 3 && p[1] == ':' {
+			break // drive root, e.g. C:\
+		}
+		if p == `\\` {
+			break
+		}
+		p = p[:len(p)-1]
+	}
+	return p
 }
 
 func firewallServiceAdmitsSSHD(service string) bool {

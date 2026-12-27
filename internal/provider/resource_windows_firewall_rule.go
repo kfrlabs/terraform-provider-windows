@@ -146,9 +146,11 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"rules are also judged without local/remote address, program, service and " +
 			"interface-type scoping, so a scoped `Block` rule may be refused despite not covering " +
 			"this session. An update narrowing the scope of a covering `Allow` (`profile`, " +
-			"local/remote address, remote port, program, service or interface type) is refused " +
+			"local/remote address, remote port, program, service, interface type or " +
+			"edge_traversal_policy) is refused " +
 			"unless the new value provably still admits this session; for `remote_port` only " +
-			"`Any` or a range covering `1024-65535` qualifies, and for `program` only `Any` or " +
+			"`Any` or a range covering `1024-65535` qualifies, for `edge_traversal_policy` only " +
+			"`Allow` qualifies, and for `program` only `Any` or " +
 			"the full path of the running `sshd`. " +
 			"Deleting or disabling a covering `Allow` is refused without " +
 			"enumerating other rules, even if another `Allow` also covers the SSH port. " +

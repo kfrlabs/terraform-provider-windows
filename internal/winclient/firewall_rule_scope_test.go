@@ -36,6 +36,31 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 		{name: "program", edit: func(i *FirewallRuleInput) { i.Program = `C:\Other\other.exe` }, refused: "program"},
 		{name: "service", edit: func(i *FirewallRuleInput) { i.Service = "W32Time" }, refused: "service"},
 		{name: "interface_type", edit: func(i *FirewallRuleInput) { i.InterfaceType = "Wireless" }, refused: "interface_type"},
+		{
+			// #684 companion: Allow -> Block on a covering rule is a
+			// narrowing like every other axis.
+			name:    "edge_traversal_policy Allow to Block",
+			prior:   func(m map[string]any) { m["edge_traversal_policy"] = "Allow" },
+			edit:    func(i *FirewallRuleInput) { i.EdgeTraversalPolicy = "Block" },
+			refused: "edge_traversal_policy",
+		},
+		{
+			name:  "edge_traversal_policy Allow unchanged",
+			prior: func(m map[string]any) { m["edge_traversal_policy"] = "Allow" },
+			edit:  func(i *FirewallRuleInput) { i.EdgeTraversalPolicy = "allow" },
+		},
+		{
+			name: "edge_traversal_policy Block to Allow widening",
+			edit: func(i *FirewallRuleInput) { i.EdgeTraversalPolicy = "Allow" },
+		},
+		{
+			// Deferring policies decide outside this rule, so they do
+			// not provably admit either.
+			name:    "edge_traversal_policy Allow to DeferToUser",
+			prior:   func(m map[string]any) { m["edge_traversal_policy"] = "Allow" },
+			edit:    func(i *FirewallRuleInput) { i.EdgeTraversalPolicy = "DeferToUser" },
+			refused: "edge_traversal_policy",
+		},
 		{name: "profile excluding session", profile: "Public", edit: func(i *FirewallRuleInput) { i.Profile = []string{"Domain"} }, refused: "profile"},
 		{name: "profile with unknown session", edit: func(i *FirewallRuleInput) { i.Profile = []string{"Domain"} }, refused: "profile"},
 		{name: "profile containing session", profile: "Domain", edit: func(i *FirewallRuleInput) { i.Profile = []string{"Domain", "Private"} }},
@@ -45,6 +70,20 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 		{name: "remote_port all non-privileged ports", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"1024-65535"} }},
 		{name: "program sshd", edit: func(i *FirewallRuleInput) { i.Program = `C:\Windows\System32\OpenSSH\sshd.exe` }},
 		{name: "program sshd via SystemRoot", edit: func(i *FirewallRuleInput) { i.Program = `%systemroot%\system32\OpenSSH\sshd.exe` }},
+		{name: "program sshd forward-slash spelling", edit: func(i *FirewallRuleInput) { i.Program = `C:/Windows/System32/OpenSSH/sshd.exe` }},
+		// No extended-length (\\?\) proposed-side case here: '?' is a
+		// rejected wildcard in a declared program (ValidateFirewallProgram),
+		// so such a spelling can only appear in a host-read prior rule —
+		// covered by the prior-side cases below and the direct
+		// firewallProgramProvablyAdmits lexical test.
+		{
+			// 8.3 identity can only be resolved host-side; Go-side
+			// spelling equality cannot prove it, so the proposed side
+			// refuses fail-closed (the prior side counts it may-admit).
+			name:    "program sshd 8.3 spelling not provable Go-side",
+			edit:    func(i *FirewallRuleInput) { i.Program = `C:\Windows\System32\OPENSH~1\sshd.exe` },
+			refused: "program",
+		},
 		{name: "program sshd at another path", edit: func(i *FirewallRuleInput) { i.Program = `C:\Temp\sshd.exe` }, refused: "program"},
 		{name: "service sshd", edit: func(i *FirewallRuleInput) { i.Service = "sshd" }},
 		{
@@ -53,9 +92,42 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 			edit:  func(i *FirewallRuleInput) { i.RemoteAddress = []string{"localsubnet"}; i.Description = "new" },
 		},
 		{
-			name:  "prior scope already excludes session",
-			prior: func(m map[string]any) { m["program"] = `C:\app.exe` },
-			edit:  func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			// #684: a genuinely different program spelling still counts
+			// as may-admit (fail closed). Go-side string inequality
+			// cannot prove C:\app.exe is not a hardlink/symlink/junction
+			// alias of the running sshd on the remote filesystem, so
+			// narrowing this rule's remote_address is refused; the
+			// documented escape hatch is unsafe_skip_management_check.
+			name:    "prior program genuinely different fails closed",
+			prior:   func(m map[string]any) { m["program"] = `C:\app.exe` },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
+		{
+			// #684: a junction-style alias of the probed sshd path must
+			// count as may-admit, not as proven exclusion.
+			name:    "prior program junction alias of sshd",
+			prior:   func(m map[string]any) { m["program"] = `C:\Links\sshd.exe` },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
+		{
+			name:    "prior program 8.3 alias of sshd",
+			prior:   func(m map[string]any) { m["program"] = `C:\Windows\System32\OPENSH~1\sshd.exe` },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
+		{
+			name:    "prior program forward-slash alias of sshd",
+			prior:   func(m map[string]any) { m["program"] = `C:/Windows/System32/OpenSSH/sshd.exe` },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
+		{
+			name:    "prior program extended-length alias of sshd",
+			prior:   func(m map[string]any) { m["program"] = `\\?\C:\Windows\System32\OpenSSH\sshd.exe` },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
 		},
 		{
 			// A renamed sshd binary must not let the prior gate conclude
@@ -119,5 +191,92 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 				t.Errorf("only the prior read may run, got %d dispatches", runs)
 			}
 		})
+	}
+}
+
+// #684: on the prior side, no program spelling proves exclusion. Identity
+// (junction/reparse, 8.3, hardlink, slash or \\?\ aliases) can only be
+// resolved on the remote filesystem, so every spelling — including a
+// genuinely different program — counts as may-admit, mirroring the
+// service axis.
+func TestFirewallProgramMayAdmitNeverProvesExclusionBySpelling(t *testing.T) {
+	mp := testManagementPath()
+	mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+	mp.SystemRoot = `C:\Windows`
+	for _, program := range []string{
+		"Any",
+		"*",
+		"",
+		`C:\Windows\System32\OpenSSH\sshd.exe`,
+		`C:\Links\sshd.exe`,                      // junction-style alias
+		`C:\Windows\System32\OPENSH~1\sshd.exe`,  // 8.3 directory
+		`C:\Windows\System32\OpenSSH\SSHD~1.EXE`, // 8.3 leaf
+		`C:/Windows/System32/OpenSSH/sshd.exe`,   // forward slashes
+		`\\?\C:\Windows\System32\OpenSSH\sshd.exe`, // extended-length prefix
+		`%SystemRoot%\System32\OpenSSH\sshd.exe`,
+		`%UnknownVar%\sshd.exe`,
+		`sshd.exe`,
+		`C:\Other\other.exe`, // genuinely different: still fail-closed may-admit
+		`C:\app.exe`,
+	} {
+		if !firewallProgramMayAdmit(program, mp) {
+			t.Errorf("firewallProgramMayAdmit(%q) = false, want true (spelling inequality never proves exclusion)", program)
+		}
+	}
+}
+
+// Positive proof on the proposed side is lexical only: exact, slash-,
+// prefix- and duplicate-separator variants of the probed path (and the
+// %SystemRoot% expansion) prove admission; junction/8.3 aliases and
+// genuinely different paths do not (they refuse fail-closed there).
+func TestFirewallProgramProvablyAdmitsLexicalSpellings(t *testing.T) {
+	mp := testManagementPath()
+	mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+	mp.SystemRoot = `C:\Windows`
+	cases := []struct {
+		program string
+		want    bool
+	}{
+		{"Any", true},
+		{"*", true},
+		{`C:\Windows\System32\OpenSSH\sshd.exe`, true},
+		{`c:/windows/system32/openssh/sshd.exe`, true},
+		{`\\?\C:\Windows\System32\OpenSSH\sshd.exe`, true},
+		{`\\.\C:\Windows\System32\OpenSSH\sshd.exe`, true},
+		{`C:\\Windows\\System32\\OpenSSH\\sshd.exe`, true},
+		{`%SystemRoot%\System32\OpenSSH\sshd.exe`, true},
+		{`%windir%\System32\OpenSSH\sshd.exe`, true},
+		{`C:\Links\sshd.exe`, false}, // junction: needs host-side resolution
+		{`C:\Windows\System32\OPENSH~1\sshd.exe`, false},
+		{`C:\Windows\System32\OpenSSH\SSHD~1.EXE`, false},
+		{`C:\Other\other.exe`, false},
+		{`C:\Temp\sshd.exe`, false},
+		{`sshd.exe`, false},
+		{``, false},
+	}
+	for _, tc := range cases {
+		if got := firewallProgramProvablyAdmits(tc.program, mp); got != tc.want {
+			t.Errorf("firewallProgramProvablyAdmits(%q) = %v, want %v", tc.program, got, tc.want)
+		}
+	}
+}
+
+func TestFirewallEdgeTraversalProvablyAdmits(t *testing.T) {
+	cases := []struct {
+		policy string
+		want   bool
+	}{
+		{"Allow", true},
+		{"allow", true},
+		{" Allow ", true},
+		{"Block", false},
+		{"DeferToUser", false},
+		{"DeferToApp", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := firewallEdgeTraversalProvablyAdmits(tc.policy); got != tc.want {
+			t.Errorf("firewallEdgeTraversalProvablyAdmits(%q) = %v, want %v", tc.policy, got, tc.want)
+		}
 	}
 }
