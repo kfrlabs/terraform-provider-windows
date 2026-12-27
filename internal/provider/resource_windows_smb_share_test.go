@@ -22,6 +22,9 @@
 //	Read (error)             — client error produces diagnostic
 //	Update (happy)           — authoritative settings forwarded incl. ManageAccess
 //	Update (unmanaged)       — all-null sets forward ManageAccess=false
+//	ObservedAccess (#653)    — computed mirror in both modes, unmanaged
+//	                           broad-access warning, SID fallback, empty set
+//	ModifyPlan (#653)        — conditional warning for undecided access sets
 //	Update (not found)       — diagnostic, no silent recreate
 //	Delete (happy / error)
 //	ImportState (happy)      — access sets start unmanaged (null)
@@ -110,6 +113,7 @@ func smbObjType() tftypes.Object {
 		"change_access":           smbSetType(),
 		"read_access":             smbSetType(),
 		"no_access":               smbSetType(),
+		"observed_access":         smbSetType(),
 		"special":                 tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
@@ -153,6 +157,7 @@ func smbObjBase() map[string]tftypes.Value {
 		"change_access":           smbNullSet(),
 		"read_access":             smbStrSet("Everyone"),
 		"no_access":               smbNullSet(),
+		"observed_access":         smbStrSet(`BUILTIN\Administrators:Full`, "Everyone:Read"),
 		"special":                 tftypes.NewValue(tftypes.Bool, false),
 		"timeouts":                smbNullTimeoutsValue(),
 	}
@@ -217,6 +222,37 @@ func smbSetStrings(t *testing.T, s types.Set) []string {
 	return out
 }
 
+func smbContainsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// smbWarningAnchored reports whether ds carries a warning at
+// path.Root(attr) (#653 observed_access / conditional ModifyPlan warnings).
+func smbWarningAnchored(ds diag.Diagnostics, attr string) bool {
+	for _, d := range ds {
+		if d.Severity() != diag.SeverityWarning {
+			continue
+		}
+		if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root(attr)) {
+			return true
+		}
+	}
+	return false
+}
+
+func smbJoinedDiags(ds diag.Diagnostics) string {
+	joined := ""
+	for _, s := range smbDiagSummaries(ds) {
+		joined += s
+	}
+	return joined
+}
+
 // ---------------------------------------------------------------------------
 // Metadata / Schema
 // ---------------------------------------------------------------------------
@@ -237,7 +273,7 @@ func TestWindowsSmbShareSchemaDefinition(t *testing.T) {
 		"id", "name", "path", "description", "folder_enumeration_mode",
 		"caching_mode", "concurrent_user_limit", "encrypt_data",
 		"full_access", "change_access", "read_access", "no_access",
-		"special", "timeouts",
+		"observed_access", "special", "timeouts",
 	} {
 		if _, ok := s.Attributes[name]; !ok {
 			t.Errorf("schema missing attribute %q", name)
@@ -279,6 +315,26 @@ func TestWindowsSmbShareSchemaDefinition(t *testing.T) {
 	}
 	if !specialAttr.Computed || specialAttr.Optional || specialAttr.Required {
 		t.Error("special must be computed only")
+	}
+	// observed_access (#653) is computed-only with string elements and —
+	// deliberately — NO plan modifier: the planned value stays unknown, so
+	// an ACL legitimately changed by apply (or by replacement) is not
+	// pinned to prior state (that would fail inconsistent-result-after-
+	// apply; windows_ssh_server config_hash precedent, F12). Core reuses
+	// prior state for computed-only attributes when nothing changed, so
+	// replans still stay empty.
+	observedAttr, ok := s.Attributes["observed_access"].(schema.SetAttribute)
+	if !ok {
+		t.Fatalf("expected schema.SetAttribute, got %T", s.Attributes["observed_access"])
+	}
+	if !observedAttr.Computed || observedAttr.Optional || observedAttr.Required {
+		t.Error("observed_access must be computed only")
+	}
+	if !observedAttr.ElementType.Equal(types.StringType) {
+		t.Errorf("observed_access element type = %v, want string", observedAttr.ElementType)
+	}
+	if len(observedAttr.PlanModifiers) != 0 {
+		t.Errorf("observed_access must carry NO plan modifier (planned unknown, #653 review), got %#v", observedAttr.PlanModifiers)
 	}
 }
 
@@ -599,6 +655,339 @@ func TestWindowsSmbShareResource_Create_HappyPath(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// observed_access (#653): computed mirror + unmanaged broad-access warning
+// ---------------------------------------------------------------------------
+
+func smbAllNullAccessOverrides() map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"full_access":   smbNullSet(),
+		"change_access": smbNullSet(),
+		"read_access":   smbNullSet(),
+		"no_access":     smbNullSet(),
+	}
+}
+
+func TestWindowsSmbShareResource_Create_UnmanagedEveryoneReadWarns(t *testing.T) {
+	fc := &fakeSmbShareClient{createOut: okSmbState("Finance")}
+	r := &windowsSmbShareResource{client: fc}
+
+	req := resource.CreateRequest{Plan: smbPlan(t, smbAllNullAccessOverrides())}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsSmbShareSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if fc.createIn.ManageAccess {
+		t.Error("all-null sets must forward ManageAccess=false on create")
+	}
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 1 {
+		t.Errorf("unmanaged create with Everyone:Read observed must warn once, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if !smbWarningAnchored(resp.Diagnostics, "observed_access") {
+		t.Errorf("warning must anchor at observed_access, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if joined := smbJoinedDiags(resp.Diagnostics); !contains(joined, "Everyone:Read") || !contains(joined, "empty set") {
+		t.Errorf("warning must name the broad entry and the empty-set remedy, got: %s", joined)
+	}
+	var model windowsSmbShareModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	observed := smbSetStrings(t, model.ObservedAccess)
+	if len(observed) != 2 || !smbContainsString(observed, "Everyone:Read") {
+		t.Errorf("observed_access = %v, want Everyone:Read mirrored on unmanaged create", observed)
+	}
+}
+
+func TestWindowsSmbShareResource_Create_UnmanagedUsersOnlyNoWarning(t *testing.T) {
+	st := okSmbState("Finance")
+	st.FullAccess = nil
+	st.ReadAccess = []winclient.SmbShareTrustee{{Name: `BUILTIN\Users`, SID: "S-1-5-32-545"}}
+	fc := &fakeSmbShareClient{createOut: st}
+	r := &windowsSmbShareResource{client: fc}
+
+	req := resource.CreateRequest{Plan: smbPlan(t, smbAllNullAccessOverrides())}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsSmbShareSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 0 {
+		t.Errorf("non-broad unmanaged observed access must not warn, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsSmbShareModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	observed := smbSetStrings(t, model.ObservedAccess)
+	if len(observed) != 1 || observed[0] != `BUILTIN\Users:Read` {
+		t.Errorf("observed_access = %v, want [BUILTIN\\Users:Read]", observed)
+	}
+}
+
+func TestWindowsSmbShareResource_Create_ManagedEveryoneReadNoUnmanagedWarning(t *testing.T) {
+	fc := &fakeSmbShareClient{createOut: okSmbState("Finance")}
+	r := &windowsSmbShareResource{client: fc}
+
+	// Base plan is managed (full_access + read_access configured).
+	req := resource.CreateRequest{Plan: smbPlan(t, nil)}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsSmbShareSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 0 {
+		t.Errorf("managed mode must not emit the unmanaged warning, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsSmbShareModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	observed := smbSetStrings(t, model.ObservedAccess)
+	if len(observed) != 2 || !smbContainsString(observed, "Everyone:Read") ||
+		!smbContainsString(observed, `BUILTIN\Administrators:Full`) {
+		t.Errorf("observed_access must mirror in managed mode too, got %v", observed)
+	}
+	if got := smbSetStrings(t, model.FullAccess); len(got) != 1 || got[0] != `BUILTIN\Administrators` {
+		t.Errorf("managed full_access reconcile must stay unchanged, got %v", got)
+	}
+	if got := smbSetStrings(t, model.ReadAccess); len(got) != 1 || got[0] != "Everyone" {
+		t.Errorf("managed read_access reconcile must stay unchanged, got %v", got)
+	}
+}
+
+func TestWindowsSmbShareResource_Create_PartialFailureUnmanagedPersistsObservedAndWarns(t *testing.T) {
+	fc := &fakeSmbShareClient{
+		createOut: okSmbState("Finance"),
+		createErr: winclient.NewSmbShareError(winclient.SmbShareErrorUnknown, "reconcile failed", nil, nil),
+	}
+	r := &windowsSmbShareResource{client: fc}
+
+	req := resource.CreateRequest{Plan: smbPlan(t, smbAllNullAccessOverrides())}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsSmbShareSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected the create error diagnostic")
+	}
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 1 {
+		t.Errorf("partial-failure unmanaged create must also warn, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsSmbShareModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.ID.ValueString() != "Finance" {
+		t.Errorf("partial state must be persisted (tainted), got id=%q", model.ID.ValueString())
+	}
+	if observed := smbSetStrings(t, model.ObservedAccess); !smbContainsString(observed, "Everyone:Read") {
+		t.Errorf("partial state observed_access = %v, want Everyone:Read persisted", observed)
+	}
+}
+
+func TestApplySmbShareInfo_ObservedAccessSIDFallbackAndEmpty(t *testing.T) {
+	ctx := context.Background()
+	nullSets := func() *windowsSmbShareModel {
+		return &windowsSmbShareModel{
+			Path:         types.StringValue(`D:\Shares\Finance`),
+			FullAccess:   types.SetNull(types.StringType),
+			ChangeAccess: types.SetNull(types.StringType),
+			ReadAccess:   types.SetNull(types.StringType),
+			NoAccess:     types.SetNull(types.StringType),
+		}
+	}
+	// Empty trustee name falls back to the SID (and broad-by-SID warns);
+	// every level label matches the winclient script (No for denied).
+	m := nullSets()
+	st := okSmbState("Finance")
+	st.FullAccess = []winclient.SmbShareTrustee{{Name: "", SID: "S-1-1-0"}}
+	st.ChangeAccess = []winclient.SmbShareTrustee{{Name: "svc-app", SID: ""}}
+	st.ReadAccess = []winclient.SmbShareTrustee{{Name: `BUILTIN\Users`, SID: "S-1-5-32-545"}}
+	st.NoAccess = []winclient.SmbShareTrustee{{Name: "badsvc", SID: ""}}
+	var diags diag.Diagnostics
+	applySmbShareInfo(ctx, m, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(diags))
+	}
+	if _, gotWarn := smbDiagCounts(diags); gotWarn != 1 || !smbWarningAnchored(diags, "observed_access") {
+		t.Errorf("broad-by-SID observed entry must warn at observed_access, got %v", smbDiagSummaries(diags))
+	}
+	observed := smbSetStrings(t, m.ObservedAccess)
+	for _, want := range []string{"S-1-1-0:Full", "svc-app:Change", `BUILTIN\Users:Read`, "badsvc:No"} {
+		if !smbContainsString(observed, want) {
+			t.Errorf("observed_access = %v, want entry %q", observed, want)
+		}
+	}
+	// No host entries: empty but non-null set, never null/unknown.
+	m2 := nullSets()
+	st2 := okSmbState("Finance")
+	st2.FullAccess, st2.ChangeAccess, st2.ReadAccess, st2.NoAccess = nil, nil, nil, nil
+	var diags2 diag.Diagnostics
+	applySmbShareInfo(ctx, m2, st2, &diags2)
+	if diags2.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(diags2))
+	}
+	if m2.ObservedAccess.IsNull() || m2.ObservedAccess.IsUnknown() || len(m2.ObservedAccess.Elements()) != 0 {
+		t.Errorf("empty host access must yield an empty non-null observed_access, got %v", m2.ObservedAccess)
+	}
+	if _, gotWarn := smbDiagCounts(diags2); gotWarn != 0 {
+		t.Errorf("empty observed access must not warn, got %v", smbDiagSummaries(diags2))
+	}
+	// A trustee with both Name and SID empty (#653 review) produces no
+	// entry (not even ":Read") and no warning; other entries are
+	// unaffected.
+	m3 := nullSets()
+	st3 := okSmbState("Finance")
+	st3.FullAccess, st3.ChangeAccess, st3.NoAccess = nil, nil, nil
+	st3.ReadAccess = []winclient.SmbShareTrustee{
+		{Name: "", SID: ""},
+		{Name: `BUILTIN\Users`, SID: "S-1-5-32-545"},
+	}
+	var diags3 diag.Diagnostics
+	applySmbShareInfo(ctx, m3, st3, &diags3)
+	if diags3.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(diags3))
+	}
+	if _, gotWarn := smbDiagCounts(diags3); gotWarn != 0 {
+		t.Errorf("both-empty trustee must not warn, got %v", smbDiagSummaries(diags3))
+	}
+	observed3 := smbSetStrings(t, m3.ObservedAccess)
+	if len(observed3) != 1 || observed3[0] != `BUILTIN\Users:Read` {
+		t.Errorf("both-empty trustee must produce no entry, observed_access = %v, want [BUILTIN\\Users:Read]", observed3)
+	}
+}
+
+func TestApplySmbShareInfo_ObservedAccessBroadDenyDoesNotWarn(t *testing.T) {
+	// #653 review: a broad trustee in the NoAccess bucket is a deny
+	// (Everyone:No), not a broad grant — it appears in observed_access
+	// but must not trigger the unmanaged broad-access warning.
+	ctx := context.Background()
+	m := &windowsSmbShareModel{
+		Path:         types.StringValue(`D:\Shares\Finance`),
+		FullAccess:   types.SetNull(types.StringType),
+		ChangeAccess: types.SetNull(types.StringType),
+		ReadAccess:   types.SetNull(types.StringType),
+		NoAccess:     types.SetNull(types.StringType),
+	}
+	st := okSmbState("Finance")
+	st.FullAccess, st.ChangeAccess, st.ReadAccess = nil, nil, nil
+	st.NoAccess = []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}}
+	var diags diag.Diagnostics
+	applySmbShareInfo(ctx, m, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(diags))
+	}
+	if _, gotWarn := smbDiagCounts(diags); gotWarn != 0 {
+		t.Errorf("broad deny (Everyone:No) must not warn as a broad grant, got %v", smbDiagSummaries(diags))
+	}
+	observed := smbSetStrings(t, m.ObservedAccess)
+	if len(observed) != 1 || observed[0] != "Everyone:No" {
+		t.Errorf("observed_access = %v, want [Everyone:No] (deny still mirrored)", observed)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ModifyPlan (#653): conditional warning for undecided access sets
+// ---------------------------------------------------------------------------
+
+func TestWindowsSmbShareResource_ModifyPlan_AccessUnknownWarnings(t *testing.T) {
+	ctx := context.Background()
+	unknownSet := tftypes.NewValue(smbSetType(), tftypes.UnknownValue)
+	unknownElemSet := tftypes.NewValue(smbSetType(), []tftypes.Value{
+		tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	})
+	unknownName := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	allNull := func() map[string]tftypes.Value { return smbAllNullAccessOverrides() }
+
+	cases := []struct {
+		name       string
+		overrides  map[string]tftypes.Value
+		destroy    bool
+		nullConfig bool
+		wantWarn   int
+	}{
+		{name: "all null sets", overrides: allNull(), wantWarn: 0},
+		{name: "whole-set unknown with rest null warns once", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			return o
+		}(), wantWarn: 1},
+		{name: "two whole-set unknowns still warn exactly once", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			o["read_access"] = unknownSet
+			return o
+		}(), wantWarn: 1},
+		{name: "unknown plus known set", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			o["read_access"] = smbStrSet(`BUILTIN\Users`)
+			return o
+		}(), wantWarn: 0},
+		{name: "known set with unknown elements", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["change_access"] = unknownElemSet
+			return o
+		}(), wantWarn: 0},
+		{name: "empty configured set", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["read_access"] = smbStrSet()
+			return o
+		}(), wantWarn: 0},
+		{name: "destroy plan", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			return o
+		}(), destroy: true, wantWarn: 0},
+		{name: "null config", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			return o
+		}(), nullConfig: true, wantWarn: 0},
+		{name: "unknown unrelated name does not suppress conditional warning", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["full_access"] = unknownSet
+			o["name"] = unknownName
+			return o
+		}(), wantWarn: 1},
+		{name: "unknown unrelated name with all null sets warns (validator deferred)", overrides: func() map[string]tftypes.Value {
+			o := allNull()
+			o["name"] = unknownName
+			return o
+		}(), wantWarn: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			schemaDef := windowsSmbShareSchemaDefinition(ctx)
+			plan := smbPlan(t, tc.overrides)
+			if tc.destroy {
+				plan = tfsdk.Plan{Schema: schemaDef, Raw: tftypes.NewValue(smbObjType(), nil)}
+			}
+			config := smbConfig(t, tc.overrides)
+			if tc.nullConfig {
+				config = tfsdk.Config{Schema: schemaDef, Raw: tftypes.NewValue(smbObjType(), nil)}
+			}
+			resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: plan.Raw.Copy()}}
+			r := &windowsSmbShareResource{}
+			r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+				Config: config,
+				Plan:   plan,
+				State:  smbState(t, nil),
+			}, resp)
+			gotErr, gotWarn := smbDiagCounts(resp.Diagnostics)
+			if gotErr != 0 || gotWarn != tc.wantWarn {
+				t.Errorf("warnings = %d (errors %d), want %d warnings, got %v",
+					gotWarn, gotErr, tc.wantWarn, smbDiagSummaries(resp.Diagnostics))
+			}
+			if tc.wantWarn == 1 {
+				if !smbWarningAnchored(resp.Diagnostics, "full_access") {
+					t.Errorf("conditional warning must anchor at full_access, got %v", smbDiagSummaries(resp.Diagnostics))
+				}
+				joined := smbJoinedDiags(resp.Diagnostics)
+				if !contains(joined, "Everyone:Read") || !contains(joined, "observed_access") {
+					t.Errorf("conditional warning must name Everyone:Read and observed_access, got: %s", joined)
+				}
+			}
+		})
+	}
+}
+
 func TestWindowsSmbShareResource_Create_AlreadyExists(t *testing.T) {
 	fc := &fakeSmbShareClient{createErr: winclient.NewSmbShareError(
 		winclient.SmbShareErrorAlreadyExists,
@@ -758,10 +1147,28 @@ func TestWindowsSmbShareResource_Read_UnmanagedKeepsNull(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(resp.Diagnostics))
 	}
+	// #653: the unmanaged broad Everyone:Read entry warns on every refresh,
+	// anchored at observed_access and naming the entry.
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 1 {
+		t.Errorf("unmanaged Everyone:Read must warn once on Read, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if !smbWarningAnchored(resp.Diagnostics, "observed_access") {
+		t.Errorf("unmanaged warning must anchor at observed_access, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if joined := smbJoinedDiags(resp.Diagnostics); !contains(joined, "Everyone:Read") {
+		t.Errorf("unmanaged warning must name the broad observed entry, got: %s", joined)
+	}
 	var model windowsSmbShareModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
 	if !model.FullAccess.IsNull() || !model.ReadAccess.IsNull() {
 		t.Error("unmanaged (all-null) sets must stay null after Read")
+	}
+	// The observed mirror is populated even though the declared sets stay
+	// null, so the remaining grant is visible in state.
+	observed := smbSetStrings(t, model.ObservedAccess)
+	if len(observed) != 2 || !smbContainsString(observed, "Everyone:Read") ||
+		!smbContainsString(observed, `BUILTIN\Administrators:Full`) {
+		t.Errorf("observed_access = %v, want [Everyone:Read BUILTIN\\Administrators:Full]", observed)
 	}
 }
 
@@ -995,6 +1402,18 @@ func TestWindowsSmbShareResource_Update_Unmanaged(t *testing.T) {
 	if fc.updateIn.ManageAccess {
 		t.Error("all-null sets must forward ManageAccess=false on update")
 	}
+	// #653: unmanaged update keeps the broad-grant warning and the mirror.
+	if _, gotWarn := smbDiagCounts(resp.Diagnostics); gotWarn != 1 {
+		t.Errorf("unmanaged update with Everyone:Read observed must warn once, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	if !smbWarningAnchored(resp.Diagnostics, "observed_access") {
+		t.Errorf("unmanaged update warning must anchor at observed_access, got %v", smbDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsSmbShareModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if observed := smbSetStrings(t, model.ObservedAccess); !smbContainsString(observed, "Everyone:Read") {
+		t.Errorf("observed_access = %v, want Everyone:Read mirrored on unmanaged update", observed)
+	}
 }
 
 func TestWindowsSmbShareResource_Update_NotFound(t *testing.T) {
@@ -1062,6 +1481,13 @@ func TestWindowsSmbShareResource_ImportState_HappyPath(t *testing.T) {
 	// Import starts unmanaged: declaring the sets takes over authoritatively.
 	if !model.FullAccess.IsNull() || !model.ReadAccess.IsNull() {
 		t.Error("imported access sets must start null (unmanaged)")
+	}
+	// #653: observed_access is NOT nulled on import — the host list (incl.
+	// the broad Everyone:Read) is visible in the immediate state.
+	observed := smbSetStrings(t, model.ObservedAccess)
+	if len(observed) != 2 || !smbContainsString(observed, "Everyone:Read") ||
+		!smbContainsString(observed, `BUILTIN\Administrators:Full`) {
+		t.Errorf("imported observed_access = %v, want [Everyone:Read BUILTIN\\Administrators:Full]", observed)
 	}
 	if model.Special.ValueBool() {
 		t.Error("imported special must be false for a regular share")

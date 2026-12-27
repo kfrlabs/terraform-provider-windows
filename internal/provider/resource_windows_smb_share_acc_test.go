@@ -216,6 +216,38 @@ func TestAccWindowsSmbShare_Drift(t *testing.T) {
 	})
 }
 
+// TestAccWindowsSmbShare_UnmanagedObservedAccess (#653) — with no access
+// set configured the host list stays unmanaged, and the computed
+// observed_access mirror reports the Windows default Everyone:Read grant
+// instead of hiding it. The follow-up plan must stay empty (computed-only
+// attribute with no plan modifier: core reuses prior state when nothing
+// changed, while an ACL-changing apply may legitimately change it).
+func TestAccWindowsSmbShare_UnmanagedObservedAccess(t *testing.T) {
+	testAccSmbSharePreCheck(t)
+
+	cfg := testAccSmbShareFixture("TF-ACC-smb-unmanaged", `C:\TF_ACC_smb_unmanaged`, `
+  description = "acc unmanaged"
+`)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_smb_share.test", "name", "TF-ACC-smb-unmanaged"),
+					resource.TestCheckResourceAttr("windows_smb_share.test", "special", "false"),
+					resource.TestCheckTypeSetElemAttr("windows_smb_share.test", "observed_access.*", "Everyone:Read"),
+				),
+			},
+			// Idempotency: replanning the same config yields no diff.
+			{
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
 // TestAccWindowsSmbShare_DuplicateAcrossSetsFails ensures the plan-time
 // duplicate rule fires against a live host too (unit tests pin the message;
 // this pins the plan path end to end).
