@@ -995,11 +995,20 @@ func (r *windowsCertificateResource) Create(ctx context.Context, req resource.Cr
 	// naming the thumbprints, so the leftover key material can be
 	// cleaned up manually.
 	if len(info.CleanupFailedThumbprints) > 0 {
+		detail := fmt.Sprintf("The certificate was imported, but the private key(s) for %d certificate(s) in the PFX bundle (%s) could not be removed from the host key store and may still be present on the host. Remove the leftover key material manually (for example the corresponding containers under %%ProgramData%%\\Microsoft\\Crypto\\RSA\\MachineKeys for CAPI keys, or the CNG key store for CNG keys) if it is not needed.",
+			len(info.CleanupFailedThumbprints), strings.Join(info.CleanupFailedThumbprints, ", "))
+		// #686: name thumbprint and key type for keys whose type has no
+		// host deletion API (DSA/Ed25519-class), instead of a bare
+		// thumbprint that looks like an ordinary removal failure. On a
+		// failed create the same pairs ride the error context via
+		// addCertificateDiag (cleanup_unsupported_keys).
+		if len(info.CleanupUnsupportedKeys) > 0 {
+			detail += fmt.Sprintf(" Unsupported private key type(s) could not be removed: %s (thumbprint=key type); those keys remain on the host and may still be exportable unless removed manually.", strings.Join(info.CleanupUnsupportedKeys, ", "))
+		}
 		resp.Diagnostics.AddAttributeWarning(
 			path.Root("pfx_base64_wo"),
 			"PFX bundle private key cleanup failed",
-			fmt.Sprintf("The certificate was imported, but the private key(s) for %d certificate(s) in the PFX bundle (%s) could not be removed from the host key store and may still be present on the host. Remove the leftover key material manually (for example the corresponding containers under %%ProgramData%%\\Microsoft\\Crypto\\RSA\\MachineKeys for CAPI keys, or the CNG key store for CNG keys) if it is not needed.",
-				len(info.CleanupFailedThumbprints), strings.Join(info.CleanupFailedThumbprints, ", ")),
+			detail,
 		)
 	}
 

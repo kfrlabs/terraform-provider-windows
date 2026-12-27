@@ -240,6 +240,17 @@ type CertificateInfo struct {
 	// Empty on PEM creates, on every Read, and whenever cleanup
 	// succeeded.
 	CleanupFailedThumbprints []string
+
+	// CleanupUnsupportedKeys lists "THUMBPRINT=keytype" entries for
+	// the subset of CleanupFailedThumbprints whose key type has no
+	// deletion API on the host (#686, e.g. DSA or Ed25519 keys the
+	// typed RSA/ECDSA and generic CNG/CSP paths cannot remove). The
+	// key type is the host-reported public-key algorithm name (or
+	// OID). Create-only, like CleanupFailedThumbprints; the provider
+	// layer names both parts in its warning. On a FAILED create the
+	// same information rides the error context
+	// (cleanup_failed_thumbprints / cleanup_unsupported_keys) instead.
+	CleanupUnsupportedKeys []string
 }
 
 // ---------------------------------------------------------------------------

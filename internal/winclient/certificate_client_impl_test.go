@@ -605,7 +605,11 @@ func TestCertificateCreatePFX_OnlyLeafAdded(t *testing.T) {
 		// $candidates; the success path selects only the extras
 		// (Skip 1) while the failure path selects every keyed cert.
 		"Remove-CertificatePrivateKey $candidate",
-		"$storedPubKeys -contains $candidatePubKey",
+		"$storedKeyedPubKeys -contains $candidatePubKey",
+		"Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
+		"$deletedPubKeys -contains $candidatePubKey",
+		"StartsWith('unsupported:')",
+		"cleanup_unsupported_keys",
 		"foreach ($candidate in $candidates)",
 		"$candidates = @($keyed | Select-Object -Skip 1)",
 		"$candidates = @($keyed)",
@@ -712,10 +716,11 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		"$pendingKind = 'already_exists'",
 		"$pendingKind = 'certificate_no_private_key'",
 		"$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }",
-		// Guard snapshot from the open store, with a ReadOnly reopen
-		// attempt when the ReadWrite store is unavailable.
-		"$storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })",
-		"$guardStore.Open('ReadOnly')",
+		// Cross-store guard snapshot (#686): read-only enumeration of
+		// every enumerable store in both locations; any failure leaves
+		// the guard unavailable (fail closed).
+		"$guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
+		"$storedKeyedPubKeys = $guardSnap",
 		"$guardAvailable = $true",
 		// Candidate selection distinguishes the paths feeding the
 		// one guarded loop: failure = every keyed cert (leaf too),
@@ -725,15 +730,20 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		// Guard-unavailable candidates are skipped, never deleted.
 		"if (-not $guardAvailable) {",
 		"$cleanupSkipped += [string]$candidate.Thumbprint",
-		// The public-key guard precedes every removal.
-		"if ($storedPubKeys -contains $candidatePubKey) { continue }",
+		// The keyed-public-key guard precedes every removal, and a
+		// same-key duplicate already deleted is not a failure (#686).
+		"if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }",
+		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
+		"$deletedPubKeys += $candidatePubKey",
 		"$cleanupFailed += [string]$candidate.Thumbprint",
 		// Failure surfacing: comma-joined context entries, added to
 		// the preserved pending context only when non-empty.
 		"$pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',')",
+		"$pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',')",
 		"$pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',')",
 		// Success surfacing: failures (and skips) ride the payload.
 		"$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)",
+		"$out['cleanup_unsupported_keys'] = @($cleanupUnsupported)",
 		// #651 review: enumeration failures seed the skipped list on
 		// every path (failure context on the pending import error,
 		// payload field on success), and never reach $keyed.
@@ -768,8 +778,8 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 	if !strings.Contains(loopSeg, "if (-not $guardAvailable)") || !strings.Contains(loopSeg, "$cleanupSkipped +=") {
 		t.Error("guard-unavailable candidates must be recorded as skipped before any removal")
 	}
-	if !strings.Contains(loopSeg, "if ($storedPubKeys -contains $candidatePubKey) { continue }") {
-		t.Error("public-key guard must precede the removal call inside the loop")
+	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") {
+		t.Error("keyed-public-key guard must precede the removal call inside the loop")
 	}
 
 	// A removal throw is collected, never swallowed by a bare catch:
@@ -909,6 +919,138 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 	}
 }
 
+// #686 (C1): Remove-CertificatePrivateKey must return a structured
+// outcome callers can distinguish: 'deleted' on removal,
+// 'unsupported:<key type>' (never a bare success-looking return) when
+// no deletion API exists, and a throw only for attempted-and-failed
+// deletions. Key types without a typed RSA/ECDSA accessor (DSA,
+// Ed25519) must go through the generic CNG-by-unique-name / legacy CSP
+// deletion paths instead of falling through a warning.
+func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
+	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+	for _, want := range []string{
+		"function Get-CertificateKeyTypeName([object]$C)",
+		"return 'deleted'",
+		"return ('unsupported:' + $keyType)",
+		"unsupported key type",
+		// Generic CNG deletion by unique name (instance Delete).
+		"if ($pk -is [Security.Cryptography.CngKey]) { $pk.Delete(); return 'deleted' }",
+		"if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }",
+		// Legacy CSP fallback (DSA-class keys).
+		"$pk.PSObject.Properties['PersistKeyInCsp']",
+		"$pk.PersistKeyInCsp = $false",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("remove script must contain %q", want)
+		}
+	}
+	// The pre-#686 shape warned and returned void, indistinguishable
+	// from success: it must be gone.
+	for _, banned := range []string{
+		"DSA keys are not removed from the key store",
+		"Write-Warning 'Unable to delete the private key (unsupported key type; DSA keys are not removed",
+	} {
+		if strings.Contains(s, banned) {
+			t.Errorf("remove script must not contain the legacy silent-skip shape %q", banned)
+		}
+	}
+	// The Delete caller captures the outcome and warns naming the key
+	// type (still warn-not-throw, so the store entry is removed).
+	for _, want := range []string{
+		"$keyOutcome = Remove-CertificatePrivateKey $cert[0]",
+		"StartsWith('unsupported:')",
+		"has unsupported key type ",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("delete script must capture and name the unsupported outcome via %q", want)
+		}
+	}
+	// The PFX cleanup caller threads 'unsupported:<type>' into
+	// $cleanupFailed plus a THUMBPRINT=keytype record, on both the
+	// failure-context and success-payload surfacing paths.
+	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	bodyIdx := strings.Index(pfx, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := pfx[bodyIdx:]
+	for _, want := range []string{
+		"$removeOutcome = Remove-CertificatePrivateKey $candidate",
+		"([string]$removeOutcome).StartsWith('unsupported:')",
+		"$cleanupUnsupported += ([string]$candidate.Thumbprint + '=' + ([string]$removeOutcome).Substring('unsupported:'.Length))",
+		"$pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',')",
+		"$out['cleanup_unsupported_keys'] = @($cleanupUnsupported)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PFX cleanup body must thread the unsupported outcome via %q", want)
+		}
+	}
+}
+
+// #686 (C2): the sharing guard must cover every enumerable store in
+// both locations (not just the target store), protect a candidate only
+// when a KEYED certificate anywhere shares its public key, fail closed
+// on any enumeration doubt, and never let a keyless stored certificate
+// protect a candidate — the already_exists keyless-leaf path therefore
+// removes its just-imported container deterministically. Same-key
+// duplicates delete once and dedupe their failure records (#686 minor).
+func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
+	s := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	for _, want := range []string{
+		"function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName)",
+		"foreach ($loc in @('LocalMachine', 'CurrentUser'))",
+		"Get-ChildItem -Path ('Cert:\\' + $loc)",
+		"'TrustedPublisher'",
+		"if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }",
+		"$st.Open('ReadOnly')",
+		"try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }",
+		"if ($hasKey) { $keyed += $pk }",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("cross-store guard helper must contain %q", want)
+		}
+	}
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := s[bodyIdx:]
+	for _, want := range []string{
+		"$guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
+		"if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }",
+		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
+		"$cleanupFailed = @($cleanupFailed | Select-Object -Unique)",
+		"$cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PFX cleanup body must contain %q", want)
+		}
+	}
+	// The pre-#686 target-store-only snapshot and guard are gone.
+	for _, banned := range []string{
+		"$storedPubKeys -contains $candidatePubKey",
+		"$storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })",
+		"$guardStore.Open('ReadOnly')",
+	} {
+		if strings.Contains(body, banned) {
+			t.Errorf("PFX cleanup body must not contain the target-store-only guard %q", banned)
+		}
+	}
+	// Guard snapshot precedes the removal loop; the keyed guard and the
+	// same-key dedupe both precede the removal call.
+	snap := strings.Index(body, "Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName")
+	loop := strings.Index(body, "foreach ($candidate in $candidates)")
+	removal := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
+	if snap < 0 || loop <= snap || removal <= loop {
+		t.Errorf("guard snapshot must precede the cleanup loop and removal: snap=%d loop=%d removal=%d", snap, loop, removal)
+	}
+	loopSeg := body[loop:removal]
+	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") ||
+		!strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
+		t.Error("keyed guard and same-key dedupe must both gate the removal call inside the loop")
+	}
+}
+
 func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
 	_, der := certMintSelfSigned(t)
 	j := certTestJSON(der)
@@ -946,6 +1088,40 @@ func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
 	}
 	if len(info3.CleanupFailedThumbprints) != 1 || info3.CleanupFailedThumbprints[0] != "AABBCC" {
 		t.Errorf("bare-string cleanup_failed_thumbprints must parse as one entry, got %v", info3.CleanupFailedThumbprints)
+	}
+}
+
+// #686: cleanup_unsupported_keys carries "THUMBPRINT=keytype" entries
+// so the provider warning can name both parts. The thumbprint side is
+// normalised upper-case; the key type passes through verbatim. Array
+// and bare-string (ConvertTo-Json collapse) forms both parse.
+func TestParseCertificateInfo_CleanupUnsupportedKeys(t *testing.T) {
+	_, der := certMintSelfSigned(t)
+	j := certTestJSON(der)
+	j["cleanup_unsupported_keys"] = []string{"aabbcc=DSA", "DDEEFF=Ed25519"}
+	raw, _ := json.Marshal(j)
+	info, err := parseCertificateInfo(raw, "h")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := []string{"AABBCC=DSA", "DDEEFF=Ed25519"}
+	if len(info.CleanupUnsupportedKeys) != len(want) {
+		t.Fatalf("CleanupUnsupportedKeys = %v, want %v", info.CleanupUnsupportedKeys, want)
+	}
+	for i := range want {
+		if info.CleanupUnsupportedKeys[i] != want[i] {
+			t.Errorf("CleanupUnsupportedKeys[%d] = %q, want %q", i, info.CleanupUnsupportedKeys[i], want[i])
+		}
+	}
+	j3 := certTestJSON(der)
+	j3["cleanup_unsupported_keys"] = "aabbcc=DSA"
+	raw3, _ := json.Marshal(j3)
+	info3, err := parseCertificateInfo(raw3, "h")
+	if err != nil {
+		t.Fatalf("parse bare string: %v", err)
+	}
+	if len(info3.CleanupUnsupportedKeys) != 1 || info3.CleanupUnsupportedKeys[0] != "AABBCC=DSA" {
+		t.Errorf("bare-string cleanup_unsupported_keys must parse as one entry, got %v", info3.CleanupUnsupportedKeys)
 	}
 }
 

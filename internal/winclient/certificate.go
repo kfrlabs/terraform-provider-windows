@@ -418,21 +418,110 @@ function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name, [swi
   }
 }
 
+function Get-CertificateKeyTypeName([object]$C) {
+  try {
+    $oid = $C.PublicKey.Oid
+    if ($null -ne $oid) {
+      if (-not [string]::IsNullOrEmpty([string]$oid.FriendlyName)) { return [string]$oid.FriendlyName }
+      if (-not [string]::IsNullOrEmpty([string]$oid.Value)) { return [string]$oid.Value }
+    }
+  } catch { }
+  return 'unknown'
+}
+
+# Get-CertificateAllStoreKeyedPublicKeys enumerates every enumerable
+# certificate store in both locations (Cert: provider discovery, so custom
+# stores are included; the well-known names are probed only when discovery
+# fails, and the target store is always included) and returns the public
+# keys of certificates that carry a private key (#686 cross-store widening
+# of the #612 sharing guard; returning via the unary comma keeps a
+# single-element or empty result an array for the caller). Any store-open
+# or public-key read failure throws so the caller fails closed (skips every
+# deletion and reports the candidates) instead of deleting a key that a
+# certificate in an unenumerated store still needs. A certificate whose
+# HasPrivateKey read throws counts as keyed (fail-closed protection); a
+# genuinely keyless stored certificate never protects a candidate, which
+# is what lets the already_exists keyless-leaf path remove its
+# just-imported container deterministically.
+function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName) {
+  $keyed = @()
+  foreach ($loc in @('LocalMachine', 'CurrentUser')) {
+    $names = @()
+    $discovered = $false
+    try {
+      foreach ($item in @(Get-ChildItem -Path ('Cert:\' + $loc) -ErrorAction Stop)) {
+        $n = $null
+        try { $n = [string]$item.PSChildName } catch { $n = $null }
+        if ([string]::IsNullOrEmpty($n)) { try { $n = [string]$item.Name } catch { $n = $null } }
+        if (-not [string]::IsNullOrEmpty($n) -and $names -notcontains $n) { $names += $n }
+      }
+      $discovered = $true
+    } catch { $discovered = $false }
+    if (-not $discovered) {
+      foreach ($known in @('My', 'Root', 'CA', 'Trust', 'AuthRoot', 'Disallowed', 'TrustedPeople', 'TrustedPublisher', 'AddressBook')) {
+        if ($names -notcontains $known) { $names += $known }
+      }
+    }
+    if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }
+    foreach ($name in $names) {
+      $st = New-Object Security.Cryptography.X509Certificates.X509Store($name, $loc)
+      try {
+        $st.Open('ReadOnly')
+        foreach ($c in $st.Certificates) {
+          $pk = $c.GetPublicKeyString()
+          $hasKey = $false
+          try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }
+          if ($hasKey) { $keyed += $pk }
+        }
+      } finally { try { $st.Close() } catch { } }
+    }
+  }
+  return ,$keyed
+}
+
+# Remove-CertificatePrivateKey returns a structured outcome (#686):
+# 'deleted' when the key container was removed, 'unsupported:<key type>'
+# when no deletion API exists for the key type (the caller must surface
+# this: the key may still be on the host), and it throws when a deletion
+# was attempted and failed, so callers can always distinguish success,
+# unsupported skip and failure instead of mistaking a warning for success.
 function Remove-CertificatePrivateKey([object]$C) {
   $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C)
   if ($null -ne $rsa) {
-    try { $rsa.Key.Delete(); return } catch { }
+    try { $rsa.Key.Delete(); return 'deleted' } catch { }
     $csp = $rsa -as [Security.Cryptography.RSACryptoServiceProvider]
-    if ($null -ne $csp) { $csp.PersistKeyInCsp = $false; $csp.Clear(); return }
+    if ($null -ne $csp) { $csp.PersistKeyInCsp = $false; $csp.Clear(); return 'deleted' }
     throw 'unable to delete the RSA private key (unsupported provider)'
   }
   $ecdsa = [Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($C)
-  if ($null -ne $ecdsa) { $ecdsa.Key.Delete(); return }
-  # DSA and other key types expose no deletion API here. This is a
-  # documented DSA limitation: warn and return so the caller still removes
-  # the store entry instead of orphaning the certificate.
-  Write-Warning 'Unable to delete the private key (unsupported key type; DSA keys are not removed from the key store). Continuing with certificate removal.'
-  return
+  if ($null -ne $ecdsa) { $ecdsa.Key.Delete(); return 'deleted' }
+  # Generic path for key types without a typed RSA/ECDSA accessor (DSA,
+  # Ed25519, ...): a CNG-backed private key object deletes by its unique
+  # name through the CngKey instance Delete(); a legacy CSP key object is
+  # removed by dropping persistence and clearing/releasing the container.
+  # A failed CNG deletion throws (attempted-and-failed) and never falls
+  # through to unsupported; only when no deletable key object is obtainable
+  # is the outcome unsupported.
+  $pk = $null
+  try { $pk = $C.PrivateKey } catch { $pk = $null }
+  if ($null -ne $pk) {
+    if ($pk -is [Security.Cryptography.CngKey]) { $pk.Delete(); return 'deleted' }
+    $cngKey = $null
+    try { $cngKey = $pk.Key } catch { $cngKey = $null }
+    if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }
+    try {
+      $persistProp = $pk.PSObject.Properties['PersistKeyInCsp']
+      if ($null -ne $persistProp) {
+        $pk.PersistKeyInCsp = $false
+        try { $pk.Clear() } catch { }
+        try { $pk.Dispose() } catch { }
+        return 'deleted'
+      }
+    } catch { }
+  }
+  $keyType = Get-CertificateKeyTypeName $C
+  Write-Warning ('Unable to delete the private key (unsupported key type ' + $keyType + '; the key may remain in the host key store). Continuing with certificate removal.')
+  return ('unsupported:' + $keyType)
 }
 `
 
@@ -821,18 +910,26 @@ $friendlyName = %s
 // the provider's key-loss plan check then replaces on every plan;
 // public-only material belongs in certificate_pem.
 //
-// Failure cleanup (#651): because the whole bundle is imported with
-// PersistKeySet up front, a create that fails after Import
+// Failure cleanup (#651, #686): because the whole bundle is imported
+// with PersistKeySet up front, a create that fails after Import
 // (already_exists, store open, no keyed certificate, Add) would
 // otherwise leave the persisted keys of the leaf and extras orphaned
 // invisibly on the host. Every failure path therefore captures a
 // pending error and falls through to one guarded cleanup phase that
-// removes those keys — never a key whose public key backs a
-// certificate currently in the target store — before the pending
+// removes those keys — never a key whose public key backs a keyed
+// certificate in ANY enumerable store (both locations, all store
+// names; #612 widened cross-store by #686) — before the pending
 // error is emitted, so a failed create leaves the host as found.
-// Cleanup failures are surfaced without masking the original
-// outcome: in the error context on failure, and in a
-// cleanup_failed_thumbprints payload field on success.
+// A keyless stored certificate never protects a candidate, so the
+// already_exists keyless-leaf path deterministically removes its
+// just-imported container instead of leaving it orphaned. Cleanup
+// uses the structured Remove-CertificatePrivateKey outcome: an
+// 'unsupported:<type>' result (DSA/Ed25519-class keys with no
+// deletion API) is recorded like a failure rather than mistaken for
+// success. Cleanup failures are surfaced without masking the
+// original outcome: in the error context on failure, and in
+// cleanup_failed_thumbprints / cleanup_unsupported_keys payload
+// fields on success.
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
 	return psCertificateHeader + fmt.Sprintf(`
 $storeLocation = %s
@@ -964,27 +1061,40 @@ $friendlyName = %s
     }
     }
   }
-  # Single cleanup phase (#651). On failure every keyed certificate in
-  # the bundle is a candidate (the Import persisted its key but no
-  # certificate was stored); on success only the extras are
+  # Single cleanup phase (#651, #686). On failure every keyed
+  # certificate in the bundle is a candidate (the Import persisted its
+  # key but no certificate was stored); on success only the extras are
   # candidates, as before (#554) — the leaf stays tracked. Removal is
-  # guarded by public key against the target store: a key backing any
-  # certificate currently in the store is never deleted (the
-  # just-added leaf on success, a pre-existing certificate on the
-  # already_exists path, or a same-key certificate stored elsewhere).
-  # When no guard snapshot is available nothing is deleted and the
-  # candidates are reported as skipped instead. Cleanup never throws
-  # out of this phase: failures are collected and surfaced alongside
-  # the outcome below, so neither the pending error nor a successful
-  # create is masked by a cleanup problem. Note the removal helper
-  # only throws for RSA/ECDSA failures; unsupported key types warn
-  # and come back without throwing, so they are not recorded here.
+  # guarded by public key against every enumerable store (both
+  # locations, all store names): a key backing any KEYED certificate
+  # currently stored anywhere is never deleted (the just-added leaf on
+  # success, a pre-existing certificate on the already_exists path, or
+  # a same-key certificate stored in another store). A keyless stored
+  # certificate never protects a candidate, so the already_exists
+  # keyless-leaf path deterministically removes the just-imported
+  # container instead of leaving it orphaned and exportable. When no
+  # guard snapshot is available nothing is deleted and the candidates
+  # are reported as skipped instead. Cleanup never throws out of this
+  # phase: failures are collected and surfaced alongside the outcome
+  # below, so neither the pending error nor a successful create is
+  # masked by a cleanup problem. The removal helper's structured
+  # outcome is honoured: 'unsupported:<type>' is recorded in
+  # $cleanupFailed (and $cleanupUnsupported with its key type) exactly
+  # like a throw, never mistaken for success; candidates sharing one
+  # public key are deleted once ($deletedPubKeys) so a same-key
+  # duplicate does not produce a false cleanup failure. Partial-import
+  # limitation (#686 minor, deferred): keys persisted by an Import that
+  # throws before the collection materialises cannot be enumerated
+  # through the managed API on PS 5.1/.NET Framework (no PKCS#12
+  # splitting API), so candidates remain whatever $coll contains.
   if ($null -ne $pendingKind) {
     $candidates = @($keyed)
   } else {
     $candidates = @($keyed | Select-Object -Skip 1)
   }
   $cleanupFailed = @()
+  $cleanupUnsupported = @()
+  $deletedPubKeys = @()
   # Certificates whose keyed read threw during enumeration (#651
   # review) start out as skipped candidates: not in $keyed, never
   # deleted, and surfaced below (pending-error context on failure,
@@ -992,31 +1102,18 @@ $friendlyName = %s
   # candidates skipped because the guard snapshot is unavailable.
   $cleanupSkipped = @($enumFailedThumbprints)
   if ($candidates.Count -gt 0) {
-    $storedPubKeys = @()
+    # Cross-store guard snapshot (#686): read-only enumeration of every
+    # enumerable store in both locations. This block is skipped
+    # entirely when there are no candidates, so a plain bad-password
+    # bundle still opens no store at all. Any enumeration failure
+    # leaves the guard unavailable (fail closed: skip + report).
+    $storedKeyedPubKeys = @()
     $guardAvailable = $false
-    if ($storeOpen) {
-      try {
-        $storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })
-        $guardAvailable = $true
-      } catch { $guardAvailable = $false }
-    }
-    if (-not $guardAvailable) {
-      # The ReadWrite store is unavailable (never opened, or the
-      # snapshot above failed): retry read-only so a store-open or
-      # partial-import failure can still be cleaned up under the
-      # same guard. This block is skipped entirely when there are no
-      # candidates, so a plain bad-password bundle still opens no
-      # store at all.
-      $guardStore = $null
-      try {
-        $guardStore = New-Object Security.Cryptography.X509Certificates.X509Store($storeName, $storeLocation)
-        $guardStore.Open('ReadOnly')
-        $storedPubKeys = @($guardStore.Certificates | ForEach-Object { $_.GetPublicKeyString() })
-        $guardAvailable = $true
-      } catch { $guardAvailable = $false } finally {
-        if ($null -ne $guardStore) { try { $guardStore.Close() } catch { } }
-      }
-    }
+    try {
+      $guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName
+      $storedKeyedPubKeys = $guardSnap
+      $guardAvailable = $true
+    } catch { $guardAvailable = $false }
     foreach ($candidate in $candidates) {
       try {
         if (-not $guardAvailable) {
@@ -1028,10 +1125,18 @@ $friendlyName = %s
           $cleanupFailed += [string]$candidate.Thumbprint
           continue
         }
-        if ($storedPubKeys -contains $candidatePubKey) { continue }
-        try {
-          Remove-CertificatePrivateKey $candidate
-        } catch {
+        if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }
+        if ($deletedPubKeys -contains $candidatePubKey) { continue }
+        $removeOutcome = $null
+        try { $removeOutcome = Remove-CertificatePrivateKey $candidate } catch {
+          $cleanupFailed += [string]$candidate.Thumbprint
+        }
+        if ($null -ne $removeOutcome -and ([string]$removeOutcome).StartsWith('unsupported:')) {
+          $cleanupFailed += [string]$candidate.Thumbprint
+          $cleanupUnsupported += ([string]$candidate.Thumbprint + '=' + ([string]$removeOutcome).Substring('unsupported:'.Length))
+        } elseif ($removeOutcome -eq 'deleted') {
+          $deletedPubKeys += $candidatePubKey
+        } elseif ($null -ne $removeOutcome) {
           $cleanupFailed += [string]$candidate.Thumbprint
         }
       } catch {
@@ -1039,9 +1144,13 @@ $friendlyName = %s
       }
     }
   }
+  $cleanupFailed = @($cleanupFailed | Select-Object -Unique)
+  $cleanupSkipped = @($cleanupSkipped | Select-Object -Unique)
+  $cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)
   if ($storeOpen) { try { $store.Close() } catch { } }
   if ($null -ne $pendingKind) {
     if ($cleanupFailed.Count -gt 0) { $pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',') }
+    if ($cleanupUnsupported.Count -gt 0) { $pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',') }
     if ($cleanupSkipped.Count -gt 0) { $pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',') }
     Emit-Err $pendingKind $pendingMessage $pendingContext
   } else {
@@ -1058,6 +1167,13 @@ $friendlyName = %s
     # may still be on the host.
     if (($cleanupFailed.Count + $cleanupSkipped.Count) -gt 0) {
       $out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)
+    }
+    # Unsupported-key-type surfacing (#686): THUMBPRINT=keytype entries
+    # for the subset of $cleanupFailed whose removal was skipped as
+    # unsupported, so the provider warning can name thumbprint and key
+    # type instead of a bare thumbprint list.
+    if ($cleanupUnsupported.Count -gt 0) {
+      $out['cleanup_unsupported_keys'] = @($cleanupUnsupported)
     }
     Emit-OK $out
   }
@@ -1158,7 +1274,10 @@ $friendlyName = %s
 // key is really gone (deleted out-of-band, F15): a proven absence warns
 // and continues with the store removal, any doubt keeps the loud
 // key_delete_failed error with the machine-readable proof reason in the
-// delete_key context (F14 guard).
+// delete_key context (F14 guard). An unsupported key type (#686) warns
+// naming the thumbprint and key type and still removes the store entry:
+// destroy stays usable for DSA/Ed25519-class keys, but the leftover key
+// is never silently indistinguishable from a deletion.
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
 	deleteToken := "$false"
 	if deleteKey {
@@ -1182,7 +1301,8 @@ $deleteKey = %s
       return
     }
     if ($deleteKey -and $cert[0].HasPrivateKey) {
-      try { Remove-CertificatePrivateKey $cert[0] } catch {
+      $keyOutcome = $null
+      try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] } catch {
         $keyErr = $_
         $absent = $null
         try { $absent = Confirm-CertificateKeyAbsent $cert[0] $storeLocation } catch { $absent = $null }
@@ -1194,6 +1314,12 @@ $deleteKey = %s
           Emit-Err (Classify-Certificate $keyErr) ([string]$keyErr.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'delete_key'; key_absent_reason = $proof }
           return
         }
+      }
+      # Structured outcome (#686): an unsupported key type warns (never
+      # throws, so the store entry is still removed) but is now named
+      # with its key type instead of looking like a clean deletion.
+      if ($null -ne $keyOutcome -and ([string]$keyOutcome).StartsWith('unsupported:')) {
+        Write-Warning ('The private key for certificate ' + $thumbprint + ' has unsupported key type ' + ([string]$keyOutcome).Substring('unsupported:'.Length) + ' and could not be removed from the host key store; it may remain on the host after certificate removal.')
       }
     }
     try { $store.Remove($cert[0]) } catch {
@@ -1242,6 +1368,13 @@ type certificateJSON struct {
 	// key could not be removed (or removal was skipped because the
 	// public-key guard snapshot was unavailable).
 	CleanupFailedThumbprints flexibleStringList `json:"cleanup_failed_thumbprints"`
+
+	// CleanupUnsupportedKeys is present only on the PFX create
+	// payload (#686) when cleanup failed because a key type has no
+	// deletion API: "THUMBPRINT=keytype" entries (a subset of
+	// CleanupFailedThumbprints) so the provider warning can name the
+	// thumbprint and the unsupported key type.
+	CleanupUnsupportedKeys flexibleStringList `json:"cleanup_unsupported_keys"`
 }
 
 // flexibleStringList unmarshals a JSON string array, a bare JSON
@@ -1310,6 +1443,15 @@ func parseCertificateInfo(raw json.RawMessage, host string) (*CertificateInfo, e
 		j.CleanupFailedThumbprints[i] = normalizeCertificateThumbprint(thumb)
 	}
 	info.CleanupFailedThumbprints = []string(j.CleanupFailedThumbprints)
+	// CleanupUnsupportedKeys entries are "THUMBPRINT=keytype" (#686):
+	// normalise only the thumbprint side so the provider warning names
+	// a canonical thumbprint and the host-reported key type verbatim.
+	for i, entry := range j.CleanupUnsupportedKeys {
+		if eq := strings.Index(entry, "="); eq > 0 {
+			j.CleanupUnsupportedKeys[i] = normalizeCertificateThumbprint(entry[:eq]) + entry[eq:]
+		}
+	}
+	info.CleanupUnsupportedKeys = []string(j.CleanupUnsupportedKeys)
 	if j.RawBase64 != "" {
 		if der, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(j.RawBase64)); derr == nil && len(der) > 0 {
 			info.NormalizedPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
