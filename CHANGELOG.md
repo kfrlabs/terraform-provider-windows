@@ -51,6 +51,23 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#684): the anti-lockout guard no longer proves
+  a rule's `program` is a different file from the running `sshd` by
+  spelling inequality. Junction/reparse, 8.3 short-name, forward-slash,
+  `\\?\` extended-length, symlink or hardlink spellings of the `sshd`
+  path now count as may-admit on the prior side, so narrowing such a
+  covering `Allow` rule (e.g. `remote_address`) is refused fail-closed
+  (`management_path_at_risk`) instead of cutting the SSH session. On the
+  proposed side only lexical spellings of the probed `sshd` path
+  (slash/prefix/separator variants and `%SystemRoot%`/`%windir%`/
+  `%ProgramFiles%` expansions, or `Any`/`"*"`), provably admit; alias
+  and genuinely different programs do not. Because program identity
+  cannot be resolved provider-side, narrowing even a genuinely
+  different program's covering rule can now be refused — set
+  `unsafe_skip_management_check = true` to bypass. `edge_traversal_policy`
+  is now also a guarded narrowing axis: `Allow` -> `Block`/`DeferToUser`/
+  `DeferToApp` on a covering rule is refused (only `Allow` qualifies).
+  No state migration is required.
 - `windows_firewall_rule` (#655): the `program`, `service` and `group`
   validators are now structural only. Values are sent verbatim
   through PowerShell quoting (`psQuote`), so the previous blacklist
