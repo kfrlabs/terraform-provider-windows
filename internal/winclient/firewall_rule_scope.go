@@ -12,10 +12,12 @@ import (
 
 // firewallPriorScopeMayAdmit reports whether the observed rule's scope may
 // admit the probed session. Only a scope that provably excludes it returns
-// false; keywords and unparseable tokens count as admitting.
+// false; keywords and unparseable tokens count as admitting. The service
+// axis never proves exclusion here: the running sshd may be served by a
+// service other than the conventional "sshd" name, so it stays admissible
+// and the new value is still judged provably in firewallNarrowedScope.
 func firewallPriorScopeMayAdmit(prior *FirewallRuleState, mp *ManagementPath) bool {
-	return (prior.Program == "" || firewallProgramAdmitsSSHD(prior.Program)) &&
-		(prior.Service == "" || firewallServiceAdmitsSSHD(prior.Service)) &&
+	return (prior.Program == "" || firewallProgramMayAdmit(prior.Program, mp)) &&
 		!firewallAddressesExclude(prior.RemoteAddress, mp.ClientIP) &&
 		!firewallAddressesExclude(prior.LocalAddress, mp.ServerIP)
 }
@@ -63,12 +65,24 @@ func firewallListChanged(prior, input []string, canonicalise func(string) string
 		!slices.Equal(canonicalFirewallList(prior, canonicalise), canonicalFirewallList(input, canonicalise))
 }
 
-func firewallProgramAdmitsSSHD(program string) bool {
+// firewallProgramMayAdmit is the conservative counterpart of
+// firewallProgramProvablyAdmits for the observed prior rule: exclusion is
+// only proven when the probed sshd path is known and the program is a
+// concrete path different from it. A missing probe, an unexpanded
+// %VAR% token, or a bare file name proves nothing (the running binary
+// may have been renamed), so those count as admitting.
+func firewallProgramMayAdmit(program string, mp *ManagementPath) bool {
 	if strings.EqualFold(program, "Any") || program == "*" {
 		return true
 	}
-	leaf := program[strings.LastIndexAny(program, `\/`)+1:]
-	return strings.EqualFold(leaf, "sshd.exe")
+	if firewallProgramProvablyAdmits(program, mp) {
+		return true
+	}
+	if mp.SSHDPath == "" || strings.Contains(program, "%") ||
+		!strings.ContainsAny(program, `\/`) {
+		return true
+	}
+	return false
 }
 
 // firewallProgramProvablyAdmits accepts Any or the full path of the sshd
@@ -103,9 +117,21 @@ func firewallAddressToken(token string, ip netip.Addr) (literal, contains bool) 
 		if loErr != nil || hiErr != nil {
 			return false, false
 		}
+		loIP = loIP.WithZone("").Unmap()
+		hiIP = hiIP.WithZone("").Unmap()
 		return true, loIP.BitLen() == ip.BitLen() && loIP.Compare(ip) <= 0 && ip.Compare(hiIP) <= 0
 	}
 	if prefix, err := netip.ParsePrefix(v); err == nil {
+		// An IPv4-mapped token (::ffff:a.b.c.d/120) still describes the
+		// IPv4 space the unmapped session IP lives in; compare in that
+		// space (bits above the 96-bit mapping prefix shift down).
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			} else {
+				return true, prefix.Contains(netip.AddrFrom16(ip.As16()))
+			}
+		}
 		return true, prefix.Contains(ip)
 	}
 	if addr, err := netip.ParseAddr(v); err == nil {

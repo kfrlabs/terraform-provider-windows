@@ -21,11 +21,12 @@ func frScopePrior() map[string]any {
 // testManagementPath: client 172.31.248.83:49890, server 172.18.122.203:22.
 func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		prior   func(map[string]any)
-		profile string
-		edit    func(*FirewallRuleInput)
-		refused string
+		name     string
+		prior    func(map[string]any)
+		profile  string
+		sshdPath string
+		edit     func(*FirewallRuleInput)
+		refused  string
 	}{
 		{name: "remote_address excluding client", edit: func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.0/24"} }, refused: "remote_address"},
 		{name: "remote_address keyword", edit: func(i *FirewallRuleInput) { i.RemoteAddress = []string{"LocalSubnet"} }, refused: "remote_address"},
@@ -56,6 +57,31 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 			prior: func(m map[string]any) { m["program"] = `C:\app.exe` },
 			edit:  func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
 		},
+		{
+			// A renamed sshd binary must not let the prior gate conclude
+			// exclusion by leaf name: the probed path is authoritative.
+			name:     "prior program is the renamed running sshd",
+			prior:    func(m map[string]any) { m["program"] = `C:\OpenSSH\OpenSSHd.exe` },
+			sshdPath: `C:\OpenSSH\OpenSSHd.exe`,
+			edit:     func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused:  "remote_address",
+		},
+		{
+			// A sshd served by a non-conventional service name may still
+			// admit the session; the prior service never proves exclusion.
+			name:    "prior service is a renamed sshd service",
+			prior:   func(m map[string]any) { m["service"] = "sshd2" },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
+		{
+			// An IPv4-mapped prior prefix still covers the unmapped
+			// client IP, so the narrowing check must run.
+			name:    "prior remote prefix is IPv4-mapped",
+			prior:   func(m map[string]any) { m["remote_address"] = []string{"::ffff:172.31.248.0/120"} },
+			edit:    func(i *FirewallRuleInput) { i.RemoteAddress = []string{"203.0.113.1"} },
+			refused: "remote_address",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prior := frScopePrior()
@@ -68,6 +94,9 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 			mp := testManagementPath()
 			mp.NetworkProfile = tc.profile
 			mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+			if tc.sshdPath != "" {
+				mp.SSHDPath = tc.sshdPath
+			}
 			mp.SystemRoot = `C:\Windows`
 			defer frStubManagementPath(mp, nil, nil)()
 
