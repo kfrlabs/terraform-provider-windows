@@ -266,7 +266,7 @@ func TestTransportAgentConnClosedOnClientClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if c.agentConn == nil {
+		if c.agentGuard == nil {
 			t.Fatal("New with an agent should hold the agent socket")
 		}
 
@@ -279,14 +279,14 @@ func TestTransportAgentConnClosedOnClientClose(t *testing.T) {
 		} else if strings.TrimSuffix(stdout, "\n") != "ok" {
 			t.Fatalf("stdout = %q, want %q", stdout, "ok")
 		}
-		if c.agentConn == nil {
+		if c.agentGuard == nil {
 			t.Fatal("agent socket must stay open across handshakes")
 		}
 
 		if err := c.Close(); err != nil {
 			t.Fatalf("first Close: %v", err)
 		}
-		if c.agentConn != nil {
+		if c.agentGuard != nil {
 			t.Error("agent socket reference must be cleared after Close")
 		}
 		select {
@@ -314,7 +314,7 @@ func TestTransportAgentConnClosedOnClientClose(t *testing.T) {
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
-		if c.agentConn != nil {
+		if c.agentGuard != nil {
 			t.Fatal("agent socket should be nil without an agent")
 		}
 		if err := c.Close(); err != nil {

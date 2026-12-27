@@ -27,6 +27,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `winclient` (#573): ssh-agent interactions are now deadline-bounded.
+  The agent `Signers` callback previously blocked on the agent socket
+  with no deadline, so a wedged agent hung the provider past both the
+  configured timeout and context cancellation. Agent operations
+  (dial, Signers, Sign) now run under a per-operation connection
+  deadline of the earlier of the configured timeout and the in-flight
+  dial's context bound, serialised through an agent guard (which also
+  stops concurrent handshakes interleaving agent frames).
 - `winclient` (#572): inbound streams and target-side downloads are
   now size-capped. REPL (and one-shot) stdout/stderr accumulation is
   bounded per stream (16 MiB retained tail, read fragment-wise so
