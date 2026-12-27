@@ -239,3 +239,30 @@ resource "windows_local_user" "wo" {
 		},
 	})
 }
+
+// TestAccWindowsLocalUser_EmptyAccountExpiresRejected — issue #659: an
+// explicit empty account_expires is rejected at plan time instead of
+// planning "" and failing apply with an inconsistent result. This is a
+// plan-only check, so it never reaches the host.
+func TestAccWindowsLocalUser_EmptyAccountExpiresRejected(t *testing.T) {
+	testAccLocalUserPreCheck(t)
+
+	name := "usr-expempty-" + userSuffix()
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: fmt.Sprintf(`
+resource "windows_local_user" "expempty" {
+  name                  = %q
+  password              = "Tr0ub4dour&Zx9!Acc-ExpEmpty-Qw7mK"
+  account_never_expires = false
+  account_expires       = ""
+}
+`, name),
+				ExpectError: regexp.MustCompile(`account_expires must not be empty|omit the attribute`),
+				PlanOnly:    true,
+			},
+		},
+	})
+}

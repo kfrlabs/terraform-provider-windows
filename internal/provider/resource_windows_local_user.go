@@ -194,6 +194,11 @@ func (rfc3339Validator) ValidateString(
 	}
 	val := req.ConfigValue.ValueString()
 	if val == "" {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid RFC3339 timestamp",
+			"account_expires must not be empty; omit the attribute to leave the account expiry unset.",
+		)
 		return
 	}
 	if _, err := time.Parse(time.RFC3339, val); err != nil {
@@ -233,10 +238,9 @@ func (accountExpiresConflictValidator) ValidateString(
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	val := req.ConfigValue.ValueString()
-	if val == "" {
-		return
-	}
+	// An empty string is deliberately not skipped here: EC-14 must also
+	// fire for "" combined with account_never_expires=true, while the
+	// rfc3339Validator above rejects "" itself.
 
 	var neverExpires types.Bool
 	diags := req.Config.GetAttribute(ctx, path.Root("account_never_expires"), &neverExpires)
@@ -473,7 +477,8 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 					"be `false`. Must be in the future at Create time (EC-13). " +
 					"At Update time, past values are forwarded to Windows without blocking. " +
 					"Planned values are normalized to UTC at seconds precision: offsets and " +
-					"fractional seconds are accepted and canonicalized (fractional seconds truncated).",
+					"fractional seconds are accepted and canonicalized (fractional seconds truncated). " +
+					"Empty string values are rejected; omit the attribute for no expiry.",
 				Validators: []validator.String{
 					rfc3339Validator{},
 					accountExpiresConflictValidator{},
