@@ -2105,7 +2105,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	if ownIdx < 0 || probeIdx < 0 || rsaIdx < 0 || ecdsaIdx < 0 {
 		t.Fatalf("helper missing landmarks: own=%d probe=%d rsa=%d ecdsa=%d", ownIdx, probeIdx, rsaIdx, ecdsaIdx)
 	}
-	if !(ownIdx < probeIdx && probeIdx < rsaIdx && rsaIdx < ecdsaIdx) {
+	if ownIdx >= probeIdx || probeIdx >= rsaIdx || rsaIdx >= ecdsaIdx {
 		t.Errorf("own-object capture and CSP probe must precede the typed accessors: own=%d probe=%d rsa=%d ecdsa=%d", ownIdx, probeIdx, rsaIdx, ecdsaIdx)
 	}
 	// Execution order, not just probe order: the legacy-CSP branch
