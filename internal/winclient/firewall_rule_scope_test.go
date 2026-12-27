@@ -2,6 +2,7 @@ package winclient
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -278,5 +279,95 @@ func TestFirewallEdgeTraversalProvablyAdmits(t *testing.T) {
 		if got := firewallEdgeTraversalProvablyAdmits(tc.policy); got != tc.want {
 			t.Errorf("firewallEdgeTraversalProvablyAdmits(%q) = %v, want %v", tc.policy, got, tc.want)
 		}
+	}
+}
+
+// Issue #684 criterion C1 (named pin): every alias spelling of the probed
+// sshd path — junction-style, 8.3, forward-slash and \\?\ — counts as
+// may-admit on the prior side, and so does a genuinely different program
+// (documented fail-closed rule: spelling inequality never proves a
+// different file on the remote host, so narrowing such a rule is refused
+// unless unsafe_skip_management_check is set). The proposed side is the
+// mirror image: only lexical spellings provably admit; junction/8.3 and
+// genuinely different paths do not (fail-closed there too).
+func TestFirewall_Issue684_C1_ProgramAliasSpellingsMayAdmit(t *testing.T) {
+	mp := testManagementPath()
+	mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+	mp.SystemRoot = `C:\Windows`
+
+	cases := []struct {
+		label    string
+		program  string
+		provable bool // firewallProgramProvablyAdmits (proposed side)
+	}{
+		{label: "exact probed path", program: `C:\Windows\System32\OpenSSH\sshd.exe`, provable: true},
+		{label: "forward-slash alias", program: `C:/Windows/System32/OpenSSH/sshd.exe`, provable: true},
+		{label: "extended-length alias", program: `\\?\C:\Windows\System32\OpenSSH\sshd.exe`, provable: true},
+		{label: "device-namespace alias", program: `\\.\C:\Windows\System32\OpenSSH\sshd.exe`, provable: true},
+		{label: "duplicate-separator alias", program: `C:\\Windows\\System32\\OpenSSH\\sshd.exe`, provable: true},
+		{label: "junction-style alias", program: `C:\Links\sshd.exe`, provable: false},
+		{label: "8.3 directory alias", program: `C:\Windows\System32\OPENSH~1\sshd.exe`, provable: false},
+		{label: "8.3 leaf alias", program: `C:\Windows\System32\OpenSSH\SSHD~1.EXE`, provable: false},
+		{label: "hardlink-style alias", program: `C:\app.exe`, provable: false},
+		{label: "genuinely different program", program: `C:\Other\other.exe`, provable: false},
+		{label: "bare leaf name", program: `sshd.exe`, provable: false},
+		{label: "unknown environment variable", program: `%UnknownVar%\sshd.exe`, provable: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			if !firewallProgramMayAdmit(tc.program, mp) {
+				t.Errorf("firewallProgramMayAdmit(%q) = false, want true: spelling inequality never proves exclusion (#684 C1)", tc.program)
+			}
+			prior := &FirewallRuleState{
+				Program:       tc.program,
+				RemoteAddress: []string{"Any"},
+				LocalAddress:  []string{"Any"},
+			}
+			if !firewallPriorScopeMayAdmit(prior, mp) {
+				t.Errorf("firewallPriorScopeMayAdmit(program=%q) = false, want true (#684 C1)", tc.program)
+			}
+			if got := firewallProgramProvablyAdmits(tc.program, mp); got != tc.provable {
+				t.Errorf("firewallProgramProvablyAdmits(%q) = %v, want %v (lexical positive proof only, #684 C1)", tc.program, got, tc.provable)
+			}
+		})
+	}
+}
+
+// Issue #684 criterion C2 (named pin): edge_traversal_policy Allow->Block
+// on a covering rule is a narrowing like every other guarded axis and
+// must be refused by firewallNarrowedScope; deferring policies do not
+// provably admit either. Unchanged (including case-only) values, an empty
+// input (retained host-side) and the Block->Allow widening are not
+// narrowing. The end-to-end refusal through Update is pinned by
+// TestFirewallUpdate_GuardScopeNarrowing/edge_traversal_policy_Allow_to_Block.
+func TestFirewall_Issue684_C2_EdgeTraversalPolicyAllowToBlockRefused(t *testing.T) {
+	mp := testManagementPath()
+	mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+	mp.SystemRoot = `C:\Windows`
+
+	cases := []struct {
+		label string
+		prior string
+		input string
+		want  []string // exact firewallNarrowedScope result
+	}{
+		{label: "Allow to Block refused", prior: "Allow", input: "Block", want: []string{"edge_traversal_policy"}},
+		{label: "Allow to DeferToUser refused", prior: "Allow", input: "DeferToUser", want: []string{"edge_traversal_policy"}},
+		{label: "Allow to DeferToApp refused", prior: "Allow", input: "DeferToApp", want: []string{"edge_traversal_policy"}},
+		{label: "Allow unchanged", prior: "Allow", input: "Allow"},
+		{label: "Allow case-only change unchanged", prior: "Allow", input: "allow"},
+		{label: "Allow empty input retained host-side", prior: "Allow", input: ""},
+		{label: "Block unchanged", prior: "Block", input: "Block"},
+		{label: "Block to Allow widening", prior: "Block", input: "Allow"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			prior := &FirewallRuleState{EdgeTraversalPolicy: tc.prior}
+			input := FirewallRuleInput{EdgeTraversalPolicy: tc.input}
+			got := firewallNarrowedScope(prior, input, mp)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("firewallNarrowedScope(prior=%q, input=%q) = %v, want %v (#684 C2)", tc.prior, tc.input, got, tc.want)
+			}
+		})
 	}
 }
