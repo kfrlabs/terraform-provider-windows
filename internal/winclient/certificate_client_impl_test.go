@@ -954,6 +954,29 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 	if clearIdx < 0 || disposeIdx <= clearIdx {
 		t.Errorf("CSP fallback must Clear before Dispose: clear=%d dispose=%d", clearIdx, disposeIdx)
 	}
+	// Segment-scoped (#686 review): between dropping persistence and
+	// reporting 'deleted' there must be no catch at all, and the
+	// 'deleted' return must come only after Clear+Dispose — a
+	// swallowed failure must never be reported as a deletion.
+	persistIdx := strings.Index(s, "$pk.PersistKeyInCsp = $false")
+	if persistIdx < 0 {
+		t.Fatal("CSP fallback must drop persistence ($pk.PersistKeyInCsp = $false)")
+	}
+	seg := s[persistIdx:]
+	retTok := "return 'deleted'"
+	retRel := strings.Index(seg, retTok)
+	if retRel < 0 {
+		t.Fatal("CSP fallback must return 'deleted' after Clear/Dispose")
+	}
+	seg = seg[:retRel]
+	if strings.Contains(seg, "catch") {
+		t.Errorf("CSP fallback segment must contain no catch (failures must propagate), got:\n%s", seg)
+	}
+	segClear := strings.Index(seg, "$pk.Clear()")
+	segDispose := strings.Index(seg, "$pk.Dispose()")
+	if segClear < 0 || segDispose <= segClear {
+		t.Errorf("CSP fallback must Clear then Dispose before returning 'deleted': clear=%d dispose=%d segment:\n%s", segClear, segDispose, seg)
+	}
 	// The pre-#686 shape warned and returned void, indistinguishable
 	// from success: it must be gone. So must the swallowed
 	// Clear()/Dispose() shape, which reported 'deleted' unconditionally.
@@ -1018,7 +1041,7 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	for _, want := range []string{
 		"function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName)",
 		"foreach ($loc in @('LocalMachine', 'CurrentUser'))",
-		"Get-ChildItem -Path ('Cert:\\' + $loc)",
+		"Get-ChildItem -Path ('Cert:\\' + $loc) -ErrorAction Stop",
 		// B2 (#686 review): a Cert: discovery failure throws so the
 		// caller fails closed (guard unavailable: skip + report),
 		// instead of silently narrowing the snapshot.
@@ -1088,6 +1111,17 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") ||
 		!strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
 		t.Error("keyed guard and same-key dedupe must both gate the removal call inside the loop")
+	}
+	// B2 caller wiring (#686 review): the discovery throw must land
+	// in a catch that marks the guard unavailable (fail closed: skip
+	// + report via the guard-unavailable branch pinned above), never
+	// propagate out of the cleanup phase or leave $guardAvailable
+	// true. The catch sits between the snapshot attempt and the loop.
+	catchIdx := strings.Index(body, "catch { $guardAvailable = $false }")
+	if catchIdx < 0 {
+		t.Error("guard snapshot must catch a discovery failure into $guardAvailable = $false (fail closed)")
+	} else if catchIdx <= snap || catchIdx >= loop {
+		t.Errorf("guard catch must sit between snapshot attempt and cleanup loop: snap=%d catch=%d loop=%d", snap, catchIdx, loop)
 	}
 }
 

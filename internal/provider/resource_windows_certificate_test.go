@@ -1526,13 +1526,20 @@ func TestWindowsCertificateResource_Delete_UnsupportedKeyWarning(t *testing.T) {
 		t.Fatalf("unsupported key type must warn, not fail the destroy: %v", certDiagSummaries(resp.Diagnostics))
 	}
 	var warnings []string
+	foundPath := false
 	for _, d := range resp.Diagnostics {
 		if d.Severity() == diag.SeverityWarning {
 			warnings = append(warnings, d.Summary()+": "+d.Detail())
+			if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("delete_private_key")) {
+				foundPath = true
+			}
 		}
 	}
 	if len(warnings) == 0 {
 		t.Fatalf("expected a warning diagnostic, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	if !foundPath {
+		t.Errorf("warning must be attached to the delete_private_key attribute, got %v", certDiagSummaries(resp.Diagnostics))
 	}
 	joined := strings.Join(warnings, "\n")
 	if !strings.Contains(joined, thumb) || !strings.Contains(joined, "DSA") {
