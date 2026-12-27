@@ -27,6 +27,7 @@ You do NO commit/checkout or routing: the builder commits (`test:`) and decides 
 - `KIND: resource | datasource` (default `resource`)
 - `BRANCH: <ref>` (informational, builder's `feat/...` branch)
 - `ATTEMPT: <n>`
+- `CRITERIA_FILE: <path>` (optional, `/fix-issue` runs: the issue acceptance criteria your tests must prove or explicitly leave unproven)
 
 Notation: `<r>` = suffix without `windows_`; `<R>` = PascalCase.
 
@@ -63,6 +64,22 @@ Acceptance tests guarded by `if os.Getenv("TF_ACC") == ""` + `testAccPreCheck` (
 
 Living reference: `internal/provider/datasource_windows_environment_variable_test.go` + `..._acc_test.go`.
 
+# Proof rules (non-negotiable)
+- A substring pin on a generated PowerShell script proves the script text,
+  never the Windows behaviour. Pins are allowed as regression guards, but
+  they are never the sole proof of a host behaviour: such a behaviour needs
+  a behavioural unit test (fake runner returning host-shaped output) or a
+  lab scenario, and the report must say which.
+- An assertion that explicitly waives the core of what it claims to test
+  (e.g. asserting a key container is *not* verified absent, checking only
+  that no error was returned when the criterion is about host state) is
+  forbidden: it manufactures false confidence. Report it as a failure
+  (`status: fail`, listed in `proof_gaps`) instead of shipping it.
+- With `CRITERIA_FILE`: map every criterion to the test(s) asserting its
+  core, or list it in `proof_gaps` with the missing proof (lab scenario,
+  CI acceptance test). Tier A/B criteria (see `/fix-issue`) are never
+  claimed proven by unit tests alone.
+
 # Run
 ```bash
 go test -short ./... -cover
@@ -76,6 +93,8 @@ kind: <resource|datasource>
 timestamp: <ISO8601>
 unit_tests: { total: N, passed: N, failed: N, coverage_pct: X }
 acceptance_tests: { generated: N, skipped_reason: "no TF_ACC env" }
+criteria_coverage: [{id: C1, tests: [<test names>]}]   # only with CRITERIA_FILE
+proof_gaps: [{criterion: C2, missing: "<lab scenario | CI acceptance test | behavioural unit test>"}]
 failures:
   - test: <name>
     file: <path:line>

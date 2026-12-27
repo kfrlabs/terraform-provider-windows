@@ -105,6 +105,25 @@ This provider's resources follow a shared multi-agent generation workflow; most 
 ### Generating a resource via `/windows-resource`
 The generation workflow lives in `.opencode/` (see `.opencode/README.md`). The `/windows-resource` slash command (`.opencode/commands/windows-resource.md`) is a thin dispatcher: it validates arguments, creates an isolated worktree (`../<repo>-<r>[-ds]-<ts>`) with branch `feat/windows-<r>[-ds]-<ts>`, and delegates everything to one dedicated `windows-builder` subagent (`.opencode/agents/windows-builder.md`). The builder drives five subagents — `win-spec-analyst` → `schema-architect` → `provider-coder` → `test-engineer` → `quality-gate` (fix-loop capped at 3 attempts) — plus a `reviewer` pass, then a live acceptance campaign by applying `.opencode/commands/terraform/acc-cycles.md` on the same branch, and finally pushes the branch and opens a PR against `main` via the global `git-inspector`, `git-operator` and `pr-manager` agents. Invoke: `/windows-resource RESOURCE=windows_<name> DESCRIPTION="..." [KIND=resource|datasource] [ACC=true|false] [CYCLES=5]`. Run one session per resource to build several in parallel (one builder = one resource = one worktree). Subagents only write files and a status block; never let them touch git.
 
+### Fixing an issue via `/fix-issue`
+`/fix-issue ISSUE=<n> [ACC=auto|true|false] [PR=true|false]`
+(`.opencode/commands/fix-issue.md`) is the bug-fix entry point: it reads the
+issue's acceptance criteria, classifies the fix into risk tiers (A
+lockout/destruction/exposure or security guard, B undocumented/variable
+Windows behaviour, C deterministic provider-side), runs targeted acceptance
+on the lab for tiers A/B, and lets `acc/evidence-verifier` map every
+criterion to the proof present in the reports. **Rule: a fix touching
+PowerShell, CIM, AD or a security guard closes its issue (`Closes #<n>`)
+only with traced lab proof or a versioned regression scenario
+(`test/acc/<r>/evidence-<n>.yaml`, `regress-*`); otherwise the PR uses
+`Refs #<n>` and lists the unproven criteria.** "Lab-verified" in a commit
+message is not proof. `/fix-issues ISSUES=<n,n,…>` (or `LABEL=`/`RANGE=`,
+`.opencode/commands/fix-issues.md`) chains several issues strictly one by
+one through `/fix-issue`, each PR carried through green required checks
+and final review to a squash merge before the next issue branches from
+the synced `main` (`MERGE=manual` pauses at the PR, `RESUME=<run>`
+resumes the queue).
+
 ### Acceptance campaign via `/terraform/acc-resource`
 `/terraform/acc-resource RESOURCE=windows_<name>` runs a real Terraform CLI campaign for one resource (and its twin data source) from LAB 201 against LAB 203, through the `acc/*` subagents (`lab-preflight`, `scenario-designer`, `lab-runner`, `bug-analyst`) plus `provider-coder` for fixes. Lab hosts, the Docker cross-compile recipe, the run layout and the lab safety rules live in `.opencode/docs/acc-lab.md`; regression scenarios are versioned under `test/acc/<r>/`. `/terraform/acc-cycles RESOURCE=windows_<name> [CYCLES=10]` chains several such campaigns on one branch with varied scenarios per cycle, one pushed commit per cycle and a single PR at the end.
 

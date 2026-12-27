@@ -30,7 +30,7 @@ You do NO commit/checkout: the builder commits (`impl:` for initial, `fix:` for 
 - `MODE: initial | fix`
 - `BRANCH: <ref>` (informational, builder's `feat/...` branch)
 - `FEEDBACK_FILE: <path>` (if MODE=fix)
-- `FEEDBACK_SOURCE: test | quality | acceptance` (if MODE=fix)
+- `FEEDBACK_SOURCE: test | quality | acceptance | issue` (if MODE=fix)
 - `FINDING_IDS: [F01, ...]` (if FEEDBACK_SOURCE=acceptance)
 - `ATTEMPT: <n>`
 
@@ -79,6 +79,20 @@ If the problem comes from the schema/spec, end your answer with a line:
 ```
 ESCALATE: <detailed reason>
 ```
+
+## If FEEDBACK_SOURCE=issue (/fix-issue command)
+`FEEDBACK_FILE` is the `criteria.yaml` extracted from the GitHub issue by
+the orchestrator: issue number/title, affected resource(s), risk tier, and
+the acceptance criteria `C1…Cn` (each with its tier). Read the issue's
+root-cause analysis and Proposal as cited there; the criteria are the
+contract your fix must satisfy — all of them, including the secondary
+paths they name (sibling resources, import, unknown-at-plan, other
+stores/types, error paths, drift). Fix the root cause in
+`internal/provider/` or `internal/winclient/` without widening the scope to
+other issues. You do NOT run Terraform or anything on the labs: the
+orchestrator runs the targeted acceptance phase. A criterion you cannot
+satisfy is reported in the status block (`criteria_unmet: [{id, reason}]`),
+never silently dropped.
 
 ## If FEEDBACK_SOURCE=acceptance (/terraform/acc-resource campaign)
 `FEEDBACK_FILE` is the `findings.yaml` produced by `acc/bug-analyst`. Also read `.opencode/docs/acc-lab.md`.

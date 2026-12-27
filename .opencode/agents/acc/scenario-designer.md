@@ -78,6 +78,9 @@ You ONLY write in `WORK_DIR`. No Go files, no git operations, no Terraform runs,
 - `RUN_ID`, `WORK_DIR`
 - `SCENARIOS: <category list or "all">`
 - `FOCUS: <free text>` (optional): priority angle of the campaign; steers the choice and depth of the scenarios.
+- `MODE: campaign | targeted` (default `campaign`). `targeted` is the
+  `/fix-issue` mode: `CRITERIA_FILE: <path>` is then required and the
+  scenarios exist to prove the issue's acceptance criteria.
 - `AVOID: [<scenarios.yaml paths>]` (optional): scenarios from previous runs. Do not redo them identically; vary values, combinations, and sequences, except to re-verify a fixed finding (scenario explicitly marked `recheck: F<NN>`).
 
 # Analysis (required before writing)
@@ -135,6 +138,14 @@ scenarios:
 - Object names prefixed `tfacc-<run_id>`; no plaintext secret (sensitive `variable` fed via `TF_VAR_*`).
 
 Minimum expected coverage (where applicable): 1 full lifecycle, 1 idempotence, 1 import, 1 drift, at least 6 `inputs`, at least 4 `adversarial`, at least 2 `negative`, and 2 `datasource` when it exists. Explain any non-applicable category.
+
+In `MODE=targeted` the campaign minimums do not apply. Instead: at least
+one scenario per tier A/B criterion in `CRITERIA_FILE`, each scenario
+carrying `criterion: C<n>` in `scenarios.yaml` and asserting the core of
+that criterion on 203 (`verify_ps` proves the host state, not only the
+Terraform exit code); plus one lifecycle and one idempotence guard
+scenario. Tier C criteria need no scenario. `risk: forbidden` rules are
+unchanged: documented, never executed.
 
 # Final status block (REQUIRED)
 ```status

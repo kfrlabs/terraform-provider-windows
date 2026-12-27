@@ -25,6 +25,38 @@ fix-loop capped at 3 attempts), a global `reviewer` pass, then a live acceptance
 `commands/terraform/acc-cycles.md` on the same branch (`BRANCH=<BRANCH> COMMIT=cycle`, `PR=false`),
 and finally pushes + opens the PR via the global git agents. Skipped only with `ACC=false`.
 
+## `/fix-issue` — fix one GitHub issue with proven acceptance criteria
+
+Orchestrator: `commands/fix-issue.md`. Reads the issue (`gh issue view`,
+read-only), extracts its acceptance criteria, classifies the fix into risk
+tiers (A lockout/destruction/exposure or security guard, B
+undocumented/variable Windows behaviour, C deterministic provider-side),
+then drives `provider-coder` (`FEEDBACK_SOURCE=issue`) → `test-engineer` →
+`quality-gate` → `reviewer` (residual checklist) in an isolated worktree.
+Tiers A/B get a targeted acceptance phase (`acc/lab-preflight`,
+`acc/scenario-designer` in `MODE=targeted`, `acc/lab-runner`,
+`acc/bug-analyst`) driven by the issue criteria; tier C is proven by unit
+tests with a written justification. Finally `acc/evidence-verifier` maps
+every criterion to the proof in the reports (`proven_lab` / `proven_unit` /
+`proven_ci` / `not_proven` / `not_applicable`): the PR writes
+`Closes #<n>` only when all criteria are proven, otherwise `Refs #<n>` with
+the unproven criteria listed. When acceptance ran, the verdict is versioned
+as `test/acc/<r>/evidence-<n>.yaml` (schema in `docs/acc-lab.md`).
+
+## `/fix-issues` — queue of issues, one by one, to PR and merge
+
+Meta-command (`commands/fix-issues.md`), the issue-level counterpart of
+`/terraform/acc-all`: builds a queue from `ISSUES=<n,n,…>`, `LABEL=<label>`
+(`LIMIT=<n>`) or `RANGE=<a-b>`, then applies `/fix-issue` strictly one
+issue at a time — each PR waits for its required checks (bounded poll),
+passes a final residual-checklist review and the `closes_allowed`
+coherence check, and with `MERGE=auto` (default) is squash-merged and its
+branch deleted before the next issue branches from the synced `main`.
+`MERGE=manual` pauses at the open PR; `ON_FAILURE=stop|skip` (default
+`stop`) governs failures, which are never skipped silently. State lives in
+`work/fix-issues/<run>/queue.yaml` (gitignored); `RESUME=<run>` resumes
+without redoing merged issues, `DRY_RUN` only shows the queue.
+
 ## `/terraform/acc-resource` — acceptance campaign on one resource
 
 Orchestrator: `commands/terraform/acc-resource.md`. It runs a real Terraform CLI
@@ -38,6 +70,7 @@ source when it exists. Lab facts (hosts, build, run layout, safety rules) live i
 | Scenario matrix and HCL | `acc/scenario-designer` |
 | Real runs, verification on 203, cleanup | `acc/lab-runner` |
 | Triage, minimal repro, root cause, regression scenario, final report | `acc/bug-analyst` |
+| Criterion-by-criterion proof verdict (`/fix-issue`) | `acc/evidence-verifier` |
 | Fix (`FEEDBACK_SOURCE=acceptance`) | `provider-coder` |
 | Diff review | `reviewer` (global) |
 
