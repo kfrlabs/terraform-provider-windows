@@ -132,7 +132,7 @@ func (d *windowsLanguagePackDataSource) Schema(ctx context.Context, _ datasource
 			// surfaces a timeout diagnostic instead of blocking plan
 			// forever. Absent configuration falls back to
 			// languagePackDefaultTimeout (shared with the twin resource).
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

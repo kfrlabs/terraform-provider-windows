@@ -147,7 +147,7 @@ func (d *windowsNTPDataSource) Schema(ctx context.Context, _ datasource.SchemaRe
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever. Absent
 			// configuration falls back to ntpDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

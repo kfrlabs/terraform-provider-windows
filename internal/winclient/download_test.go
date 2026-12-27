@@ -9,12 +9,15 @@ import (
 // (issue #174): correct per-edition TLS handling and no process-global
 // state leaks.
 func TestPsInvokeDownloadCoreBranch(t *testing.T) {
-	out := psInvokeDownload("'https://example.invalid/x.msi'", "", "$true", "$out")
-	// PowerShell 7 downloads through HttpClient: validation is skipped with
-	// the native switch, gated on the Core edition and the opt-out.
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "", "$true", "$out", 1048576)
+	// PowerShell 7 downloads through HttpClient: validation is skipped
+	// via the native DangerousAcceptAnyServerCertificateValidator
+	// delegate (a scriptblock callback does not take effect inside the
+	// persistent REPL session — CI SelfSignedTLS failure, #572 review).
 	for _, want := range []string{
 		"$PSVersionTable.PSEdition -eq 'Core'",
-		"SkipCertificateCheck",
+		"ServerCertificateCustomValidationCallback = [System.Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator }",
+		"System.Net.Http.HttpClientHandler",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("fragment missing %q:\n%s", want, out)
@@ -23,7 +26,7 @@ func TestPsInvokeDownloadCoreBranch(t *testing.T) {
 }
 
 func TestPsInvokeDownloadDesktopBranch(t *testing.T) {
-	out := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out")
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out", 1048576)
 	// Windows PowerShell 5.1 downloads through System.Net: TLS 1.2 is added
 	// to the existing protocol set (never replacing it), and the callback
 	// honours the opt-out.
@@ -36,7 +39,7 @@ func TestPsInvokeDownloadDesktopBranch(t *testing.T) {
 }
 
 func TestPsInvokeDownloadRestoresGlobalState(t *testing.T) {
-	out := psInvokeDownload("'https://example.invalid/x.msi'", "@{}", "$false", "$out")
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "@{}", "$false", "$out", 1048576)
 	// The persistent REPL shares one process across calls: both globals are
 	// saved up front and restored in finally.
 	for _, want := range []string{
@@ -51,7 +54,7 @@ func TestPsInvokeDownloadRestoresGlobalState(t *testing.T) {
 }
 
 func TestPsInvokeDownloadNeverEnablesLegacyTLS(t *testing.T) {
-	out := psInvokeDownload("'https://example.invalid/x.msi'", "@{A = 'b'}", "$true", "$out")
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "@{A = 'b'}", "$true", "$out", 1048576)
 	if strings.Contains(out, "Tls11") {
 		t.Errorf("fragment must not reference TLS 1.1:\n%s", out)
 	}
@@ -61,18 +64,55 @@ func TestPsInvokeDownloadNeverEnablesLegacyTLS(t *testing.T) {
 }
 
 func TestPsInvokeDownloadHeaders(t *testing.T) {
-	withHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "@{A = 'b'}", "$false", "$out")
-	if !strings.Contains(withHeaders, "$__wcIwrParams['Headers'] = @{A = 'b'}") {
-		t.Errorf("headers expression not wired:\n%s", withHeaders)
+	withHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "@{A = 'b'}", "$false", "$out", 1048576)
+	if !strings.Contains(withHeaders, "$__wcHeaders = @{A = 'b'}") ||
+		!strings.Contains(withHeaders, "TryAddWithoutValidation") ||
+		!strings.Contains(withHeaders, "throw ('invalid HTTP header: ' + $__wcKey)") {
+		t.Errorf("headers expression not wired (add-or-throw):\n%s", withHeaders)
 	}
-	withoutHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out")
-	if strings.Contains(withoutHeaders, "['Headers']") {
+	// A default User-Agent is sent unless the caller supplied one
+	// (#572 review: Invoke-WebRequest sent a PowerShell UA).
+	if !strings.Contains(withHeaders, "if (-not $__wcHasUA)") ||
+		!strings.Contains(withHeaders, "TryAddWithoutValidation('User-Agent', 'PowerShell')") {
+		t.Errorf("default User-Agent wiring missing:\n%s", withHeaders)
+	}
+	withoutHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out", 1048576)
+	if strings.Contains(withoutHeaders, "$__wcHeaders") {
 		t.Errorf("headers must be omitted when empty:\n%s", withoutHeaders)
+	}
+	if !strings.Contains(withoutHeaders, "TryAddWithoutValidation('User-Agent', 'PowerShell')") {
+		t.Errorf("default User-Agent must be sent even without caller headers:\n%s", withoutHeaders)
+	}
+}
+
+// #572: the download streams chunk-by-chunk with a byte counter and
+// aborts (removing the partial file) past maxBytes, instead of
+// Invoke-WebRequest -OutFile filling the target volume unbounded.
+func TestPsInvokeDownloadStreamingCap(t *testing.T) {
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out", 1048576)
+	for _, want := range []string{
+		"ResponseHeadersRead",
+		"ReadAsStreamAsync",
+		"$__wcTotal -gt 1048576",
+		"download exceeded maximum size of 1048576 bytes",
+		"Remove-Item -LiteralPath $out -Force",
+		"IsSuccessStatusCode",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("fragment missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Invoke-WebRequest") {
+		t.Error("fragment must stream via HttpClient, not Invoke-WebRequest -OutFile")
+	}
+	// The cap check must precede the write of the chunk that crossed it.
+	if strings.Index(out, "$__wcTotal -gt 1048576") > strings.Index(out, "$__wcFs.Write") {
+		t.Error("size cap must be enforced before writing the chunk")
 	}
 }
 
 func TestPsInvokeDownloadSubstitutesExpressions(t *testing.T) {
-	out := psInvokeDownload("([string]$cfg.source_url)", "", "([bool]$cfg.insecure_skip_verify)", "$installerPath")
+	out := psInvokeDownload("([string]$cfg.source_url)", "", "([bool]$cfg.insecure_skip_verify)", "$installerPath", 1073741824)
 	for _, want := range []string{
 		"([string]$cfg.source_url)", "([bool]$cfg.insecure_skip_verify)", "$installerPath",
 	} {
@@ -103,7 +143,7 @@ func TestDownloadCallSitesUseSharedFragment(t *testing.T) {
 		if strings.Contains(rendered, "@@") {
 			t.Errorf("%s: unsubstituted placeholder remains", name)
 		}
-		for _, want := range []string{"SkipCertificateCheck", "PSEdition", "finally {"} {
+		for _, want := range []string{"DangerousAcceptAnyServerCertificateValidator", "PSEdition", "finally {"} {
 			if !strings.Contains(rendered, want) {
 				t.Errorf("%s: rendered script missing %q", name, want)
 			}

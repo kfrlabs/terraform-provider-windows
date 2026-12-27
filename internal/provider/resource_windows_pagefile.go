@@ -641,7 +641,7 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 			// pagefileDefaultTimeout so a stalled PowerShell/SSH session
 			// surfaces a timeout diagnostic instead of blocking Terraform
 			// indefinitely.
-			"timeouts": timeouts.Attributes(ctx, pagefileTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, pagefileTimeoutsOpts),
 		},
 	}
 }

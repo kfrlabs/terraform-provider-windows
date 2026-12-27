@@ -319,7 +319,7 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 			// Per-operation timeouts. Create/Update/Delete run Test/Set/Get
 			// round trips (30m defaults); Read only runs Test/Get (10m).
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

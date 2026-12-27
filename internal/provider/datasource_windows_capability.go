@@ -117,7 +117,7 @@ func (d *windowsCapabilityDataSource) Schema(ctx context.Context, _ datasource.S
 			// configuration falls back to capabilityDSDefaultTimeout.
 			// Added per provider convention (shared 30m default of the
 			// twin resource); not a spec attribute.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

@@ -787,20 +787,9 @@ var dmTimeoutsOpts = timeouts.Opts{
 // attributes already carry the upstream parse validator; appending ours
 // keeps that behaviour and rejects non-positive durations at plan time.
 func dmTimeoutsAttribute(ctx context.Context) schema.Attribute {
-	attrValue := timeouts.Attributes(ctx, dmTimeoutsOpts)
-	nested, ok := attrValue.(schema.SingleNestedAttribute)
-	if !ok {
-		return attrValue
-	}
-	for name, sub := range nested.Attributes {
-		sa, ok := sub.(schema.StringAttribute)
-		if !ok {
-			continue
-		}
-		sa.Validators = append(sa.Validators, timeoutDurationValidator{})
-		nested.Attributes[name] = sa
-	}
-	return nested
+	// Delegates to the shared helper (#568): identical behaviour, one
+	// implementation for every timeouts block in the provider.
+	return timeoutsAttribute(ctx, dmTimeoutsOpts)
 }
 
 // domainMembershipNullTimeouts returns a null timeouts value carrying the

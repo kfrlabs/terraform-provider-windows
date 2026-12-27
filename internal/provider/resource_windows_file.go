@@ -583,6 +583,10 @@ func warnLargeContent(size int64, diags *diag.Diagnostics) {
 // import is clean rather than showing a phantom content diff. Above that
 // ceiling the content is left empty and a warning explains why.
 func (r *windowsFileResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	// #568: bound the import remote calls with the resource default.
+	ctx, cancel := context.WithTimeout(ctx, fileDefaultTimeout)
+	defer cancel()
+
 	id := strings.TrimSpace(req.ID)
 	if id == "" || !windowsFilePathRegex.MatchString(id) {
 		resp.Diagnostics.AddError("Invalid import ID",

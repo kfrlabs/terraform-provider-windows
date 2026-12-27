@@ -444,7 +444,7 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			// firewallRuleDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely (issue #122).
-			"timeouts": timeouts.Attributes(ctx, fwTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, fwTimeoutsOpts),
 		},
 	}
 }

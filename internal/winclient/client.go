@@ -69,10 +69,11 @@ type Client struct {
 	// probeTimeout bounds the liveness probe sent to a parked session
 	// before it is reused (#342). Set to defaultProbeTimeout by New.
 	probeTimeout time.Duration
-	// agentConn owns the ssh-agent socket dialled by agentAuthMethod. It
-	// stays open across dials and retries (every handshake reuses it) and
-	// is closed exactly once by Close. Nil when no agent is used.
-	agentConn io.Closer
+	// agentGuard owns the ssh-agent socket dialled by agentAuthMethod
+	// and bounds/serialises every agent round-trip (#573). It stays
+	// open across dials and retries (every handshake reuses it) and is
+	// closed exactly once by Close. Nil when no agent is used.
+	agentGuard *agentConnGuard
 }
 
 // New creates and validates a new SSH Client from the given Config. It does
@@ -108,14 +109,14 @@ func New(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("winclient: invalid active_directory configuration: %w", err)
 	}
 
-	auth, agentConn, err := buildAuthMethods(cfg)
+	auth, agentGuard, err := buildAuthMethods(cfg)
 	if err != nil {
 		return nil, err
 	}
 	hostKeys, hostKeyAlgos, err := hostKeyCallback(cfg)
 	if err != nil {
-		if agentConn != nil {
-			_ = agentConn.Close()
+		if agentGuard != nil {
+			_ = agentGuard.Close()
 		}
 		return nil, err
 	}
@@ -134,7 +135,7 @@ func New(cfg Config) (*Client, error) {
 		address:      net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		sem:          make(chan struct{}, cfg.MaxSessions),
 		probeTimeout: defaultProbeTimeout,
-		agentConn:    agentConn,
+		agentGuard:   agentGuard,
 	}, nil
 }
 
@@ -145,7 +146,7 @@ func (c *Client) Config() Config { return c.cfg }
 // Close tears down every idle pooled session and marks the pool closed, so
 // sessions still borrowed are closed on return instead of being re-pooled.
 // It also closes the ssh-agent socket, if any. It drains the idle pool and
-// agentConn only; the provider intentionally never calls it (shared pooled
+// agentGuard only; the provider intentionally never calls it (shared pooled
 // lifetime — do not wire a close path; see ADR-0014). Safe to call on a Client
 // that never ran a command, and safe to call more than once.
 func (c *Client) Close() error {
@@ -159,11 +160,11 @@ func (c *Client) Close() error {
 		}
 	}
 	c.idle = nil
-	if c.agentConn != nil {
-		if err := c.agentConn.Close(); err != nil {
+	if c.agentGuard != nil {
+		if err := c.agentGuard.Close(); err != nil {
 			errs = append(errs, err)
 		}
-		c.agentConn = nil
+		c.agentGuard = nil
 	}
 	return errors.Join(errs...)
 }
@@ -549,7 +550,7 @@ const oneShotCancelGrace = 5 * time.Second
 // its buffers on grace expiry. Diagnostic-only: the returned strings are
 // unchanged.
 type probeWriter struct {
-	buf   *bytes.Buffer
+	buf   io.Writer
 	probe *timingProbe
 }
 
@@ -581,7 +582,24 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	}
 	defer func() { _ = session.Close() }()
 
-	var stdout, stderr bytes.Buffer
+	// #572: capped tail buffers bound one-shot output memory the same
+	// way the REPL reader does; truncation is reported on the stderr
+	// return so diagnostics stay honest.
+	var stdout, stderr cappedTailBuffer
+	finish := func(err error) (string, string, error) {
+		o, e := stdout.String(), stderr.String()
+		// Notes prepended (#572 review): diagnostics render only the
+		// head of stderr, so an appended note on a >cap stderr would
+		// never be visible.
+		var notes string
+		if stdout.dropped > 0 {
+			notes += fmt.Sprintf("[winclient: stdout truncated, first %d bytes dropped (cap %d bytes)]\n", stdout.dropped, replMaxRetainedBytes)
+		}
+		if stderr.dropped > 0 {
+			notes += fmt.Sprintf("[winclient: stderr truncated, first %d bytes dropped (cap %d bytes)]\n", stderr.dropped, replMaxRetainedBytes)
+		}
+		return o, notes + e, err
+	}
 	// F14 (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): stamp the
 	// request-written transition and count remote bytes at the writer level
 	// so TTFB/bytes survive the post-cancel grace discard. The returned
@@ -626,7 +644,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		defer timer.Stop()
 		select {
 		case <-done: //nolint:errcheck // receive synchronises with the copy goroutines; the value is intentionally discarded
-			return stdout.String(), stderr.String(), ctx.Err()
+			return finish(ctx.Err())
 		case <-timer.C:
 			return "", "", ctx.Err()
 		}
@@ -634,11 +652,11 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		if runErr != nil {
 			var exitErr *ssh.ExitError
 			if errors.As(runErr, &exitErr) {
-				return stdout.String(), stderr.String(), fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus())
+				return finish(fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus()))
 			}
-			return stdout.String(), stderr.String(), fmt.Errorf("winclient: powershell run: %w", runErr)
+			return finish(fmt.Errorf("winclient: powershell run: %w", runErr))
 		}
-		return stdout.String(), stderr.String(), nil
+		return finish(nil)
 	}
 }
 
@@ -758,7 +776,24 @@ func dialFailureContextError(ctx context.Context, err error, bound time.Time, bo
 // key exchange/auth (overloaded sshd, half-open middlebox, wrong service on
 // the port, MaxStartups throttling) would hang until the per-resource
 // timeouts fire, or forever on code paths that dial before racing ctx.
+//
+// #573: the agent guard is likewise noted with this dial's context
+// bound before the handshake, so a wedged agent's Signers/Sign
+// round-trips expire with the handshake instead of hanging past it.
 func (c *Client) dial(ctx context.Context) (*ssh.Client, net.Addr, error) {
+	// Snapshot the agent guard under mu (#573 review): Close writes
+	// the field under mu, and reading it here unsynchronised would be
+	// a data race. Both defers below run at dial return, after the
+	// handshake — agent ops only happen during it.
+	c.mu.Lock()
+	guard := c.agentGuard
+	c.mu.Unlock()
+	if guard != nil {
+		undoAgentBound := guard.noteDialContext(ctx)
+		defer undoAgentBound()
+		stopAgentWatch := context.AfterFunc(ctx, guard.interrupt)
+		defer stopAgentWatch()
+	}
 	d := net.Dialer{Timeout: c.cfg.Timeout}
 	// Provenance of the TCP bound, mirroring the handshake bound below:
 	// the same F10 race applies here (DialContext expires at the earlier

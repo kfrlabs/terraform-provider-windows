@@ -12,7 +12,9 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -47,30 +49,61 @@ type windowsLanguagePackResource struct {
 // windows_language_pack resource. One instance manages a single BCP-47
 // language tag.
 type windowsLanguagePackModel struct {
-	ID                    types.String `tfsdk:"id"`
-	Language              types.String `tfsdk:"language"`
-	Type                  types.String `tfsdk:"type"`
-	Source                types.String `tfsdk:"source"`
-	InstallViaCapability  types.Bool   `tfsdk:"install_via_capability"`
-	SetAsSystemUILanguage types.Bool   `tfsdk:"set_as_system_ui_language"`
-	SetAsUserUILanguage   types.Bool   `tfsdk:"set_as_user_ui_language"`
-	User                  types.String `tfsdk:"user"`
-	InputMethod           types.String `tfsdk:"input_method"`
-	AddInputMethod        types.Bool   `tfsdk:"add_input_method"`
-	RegionalFormat        types.String `tfsdk:"regional_format"`
-	InstallSpeech         types.Bool   `tfsdk:"install_speech"`
-	InstallHandwriting    types.Bool   `tfsdk:"install_handwriting"`
-	InstallOCR            types.Bool   `tfsdk:"install_ocr"`
-	RemoveUnusedLanguages types.Bool   `tfsdk:"remove_unused_languages"`
-	Installed             types.Bool   `tfsdk:"installed"`
-	CapabilityName        types.String `tfsdk:"capability_name"`
-	SystemUILanguage      types.String `tfsdk:"system_ui_language"`
-	UserUILanguages       types.List   `tfsdk:"user_ui_languages"`
-	InputMethods          types.List   `tfsdk:"input_methods"`
-	SpeechInstalled       types.Bool   `tfsdk:"speech_installed"`
-	HandwritingInstalled  types.Bool   `tfsdk:"handwriting_installed"`
-	OCRInstalled          types.Bool   `tfsdk:"ocr_installed"`
-	RebootRequired        types.Bool   `tfsdk:"reboot_required"`
+	ID                    types.String   `tfsdk:"id"`
+	Language              types.String   `tfsdk:"language"`
+	Type                  types.String   `tfsdk:"type"`
+	Source                types.String   `tfsdk:"source"`
+	InstallViaCapability  types.Bool     `tfsdk:"install_via_capability"`
+	SetAsSystemUILanguage types.Bool     `tfsdk:"set_as_system_ui_language"`
+	SetAsUserUILanguage   types.Bool     `tfsdk:"set_as_user_ui_language"`
+	User                  types.String   `tfsdk:"user"`
+	InputMethod           types.String   `tfsdk:"input_method"`
+	AddInputMethod        types.Bool     `tfsdk:"add_input_method"`
+	RegionalFormat        types.String   `tfsdk:"regional_format"`
+	InstallSpeech         types.Bool     `tfsdk:"install_speech"`
+	InstallHandwriting    types.Bool     `tfsdk:"install_handwriting"`
+	InstallOCR            types.Bool     `tfsdk:"install_ocr"`
+	RemoveUnusedLanguages types.Bool     `tfsdk:"remove_unused_languages"`
+	Installed             types.Bool     `tfsdk:"installed"`
+	CapabilityName        types.String   `tfsdk:"capability_name"`
+	SystemUILanguage      types.String   `tfsdk:"system_ui_language"`
+	UserUILanguages       types.List     `tfsdk:"user_ui_languages"`
+	InputMethods          types.List     `tfsdk:"input_methods"`
+	SpeechInstalled       types.Bool     `tfsdk:"speech_installed"`
+	HandwritingInstalled  types.Bool     `tfsdk:"handwriting_installed"`
+	OCRInstalled          types.Bool     `tfsdk:"ocr_installed"`
+	RebootRequired        types.Bool     `tfsdk:"reboot_required"`
+	Timeouts              timeouts.Value `tfsdk:"timeouts"`
+}
+
+// languagePackTimeoutsOpts declares the per-operation timeouts the
+// resource exposes (#568): every operation binds its remote calls,
+// defaulting to languagePackDefaultTimeout (30m) when unset.
+var languagePackTimeoutsOpts = timeouts.Opts{
+	Create: true,
+	Read:   true,
+	Update: true,
+	Delete: true,
+}
+
+// languagePackNullTimeouts returns a null timeouts value carrying the
+// schema's attribute types (import-time state seeding; same pattern as
+// partitionNullTimeouts).
+func languagePackNullTimeouts() timeouts.Value {
+	attrTypes := map[string]attr.Type{}
+	if languagePackTimeoutsOpts.Create {
+		attrTypes["create"] = types.StringType
+	}
+	if languagePackTimeoutsOpts.Read {
+		attrTypes["read"] = types.StringType
+	}
+	if languagePackTimeoutsOpts.Update {
+		attrTypes["update"] = types.StringType
+	}
+	if languagePackTimeoutsOpts.Delete {
+		attrTypes["delete"] = types.StringType
+	}
+	return timeouts.Value{Object: types.ObjectNull(attrTypes)}
 }
 
 // Spec-derived validation patterns.
@@ -87,7 +120,7 @@ func (r *windowsLanguagePackResource) Metadata(_ context.Context, req resource.M
 }
 
 // Schema returns the full TPF schema for windows_language_pack.
-func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+func (r *windowsLanguagePackResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Installs a Windows language pack via Features on Demand " +
 			"capability or DISM `.cab` and configures system/user UI language, " +
@@ -242,6 +275,7 @@ func (r *windowsLanguagePackResource) Schema(_ context.Context, _ resource.Schem
 				Computed:    true,
 				Description: "True when the system UI language was changed and a reboot is pending. The provider never reboots automatically.",
 			},
+			"timeouts": timeoutsAttribute(ctx, languagePackTimeoutsOpts),
 		},
 	}
 }

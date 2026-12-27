@@ -797,7 +797,7 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			// sshServerDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, sshServerTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, sshServerTimeoutsOpts),
 		},
 	}
 }

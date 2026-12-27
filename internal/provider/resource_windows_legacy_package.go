@@ -303,8 +303,8 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 
 			"source_url": schema.StringAttribute{
 				Optional:            true,
-				Description:         "HTTP/HTTPS URL fetched on the target host into $env:TEMP before exec. Mutually exclusive with source_path. An http:// URL requires checksum: without integrity verification anyone on the network path can substitute the installer, which then runs as the SSH user (typically an administrator). When WINDOWS_REQUIRE_CHECKSUM is set to 1/true/yes, a missing checksum is rejected as an error even over HTTPS.",
-				MarkdownDescription: "HTTP/HTTPS URL fetched on the target host into `$env:TEMP` before exec. Mutually exclusive with `source_path`. Immutable (ForceNew).\n\n**Threat model:** the downloaded installer is executed as the SSH user (typically an administrator). An `http://` URL **requires** `checksum`: without integrity verification anyone on the network path can substitute the binary (remote code execution on the managed host). Even over HTTPS, always pin `checksum` so a compromised mirror or account cannot ship a trojaned installer unnoticed. When `WINDOWS_REQUIRE_CHECKSUM` is set to `1`/`true`/`yes`, a missing `checksum` is rejected as an error even over HTTPS.",
+				Description:         "HTTP/HTTPS URL fetched on the target host into $env:TEMP before exec (capped at 1 GiB; larger downloads abort). Mutually exclusive with source_path. An http:// URL requires checksum: without integrity verification anyone on the network path can substitute the installer, which then runs as the SSH user (typically an administrator). When WINDOWS_REQUIRE_CHECKSUM is set to 1/true/yes, a missing checksum is rejected as an error even over HTTPS.",
+				MarkdownDescription: "HTTP/HTTPS URL fetched on the target host into `$env:TEMP` before exec (capped at 1 GiB; larger downloads abort). Mutually exclusive with `source_path`. Immutable (ForceNew).\n\n**Threat model:** the downloaded installer is executed as the SSH user (typically an administrator). An `http://` URL **requires** `checksum`: without integrity verification anyone on the network path can substitute the binary (remote code execution on the managed host). Even over HTTPS, always pin `checksum` so a compromised mirror or account cannot ship a trojaned installer unnoticed. When `WINDOWS_REQUIRE_CHECKSUM` is set to `1`/`true`/`yes`, a missing `checksum` is rejected as an error even over HTTPS.",
 				PlanModifiers: []planmodifier.String{
 					legacyPackageStringRequiresReplaceOnKnownPriorState(),
 				},
@@ -511,7 +511,7 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 
 			// Per-operation timeouts (Terraform-level wall-clock budget,
 			// distinct from the installer-process `timeout_seconds`).
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

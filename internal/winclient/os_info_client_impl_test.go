@@ -553,6 +553,44 @@ func TestOSInfoScript_SingleRoundTrip(t *testing.T) {
 // toOSInfo — nil safety
 // -----------------------------------------------------------------------------
 
+// #570: the envelope prelude pins CurrentCulture to InvariantCulture,
+// so (Get-Culture).Name is always "" in the read script. The language
+// must come from a culture-independent source: Get-WinSystemLocale,
+// with the Win32 OSLanguage LCID as fallback.
+func TestOSInfoScript_LanguageSourceCultureIndependent(t *testing.T) {
+	restore, gotScript := stubOSInfoRun(t, func(_ string) (string, string, error) {
+		return osInfoOK(t, fakeOSInfoPayload()), "", nil
+	})
+	defer restore()
+
+	o := NewOSInfoClient(newOSInfoTestClient(t))
+	if _, err := o.Read(context.Background()); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	for _, want := range []string{
+		"Get-WinSystemLocale",
+		"[CultureInfo]::GetCultureInfo([int]$os.OSLanguage).Name",
+		"os_language        = $osLang",
+		"if ([string]::IsNullOrEmpty($osLang))",
+	} {
+		if !strings.Contains(*gotScript, want) {
+			t.Errorf("read script must contain %q", want)
+		}
+	}
+	// Ordering is load-bearing: system locale first, LCID only as the
+	// guarded fallback (LCID-first would report the install image on
+	// hosts whose system locale differs, e.g. LAB 203 fr-FR vs en-US).
+	sysIdx := strings.Index(*gotScript, "Get-WinSystemLocale")
+	lcidIdx := strings.Index(*gotScript, "GetCultureInfo")
+	guardIdx := strings.Index(*gotScript, "IsNullOrEmpty($osLang)")
+	if sysIdx < 0 || sysIdx >= guardIdx || guardIdx >= lcidIdx {
+		t.Errorf("system-locale read (%d) must precede the IsNullOrEmpty guard (%d) and LCID fallback (%d)", sysIdx, guardIdx, lcidIdx)
+	}
+	if strings.Contains(*gotScript, "(Get-Culture)") {
+		t.Error("read script must not invoke the session-culture cmdlet at all (empty under the InvariantCulture prelude pin, #570)")
+	}
+}
+
 func TestToOSInfo_Nil(t *testing.T) {
 	if got := toOSInfo(nil); got != nil {
 		t.Errorf("toOSInfo(nil) = %+v, want nil", got)

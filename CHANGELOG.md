@@ -51,6 +51,61 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_environment_variable` (#574): `value` is now Sensitive on
+  the resource and the data source (redacted in plan/apply output)
+  and a write-only variant exists: `value_wo` + `value_wo_version`,
+  following the certificate/file pattern. Exactly one of `value` /
+  `value_wo` must be set; in write-only mode the secret is never
+  persisted in state (`value` stays null through create/read/update)
+  and rotating it means bumping `value_wo_version` (replacement).
+  `value` changed from Required to Optional (existing configs are
+  unaffected; the schema gains the two new optional attributes).
+- `winclient` (#573): ssh-agent interactions are now deadline-bounded.
+  The agent `Signers` callback previously blocked on the agent socket
+  with no deadline, so a wedged agent hung the provider past both the
+  configured timeout and context cancellation. Agent operations
+  (dial, Signers, Sign) now run under a per-operation connection
+  deadline of the earlier of the configured timeout and the in-flight
+  dial's context bound, serialised through an agent guard (which also
+  stops concurrent handshakes interleaving agent frames).
+- `winclient` (#572): inbound streams and target-side downloads are
+  now size-capped. REPL (and one-shot) stdout/stderr accumulation is
+  bounded per stream (16 MiB retained tail, read fragment-wise so
+  even a newline-free flood cannot grow memory inside the reader);
+  truncation is reported on the stderr return. The shared
+  target-side download fragment now streams via HttpClient with a
+  byte counter — aborting and removing the partial file past the cap
+  (1 GiB for both callers; note `windows_file` target-mode downloads
+  above 1 GiB previously worked and now abort with a clear size
+  error) instead of
+  `Invoke-WebRequest -OutFile` filling the target volume before any
+  checksum check. Verified live on LAB 203 (Server 2025): a
+  never-ending chunked source aborts past the cap and leaves no file.
+- `windows_os_info` (#570): `os_language` is no longer always empty.
+  The read script derived it from `(Get-Culture).Name` after the
+  envelope prelude pins `CurrentCulture` to InvariantCulture (where
+  the name is `""`). It now reads the culture-independent system
+  locale (`Get-WinSystemLocale`, the same source `windows_language_pack`
+  uses for its system UI language), falling back to the
+  Win32_OperatingSystem `OSLanguage` LCID via `CultureInfo`.
+- `timeouts` (#568): timeout validation and coverage are now
+  consistent across the provider. Every resource and data-source
+  `timeouts {}` block is built through a shared helper that appends
+  the positivity validator (`timeoutDurationValidator`), so
+  `create = "0s"` or negative durations are rejected at plan time on
+  all resources instead of expiring misleadingly at apply (previously
+  wired only on the provider timeout and `windows_domain_membership`).
+  `windows_language_pack` — the only resource without a `timeouts {}`
+  block — now exposes one (create/read/update/delete, default 30m),
+  honoured by its CRUD handlers. The capability / language-pack /
+  PowerShell-module timeout diagnostics now name the resource
+  `timeouts` block instead of the provider timeout, which only bounds
+  connection establishment. The directory, environment_variable,
+  file, local_group, local_group_member, local_user and
+  powershell_profile `ImportState` implementations now run under the
+  resource-default deadline instead of blocking indefinitely on a
+  hung session. A schema-wide coverage test
+  (`TestTimeoutsValidatorCoverage`) guards against regressions.
 - `winclient` (#565): a REPL request write that fails after a partial
   write is no longer retried on a fresh session. Previously every
   write error was classified as "never reached the REPL", but a

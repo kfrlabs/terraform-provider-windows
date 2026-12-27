@@ -236,7 +236,7 @@ func windowsFileACLSchemaDefinition(ctx context.Context) schema.Schema {
 					"`access_mask`, `type`, `inheritance`, `propagation` and `inherited`.",
 			},
 
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,

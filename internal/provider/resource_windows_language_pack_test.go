@@ -40,6 +40,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -71,25 +72,41 @@ type fakeLanguagePackClient struct {
 	lastRead        string
 	lastDelete      string
 	deleteCalled    bool
+
+	// deadlines captures each op's context deadline (#568 wiring test).
+	deadlines map[string]time.Time
+	has       map[string]bool
 }
 
-func (f *fakeLanguagePackClient) Create(_ context.Context, in winclient.LanguagePackInput) (*winclient.LanguagePackState, error) {
+func (f *fakeLanguagePackClient) capture(op string, ctx context.Context) {
+	if f.deadlines == nil {
+		f.deadlines = map[string]time.Time{}
+		f.has = map[string]bool{}
+	}
+	f.deadlines[op], f.has[op] = ctx.Deadline()
+}
+
+func (f *fakeLanguagePackClient) Create(ctx context.Context, in winclient.LanguagePackInput) (*winclient.LanguagePackState, error) {
+	f.capture("create", ctx)
 	f.lastCreateInput = in
 	f.createCalls++
 	return f.createOut, f.createErr
 }
 
-func (f *fakeLanguagePackClient) Read(_ context.Context, language string) (*winclient.LanguagePackState, error) {
+func (f *fakeLanguagePackClient) Read(ctx context.Context, language string) (*winclient.LanguagePackState, error) {
+	f.capture("read", ctx)
 	f.lastRead = language
 	return f.readOut, f.readErr
 }
 
-func (f *fakeLanguagePackClient) Update(_ context.Context, in winclient.LanguagePackInput) (*winclient.LanguagePackState, error) {
+func (f *fakeLanguagePackClient) Update(ctx context.Context, in winclient.LanguagePackInput) (*winclient.LanguagePackState, error) {
+	f.capture("update", ctx)
 	f.lastUpdateInput = in
 	return f.updateOut, f.updateErr
 }
 
-func (f *fakeLanguagePackClient) Delete(_ context.Context, language string) error {
+func (f *fakeLanguagePackClient) Delete(ctx context.Context, language string) error {
+	f.capture("delete", ctx)
 	f.deleteCalled = true
 	f.lastDelete = language
 	return f.deleteErr
@@ -129,6 +146,17 @@ func okLanguagePackState() *winclient.LanguagePackState {
 
 var langPackListType = tftypes.List{ElementType: tftypes.String}
 
+var langPackTimeoutsType = tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+	"create": tftypes.String,
+	"read":   tftypes.String,
+	"update": tftypes.String,
+	"delete": tftypes.String,
+}}
+
+func langPackNullTimeouts() tftypes.Value {
+	return tftypes.NewValue(langPackTimeoutsType, nil)
+}
+
 func langPackObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 		"id":                        tftypes.String,
@@ -155,6 +183,7 @@ func langPackObjectType() tftypes.Object {
 		"handwriting_installed":     tftypes.Bool,
 		"ocr_installed":             tftypes.Bool,
 		"reboot_required":           tftypes.Bool,
+		"timeouts":                  langPackTimeoutsType,
 	}}
 }
 
@@ -186,6 +215,7 @@ func langPackObjBase() map[string]tftypes.Value {
 		"handwriting_installed":     tftypes.NewValue(tftypes.Bool, nil),
 		"ocr_installed":             tftypes.NewValue(tftypes.Bool, nil),
 		"reboot_required":           tftypes.NewValue(tftypes.Bool, nil),
+		"timeouts":                  langPackNullTimeouts(),
 	}
 }
 
@@ -594,6 +624,93 @@ func TestLanguagePackCreate_HappyPath(t *testing.T) {
 	if m.ID.ValueString() != "fr-FR" || !m.Installed.ValueBool() {
 		t.Errorf("state id/installed = %q/%v", m.ID.ValueString(), m.Installed.ValueBool())
 	}
+}
+
+// #568: configured timeouts must reach the client context on every
+// operation (a dropped .Create()/.Read()/.Update()/.Delete() call in
+// the handlers would silently fall back to the 30m default).
+func TestLanguagePackTimeoutsHonoured(t *testing.T) {
+	timeoutsObj := func(create, read, update, del string) tftypes.Value {
+		strOrNull := func(s string) tftypes.Value {
+			if s == "" {
+				return tftypes.NewValue(tftypes.String, nil)
+			}
+			return tftypes.NewValue(tftypes.String, s)
+		}
+		return tftypes.NewValue(langPackTimeoutsType, map[string]tftypes.Value{
+			"create": strOrNull(create),
+			"read":   strOrNull(read),
+			"update": strOrNull(update),
+			"delete": strOrNull(del),
+		})
+	}
+	assertDeadline := func(t *testing.T, fake *fakeLanguagePackClient, op string, want time.Duration) {
+		t.Helper()
+		if !fake.has[op] {
+			t.Fatalf("%s: client ctx carries no deadline", op)
+		}
+		got := time.Until(fake.deadlines[op])
+		if got < want-30*time.Second || got > want+5*time.Second {
+			t.Errorf("%s: deadline is %s away, want ~%s (configured timeouts block not honoured?)", op, got.Round(time.Second), want)
+		}
+	}
+	schema := langPackTestSchema(context.Background())
+
+	// Create honours timeouts.create.
+	fake := &fakeLanguagePackClient{createOut: okLanguagePackState()}
+	r := &windowsLanguagePackResource{client: fake}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: schema}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: langPackPlan(t, map[string]tftypes.Value{
+		"timeouts": timeoutsObj("42m", "", "", ""),
+	})}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create with timeouts: %v", langPackDiagSummaries(resp.Diagnostics))
+	}
+	assertDeadline(t, fake, "create", 42*time.Minute)
+
+	// Read honours timeouts.read from state.
+	fake = &fakeLanguagePackClient{readOut: okLanguagePackState()}
+	r = &windowsLanguagePackResource{client: fake}
+	prior := langPackState(t, map[string]tftypes.Value{
+		"id":       tftypes.NewValue(tftypes.String, "fr-FR"),
+		"language": tftypes.NewValue(tftypes.String, "fr-FR"),
+		"timeouts": timeoutsObj("", "43m", "", ""),
+	})
+	rresp := &resource.ReadResponse{State: tfsdk.State{Schema: schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, rresp)
+	if rresp.Diagnostics.HasError() {
+		t.Fatalf("Read with timeouts: %v", langPackDiagSummaries(rresp.Diagnostics))
+	}
+	assertDeadline(t, fake, "read", 43*time.Minute)
+
+	// Update honours timeouts.update.
+	fake = &fakeLanguagePackClient{updateOut: okLanguagePackState()}
+	r = &windowsLanguagePackResource{client: fake}
+	uresp := &resource.UpdateResponse{State: tfsdk.State{Schema: schema}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: langPackPlan(t, map[string]tftypes.Value{
+			"timeouts": timeoutsObj("", "", "44m", ""),
+		}),
+		State: langPackState(t, nil),
+	}, uresp)
+	if uresp.Diagnostics.HasError() {
+		t.Fatalf("Update with timeouts: %v", langPackDiagSummaries(uresp.Diagnostics))
+	}
+	assertDeadline(t, fake, "update", 44*time.Minute)
+
+	// Delete honours timeouts.delete from state.
+	fake = &fakeLanguagePackClient{}
+	r = &windowsLanguagePackResource{client: fake}
+	dresp := &resource.DeleteResponse{State: tfsdk.State{Schema: schema}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: langPackState(t, map[string]tftypes.Value{
+		"id":       tftypes.NewValue(tftypes.String, "fr-FR"),
+		"language": tftypes.NewValue(tftypes.String, "fr-FR"),
+		"timeouts": timeoutsObj("", "", "", "45m"),
+	})}, dresp)
+	if dresp.Diagnostics.HasError() {
+		t.Fatalf("Delete with timeouts: %v", langPackDiagSummaries(dresp.Diagnostics))
+	}
+	assertDeadline(t, fake, "delete", 45*time.Minute)
 }
 
 func TestLanguagePackCreate_DISMGuard_NoSource(t *testing.T) {

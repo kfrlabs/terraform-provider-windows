@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
@@ -411,7 +410,7 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
-			"timeouts": timeouts.Attributes(ctx, stTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, stTimeoutsOpts),
 		},
 	}
 }

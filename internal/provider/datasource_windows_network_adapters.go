@@ -267,7 +267,7 @@ func (d *windowsNetworkAdaptersDataSource) Schema(ctx context.Context, _ datasou
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to
 			// networkAdaptersDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

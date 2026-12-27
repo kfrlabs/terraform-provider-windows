@@ -249,7 +249,7 @@ func windowsNetRouteSchemaDefinition(ctx context.Context) schema.Schema {
 			// netRouteDefaultTimeout so a stalled or severed remote
 			// command surfaces a timeout diagnostic instead of blocking
 			// Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, netRouteTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, netRouteTimeoutsOpts),
 		},
 	}
 }

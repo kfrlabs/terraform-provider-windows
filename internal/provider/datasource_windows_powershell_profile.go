@@ -146,7 +146,7 @@ func (d *windowsPowershellProfileDataSource) Schema(ctx context.Context, _ datas
 			// diagnostic instead of blocking plan forever. Absent
 			// configuration falls back to powershellProfileDSDefaultTimeout
 			// (10m, mirroring the twin resource).
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

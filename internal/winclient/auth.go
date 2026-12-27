@@ -6,6 +6,7 @@
 package winclient
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -16,6 +17,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -29,12 +33,13 @@ var defaultKnownHosts = filepath.Join(".ssh", "known_hosts")
 // conventional OpenSSH order: explicit private key, then agent, then password.
 // Offering several lets a server that refuses one still accept another.
 //
-// When the agent contributes a method, the second return value is the open
-// agent socket, owned by the caller: it must stay open across handshakes and
-// be closed when the client is done. It is nil when no agent is used.
-func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, io.Closer, error) {
+// When the agent contributes a method, the second return value is the
+// agent guard owning the agent socket, owned by the caller: it must stay
+// open across handshakes and be closed when the client is done. It is
+// nil when no agent is used.
+func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, *agentConnGuard, error) {
 	var methods []ssh.AuthMethod
-	var agentConn io.Closer
+	var agentGuard *agentConnGuard
 
 	signer, err := privateKeySigner(cfg)
 	if err != nil {
@@ -45,11 +50,11 @@ func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, io.Closer, error) {
 	}
 
 	if agentRequested(cfg) {
-		m, conn, agentErr := agentAuthMethod()
+		m, guard, agentErr := agentAuthMethod(cfg.Timeout)
 		switch {
 		case agentErr == nil:
 			methods = append(methods, m)
-			agentConn = conn
+			agentGuard = guard
 		case cfg.UseAgent != nil && *cfg.UseAgent:
 			// The operator asked for the agent explicitly, so a broken agent
 			// is a configuration error rather than something to skip past.
@@ -62,14 +67,14 @@ func buildAuthMethods(cfg Config) ([]ssh.AuthMethod, io.Closer, error) {
 	}
 
 	if len(methods) == 0 {
-		if agentConn != nil {
-			_ = agentConn.Close()
+		if agentGuard != nil {
+			_ = agentGuard.Close()
 		}
 		return nil, nil, errors.New("winclient: no authentication method configured; set one of private_key, " +
 			"private_key_path, password (or WINDOWS_PRIVATE_KEY / WINDOWS_PRIVATE_KEY_PATH / WINDOWS_PASSWORD), " +
 			"or run an ssh-agent holding the key")
 	}
-	return methods, agentConn, nil
+	return methods, agentGuard, nil
 }
 
 // privateKeySigner loads and parses the configured private key, returning
@@ -128,20 +133,317 @@ func agentRequested(cfg Config) bool {
 	return os.Getenv("SSH_AUTH_SOCK") != ""
 }
 
-// agentAuthMethod connects to the ssh-agent advertised by SSH_AUTH_SOCK. The
-// signers are fetched lazily at handshake time, so an agent whose keys change
-// between calls stays usable. The returned closer owns the agent socket and
-// must stay open across handshakes; the caller closes it when done.
-func agentAuthMethod() (ssh.AuthMethod, io.Closer, error) {
+// defaultAgentTimeout bounds one agent operation (dial, Signers, Sign)
+// when the client config carries no timeout (#573). New() defaults
+// cfg.Timeout to 30s before calling buildAuthMethods, so this only
+// covers direct buildAuthMethods callers and tests.
+const defaultAgentTimeout = 30 * time.Second
+
+// agentConnGuard serialises and time-bounds every ssh-agent round-trip
+// (#573). The agent Signers callback historically blocked on the agent
+// socket with no deadline: a wedged agent hung the provider past both
+// cfg.Timeout and context cancellation. Every operation now runs under
+// a connection deadline of the earlier of now+timeout and the
+// in-flight dial's context bound (noted by Client.dial), and
+// operations are mutex-serialised — the agent protocol is
+// request/response on one socket, so concurrent handshakes sharing
+// the guard can no longer interleave frames either.
+//
+// Failure recovery (#573 review): a deadline expiry on the pipelined
+// agent client is terminal for that connection (its reader goroutine
+// latches the error), so any failed round-trip closes the connection
+// and marks the guard broken; the next operation lazily re-dials
+// SSH_AUTH_SOCK. Close is terminal: no re-dial afterwards.
+type agentConnGuard struct {
+	sock    string
+	timeout time.Duration
+	// dialFn replaces the real unix dial in tests; nil = dial sock.
+	dialFn func() (net.Conn, error)
+
+	mu        sync.Mutex
+	client    agent.Agent
+	broken    bool
+	closed    bool
+	connPtr   atomic.Pointer[net.Conn]
+	dialBound atomic.Int64 // unix-nano earliest in-flight dial bound; 0 = none, 1 = interrupt poison
+	// cancelGen increments on every interrupt(); an operation captures
+	// it before waiting on mu and fails fast if it changed meanwhile
+	// (its dial was cancelled while queued), instead of running to a
+	// fresh full timeout on a re-dialed connection (#573 review).
+	cancelGen atomic.Uint64
+}
+
+func (g *agentConnGuard) curConn() net.Conn {
+	if p := g.connPtr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (g *agentConnGuard) Close() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+	if p := g.connPtr.Swap(nil); p != nil {
+		return (*p).Close()
+	}
+	return nil
+}
+
+// noteDialContext records this dial's bound for agent operations: the
+// earlier of ctx's deadline and now+timeout, earliest-wins across
+// concurrent dials. The returned undo clears the hint when this dial
+// returns (only if this dial's bound is still the stored one).
+func (g *agentConnGuard) noteDialContext(ctx context.Context) (undo func()) {
+	bound := time.Now().Add(g.timeout)
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(bound) {
+		bound = deadline
+	}
+	bv := bound.UnixNano()
+	for {
+		cur := g.dialBound.Load()
+		if cur == 1 {
+			// Stale interrupt poison from a dead dial: supersede it —
+			// this dial's bound is authoritative now (#573 review).
+			if g.dialBound.CompareAndSwap(cur, bv) {
+				break
+			}
+			continue
+		}
+		if cur != 0 && cur <= bv {
+			break
+		}
+		if g.dialBound.CompareAndSwap(cur, bv) {
+			break
+		}
+	}
+	return func() {
+		for {
+			cur := g.dialBound.Load()
+			if cur != bv {
+				return
+			}
+			if g.dialBound.CompareAndSwap(cur, 0) {
+				return
+			}
+		}
+	}
+}
+
+func (g *agentConnGuard) opDeadline() time.Time {
+	deadline := time.Now().Add(g.timeout)
+	if hint := g.dialBound.Load(); hint > 0 {
+		if t := time.Unix(0, hint); t.Before(deadline) {
+			deadline = t
+		}
+	}
+	return deadline
+}
+
+// interrupt terminates the current agent connection so any in-flight
+// round-trip fails promptly; wired to the dial context via
+// context.AfterFunc so cancellation WITHOUT a deadline also bounds
+// agent interaction (#573 review). It deliberately takes NO lock: the
+// in-flight operation holds mu, and waiting for it would defeat the
+// interruption. It poisons the dial hint to the epoch so an operation
+// that has not started yet also fails immediately instead of racing
+// the clear; the failed op then kills the connection (see
+// withDeadline, which also resets the hint) and the next op re-dials.
+// A concurrent dial sharing the guard loses its agent op too — it
+// fails and the next call re-dials, the safe direction.
+func (g *agentConnGuard) interrupt() {
+	if p := g.connPtr.Load(); p != nil {
+		_ = (*p).SetDeadline(time.Now().Add(-time.Second))
+	}
+	g.dialBound.Store(1)
+	g.cancelGen.Add(1)
+}
+
+// dialLocked (re)dials the agent socket and rebuilds the pipelined
+// client. g.mu must be held.
+func (g *agentConnGuard) dialLocked() error {
+	var conn net.Conn
+	var err error
+	if g.dialFn != nil {
+		conn, err = g.dialFn()
+	} else {
+		d := net.Dialer{Timeout: g.timeout}
+		conn, err = d.DialContext(context.Background(), "unix", g.sock) //nolint:gosec // dialing the operator-configured ssh-agent socket is intended
+	}
+	if err != nil {
+		return fmt.Errorf("winclient: connect to ssh-agent at %s: %w", g.sock, err)
+	}
+	g.connPtr.Store(&conn)
+	g.client = agent.NewClient(conn)
+	g.broken = false
+	return nil
+}
+
+// killIfCurrentLocked closes the connection the current operation
+// used, marks the guard broken so the next operation re-dials, and
+// clears any dial hint (including an interrupt poison) so later
+// operations start from a clean bound — generation-checked (#573
+// review): a stale wrapper whose underlying pipelined client belonged
+// to a previous connection must not tear down a healthy re-dialed
+// one. g.mu must be held.
+func (g *agentConnGuard) killIfCurrentLocked(want *net.Conn) {
+	if g.connPtr.CompareAndSwap(want, nil) {
+		_ = (*want).Close()
+		g.client = nil
+		g.broken = true
+		g.dialBound.Store(0)
+	}
+}
+
+// withDeadline runs one agent round-trip under the operation deadline,
+// clearing it afterwards so an idle agent socket never carries a stale
+// expired deadline into a later, unrelated operation. Any round-trip
+// error kills the connection (the pipelined client cannot recover
+// mid-stream); the next operation re-dials lazily.
+func (g *agentConnGuard) withDeadline(fn func() error) error {
+	return g.withDeadlineFor(nil, fn)
+}
+
+// withDeadlineFor is withDeadline for generation-bound operations
+// (wrapped signers, #573 review): wantConn is the connection pointer
+// captured when the signer was derived. If the guard has since
+// re-dialed, the operation fails fast WITHOUT touching the healthy
+// current connection — a stale wrapper must never kill it.
+func (g *agentConnGuard) withDeadlineFor(wantConn *net.Conn, fn func() error) error {
+	// Capture the interrupt generation BEFORE queueing on mu: if an
+	// interrupt lands while this op waits, its dial was cancelled and
+	// the op must fail fast instead of running to a fresh timeout on
+	// a re-dialed connection (#573 review).
+	gen := g.cancelGen.Load()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("winclient: ssh-agent connection is closed")
+	}
+	if g.cancelGen.Load() != gen {
+		return errors.New("winclient: ssh-agent operation aborted (dial context cancelled while queued)")
+	}
+	if wantConn != nil && g.connPtr.Load() != wantConn {
+		return errors.New("winclient: ssh-agent signer is stale (connection replaced)")
+	}
+	if g.broken || g.client == nil {
+		if err := g.dialLocked(); err != nil {
+			return err
+		}
+	}
+	// After a possible re-dial the expected generation may be stale.
+	opConn := g.connPtr.Load()
+	if wantConn != nil && opConn != wantConn {
+		return errors.New("winclient: ssh-agent signer is stale (connection replaced)")
+	}
+	conn := g.curConn()
+	if err := conn.SetDeadline(g.opDeadline()); err != nil {
+		// A conn that refuses a deadline (e.g. closed externally) is
+		// dead weight: kill it so the next op re-dials (#573 review).
+		g.killIfCurrentLocked(opConn)
+		return err
+	}
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
+	// Re-check the interrupt poison after arming the deadline: an
+	// interrupt that landed between opDeadline computation and
+	// SetDeadline would otherwise be overwritten by the future
+	// deadline just installed.
+	if g.dialBound.Load() == 1 {
+		g.killIfCurrentLocked(opConn)
+		return errors.New("winclient: ssh-agent operation aborted (dial context cancelled)")
+	}
+	if err := fn(); err != nil {
+		g.killIfCurrentLocked(opConn)
+		return err
+	}
+	return nil
+}
+
+// signers fetches the agent's signers under deadline and wraps each so
+// its Sign calls (separate agent round-trips during the handshake) are
+// bounded and serialised the same way.
+func (g *agentConnGuard) signers() ([]ssh.Signer, error) {
+	var raw []ssh.Signer
+	err := g.withDeadline(func() error {
+		var ferr error
+		raw, ferr = g.client.Signers()
+		return ferr
+	})
+	if err != nil {
+		return nil, err
+	}
+	genConn := g.connPtr.Load()
+	wrapped := make([]ssh.Signer, len(raw))
+	for i, s := range raw {
+		wrapped[i] = &agentSignerWrapper{signer: s, guard: g, genConn: genConn}
+	}
+	return wrapped, nil
+}
+
+// agentSignerWrapper bounds one agent signer's Sign round-trips
+// through its guard; PublicKey is local (no round-trip) and passes
+// through. It implements ssh.AlgorithmSigner (#573 review): stripping
+// it would make pickSignatureAlgorithm fall back to legacy ssh-rsa
+// (SHA-1) for RSA agent keys, which modern servers reject.
+type agentSignerWrapper struct {
+	signer ssh.Signer
+	guard  *agentConnGuard
+	// genConn is the connection generation this signer was derived
+	// from; ops fail fast (without touching the live connection) once
+	// the guard has re-dialed past it (#573 review).
+	genConn *net.Conn
+}
+
+var _ ssh.AlgorithmSigner = (*agentSignerWrapper)(nil)
+
+func (w *agentSignerWrapper) PublicKey() ssh.PublicKey { return w.signer.PublicKey() }
+
+func (w *agentSignerWrapper) Sign(rand io.Reader, challenge []byte) (*ssh.Signature, error) {
+	var sig *ssh.Signature
+	err := w.guard.withDeadlineFor(w.genConn, func() error {
+		var ferr error
+		sig, ferr = w.signer.Sign(rand, challenge)
+		return ferr
+	})
+	return sig, err
+}
+
+func (w *agentSignerWrapper) SignWithAlgorithm(rand io.Reader, challenge []byte, algorithm string) (*ssh.Signature, error) {
+	var sig *ssh.Signature
+	err := w.guard.withDeadlineFor(w.genConn, func() error {
+		var ferr error
+		if as, ok := w.signer.(ssh.AlgorithmSigner); ok {
+			sig, ferr = as.SignWithAlgorithm(rand, challenge, algorithm)
+		} else {
+			sig, ferr = w.signer.Sign(rand, challenge)
+		}
+		return ferr
+	})
+	return sig, err
+}
+
+// agentAuthMethod connects to the ssh-agent advertised by SSH_AUTH_SOCK
+// with a bounded dial. The signers are fetched lazily at handshake time
+// (under deadline and serialised by the guard), so an agent whose keys
+// change between calls stays usable. The returned guard owns the agent
+// socket and must stay open across handshakes; the caller closes it
+// when done.
+func agentAuthMethod(timeout time.Duration) (ssh.AuthMethod, *agentConnGuard, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
 		return nil, nil, errors.New("winclient: ssh-agent authentication requested but SSH_AUTH_SOCK is not set")
 	}
-	conn, err := net.Dial("unix", sock) //nolint:gosec // dialing the operator-configured ssh-agent socket is intended
-	if err != nil {
-		return nil, nil, fmt.Errorf("winclient: connect to ssh-agent at %s: %w", sock, err)
+	if timeout <= 0 {
+		timeout = defaultAgentTimeout
 	}
-	return ssh.PublicKeysCallback(agent.NewClient(conn).Signers), conn, nil
+	guard := &agentConnGuard{sock: sock, timeout: timeout}
+	if err := guard.dialLocked(); err != nil {
+		return nil, nil, err
+	}
+	return ssh.PublicKeysCallback(guard.signers), guard, nil
 }
 
 // hostKeyCallback builds the server identity check. Verification is on by

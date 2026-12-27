@@ -156,7 +156,7 @@ func windowsDirectorySchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to directoryDefaultTimeout
 			// so a stalled remote command surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, timeouts.Opts{
+			"timeouts": timeoutsAttribute(ctx, timeouts.Opts{
 				Create: true,
 				Read:   true,
 				Update: true,
@@ -496,6 +496,11 @@ func (r *windowsDirectoryResource) Delete(ctx context.Context, req resource.Dele
 // recursive_delete and create_parent_directories fall back to their schema
 // defaults, since neither is observable on the host (EC-7).
 func (r *windowsDirectoryResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	// #568: bound the import remote calls with the resource default
+	// (no prior state exists at import time to honour timeouts from).
+	ctx, cancel := context.WithTimeout(ctx, directoryDefaultTimeout)
+	defer cancel()
+
 	path := req.ID
 	if path == "" {
 		resp.Diagnostics.AddError("Invalid import ID", "Import ID must be the absolute Windows path of the directory.")

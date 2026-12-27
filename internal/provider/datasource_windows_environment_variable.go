@@ -83,7 +83,8 @@ func (d *windowsEnvVarDataSource) Schema(ctx context.Context, _ datasource.Schem
 			},
 			"value": schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Verbatim value as stored in the registry (unexpanded `%VAR%` tokens).",
+				Sensitive:           true,
+				MarkdownDescription: "Verbatim value as stored in the registry (unexpanded `%VAR%` tokens). Sensitive: redacted in plan/apply output.",
 			},
 			"scope": schema.StringAttribute{
 				Required: true,
@@ -100,7 +101,7 @@ func (d *windowsEnvVarDataSource) Schema(ctx context.Context, _ datasource.Schem
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to envVarDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

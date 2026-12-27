@@ -165,7 +165,7 @@ func (d *windowsOSInfoDataSource) Schema(ctx context.Context, _ datasource.Schem
 			},
 			"os_language": schema.StringAttribute{
 				Computed:    true,
-				Description: "OS culture name; empty when unavailable.",
+				Description: "OS system-locale culture name (from `Get-WinSystemLocale`, falling back to the install-language LCID); empty when unavailable.",
 			},
 			"powershell_version": schema.StringAttribute{
 				Computed:    true,
@@ -175,7 +175,7 @@ func (d *windowsOSInfoDataSource) Schema(ctx context.Context, _ datasource.Schem
 			// remote lookup so a stalled session surfaces a timeout
 			// diagnostic instead of blocking plan forever (issue #197).
 			// Absent configuration falls back to osInfoDSDefaultTimeout.
-			"timeouts": dstimeouts.Attributes(ctx),
+			"timeouts": dsTimeoutsAttribute(ctx),
 		},
 	}
 }

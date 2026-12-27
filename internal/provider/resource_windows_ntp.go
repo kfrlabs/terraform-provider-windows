@@ -271,7 +271,7 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 			// Create/Read/Update/Delete each default to ntpDefaultTimeout
 			// so a stalled PowerShell/SSH session surfaces a timeout
 			// diagnostic instead of blocking Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, ntpTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, ntpTimeoutsOpts),
 		},
 	}
 }
