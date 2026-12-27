@@ -75,6 +75,11 @@ type testAccCertificateMinted struct {
 	Thumbprint string
 	// DNSName is the unique tfacc DNS name minted.
 	DNSName string
+	// ExtraThumbprint and ExtraSubject identify the second keyed
+	// certificate of a multi-certificate PFX mint (empty for
+	// single-certificate mints).
+	ExtraThumbprint string
+	ExtraSubject    string
 }
 
 // testAccCertificateMint mints a throwaway self-signed certificate on the
@@ -222,6 +227,93 @@ if (Test-Path $p) { Remove-Item $p -Force }`, thumb)
 	}
 	minted.PEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	return minted
+}
+
+// testAccCertificateMintPFXMulti mints TWO throwaway self-signed
+// certificates on the target and exports them as ONE PFX bundle
+// (leaf first: the collection is built leaf-then-extra and the
+// collection export preserves that order). The extra certificate is
+// removed from the store right after the export; the leaf STAYS in
+// the store as a pre-existing entry, which is exactly the setup the
+// #651 already_exists cleanup scenario needs. t.Cleanup removes
+// both store entries afterwards.
+func testAccCertificateMintPFXMulti(t *testing.T) testAccCertificateMinted {
+	t.Helper()
+	raw := make([]byte, 8)
+	if _, err := rand.Read(raw); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	leafDNS := fmt.Sprintf("tfacc-%s.example.com", hex.EncodeToString(raw[:4]))
+	extraDNS := fmt.Sprintf("tfacc-%s.example.com", hex.EncodeToString(raw[4:]))
+	pw := make([]byte, 12)
+	if _, err := rand.Read(pw); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	password := "TFacc-" + hex.EncodeToString(pw)
+
+	c, _ := accCertificateClient(t)
+	defer func() { _ = c.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	script := fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+$leaf = New-SelfSignedCertificate -DnsName '%s' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(30)
+$extra = New-SelfSignedCertificate -DnsName '%s' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(30)
+$coll = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+$coll.Add($leaf)
+$coll.Add($extra)
+$bytes = $coll.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, '%s')
+$b64 = [Convert]::ToBase64String($bytes)
+[Console]::Out.WriteLine($leaf.Thumbprint)
+[Console]::Out.WriteLine([string]$leaf.Subject)
+[Console]::Out.WriteLine($extra.Thumbprint)
+[Console]::Out.WriteLine([string]$extra.Subject)
+[Console]::Out.WriteLine($b64)
+Remove-Item ('Cert:\LocalMachine\My\' + $extra.Thumbprint) -Force
+`, leafDNS, extraDNS, password)
+	stdout, stderr, err := c.RunPowerShell(ctx, script)
+	if err != nil {
+		t.Fatalf("mint multi-certificate PFX bundle: %v (stderr: %s)", err, stderr)
+	}
+	lines := []string{}
+	for _, l := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		if s := strings.TrimSpace(l); s != "" {
+			lines = append(lines, s)
+		}
+	}
+	if len(lines) < 5 {
+		t.Fatalf("mint output has %d lines, want leaf/extra thumbprint+subject/base64: %q", len(lines), stdout)
+	}
+	leafThumb, leafSubject := lines[len(lines)-5], lines[len(lines)-4]
+	extraThumb, extraSubject := lines[len(lines)-3], lines[len(lines)-2]
+	b64 := lines[len(lines)-1]
+
+	t.Cleanup(func() {
+		// Fresh client: the minting client above is closed on return.
+		cc, _ := accCertificateClient(t)
+		defer func() { _ = cc.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		rm := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+foreach ($thumb in @('%s', '%s')) {
+  $p = 'Cert:\LocalMachine\My\' + $thumb
+  if (Test-Path $p) { Remove-Item $p -Force }
+}`, leafThumb, extraThumb)
+		if _, _, err := cc.RunPowerShell(ctx, rm); err != nil {
+			t.Logf("cleanup of minted certificates %s/%s: %v", leafThumb, extraThumb, err)
+		}
+	})
+
+	return testAccCertificateMinted{
+		Bundle:          b64,
+		Password:        password,
+		Subject:         leafSubject,
+		Thumbprint:      leafThumb,
+		DNSName:         leafDNS,
+		ExtraThumbprint: extraThumb,
+		ExtraSubject:    extraSubject,
+	}
 }
 
 // testAccCertificatePEMFixture renders a windows_certificate resource fed by
@@ -431,6 +523,68 @@ func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
 					resource.TestCheckResourceAttr("windows_certificate.test", "thumbprint", minted.Thumbprint),
 					resource.TestCheckResourceAttr("windows_certificate.test", "pfx_wo_version", "1"),
 				),
+			},
+		},
+	})
+}
+
+// testAccCheckWindowsCertificatePFXMultiCleanup asserts the #651
+// already_exists outcome on the host: the pre-existing leaf is still
+// stored WITH its private key (the public-key guard must never
+// delete a key backing a stored certificate), and the extra bundle
+// certificate was not stored by the failed create. Extra private-key
+// container absence is deliberately NOT asserted: key container
+// names are opaque and no existing acc helper proves container
+// absence (the Confirm-CertificateKeyAbsent probe is internal to
+// the delete script), so that half of #651 stays unit-pinned (the
+// guarded Remove-CertificatePrivateKey call in the cleanup phase)
+// until a lab-verified probe exists.
+func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccCertificateMinted) func(*terraform.State) error {
+	t.Helper()
+	return func(s *terraform.State) error {
+		c, certs := accCertificateClient(t)
+		defer func() { _ = c.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+
+		leaf, err := certs.Read(ctx, "LocalMachine", "My", minted.Thumbprint)
+		if err != nil {
+			return fmt.Errorf("read pre-existing leaf %s: %w", minted.Thumbprint, err)
+		}
+		if leaf == nil {
+			return fmt.Errorf("pre-existing leaf %s missing after failed create: guarded cleanup must not remove a stored certificate", minted.Thumbprint)
+		}
+		if !leaf.HasPrivateKey {
+			return fmt.Errorf("pre-existing leaf %s lost its private key after failed create: guarded cleanup must not delete a key backing a stored certificate", minted.Thumbprint)
+		}
+		extra, err := certs.Read(ctx, "LocalMachine", "My", minted.ExtraThumbprint)
+		if err != nil {
+			return fmt.Errorf("read extra certificate %s: %w", minted.ExtraThumbprint, err)
+		}
+		if extra != nil {
+			return fmt.Errorf("extra certificate %s unexpectedly present in the store after the failed create", minted.ExtraThumbprint)
+		}
+		return nil
+	}
+}
+
+// TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup — #651: a
+// multi-keyed PFX bundle whose leaf thumbprint already exists in the
+// store fails with already_exists. The failed create must leave the
+// host as found: the persisted keys from the bundle Import are
+// cleaned up under the public-key guard (see the check func for
+// exactly what is asserted host-side).
+func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
+	testAccCertificatePreCheck(t)
+	minted := testAccCertificateMintPFXMulti(t)
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckWindowsCertificatePFXMultiCleanup(t, minted),
+		Steps: []resource.TestStep{
+			{
+				Config:      testAccCertificatePFXFixture(minted.Bundle, minted.Password, ""),
+				ExpectError: regexp.MustCompile(`already_exists`),
 			},
 		},
 	})

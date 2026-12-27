@@ -228,6 +228,18 @@ type CertificateInfo struct {
 	// warn instead of silently orphaning them. Empty on PEM creates
 	// and on every Read.
 	AdditionalKeyedThumbprints []string
+
+	// CleanupFailedThumbprints lists thumbprints whose persisted
+	// private keys could not be removed from the host key store after
+	// a successful PFX create (#651): the extras' keys (and, when the
+	// public-key guard snapshot was unavailable, extras whose removal
+	// was skipped entirely) may still be present on the host.
+	// Create-only signal: the leaf is already stored and tracked, so
+	// the create must not fail — the provider layer warns instead so
+	// the operator can clean the leftover key material up manually.
+	// Empty on PEM creates, on every Read, and whenever cleanup
+	// succeeded.
+	CleanupFailedThumbprints []string
 }
 
 // ---------------------------------------------------------------------------
