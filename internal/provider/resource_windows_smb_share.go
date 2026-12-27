@@ -16,6 +16,11 @@
 // and any out-of-band entry (including the Everyone:Read entry New-SmbShare
 // creates by default) is revoked as stale.
 //
+// observed_access is computed-only and always mirrors the host access list
+// as "<Name>:<Level>" entries, in both modes. In unmanaged mode a broad
+// observed entry (Everyone / Authenticated Users) warns on every
+// apply/read until an access set is configured.
+//
 // Spec alignment: windows_smb_share spec v1 (issue #221).
 package provider
 
@@ -56,6 +61,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsSmbShareResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsSmbShareResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsSmbShareResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsSmbShareResource)(nil)
 )
 
 // NewWindowsSmbShareResource is the constructor registered in provider.go.
@@ -83,6 +89,8 @@ type windowsSmbShareModel struct {
 	ChangeAccess types.Set `tfsdk:"change_access"`
 	ReadAccess   types.Set `tfsdk:"read_access"`
 	NoAccess     types.Set `tfsdk:"no_access"`
+
+	ObservedAccess types.Set `tfsdk:"observed_access"`
 
 	Special  types.Bool     `tfsdk:"special"`
 	Timeouts timeouts.Value `tfsdk:"timeouts"`
@@ -126,7 +134,9 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 			"permissions together, the most restrictive winning.\n\n" +
 			"When all four of `full_access`, `change_access`, `read_access` and `no_access` are omitted, the host access " +
 			"list is unmanaged: it is left untouched and never diffed, and the plan warns that the Windows " +
-			"default `Everyone:Read` grant remains. When at least one is configured, all four become authoritative: " +
+			"default `Everyone:Read` grant remains. `observed_access` (computed) always reports the host access " +
+			"list as `<Name>:<Level>` entries; in unmanaged mode a broad observed entry warns on apply and " +
+			"refresh until an access set is configured. When at least one is configured, all four become authoritative: " +
 			"an empty set revokes every entry at that level, and any out-of-band entry (including the " +
 			"`Everyone:Read` entry `New-SmbShare` creates by default) is revoked as stale. A principal may belong to at " +
 			"most one set.\n\n" +
@@ -227,7 +237,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					"A qualified name must match exactly (case-insensitively), so renaming or re-qualifying a " +
 					"qualified identity does produce a diff. Authoritative when any access set is configured; " +
 					"unmanaged when all four are omitted, which emits a plan warning: the Windows default " +
-					"`Everyone:Read` grant then remains on the share. Configure at least one set (an empty set " +
+					"`Everyone:Read` grant then remains on the share (visible in `observed_access`). Configure at least one set (an empty set " +
 					"manages authoritatively to no access at that level) to control access explicitly.",
 			},
 			"change_access": schema.SetAttribute{
@@ -237,7 +247,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 				MarkdownDescription: "Trustees granted change share access. Same identity semantics as `full_access`. " +
-					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains. " +
+					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains, and the host list stays visible in `observed_access`. " +
 					"Granting `Everyone` or `Authenticated Users` here warns (but still applies): prefer least privilege.",
 			},
 			"read_access": schema.SetAttribute{
@@ -247,7 +257,7 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
 				MarkdownDescription: "Trustees granted read share access. Same identity semantics as `full_access`. " +
-					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains.",
+					"When all four access sets are omitted, the plan warns that the Windows default `Everyone:Read` grant remains, and the host list stays visible in `observed_access`.",
 			},
 			"no_access": schema.SetAttribute{
 				Optional:    true,
@@ -257,7 +267,23 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				MarkdownDescription: "Trustees explicitly denied share access (`Block-SmbShareAccess`). Same identity " +
 					"semantics as `full_access`. When all four access sets are omitted, the plan warns that the Windows " +
-					"default `Everyone:Read` grant remains.",
+					"default `Everyone:Read` grant remains, and the host list stays visible in `observed_access`.",
+			},
+
+			// No plan modifier (deliberately, unlike `special` above): the
+			// observed ACL legitimately changes on ACL-changing applies and
+			// on replacement creates, so pinning prior state as the planned
+			// value would fail with an inconsistent result after apply
+			// (same precedent as windows_ssh_server's config_hash, F12).
+			// Terraform core reuses prior state for a computed-only
+			// attribute when nothing else changed, so the second plan
+			// still stays empty without a modifier.
+			"observed_access": schema.SetAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
+				MarkdownDescription: "Observed share access entries as `<Name>:<Level>` (`Full`, `Change`, `Read` or `No`), " +
+					"computed-only and populated in both managed and unmanaged modes (an empty set when the host carries no entries). " +
+					"In unmanaged mode a broad entry (`Everyone` / `Authenticated Users`) warns on apply and refresh until an access set is configured.",
 			},
 
 			"special": schema.BoolAttribute{
@@ -290,6 +316,77 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 // validation and apply cannot drift apart, and warns about over-broad grants.
 func (r *windowsSmbShareResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{smbShareConfigValidator{}}
+}
+
+// ModifyPlan warns conditionally when the access sets cannot yet be decided:
+// at least one set is wholly unknown and every other set is known null, so
+// the plan may resolve to no access set at all and leave the unmanaged
+// Windows default Everyone:Read in place. Any known non-null set (including
+// an empty set, or a known set with unknown elements) counts as configured
+// and suppresses the warning. All four sets known null is a no-op here —
+// normally the ValidateConfig warning (#557) already owns that case, and
+// duplicating it would warn twice — unless one of the attributes on
+// smbShareConfigValidator's deferral list is unknown in config, in which
+// case the validator early-returns without warning and ModifyPlan owns the
+// warning instead. Destroy plans (null plan) and null configs are guarded
+// no-ops.
+func (r *windowsSmbShareResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.Config.Raw.IsNull() {
+		return
+	}
+	var cfg windowsSmbShareModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	sets := []types.Set{cfg.FullAccess, cfg.ChangeAccess, cfg.ReadAccess, cfg.NoAccess}
+	anyUnknown := false
+	anyConfigured := false
+	for _, s := range sets {
+		switch {
+		case s.IsUnknown():
+			anyUnknown = true
+		case !s.IsNull():
+			anyConfigured = true
+		}
+	}
+	if anyConfigured {
+		return
+	}
+	if !anyUnknown {
+		// All four sets are known null (unmanaged). The ValidateConfig
+		// warning (#557) owns this case — except when a validator-deferral
+		// attribute (the exact unknown list smbShareConfigValidator
+		// early-returns on, minus the access sets themselves, which are
+		// known null here) is unknown: the validator then warns nowhere,
+		// so emit its warning here instead of leaving the plan silent.
+		validatorDeferred := cfg.Name.IsUnknown() || cfg.Path.IsUnknown() || cfg.Description.IsUnknown() ||
+			cfg.FolderEnumerationMode.IsUnknown() || cfg.CachingMode.IsUnknown() ||
+			cfg.ConcurrentUserLimit.IsUnknown() || cfg.EncryptData.IsUnknown()
+		if !validatorDeferred {
+			return
+		}
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("full_access"),
+			"No access set configured: Everyone:Read default remains",
+			"No access set is configured (full_access, change_access, read_access and no_access are all "+
+				"omitted), so the share's access list is unmanaged and the Windows default Everyone:Read "+
+				"grant will remain on the share. Configure at least one of full_access, change_access, "+
+				"read_access or no_access to control access explicitly; an empty set (e.g. read_access = []) "+
+				"manages authoritatively to no access at that level. The remaining access stays visible in "+
+				"observed_access.",
+		)
+		return
+	}
+	resp.Diagnostics.AddAttributeWarning(
+		path.Root("full_access"),
+		"Access set unknown: Everyone:Read default may remain",
+		"One or more of full_access, change_access, read_access and no_access is unknown and no other "+
+			"access set is configured, so if this resolves to no access set, the unmanaged default "+
+			"Everyone:Read will remain on the share. Configure at least one access set (an empty set "+
+			"manages authoritatively to no access at that level), or accept that the remaining access "+
+			"stays visible in observed_access.",
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -808,6 +905,48 @@ func reconcileSmbShareSet(ctx context.Context, declared types.Set, observed []wi
 	return set
 }
 
+// smbShareObservedAccess flattens the observed host access lists into
+// "<Name>:<Level>" entries. The level labels match the winclient read/sync
+// script (Full, Change, Read, No — NoAccess covers Deny entries). The name
+// falls back to the trustee SID when empty: winclient populates Name from
+// AccountName and SID best-effort, so an empty name is defensive only; a
+// trustee with neither is skipped because it cannot be represented. The
+// second return carries the subset of entries whose trustee is broad
+// (Everyone / Authenticated Users, by name or by SID) for the unmanaged
+// warning in applySmbShareInfo. Only the grant buckets (Full, Change,
+// Read) contribute to it: a broad trustee in the NoAccess bucket is a
+// deny (Everyone:No), which still appears in entries but grants nothing
+// and must not warn as a broad grant.
+func smbShareObservedAccess(st *winclient.SmbShareInfo) (entries []string, broad []string) {
+	entries = []string{}
+	for _, bucket := range []struct {
+		level    string
+		trustees []winclient.SmbShareTrustee
+		grant    bool
+	}{
+		{"Full", st.FullAccess, true},
+		{"Change", st.ChangeAccess, true},
+		{"Read", st.ReadAccess, true},
+		{"No", st.NoAccess, false},
+	} {
+		for _, trustee := range bucket.trustees {
+			name := trustee.Name
+			if name == "" {
+				name = trustee.SID
+			}
+			if name == "" {
+				continue
+			}
+			entry := name + ":" + bucket.level
+			entries = append(entries, entry)
+			if bucket.grant && (winclient.SmbShareBroadPrincipal(trustee.Name) || winclient.SmbShareBroadPrincipal(trustee.SID)) {
+				broad = append(broad, entry)
+			}
+		}
+	}
+	return entries, broad
+}
+
 // applySmbShareInfo folds the observed host state into the model. Declared
 // access entries that still match are kept verbatim (no spurious diffs);
 // the timeouts block is never touched here.
@@ -866,6 +1005,29 @@ func applySmbShareInfo(ctx context.Context, m *windowsSmbShareModel, st *winclie
 	m.ChangeAccess = reconcileSmbShareSet(ctx, m.ChangeAccess, st.ChangeAccess, managed, diags)
 	m.ReadAccess = reconcileSmbShareSet(ctx, m.ReadAccess, st.ReadAccess, managed, diags)
 	m.NoAccess = reconcileSmbShareSet(ctx, m.NoAccess, st.NoAccess, managed, diags)
+
+	// observed_access always mirrors the host access list, in both modes:
+	// an empty (but non-null) set when the host carries no entries, never
+	// null or unknown in state. This is the single funnel for Create,
+	// Read, Update, Import and partial-failure persistence, so the
+	// unmanaged broad-access warning below fires on every apply/refresh
+	// while such an entry remains (by design — silence would hide it).
+	observed, broad := smbShareObservedAccess(st)
+	observedSet, d := types.SetValueFrom(ctx, types.StringType, observed)
+	diags.Append(d...)
+	if !d.HasError() {
+		m.ObservedAccess = observedSet
+	}
+	if !managed && len(broad) > 0 {
+		diags.AddAttributeWarning(
+			path.Root("observed_access"),
+			"Unmanaged share exposes broad access",
+			fmt.Sprintf("The share is unmanaged (full_access, change_access, read_access and no_access are all "+
+				"omitted) and observed_access includes broad entries (%s) that grant access to nearly anybody. "+
+				"Configure at least one access set to control access explicitly; an empty set (e.g. read_access = []) "+
+				"manages authoritatively to no access at that level.", strings.Join(broad, ", ")),
+		)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,14 +1260,20 @@ func (r *windowsSmbShareResource) ImportState(ctx context.Context, req resource.
 	}
 
 	model := windowsSmbShareModel{
-		Timeouts: smbNullTimeouts(),
+		Timeouts:     smbNullTimeouts(),
+		FullAccess:   types.SetNull(types.StringType),
+		ChangeAccess: types.SetNull(types.StringType),
+		ReadAccess:   types.SetNull(types.StringType),
+		NoAccess:     types.SetNull(types.StringType),
 	}
 	applySmbShareInfo(ctx, &model, st, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Import starts unmanaged: the observed access list is reported in the
-	// following Read's drift, and declaring the sets takes it over.
+	// Import starts unmanaged (the four declared sets stay null):
+	// observed_access, populated by applySmbShareInfo above, reports the
+	// host access list immediately, and declaring the sets takes it over
+	// authoritatively.
 	model.FullAccess = types.SetNull(types.StringType)
 	model.ChangeAccess = types.SetNull(types.StringType)
 	model.ReadAccess = types.SetNull(types.StringType)

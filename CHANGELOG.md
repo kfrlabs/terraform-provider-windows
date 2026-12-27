@@ -51,6 +51,15 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_smb_share` (#653): new additive computed-only `observed_access`
+  state attribute reporting the host access list as `<Name>:<Level>`
+  entries in both managed and unmanaged modes (an empty set when the
+  host carries no entries). In unmanaged mode a broad observed entry
+  (`Everyone` / `Authenticated Users`) now warns on apply and refresh,
+  anchored at `observed_access`, until an access set is configured; a
+  plan whose access sets are only partially unknown warns conditionally
+  that the unmanaged `Everyone:Read` default may remain. No
+  configuration change is required and the second plan stays empty.
 - `windows_certificate` (#651): a failed PFX create no longer orphans
   the private keys the bundle import persisted on the host. Every
   failure path after the import (`already_exists`, store-open
