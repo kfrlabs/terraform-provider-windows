@@ -1879,6 +1879,45 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 	if !strings.Contains(s, "Emit-Err (Classify-Certificate $keyErr)") {
 		t.Error("remove script must classify the original key error after a failed proof")
 	}
+	// Destroy throw semantics (F01 proof gate throws inside
+	// Remove-CertificatePrivateKey): the throw must land in the
+	// caller catch, be re-proven, and only a proven absence may warn
+	// and continue — any doubt emits step=delete_key classified from
+	// the ORIGINAL key error and returns BEFORE the store entry is
+	// removed (cert stays, loud failure). Substring presence above
+	// would pass if $store.Remove were moved into/before the catch,
+	// silently succeeding the destroy; pin the body sequence.
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("remove script missing body")
+	}
+	body := s[bodyIdx:]
+	seq := []string{
+		"try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation } catch {",
+		"$keyErr = $_",
+		"Confirm-CertificateKeyAbsent $cert[0] $storeLocation",
+		"if (($null -ne $absent) -and ($absent.Absent -eq $true)) {",
+		"is already absent from every key store",
+		"Emit-Err (Classify-Certificate $keyErr)",
+		"step = 'delete_key'",
+		"$store.Remove($cert[0])",
+	}
+	seqIdx := make([]int, len(seq))
+	off := 0
+	for i, tok := range seq {
+		rel := strings.Index(body[off:], tok)
+		if rel < 0 {
+			t.Fatalf("destroy throw-semantics token %d/%d %q not found in body order", i+1, len(seq), tok)
+		}
+		seqIdx[i] = off + rel
+		off = seqIdx[i] + len(tok)
+	}
+	// The delete_key Emit-Err must return before the store removal:
+	// a return between the emit and $store.Remove proves the cert
+	// is left in place on an unproven key.
+	if rel := strings.Index(body[seqIdx[5]:seqIdx[7]], "return"); rel < 0 {
+		t.Error("delete_key failure must return before $store.Remove($cert[0]) (cert stays on doubt)")
+	}
 }
 
 // #686 (C1, behavioural threading): the structured unsupported outcome
@@ -2069,6 +2108,18 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	if !(ownIdx < probeIdx && probeIdx < rsaIdx && rsaIdx < ecdsaIdx) {
 		t.Errorf("own-object capture and CSP probe must precede the typed accessors: own=%d probe=%d rsa=%d ecdsa=%d", ownIdx, probeIdx, rsaIdx, ecdsaIdx)
 	}
+	// Execution order, not just probe order: the legacy-CSP branch
+	// itself (and its Clear/Dispose deletion) must sit before the
+	// first typed RSA accessor textually, i.e. inside the
+	// `if ($ownIsCsp) { ... } else { GetRSAPrivateKey ... }` shape —
+	// otherwise the typed accessor would run first and reintroduce
+	// F01 even with the probe in place.
+	ownBranchIdx := strings.Index(helper, "if ($ownIsCsp) {")
+	ownClearIdx := strings.Index(helper, "$ownPk.Clear()")
+	ownRouteIdx := strings.Index(helper, "$routeUsed = 'own-csp'")
+	if ownBranchIdx < 0 || ownClearIdx <= ownBranchIdx || ownRouteIdx <= ownClearIdx || rsaIdx <= ownRouteIdx {
+		t.Errorf("legacy-CSP own-object deletion must execute before the typed RSA accessor: branch=%d clear=%d route=%d rsa=%d", ownBranchIdx, ownClearIdx, ownRouteIdx, rsaIdx)
+	}
 
 	// Legacy-CSP own-object route: unguarded Clear/Dispose between
 	// dropping persistence and recording the deletion.
@@ -2111,6 +2162,20 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 			t.Errorf("deletion helper must contain %q", want)
 		}
 	}
+	// The typed CNG Delete() must be reachable only through the
+	// persisted discriminator: probe < gate < the sole $cngKey.Delete()
+	// site < recording the typed-cng route (the alternate route uses
+	// $altTypedKey instead and is arbitrated by the re-proof below).
+	persistedProbeIdx := strings.Index(helper, "$propPersisted = $cngKey.PSObject.Properties['IsPersisted']")
+	persistGateIdx := strings.Index(helper, "if (($persisted -eq $true) -and ($null -ne $cngKey) -and ($cngKey -is [Security.Cryptography.CngKey])) {")
+	cngDeleteIdx := strings.Index(helper, "$cngKey.Delete()")
+	typedCngRouteIdx := strings.Index(helper, "$routeUsed = 'typed-cng'")
+	if persistedProbeIdx < 0 || persistGateIdx <= persistedProbeIdx || cngDeleteIdx <= persistGateIdx || typedCngRouteIdx <= cngDeleteIdx {
+		t.Errorf("typed CNG deletion must be gated on IsPersisted: probe=%d gate=%d delete=%d route=%d", persistedProbeIdx, persistGateIdx, cngDeleteIdx, typedCngRouteIdx)
+	}
+	if n := strings.Count(helper, "$cngKey.Delete()"); n != 1 {
+		t.Errorf("typed CNG key must have exactly one Delete() site (inside the persisted gate), got %d", n)
+	}
 	// The old typed-first false-success shape is gone.
 	for _, banned := range []string{
 		"try { $rsa.Key.Delete(); return 'deleted' } catch { }",
@@ -2137,6 +2202,71 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 			t.Errorf("'deleted' return at %d precedes the absence proof at %d", abs, confirmIdx)
 		}
 		from += rel + len("return 'deleted'")
+	}
+
+	// Proof-gate chain (F01 arbitration): the naive "every return
+	// sits after the first Confirm mention" check above would pass a
+	// gate weakened to substring presence. Pin the full sequence an
+	// RSA key must traverse: RSA probe -> gate condition (deleted OR
+	// rsa seen) -> empty-location throw -> first proof -> guarded
+	// 'deleted' -> alternate own route (routeUsed != own-csp,
+	// best-effort try/catch) -> alternate typed route (routeUsed !=
+	// typed-cng, best-effort try/catch) -> re-proof -> guarded
+	// 'deleted' -> throw -> non-RSA fallthrough 'deleted' ->
+	// unsupported return. The throw sits before the fallthrough, so
+	// an RSA key entering the gate can never reach the fallthrough
+	// 'deleted' or the unsupported return unproven; and exactly
+	// three 'deleted' returns may exist (first proof, re-proof,
+	// non-RSA fallthrough).
+	if n := strings.Count(helper, "return 'deleted'"); n != 3 {
+		t.Errorf("helper must have exactly 3 'deleted' returns (proof, re-proof, non-RSA fallthrough), got %d", n)
+	}
+	chain := []struct {
+		name string
+		tok  string
+	}{
+		{"RSA probe", "GetRSAPublicKey($C)"},
+		{"proof gate condition", "if ($isRsa -and ($deleted -or $rsaSeen)) {"},
+		{"empty-location guard", "if ([string]::IsNullOrWhiteSpace([string]$StoreLocation)) {"},
+		{"empty-location throw", "throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent"},
+		{"first proof", "Confirm-CertificateKeyAbsent $C $StoreLocation"},
+		{"first proof-guarded deleted", "if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }"},
+		{"alternate own-route gate", "if (($routeUsed -ne 'own-csp') -and ($null -ne $altPk)) {"},
+		{"alternate own-route CSP clear", "$altPk.Clear()"},
+		{"alternate typed-route gate", "if ($routeUsed -ne 'typed-cng') {"},
+		{"alternate typed-route CSP clear", "$altTypedCsp.Clear()"},
+		{"re-proof confirm", "Confirm-CertificateKeyAbsent $C $StoreLocation"},
+		{"re-proof-guarded deleted", "if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }"},
+		{"still-present throw", "throw ('unable to delete the RSA private key: key container still present after deletion"},
+		{"non-RSA fallthrough deleted", "if ($deleted) { return 'deleted' }"},
+		{"unsupported return", "return ('unsupported:' + $keyType)"},
+	}
+	// The first and re-proof Confirm calls share one token; walk
+	// sequentially (first occurrence, then next) so the chain
+	// positions are the advancing occurrences, not the same index.
+	chainIdx := make([]int, len(chain))
+	off := 0
+	for i, step := range chain {
+		rel := strings.Index(helper[off:], step.tok)
+		if rel < 0 {
+			t.Fatalf("proof-gate chain step %q (%s) not found after offset %d", step.tok, step.name, off)
+		}
+		chainIdx[i] = off + rel
+		off = chainIdx[i] + len(step.tok)
+	}
+	for i := 1; i < len(chainIdx); i++ {
+		if chainIdx[i] <= chainIdx[i-1] {
+			t.Errorf("proof-gate chain out of order: %s at %d must follow %s at %d", chain[i].name, chainIdx[i], chain[i-1].name, chainIdx[i-1])
+		}
+	}
+	// Alternate routes are best-effort: each sits in a try whose
+	// catch is empty (a failed alternate must not mask the re-proof,
+	// and must never be trusted — only the re-proof arbitrates).
+	if seg := helper[chainIdx[6]:chainIdx[8]]; !strings.Contains(seg, "catch { }") {
+		t.Errorf("alternate own-route attempt must be best-effort (empty catch) before the typed alternate, segment:\n%s", seg)
+	}
+	if seg := helper[chainIdx[8]:chainIdx[10]]; !strings.Contains(seg, "catch { }") {
+		t.Errorf("alternate typed-route attempt must be best-effort (empty catch) before the re-proof, segment:\n%s", seg)
 	}
 
 	// Both callers pass the store location the proof enumerates;
@@ -2189,5 +2319,50 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	}
 	if !strings.Contains(body, "$pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',')") {
 		t.Error("skipped candidates must ride the failure-path cleanup_skipped_thumbprints context")
+	}
+	// F02 recording must be the ONLY guard-protected path: exactly
+	// one recorded guard line, no bare silent continue of the same
+	// shape anywhere in the body, record-before-continue within the
+	// line, and guard before the same-key dedupe before removal.
+	if n := strings.Count(body, guardLine); n != 1 {
+		t.Errorf("guard-protected skip must have exactly one recorded site, got %d", n)
+	}
+	if strings.Contains(body, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") {
+		t.Error("the silent guard-protected continue (F02) must be gone")
+	}
+	if rec, cont := strings.Index(guardLine, "$cleanupSkipped +="), strings.Index(guardLine, "continue"); rec < 0 || cont <= rec {
+		t.Errorf("guard-protected skip must record in $cleanupSkipped before continue: %q", guardLine)
+	}
+	guardIdx := strings.Index(body, guardLine)
+	dedupeIdx := strings.Index(body, "if ($deletedPubKeys -contains $candidatePubKey) { continue }")
+	if guardIdx < 0 || dedupeIdx <= guardIdx || removalIdx <= dedupeIdx {
+		t.Errorf("guard-protected skip must precede same-key dedupe and removal: guard=%d dedupe=%d removal=%d", guardIdx, dedupeIdx, removalIdx)
+	}
+	// The guard-unavailable branch (the other skip channel feeding
+	// $cleanupSkipped) must likewise record before continue, ahead
+	// of the guard-protected check.
+	availIdx := strings.Index(loopSeg, "if (-not $guardAvailable) {")
+	availAppendIdx, availContinueIdx, guardInLoopIdx := -1, -1, strings.Index(loopSeg, guardLine)
+	if availIdx >= 0 {
+		if rel := strings.Index(loopSeg[availIdx:], "$cleanupSkipped +="); rel >= 0 {
+			availAppendIdx = availIdx + rel
+		}
+		if availAppendIdx >= 0 {
+			if rel := strings.Index(loopSeg[availAppendIdx:], "continue"); rel >= 0 {
+				availContinueIdx = availAppendIdx + rel
+			}
+		}
+	}
+	if availIdx < 0 || availAppendIdx <= availIdx || availContinueIdx <= availAppendIdx || guardInLoopIdx <= availContinueIdx {
+		t.Errorf("guard-unavailable skip must record before continue and precede the guard-protected skip: avail=%d append=%d continue=%d guard=%d", availIdx, availAppendIdx, availContinueIdx, guardInLoopIdx)
+	}
+	// Skipped surfacing is count-guarded on both paths (no empty
+	// cleanup_* fields, and the success payload merges skips into
+	// cleanup_failed only when there is something to report).
+	if !strings.Contains(body, "if ($cleanupSkipped.Count -gt 0) { $pendingContext['cleanup_skipped_thumbprints']") {
+		t.Error("failure-path cleanup_skipped context must be count-guarded")
+	}
+	if !strings.Contains(body, "if (($cleanupFailed.Count + $cleanupSkipped.Count) -gt 0) {") {
+		t.Error("success-path cleanup_failed payload must be guarded on failed+skipped count")
 	}
 }
