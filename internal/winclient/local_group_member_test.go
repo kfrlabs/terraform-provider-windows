@@ -1376,3 +1376,66 @@ func TestLGMAdd_PrincipalSourceNormalization(t *testing.T) {
 		t.Errorf("PrincipalSource = %q, want Local (numeric 1 → Local)", state.PrincipalSource)
 	}
 }
+
+// Every member operation, group resolution included, refuses a domain
+// controller and never reaches a cmdlet before the guard (#650).
+func TestLocalGroupMemberDCGuard_AllOperations(t *testing.T) {
+	const group, member = "S-1-5-32-544", "S-1-5-21-111-222-333-1001"
+	cases := []struct {
+		name   string
+		marker string
+		call   func(mc *LocalGroupMemberClient) error
+	}{
+		{"ResolveGroup", "Get-LocalGroup -Name", func(mc *LocalGroupMemberClient) error {
+			_, err := ResolveGroup(context.Background(), mc.c, "Administrators")
+			return err
+		}},
+		{"AddByName", "NTAccount($m)", func(mc *LocalGroupMemberClient) error {
+			_, err := mc.Add(context.Background(), LocalGroupMemberInput{GroupSID: group, Member: "alice"})
+			return err
+		}},
+		{"AddBySID", "SecurityIdentifier($sidStr)", func(mc *LocalGroupMemberClient) error {
+			_, err := mc.Add(context.Background(), LocalGroupMemberInput{GroupSID: group, Member: member})
+			return err
+		}},
+		{"AddCmdlet", "Add-LocalGroupMember -SID", func(mc *LocalGroupMemberClient) error {
+			return mc.addMember(context.Background(), group, "alice")
+		}},
+		{"Get", "Get-LgmMembers $gSID", func(mc *LocalGroupMemberClient) error {
+			_, err := mc.Get(context.Background(), group, member)
+			return err
+		}},
+		{"List", "Get-LgmMembers $gSID", func(mc *LocalGroupMemberClient) error {
+			_, err := mc.List(context.Background(), group)
+			return err
+		}},
+		{"Remove", "Remove-LocalGroupMember -SID", func(mc *LocalGroupMemberClient) error {
+			return mc.Remove(context.Background(), group, member)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := lgmNewClient(t)
+			var scripts []string
+			defer stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				scripts = append(scripts, s)
+				return lgErr(t, "unsupported_on_domain_controller", "not supported on a domain controller"), "", nil
+			})()
+
+			err := tc.call(mc)
+			unsupported := IsLocalGroupMemberError(err, LocalGroupMemberErrorUnsupportedOnDC) ||
+				IsLocalGroupError(err, LocalGroupErrorUnsupportedOnDC)
+			if !unsupported {
+				t.Fatalf("expected unsupported_on_domain_controller, got %v", err)
+			}
+			if len(scripts) != 1 {
+				t.Fatalf("expected the first script to be refused, ran %d", len(scripts))
+			}
+			guard := strings.Index(scripts[0], "windows_local_group_member is not supported on a domain controller")
+			marker := strings.Index(scripts[0], tc.marker)
+			if guard < 0 || marker < 0 || guard > marker {
+				t.Errorf("guard (%d) must precede %q (%d)", guard, tc.marker, marker)
+			}
+		})
+	}
+}

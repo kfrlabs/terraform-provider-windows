@@ -128,7 +128,12 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			"~> **BUILTIN groups are fully supported** as the primary use case " +
 			"(Administrators `S-1-5-32-544`, Remote Desktop Users `S-1-5-32-555`, etc., EC-9).\n\n" +
 			"~> **Non-authoritative:** do **not** use this resource concurrently with a " +
-			"future authoritative membership resource on the same group (EC-12).",
+			"future authoritative membership resource on the same group (EC-12).\n\n" +
+			"~> **Domain controllers:** Not supported on domain controllers: operations fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`, because membership changes " +
+			"there apply to the whole domain. Run against a member server or workstation instead. " +
+			"State already recorded against a domain controller must be removed with " +
+			"`terraform state rm` after checking the membership in Active Directory.",
 
 		Attributes: map[string]schema.Attribute{
 
@@ -562,7 +567,7 @@ func (r *windowsLocalGroupMemberResource) ImportState(
 	grpState, resolveErr := winclient.ResolveGroup(ctx, r.client, groupStr)
 	if resolveErr != nil {
 		addLocalGroupMemberDiag(&resp.Diagnostics,
-			fmt.Sprintf("Cannot import windows_local_group_member: group %q not found", groupStr),
+			fmt.Sprintf("Cannot import windows_local_group_member: could not resolve group %q", groupStr),
 			resolveErr)
 		return
 	}
@@ -776,6 +781,9 @@ func addLocalGroupMemberDiag(diags *diag.Diagnostics, summary string, err error)
 		}
 		if lge.Cause != nil {
 			detail += "\n\nCause: " + lge.Cause.Error()
+		}
+		if lge.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", lge.Kind)
 		}
 		diags.AddError(summary, detail)
 		return
