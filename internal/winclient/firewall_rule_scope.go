@@ -96,7 +96,7 @@ func firewallListChanged(prior, input []string, canonicalise func(string) string
 // mgmtpath.go); a rule's program value is just another spelling stored
 // host-side. Two different spellings can name the same file: a junction
 // or other reparse directory (C:\Link\sshd.exe -> the real sshd
-// directory), a symlink or hardlink (C:\app.exe hardlinked to sshd.exe),
+// directory), a symlink or hard link (C:\app.exe hard-linked to sshd.exe),
 // 8.3 short names (OPENSH~1, SSHD~1.EXE), forward slashes, \\?\ extended
 // prefixes, or drive/volume mount points. String inequality therefore
 // proves nothing about identity on the remote host.
@@ -117,7 +117,7 @@ func firewallListChanged(prior, input []string, canonicalise func(string) string
 // unsafe_skip_management_check is set. That over-refusal is safe; the
 // previous behaviour let an alias-spelled sshd rule be narrowed past the
 // guard and cut the session.
-func firewallProgramMayAdmit(program string, mp *ManagementPath) bool {
+func firewallProgramMayAdmit(program string, mp *ManagementPath) bool { //nolint:unparam // always true by design (#684): no spelling proves exclusion until host-side final-path resolution exists; tests pin this contract
 	if strings.EqualFold(program, "Any") || program == "*" {
 		return true
 	}
@@ -184,7 +184,7 @@ func canonicalFirewallProgramSpelling(p string) string {
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if c == '\\' {
-			if prevSlash && !(b.Len() == 1 && i == 1) {
+			if prevSlash && (b.Len() != 1 || i != 1) {
 				continue // duplicate separator; the i==1 case keeps a leading UNC "\\"
 			}
 			prevSlash = true
