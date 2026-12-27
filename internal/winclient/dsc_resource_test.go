@@ -143,7 +143,9 @@ func TestCoerceDSCProperties(t *testing.T) {
 		props   map[string]any
 		creds   map[string]DSCredential
 		wo      map[string]string
+		woLists map[string][]string
 		wantErr DSCResourceErrorKind
+		wantMsg string
 		check   func(t *testing.T, out map[string]any)
 	}{
 		{
@@ -180,6 +182,9 @@ func TestCoerceDSCProperties(t *testing.T) {
 			props:   map[string]any{"Value": "1"},
 			creds:   creds,
 			wantErr: DSCResourceErrorMissingProperty,
+			// Per-type guidance (issue #660 review): string properties
+			// name the properties_wo alternative.
+			wantMsg: `set properties["Name"], or properties_wo["Name"] with properties_wo_version for secret values`,
 		},
 		{
 			name:    "missing mandatory credential",
@@ -331,13 +336,75 @@ func TestCoerceDSCProperties(t *testing.T) {
 			wo:      map[string]string{"DependsOn": "[x]"},
 			wantErr: DSCResourceErrorInvalidProperty,
 		},
+		{
+			name:    "write-only list accepted for string array property",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			woLists: map[string][]string{"DependsOn": {"[a]", "[b]"}},
+			check: func(t *testing.T, out map[string]any) {
+				got, ok := out["DependsOn"].([]any)
+				if !ok || len(got) != 2 || got[0] != "[a]" || got[1] != "[b]" {
+					t.Errorf("DependsOn = %v, want the write-only list merged into the coerced doc", out["DependsOn"])
+				}
+			},
+		},
+		{
+			name:    "write-only list for scalar string property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			woLists: map[string][]string{"ApiKey": {"s3cret-value"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only list for PSCredential property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   map[string]DSCredential{},
+			woLists: map[string][]string{"Credential": {"u", "p"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only list for unknown property rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			woLists: map[string][]string{"Bogus": {"v"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only list also in plain properties rejected",
+			props:   map[string]any{"Name": "X", "DependsOn": []any{"[a]"}},
+			creds:   creds,
+			woLists: map[string][]string{"dependson": {"[b]"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
+		{
+			name:    "write-only list also in scalar write-only rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			wo:      map[string]string{"DependsOn": "[a]"},
+			woLists: map[string][]string{"DependsOn": {"[a]"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+			// Pin the cross-channel pre-check diagnostic (issue #660
+			// review): kind alone would also pass via the scalar
+			// type check, so the exact both-channels phrase is asserted.
+			wantMsg: "is supplied in both properties_wo and properties_wo_list: supply it through exactly one write-only channel",
+		},
+		{
+			name:    "write-only list for non-string array target rejected",
+			props:   map[string]any{"Name": "X"},
+			creds:   creds,
+			woLists: map[string][]string{"TokenExpiryHours": {"24"}},
+			wantErr: DSCResourceErrorInvalidProperty,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := CoerceDSCProperties(testDSCSchema(), tc.props, tc.creds, tc.wo)
+			out, err := CoerceDSCProperties(testDSCSchema(), tc.props, tc.creds, tc.wo, tc.woLists)
 			if tc.wantErr != "" {
 				if !IsDSCResourceError(err, tc.wantErr) {
 					t.Fatalf("CoerceDSCProperties() = %v, want kind %q", err, tc.wantErr)
+				}
+				if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
+					t.Fatalf("CoerceDSCProperties() error = %q, want message containing %q", err.Error(), tc.wantMsg)
 				}
 				return
 			}
@@ -361,7 +428,7 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 	// One nesting level passes.
 	out, err := CoerceDSCProperties(schema,
 		map[string]any{"Filter": map[string]any{"Key": "k", "Value": "v", "N": int64(1)}},
-		nil, nil)
+		nil, nil, nil)
 	if err != nil {
 		t.Fatalf("one-level embedded = %v, want nil", err)
 	}
@@ -372,14 +439,97 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 	// Two nesting levels fail.
 	_, err = CoerceDSCProperties(schema,
 		map[string]any{"Filter": map[string]any{"Sub": map[string]any{"K": "v"}}},
-		nil, nil)
+		nil, nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("two-level embedded = %v, want invalid_value", err)
 	}
 	// A non-map for an embedded type fails.
-	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "k=v"}, nil, nil)
+	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "k=v"}, nil, nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("scalar embedded = %v, want invalid_value", err)
+	}
+}
+
+// TestCoerceDSCProperties_WOListMandatoryAndNoEcho covers the typed list
+// channel (issue #660): a mandatory string[] property is satisfied by
+// properties_wo_list alone, and a ValueMap violation on a list element
+// fails without echoing the secret element (the shared scalar ValueMap
+// branch would otherwise print it).
+func TestCoerceDSCProperties_WOListMandatoryAndNoEcho(t *testing.T) {
+	schema := &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "Secrets", PropertyType: "string[]", Mandatory: true, Values: []string{"alpha", "beta"}},
+		},
+	}
+	out, err := CoerceDSCProperties(schema,
+		map[string]any{"Name": "X"},
+		nil, nil,
+		map[string][]string{"Secrets": {"alpha", "beta"}})
+	if err != nil {
+		t.Fatalf("mandatory string[] via properties_wo_list = %v, want nil", err)
+	}
+	if got, ok := out["Secrets"].([]any); !ok || len(got) != 2 {
+		t.Errorf("Secrets = %v, want the coerced write-only list", out["Secrets"])
+	}
+
+	// Without the list the mandatory property is missing, and the
+	// guidance names the properties_wo_list alternative (issue #660
+	// review, string[] wording).
+	_, err = CoerceDSCProperties(schema, map[string]any{"Name": "X"}, nil, nil, nil)
+	if !IsDSCResourceError(err, DSCResourceErrorMissingProperty) {
+		t.Errorf("mandatory string[] without any value = %v, want missing_property", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), `set properties["Secrets"], or properties_wo_list["Secrets"] with properties_wo_version for secret values`) {
+		t.Errorf("mandatory string[] guidance = %q, want properties_wo_list alternative", err)
+	}
+	// The error context carries the schema type (provider Delete
+	// branching reads it).
+	var mde *DSCResourceError
+	if errors.As(err, &mde) && mde.Context["property_type"] != "string[]" {
+		t.Errorf("missing_property context property_type = %q, want string[]", mde.Context["property_type"])
+	}
+
+	// A ValueMap violation must not echo the offending secret element.
+	_, err = CoerceDSCProperties(schema,
+		map[string]any{"Name": "X"},
+		nil, nil,
+		map[string][]string{"Secrets": {"alpha", "s3cret-element"}})
+	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
+		t.Fatalf("ValueMap violation on list element = %v, want invalid_value", err)
+	}
+	if strings.Contains(err.Error(), "s3cret-element") {
+		t.Errorf("error echoes a properties_wo_list element: %q", err.Error())
+	}
+	var de *DSCResourceError
+	if errors.As(err, &de) {
+		for k, v := range de.Context {
+			if strings.Contains(v, "s3cret-element") {
+				t.Errorf("error context %s echoes a list element: %q", k, v)
+			}
+		}
+	}
+}
+
+// TestDSCSecretLikeName pins the shared secret-name matcher (issues
+// #567/#660): case-insensitive, underscore-insensitive substring match
+// over the widened list, with benign names unmatched.
+func TestDSCSecretLikeName(t *testing.T) {
+	for _, name := range []string{
+		"Password", "UserPassword", "ApiKey", "api_key", "API_KEY", "Api_Key",
+		"PrivateKey", "private_key", "PRIVATEKEY", "Passphrase", "ConnectionString",
+		"AccessKeyId", "SharedKey", "EncryptionKey", "SigningKey", "AuthKey",
+		"Secret", "Token", "Credential", "ClientSecretValue",
+	} {
+		if !DSCSecretLikeName(name) {
+			t.Errorf("DSCSecretLikeName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"Hostname", "Description", "Name", "Value", "Path"} {
+		if DSCSecretLikeName(name) {
+			t.Errorf("DSCSecretLikeName(%q) = true, want false", name)
+		}
 	}
 }
 
@@ -662,6 +812,82 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 	}
 }
 
+// TestRedactDSCState_WidenedHeuristic covers issue #660: the heuristic
+// now also drops secret-sounding string[] properties and the widened
+// name substrings (privatekey, connectionstring, ...), while the type
+// gate still retains bool/int properties and exact-name woNames drops
+// stay type-independent.
+func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
+	schema := &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "PrivateKey", PropertyType: "string"},
+			{Name: "ConnectionStrings", PropertyType: "string[]"},
+			{Name: "AuthKeys", PropertyType: "string[]"},
+			{Name: "Hostname", PropertyType: "string"},
+			{Name: "PasswordNeverExpires", PropertyType: "bool"},
+			{Name: "TokenExpiryHours", PropertyType: "uint32"},
+			{Name: "DependsOn", PropertyType: "string[]"},
+		},
+	}
+	raw := map[string]any{
+		"Name":                 "X",
+		"PrivateKey":           "pem-blob",
+		"ConnectionStrings":    []any{"Server=.;Password=p"},
+		"AuthKeys":             []any{"key-1", "key-2"},
+		"Hostname":             "host1",
+		"PasswordNeverExpires": true,
+		"TokenExpiryHours":     float64(24),
+		"DependsOn": map[string]any{
+			"SigningKey": "nested-secret",
+			"Key":        "k",
+		},
+	}
+	redacted := RedactDSCState(schema, raw, nil)
+	for _, dropped := range []string{"PrivateKey", "ConnectionStrings", "AuthKeys"} {
+		if _, ok := redacted[dropped]; ok {
+			t.Errorf("widened-heuristic property %q retained: %v", dropped, redacted)
+		}
+	}
+	// Type gate unchanged: bool/int secret-sounding properties stay.
+	if redacted["PasswordNeverExpires"] != true {
+		t.Errorf("bool PasswordNeverExpires dropped (type gate): %v", redacted)
+	}
+	if _, ok := redacted["TokenExpiryHours"]; !ok {
+		t.Errorf("int TokenExpiryHours dropped (type gate): %v", redacted)
+	}
+	if redacted["Hostname"] != "host1" || redacted["Name"] != "X" {
+		t.Errorf("benign values lost: %v", redacted)
+	}
+	// Nested entries keep the name-only heuristic (no schema type there).
+	nested, ok := redacted["DependsOn"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested object lost its shape: %v", redacted)
+	}
+	if _, ok := nested["SigningKey"]; ok {
+		t.Errorf("nested widened-name secret retained: %v", nested)
+	}
+	if nested["Key"] != "k" {
+		t.Errorf("nested benign entry lost: %v", nested)
+	}
+	out, _ := json.Marshal(redacted)
+	for _, leak := range []string{"pem-blob", "Server=.;Password=p", "key-1", "nested-secret"} {
+		if strings.Contains(string(out), leak) {
+			t.Errorf("serialised redacted state leaks %q: %s", leak, out)
+		}
+	}
+
+	// Exact-name woNames drops are type-independent: they drop even a
+	// benign string and a bool/int property when named.
+	byName := RedactDSCState(schema, raw, []string{"hostname", "TokenExpiryHours", "ConnectionStrings"})
+	for _, dropped := range []string{"Hostname", "TokenExpiryHours", "ConnectionStrings"} {
+		if _, ok := byName[dropped]; ok {
+			t.Errorf("woNames property %q retained (exact-name drop must be type-independent): %v", dropped, byName)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Fake-transport converge tests
 // ---------------------------------------------------------------------------
@@ -820,6 +1046,81 @@ func TestDSCEnsure_WOStringSecretTravelsOnStdinAndIsRedacted(t *testing.T) {
 	}
 	if res2.ID != res.ID {
 		t.Errorf("write-only rotation changed the ID: %q vs %q", res.ID, res2.ID)
+	}
+}
+
+// TestDSCEnsure_WOListSecretTravelsOnStdinAndIsRedacted covers the typed
+// list channel end to end over the fake transport (issue #660): a
+// mandatory string[] secret supplied only through PropertiesWOList
+// reaches the host on the stdin properties line, is absent from
+// CurrentState even though the host echoes it in Get output, and
+// rotating it keeps the Terraform ID stable.
+func TestDSCEnsure_WOListSecretTravelsOnStdinAndIsRedacted(t *testing.T) {
+	var seenStdin, seenScript string
+	preflight := `{"ok":true,"data":{"refresh_mode":"PUSH","lcm_state":"Idle","module_name":"PSDesiredStateConfiguration","module_version":"1.1","resource_name":"Environment","properties":[{"name":"Name","property_type":"[string]","values":[],"is_mandatory":true,"is_key":true},{"name":"Secrets","property_type":"[string[]]","values":[],"is_mandatory":true,"is_key":false}]}}`
+	withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		if strings.Contains(script, "$method =") {
+			seenStdin, seenScript = stdin, script
+		}
+		switch {
+		case strings.Contains(script, "$modReqVer"):
+			return preflight + "\n", "", nil
+		case strings.Contains(script, "$method = 'Test'"):
+			return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+		case strings.Contains(script, "$method = 'Get'"):
+			return "{\"ok\":true,\"data\":{\"state\":{\"Name\":\"X\",\"Secrets\":[\"host-echoed-1\",\"host-echoed-2\"]}}}\n", "", nil
+		case strings.Contains(script, "$method = 'Set'"):
+			return "{\"ok\":true,\"data\":{\"reboot_required\":false}}\n", "", nil
+		default:
+			return "{\"ok\":false,\"kind\":\"unknown\",\"message\":\"unexpected script\"}\n", "", nil
+		}
+	})
+
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	res, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:       "PSDesiredStateConfiguration",
+		ResourceName:     "Environment",
+		Properties:       map[string]any{"Name": "X"},
+		PropertiesWOList: map[string][]string{"Secrets": {"s3cret-one", "s3cret-two"}},
+	})
+	if err != nil {
+		t.Fatalf("Ensure() = %v", err)
+	}
+	// The list secret travels on the stdin properties line, never in a script body.
+	lines := strings.Split(strings.TrimSuffix(seenStdin, "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("stdin has %d lines, want 2 (properties + credentials)", len(lines))
+	}
+	var propsDoc map[string]any
+	if jerr := json.Unmarshal([]byte(lines[0]), &propsDoc); jerr != nil {
+		t.Fatalf("stdin properties line is not JSON: %v", jerr)
+	}
+	secrets, ok := propsDoc["Secrets"].([]any)
+	if !ok || len(secrets) != 2 || secrets[0] != "s3cret-one" || secrets[1] != "s3cret-two" {
+		t.Errorf("write-only list missing from stdin properties doc: %v", propsDoc)
+	}
+	if strings.Contains(seenScript, "s3cret-one") {
+		t.Errorf("write-only list element leaked into the script body")
+	}
+	// The host echo of the list secret is redacted from state.
+	if _, ok := res.CurrentState["Secrets"]; ok {
+		t.Errorf("CurrentState leaks the write-only list secret: %v", res.CurrentState)
+	}
+	if res.CurrentState["Name"] != "X" {
+		t.Errorf("CurrentState = %v", res.CurrentState)
+	}
+	// Rotating the list values keeps the ID stable (excluded from the hash).
+	res2, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:       "PSDesiredStateConfiguration",
+		ResourceName:     "Environment",
+		Properties:       map[string]any{"Name": "X"},
+		PropertiesWOList: map[string][]string{"Secrets": {"rotated-one"}},
+	})
+	if err != nil {
+		t.Fatalf("Ensure(rotated) = %v", err)
+	}
+	if res2.ID != res.ID {
+		t.Errorf("write-only list rotation changed the ID: %q vs %q", res.ID, res2.ID)
 	}
 }
 

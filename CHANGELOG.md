@@ -661,6 +661,24 @@ All notable changes to this project will be documented in this file.
   `value_binary` attributes are now Sensitive (display change only);
   its `expand_environment_variables` semantics are unchanged (the
   expanded form is selected into `value_string` when the flag is on).
+- `windows_dsc_resource` (#660): the secret-sounding property-name
+  heuristic is widened — `privatekey`, `passphrase`, `connectionstring`,
+  `accesskey`, `sharedkey`, `encryptionkey`, `signingkey` and `authkey`
+  substrings are now recognised (case- and underscore-insensitively,
+  through one shared matcher) by both the plan-time warning validator
+  and the always-on `current_state_json` redaction, which now also
+  covers secret-sounding string[] properties (bool/int properties such
+  as `PasswordNeverExpires` stay retained). A new write-only
+  `properties_wo_list` attribute carries secret values for string[]-typed
+  DSC properties (sharing the `properties_wo_version` rotation counter):
+  values travel on stdin, never persist in state or plan, are redacted
+  from `current_state_json` and excluded from the ID hash. Secret
+  properties of other types (bool, integer, embedded) still have no
+  write-only channel and must stay in `properties` (documented
+  limitation). The `destroy_properties` warning is now explicit that
+  values persist in state, plan and history with no write-only channel
+  at destroy time; remove the secret requirement from the destroy
+  configuration or clean up out-of-band and `terraform state rm`.
 
 ## [0.7.0] - 2026-12-24
 
