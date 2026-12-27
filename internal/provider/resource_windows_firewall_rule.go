@@ -146,10 +146,17 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"rules are also judged without local/remote address, program, service and " +
 			"interface-type scoping, so a scoped `Block` rule may be refused despite not covering " +
 			"this session. An update narrowing the scope of a covering `Allow` (`profile`, " +
-			"local/remote address, remote port, program, service or interface type) is refused " +
+			"local/remote address, remote port, program, service, interface type or " +
+			"edge_traversal_policy) is refused " +
 			"unless the new value provably still admits this session; for `remote_port` only " +
-			"`Any` or a range covering `1024-65535` qualifies, and for `program` only `Any` or " +
-			"the full path of the running `sshd`. " +
+			"`Any` or a range covering `1024-65535` qualifies, for `edge_traversal_policy` only " +
+			"`Allow` qualifies, and for `program` only `Any` or a lexical spelling of " +
+			"the full path of the running `sshd`. A different spelling (junction/reparse, " +
+			"8.3 short name, symlink or hardlink) may still name that same file, so spelling " +
+			"inequality never proves a rule's program is a different file: an existing rule " +
+			"for a genuinely different program may be treated as covering this session and " +
+			"narrowing it refused fail-closed unless `unsafe_skip_management_check` is set, " +
+			"and such alias spellings do not provably admit as a new `program` value. " +
 			"Deleting or disabling a covering `Allow` is refused without " +
 			"enumerating other rules, even if another `Allow` also covers the SSH port. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply " +
