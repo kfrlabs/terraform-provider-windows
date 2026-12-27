@@ -49,6 +49,7 @@ var (
 	_ resource.Resource                     = (*windowsNTPResource)(nil)
 	_ resource.ResourceWithConfigure        = (*windowsNTPResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsNTPResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsNTPResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsNTPResource)(nil)
 )
 
@@ -96,6 +97,7 @@ type windowsNTPModel struct {
 	ManageService                types.Bool     `tfsdk:"manage_service"`
 	ResyncOnApply                types.Bool     `tfsdk:"resync_on_apply"`
 	RestoreOnDestroy             types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured      types.Bool     `tfsdk:"restore_snapshot_captured"`
 	CurrentSource                types.String   `tfsdk:"current_source"`
 	PolicyOverride               types.Bool     `tfsdk:"policy_override"`
 	DomainJoined                 types.Bool     `tfsdk:"domain_joined"`
@@ -244,12 +246,18 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 				Description:         "When true, run w32tm /resync /rediscover after applying. A resync failure surfaces as a warning, never as an error (the peer may be unreachable at apply time). Default: true.",
 				MarkdownDescription: "When `true`, run `w32tm /resync /rediscover` after applying. A resync failure surfaces as a warning, never as an error (the peer may be unreachable at apply time). Default: `true`.",
 			},
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:            true,
+				Description:         "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+				MarkdownDescription: "Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values.",
-				MarkdownDescription: "When `true`, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values.",
+				Description:         "When true, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
+				MarkdownDescription: "When `true`, destroy re-applies the pre-existing W32Time values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live W32Time values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live W32Time values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 			"current_source": schema.StringAttribute{
 				Computed:            true,
@@ -392,6 +400,26 @@ func (v windowsNTPConfigValidator) ValidateResource(ctx context.Context, req res
 	)
 }
 
+// ModifyPlan (#658) plans restore_snapshot_captured deterministically: a known
+// true flag with a usable private snapshot plans true, a true flag without one
+// warns and plans unknown (forcing the one-time re-baselining Update), and a
+// false flag plans false. Null plan/state (create/destroy) is a no-op.
+func (r *windowsNTPResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if !decided {
+		return
+	}
+	usable := false
+	if req.Private != nil {
+		snap, ok := getNTPSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	applyRestoreSnapshotPlanValue(ctx, resp, flag, usable)
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -429,6 +457,7 @@ func (r *windowsNTPResource) Create(ctx context.Context, req resource.CreateRequ
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.ntp.Read(ctx)
 		if err != nil {
@@ -439,6 +468,11 @@ func (r *windowsNTPResource) Create(ctx context.Context, req resource.CreateRequ
 			addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	in, diags := ntpModelToInput(ctx, plan)
@@ -464,6 +498,7 @@ func (r *windowsNTPResource) Create(ctx context.Context, req resource.CreateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	addNTPStateWarnings(&resp.Diagnostics, m)
 	addNTPVmICWarning(&resp.Diagnostics, state)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -505,6 +540,15 @@ func (r *windowsNTPResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getNTPSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
 	}
 	addNTPStateWarnings(&resp.Diagnostics, m)
 	addNTPVmICWarning(&resp.Diagnostics, live)
@@ -548,15 +592,22 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 	// happens before Set so the snapshot is the pre-existing state; a
 	// capture failure aborts before any host change. With the flag
 	// false the snapshot is not carried forward (dropped).
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		snap, ok := getNTPSnapshot(ctx, req.Private.GetKey)
-		if ok && snap != nil {
+		usableBefore := ok && snap != nil
+		if usableBefore {
 			// Carry the existing snapshot forward verbatim; never
 			// replace it with the pre-update state.
 			if err := setNTPSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 				addNTPDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows NTP state", err)
 				return
 			}
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addNTPDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows NTP state", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.ntp.Read(ctx)
 			if err != nil {
@@ -567,6 +618,15 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 				addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	}
 
@@ -593,6 +653,7 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	addNTPStateWarnings(&resp.Diagnostics, m)
 	addNTPVmICWarning(&resp.Diagnostics, live)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -649,6 +710,10 @@ func (r *windowsNTPResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 
+	if req.Private != nil {
+		addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
+	}
+
 	in, diags := ntpSnapshotToInput(snap, state.ManageService.ValueBool())
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -703,6 +768,10 @@ func (r *windowsNTPResource) ImportState(ctx context.Context, req resource.Impor
 		addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addNTPDiag(&resp.Diagnostics, "Error capturing pre-existing Windows NTP state", err)
+		return
+	}
 
 	m, diags := ntpStateToModel(live, windowsNTPModel{})
 	resp.Diagnostics.Append(diags...)
@@ -717,6 +786,7 @@ func (r *windowsNTPResource) ImportState(ctx context.Context, req resource.Impor
 	m.ManageService = types.BoolValue(true)
 	m.ResyncOnApply = types.BoolValue(true)
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	addNTPStateWarnings(&resp.Diagnostics, m)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
@@ -926,6 +996,10 @@ func ntpStateToModel(state *winclient.NTPState, prior windowsNTPModel) (windowsN
 	if restore.IsNull() || restore.IsUnknown() {
 		restore = types.BoolValue(false)
 	}
+	captured := prior.RestoreSnapshotCaptured
+	if captured.IsNull() || captured.IsUnknown() {
+		captured = types.BoolValue(false)
+	}
 	return windowsNTPModel{
 		ID:                           id,
 		Type:                         types.StringValue(state.Type),
@@ -938,6 +1012,7 @@ func ntpStateToModel(state *winclient.NTPState, prior windowsNTPModel) (windowsN
 		ManageService:                manage,
 		ResyncOnApply:                resync,
 		RestoreOnDestroy:             restore,
+		RestoreSnapshotCaptured:      captured,
 		CurrentSource:                types.StringValue(state.CurrentSource),
 		PolicyOverride:               types.BoolValue(state.PolicyOverride),
 		DomainJoined:                 types.BoolValue(state.DomainJoined),

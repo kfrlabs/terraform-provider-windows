@@ -298,7 +298,7 @@ resource "windows_eventlog" "imp" {
 				// Counters move as the live log receives events between
 				// the import read and the verify refresh. restore_on_destroy
 				// is a local destroy-time intent, not host state.
-				ImportStateVerifyIgnore: []string{"record_count", "file_size_bytes", "restore_on_destroy"},
+				ImportStateVerifyIgnore: []string{"record_count", "file_size_bytes", "restore_on_destroy", "restore_snapshot_captured"},
 			},
 		},
 	})

@@ -50,6 +50,7 @@ var (
 	_ resource.Resource                     = (*windowsEventLogResource)(nil)
 	_ resource.ResourceWithConfigure        = (*windowsEventLogResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsEventLogResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsEventLogResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsEventLogResource)(nil)
 )
 
@@ -82,19 +83,20 @@ const eventLogPrivateKey = "original_state"
 // windows_eventlog. Every tfsdk tag matches an attribute key in
 // windowsEventLogSchemaDefinition.
 type windowsEventLogModel struct {
-	ID               types.String   `tfsdk:"id"`
-	Name             types.String   `tfsdk:"name"`
-	MaximumSizeBytes types.Int64    `tfsdk:"maximum_size_bytes"`
-	Retention        types.String   `tfsdk:"retention"`
-	Enabled          types.Bool     `tfsdk:"enabled"`
-	LogFilePath      types.String   `tfsdk:"log_file_path"`
-	RestoreOnDestroy types.Bool     `tfsdk:"restore_on_destroy"`
-	LogType          types.String   `tfsdk:"log_type"`
-	IsClassicLog     types.Bool     `tfsdk:"is_classic_log"`
-	RecordCount      types.Int64    `tfsdk:"record_count"`
-	FileSizeBytes    types.Int64    `tfsdk:"file_size_bytes"`
-	PolicyOverride   types.Bool     `tfsdk:"policy_override"`
-	Timeouts         timeouts.Value `tfsdk:"timeouts"`
+	ID                      types.String   `tfsdk:"id"`
+	Name                    types.String   `tfsdk:"name"`
+	MaximumSizeBytes        types.Int64    `tfsdk:"maximum_size_bytes"`
+	Retention               types.String   `tfsdk:"retention"`
+	Enabled                 types.Bool     `tfsdk:"enabled"`
+	LogFilePath             types.String   `tfsdk:"log_file_path"`
+	RestoreOnDestroy        types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured types.Bool     `tfsdk:"restore_snapshot_captured"`
+	LogType                 types.String   `tfsdk:"log_type"`
+	IsClassicLog            types.Bool     `tfsdk:"is_classic_log"`
+	RecordCount             types.Int64    `tfsdk:"record_count"`
+	FileSizeBytes           types.Int64    `tfsdk:"file_size_bytes"`
+	PolicyOverride          types.Bool     `tfsdk:"policy_override"`
+	Timeouts                timeouts.Value `tfsdk:"timeouts"`
 }
 
 // ---------------------------------------------------------------------------
@@ -196,11 +198,16 @@ func windowsEventLogSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Path of the event log file (`LogFilePath`). Absolute or `%SystemRoot%`-based; the directory must exist on the host (validated host-side).",
 			},
 
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:    true,
+				Description: "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values.",
+				Description: "When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 
 			"log_type": schema.StringAttribute{
@@ -386,6 +393,26 @@ func (m eventLogSizeRoundingModifier) PlanModifyInt64(_ context.Context, req pla
 	}
 }
 
+// ModifyPlan (#658) plans restore_snapshot_captured deterministically: a known
+// true flag with a usable private snapshot plans true, a true flag without one
+// warns and plans unknown (forcing the one-time re-baselining Update), and a
+// false flag plans false. Null plan/state (create/destroy) is a no-op.
+func (r *windowsEventLogResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if !decided {
+		return
+	}
+	usable := false
+	if req.Private != nil {
+		snap, ok := getEventLogSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	applyRestoreSnapshotPlanValue(ctx, resp, flag, usable)
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -424,6 +451,7 @@ func (r *windowsEventLogResource) Create(ctx context.Context, req resource.Creat
 
 	name := plan.Name.ValueString()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.el.Read(ctx, name)
 		if err != nil {
@@ -441,6 +469,11 @@ func (r *windowsEventLogResource) Create(ctx context.Context, req resource.Creat
 			addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	settings := modelToEventLogSettings(plan)
@@ -471,6 +504,7 @@ func (r *windowsEventLogResource) Create(ctx context.Context, req resource.Creat
 	// fields, and Set overwrites the full state.
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	m.Name = plan.Name
 	m.ID = types.StringValue(name)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -531,6 +565,15 @@ func (r *windowsEventLogResource) Read(ctx context.Context, req resource.ReadReq
 	applyEventLogReadNormalization(&resp.Diagnostics, state, elState)
 
 	m := eventLogStateToModel(elState)
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getEventLogSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
+	}
 	m.Timeouts = state.Timeouts
 	m.RestoreOnDestroy = state.RestoreOnDestroy
 	m.Name = state.Name
@@ -579,15 +622,22 @@ func (r *windowsEventLogResource) Update(ctx context.Context, req resource.Updat
 	// happens before Apply so the snapshot is the pre-existing state;
 	// a capture failure aborts before any host change. With the flag
 	// false the snapshot is not carried forward (dropped).
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		snap, ok := getEventLogSnapshot(ctx, req.Private.GetKey)
-		if ok && snap != nil {
+		usableBefore := ok && snap != nil
+		if usableBefore {
 			// Carry the existing snapshot forward verbatim; never
 			// replace it with the pre-update state.
 			if err := setEventLogSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 				addEventLogDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows event log", err)
 				return
 			}
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addEventLogDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows event log", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.el.Read(ctx, name)
 			if err != nil {
@@ -605,6 +655,15 @@ func (r *windowsEventLogResource) Update(ctx context.Context, req resource.Updat
 				addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	}
 
@@ -630,6 +689,7 @@ func (r *windowsEventLogResource) Update(ctx context.Context, req resource.Updat
 	applyEventLogHostRoundingNormalization(&resp.Diagnostics, plan, elState, &m)
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	m.Name = plan.Name
 	m.ID = prior.ID
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -686,6 +746,10 @@ func (r *windowsEventLogResource) Delete(ctx context.Context, req resource.Delet
 				"(the resource may predate snapshotting or the snapshot was lost). Leaving the host untouched.", name),
 		)
 		return
+	}
+
+	if req.Private != nil {
+		addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
 	}
 
 	if restored, err := func() (*winclient.EventLogState, error) {
@@ -758,6 +822,10 @@ func (r *windowsEventLogResource) ImportState(ctx context.Context, req resource.
 		addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addEventLogDiag(&resp.Diagnostics, "Error capturing pre-existing Windows event log", err)
+		return
+	}
 
 	m := eventLogStateToModel(elState)
 	// Import starts from no prior state, so there are no user-configured
@@ -766,6 +834,7 @@ func (r *windowsEventLogResource) ImportState(ctx context.Context, req resource.
 	// subsequent Read fills in the configured values).
 	m.Timeouts = eventLogNullTimeouts()
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	m.Name = types.StringValue(elState.Name)
 	m.ID = types.StringValue(elState.Name)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
@@ -851,17 +920,18 @@ func eventLogNullTimeouts() timeouts.Value {
 // file_size_bytes are informational and never diffed.
 func eventLogStateToModel(s *winclient.EventLogState) windowsEventLogModel {
 	return windowsEventLogModel{
-		ID:               types.StringValue(s.Name),
-		Name:             types.StringValue(s.Name),
-		MaximumSizeBytes: types.Int64Value(s.MaximumSizeBytes),
-		Retention:        types.StringValue(winclient.EventLogLogModeToRetention(s.LogMode)),
-		Enabled:          types.BoolValue(s.IsEnabled),
-		LogFilePath:      types.StringValue(s.LogFilePath),
-		LogType:          types.StringValue(s.LogType),
-		IsClassicLog:     types.BoolValue(s.IsClassic),
-		RecordCount:      types.Int64Value(s.RecordCount),
-		FileSizeBytes:    types.Int64Value(s.FileSizeBytes),
-		PolicyOverride:   types.BoolValue(s.PolicyOverride),
+		ID:                      types.StringValue(s.Name),
+		Name:                    types.StringValue(s.Name),
+		MaximumSizeBytes:        types.Int64Value(s.MaximumSizeBytes),
+		Retention:               types.StringValue(winclient.EventLogLogModeToRetention(s.LogMode)),
+		Enabled:                 types.BoolValue(s.IsEnabled),
+		LogFilePath:             types.StringValue(s.LogFilePath),
+		LogType:                 types.StringValue(s.LogType),
+		IsClassicLog:            types.BoolValue(s.IsClassic),
+		RecordCount:             types.Int64Value(s.RecordCount),
+		FileSizeBytes:           types.Int64Value(s.FileSizeBytes),
+		PolicyOverride:          types.BoolValue(s.PolicyOverride),
+		RestoreSnapshotCaptured: types.BoolValue(false),
 	}
 }
 

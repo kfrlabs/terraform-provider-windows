@@ -51,6 +51,22 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Restore snapshots (#658): `windows_eventlog`, `windows_timezone`,
+  `windows_ntp`, `windows_firewall_profile`, `windows_power_plan` and
+  `windows_pagefile` with `restore_on_destroy = true` but no captured
+  snapshot (resources created before snapshot capture existed, or a lost
+  snapshot) previously destroyed without restoring and without any
+  warning until destroy. They now warn at plan and refresh time that
+  destroy will not restore, expose the new computed
+  `restore_snapshot_captured` attribute (true only when the flag is set
+  and a usable snapshot is present), and plan one unknown value so the
+  first post-upgrade apply performs a one-time re-baselining update that
+  captures the current values. Pre-Terraform values were never captured
+  and cannot be recovered; a later destroy restores the re-baselined
+  values, and Delete now reports snapshot provenance (captured at
+  creation/import/late enablement, or re-baselined). On older provider
+  releases the same capture can be forced manually by toggling
+  `restore_on_destroy` from `false` to `true`.
 - `windows_ssh_server` (#654): the pre-#581 legacy firewall migration is
   now a bounded, one-time, tightened sweep. On the first apply whose
   firewall block runs (and on destroy, if that never happened), rules

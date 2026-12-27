@@ -187,7 +187,7 @@ func TestAccWindowsNTP_Basic(t *testing.T) {
 				ImportState:             true,
 				ImportStateId:           "current",
 				ImportStateVerify:       true,
-				ImportStateVerifyIgnore: []string{"restore_on_destroy"},
+				ImportStateVerifyIgnore: []string{"restore_on_destroy", "restore_snapshot_captured"},
 			},
 		},
 	})

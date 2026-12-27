@@ -39,6 +39,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -133,6 +134,7 @@ func ntpObjType() tftypes.Object {
 		"manage_service":                   tftypes.Bool,
 		"resync_on_apply":                  tftypes.Bool,
 		"restore_on_destroy":               tftypes.Bool,
+		"restore_snapshot_captured":        tftypes.Bool,
 		"current_source":                   tftypes.String,
 		"policy_override":                  tftypes.Bool,
 		"domain_joined":                    tftypes.Bool,
@@ -167,6 +169,7 @@ func ntpObjBase() map[string]tftypes.Value {
 		"manage_service":                   tftypes.NewValue(tftypes.Bool, true),
 		"resync_on_apply":                  tftypes.NewValue(tftypes.Bool, true),
 		"restore_on_destroy":               tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured":        tftypes.NewValue(tftypes.Bool, false),
 		"current_source":                   tftypes.NewValue(tftypes.String, nil),
 		"policy_override":                  tftypes.NewValue(tftypes.Bool, nil),
 		"domain_joined":                    tftypes.NewValue(tftypes.Bool, nil),
@@ -1152,4 +1155,198 @@ func TestNTPSnapshotToInput_Verbatim(t *testing.T) {
 	if in.SpecialPollIntervalSeconds == nil || *in.SpecialPollIntervalSeconds != 900 {
 		t.Errorf("restore must carry the snapshot poll interval, got %+v", in.SpecialPollIntervalSeconds)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658)
+// ---------------------------------------------------------------------------
+
+func TestWindowsNTPRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	diagJoined := func(d diag.Diagnostics) string {
+		var sb strings.Builder
+		for _, x := range d {
+			sb.WriteString(x.Summary() + ": " + x.Detail() + "\n")
+		}
+		return sb.String()
+	}
+	snapRaw, _ := json.Marshal(okNTPState())
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver map[string]tftypes.Value, seed []byte) (windowsNTPModel, diag.Diagnostics) {
+		t.Helper()
+		r := &windowsNTPResource{}
+		plan := ntpPlan(t, planOver)
+		req := resource.ModifyPlanRequest{
+			Config: ntpConfig(t, planOver),
+			Plan:   plan,
+			State:  ntpState(t, stateOver),
+		}
+		allocPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, ntpPrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		r.ModifyPlan(ctx, req, resp)
+		var m windowsNTPModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m, resp.Diagnostics
+	}
+
+	t.Run("ModifyPlan matrix", func(t *testing.T) {
+		m, diags := runModifyPlan(t, trueVal, trueVal, nil)
+		if !m.RestoreSnapshotCaptured.IsUnknown() || !strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+absent: captured=%v diags=%q", m.RestoreSnapshotCaptured, diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, trueVal, trueVal, snapRaw)
+		if !m.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+present: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, nil, nil, nil)
+		if m.RestoreSnapshotCaptured.IsUnknown() || m.RestoreSnapshotCaptured.ValueBool() || len(diags) != 0 {
+			t.Errorf("false: captured=%v diags=%v", m.RestoreSnapshotCaptured, diags)
+		}
+		r := &windowsNTPResource{}
+		s := windowsNTPSchemaDefinition(ctx)
+		fullPlan := ntpPlan(t, trueVal)
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(ntpObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: ntpConfig(t, trueVal), Plan: fullPlan, State: nullState}, resp)
+		if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must be a no-op")
+		}
+	})
+	t.Run("Read missing/present/legacy", func(t *testing.T) {
+		fc := &fakeNTPClient{readOut: okNTPState()}
+		r := &windowsNTPResource{ntp: fc}
+		req := resource.ReadRequest{State: ntpState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.ReadResponse{State: ntpState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsNTPModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("absent: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		fc2 := &fakeNTPClient{readOut: okNTPState()}
+		r2 := &windowsNTPResource{ntp: fc2}
+		req2 := resource.ReadRequest{State: ntpState(t, legacyOver)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, ntpPrivateKey, snapRaw)
+		resp2 := &resource.ReadResponse{State: ntpState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsNTPModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("present/legacy: captured=%v diags=%q", m2.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp2.Diagnostics))
+		}
+	})
+	t.Run("Update re-baseline/late-enable/capture-failure", func(t *testing.T) {
+		fc := &fakeNTPClient{readOut: okNTPState(), setOut: okNTPState()}
+		r := &windowsNTPResource{ntp: fc}
+		req := resource.UpdateRequest{Plan: ntpPlan(t, trueVal), State: ntpState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsNTPSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("re-baseline diags: %s", diagJoined(resp.Diagnostics))
+		}
+		var m windowsNTPModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta=%q want rebaseline", meta.Origin)
+		}
+		fc2 := &fakeNTPClient{readOut: okNTPState(), setOut: okNTPState()}
+		r2 := &windowsNTPResource{ntp: fc2}
+		req2 := resource.UpdateRequest{Plan: ntpPlan(t, trueVal), State: ntpState(t, nil)}
+		allocPrivate(t, &req2)
+		resp2 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsNTPSchemaDefinition(ctx)}}
+		allocPrivate(t, resp2)
+		r2.Update(ctx, req2, resp2)
+		if strings.Contains(diagJoined(resp2.Diagnostics), "re-baselined") || getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin != restoreOriginLateEnable {
+			t.Errorf("late-enable: diags=%q meta=%q, want no re-baseline warning + late_enable", diagJoined(resp2.Diagnostics), getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin)
+		}
+		fc3 := &fakeNTPClient{readErr: winclient.NewNTPError(winclient.NTPErrorUnknown, "boom", nil, nil), setOut: okNTPState()}
+		r3 := &windowsNTPResource{ntp: fc3}
+		req3 := resource.UpdateRequest{Plan: ntpPlan(t, trueVal), State: ntpState(t, trueVal)}
+		allocPrivate(t, &req3)
+		resp3 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsNTPSchemaDefinition(ctx)}}
+		allocPrivate(t, resp3)
+		r3.Update(ctx, req3, resp3)
+		if !resp3.Diagnostics.HasError() || fc3.setCalls != 0 {
+			t.Errorf("capture failure: hasError=%v setCalls=%d, want error + 0", resp3.Diagnostics.HasError(), fc3.setCalls)
+		}
+	})
+	t.Run("Create captured follows flag with meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{{"false", nil, false}, {"true", trueVal, true}} {
+			fc := &fakeNTPClient{readOut: okNTPState(), setOut: okNTPState()}
+			r := &windowsNTPResource{ntp: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsNTPSchemaDefinition(ctx)}}
+			allocPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: ntpPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %s", tc.name, diagJoined(resp.Diagnostics))
+			}
+			var m windowsNTPModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want || (tc.want && getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginCreate) {
+				t.Errorf("%s captured=%v want %v meta=%q", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want, getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakeNTPClient{readOut: okNTPState()}
+		r := &windowsNTPResource{ntp: fc}
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsNTPSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "current"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %s", diagJoined(resp.Diagnostics))
+		}
+		var m windowsNTPModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginImport {
+			t.Errorf("import captured=%v meta=%q", m.RestoreSnapshotCaptured.ValueBool(), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+	})
+	t.Run("Delete origin rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		fc := &fakeNTPClient{setOut: okNTPState()}
+		r := &windowsNTPResource{ntp: fc}
+		req := resource.DeleteRequest{State: ntpState(t, trueVal)}
+		allocPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, ntpPrivateKey, snapRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete origin missing: %q", diagJoined(resp.Diagnostics))
+		}
+		fc2 := &fakeNTPClient{setOut: okNTPState()}
+		r2 := &windowsNTPResource{ntp: fc2}
+		req2 := resource.DeleteRequest{State: ntpState(t, trueVal)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, ntpPrivateKey, snapRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		if fc2.setCalls != 1 || strings.Contains(diagJoined(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete: setCalls=%d diags=%q", fc2.setCalls, diagJoined(resp2.Diagnostics))
+		}
+	})
 }

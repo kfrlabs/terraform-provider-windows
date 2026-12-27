@@ -109,15 +109,16 @@ type windowsPagefileActiveVolumeModel struct {
 // ID is anchored on MachineID (HKLM MachineGuid): it survives pagefile
 // changes and is refreshed from the live host on every Read.
 type windowsPagefileModel struct {
-	ID                 types.String   `tfsdk:"id"`
-	AutomaticManaged   types.Bool     `tfsdk:"automatic_managed"`
-	Volumes            types.List     `tfsdk:"volumes"`
-	TotalInitialSizeMB types.Int64    `tfsdk:"total_initial_size_mb"`
-	TotalMaximumSizeMB types.Int64    `tfsdk:"total_maximum_size_mb"`
-	RebootRequired     types.Bool     `tfsdk:"reboot_required"`
-	ActiveVolumes      types.List     `tfsdk:"active_volumes"`
-	RestoreOnDestroy   types.Bool     `tfsdk:"restore_on_destroy"`
-	Timeouts           timeouts.Value `tfsdk:"timeouts"`
+	ID                      types.String   `tfsdk:"id"`
+	AutomaticManaged        types.Bool     `tfsdk:"automatic_managed"`
+	Volumes                 types.List     `tfsdk:"volumes"`
+	TotalInitialSizeMB      types.Int64    `tfsdk:"total_initial_size_mb"`
+	TotalMaximumSizeMB      types.Int64    `tfsdk:"total_maximum_size_mb"`
+	RebootRequired          types.Bool     `tfsdk:"reboot_required"`
+	ActiveVolumes           types.List     `tfsdk:"active_volumes"`
+	RestoreOnDestroy        types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured types.Bool     `tfsdk:"restore_snapshot_captured"`
+	Timeouts                timeouts.Value `tfsdk:"timeouts"`
 }
 
 // pagefileTimeoutsOpts declares which per-operation timeouts the resource
@@ -628,12 +629,18 @@ func windowsPagefileSchemaDefinition(ctx context.Context) schema.Schema {
 					},
 				},
 			},
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:            true,
+				Description:         "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+				MarkdownDescription: "Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-applies the pre-existing pending configuration (automatic flag and PagingFiles entries) captured into private state at Create or import time. Default false: destroy makes no remote change (a host cannot be left without a pagefile concept, so destroy only drops state). Acceptance tests must set this true or restore automatic management in teardown so the shared lab host is never left pagefile-less.",
-				MarkdownDescription: "When `true`, destroy re-applies the pre-existing pending configuration (automatic flag and `PagingFiles` entries) captured into private state at Create or import time. Default: `false`: destroy makes no remote change.",
+				Description:         "When true, destroy re-applies the pre-existing pending configuration (automatic flag and PagingFiles entries) captured into private state at Create or import time. Default false: destroy makes no remote change (a host cannot be left without a pagefile concept, so destroy only drops state). Acceptance tests must set this true or restore automatic management in teardown so the shared lab host is never left pagefile-less. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
+				MarkdownDescription: "When `true`, destroy re-applies the pre-existing pending configuration (automatic flag and `PagingFiles` entries) captured into private state at Create or import time. Default: `false`: destroy makes no remote change. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -694,6 +701,24 @@ func (r *windowsPagefileResource) ModifyPlan(ctx context.Context, req resource.M
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	// Restore-snapshot detection (#658) runs before the F02 rescue: a
+	// known-true flag with no usable snapshot warns and plans
+	// restore_snapshot_captured unknown (forcing the one-time
+	// re-baselining Update), and the detection wins over the rescue
+	// below. A present snapshot (or a false flag) leaves the F02
+	// behaviour unchanged. A nil Private (bare requests) probes as
+	// no usable snapshot.
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if decided {
+		usable := false
+		if req.Private != nil {
+			snap, ok := getPagefileSnapshot(ctx, req.Private.GetKey)
+			usable = ok && snap != nil
+		}
+		if applyRestoreSnapshotPlanValue(ctx, resp, flag, usable) {
+			return // re-baseline detection wins over the F02 rescue
+		}
 	}
 	if !plan.AutomaticManaged.Equal(state.AutomaticManaged) ||
 		!plan.Volumes.Equal(state.Volumes) ||
@@ -892,6 +917,7 @@ func (r *windowsPagefileResource) Create(ctx context.Context, req resource.Creat
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.pagefile.Read(ctx)
 		if err != nil {
@@ -902,6 +928,11 @@ func (r *windowsPagefileResource) Create(ctx context.Context, req resource.Creat
 			addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	in, inDiags := pagefileModelToInput(ctx, plan)
@@ -930,6 +961,7 @@ func (r *windowsPagefileResource) Create(ctx context.Context, req resource.Creat
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	maybeWarnPagefileReboot(&resp.Diagnostics, state)
 	addPagefileStateWarnings(&resp.Diagnostics, state)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
@@ -975,6 +1007,15 @@ func (r *windowsPagefileResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getPagefileSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
@@ -992,6 +1033,11 @@ func (r *windowsPagefileResource) Read(ctx context.Context, req resource.ReadReq
 func (r *windowsPagefileResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsPagefileModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var prior windowsPagefileModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -1016,15 +1062,22 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 	// Create, which only snapshots at Create/import time). Capture
 	// happens before Set so the snapshot is the pre-existing
 	// configuration; a capture failure aborts before any host change.
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		snap, ok := getPagefileSnapshot(ctx, req.Private.GetKey)
-		if ok && snap != nil {
+		usableBefore := ok && snap != nil
+		if usableBefore {
 			// Carry the existing snapshot forward verbatim; never
 			// replace it with the pre-update state.
 			if err := setPagefileSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 				addPagefileDiag(&resp.Diagnostics, "Error carrying forward pre-existing windows_pagefile state", err)
 				return
 			}
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addPagefileDiag(&resp.Diagnostics, "Error carrying forward pre-existing windows_pagefile state", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.pagefile.Read(ctx)
 			if err != nil {
@@ -1035,6 +1088,15 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 				addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	}
 
@@ -1057,6 +1119,7 @@ func (r *windowsPagefileResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	maybeWarnPagefileReboot(&resp.Diagnostics, state)
 	addPagefileStateWarnings(&resp.Diagnostics, state)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
@@ -1145,6 +1208,10 @@ func (r *windowsPagefileResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
+	if req.Private != nil {
+		addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
+	}
+
 	restored, err := r.pagefile.Set(ctx, in)
 	if err != nil {
 		addPagefileDiag(&resp.Diagnostics, "Error restoring windows_pagefile", err)
@@ -1194,6 +1261,10 @@ func (r *windowsPagefileResource) ImportState(ctx context.Context, req resource.
 		addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addPagefileDiag(&resp.Diagnostics, "Error capturing pre-existing windows_pagefile state", err)
+		return
+	}
 
 	m, projDiags := pagefileStateToModel(live, windowsPagefileModel{})
 	resp.Diagnostics.Append(projDiags...)
@@ -1206,6 +1277,7 @@ func (r *windowsPagefileResource) ImportState(ctx context.Context, req resource.
 	// null instead (the subsequent Read fills in the configured values).
 	m.Timeouts = pagefileNullTimeouts()
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -1537,16 +1609,21 @@ func pagefileProjectStateToModel(state *winclient.PagefileState, prior windowsPa
 	if restore.IsNull() || restore.IsUnknown() {
 		restore = types.BoolValue(false)
 	}
+	captured := prior.RestoreSnapshotCaptured
+	if captured.IsNull() || captured.IsUnknown() {
+		captured = types.BoolValue(false)
+	}
 	return windowsPagefileModel{
-		ID:                 types.StringValue(strings.TrimSpace(state.MachineID)),
-		AutomaticManaged:   types.BoolValue(state.AutomaticManaged),
-		Volumes:            volumesList,
-		TotalInitialSizeMB: types.Int64Value(totalInitial),
-		TotalMaximumSizeMB: types.Int64Value(totalMaximum),
-		RebootRequired:     types.BoolValue(state.RebootRequired),
-		ActiveVolumes:      activeList,
-		RestoreOnDestroy:   restore,
-		Timeouts:           prior.Timeouts,
+		ID:                      types.StringValue(strings.TrimSpace(state.MachineID)),
+		AutomaticManaged:        types.BoolValue(state.AutomaticManaged),
+		Volumes:                 volumesList,
+		TotalInitialSizeMB:      types.Int64Value(totalInitial),
+		TotalMaximumSizeMB:      types.Int64Value(totalMaximum),
+		RebootRequired:          types.BoolValue(state.RebootRequired),
+		ActiveVolumes:           activeList,
+		RestoreOnDestroy:        restore,
+		RestoreSnapshotCaptured: captured,
+		Timeouts:                prior.Timeouts,
 	}, diags
 }
 

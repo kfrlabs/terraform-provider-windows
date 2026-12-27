@@ -56,6 +56,7 @@ var (
 	_ resource.Resource                     = (*windowsFirewallProfileResource)(nil)
 	_ resource.ResourceWithConfigure        = (*windowsFirewallProfileResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsFirewallProfileResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsFirewallProfileResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsFirewallProfileResource)(nil)
 )
 
@@ -105,6 +106,7 @@ type windowsFirewallProfileModel struct {
 	LogIgnored                      types.Bool     `tfsdk:"log_ignored"`
 	DisabledInterfaceAliases        types.Set      `tfsdk:"disabled_interface_aliases"`
 	RestoreOnDestroy                types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured         types.Bool     `tfsdk:"restore_snapshot_captured"`
 	UnsafeSkipManagementCheck       types.Bool     `tfsdk:"unsafe_skip_management_check"`
 	Timeouts                        timeouts.Value `tfsdk:"timeouts"`
 }
@@ -322,11 +324,16 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Interfaces excluded from this profile (e.g. a VPN adapter). Null means unmanaged; an empty set clears the exclusion list.",
 			},
 
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:    true,
+				Description: "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values. A restore that would lock out the SSH session is refused fail-closed unless `unsafe_skip_management_check` is set.",
+				Description: "When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values. A restore that would lock out the SSH session is refused fail-closed unless `unsafe_skip_management_check` is set. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 
 			"unsafe_skip_management_check": schema.BoolAttribute{
@@ -446,6 +453,26 @@ func (v firewallProfileLogPathValidator) ValidateString(_ context.Context, req v
 	)
 }
 
+// ModifyPlan (#658) plans restore_snapshot_captured deterministically: a known
+// true flag with a usable private snapshot plans true, a true flag without one
+// warns and plans unknown (forcing the one-time re-baselining Update), and a
+// false flag plans false. Null plan/state (create/destroy) is a no-op.
+func (r *windowsFirewallProfileResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if !decided {
+		return
+	}
+	usable := false
+	if req.Private != nil {
+		snap, ok := getFirewallProfileSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	applyRestoreSnapshotPlanValue(ctx, resp, flag, usable)
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -484,6 +511,7 @@ func (r *windowsFirewallProfileResource) Create(ctx context.Context, req resourc
 
 	name := plan.Name.ValueString()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.fp.Read(ctx, name)
 		if err != nil {
@@ -501,6 +529,11 @@ func (r *windowsFirewallProfileResource) Create(ctx context.Context, req resourc
 			addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	settings, diags := modelToFirewallProfileSettings(ctx, plan)
@@ -529,6 +562,7 @@ func (r *windowsFirewallProfileResource) Create(ctx context.Context, req resourc
 	// fields, and Set overwrites the full state.
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	m.Name = plan.Name
 	m.ID = types.StringValue(name)
@@ -583,6 +617,15 @@ func (r *windowsFirewallProfileResource) Read(ctx context.Context, req resource.
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getFirewallProfileSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
+	}
 	m.Timeouts = state.Timeouts
 	m.RestoreOnDestroy = state.RestoreOnDestroy
 	m.UnsafeSkipManagementCheck = state.UnsafeSkipManagementCheck
@@ -632,15 +675,22 @@ func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resourc
 	// happens before Apply so the snapshot is the pre-existing state;
 	// a capture failure aborts before any host change. With the flag
 	// false the snapshot is not carried forward (dropped).
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		snap, ok := getFirewallProfileSnapshot(ctx, req.Private.GetKey)
-		if ok && snap != nil {
+		usableBefore := ok && snap != nil
+		if usableBefore {
 			// Carry the existing snapshot forward verbatim; never
 			// replace it with the pre-update state.
 			if err := setFirewallProfileSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 				addFirewallProfileDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows Firewall profile", err)
 				return
 			}
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addFirewallProfileDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows Firewall profile", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.fp.Read(ctx, name)
 			if err != nil {
@@ -658,6 +708,15 @@ func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resourc
 				addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	}
 
@@ -684,6 +743,7 @@ func (r *windowsFirewallProfileResource) Update(ctx context.Context, req resourc
 	}
 	m.Timeouts = plan.Timeouts
 	m.RestoreOnDestroy = plan.RestoreOnDestroy
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	m.UnsafeSkipManagementCheck = plan.UnsafeSkipManagementCheck
 	m.Name = plan.Name
 	m.ID = prior.ID
@@ -743,6 +803,10 @@ func (r *windowsFirewallProfileResource) Delete(ctx context.Context, req resourc
 		return
 	}
 
+	if req.Private != nil {
+		addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
+	}
+
 	if _, err := r.fp.Restore(ctx, *snap, state.UnsafeSkipManagementCheck.ValueBool()); err != nil {
 		addFirewallProfileDiag(&resp.Diagnostics, "Error restoring Windows Firewall profile", err)
 	}
@@ -792,6 +856,10 @@ func (r *windowsFirewallProfileResource) ImportState(ctx context.Context, req re
 		addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addFirewallProfileDiag(&resp.Diagnostics, "Error capturing pre-existing Windows Firewall profile", err)
+		return
+	}
 
 	m, diags := firewallProfileStateToModel(ctx, types.SetNull(types.StringType), fpState)
 	resp.Diagnostics.Append(diags...)
@@ -804,6 +872,7 @@ func (r *windowsFirewallProfileResource) ImportState(ctx context.Context, req re
 	// subsequent Read fills in the configured values).
 	m.Timeouts = fwProfileNullTimeouts()
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	m.UnsafeSkipManagementCheck = types.BoolValue(false)
 	m.Name = types.StringValue(fpState.Name)
 	m.ID = types.StringValue(fpState.Name)
@@ -1049,6 +1118,7 @@ func firewallProfileStateToModel(ctx context.Context, declaredAliases types.Set,
 		LogBlocked:                      triToBool(s.LogBlocked),
 		LogIgnored:                      triToBool(s.LogIgnored),
 		DisabledInterfaceAliases:        aliases,
+		RestoreSnapshotCaptured:         types.BoolValue(false),
 	}, diags
 }
 

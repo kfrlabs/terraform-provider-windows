@@ -97,7 +97,7 @@ output "powershell_enabled" {
 - `enabled` (Boolean) Whether the log is enabled (`IsEnabled`). Classic logs cannot be disabled: setting `false` on one fails with an `unsupported` error. Disabling an Analytic or Debug channel clears it.
 - `log_file_path` (String) Path of the event log file (`LogFilePath`). Absolute or `%SystemRoot%`-based; the directory must exist on the host (validated host-side).
 - `maximum_size_bytes` (Number) Maximum size of the event log file, in bytes. Must be a multiple of 64 KiB and at least 1 MiB. Sizes above 4 GiB warn on classic logs.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing log values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live log values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live log values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.
 - `retention` (String) What happens when the log reaches its maximum size. One of `overwrite` (oldest events are overwritten, `Circular`), `archive` (the full log is archived and a new one started, `AutoBackup`), `retain` (stop logging when full, `Retain`; plan warns on the `Security` log because the host can halt when `CrashOnAuditFail` is set).
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
@@ -109,6 +109,7 @@ output "powershell_enabled" {
 - `log_type` (String) Log type as reported by the host (`Administrative`, `Operational`, `Analytic` or `Debug`).
 - `policy_override` (Boolean) Whether Group Policy carries `MaxSize`, `Retention` or `AutoBackupLogFiles` for this log (`HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\<log>`). When `true`, the GPO value wins at the next policy refresh and Terraform-managed values may diverge.
 - `record_count` (Number) Number of records currently in the log. Informational only: never produces drift.
+- `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`
