@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -528,17 +529,22 @@ func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
 	})
 }
 
-// testAccCheckWindowsCertificatePFXMultiCleanup asserts the #651
-// already_exists outcome on the host: the pre-existing leaf is still
-// stored WITH its private key (the public-key guard must never
-// delete a key backing a stored certificate), and the extra bundle
-// certificate was not stored by the failed create. Extra private-key
-// container absence is deliberately NOT asserted: key container
-// names are opaque and no existing acc helper proves container
-// absence (the Confirm-CertificateKeyAbsent probe is internal to
-// the delete script), so that half of #651 stays unit-pinned (the
-// guarded Remove-CertificatePrivateKey call in the cleanup phase)
-// until a lab-verified probe exists.
+// testAccCheckWindowsCertificatePFXMultiCleanup asserts the #651/#686
+// already_exists outcome observable from Go: the pre-existing leaf is
+// still stored WITH its private key (the cross-store keyed guard must
+// never delete a key backing a stored certificate), and the extra
+// bundle certificate was not stored by the failed create. The failed
+// create's cleanup reporting (cleanup_failed_thumbprints /
+// cleanup_unsupported_keys / cleanup_skipped_thumbprints in the error
+// context) is asserted in
+// TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup via a direct
+// winclient Create, whose *CertificateError context resource.Test's
+// ExpectError cannot capture. Direct key-container absence is not
+// claimed by this Go test: no exported Go probe exists (winclient's
+// Confirm-CertificateKeyAbsent is an unexported, RSA-only PowerShell
+// helper inside the delete script, and key container names are
+// opaque), so container absence on the host remains lab-scenario
+// proof (PowerShell probe on LAB 203), not Go acceptance proof.
 func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccCertificateMinted) func(*terraform.State) error {
 	t.Helper()
 	return func(s *terraform.State) error {
@@ -568,15 +574,65 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 	}
 }
 
-// TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup — #651: a
+// TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup — #651/#686: a
 // multi-keyed PFX bundle whose leaf thumbprint already exists in the
 // store fails with already_exists. The failed create must leave the
 // host as found: the persisted keys from the bundle Import are
-// cleaned up under the public-key guard (see the check func for
-// exactly what is asserted host-side).
+// cleaned up under the cross-store keyed guard. Asserted from Go:
+// the Terraform step fails with already_exists; a direct winclient
+// Create of the same bundle reports the cleanup outcome in its error
+// context (any cleanup_* entry must name the extra certificate,
+// never the preserved leaf; no entries means the script reported
+// clean cleanup — the script's own reporting, not independent
+// container-absence proof); and after the failed creates the leaf
+// is still stored with its private key while the extra certificate
+// is absent from the store (CheckDestroy func). Direct key-container
+// absence is deliberately left to the lab scenario: no exported Go
+// probe exists, so this test must not be cited as container-absence
+// proof.
 func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 	testAccCertificatePreCheck(t)
 	minted := testAccCertificateMintPFXMulti(t)
+
+	// Reporting assertion (#686 C3, Go-achievable half): drive the
+	// same failed create directly through winclient so the typed
+	// error context is observable in Go.
+	func() {
+		c, certs := accCertificateClient(t)
+		defer func() { _ = c.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		pw := minted.Password
+		_, err := certs.Create(ctx, winclient.CertificateInput{
+			StoreLocation: "LocalMachine",
+			StoreName:     "My",
+			PFXBase64:     minted.Bundle,
+			PFXPassword:   &pw,
+		})
+		if err == nil {
+			t.Fatalf("direct Create of multi-cert PFX with existing leaf: want already_exists error, got nil")
+		}
+		var ce *winclient.CertificateError
+		if !errors.As(err, &ce) {
+			t.Fatalf("direct Create: want *winclient.CertificateError, got %T: %v", err, err)
+		}
+		if ce.Kind != winclient.CertificateErrorAlreadyExists {
+			t.Fatalf("direct Create: kind = %q, want %q (context: %v)", ce.Kind, winclient.CertificateErrorAlreadyExists, ce.Context)
+		}
+		for _, k := range []string{"cleanup_failed_thumbprints", "cleanup_unsupported_keys", "cleanup_skipped_thumbprints"} {
+			v, reported := ce.Context[k]
+			if !reported {
+				continue
+			}
+			t.Logf("direct Create already_exists context %s=%q", k, v)
+			if !strings.Contains(v, minted.ExtraThumbprint) {
+				t.Errorf("cleanup reporting %s=%q must name the extra certificate %s", k, v, minted.ExtraThumbprint)
+			}
+			if strings.Contains(v, minted.Thumbprint) {
+				t.Errorf("cleanup reporting %s=%q must not name the preserved pre-existing leaf %s", k, v, minted.Thumbprint)
+			}
+		}
+	}()
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,

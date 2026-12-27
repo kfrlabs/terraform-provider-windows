@@ -1694,3 +1694,156 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		t.Error("remove script must classify the original key error after a failed proof")
 	}
 }
+
+// #686 (C1, behavioural threading): the structured unsupported outcome
+// must survive the Go plumbing in both directions — a successful PFX
+// create payload's cleanup_failed_thumbprints/cleanup_unsupported_keys
+// land on CertificateInfo, and a failed create's already_exists error
+// keeps cleanup_failed_thumbprints / cleanup_unsupported_keys /
+// cleanup_skipped_thumbprints in the typed error context (the provider
+// renders that context into its diagnostic). A fake runner returns
+// host-shaped envelopes; this proves Go-side threading only, never
+// host key deletion (lab proof, Tier A).
+func TestCertificateCreatePFX_CleanupReportingThreading686(t *testing.T) {
+	impl := certNewClient(t)
+	bundle := base64.StdEncoding.EncodeToString([]byte("fake-pfx"))
+	extra := "111122223333444455556666777788889999AAAA"
+	leaf := "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+	skipped := "22223333444455556666777788889999AAAABBBB"
+
+	// Success path: cleanup failures ride the payload.
+	_, der := certMintSelfSigned(t)
+	j := certTestJSON(der)
+	j["cleanup_failed_thumbprints"] = []string{strings.ToLower(extra)}
+	j["cleanup_unsupported_keys"] = []string{strings.ToLower(extra) + "=DSA"}
+	var calls []certStubCall
+	restore := certStubRun([]frResponse{{stdout: certOK(t, j)}}, &calls)
+	info, err := impl.Create(context.Background(), CertificateInput{
+		StoreLocation: "LocalMachine", StoreName: "My", PFXBase64: bundle,
+	})
+	restore()
+	if err != nil {
+		t.Fatalf("Create success: %v", err)
+	}
+	if len(info.CleanupFailedThumbprints) != 1 || info.CleanupFailedThumbprints[0] != extra {
+		t.Errorf("CleanupFailedThumbprints = %v, want [%s] (normalised)", info.CleanupFailedThumbprints, extra)
+	}
+	if len(info.CleanupUnsupportedKeys) != 1 || info.CleanupUnsupportedKeys[0] != extra+"=DSA" {
+		t.Errorf("CleanupUnsupportedKeys = %v, want [%s=DSA]", info.CleanupUnsupportedKeys, extra)
+	}
+
+	// Failure path: already_exists carries the cleanup reporting in
+	// the typed error context, verbatim.
+	failEnv, _ := json.Marshal(map[string]any{
+		"ok": false, "kind": "already_exists", "message": "present",
+		"context": map[string]string{
+			"store_location":              "LocalMachine",
+			"store_name":                  "My",
+			"thumbprint":                  leaf,
+			"cleanup_failed_thumbprints":  extra,
+			"cleanup_unsupported_keys":    extra + "=DSA",
+			"cleanup_skipped_thumbprints": skipped,
+		},
+	})
+	restore = certStubRun([]frResponse{{stdout: string(failEnv) + "\n"}}, &calls)
+	_, err = impl.Create(context.Background(), CertificateInput{
+		StoreLocation: "LocalMachine", StoreName: "My", PFXBase64: bundle,
+	})
+	restore()
+	if err == nil {
+		t.Fatal("failed create must return the already_exists error")
+	}
+	var ce *CertificateError
+	if !errors.As(err, &ce) {
+		t.Fatalf("want *CertificateError, got %T: %v", err, err)
+	}
+	if ce.Kind != CertificateErrorAlreadyExists {
+		t.Errorf("kind = %q, want %q", ce.Kind, CertificateErrorAlreadyExists)
+	}
+	for k, want := range map[string]string{
+		"cleanup_failed_thumbprints":  extra,
+		"cleanup_unsupported_keys":    extra + "=DSA",
+		"cleanup_skipped_thumbprints": skipped,
+	} {
+		if got := ce.Context[k]; got != want {
+			t.Errorf("error context %s = %q, want %q (all context: %v)", k, got, want, ce.Context)
+		}
+	}
+}
+
+// #686 (C2, script-contract regression guard): a KEYLESS stored
+// certificate must never protect a cleanup candidate — the guard
+// snapshot appends a public key only when HasPrivateKey reads true
+// (fail-closed true on a throwing read), so the already_exists
+// keyless-leaf path removes its just-imported container. Same-key
+// duplicates are deleted once: $deletedPubKeys is recorded only on a
+// 'deleted' outcome, and failed/unsupported/skipped records are
+// de-duplicated. These pins guard the script text only; host
+// behaviour (key actually preserved/deleted) needs lab proof.
+func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
+	s := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+
+	// Guard helper segment: exactly one append site, gated on $hasKey.
+	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedPublicKeys")
+	removeStart := strings.Index(s, "function Remove-CertificatePrivateKey")
+	if helperStart < 0 || removeStart <= helperStart {
+		t.Fatalf("guard helpers out of order: helper=%d remove=%d", helperStart, removeStart)
+	}
+	helper := s[helperStart:removeStart]
+	if n := strings.Count(helper, "$keyed += $pk"); n != 1 {
+		t.Errorf("guard snapshot must have exactly one append site (keyed-gated), got %d", n)
+	}
+	if !strings.Contains(helper, "if ($hasKey) { $keyed += $pk }") {
+		t.Error("guard snapshot must append only keyed certificates' public keys")
+	}
+	if !strings.Contains(helper, "try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }") {
+		t.Error("a throwing HasPrivateKey read must fail closed (counts as keyed)")
+	}
+	pkIdx := strings.Index(helper, "$pk = $c.GetPublicKeyString()")
+	appendIdx := strings.Index(helper, "if ($hasKey) { $keyed += $pk }")
+	if pkIdx < 0 || appendIdx <= pkIdx {
+		t.Error("public key must be read before the keyed-gated append")
+	}
+
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := s[bodyIdx:]
+
+	// Same-key dedupe: recorded only on the 'deleted' outcome, after
+	// the unsupported branch has claimed its candidate as failed.
+	delBranch := "} elseif ($removeOutcome -eq 'deleted') {\n          $deletedPubKeys += $candidatePubKey\n        }"
+	if !strings.Contains(body, delBranch) {
+		t.Error("same-key dedupe must record $deletedPubKeys only on a 'deleted' outcome")
+	}
+	unsupIdx := strings.Index(body, "$cleanupUnsupported +=")
+	delIdx := strings.Index(body, "$deletedPubKeys += $candidatePubKey")
+	if unsupIdx < 0 || delIdx <= unsupIdx {
+		t.Error("unsupported recording must precede the deleted-outcome dedupe record")
+	}
+	if n := strings.Count(body, "$deletedPubKeys +="); n != 1 {
+		t.Errorf("exactly one $deletedPubKeys append site expected, got %d", n)
+	}
+	for _, want := range []string{
+		"$cleanupFailed = @($cleanupFailed | Select-Object -Unique)",
+		"$cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)",
+		"$cleanupSkipped = @($cleanupSkipped | Select-Object -Unique)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("cleanup records must be de-duplicated via %q", want)
+		}
+	}
+
+	// already_exists keyless-leaf path: the leaf stays a failure
+	// candidate (pending branch selects every keyed cert), and the
+	// guard snapshot is taken in the cleanup phase after the
+	// already_exists capture, so a keyless stored leaf (absent from
+	// the snapshot) does not protect the just-imported container.
+	alreadyIdx := strings.Index(body, "$pendingKind = 'already_exists'")
+	snapIdx := strings.Index(body, "Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName")
+	candIdx := strings.Index(body, "$candidates = @($keyed)")
+	if alreadyIdx < 0 || snapIdx <= alreadyIdx || candIdx <= alreadyIdx {
+		t.Errorf("already_exists capture must precede guard snapshot and candidate selection: already=%d snap=%d cand=%d", alreadyIdx, snapIdx, candIdx)
+	}
+}

@@ -1308,6 +1308,42 @@ func TestWindowsCertificateResource_Create_AlreadyExists(t *testing.T) {
 	}
 }
 
+// #686 (C1, failure path): on a FAILED create there is no success
+// payload to warn from, so the unsupported-key reporting rides the
+// already_exists error context (cleanup_failed_thumbprints /
+// cleanup_unsupported_keys) and must surface verbatim in the error
+// diagnostic detail — naming thumbprint and key type — instead of
+// being dropped. (The success path warns in
+// TestWindowsCertificateResource_Create_PFXCleanupFailedWarns.)
+func TestWindowsCertificateResource_Create_AlreadyExistsReportsCleanup686(t *testing.T) {
+	const extra = "111122223333444455556666777788889999AAAA"
+	const skipped = "22223333444455556666777788889999AAAABBBB"
+	fc := &fakeCertificateClient{createErr: winclient.NewCertificateError(
+		winclient.CertificateErrorAlreadyExists, "present; terraform import", nil,
+		map[string]string{
+			"cleanup_failed_thumbprints":  extra,
+			"cleanup_unsupported_keys":    extra + "=DSA",
+			"cleanup_skipped_thumbprints": skipped,
+		})}
+	r := &windowsCertificateResource{certs: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: certPlan(t, nil), Config: certConfig(t, nil)}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an already_exists diagnostic")
+	}
+	joined := strings.Join(certDiagSummaries(resp.Diagnostics), "\n")
+	for _, want := range []string{
+		"already_exists",
+		"cleanup_failed_thumbprints=" + extra,
+		"cleanup_unsupported_keys=" + extra + "=DSA",
+		"cleanup_skipped_thumbprints=" + skipped,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, joined)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
