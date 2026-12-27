@@ -770,6 +770,10 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 		"$sshClientPort $sshAlias $sshdPath $false",
 		"$sshClientPort $sshAlias $sshdPath $true",
 		"Test-FirewallRemotePortAdmits",
+		// A Block counts when it overlaps the future ephemeral window,
+		// not only when it contains the current source port (#649 review).
+		"$lo -le 65535 -and $hi -ge 1024",
+		"MapToIPv4()",
 		"Test-FirewallAddressExcludes",
 		"Get-SSHServerPath",
 		"Get-FirewallPrefixLength",

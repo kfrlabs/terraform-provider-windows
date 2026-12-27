@@ -202,6 +202,7 @@ const fpGuardFragment = `
     if ([string]::IsNullOrWhiteSpace($WantIP)) { return $false }
     $want = $null
     try { $want = [System.Net.IPAddress]::Parse($WantIP) } catch { return $false }
+    if ($want.IsIPv4MappedToIPv6) { $want = $want.MapToIPv4() }
     foreach ($raw in @($Tokens)) {
       foreach ($token in @(([string]$raw) -split '[,\s]+' | Where-Object { $_ -ne '' })) {
         if ($token -eq 'Any' -or $token -eq '*') { return $true }
@@ -212,6 +213,10 @@ const fpGuardFragment = `
             $prefix = Get-FirewallPrefixLength $cidrParts[1].Trim()
             try {
               $net = [System.Net.IPAddress]::Parse($cidrParts[0].Trim())
+              if ($net.IsIPv4MappedToIPv6) {
+                $net = $net.MapToIPv4()
+                if ($prefix -ge 96) { $prefix = $prefix - 96 } else { $prefix = 0 }
+              }
               if ($net.AddressFamily -eq $want.AddressFamily) {
                 $netBytes = $net.GetAddressBytes()
                 $wantBytes = $want.GetAddressBytes()
@@ -237,6 +242,8 @@ const fpGuardFragment = `
           try {
             $rangeLo = [System.Net.IPAddress]::Parse($Matches[1].Trim())
             $rangeHi = [System.Net.IPAddress]::Parse($Matches[2].Trim())
+            if ($rangeLo.IsIPv4MappedToIPv6) { $rangeLo = $rangeLo.MapToIPv4() }
+            if ($rangeHi.IsIPv4MappedToIPv6) { $rangeHi = $rangeHi.MapToIPv4() }
             if ($rangeLo.AddressFamily -eq $want.AddressFamily -and $rangeHi.AddressFamily -eq $want.AddressFamily) {
               $wantBytes = $want.GetAddressBytes()
               $loBytes = $rangeLo.GetAddressBytes()
@@ -248,6 +255,7 @@ const fpGuardFragment = `
         }
         try {
           $literal = [System.Net.IPAddress]::Parse($token)
+          if ($literal.IsIPv4MappedToIPv6) { $literal = $literal.MapToIPv4() }
           if ($literal.Equals($want)) { return $true }
         } catch { }
       }
@@ -277,8 +285,10 @@ const fpGuardFragment = `
 
   # Remote port scoping against the session's ephemeral source port. For an
   # Allow only Any or a range covering 1024-65535 is coverage (the next
-  # connection uses another source port); a Block competes unless every token is
-  # numeric and none contains it.
+  # connection uses another source port). A Block competes under the same
+  # future-port reasoning: it counts whenever a numeric token overlaps the
+  # ephemeral window [1024,65535] (or contains the current port), and is
+  # excluded only when every numeric token lies outside that window.
   function Test-FirewallRemotePortAdmits([object]$Tokens, [int]$ClientPort, [bool]$ForBlock) {
     $all = @(@($Tokens) | ForEach-Object { ([string]$_) -split '[,\s]+' } | Where-Object { $_ -ne '' })
     if ($all.Count -eq 0) { return $true }
@@ -287,10 +297,12 @@ const fpGuardFragment = `
       if ($token -match '^(\d+)-(\d+)$') {
         $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
         if ($ForBlock) {
-          if ($ClientPort -ge $lo -and $ClientPort -le $hi) { return $true }
+          if (($lo -le 65535 -and $hi -ge 1024) -or ($ClientPort -ge $lo -and $ClientPort -le $hi)) { return $true }
         } elseif ($lo -le 1024 -and $hi -ge 65535) { return $true }
-      } elseif ($ForBlock -and ($token -notmatch '^\d+$' -or [int]$token -eq $ClientPort)) {
-        return $true
+      } elseif ($ForBlock) {
+        if ($token -notmatch '^\d+$') { return $true }
+        $single = [int]$token
+        if ($single -ge 1024 -or $single -eq $ClientPort) { return $true }
       }
     }
     return $false
