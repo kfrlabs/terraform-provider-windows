@@ -55,13 +55,20 @@ import (
 var _ winclient.WindowsDSCResourceClient = (*fakeDSCResourceClient)(nil)
 
 type fakeDSCResourceClient struct {
-	readIn  winclient.DSCEnsureInput
-	readOut *winclient.DSCEnsureResult
-	readErr error
-	calls   int
+	readIn    winclient.DSCEnsureInput
+	readOut   *winclient.DSCEnsureResult
+	readErr   error
+	ensureIn  winclient.DSCEnsureInput
+	ensureOut *winclient.DSCEnsureResult
+	deleteErr error
+	calls     int
 }
 
-func (f *fakeDSCResourceClient) Ensure(_ context.Context, _ winclient.DSCEnsureInput) (*winclient.DSCEnsureResult, error) {
+func (f *fakeDSCResourceClient) Ensure(_ context.Context, in winclient.DSCEnsureInput) (*winclient.DSCEnsureResult, error) {
+	f.ensureIn = in
+	if f.ensureOut != nil {
+		return f.ensureOut, nil
+	}
 	return nil, nil // never used by the data source tests
 }
 
@@ -72,7 +79,7 @@ func (f *fakeDSCResourceClient) Read(_ context.Context, in winclient.DSCEnsureIn
 }
 
 func (f *fakeDSCResourceClient) Delete(_ context.Context, _ winclient.DSCDeleteInput) error {
-	return nil // never used by the data source tests
+	return f.deleteErr // never used by the data source tests
 }
 
 // ---------------------------------------------------------------------------

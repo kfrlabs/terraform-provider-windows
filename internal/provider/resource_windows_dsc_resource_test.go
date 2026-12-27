@@ -58,7 +58,7 @@ func TestDSCSchema_HasRequiredAttributes(t *testing.T) {
 		"id", "module_name", "module_version", "resolved_module_version",
 		"resource_name", "properties",
 		"credential_properties_wo", "credential_properties_wo_version",
-		"properties_wo", "properties_wo_version",
+		"properties_wo", "properties_wo_list", "properties_wo_version",
 		"destroy_properties",
 		"in_desired_state", "current_state_json", "reboot_required",
 		"timeouts",
@@ -110,6 +110,28 @@ func TestDSCSchema_HasRequiredAttributes(t *testing.T) {
 	}
 	if !found {
 		t.Error("properties_wo must AlsoRequires properties_wo_version (credential_properties_wo precedent)")
+	}
+	// properties_wo_list must be an Optional WriteOnly+Sensitive map of
+	// string lists sharing the properties_wo_version guard (issue #660).
+	woListAttr, ok := s.Attributes["properties_wo_list"].(schema.MapAttribute)
+	if !ok {
+		t.Fatalf("properties_wo_list is %T, want schema.MapAttribute", s.Attributes["properties_wo_list"])
+	}
+	if !woListAttr.Optional || !woListAttr.WriteOnly || !woListAttr.Sensitive {
+		t.Errorf("properties_wo_list Optional=%v WriteOnly=%v Sensitive=%v, want true/true/true",
+			woListAttr.Optional, woListAttr.WriteOnly, woListAttr.Sensitive)
+	}
+	if !woListAttr.ElementType.Equal(types.ListType{ElemType: types.StringType}) {
+		t.Errorf("properties_wo_list ElementType = %v, want list of string", woListAttr.ElementType)
+	}
+	foundList := false
+	for _, v := range woListAttr.Validators {
+		if strings.Contains(v.Description(context.Background()), "properties_wo_version") {
+			foundList = true
+		}
+	}
+	if !foundList {
+		t.Error("properties_wo_list must AlsoRequires properties_wo_version (shared version, issue #660)")
 	}
 	woVerAttr, ok := s.Attributes["properties_wo_version"].(interface{ IsOptional() bool })
 	if !ok || !woVerAttr.IsOptional() {
@@ -290,10 +312,12 @@ func dscTestPlan(configCreds map[string]dscCredentialModel, versionSet bool) (wi
 		ResourceName:        types.StringValue("R"),
 		Properties:          props,
 		PropertiesWO:        types.MapNull(types.StringType),
+		PropertiesWOList:    types.MapNull(types.ListType{ElemType: types.StringType}),
 		PropertiesWOVersion: types.Int64Null(),
 	}
 	config := windowsDSCResourceModel{
-		PropertiesWO: types.MapNull(types.StringType),
+		PropertiesWO:     types.MapNull(types.StringType),
+		PropertiesWOList: types.MapNull(types.ListType{ElemType: types.StringType}),
 	}
 	if configCreds != nil {
 		vals := make(map[string]attr.Value, len(configCreds))
@@ -418,6 +442,96 @@ func TestDSCPropertiesWOVersionGuards(t *testing.T) {
 	}
 }
 
+// TestDSCPropertiesWOListVersionGuards covers the shared
+// properties_wo_version guard across both write-only channels (issue
+// #660): either map requires the version, and the version requires at
+// least one entry in properties_wo or properties_wo_list.
+func TestDSCPropertiesWOListVersionGuards(t *testing.T) {
+	ctx := context.Background()
+	woListType := types.ListType{ElemType: types.StringType}
+	setWOList := func(config *windowsDSCResourceModel, m map[string][]string) {
+		vals := make(map[string]attr.Value, len(m))
+		for k, elems := range m {
+			strs := make([]attr.Value, len(elems))
+			for i, e := range elems {
+				strs[i] = types.StringValue(e)
+			}
+			lv, d := types.ListValue(types.StringType, strs)
+			if d.HasError() {
+				panic(d)
+			}
+			vals[k] = lv
+		}
+		mv, d := types.MapValue(woListType, vals)
+		if d.HasError() {
+			panic(d)
+		}
+		config.PropertiesWOList = mv
+	}
+
+	// List values with a version pass and forward the secrets from config.
+	plan, config := dscTestPlan(nil, false)
+	setWOList(&config, map[string][]string{"Secrets": {"s3cret-one", "s3cret-two"}})
+	plan.PropertiesWOVersion = types.Int64Value(1)
+	input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+	if diags.HasError() {
+		t.Fatalf("wo_list+version: %v", diags)
+	}
+	got := input.PropertiesWOList["Secrets"]
+	if len(got) != 2 || got[0] != "s3cret-one" || got[1] != "s3cret-two" {
+		t.Errorf("write-only list not forwarded from config: %v", input.PropertiesWOList)
+	}
+
+	// List values without a version fail closed.
+	plan, config = dscTestPlan(nil, false)
+	setWOList(&config, map[string][]string{"Secrets": {"s3cret-one"}})
+	if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+		t.Error("wo_list without version must fail")
+	}
+
+	// A version with only a scalar entry passes (shared guard, list side).
+	plan, config = dscTestPlan(nil, false)
+	sv, d := types.MapValue(types.StringType, map[string]attr.Value{"ApiKey": types.StringValue("v")})
+	if d.HasError() {
+		panic(d)
+	}
+	config.PropertiesWO = sv
+	plan.PropertiesWOVersion = types.Int64Value(1)
+	if _, diags := dscEnsureInputFromPlan(ctx, plan, config); diags.HasError() {
+		t.Errorf("version with scalar-only entry must pass: %v", diags)
+	}
+
+	// Scalar and list entries together with a version pass.
+	plan, config = dscTestPlan(nil, false)
+	config.PropertiesWO = sv
+	setWOList(&config, map[string][]string{"Secrets": {"s3cret-one"}})
+	plan.PropertiesWOVersion = types.Int64Value(1)
+	if _, diags := dscEnsureInputFromPlan(ctx, plan, config); diags.HasError() {
+		t.Errorf("version with scalar+list entries must pass: %v", diags)
+	}
+
+	// Unknown per-property lists are excluded: without a version that is
+	// the plain no-secret path, and with a version it fails closed (the
+	// version guards zero configured entries).
+	plan, config = dscTestPlan(nil, false)
+	mv, d := types.MapValue(woListType, map[string]attr.Value{"Secrets": types.ListUnknown(types.StringType)})
+	if d.HasError() {
+		panic(d)
+	}
+	config.PropertiesWOList = mv
+	input, diags = dscEnsureInputFromPlan(ctx, plan, config)
+	if diags.HasError() {
+		t.Fatalf("unknown wo_list without version must be excluded, got: %v", diags)
+	}
+	if len(input.PropertiesWOList) != 0 {
+		t.Errorf("unknown wo_list must be excluded, got: %v", input.PropertiesWOList)
+	}
+	plan.PropertiesWOVersion = types.Int64Value(1)
+	if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+		t.Error("version with only unknown wo_list entries must fail (no configured entry)")
+	}
+}
+
 // -----------------------------------------------------------------------------
 // dscModelFromResult
 // -----------------------------------------------------------------------------
@@ -458,6 +572,9 @@ func TestDSCModelFromResult(t *testing.T) {
 	}
 	if !final.PropertiesWO.IsNull() {
 		t.Error("properties_wo map must stay null in state (issue #567)")
+	}
+	if !final.PropertiesWOList.IsNull() {
+		t.Error("properties_wo_list map must stay null in state (issue #660)")
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal([]byte(final.CurrentStateJSON.ValueString()), &decoded); err != nil {
@@ -613,6 +730,7 @@ func dscBaseModels(t *testing.T) (windowsDSCResourceModel, windowsDSCResourceMod
 		DestroyProperties:         types.DynamicNull(),
 		CredentialPropertiesWOVer: types.Int64Null(),
 		PropertiesWO:              types.MapNull(types.StringType),
+		PropertiesWOList:          types.MapNull(types.ListType{ElemType: types.StringType}),
 		PropertiesWOVersion:       types.Int64Null(),
 		InDesiredState:            types.BoolValue(true),
 		CurrentStateJSON:          types.StringValue(`{"Name":"X"}`),
@@ -910,6 +1028,68 @@ func TestDSCSecretNameConfigValidator(t *testing.T) {
 		}
 	})
 
+	t.Run("widened secret names warn case- and underscore-insensitively", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name":             types.StringValue("X"),
+			"PrivateKey":       types.StringValue("v"),
+			"connectionstring": types.StringValue("v"),
+			"PASSPHRASE":       types.StringValue("v"),
+			"Signing_Key":      types.StringValue("v"),
+			"AccessKeyId":      types.StringValue("v"),
+		}, nil)
+		diags := run(t, m)
+		if diags.HasError() {
+			t.Fatalf("must warn, not error: %v", diags)
+		}
+		if len(diags.Warnings()) != 1 {
+			t.Fatalf("widened names must produce one properties warning: %v", diags)
+		}
+		detail := diags.Warnings()[0].Detail()
+		for _, name := range []string{"PrivateKey", "connectionstring", "PASSPHRASE", "Signing_Key", "AccessKeyId"} {
+			if !strings.Contains(detail, name) {
+				t.Errorf("warning detail lacks %q: %q", name, detail)
+			}
+		}
+	})
+
+	t.Run("benign controls do not warn", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name":        types.StringValue("X"),
+			"Hostname":    types.StringValue("host1"),
+			"Description": types.StringValue("text"),
+		}, map[string]attr.Value{
+			"Ensure":      types.StringValue("Absent"),
+			"Description": types.StringValue("text"),
+		})
+		if diags := run(t, m); len(diags.Warnings()) != 0 {
+			t.Errorf("benign controls must not warn: %v", diags)
+		}
+	})
+
+	t.Run("destroy warning spells out the write-only limitation", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
+			"Ensure":     types.StringValue("Absent"),
+			"PrivateKey": types.StringValue("plain-value"),
+		})
+		diags := run(t, m)
+		if len(diags.Warnings()) != 1 {
+			t.Fatalf("destroy secret name must warn once: %v", diags)
+		}
+		detail := diags.Warnings()[0].Detail()
+		for _, want := range []string{
+			"persist in state, plan and history",
+			"no write-only channel at destroy time",
+			"Remove the secret requirement from the destroy configuration",
+			"clean up the instance out-of-band",
+			"terraform state rm",
+			"fails closed",
+		} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("destroy warning lacks %q: %q", want, detail)
+			}
+		}
+	})
+
 	t.Run("unknown dynamic properties skip the check", func(t *testing.T) {
 		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, nil)
 		m.Properties = types.DynamicUnknown()
@@ -971,6 +1151,37 @@ func TestDSCWOPropNamesPrivateRoundtrip(t *testing.T) {
 	}
 }
 
+// TestDSCAllWOPropNamesUnionRoundtrip pins the private-state name union
+// (issue #660): scalar properties_wo names and properties_wo_list names
+// are recorded together so refresh redaction covers both channels.
+func TestDSCAllWOPropNamesUnionRoundtrip(t *testing.T) {
+	ctx := context.Background()
+	input := winclient.DSCEnsureInput{
+		PropertiesWO:     map[string]string{"ApiKey": "v"},
+		PropertiesWOList: map[string][]string{"Secrets": {"a", "b"}},
+	}
+	names := dscAllWOPropNames(input)
+	if len(names) != 2 {
+		t.Fatalf("dscAllWOPropNames = %v, want scalar+list union", names)
+	}
+
+	resp := &resource.ReadResponse{}
+	allocEventLogPrivate(t, resp)
+	if diags := dscStoreWOPropNames(ctx, resp.Private.SetKey, names); diags.HasError() {
+		t.Fatalf("store: %v", diags)
+	}
+	got := dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey)
+	if len(got) != 2 || got[0] != "ApiKey" || got[1] != "Secrets" {
+		t.Errorf("roundtrip = %v, want [ApiKey Secrets]", got)
+	}
+	// Serialised private state carries names only, never values: exactly
+	// the JSON array of the two names, no secret material.
+	raw, _ := resp.Private.GetKey(ctx, dscWOPrivateKey)
+	if string(raw) != `["ApiKey","Secrets"]` {
+		t.Errorf("private names payload = %s, want exactly the names array", raw)
+	}
+}
+
 func TestDSCResourceRead_PassesRecordedWONames(t *testing.T) {
 	ctx := context.Background()
 	fake := &fakeDSCResourceClient{readOut: &winclient.DSCEnsureResult{
@@ -1006,4 +1217,377 @@ func TestDSCResourceRead_PassesRecordedWONames(t *testing.T) {
 	if len(fake.readIn.PropertiesWO) != 0 {
 		t.Errorf("Read must not carry write-only values: %v", fake.readIn.PropertiesWO)
 	}
+	if len(fake.readIn.PropertiesWOList) != 0 {
+		t.Errorf("Read must not carry write-only list values: %v", fake.readIn.PropertiesWOList)
+	}
+}
+
+// TestDSCResourceCreate_ForwardsWOListsFromConfig covers the Create path
+// for the typed list channel (issue #660): the write-only list (and the
+// scalar map) are read from config, forwarded to the client, their NAMES
+// are recorded in private state before the host call, and the resulting
+// state model keeps both write-only maps null.
+func TestDSCResourceCreate_ForwardsWOListsFromConfig(t *testing.T) {
+	ctx := context.Background()
+	fake := &fakeDSCResourceClient{ensureOut: &winclient.DSCEnsureResult{
+		ID:                    "M|R|abc",
+		InDesiredState:        true,
+		CurrentState:          map[string]any{"Name": "X"},
+		ResolvedModuleVersion: "1.1",
+	}}
+	r := &windowsDSCResourceResource{dsc: fake}
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	_, planModel := dscBaseModels(t)
+	planModel.PropertiesWOVersion = types.Int64Value(1)
+
+	configModel := planModel
+	listVal, d := types.ListValue(types.StringType, []attr.Value{
+		types.StringValue("s3cret-one"), types.StringValue("s3cret-two"),
+	})
+	if d.HasError() {
+		t.Fatalf("ListValue: %v", d)
+	}
+	woListMap, d := types.MapValue(types.ListType{ElemType: types.StringType},
+		map[string]attr.Value{"Secrets": listVal})
+	if d.HasError() {
+		t.Fatalf("MapValue(wo_list): %v", d)
+	}
+	configModel.PropertiesWOList = woListMap
+	woMap, d := types.MapValue(types.StringType, map[string]attr.Value{"ApiKey": types.StringValue("scalar-secret")})
+	if d.HasError() {
+		t.Fatalf("MapValue(wo): %v", d)
+	}
+	configModel.PropertiesWO = woMap
+
+	req := resource.CreateRequest{
+		Plan:   tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, planModel, true)},
+		Config: dscTestConfig(t, configModel),
+	}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: sch}}
+	allocEventLogPrivate(t, resp)
+	r.Create(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create: %v", resp.Diagnostics)
+	}
+
+	got := fake.ensureIn.PropertiesWOList["Secrets"]
+	if len(got) != 2 || got[0] != "s3cret-one" || got[1] != "s3cret-two" {
+		t.Errorf("Create did not forward properties_wo_list from config: %v", fake.ensureIn.PropertiesWOList)
+	}
+	if fake.ensureIn.PropertiesWO["ApiKey"] != "scalar-secret" {
+		t.Errorf("Create did not forward properties_wo from config: %v", fake.ensureIn.PropertiesWO)
+	}
+
+	// Private state records the union of scalar+list NAMES before the
+	// host call (values never persisted).
+	recorded := dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey)
+	if len(recorded) != 2 || recorded[0] != "ApiKey" || recorded[1] != "Secrets" {
+		t.Errorf("recorded private names = %v, want [ApiKey Secrets]", recorded)
+	}
+
+	// State keeps both write-only maps null.
+	var final windowsDSCResourceModel
+	if d := resp.State.Get(ctx, &final); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !final.PropertiesWOList.IsNull() {
+		t.Error("properties_wo_list must stay null in state (issue #660)")
+	}
+	if !final.PropertiesWO.IsNull() {
+		t.Error("properties_wo must stay null in state (issue #567)")
+	}
+}
+
+// TestDSCListsFromConfigUnknownElements pins the fail-loud element
+// semantics of dscListsFromConfig (issue #660 review): a known list
+// containing an unknown or null element is a diagnostic error on
+// properties_wo_list (aligned with the scalar reader), never a silent
+// skip — the entry forwards nothing and elements are never echoed.
+// Whole-list unknown/null stays silently skipped (covered by
+// TestDSCPropertiesWOListVersionGuards).
+func TestDSCListsFromConfigUnknownElements(t *testing.T) {
+	ctx := context.Background()
+	// Known list with one unknown element: types.ListValue accepts
+	// unknown elements (it only rejects element type mismatches).
+	lv, d := types.ListValue(types.StringType, []attr.Value{
+		types.StringValue("known"),
+		types.StringUnknown(),
+	})
+	if d.HasError() {
+		t.Fatalf("ListValue with unknown element: %v", d)
+	}
+	mv, d := types.MapValue(types.ListType{ElemType: types.StringType},
+		map[string]attr.Value{"Secrets": lv})
+	if d.HasError() {
+		t.Fatalf("MapValue with partially-unknown list: %v", d)
+	}
+
+	assertFailsLoud := func(t *testing.T, diags diag.Diagnostics) {
+		t.Helper()
+		if !diags.HasError() {
+			t.Fatalf("unknown-element list must fail loud, got no error: %v", diags)
+		}
+		found := false
+		for _, e := range diags.Errors() {
+			if ap, ok := e.(interface{ Path() path.Path }); ok && ap.Path().Equal(path.Root("properties_wo_list")) {
+				found = true
+			}
+			if strings.Contains(e.Detail(), `"known"`) {
+				t.Errorf("diagnostic echoes a list element value: %q", e.Detail())
+			}
+		}
+		if !found {
+			t.Errorf("error diagnostic must be anchored at properties_wo_list: %v", diags.Errors())
+		}
+	}
+
+	// (a) Without a version: decode error (fail-loud), nothing forwarded.
+	plan, config := dscTestPlan(nil, false)
+	config.PropertiesWOList = mv
+	input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+	assertFailsLoud(t, diags)
+	if len(input.PropertiesWOList) != 0 {
+		t.Errorf("error path must forward nothing, got: %v", input.PropertiesWOList)
+	}
+
+	// (b) With a version: still the decode error (guard semantics moot).
+	plan, config = dscTestPlan(nil, false)
+	config.PropertiesWOList = mv
+	plan.PropertiesWOVersion = types.Int64Value(1)
+	_, diags = dscEnsureInputFromPlan(ctx, plan, config)
+	assertFailsLoud(t, diags)
+
+	// (c) A null element fails loud the same way.
+	lvNull, d := types.ListValue(types.StringType, []attr.Value{
+		types.StringValue("known"),
+		types.StringNull(),
+	})
+	if d.HasError() {
+		t.Fatalf("ListValue with null element: %v", d)
+	}
+	mvNull, d := types.MapValue(types.ListType{ElemType: types.StringType},
+		map[string]attr.Value{"Secrets": lvNull})
+	if d.HasError() {
+		t.Fatalf("MapValue with null-element list: %v", d)
+	}
+	plan, config = dscTestPlan(nil, false)
+	config.PropertiesWOList = mvNull
+	_, diags = dscListsFromConfig(ctx, config)
+	assertFailsLoud(t, diags)
+}
+
+// TestDSCWOPropNamesUnion pins the production merge used by Update
+// (issue #660 review): previously recorded names survive removal of the
+// write-only property from config, de-duplicated case-insensitively.
+func TestDSCWOPropNamesUnion(t *testing.T) {
+	got := dscWOPropNamesUnion([]string{"OldSecret"}, nil)
+	if len(got) != 1 || got[0] != "OldSecret" {
+		t.Errorf("prior-only union = %v, want [OldSecret]", got)
+	}
+	got = dscWOPropNamesUnion([]string{"OldSecret"}, []string{"Secrets"})
+	if len(got) != 2 {
+		t.Fatalf("prior+current union = %v, want both names", got)
+	}
+	got = dscWOPropNamesUnion([]string{"ApiKey"}, []string{"apikey", "Secrets"})
+	if len(got) != 2 {
+		t.Errorf("case-insensitive dedupe union = %v, want 2 names", got)
+	}
+}
+
+// TestDSCResourceUpdate_RetainsPriorWOPropNames exercises the production
+// Update path: names recorded in private state at the previous apply are
+// unioned with the current apply's write-only names before storing, so a
+// removed write-only property stays exact-name-redacted on refresh.
+func TestDSCResourceUpdate_RetainsPriorWOPropNames(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	run := func(t *testing.T, withList bool) ([]string, []string) {
+		t.Helper()
+		fake := &fakeDSCResourceClient{ensureOut: &winclient.DSCEnsureResult{
+			ID:                    "M|R|abc",
+			InDesiredState:        true,
+			CurrentState:          map[string]any{"Name": "X"},
+			ResolvedModuleVersion: "1.1",
+		}}
+		r := &windowsDSCResourceResource{dsc: fake}
+
+		stateModel, planModel := dscBaseModels(t)
+		configModel := planModel
+		if withList {
+			listVal, d := types.ListValue(types.StringType, []attr.Value{types.StringValue("s3cret-one")})
+			if d.HasError() {
+				t.Fatalf("ListValue: %v", d)
+			}
+			woListMap, d := types.MapValue(types.ListType{ElemType: types.StringType},
+				map[string]attr.Value{"Secrets": listVal})
+			if d.HasError() {
+				t.Fatalf("MapValue(wo_list): %v", d)
+			}
+			configModel.PropertiesWOList = woListMap
+			planModel.PropertiesWOVersion = types.Int64Value(1)
+			configModel.PropertiesWOVersion = types.Int64Value(1)
+		}
+
+		req := resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, planModel, true)},
+			State:  tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, stateModel, false)},
+			Config: dscTestConfig(t, configModel),
+		}
+		allocEventLogPrivate(t, &req)
+		if diags := dscStoreWOPropNames(ctx, req.Private.SetKey, []string{"OldSecret"}); diags.HasError() {
+			t.Fatalf("store prior names: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: sch}}
+		allocEventLogPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update: %v", resp.Diagnostics)
+		}
+		return dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey), fake.ensureIn.SecretPropertyNames
+	}
+
+	t.Run("removed write-only property name retained", func(t *testing.T) {
+		got, secretNames := run(t, false)
+		found := false
+		for _, n := range got {
+			if n == "OldSecret" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("stored names = %v, want OldSecret retained after removal", got)
+		}
+		// The removal apply itself must forward the prior names so the
+		// echoed current_state_json is exact-name-redacted (issue #660
+		// review, MEDIUM).
+		found = false
+		for _, n := range secretNames {
+			if n == "OldSecret" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("Ensure input SecretPropertyNames = %v, want OldSecret forwarded on removal apply", secretNames)
+		}
+	})
+
+	t.Run("prior and current list names both retained", func(t *testing.T) {
+		got, secretNames := run(t, true)
+		seen := map[string]bool{}
+		for _, n := range got {
+			seen[n] = true
+		}
+		if !seen["OldSecret"] || !seen["Secrets"] {
+			t.Errorf("stored names = %v, want union of OldSecret and Secrets", got)
+		}
+		found := false
+		for _, n := range secretNames {
+			if n == "OldSecret" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("Ensure input SecretPropertyNames = %v, want prior OldSecret forwarded", secretNames)
+		}
+	})
+}
+
+// TestDSCDeleteMissingPropertyIsCredential pins the Delete branching
+// helper (issue #660 review): the winclient property_type context key
+// decides, with the credential guidance phrase as fallback for errors
+// without context.
+func TestDSCDeleteMissingPropertyIsCredential(t *testing.T) {
+	credCtx := winclient.NewDSCResourceError(
+		winclient.DSCResourceErrorMissingProperty,
+		`DSC property "Credential" is mandatory: pass it through credential_properties_wo["Credential"].`,
+		nil, map[string]string{"property": "Credential", "property_type": "pscredential"})
+	plainCtx := winclient.NewDSCResourceError(
+		winclient.DSCResourceErrorMissingProperty,
+		`DSC property "ValueData" is mandatory: set properties["ValueData"].`,
+		nil, map[string]string{"property": "ValueData", "property_type": "string[]"})
+	noCtxCredMsg := winclient.NewDSCResourceError(
+		winclient.DSCResourceErrorMissingProperty,
+		`DSC property "Credential" is mandatory: pass it through credential_properties_wo["Credential"].`,
+		nil, nil)
+	noCtxPlain := winclient.NewDSCResourceError(
+		winclient.DSCResourceErrorMissingProperty,
+		`DSC property "Name" is mandatory: set properties["Name"].`,
+		nil, nil)
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"pscredential context", credCtx, true},
+		{"string[] context", plainCtx, false},
+		{"no context, credential message fallback", noCtxCredMsg, true},
+		{"no context, plain message", noCtxPlain, false},
+		{"non-DSC error", errors.New("boom"), false},
+		{"nil error", nil, false},
+	}
+	for _, tc := range cases {
+		if got := dscMissingPropertyIsCredential(tc.err); got != tc.want {
+			t.Errorf("%s: dscMissingPropertyIsCredential = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestDSCResourceDelete_MissingPropertyBranching exercises the Delete
+// handler intercept (issue #660 review): a credential-typed mandatory
+// property keeps the credential guidance, while any other mandatory
+// property surfaces a generic diagnostic naming the missing property
+// from the winclient error (never credential guidance).
+func TestDSCResourceDelete_MissingPropertyBranching(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	run := func(t *testing.T, deleteErr error) (string, string) {
+		t.Helper()
+		fake := &fakeDSCResourceClient{deleteErr: deleteErr}
+		r := &windowsDSCResourceResource{dsc: fake}
+		model, _ := dscBaseModels(t)
+		model.DestroyProperties = dscTestObjectForPlan(map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+		})
+		state := tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, model, false)}
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, resource.DeleteRequest{State: state}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatalf("Delete with missing_property must error, got: %v", resp.Diagnostics)
+		}
+		e := resp.Diagnostics.Errors()[0]
+		return e.Summary(), e.Detail()
+	}
+
+	t.Run("credential property keeps credential guidance", func(t *testing.T) {
+		summary, detail := run(t, winclient.NewDSCResourceError(
+			winclient.DSCResourceErrorMissingProperty,
+			`DSC property "Credential" is mandatory: pass it through credential_properties_wo["Credential"].`,
+			nil, map[string]string{"property": "Credential", "property_type": "pscredential"}))
+		if !strings.Contains(summary, "destroy needs a credential") {
+			t.Errorf("summary = %q, want credential guidance", summary)
+		}
+		if !strings.Contains(detail, "unavailable at destroy time") {
+			t.Errorf("detail = %q, want unavailable-at-destroy guidance", detail)
+		}
+	})
+
+	t.Run("non-credential property gets generic diagnostic", func(t *testing.T) {
+		summary, detail := run(t, winclient.NewDSCResourceError(
+			winclient.DSCResourceErrorMissingProperty,
+			`DSC property "ValueData" is mandatory: set properties["ValueData"], or properties_wo_list["ValueData"] with properties_wo_version for secret values.`,
+			nil, map[string]string{"property": "ValueData", "property_type": "string[]"}))
+		if strings.Contains(summary, "needs a credential") {
+			t.Errorf("summary = %q, must not use credential guidance for non-credential property", summary)
+		}
+		if !strings.Contains(detail, "ValueData") {
+			t.Errorf("detail = %q, want the missing property named from the winclient error", detail)
+		}
+		if strings.Contains(detail, "credential_properties_wo is WriteOnly") {
+			t.Errorf("detail = %q, must not carry credential guidance", detail)
+		}
+	})
 }

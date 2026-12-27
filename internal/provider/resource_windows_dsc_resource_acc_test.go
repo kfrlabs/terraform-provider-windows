@@ -18,11 +18,14 @@
 package provider
 
 import (
+	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 )
 
 func testAccDSCResourcePreCheck(t *testing.T) {
@@ -119,6 +122,34 @@ resource "windows_dsc_resource" "reg" {
   }
 }
 `
+	// Write-only list variant (issue #660): ValueData is a string[]
+	// property, so its secret values travel through properties_wo_list
+	// (sharing properties_wo_version) and must not appear in
+	// current_state_json even though the host echoes them in Get output.
+	cfgWO := `
+resource "windows_dsc_resource" "reg" {
+  module_name   = "PSDesiredStateConfiguration"
+  resource_name = "Registry"
+
+  properties = {
+    Ensure    = "Present"
+    Key       = "HKEY_LOCAL_MACHINE\\SOFTWARE\\TF-Acc-DSC"
+    ValueName = "AccTest"
+    ValueType = "String"
+  }
+
+  properties_wo_list = {
+    ValueData = ["wo-secret-1"]
+  }
+  properties_wo_version = 1
+
+  destroy_properties = {
+    Ensure    = "Absent"
+    Key       = "HKEY_LOCAL_MACHINE\\SOFTWARE\\TF-Acc-DSC"
+    ValueName = "AccTest"
+  }
+}
+`
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		Steps: []resource.TestStep{
@@ -130,11 +161,34 @@ resource "windows_dsc_resource" "reg" {
 				),
 			},
 			{
-				Config:   cfg,
+				Config: cfgWO,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_dsc_resource.reg", "in_desired_state", "true"),
+					testAccCheckAttrsNotContains("windows_dsc_resource.reg", "current_state_json", `"ValueData"`),
+					testAccCheckAttrsNotContains("windows_dsc_resource.reg", "current_state_json", "wo-secret-1"),
+				),
+			},
+			{
+				Config:   cfgWO,
 				PlanOnly: true,
 			},
 		},
 	})
+}
+
+// testAccCheckAttrsNotContains fails when the named attribute of the
+// named resource contains substr (redaction proofs for write-only values).
+func testAccCheckAttrsNotContains(name, attr, substr string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[name]
+		if !ok {
+			return fmt.Errorf("resource %q not found in state", name)
+		}
+		if strings.Contains(rs.Primary.Attributes[attr], substr) {
+			return fmt.Errorf("%s.%s contains %q (write-only value must be redacted): %s", name, attr, substr, rs.Primary.Attributes[attr])
+		}
+		return nil
+	}
 }
 
 // TestAccWindowsDSCResource_FileConverge — converge of a file through the
