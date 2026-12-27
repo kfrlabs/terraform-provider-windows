@@ -32,7 +32,7 @@
 //	Delete (permission)    — permission_denied
 //	Delete (transport)     — transport error
 //	Delete (invalid scope) — unknown scope
-//	Script content         — psQuote embedding of name/value/scope
+//	Script content         — psQuote embedding of name/scope; value on stdin (#664)
 package winclient
 
 import (
@@ -67,7 +67,7 @@ func newEVTestClient(t *testing.T) *EnvVarClientImpl {
 
 // stubEVRun replaces runEnvVarPowerShell for the duration of a test.
 // Returns a restore closure that must be deferred.
-func stubEVRun(fn func(ctx context.Context, c *Client, script string) (string, string, error)) func() {
+func stubEVRun(fn func(ctx context.Context, c *Client, script, stdin string) (string, string, error)) func() {
 	prev := runEnvVarPowerShell
 	runEnvVarPowerShell = fn
 	return func() { runEnvVarPowerShell = prev }
@@ -306,7 +306,7 @@ func TestEnvVarError_NilContext(t *testing.T) {
 
 func TestEnvVarSet_HappyPath_Machine_REG_SZ(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, setOKData("C:\\java", false, "")), "", nil
 	})()
@@ -348,7 +348,7 @@ func TestEnvVarSet_HappyPath_Machine_REG_SZ(t *testing.T) {
 }
 
 func TestEnvVarSet_HappyPath_User_REG_EXPAND_SZ(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		if !strings.Contains(script, "CurrentUser") {
 			t.Errorf("user scope should contain 'CurrentUser' in script")
 		}
@@ -376,7 +376,7 @@ func TestEnvVarSet_HappyPath_User_REG_EXPAND_SZ(t *testing.T) {
 }
 
 func TestEnvVarSet_HappyPath_WithBroadcastWarning(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, setOKData("val", false, "SendMessageTimeout returned 0")), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -392,9 +392,13 @@ func TestEnvVarSet_HappyPath_WithBroadcastWarning(t *testing.T) {
 }
 
 func TestEnvVarSet_HappyPath_EmptyValue(t *testing.T) {
-	// EC-12: empty value is valid
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	// EC-12: empty value is valid. #664: it must still travel on stdin as
+	// {"value":""} (no omitempty) so the stdin path is selected and the
+	// remote side stores "" instead of failing to decode an empty payload.
+	var capturedStdin string
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, stdin string) (string, string, error) {
 		_ = script
+		capturedStdin = stdin
 		return evOKEnvelope(t, setOKData("", false, "")), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -407,12 +411,22 @@ func TestEnvVarSet_HappyPath_EmptyValue(t *testing.T) {
 	if state.Value != "" {
 		t.Errorf("Value = %q, want empty", state.Value)
 	}
+	var payload evSetStdin
+	if jerr := json.Unmarshal([]byte(capturedStdin), &payload); jerr != nil {
+		t.Fatalf("stdin payload %q is not JSON: %v", capturedStdin, jerr)
+	}
+	if payload.Value != "" {
+		t.Errorf("stdin payload value = %q, want empty (preserved, not dropped)", payload.Value)
+	}
+	if capturedStdin != `{"value":""}` {
+		t.Errorf("stdin payload = %q, want exactly %q", capturedStdin, `{"value":""}`)
+	}
 }
 
 func TestEnvVarSet_HappyPath_NameWithSingleQuote(t *testing.T) {
 	// Single quote in name should be escaped via psQuote (doubled)
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, setOKData("x", false, "")), "", nil
 	})()
@@ -431,21 +445,122 @@ func TestEnvVarSet_HappyPath_NameWithSingleQuote(t *testing.T) {
 }
 
 func TestEnvVarSet_HappyPath_ValueWithSingleQuote(t *testing.T) {
-	// Single quote in value should be escaped via psQuote
-	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	// #664: a single quote in the value is no longer psQuote-escaped into
+	// the script at all — the value travels on stdin as JSON, so the
+	// script must contain neither the raw value nor its psQuote spelling,
+	// and the stdin payload must decode back to the exact value.
+	const canary = "it's fine"
+	var capturedScript, capturedStdin string
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, stdin string) (string, string, error) {
 		capturedScript = script
-		return evOKEnvelope(t, setOKData("it's fine", false, "")), "", nil
+		capturedStdin = stdin
+		return evOKEnvelope(t, setOKData(canary, false, "")), "", nil
 	})()
 	ev := newEVTestClient(t)
 	_, err := ev.Set(context.Background(), EnvVarInput{
-		Scope: EnvVarScopeUser, Name: "VAR", Value: "it's fine", Expand: false,
+		Scope: EnvVarScopeUser, Name: "VAR", Value: canary, Expand: false,
 	})
 	if err != nil {
 		t.Fatalf("Set value with quote: %v", err)
 	}
-	if !strings.Contains(capturedScript, "it''s fine") {
-		t.Errorf("single quote in value should be doubled in script")
+	if strings.Contains(capturedScript, canary) {
+		t.Errorf("value canary must not appear in the script body")
+	}
+	if strings.Contains(capturedScript, psQuote(canary)) {
+		t.Errorf("psQuote(canary) must not appear in the script body")
+	}
+	var payload evSetStdin
+	if jerr := json.Unmarshal([]byte(capturedStdin), &payload); jerr != nil {
+		t.Fatalf("stdin payload %q is not JSON: %v", capturedStdin, jerr)
+	}
+	if payload.Value != canary {
+		t.Errorf("stdin payload value = %q, want exact %q", payload.Value, canary)
+	}
+}
+
+// #664: the secret value must travel on stdin, never in the script body.
+// The canary packs every injection-relevant character class (ASCII and
+// smart single quotes, $, backtick, subexpression) into one value.
+func TestEnvVarSet_ValueTravelsOnStdin_Canary(t *testing.T) {
+	const canary = "canary' $HOME `INJECTED_BTICK` $(INJECTED_SUBEXPR) ’smart‘ it’s fin"
+	var capturedScript, capturedStdin string
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, stdin string) (string, string, error) {
+		capturedScript = script
+		capturedStdin = stdin
+		return evOKEnvelope(t, setOKData(canary, false, "")), "", nil
+	})()
+	ev := newEVTestClient(t)
+	_, err := ev.Set(context.Background(), EnvVarInput{
+		Scope: EnvVarScopeMachine, Name: "CANARY_VAR", Value: canary, Expand: false,
+	})
+	if err != nil {
+		t.Fatalf("Set canary value: %v", err)
+	}
+	if strings.Contains(capturedScript, canary) {
+		t.Errorf("canary must not appear in the script body")
+	}
+	if strings.Contains(capturedScript, psQuote(canary)) {
+		t.Errorf("psQuote(canary) must not appear in the script body")
+	}
+	for _, want := range []string{"[Console]::In.ReadToEnd()", "ConvertFrom-Json", "$evValue"} {
+		if !strings.Contains(capturedScript, want) {
+			t.Errorf("Set script missing %q (stdin decode path)", want)
+		}
+	}
+	var payload evSetStdin
+	if jerr := json.Unmarshal([]byte(capturedStdin), &payload); jerr != nil {
+		t.Fatalf("stdin payload %q is not JSON: %v", capturedStdin, jerr)
+	}
+	if payload.Value != canary {
+		t.Errorf("stdin payload value = %q, want exact canary %q", payload.Value, canary)
+	}
+}
+
+// #664: the stdin encoding must round-trip exactly for every value shape a
+// user can configure, including the empty string (where a dropped field
+// would both corrupt the value and deselect the stdin transport).
+func TestEnvVarBuildSetStdin_RoundTripExact(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{name: "empty", value: ""},
+		{name: "trailing_newline", value: "value\n"},
+		{name: "crlf", value: "line1\r\nline2\r\n"},
+		{name: "unicode", value: "café ☃ 中文 🎉"},
+		{name: "leading_bom", value: "\ufeffvalue"},
+		{name: "quotes_dollar_backtick", value: "it's $x `y` ’z‘ \"q\""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payloadJSON, err := buildEVSetStdin(tc.value)
+			if err != nil {
+				t.Fatalf("buildEVSetStdin(%q): %v", tc.value, err)
+			}
+			if payloadJSON == "" {
+				t.Fatal("stdin payload must never be empty (empty would select the plain RunPowerShell path)")
+			}
+			var decoded evSetStdin
+			if jerr := json.Unmarshal([]byte(payloadJSON), &decoded); jerr != nil {
+				t.Fatalf("payload %q is not JSON: %v", payloadJSON, jerr)
+			}
+			if decoded.Value != tc.value {
+				t.Errorf("round-trip value = %q, want exact %q", decoded.Value, tc.value)
+			}
+			// The "value" key must be present (and non-null) even for "",
+			// otherwise the remote null check would reject it as invalid.
+			var probe map[string]*string
+			if jerr := json.Unmarshal([]byte(payloadJSON), &probe); jerr != nil {
+				t.Fatalf("payload %q is not a JSON object: %v", payloadJSON, jerr)
+			}
+			got, ok := probe["value"]
+			if !ok || got == nil {
+				t.Fatalf("payload must carry a non-null \"value\" key, got %q", payloadJSON)
+			}
+			if *got != tc.value {
+				t.Errorf("probe value = %q, want exact %q", *got, tc.value)
+			}
+		})
 	}
 }
 
@@ -454,7 +569,7 @@ func TestEnvVarSet_HappyPath_ValueWithSingleQuote(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnvVarSet_EC2_InvalidInput(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "invalid_input",
 			"Environment registry key not found for scope machine", nil), "", nil
 	})()
@@ -471,7 +586,7 @@ func TestEnvVarSet_EC2_InvalidInput(t *testing.T) {
 }
 
 func TestEnvVarSet_PermissionDenied(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "permission_denied", "access denied", nil), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -487,7 +602,7 @@ func TestEnvVarSet_PermissionDenied(t *testing.T) {
 }
 
 func TestEnvVarSet_TransportError(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "connection refused", fmt.Errorf("transport error")
 	})()
 	ev := newEVTestClient(t)
@@ -506,7 +621,7 @@ func TestEnvVarSet_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "", fmt.Errorf("cancelled")
 	})()
 	ev := newEVTestClient(t)
@@ -526,7 +641,7 @@ func TestEnvVarSet_ContextCancelled(t *testing.T) {
 }
 
 func TestEnvVarSet_MissingEnvelope(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "Warning: PS warning output\nno json here\n", "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -542,7 +657,7 @@ func TestEnvVarSet_MissingEnvelope(t *testing.T) {
 }
 
 func TestEnvVarSet_MalformedJSON(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "{malformed json}\n", "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -556,7 +671,7 @@ func TestEnvVarSet_MalformedJSON(t *testing.T) {
 
 func TestEnvVarSet_UnparsableDataField(t *testing.T) {
 	// ok=true but data field is a string instead of an object -> unmarshal into evSetData will fail
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		b, _ := json.Marshal(map[string]any{"ok": true, "data": "not-an-object"})
 		return string(b) + "\n", "", nil
 	})()
@@ -584,7 +699,7 @@ func TestEnvVarSet_InvalidScope(t *testing.T) {
 }
 
 func TestEnvVarSet_UnknownPSError(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "unknown", "something failed", nil), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -604,7 +719,7 @@ func TestEnvVarSet_UnknownPSError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnvVarRead_HappyPath_REG_SZ(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, readOKData("hello", false)), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -630,7 +745,7 @@ func TestEnvVarRead_HappyPath_REG_SZ(t *testing.T) {
 }
 
 func TestEnvVarRead_HappyPath_REG_EXPAND_SZ(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, readOKData("%SystemRoot%\\bin", true)), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -649,7 +764,7 @@ func TestEnvVarRead_HappyPath_REG_EXPAND_SZ(t *testing.T) {
 
 // EC-4: Read returns (nil, nil) when found=false
 func TestEnvVarRead_EC4_NotFound_FoundFalse(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, readNotFoundData()), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -665,7 +780,7 @@ func TestEnvVarRead_EC4_NotFound_FoundFalse(t *testing.T) {
 // Verify the script contains expected PS literals for Read
 func TestEnvVarRead_ScriptContainsExpectedLiterals(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, readOKData("v", false)), "", nil
 	})()
@@ -684,7 +799,7 @@ func TestEnvVarRead_ScriptContainsExpectedLiterals(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnvVarRead_PermissionDenied(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "permission_denied", "access denied", nil), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -698,7 +813,7 @@ func TestEnvVarRead_PermissionDenied(t *testing.T) {
 }
 
 func TestEnvVarRead_TransportError(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "", fmt.Errorf("connection refused")
 	})()
 	ev := newEVTestClient(t)
@@ -712,7 +827,7 @@ func TestEnvVarRead_TransportError(t *testing.T) {
 }
 
 func TestEnvVarRead_MissingEnvelope(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "no json here\n", "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -723,7 +838,7 @@ func TestEnvVarRead_MissingEnvelope(t *testing.T) {
 }
 
 func TestEnvVarRead_UnparsableDataField(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		b, _ := json.Marshal(map[string]any{"ok": true, "data": "not-an-object"})
 		return string(b) + "\n", "", nil
 	})()
@@ -746,7 +861,7 @@ func TestEnvVarRead_InvalidScope(t *testing.T) {
 }
 
 func TestEnvVarRead_UnknownPS(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "unknown", "Unexpected registry value kind: DWORD", map[string]string{
 			"actual_kind": "DWord",
 		}), "", nil
@@ -765,7 +880,7 @@ func TestEnvVarRead_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "", fmt.Errorf("cancelled")
 	})()
 	ev := newEVTestClient(t)
@@ -785,7 +900,7 @@ func TestEnvVarRead_ContextCancelled(t *testing.T) {
 
 func TestEnvVarDelete_HappyPath(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, deleteOKData(true)), "", nil
 	})()
@@ -804,7 +919,7 @@ func TestEnvVarDelete_HappyPath(t *testing.T) {
 
 // EC-8: Delete is idempotent — ok=true but deleted=false (variable was absent)
 func TestEnvVarDelete_EC8_Idempotent_VariableMissing(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, deleteOKData(false)), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -816,7 +931,7 @@ func TestEnvVarDelete_EC8_Idempotent_VariableMissing(t *testing.T) {
 
 // EC-8: Delete is idempotent — key_not_found case (ok=true)
 func TestEnvVarDelete_EC8_KeyNotFound(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evOKEnvelope(t, deleteKeyNotFoundData()), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -828,7 +943,7 @@ func TestEnvVarDelete_EC8_KeyNotFound(t *testing.T) {
 
 func TestEnvVarDelete_UserScope(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, deleteOKData(true)), "", nil
 	})()
@@ -847,7 +962,7 @@ func TestEnvVarDelete_UserScope(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEnvVarDelete_PermissionDenied(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "permission_denied", "access denied", nil), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -861,7 +976,7 @@ func TestEnvVarDelete_PermissionDenied(t *testing.T) {
 }
 
 func TestEnvVarDelete_TransportError(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "", fmt.Errorf("connection refused")
 	})()
 	ev := newEVTestClient(t)
@@ -886,7 +1001,7 @@ func TestEnvVarDelete_InvalidScope(t *testing.T) {
 }
 
 func TestEnvVarDelete_MissingEnvelope(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "no json here\n", "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -897,7 +1012,7 @@ func TestEnvVarDelete_MissingEnvelope(t *testing.T) {
 }
 
 func TestEnvVarDelete_UnknownPS(t *testing.T) {
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return evErrEnvelope(t, "unknown", "something went wrong", nil), "", nil
 	})()
 	ev := newEVTestClient(t)
@@ -914,7 +1029,7 @@ func TestEnvVarDelete_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	defer stubEVRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, _ string, _ string) (string, string, error) {
 		return "", "", fmt.Errorf("cancelled")
 	})()
 	ev := newEVTestClient(t)
@@ -934,7 +1049,7 @@ func TestEnvVarDelete_ContextCancelled(t *testing.T) {
 
 func TestEnvVarSet_ScriptContainsScope_Machine(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, setOKData("v", false, "")), "", nil
 	})()
@@ -952,7 +1067,7 @@ func TestEnvVarSet_ScriptContainsScope_Machine(t *testing.T) {
 
 func TestEnvVarSet_ScriptContainsScope_User(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, setOKData("v", false, "")), "", nil
 	})()
@@ -967,7 +1082,7 @@ func TestEnvVarSet_ScriptContainsScope_User(t *testing.T) {
 
 func TestEnvVarRead_ScriptContainsScope_Machine(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, readOKData("v", false)), "", nil
 	})()
@@ -980,7 +1095,7 @@ func TestEnvVarRead_ScriptContainsScope_Machine(t *testing.T) {
 
 func TestEnvVarDelete_ScriptContainsValueLiterals(t *testing.T) {
 	var capturedScript string
-	defer stubEVRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+	defer stubEVRun(func(_ context.Context, _ *Client, script string, _ string) (string, string, error) {
 		capturedScript = script
 		return evOKEnvelope(t, deleteOKData(true)), "", nil
 	})()
