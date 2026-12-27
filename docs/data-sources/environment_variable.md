@@ -50,7 +50,7 @@ output "tools_dir_is_expandable" {
 
 - `expand` (Boolean) `true` when the registry value kind is `REG_EXPAND_SZ`; `false` when `REG_SZ`.
 - `id` (String) Composite ID `"<scope>:<name>"`. Populated by the provider.
-- `value` (String) Verbatim value as stored in the registry (unexpanded `%VAR%` tokens).
+- `value` (String, Sensitive) Verbatim value as stored in the registry (unexpanded `%VAR%` tokens). Sensitive: redacted in plan/apply output.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`

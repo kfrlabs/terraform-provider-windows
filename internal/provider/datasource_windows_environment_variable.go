@@ -83,7 +83,8 @@ func (d *windowsEnvVarDataSource) Schema(ctx context.Context, _ datasource.Schem
 			},
 			"value": schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Verbatim value as stored in the registry (unexpanded `%VAR%` tokens).",
+				Sensitive:           true,
+				MarkdownDescription: "Verbatim value as stored in the registry (unexpanded `%VAR%` tokens). Sensitive: redacted in plan/apply output.",
 			},
 			"scope": schema.StringAttribute{
 				Required: true,

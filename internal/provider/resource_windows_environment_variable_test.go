@@ -40,6 +40,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -91,11 +92,13 @@ func (f *fakeEnvVarClient) Delete(_ context.Context, scope winclient.EnvVarScope
 
 func envVarObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":     tftypes.String,
-		"name":   tftypes.String,
-		"value":  tftypes.String,
-		"scope":  tftypes.String,
-		"expand": tftypes.Bool,
+		"id":               tftypes.String,
+		"name":             tftypes.String,
+		"value":            tftypes.String,
+		"value_wo":         tftypes.String,
+		"value_wo_version": tftypes.Number,
+		"scope":            tftypes.String,
+		"expand":           tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -136,12 +139,14 @@ func evTimeoutsValue(op, d string) tftypes.Value {
 // evObjBase returns a base tftypes.Value map for the envVar schema.
 func evObjBase() map[string]tftypes.Value {
 	return map[string]tftypes.Value{
-		"id":       tftypes.NewValue(tftypes.String, nil),
-		"name":     tftypes.NewValue(tftypes.String, "JAVA_HOME"),
-		"value":    tftypes.NewValue(tftypes.String, "/usr/lib/jvm"),
-		"scope":    tftypes.NewValue(tftypes.String, "machine"),
-		"expand":   tftypes.NewValue(tftypes.Bool, false),
-		"timeouts": evNullTimeoutsValue(),
+		"id":               tftypes.NewValue(tftypes.String, nil),
+		"name":             tftypes.NewValue(tftypes.String, "JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, "/usr/lib/jvm"),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+		"scope":            tftypes.NewValue(tftypes.String, "machine"),
+		"expand":           tftypes.NewValue(tftypes.Bool, false),
+		"timeouts":         evNullTimeoutsValue(),
 	}
 }
 
@@ -366,13 +371,40 @@ func TestEnvVarMetadata(t *testing.T) {
 
 func TestEnvVarSchema_HasRequiredAttributes(t *testing.T) {
 	s := windowsEnvVarSchemaDefinition(context.Background())
-	for _, k := range []string{"id", "name", "value", "scope", "expand", "timeouts"} {
+	for _, k := range []string{"id", "name", "value", "value_wo", "value_wo_version", "scope", "expand", "timeouts"} {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
 		}
 	}
-	if len(s.Attributes) != 6 {
-		t.Errorf("schema has %d attributes, want 6", len(s.Attributes))
+	if len(s.Attributes) != 8 {
+		t.Errorf("schema has %d attributes, want 8", len(s.Attributes))
+	}
+}
+
+// #574: value is Sensitive (and Optional — value_wo is the alternative),
+// value_wo is Sensitive + WriteOnly.
+func TestEnvVarSchema_ValueSensitivityAndWriteOnly(t *testing.T) {
+	s := windowsEnvVarSchemaDefinition(context.Background())
+	valAttr, ok := s.Attributes["value"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("value is %T, want StringAttribute", s.Attributes["value"])
+	}
+	if !valAttr.Sensitive {
+		t.Error("value must be Sensitive (#574)")
+	}
+	if valAttr.Required || !valAttr.Optional {
+		t.Error("value must be Optional (value_wo is the alternative source)")
+	}
+	woAttr, ok := s.Attributes["value_wo"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("value_wo is %T, want StringAttribute", s.Attributes["value_wo"])
+	}
+	if !woAttr.Sensitive || !woAttr.WriteOnly || !woAttr.Optional {
+		t.Errorf("value_wo must be Sensitive+WriteOnly+Optional, got sensitive=%v writeOnly=%v optional=%v",
+			woAttr.Sensitive, woAttr.WriteOnly, woAttr.Optional)
+	}
+	if _, ok := s.Attributes["value_wo_version"]; !ok {
+		t.Error("schema missing value_wo_version")
 	}
 }
 
@@ -388,9 +420,9 @@ func TestEnvVarSchema_ResourceLevelCall(t *testing.T) {
 func TestEnvVarConfigValidators_ReturnsSlice(t *testing.T) {
 	r := &windowsEnvVarResource{}
 	vs := r.ConfigValidators(context.Background())
-	// The resource declares no cross-attribute validators in v1.
-	if vs == nil {
-		t.Error("ConfigValidators should return non-nil slice")
+	// ExactlyOneOf(value, value_wo) (#574) is the sole cross-attribute rule.
+	if len(vs) != 1 {
+		t.Errorf("ConfigValidators len = %d, want 1 (ExactlyOneOf value/value_wo)", len(vs))
 	}
 }
 
@@ -1173,5 +1205,149 @@ func TestEnvVarImportState_SetsTypedNullTimeouts(t *testing.T) {
 	}
 	if !m.Timeouts.IsNull() {
 		t.Errorf("imported timeouts should be null, got %v", m.Timeouts)
+	}
+}
+
+// #574: write-only creation — the secret comes from config's
+// value_wo, reaches the client, and is NOT persisted in state.
+func TestEnvVarCreate_WriteOnlyValue(t *testing.T) {
+	fake := &fakeEnvVarClient{setOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	s := windowsEnvVarSchemaDefinition(context.Background())
+
+	plan := evPlan(t, map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})
+	config := tfsdk.Config{Schema: s, Raw: evObj(map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, "s3cr3t-ref"),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: s}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan, Config: config}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	if fake.lastSetInput.Value != "s3cr3t-ref" {
+		t.Errorf("client input value = %q, want the write-only secret", fake.lastSetInput.Value)
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("write-only mode must keep state value null, got %q", m.Value.ValueString())
+	}
+	if m.ValueWOVersion.IsNull() || m.ValueWOVersion.ValueInt64() != 1 {
+		t.Errorf("state must carry value_wo_version=1, got %v", m.ValueWOVersion)
+	}
+}
+
+// #574: Read in write-only mode (version recorded) must not write the
+// observed secret back into state.
+func TestEnvVarRead_WriteOnlyKeepsValueNull(t *testing.T) {
+	fake := &fakeEnvVarClient{readOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	prior := evState(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: prior.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("write-only Read must keep value null, got %q", m.Value.ValueString())
+	}
+}
+
+// #574: plain-value mode still round-trips the observed value.
+func TestEnvVarRead_PlainValueRefreshes(t *testing.T) {
+	fake := &fakeEnvVarClient{readOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	prior := evState(t, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+	})
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: prior.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.Value.ValueString() != "/usr/lib/jvm" {
+		t.Errorf("plain Read must refresh value, got %q", m.Value.ValueString())
+	}
+}
+
+// #574 review: an expand-only Update in write-only mode must forward
+// the config secret to the client and keep state value null.
+func TestEnvVarUpdate_WriteOnlyKeepsValueNull(t *testing.T) {
+	fake := &fakeEnvVarClient{setOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	s := windowsEnvVarSchemaDefinition(context.Background())
+
+	plan := evPlan(t, map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+		"expand":           tftypes.NewValue(tftypes.Bool, true),
+	})
+	config := tfsdk.Config{Schema: s, Raw: evObj(map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, "s3cr3t-ref"),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+		"expand":           tftypes.NewValue(tftypes.Bool, true),
+	})}
+	req := resource.UpdateRequest{Plan: plan, Config: config, State: evState(t, map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s}}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	if fake.lastSetInput.Value != "s3cr3t-ref" {
+		t.Errorf("Update must forward the write-only secret, got %q", fake.lastSetInput.Value)
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("write-only Update must keep state value null, got %q", m.Value.ValueString())
+	}
+	if m.ValueWOVersion.ValueInt64() != 1 {
+		t.Errorf("state must carry value_wo_version=1, got %v", m.ValueWOVersion)
+	}
+}
+
+// #574 review: neither value source configured fails closed instead
+// of silently writing "".
+func TestEnvVarCreate_MissingValueFailsClosed(t *testing.T) {
+	fake := &fakeEnvVarClient{setOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	plan := evPlan(t, map[string]tftypes.Value{
+		"value":    tftypes.NewValue(tftypes.String, nil),
+		"value_wo": tftypes.NewValue(tftypes.String, nil),
+	})
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsEnvVarSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("Create with neither value nor value_wo must error")
+	}
+	if fake.lastSetInput.Name != "" || fake.lastSetInput.Value != "" {
+		t.Errorf("client must not be called on missing value, got %+v", fake.lastSetInput)
 	}
 }
