@@ -145,11 +145,14 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 			"`NotConfigured` tri-states are observed as unset rather than exposed as values.\n\n" +
 			"Lockout guard: tightening the profile that carries the provider's own SSH session (blocking " +
 			"inbound by default, or disabling inbound rules) without an enabled inbound `Allow` TCP rule for " +
-			"the provider port is refused fail-closed before anything is applied. When you manage that " +
+			"the port the SSH session actually arrived on is refused fail-closed before anything is applied. When you manage that " +
 			"profile, declare the SSH allowance first and add `depends_on = [windows_firewall_rule.ssh]` so " +
 			"the rule exists before the profile tightens. Coverage must truly admit this SSH session: an " +
-			"`Allow` rule scoped away from the provider's source or destination address, program, service " +
-			"or interface type does not count, a covering enabled inbound `Block` defeats coverage, and " +
+			"`Allow` rule counts only when its local and remote ports, addresses, program (`Any` or the " +
+			"binary serving the session), service, interface alias and interface type (`Any`) all admit " +
+			"the session, while a covering enabled inbound `Block` defeats coverage unless its scope " +
+			"provably excludes the session (for `remote_port`: `Any` or `1024-65535` coverage on " +
+			"an `Allow`, and no numeric token overlapping `1024-65535` on a `Block`), and " +
 			"with `allow_local_firewall_rules = false` locally stored rules no longer count (only " +
 			"Group Policy rules do). The same guard runs before a `restore_on_destroy` restore. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply and still " +

@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -147,8 +146,9 @@ $profileName = @@NAME@@
 // unless the caller opted out (unsafe_skip_management_check), so Apply and
 // Restore are guarded in lockstep; with the opt-out the fragment is absent
 // entirely. It expects $profileName and $cur (the live target profile) from
-// the embedding body. Placeholders: @@SSHPORT@@, @@SSHPROFILE@@ (the shared
-// sshProfilePSFragment), @@RESULT_INBOUND@@, @@RESULT_ALLOW_INBOUND@@,
+// the embedding body. Placeholders: @@SSHPROFILE@@ (the shared
+// sshProfilePSFragment, which also probes the session endpoint: coverage is
+// never judged against the configured provider port), @@RESULT_INBOUND@@, @@RESULT_ALLOW_INBOUND@@,
 // @@RESULT_ALLOW_LOCAL@@, @@RESULT_ENABLED@@. The RESULT_* placeholders
 // carry the effective post-apply values: the configured value when set
 // (for Restore, the snapshot value verbatim), otherwise the token CURRENT
@@ -168,8 +168,6 @@ $profileName = @@NAME@@
 // written.
 const fpGuardFragment = `
   # --- SSH lockout guard (shared Apply/Restore) ---
-  $sshPort = @@SSHPORT@@
-
   function Compare-FirewallIPBytes([byte[]]$A, [byte[]]$B) {
     $n = [Math]::Min($A.Count, $B.Count)
     for ($i = 0; $i -lt $n; $i++) {
@@ -179,6 +177,18 @@ const fpGuardFragment = `
     if ($A.Count -lt $B.Count) { return -1 }
     if ($A.Count -gt $B.Count) { return 1 }
     return 0
+  }
+
+  # Prefix length of a CIDR suffix, either a number or a contiguous netmask
+  # (10.0.0.0/255.255.255.0). -1 when unprovable.
+  function Get-FirewallPrefixLength([string]$Suffix) {
+    $prefix = 0
+    if ([int]::TryParse($Suffix, [ref]$prefix)) { return $prefix }
+    $mask = $null
+    if (-not [System.Net.IPAddress]::TryParse($Suffix, [ref]$mask)) { return -1 }
+    $bits = -join @($mask.GetAddressBytes() | ForEach-Object { [Convert]::ToString([int]$_, 2).PadLeft(8, '0') })
+    if ($bits -notmatch '^1*0*$') { return -1 }
+    return $bits.TrimEnd('0').Length
   }
 
   # True when any address token covers $WantIP: Any/*, an exact IP literal,
@@ -192,15 +202,21 @@ const fpGuardFragment = `
     if ([string]::IsNullOrWhiteSpace($WantIP)) { return $false }
     $want = $null
     try { $want = [System.Net.IPAddress]::Parse($WantIP) } catch { return $false }
+    if ($want.IsIPv4MappedToIPv6) { $want = $want.MapToIPv4() }
     foreach ($raw in @($Tokens)) {
       foreach ($token in @(([string]$raw) -split '[,\s]+' | Where-Object { $_ -ne '' })) {
         if ($token -eq 'Any' -or $token -eq '*') { return $true }
         if ($token -match '/') {
           $cidrParts = @($token -split '/')
           $prefix = 0
-          if ($cidrParts.Count -eq 2 -and [int]::TryParse($cidrParts[1].Trim(), [ref]$prefix)) {
+          if ($cidrParts.Count -eq 2) {
+            $prefix = Get-FirewallPrefixLength $cidrParts[1].Trim()
             try {
               $net = [System.Net.IPAddress]::Parse($cidrParts[0].Trim())
+              if ($net.IsIPv4MappedToIPv6) {
+                $net = $net.MapToIPv4()
+                if ($prefix -ge 96) { $prefix = $prefix - 96 } else { $prefix = 0 }
+              }
               if ($net.AddressFamily -eq $want.AddressFamily) {
                 $netBytes = $net.GetAddressBytes()
                 $wantBytes = $want.GetAddressBytes()
@@ -226,6 +242,8 @@ const fpGuardFragment = `
           try {
             $rangeLo = [System.Net.IPAddress]::Parse($Matches[1].Trim())
             $rangeHi = [System.Net.IPAddress]::Parse($Matches[2].Trim())
+            if ($rangeLo.IsIPv4MappedToIPv6) { $rangeLo = $rangeLo.MapToIPv4() }
+            if ($rangeHi.IsIPv4MappedToIPv6) { $rangeHi = $rangeHi.MapToIPv4() }
             if ($rangeLo.AddressFamily -eq $want.AddressFamily -and $rangeHi.AddressFamily -eq $want.AddressFamily) {
               $wantBytes = $want.GetAddressBytes()
               $loBytes = $rangeLo.GetAddressBytes()
@@ -237,6 +255,7 @@ const fpGuardFragment = `
         }
         try {
           $literal = [System.Net.IPAddress]::Parse($token)
+          if ($literal.IsIPv4MappedToIPv6) { $literal = $literal.MapToIPv4() }
           if ($literal.Equals($want)) { return $true }
         } catch { }
       }
@@ -244,22 +263,79 @@ const fpGuardFragment = `
     return $false
   }
 
-  # True when one candidate rule (an Allow providing coverage, or a Block
-  # competing with it) truly admits this SSH session: policy store, profile,
-  # TCP/Any port, remote/local address, application, service and
-  # interface-type scoping must all admit the session. The per-candidate
-  # filter cmdlets run only after the cheap store/profile/port checks pass,
-  # bounding the cost on hosts with many rules.
+  # True when every address token is a literal (IP, CIDR, ip-ip range) and
+  # none covers $WantIP. Keywords and unparseable tokens exclude nothing.
+  function Test-FirewallAddressExcludes([object]$Tokens, [string]$WantIP) {
+    $all = @(@($Tokens) | ForEach-Object { ([string]$_) -split '[,\s]+' } | Where-Object { $_ -ne '' })
+    if ($all.Count -eq 0) { return $false }
+    foreach ($token in $all) {
+      $parts = @($token -split '[/-]')
+      $ip = $null
+      if (-not [System.Net.IPAddress]::TryParse($parts[0], [ref]$ip)) { return $false }
+      if ($parts.Count -gt 2) { return $false }
+      if ($parts.Count -eq 2) {
+        if ($token -match '/') {
+          if ((Get-FirewallPrefixLength $parts[1]) -lt 0) { return $false }
+        } elseif (-not [System.Net.IPAddress]::TryParse($parts[1], [ref]$ip)) { return $false }
+      }
+      if (Test-FirewallAddressCovers $token $WantIP) { return $false }
+    }
+    return $true
+  }
+
+  # Remote port scoping against the session's ephemeral source port. For an
+  # Allow only Any or a range covering 1024-65535 is coverage (the next
+  # connection uses another source port). A Block competes under the same
+  # future-port reasoning: it counts whenever a numeric token overlaps the
+  # ephemeral window [1024,65535] (or contains the current port), and is
+  # excluded only when every numeric token lies outside that window.
+  function Test-FirewallRemotePortAdmits([object]$Tokens, [int]$ClientPort, [bool]$ForBlock) {
+    $all = @(@($Tokens) | ForEach-Object { ([string]$_) -split '[,\s]+' } | Where-Object { $_ -ne '' })
+    if ($all.Count -eq 0) { return $true }
+    foreach ($token in $all) {
+      if ($token -eq 'Any' -or $token -eq '*') { return $true }
+      if ($token -match '^(\d+)-(\d+)$') {
+        $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+        if ($ForBlock) {
+          if (($lo -le 65535 -and $hi -ge 1024) -or ($ClientPort -ge $lo -and $ClientPort -le $hi)) { return $true }
+        } elseif ($lo -le 1024 -and $hi -ge 65535) { return $true }
+      } elseif ($ForBlock) {
+        if ($token -notmatch '^\d+$') { return $true }
+        $single = [int]$token
+        if ($single -ge 1024 -or $single -eq $ClientPort) { return $true }
+      }
+    }
+    return $false
+  }
+
+  # Full path of the binary serving this session: the listener on the probed
+  # port, else the sshd service image. $null when neither can be read.
+  function Get-SSHServerPath([int]$Port) {
+    try {
+      $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop | Select-Object -First 1
+      $path = [string](Get-Process -Id $listener.OwningProcess -ErrorAction Stop).Path
+      if ($path -ne '') { return $path }
+    } catch { }
+    try {
+      $image = [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='sshd'" -ErrorAction Stop).PathName
+      if ($image -match '^\s*"([^"]+)"' -or $image -match '^\s*(.+?\.exe)') { return $Matches[1] }
+    } catch { }
+    return $null
+  }
+
+  # True when one candidate rule admits this SSH session: policy store,
+  # profile, TCP/Any port, local and remote port, addresses, program,
+  # service, interface alias and interface type. The judgement is
+  # directional: an Allow counts only when every dimension provably admits
+  # the session, a competing Block counts unless a dimension provably
+  # excludes it ($ForBlock). The per-candidate filter cmdlets run only after
+  # the cheap store/profile/port checks pass.
   #
   # Policy store: when local firewall rules are not honoured
   # (AllowLocalFirewallRules effectively False), only rules from a non-local
   # store count. 'PersistentStore' is the local store; RSOP/GPO stores
   # count. A missing PolicyStore property fails closed (treated as local).
-  # Interface type: only Any/empty counts. A specific interface type is
-  # treated as not covering because mapping the session interface to a
-  # firewall interface type (Wired/Wireless/RemoteAccess) is unreliable
-  # here; the guard stays conservative on that axis.
-  function Test-FirewallRuleCoversSSH([object]$Rule, [int]$Port, [string]$ClientIP, [string]$ServerIP, [string]$AllowLocal, [string]$SshProfile) {
+  function Test-FirewallRuleCoversSSH([object]$Rule, [int]$Port, [string]$ClientIP, [string]$ServerIP, [string]$AllowLocal, [string]$SshProfile, [int]$ClientPort, [string]$Alias, [string]$SshdPath, [bool]$ForBlock) {
     if ($AllowLocal -eq 'False') {
       $storeProp = $Rule.PSObject.Properties['PolicyStore']
       if ($null -eq $storeProp) { return $false }
@@ -273,23 +349,23 @@ const fpGuardFragment = `
     if (-not $applies) { return $false }
     $portOk = $false
     foreach ($f in @($Rule | Get-NetFirewallPortFilter -ErrorAction Stop)) {
-      if (([string]$f.Protocol -eq 'TCP' -or [string]$f.Protocol -eq 'Any' -or [string]$f.Protocol -eq '6') -and (Test-FirewallPortCovers $f.LocalPort $Port)) {
+      if (([string]$f.Protocol -eq 'TCP' -or [string]$f.Protocol -eq 'Any' -or [string]$f.Protocol -eq '6') -and (Test-FirewallPortCovers $f.LocalPort $Port) -and (Test-FirewallRemotePortAdmits $f.RemotePort $ClientPort $ForBlock)) {
         $portOk = $true
         break
       }
     }
     if (-not $portOk) { return $false }
     $addrFilters = @($Rule | Get-NetFirewallAddressFilter -ErrorAction Stop)
-    $remoteOk = $false
-    foreach ($af in $addrFilters) {
-      if (Test-FirewallAddressCovers $af.RemoteAddress $ClientIP) { $remoteOk = $true; break }
+    foreach ($side in @(@{ Name = 'RemoteAddress'; IP = $ClientIP }, @{ Name = 'LocalAddress'; IP = $ServerIP })) {
+      $sideOk = $false
+      foreach ($af in $addrFilters) {
+        $tokens = $af.($side.Name)
+        if ($ForBlock) {
+          if (-not (Test-FirewallAddressExcludes $tokens $side.IP)) { $sideOk = $true; break }
+        } elseif (Test-FirewallAddressCovers $tokens $side.IP) { $sideOk = $true; break }
+      }
+      if (-not $sideOk) { return $false }
     }
-    if (-not $remoteOk) { return $false }
-    $localOk = $false
-    foreach ($af in $addrFilters) {
-      if (Test-FirewallAddressCovers $af.LocalAddress $ServerIP) { $localOk = $true; break }
-    }
-    if (-not $localOk) { return $false }
     $appOk = $false
     foreach ($apf in @($Rule | Get-NetFirewallApplicationFilter -ErrorAction Stop)) {
       $app = ''
@@ -300,8 +376,9 @@ const fpGuardFragment = `
         if ($null -ne $appProp) { $app = [string]$appProp.Value }
       }
       if ($app -eq '' -or $app -eq 'Any' -or $app -eq '*') { $appOk = $true; break }
-      $appLeaf = ($app -split '[\\/]')[-1]
-      if ($appLeaf -eq 'sshd.exe') { $appOk = $true; break }
+      $app = [Environment]::ExpandEnvironmentVariables($app)
+      if ($SshdPath -ne '' -and $app -eq $SshdPath) { $appOk = $true; break }
+      if ($ForBlock -and ($app -split '[\\/]')[-1] -eq 'sshd.exe') { $appOk = $true; break }
     }
     if (-not $appOk) { return $false }
     $svcOk = $false
@@ -310,16 +387,25 @@ const fpGuardFragment = `
       if ($svc -eq '' -or $svc -eq 'Any' -or $svc -eq '*' -or $svc -eq 'sshd') { $svcOk = $true; break }
     }
     if (-not $svcOk) { return $false }
-    $itOk = $false
+    $aliasOk = $false
+    foreach ($nif in @($Rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop)) {
+      foreach ($a in @($nif.InterfaceAlias)) {
+        $a = [string]$a
+        if ($a -eq '' -or $a -eq 'Any' -or $a -eq $Alias -or ($ForBlock -and $Alias -like $a)) { $aliasOk = $true }
+      }
+    }
+    if (-not $aliasOk) { return $false }
+    # Mapping the session interface to Wired/Wireless/RemoteAccess is
+    # unreliable, so a specific type never counts for an Allow.
+    if ($ForBlock) { return $true }
     foreach ($itf in @($Rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop)) {
       $itStr = [string]$itf.InterfaceType
-      if ($itStr -eq '' -or $itStr -eq 'Any' -or $itStr -eq '*') { $itOk = $true; break }
+      if ($itStr -eq '' -or $itStr -eq 'Any' -or $itStr -eq '*') { return $true }
       $itInt = -1
       try { $itInt = [int]$itf.InterfaceType } catch { $itInt = -1 }
-      if ($itInt -eq 0) { $itOk = $true; break }
+      if ($itInt -eq 0) { return $true }
     }
-    if (-not $itOk) { return $false }
-    return $true
+    return $false
   }
 
   # Effective post-apply values: configured values win, otherwise current.
@@ -356,14 +442,15 @@ const fpGuardFragment = `
 
     if ([string]$profileName -eq [string]$sshProfile) {
       # This profile carries the SSH session: an enabled inbound Allow rule
-      # admitting this session for the provider port must exist, and no
+      # admitting this session on its probed endpoint must exist, and no
       # enabled inbound Block rule may admit it, or this change severs the
       # session wherever the default action would block it.
       $covered = $false
       try {
+        $sshdPath = Get-SSHServerPath $sshServerPort
         $allowRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction Stop)
         foreach ($r in $allowRules) {
-          if (Test-FirewallRuleCoversSSH $r $sshPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile) {
+          if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $false) {
             $covered = $true
             break
           }
@@ -371,7 +458,7 @@ const fpGuardFragment = `
         if ($covered) {
           $blockRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Block -ErrorAction Stop)
           foreach ($r in $blockRules) {
-            if (Test-FirewallRuleCoversSSH $r $sshPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile) {
+            if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $true) {
               $covered = $false
               break
             }
@@ -382,7 +469,7 @@ const fpGuardFragment = `
         return
       }
       if (-not $covered) {
-        Emit-Err 'would_lock_out' ('Refusing to tighten firewall profile ' + $profileName + ': the change would block inbound traffic or disable inbound rules on the profile carrying this SSH session, and no enabled inbound Allow TCP rule for port ' + [string]$sshPort + ' covers that profile without a competing covering Block rule. Add one with windows_firewall_rule first (for example an OpenSSH-Server-In-TCP style rule), then re-apply. Nothing was applied.') @{ profile = $profileName; step = 'guard'; ssh_profile = [string]$sshProfile; ssh_port = [string]$sshPort }
+        Emit-Err 'would_lock_out' ('Refusing to tighten firewall profile ' + $profileName + ': the change would block inbound traffic or disable inbound rules on the profile carrying this SSH session, and no enabled inbound Allow TCP rule for port ' + [string]$sshServerPort + ' covers that profile without a competing covering Block rule. Add one with windows_firewall_rule first (for example an OpenSSH-Server-In-TCP style rule), then re-apply. Nothing was applied.') @{ profile = $profileName; step = 'guard'; ssh_profile = [string]$sshProfile; ssh_port = [string]$sshServerPort }
         return
       }
     }
@@ -710,7 +797,7 @@ func effectiveGuardInputs(s FirewallProfileSettings) (inbound, allowInbound, all
 // post-apply (Apply) or snapshot (Restore) values. A "CURRENT" value is
 // emitted as the quoted token the script resolves from $cur; every other
 // value is a quoted literal via psQuote.
-func buildFirewallProfileGuard(sshPort int, resultInbound, resultAllowInbound, resultAllowLocal, resultEnabled string) string {
+func buildFirewallProfileGuard(resultInbound, resultAllowInbound, resultAllowLocal, resultEnabled string) string {
 	quoted := func(v string) string {
 		if v == "CURRENT" {
 			return "'CURRENT'"
@@ -718,7 +805,6 @@ func buildFirewallProfileGuard(sshPort int, resultInbound, resultAllowInbound, r
 		return psQuote(v)
 	}
 	return strings.NewReplacer(
-		"@@SSHPORT@@", strconv.Itoa(sshPort),
 		"@@SSHPROFILE@@", sshProfilePSFragment,
 		"@@RESULT_INBOUND@@", quoted(resultInbound),
 		"@@RESULT_ALLOW_INBOUND@@", quoted(resultAllowInbound),
@@ -992,7 +1078,7 @@ func (c *FirewallProfileClient) Apply(ctx context.Context, name string, settings
 	guard := ""
 	if !settings.UnsafeSkipManagementCheck {
 		inbound, allowInbound, allowLocal, enabled := effectiveGuardInputs(settings)
-		guard = buildFirewallProfileGuard(sshProviderPort(c.c.cfg.Port), inbound, allowInbound, allowLocal, enabled)
+		guard = buildFirewallProfileGuard(inbound, allowInbound, allowLocal, enabled)
 	}
 	script := strings.NewReplacer(
 		"@@NAME@@", psQuote(canonical),
@@ -1028,8 +1114,7 @@ func (c *FirewallProfileClient) Restore(ctx context.Context, snapshot FirewallPr
 		if snapshot.Enabled {
 			snapEnabled = "True"
 		}
-		guard = buildFirewallProfileGuard(sshProviderPort(c.c.cfg.Port),
-			snapshot.DefaultInboundAction, snapshot.AllowInboundRules, snapshot.AllowLocalFirewallRules,
+		guard = buildFirewallProfileGuard(snapshot.DefaultInboundAction, snapshot.AllowInboundRules, snapshot.AllowLocalFirewallRules,
 			snapEnabled)
 	}
 	script := strings.NewReplacer(

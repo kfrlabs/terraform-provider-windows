@@ -761,33 +761,28 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 			t.Errorf("guard script missing %q", want)
 		}
 	}
-	// The non-22 provider port must be honoured in the coverage check.
-	c2 := NewFirewallProfileClient(mustFPClientWithPort(t, 2222))
-	var gotScript2 string
-	restore2 := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
-		gotScript2 = script
-		raw, _ := json.Marshal(testFirewallProfileState())
-		return fpOK(t, json.RawMessage(raw)), "", nil
-	})
-	defer restore2()
-	if _, err := c2.Apply(context.Background(), "Public", FirewallProfileSettings{
-		DefaultInboundAction: &block, AllowInboundRules: &f,
-	}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// Coverage is judged on the probed endpoint, never the provider port
+	// (#649).
+	for _, want := range []string{
+		"$sshServerPort = 0",
+		"[int]::TryParse($sshTokens[3], [ref]$sshServerPort)",
+		"Test-FirewallRuleCoversSSH $r $sshServerPort",
+		"$sshClientPort $sshAlias $sshdPath $false",
+		"$sshClientPort $sshAlias $sshdPath $true",
+		"Test-FirewallRemotePortAdmits",
+		// A Block counts when it overlaps the future ephemeral window,
+		// not only when it contains the current source port (#649 review).
+		"$lo -le 65535 -and $hi -ge 1024",
+		"MapToIPv4()",
+		"Test-FirewallAddressExcludes",
+		"Get-SSHServerPath",
+		"Get-FirewallPrefixLength",
+		"Get-NetFirewallInterfaceFilter",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("guard script missing %q", want)
+		}
 	}
-	if !strings.Contains(gotScript2, "2222") {
-		t.Errorf("guard must check coverage for the provider port (2222), got:\n%s", gotScript2)
-	}
-}
-
-// mustFPClientWithPort builds a client whose SSH port is port.
-func mustFPClientWithPort(t *testing.T, port int) *Client {
-	t.Helper()
-	c, err := New(Config{Host: "winfp01", Port: port, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return c
 }
 
 func TestFirewallProfileApply_NoOpWithoutSettings(t *testing.T) {

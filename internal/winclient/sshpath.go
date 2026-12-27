@@ -29,6 +29,8 @@ import (
 // Placeholders: none. The fragment defines Get-SSHProfileArtifact-free
 // locals only ($sshConn, $sshTokens, $sshClientIP, $sshServerIP, $sshAlias,
 // $sshProfile, $sshProfileError) so embedding scripts can invoke it inline.
+// $sshClientPort, $sshServerPort (tokens 1 and 3, parse failures set
+// $sshProfileError) and $sshAlias describe the probed endpoint.
 // $sshClientIP (token 0) is extracted additively alongside the server IP:
 // assignments emit nothing to stdout, so existing consumers parsing the
 // fragment's outputs are unaffected, while lockout guards can scope remote
@@ -38,6 +40,9 @@ $sshProfile = $null
 $sshProfileError = $null
 $sshClientIP = $null
 $sshServerIP = $null
+$sshClientPort = 0
+$sshServerPort = 0
+$sshAlias = $null
 $sshConn = [string]$env:SSH_CONNECTION
 if ([string]::IsNullOrWhiteSpace($sshConn)) {
   $sshProfileError = 'SSH_CONNECTION is not set or empty; cannot determine which firewall profile carries this session'
@@ -48,7 +53,9 @@ if ([string]::IsNullOrWhiteSpace($sshConn)) {
   } else {
     $sshClientIP = $sshTokens[0]
     $sshServerIP = $sshTokens[2]
+    $sshPortsOk = [int]::TryParse($sshTokens[1], [ref]$sshClientPort) -and [int]::TryParse($sshTokens[3], [ref]$sshServerPort)
     try {
+      if (-not $sshPortsOk -or $sshClientPort -le 0 -or $sshClientPort -gt 65535 -or $sshServerPort -le 0 -or $sshServerPort -gt 65535) { throw ('invalid ports in SSH_CONNECTION: ' + $sshConn) }
       $sshAddr = Get-NetIPAddress -IPAddress $sshServerIP -ErrorAction Stop | Select-Object -First 1
       $sshAlias = [string]$sshAddr.InterfaceAlias
       if ([string]::IsNullOrWhiteSpace($sshAlias)) {

@@ -57,6 +57,13 @@ All notable changes to this project will be documented in this file.
   covering the SSH session, unless the new value provably still admits
   it. Some updates that applied before are now refused;
   `unsafe_skip_management_check = true` remains the opt-out.
+- `windows_firewall_profile` (#649): the lockout guard now judges
+  coverage on the port the SSH session actually arrived on (not the
+  configured provider port), and an Allow rule only counts when its
+  remote port, interface alias and program path also admit the session.
+  Competing Block rules count unless their scope provably excludes it.
+  Dotted-netmask addresses (`10.0.0.0/255.255.255.0`) are now
+  recognised. Some profile changes that applied before are now refused.
 - `windows_environment_variable` (#574): `value` is now Sensitive on
   the resource and the data source (redacted in plan/apply output)
   and a write-only variant exists: `value_wo` + `value_wo_version`,
