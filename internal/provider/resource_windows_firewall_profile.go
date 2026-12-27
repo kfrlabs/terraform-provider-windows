@@ -151,7 +151,8 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 			"`Allow` rule counts only when its local and remote ports, addresses, program (`Any` or the " +
 			"binary serving the session), service, interface alias and interface type (`Any`) all admit " +
 			"the session, while a covering enabled inbound `Block` defeats coverage unless its scope " +
-			"provably excludes the session, and " +
+			"provably excludes the session (for an `Allow`, `remote_port` must be `Any` or cover " +
+			"`1024-65535`), and " +
 			"with `allow_local_firewall_rules = false` locally stored rules no longer count (only " +
 			"Group Policy rules do). The same guard runs before a `restore_on_destroy` restore. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply and still " +

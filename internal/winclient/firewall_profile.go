@@ -276,8 +276,8 @@ const fpGuardFragment = `
   }
 
   # Remote port scoping against the session's ephemeral source port. For an
-  # Allow only Any or a range containing it is coverage (a single port would
-  # not admit the next connection); a Block competes unless every token is
+  # Allow only Any or a range covering 1024-65535 is coverage (the next
+  # connection uses another source port); a Block competes unless every token is
   # numeric and none contains it.
   function Test-FirewallRemotePortAdmits([object]$Tokens, [int]$ClientPort, [bool]$ForBlock) {
     $all = @(@($Tokens) | ForEach-Object { ([string]$_) -split '[,\s]+' } | Where-Object { $_ -ne '' })
@@ -285,7 +285,10 @@ const fpGuardFragment = `
     foreach ($token in $all) {
       if ($token -eq 'Any' -or $token -eq '*') { return $true }
       if ($token -match '^(\d+)-(\d+)$') {
-        if ($ClientPort -ge [int]$Matches[1] -and $ClientPort -le [int]$Matches[2]) { return $true }
+        $lo = [int]$Matches[1]; $hi = [int]$Matches[2]
+        if ($ForBlock) {
+          if ($ClientPort -ge $lo -and $ClientPort -le $hi) { return $true }
+        } elseif ($lo -le 1024 -and $hi -ge 65535) { return $true }
       } elseif ($ForBlock -and ($token -notmatch '^\d+$' -or [int]$token -eq $ClientPort)) {
         return $true
       }
