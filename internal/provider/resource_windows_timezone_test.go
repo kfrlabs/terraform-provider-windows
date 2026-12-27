@@ -100,6 +100,7 @@ func tzObjType() tftypes.Object {
 		"current_utc_offset":            tftypes.String,
 		"tzautoupdate_enabled":          tftypes.Bool,
 		"restore_on_destroy":            tftypes.Bool,
+		"restore_snapshot_captured":     tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -129,6 +130,7 @@ func tzObjBase() map[string]tftypes.Value {
 		"current_utc_offset":            tftypes.NewValue(tftypes.String, nil),
 		"tzautoupdate_enabled":          tftypes.NewValue(tftypes.Bool, nil),
 		"restore_on_destroy":            tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured":     tftypes.NewValue(tftypes.Bool, false),
 		"timeouts":                      tzNullTimeoutsValue(),
 	}
 }
@@ -1060,4 +1062,204 @@ func TestMaybeWarnTzautoupdate(t *testing.T) {
 	if loud.WarningsCount() == 0 {
 		t.Error("enabled tzautoupdate must warn")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658)
+// ---------------------------------------------------------------------------
+
+func TestWindowsTimezoneRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	diagJoined := func(d diag.Diagnostics) string { return strings.Join(fpDiagSummaries(d), "\n") }
+	snapRaw, _ := json.Marshal(okTimezoneState())
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver map[string]tftypes.Value, seed []byte) (windowsTimezoneModel, diag.Diagnostics) {
+		t.Helper()
+		r := &windowsTimezoneResource{}
+		plan := tzPlan(t, planOver)
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Raw: plan.Raw.Copy(), Schema: plan.Schema},
+			Plan:   plan,
+			State:  tzState(t, stateOver),
+		}
+		allocPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, timezonePrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		r.ModifyPlan(ctx, req, resp)
+		var m windowsTimezoneModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m, resp.Diagnostics
+	}
+
+	t.Run("ModifyPlan matrix", func(t *testing.T) {
+		m, diags := runModifyPlan(t, trueVal, trueVal, nil)
+		if !m.RestoreSnapshotCaptured.IsUnknown() || !strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+absent: captured=%v diags=%q, want unknown + warning", m.RestoreSnapshotCaptured, diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, trueVal, trueVal, snapRaw)
+		if !m.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+present: captured=%v diags=%q, want true + no warning", m.RestoreSnapshotCaptured, diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, nil, nil, nil)
+		if m.RestoreSnapshotCaptured.IsUnknown() || m.RestoreSnapshotCaptured.ValueBool() || len(diags) != 0 {
+			t.Errorf("false: captured=%v diags=%v, want known false, no diags", m.RestoreSnapshotCaptured, diags)
+		}
+		// Null state (create) is a no-op.
+		r := &windowsTimezoneResource{}
+		s := windowsTimezoneSchemaDefinition(ctx)
+		fullPlan := tzPlan(t, trueVal)
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(tzObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: tfsdk.Config{Raw: fullPlan.Raw.Copy(), Schema: s}, Plan: fullPlan, State: nullState}, resp)
+		if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must be a no-op")
+		}
+	})
+	t.Run("Read missing warns captured false, present and legacy fill true", func(t *testing.T) {
+		fc := &fakeTimezoneClient{readOut: okTimezoneState()}
+		r := &windowsTimezoneResource{tz: fc}
+		req := resource.ReadRequest{State: tzState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.ReadResponse{State: tzState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsTimezoneModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("absent: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		fc2 := &fakeTimezoneClient{readOut: okTimezoneState()}
+		r2 := &windowsTimezoneResource{tz: fc2}
+		req2 := resource.ReadRequest{State: tzState(t, legacyOver)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, timezonePrivateKey, snapRaw)
+		resp2 := &resource.ReadResponse{State: tzState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsTimezoneModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("present/legacy: captured=%v diags=%q, want true filled, no warning", m2.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp2.Diagnostics))
+		}
+	})
+	t.Run("Update re-baseline warns, late-enable does not, capture failure aborts", func(t *testing.T) {
+		fc := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: okTimezoneState()}
+		r := &windowsTimezoneResource{tz: fc}
+		req := resource.UpdateRequest{Plan: tzPlan(t, trueVal), State: tzState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsTimezoneSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("re-baseline Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsTimezoneModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta = %q, want rebaseline", meta.Origin)
+		}
+		// Late enable: prior flag false.
+		fc2 := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: okTimezoneState()}
+		r2 := &windowsTimezoneResource{tz: fc2}
+		req2 := resource.UpdateRequest{Plan: tzPlan(t, trueVal), State: tzState(t, nil)}
+		allocPrivate(t, &req2)
+		resp2 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsTimezoneSchemaDefinition(ctx)}}
+		allocPrivate(t, resp2)
+		r2.Update(ctx, req2, resp2)
+		if resp2.Diagnostics.HasError() {
+			t.Fatalf("late-enable Update diags: %v", fpDiagSummaries(resp2.Diagnostics))
+		}
+		if strings.Contains(diagJoined(resp2.Diagnostics), "re-baselined") {
+			t.Errorf("late-enable must not warn re-baseline, got %q", diagJoined(resp2.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp2.Private.GetKey); meta.Origin != restoreOriginLateEnable {
+			t.Errorf("meta = %q, want late_enable", meta.Origin)
+		}
+		// Capture failure: prior true, read fails, Set must not run.
+		fc3 := &fakeTimezoneClient{readErr: winclient.NewTimezoneError(winclient.TimezoneErrorAccessDenied, "denied", nil, nil), setOut: okTimezoneState()}
+		r3 := &windowsTimezoneResource{tz: fc3}
+		req3 := resource.UpdateRequest{Plan: tzPlan(t, trueVal), State: tzState(t, trueVal)}
+		allocPrivate(t, &req3)
+		resp3 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsTimezoneSchemaDefinition(ctx)}}
+		allocPrivate(t, resp3)
+		r3.Update(ctx, req3, resp3)
+		if !resp3.Diagnostics.HasError() || fc3.setCalls != 0 {
+			t.Errorf("capture failure: hasError=%v setCalls=%d, want error + 0", resp3.Diagnostics.HasError(), fc3.setCalls)
+		}
+	})
+	t.Run("Create captured follows flag with meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{{"false", nil, false}, {"true", trueVal, true}} {
+			fc := &fakeTimezoneClient{readOut: okTimezoneState(), setOut: okTimezoneState()}
+			r := &windowsTimezoneResource{tz: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsTimezoneSchemaDefinition(ctx)}}
+			allocPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: tzPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %v", tc.name, fpDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsTimezoneModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want {
+				t.Errorf("%s captured=%v want %v", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want)
+			}
+			if tc.want && getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginCreate {
+				t.Errorf("%s meta must be create", tc.name)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakeTimezoneClient{readOut: okTimezoneState()}
+		r := &windowsTimezoneResource{tz: fc}
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsTimezoneSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "current"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsTimezoneModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginImport {
+			t.Errorf("import captured=%v meta=%q, want false/import", m.RestoreSnapshotCaptured.ValueBool(), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+	})
+	t.Run("Delete origin rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		fc := &fakeTimezoneClient{setOut: okTimezoneState()}
+		r := &windowsTimezoneResource{tz: fc}
+		req := resource.DeleteRequest{State: tzState(t, trueVal)}
+		allocPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, timezonePrivateKey, snapRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete origin line missing: %q", diagJoined(resp.Diagnostics))
+		}
+		fc2 := &fakeTimezoneClient{setOut: okTimezoneState()}
+		r2 := &windowsTimezoneResource{tz: fc2}
+		req2 := resource.DeleteRequest{State: tzState(t, trueVal)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, timezonePrivateKey, snapRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		if fc2.setCalls != 1 || strings.Contains(diagJoined(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete: setCalls=%d diags=%q, want restore without origin line", fc2.setCalls, diagJoined(resp2.Diagnostics))
+		}
+	})
 }

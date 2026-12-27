@@ -93,13 +93,14 @@ resource "windows_firewall_profile" "domain" {
 - `log_ignored` (Boolean) Whether ignored (dropped before filtering) packets are written to the firewall log.
 - `log_max_size_kilobytes` (Number) Maximum size of the firewall log file, in kilobytes (1-32767).
 - `notify_on_listen` (Boolean) Whether the user is notified when an application starts listening on a port.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values. A restore that would lock out the SSH session is refused fail-closed unless `unsafe_skip_management_check` is set.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing profile values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling `restore_on_destroy` after creation snapshots the current live profile values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy` set to `false` (including an import-time snapshot on the first such update); a later enablement captures the then-live profile values. A restore that would lock out the SSH session is refused fail-closed unless `unsafe_skip_management_check` is set. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `unsafe_skip_management_check` (Boolean) Bypasses the management-path lockout guard entirely. The change may apply and still end in an apply error (transport lost, timeout); the host must stay reachable at the provider `host` address afterwards. Defaults to `false`.
 
 ### Read-Only
 
 - `id` (String) Resource identifier. Set to the profile name (`Domain`, `Private` or `Public`).
+- `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`

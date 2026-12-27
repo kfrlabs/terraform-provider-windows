@@ -259,14 +259,15 @@ func pfActiveValue(actives []pfActiveSpec) tftypes.Value {
 
 func pfObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                    tftypes.String,
-		"automatic_managed":     tftypes.Bool,
-		"volumes":               pfVolumesListType(),
-		"total_initial_size_mb": tftypes.Number,
-		"total_maximum_size_mb": tftypes.Number,
-		"reboot_required":       tftypes.Bool,
-		"active_volumes":        pfActiveListType(),
-		"restore_on_destroy":    tftypes.Bool,
+		"id":                        tftypes.String,
+		"automatic_managed":         tftypes.Bool,
+		"volumes":                   pfVolumesListType(),
+		"total_initial_size_mb":     tftypes.Number,
+		"total_maximum_size_mb":     tftypes.Number,
+		"reboot_required":           tftypes.Bool,
+		"active_volumes":            pfActiveListType(),
+		"restore_on_destroy":        tftypes.Bool,
+		"restore_snapshot_captured": tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -292,12 +293,13 @@ func pfObjBase() map[string]tftypes.Value {
 		"volumes": pfVolumesValue([]pfVolSpec{
 			{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(2048)},
 		}),
-		"total_initial_size_mb": tftypes.NewValue(tftypes.Number, nil),
-		"total_maximum_size_mb": tftypes.NewValue(tftypes.Number, nil),
-		"reboot_required":       tftypes.NewValue(tftypes.Bool, nil),
-		"active_volumes":        tftypes.NewValue(pfActiveListType(), nil),
-		"restore_on_destroy":    tftypes.NewValue(tftypes.Bool, false),
-		"timeouts":              pfNullTimeoutsValue(),
+		"total_initial_size_mb":     tftypes.NewValue(tftypes.Number, nil),
+		"total_maximum_size_mb":     tftypes.NewValue(tftypes.Number, nil),
+		"reboot_required":           tftypes.NewValue(tftypes.Bool, nil),
+		"active_volumes":            tftypes.NewValue(pfActiveListType(), nil),
+		"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, false),
+		"timeouts":                  pfNullTimeoutsValue(),
 	}
 }
 
@@ -2446,6 +2448,10 @@ func TestWindowsPagefileResource_ReadHappyRefreshesDrift(t *testing.T) {
 		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
 	})
 	req := resource.ReadRequest{State: prior}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(context.Background(), pagefilePrivateKey, pfMarshalSnapshot(t, okPagefileState())); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
 	resp := &resource.ReadResponse{State: pfState(t, nil)}
 	r.Read(context.Background(), req, resp)
 
@@ -3245,3 +3251,243 @@ func TestPagefileModelToInput_UnknownVolumesAndNullAutomatic(t *testing.T) {
 }
 
 var _ attr.Type
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658): ModifyPlan detection interacting with F02
+// ---------------------------------------------------------------------------
+
+func TestWindowsPagefileRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	snapRaw := pfMarshalSnapshot(t, okPagefileState())
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver, configOver map[string]tftypes.Value, seed []byte) (windowsPagefileModel, diag.Diagnostics) {
+		t.Helper()
+		plan := pfPlan(t, planOver)
+		state := pfState(t, stateOver)
+		req := resource.ModifyPlanRequest{
+			Config: pfConfig(t, configOver),
+			Plan:   tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()},
+			State:  state,
+		}
+		allocPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, pagefilePrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		(&windowsPagefileResource{}).ModifyPlan(ctx, req, resp)
+		var got windowsPagefileModel
+		if d := resp.Plan.Get(ctx, &got); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return got, resp.Diagnostics
+	}
+	baseUnknownPlan := func() map[string]tftypes.Value {
+		over := pfComputedUnknownOver()
+		over["id"] = pfStrVal(pfTestMachineID)
+		over["volumes"] = pfVolumesValue([]pfVolSpec{{drive: "C:", initial: pfI64p(1024), maximum: pfI64p(1024)}})
+		over["restore_on_destroy"] = pfBoolVal(true)
+		return over
+	}
+	stateTrue := func() map[string]tftypes.Value {
+		over := pfCustomStateOver()
+		over["restore_on_destroy"] = pfBoolVal(true)
+		return over
+	}
+
+	t.Run("ModifyPlan true+absent detection wins over F02 rescue", func(t *testing.T) {
+		got, diags := runModifyPlan(t, baseUnknownPlan(), stateTrue(), trueVal, nil)
+		if !got.RestoreSnapshotCaptured.IsUnknown() {
+			t.Errorf("captured = %v, want unknown", got.RestoreSnapshotCaptured)
+		}
+		if !strings.Contains(pfDiagText(diags), "Destroy will not restore") {
+			t.Errorf("missing warning = %q", pfDiagText(diags))
+		}
+		// Detection wins: the F02 rescue must not fire, so the four
+		// computed outputs stay unknown for the re-baselining Update.
+		pfAssertComputedUnknown(t, got)
+	})
+	t.Run("ModifyPlan true+present plans true and F02 rescue unchanged", func(t *testing.T) {
+		got, diags := runModifyPlan(t, baseUnknownPlan(), stateTrue(), trueVal, snapRaw)
+		if !got.RestoreSnapshotCaptured.ValueBool() {
+			t.Errorf("captured = %v, want true", got.RestoreSnapshotCaptured)
+		}
+		if strings.Contains(pfDiagText(diags), "Destroy will not restore") {
+			t.Errorf("present snapshot must not warn, got %q", pfDiagText(diags))
+		}
+		if got.TotalInitialSizeMB.IsUnknown() || got.TotalInitialSizeMB.ValueInt64() != 1024 {
+			t.Errorf("F02 rescue totals = %v, want rescued 1024", got.TotalInitialSizeMB)
+		}
+	})
+	t.Run("ModifyPlan false plans false", func(t *testing.T) {
+		over := baseUnknownPlan()
+		over["restore_on_destroy"] = pfBoolVal(false)
+		got, diags := runModifyPlan(t, over, pfCustomStateOver(), nil, nil)
+		if got.RestoreSnapshotCaptured.IsUnknown() || got.RestoreSnapshotCaptured.ValueBool() {
+			t.Errorf("captured = %v, want known false", got.RestoreSnapshotCaptured)
+		}
+		if strings.Contains(pfDiagText(diags), "Destroy will not restore") {
+			t.Errorf("false flag must not warn, got %q", pfDiagText(diags))
+		}
+	})
+	t.Run("ModifyPlan null plan/state noop and nil Private safety", func(t *testing.T) {
+		s := windowsPagefileSchemaDefinition(ctx)
+		fullPlan := pfPlan(t, baseUnknownPlan())
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(pfObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		(&windowsPagefileResource{}).ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Config: pfConfig(t, trueVal),
+			Plan:   tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()},
+			State:  nullState,
+		}, resp)
+		if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must be a no-op")
+		}
+		nullPlan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(pfObjType(), nil)}
+		respDestroy := &resource.ModifyPlanResponse{Plan: nullPlan}
+		(&windowsPagefileResource{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: nullPlan, State: pfState(t, stateTrue())}, respDestroy)
+		if respDestroy.Diagnostics.HasError() || !respDestroy.Plan.Raw.IsNull() {
+			t.Error("null-plan ModifyPlan must be a no-op")
+		}
+		// Existing pfRunModifyPlan harness carries no Private: must not
+		// panic, and the base false flag plans captured=false.
+		got := pfRunModifyPlan(t, nil, pfCustomStateOver())
+		if got.RestoreSnapshotCaptured.IsUnknown() || got.RestoreSnapshotCaptured.ValueBool() {
+			t.Errorf("nil-Private harness captured = %v, want known false", got.RestoreSnapshotCaptured)
+		}
+	})
+	t.Run("Read missing/present/legacy", func(t *testing.T) {
+		fc := &fakePagefileClient{readOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		req := resource.ReadRequest{State: pfState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.ReadResponse{State: pfState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsPagefileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(pfDiagText(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("absent: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), pfDiagText(resp.Diagnostics))
+		}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		fc2 := &fakePagefileClient{readOut: okPagefileState()}
+		r2 := &windowsPagefileResource{pagefile: fc2}
+		req2 := resource.ReadRequest{State: pfState(t, legacyOver)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, pagefilePrivateKey, snapRaw)
+		resp2 := &resource.ReadResponse{State: pfState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsPagefileModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() || strings.Contains(pfDiagText(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("present/legacy: captured=%v diags=%q", m2.RestoreSnapshotCaptured.ValueBool(), pfDiagText(resp2.Diagnostics))
+		}
+	})
+	t.Run("Update re-baseline/late-enable/capture-failure", func(t *testing.T) {
+		fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		req := resource.UpdateRequest{Plan: pfPlan(t, trueVal), State: pfState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("re-baseline diags: %s", pfDiagText(resp.Diagnostics))
+		}
+		var m windowsPagefileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(pfDiagText(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), pfDiagText(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta=%q want rebaseline", meta.Origin)
+		}
+		fc2 := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+		r2 := &windowsPagefileResource{pagefile: fc2}
+		req2 := resource.UpdateRequest{Plan: pfPlan(t, trueVal), State: pfState(t, nil)}
+		allocPrivate(t, &req2)
+		resp2 := &resource.UpdateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp2)
+		r2.Update(ctx, req2, resp2)
+		if strings.Contains(pfDiagText(resp2.Diagnostics), "re-baselined") || getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin != restoreOriginLateEnable {
+			t.Errorf("late-enable: diags=%q meta=%q", pfDiagText(resp2.Diagnostics), getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin)
+		}
+		fc3 := &fakePagefileClient{
+			readErr: winclient.NewPagefileError(winclient.PagefileErrorAccessDenied, "denied", nil, nil),
+			setOut:  okPagefileState(),
+		}
+		r3 := &windowsPagefileResource{pagefile: fc3}
+		req3 := resource.UpdateRequest{Plan: pfPlan(t, trueVal), State: pfState(t, trueVal)}
+		allocPrivate(t, &req3)
+		resp3 := &resource.UpdateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp3)
+		r3.Update(ctx, req3, resp3)
+		if !resp3.Diagnostics.HasError() || fc3.setCalls != 0 {
+			t.Errorf("capture failure: hasError=%v setCalls=%d, want error + 0", resp3.Diagnostics.HasError(), fc3.setCalls)
+		}
+	})
+	t.Run("Create captured follows flag with meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{{"false", nil, false}, {"true", trueVal, true}} {
+			fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+			r := &windowsPagefileResource{pagefile: fc}
+			resp := &resource.CreateResponse{State: pfState(t, nil)}
+			allocPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: pfPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %s", tc.name, pfDiagText(resp.Diagnostics))
+			}
+			var m windowsPagefileModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want || (tc.want && getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginCreate) {
+				t.Errorf("%s captured=%v want %v meta=%q", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want, getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakePagefileClient{readOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		resp := &resource.ImportStateResponse{State: pfState(t, nil)}
+		allocPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "current"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %s", pfDiagText(resp.Diagnostics))
+		}
+		var m windowsPagefileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginImport {
+			t.Errorf("import captured=%v meta=%q", m.RestoreSnapshotCaptured.ValueBool(), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+	})
+	t.Run("Delete origin rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		fc := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+		r := &windowsPagefileResource{pagefile: fc}
+		req := resource.DeleteRequest{State: pfState(t, trueVal)}
+		allocPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, pagefilePrivateKey, snapRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if !strings.Contains(pfDiagText(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete origin missing: %q", pfDiagText(resp.Diagnostics))
+		}
+		fc2 := &fakePagefileClient{readOut: okPagefileState(), setOut: okPagefileState()}
+		r2 := &windowsPagefileResource{pagefile: fc2}
+		req2 := resource.DeleteRequest{State: pfState(t, trueVal)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, pagefilePrivateKey, snapRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		if fc2.setCalls != 1 || strings.Contains(pfDiagText(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete: setCalls=%d diags=%q, want restore without origin line", fc2.setCalls, pfDiagText(resp2.Diagnostics))
+		}
+	})
+}

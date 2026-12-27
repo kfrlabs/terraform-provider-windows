@@ -145,6 +145,7 @@ func fpObjType() tftypes.Object {
 		"log_ignored":                         tftypes.Bool,
 		"disabled_interface_aliases":          fpSetType(),
 		"restore_on_destroy":                  tftypes.Bool,
+		"restore_snapshot_captured":           tftypes.Bool,
 		"unsafe_skip_management_check":        tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
@@ -188,6 +189,7 @@ func fpObjBase() map[string]tftypes.Value {
 		"log_ignored":                         fpNullBool(),
 		"disabled_interface_aliases":          fpNullSet(),
 		"restore_on_destroy":                  tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured":           tftypes.NewValue(tftypes.Bool, false),
 		"unsafe_skip_management_check":        tftypes.NewValue(tftypes.Bool, false),
 		"timeouts":                            fpNullTimeouts(),
 	}
@@ -1725,4 +1727,196 @@ func TestWindowsFirewallProfileResource_Configure(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Errorf("unexpected error: %v", resp.Diagnostics)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658)
+// ---------------------------------------------------------------------------
+
+func TestWindowsFirewallProfileRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	diagJoined := func(d diag.Diagnostics) string { return strings.Join(fpDiagSummaries(d), "\n") }
+	snapRaw, _ := json.Marshal(okFirewallProfileState("Public"))
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver map[string]tftypes.Value, seed []byte) (windowsFirewallProfileModel, diag.Diagnostics) {
+		t.Helper()
+		r := &windowsFirewallProfileResource{}
+		plan := fpPlan(t, planOver)
+		req := resource.ModifyPlanRequest{
+			Config: fpConfig(t, planOver),
+			Plan:   plan,
+			State:  fpState(t, stateOver),
+		}
+		allocPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, firewallProfilePrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		r.ModifyPlan(ctx, req, resp)
+		var m windowsFirewallProfileModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m, resp.Diagnostics
+	}
+
+	t.Run("ModifyPlan matrix", func(t *testing.T) {
+		m, diags := runModifyPlan(t, trueVal, trueVal, nil)
+		if !m.RestoreSnapshotCaptured.IsUnknown() || !strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+absent: captured=%v diags=%q", m.RestoreSnapshotCaptured, diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, trueVal, trueVal, snapRaw)
+		if !m.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("true+present: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(diags))
+		}
+		m, diags = runModifyPlan(t, nil, nil, nil)
+		if m.RestoreSnapshotCaptured.IsUnknown() || m.RestoreSnapshotCaptured.ValueBool() || len(diags) != 0 {
+			t.Errorf("false: captured=%v diags=%v", m.RestoreSnapshotCaptured, diags)
+		}
+		r := &windowsFirewallProfileResource{}
+		s := windowsFirewallProfileSchemaDefinition(ctx)
+		fullPlan := fpPlan(t, trueVal)
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(fpObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: fpConfig(t, trueVal), Plan: fullPlan, State: nullState}, resp)
+		if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must be a no-op")
+		}
+	})
+	t.Run("Read missing/present/legacy", func(t *testing.T) {
+		fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public")}
+		r := &windowsFirewallProfileResource{fp: fc}
+		req := resource.ReadRequest{State: fpState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.ReadResponse{State: fpState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsFirewallProfileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("absent: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		fc2 := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public")}
+		r2 := &windowsFirewallProfileResource{fp: fc2}
+		req2 := resource.ReadRequest{State: fpState(t, legacyOver)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, firewallProfilePrivateKey, snapRaw)
+		resp2 := &resource.ReadResponse{State: fpState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsFirewallProfileModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("present/legacy: captured=%v diags=%q", m2.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp2.Diagnostics))
+		}
+	})
+	t.Run("Update re-baseline/late-enable/capture-failure", func(t *testing.T) {
+		fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public"), applyOut: okFirewallProfileState("Public")}
+		r := &windowsFirewallProfileResource{fp: fc}
+		req := resource.UpdateRequest{Plan: fpPlan(t, trueVal), State: fpState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("re-baseline diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsFirewallProfileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta=%q want rebaseline", meta.Origin)
+		}
+		fc2 := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public"), applyOut: okFirewallProfileState("Public")}
+		r2 := &windowsFirewallProfileResource{fp: fc2}
+		req2 := resource.UpdateRequest{Plan: fpPlan(t, trueVal), State: fpState(t, nil)}
+		allocPrivate(t, &req2)
+		resp2 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(ctx)}}
+		allocPrivate(t, resp2)
+		r2.Update(ctx, req2, resp2)
+		if strings.Contains(diagJoined(resp2.Diagnostics), "re-baselined") || getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin != restoreOriginLateEnable {
+			t.Errorf("late-enable: diags=%q meta=%q", diagJoined(resp2.Diagnostics), getRestoreSnapshotMeta(ctx, resp2.Private.GetKey).Origin)
+		}
+		fc3 := &fakeFirewallProfileClient{
+			readErr:  winclient.NewFirewallProfileError(winclient.FirewallProfileErrorAccessDenied, "denied", nil, nil),
+			applyOut: okFirewallProfileState("Public"),
+		}
+		r3 := &windowsFirewallProfileResource{fp: fc3}
+		req3 := resource.UpdateRequest{Plan: fpPlan(t, trueVal), State: fpState(t, trueVal)}
+		allocPrivate(t, &req3)
+		resp3 := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(ctx)}}
+		allocPrivate(t, resp3)
+		r3.Update(ctx, req3, resp3)
+		if !resp3.Diagnostics.HasError() || fc3.applyCalls != 0 {
+			t.Errorf("capture failure: hasError=%v applyCalls=%d, want error + 0", resp3.Diagnostics.HasError(), fc3.applyCalls)
+		}
+	})
+	t.Run("Create captured follows flag with meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{{"false", nil, false}, {"true", trueVal, true}} {
+			fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public"), applyOut: okFirewallProfileState("Public")}
+			r := &windowsFirewallProfileResource{fp: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(ctx)}}
+			allocPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: fpPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %v", tc.name, fpDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsFirewallProfileModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want || (tc.want && getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginCreate) {
+				t.Errorf("%s captured=%v want %v meta=%q", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want, getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakeFirewallProfileClient{readOut: okFirewallProfileState("Public")}
+		r := &windowsFirewallProfileResource{fp: fc}
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsFirewallProfileSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "Public"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsFirewallProfileModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginImport {
+			t.Errorf("import captured=%v meta=%q", m.RestoreSnapshotCaptured.ValueBool(), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+	})
+	t.Run("Delete origin rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		fc := &fakeFirewallProfileClient{restoreOut: okFirewallProfileState("Public")}
+		r := &windowsFirewallProfileResource{fp: fc}
+		req := resource.DeleteRequest{State: fpState(t, trueVal)}
+		allocPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, firewallProfilePrivateKey, snapRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete origin missing: %q", diagJoined(resp.Diagnostics))
+		}
+		fc2 := &fakeFirewallProfileClient{restoreOut: okFirewallProfileState("Public")}
+		r2 := &windowsFirewallProfileResource{fp: fc2}
+		req2 := resource.DeleteRequest{State: fpState(t, trueVal)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, firewallProfilePrivateKey, snapRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		// Legacy restore still runs (restoreOut consumed, no error) with no origin line.
+		if resp2.Diagnostics.HasError() || strings.Contains(diagJoined(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete: diags=%q, want no origin line no error", diagJoined(resp2.Diagnostics))
+		}
+	})
 }

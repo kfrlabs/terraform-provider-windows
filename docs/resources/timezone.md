@@ -81,7 +81,7 @@ output "current_utc_offset" {
 ### Optional
 
 - `daylight_saving_disabled` (Boolean) When `true`, daylight saving time is disabled for the zone (`tzutil.exe /s "<id>_dstoff"`). Default: `false`.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
@@ -90,6 +90,7 @@ output "current_utc_offset" {
 - `current_utc_offset` (String) Live effective UTC offset (base plus the active DST delta, if any), formatted as `+HH:mm` (e.g. `+02:00` in summer).
 - `display_name` (String) Localized display name of the configured time zone (e.g. `(UTC+01:00) Brussels, Copenhagen, Madrid, Paris`).
 - `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`). Stable across time zone changes.
+- `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 - `supports_daylight_saving_time` (Boolean) Whether the zone definition includes daylight saving time.
 - `tzautoupdate_enabled` (Boolean) Whether the `tzautoupdate` service may change the time zone automatically. When `true`, every operation warns that Windows can move the zone out from under Terraform.
 

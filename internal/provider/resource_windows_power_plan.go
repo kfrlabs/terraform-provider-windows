@@ -48,6 +48,7 @@ var (
 	_ resource.Resource                     = (*windowsPowerPlanResource)(nil)
 	_ resource.ResourceWithConfigure        = (*windowsPowerPlanResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsPowerPlanResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsPowerPlanResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsPowerPlanResource)(nil)
 )
 
@@ -88,14 +89,15 @@ type windowsPowerPlanSettingModel struct {
 // ID is anchored on MachineID (HKLM MachineGuid): it survives plan
 // changes and is refreshed from the live host on every Read.
 type windowsPowerPlanModel struct {
-	ID               types.String   `tfsdk:"id"`
-	Plan             types.String   `tfsdk:"plan"`
-	Settings         types.List     `tfsdk:"settings"`
-	CreateIfMissing  types.Bool     `tfsdk:"create_if_missing"`
-	RestoreOnDestroy types.Bool     `tfsdk:"restore_on_destroy"`
-	PlanGUID         types.String   `tfsdk:"plan_guid"`
-	PlanName         types.String   `tfsdk:"plan_name"`
-	Timeouts         timeouts.Value `tfsdk:"timeouts"`
+	ID                      types.String   `tfsdk:"id"`
+	Plan                    types.String   `tfsdk:"plan"`
+	Settings                types.List     `tfsdk:"settings"`
+	CreateIfMissing         types.Bool     `tfsdk:"create_if_missing"`
+	RestoreOnDestroy        types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured types.Bool     `tfsdk:"restore_snapshot_captured"`
+	PlanGUID                types.String   `tfsdk:"plan_guid"`
+	PlanName                types.String   `tfsdk:"plan_name"`
+	Timeouts                timeouts.Value `tfsdk:"timeouts"`
 }
 
 // powerPlanSettingElementAttrTypes returns the attribute types of one
@@ -238,12 +240,18 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 				Description:         "When true, duplicate the plan template on the host (powercfg /duplicatescheme) when the desired plan is absent. Only well-known template GUIDs (balanced, high_performance, power_saver, ultimate_performance aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with plan_not_found. Defaults to false: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.",
 				MarkdownDescription: "When `true`, duplicate the plan template on the host (`powercfg /duplicatescheme`) when the desired plan is absent. Only well-known template GUIDs (`balanced`, `high_performance`, `power_saver`, `ultimate_performance` aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with `plan_not_found`. Defaults to `false`: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.",
 			},
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:            true,
+				Description:         "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+				MarkdownDescription: "Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.",
-				MarkdownDescription: "When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.",
+				Description:         "When true, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
+				MarkdownDescription: "When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 			"plan_guid": schema.StringAttribute{
 				Computed:            true,
@@ -321,6 +329,27 @@ func (v windowsPowerPlanConfigValidator) ValidateResource(ctx context.Context, r
 	}
 }
 
+// ModifyPlan (#658) plans restore_snapshot_captured deterministically: a known
+// true flag with a usable private snapshot plans true, a true flag without one
+// warns and plans unknown (forcing the one-time re-baselining Update), and a
+// false flag plans false. Null plan/state (create/destroy) is a no-op. An
+// owned-only stub snapshot (no PlanGUID) is not usable.
+func (r *windowsPowerPlanResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if !decided {
+		return
+	}
+	usable := false
+	if req.Private != nil {
+		snap, ok := getPowerPlanSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil && snap.PlanGUID != ""
+	}
+	applyRestoreSnapshotPlanValue(ctx, resp, flag, usable)
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -360,6 +389,7 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.pp.Read(ctx, powerPlanKeysFromModel(ctx, &resp.Diagnostics, plan))
 		if err != nil {
@@ -386,6 +416,11 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 			addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	in, diags := powerPlanModelToInput(ctx, plan)
@@ -418,6 +453,7 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -462,6 +498,15 @@ func (r *windowsPowerPlanResource) Read(ctx context.Context, req resource.ReadRe
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getPowerPlanSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil && snap.PlanGUID != ""
+	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
@@ -516,9 +561,20 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 	//     forward for the owned-plan bookkeeping below (which reads
 	//     the response store) and destroy-time duplicate cleanup.
 	priorSnap, priorOK := getPowerPlanSnapshot(ctx, req.Private.GetKey)
+	usableBefore := priorOK && priorSnap != nil && priorSnap.PlanGUID != ""
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
-		if priorOK && priorSnap != nil && priorSnap.PlanGUID != "" {
+		if usableBefore {
 			extendPowerPlanSnapshot(ctx, r.pp, req.Private.GetKey, resp.Private.SetKey, &resp.Diagnostics, plan)
+			// Provenance stays with the original capture: carry any
+			// existing meta forward verbatim, never re-stamp it on
+			// an extend-only update. Legacy snapshots without meta
+			// stay unknown.
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addPowerPlanDiag(&resp.Diagnostics, "Error carrying forward pre-existing Windows power plan state", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.pp.Read(ctx, powerPlanKeysFromModel(ctx, &resp.Diagnostics, plan))
 			if err != nil {
@@ -543,6 +599,15 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 				addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	} else if priorOK && priorSnap != nil && priorSnap.OwnedPlanGUID != "" {
 		if err := setPowerPlanSnapshot(ctx, resp.Private.SetKey, &winclient.PowerPlanSnapshot{OwnedPlanGUID: priorSnap.OwnedPlanGUID}); err != nil {
@@ -579,6 +644,7 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
@@ -620,20 +686,25 @@ func (r *windowsPowerPlanResource) Delete(ctx context.Context, req resource.Dele
 				"restore_on_destroy is set, but the pre-existing snapshot of the power plan could not be read "+
 					"(it may be corrupt, from an incompatible version, or was never captured). Leaving the host untouched.",
 			)
-		} else if st, err := r.pp.Restore(ctx, *snap); err != nil {
-			addPowerPlanDiag(&resp.Diagnostics, "Error restoring Windows power plan", err)
-			// Continue to owned-plan cleanup below so a failed restore
-			// does not leak a duplicated plan; both diagnostics are
-			// collected.
 		} else {
-			// Values whose snapshot baseline was absent are removed
-			// best-effort (powercfg offers no unset); every value that
-			// survived removal is reported explicitly instead of failing.
-			for _, w := range st.RestoreWarnings {
-				resp.Diagnostics.AddWarning(
-					"Power plan restore left a host value in place",
-					w+" Leaving the host value in place and removing the resource from state.",
-				)
+			if req.Private != nil {
+				addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
+			}
+			if st, err := r.pp.Restore(ctx, *snap); err != nil {
+				addPowerPlanDiag(&resp.Diagnostics, "Error restoring Windows power plan", err)
+				// Continue to owned-plan cleanup below so a failed restore
+				// does not leak a duplicated plan; both diagnostics are
+				// collected.
+			} else {
+				// Values whose snapshot baseline was absent are removed
+				// best-effort (powercfg offers no unset); every value that
+				// survived removal is reported explicitly instead of failing.
+				for _, w := range st.RestoreWarnings {
+					resp.Diagnostics.AddWarning(
+						"Power plan restore left a host value in place",
+						w+" Leaving the host value in place and removing the resource from state.",
+					)
+				}
 			}
 		}
 	}
@@ -718,6 +789,10 @@ func (r *windowsPowerPlanResource) ImportState(ctx context.Context, req resource
 		addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addPowerPlanDiag(&resp.Diagnostics, "Error capturing pre-existing Windows power plan state", err)
+		return
+	}
 
 	m, diags := powerPlanStateToModel(live, windowsPowerPlanModel{})
 	resp.Diagnostics.Append(diags...)
@@ -731,6 +806,7 @@ func (r *windowsPowerPlanResource) ImportState(ctx context.Context, req resource
 	m.Timeouts = powerPlanNullTimeouts()
 	m.CreateIfMissing = types.BoolValue(false)
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -935,6 +1011,10 @@ func powerPlanStateToModel(state *winclient.PowerPlanState, prior windowsPowerPl
 	if restore.IsNull() || restore.IsUnknown() {
 		restore = types.BoolValue(false)
 	}
+	captured := prior.RestoreSnapshotCaptured
+	if captured.IsNull() || captured.IsUnknown() {
+		captured = types.BoolValue(false)
+	}
 	// Preserve the configured plan spelling (alias or GUID casing) when
 	// it resolves to the observed active plan; genuine drift (another
 	// plan active, or no usable prior ref such as import) surfaces the
@@ -946,14 +1026,15 @@ func powerPlanStateToModel(state *winclient.PowerPlanState, prior windowsPowerPl
 		}
 	}
 	return windowsPowerPlanModel{
-		ID:               id,
-		Plan:             types.StringValue(planRef),
-		Settings:         settingsList,
-		CreateIfMissing:  create,
-		RestoreOnDestroy: restore,
-		PlanGUID:         types.StringValue(state.PlanGUID),
-		PlanName:         types.StringValue(state.PlanName),
-		Timeouts:         prior.Timeouts,
+		ID:                      id,
+		Plan:                    types.StringValue(planRef),
+		Settings:                settingsList,
+		CreateIfMissing:         create,
+		RestoreOnDestroy:        restore,
+		RestoreSnapshotCaptured: captured,
+		PlanGUID:                types.StringValue(state.PlanGUID),
+		PlanName:                types.StringValue(state.PlanName),
+		Timeouts:                prior.Timeouts,
 	}, diags
 }
 

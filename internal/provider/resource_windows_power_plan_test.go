@@ -166,13 +166,14 @@ func ppSettingObjType() tftypes.Object {
 
 func ppObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                 tftypes.String,
-		"plan":               tftypes.String,
-		"settings":           tftypes.List{ElementType: ppSettingObjType()},
-		"create_if_missing":  tftypes.Bool,
-		"restore_on_destroy": tftypes.Bool,
-		"plan_guid":          tftypes.String,
-		"plan_name":          tftypes.String,
+		"id":                        tftypes.String,
+		"plan":                      tftypes.String,
+		"settings":                  tftypes.List{ElementType: ppSettingObjType()},
+		"create_if_missing":         tftypes.Bool,
+		"restore_on_destroy":        tftypes.Bool,
+		"restore_snapshot_captured": tftypes.Bool,
+		"plan_guid":                 tftypes.String,
+		"plan_name":                 tftypes.String,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -216,14 +217,15 @@ func ppSettingVal(subgroup, setting string, ac, dc any) tftypes.Value {
 
 func ppObjBase() map[string]tftypes.Value {
 	return map[string]tftypes.Value{
-		"id":                 ppNullStr(),
-		"plan":               tftypes.NewValue(tftypes.String, winclient.PowerPlanHighPerformanceGUID),
-		"settings":           ppNullList(),
-		"create_if_missing":  tftypes.NewValue(tftypes.Bool, false),
-		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, false),
-		"plan_guid":          ppNullStr(),
-		"plan_name":          ppNullStr(),
-		"timeouts":           ppNullTimeouts(),
+		"id":                        ppNullStr(),
+		"plan":                      tftypes.NewValue(tftypes.String, winclient.PowerPlanHighPerformanceGUID),
+		"settings":                  ppNullList(),
+		"create_if_missing":         tftypes.NewValue(tftypes.Bool, false),
+		"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, false),
+		"plan_guid":                 ppNullStr(),
+		"plan_name":                 ppNullStr(),
+		"timeouts":                  ppNullTimeouts(),
 	}
 }
 
@@ -1922,4 +1924,251 @@ func TestWindowsPowerPlanResource_Create_SamePlanSkipsTargetRead(t *testing.T) {
 	if fc.readPlanGUID != "" {
 		t.Errorf("same-plan create must not issue a targeted read, got %q", fc.readPlanGUID)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658)
+// ---------------------------------------------------------------------------
+
+func TestWindowsPowerPlanRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	diagJoined := func(d diag.Diagnostics) string { return strings.Join(ppDiagSummaries(d), "\n") }
+	usableRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{PlanGUID: winclient.PowerPlanBalancedGUID, Settings: okPowerPlanState().Settings})
+	stubRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{OwnedPlanGUID: "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"})
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver map[string]tftypes.Value, seed []byte) (windowsPowerPlanModel, diag.Diagnostics) {
+		t.Helper()
+		r := &windowsPowerPlanResource{}
+		plan := ppPlan(t, planOver)
+		req := resource.ModifyPlanRequest{
+			Config: ppConfig(t, planOver),
+			Plan:   plan,
+			State:  ppState(t, stateOver),
+		}
+		allocPowerPlanPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, powerPlanPrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		r.ModifyPlan(ctx, req, resp)
+		var m windowsPowerPlanModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m, resp.Diagnostics
+	}
+
+	t.Run("ModifyPlan matrix incl owned-only stub", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			seed []byte
+			want string // unknown | true | false
+		}{
+			{"true+absent", nil, "unknown"},
+			{"true+stub-only", stubRaw, "unknown"},
+			{"true+usable", usableRaw, "true"},
+		} {
+			m, diags := runModifyPlan(t, trueVal, trueVal, tc.seed)
+			switch tc.want {
+			case "unknown":
+				if !m.RestoreSnapshotCaptured.IsUnknown() || !strings.Contains(diagJoined(diags), "Destroy will not restore") {
+					t.Errorf("%s: captured=%v diags=%q, want unknown + warning", tc.name, m.RestoreSnapshotCaptured, diagJoined(diags))
+				}
+			case "true":
+				if !m.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(diags), "Destroy will not restore") {
+					t.Errorf("%s: captured=%v diags=%q, want true no warning", tc.name, m.RestoreSnapshotCaptured.ValueBool(), diagJoined(diags))
+				}
+			}
+		}
+		m, diags := runModifyPlan(t, nil, nil, usableRaw)
+		if m.RestoreSnapshotCaptured.ValueBool() || m.RestoreSnapshotCaptured.IsUnknown() || len(diags) != 0 {
+			t.Errorf("false flag: captured=%v diags=%v, want known false", m.RestoreSnapshotCaptured, diags)
+		}
+		r := &windowsPowerPlanResource{}
+		s := windowsPowerPlanSchemaDefinition(ctx)
+		fullPlan := ppPlan(t, trueVal)
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(ppObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: ppConfig(t, trueVal), Plan: fullPlan, State: nullState}, resp)
+		if resp.Diagnostics.HasError() || !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must be a no-op")
+		}
+	})
+	t.Run("Read stub-only is not usable; usable and legacy fill true", func(t *testing.T) {
+		fc := &fakePowerPlanClient{readOut: okPowerPlanState()}
+		r := &windowsPowerPlanResource{pp: fc}
+		req := resource.ReadRequest{State: ppState(t, trueVal)}
+		allocPowerPlanPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, powerPlanPrivateKey, stubRaw)
+		resp := &resource.ReadResponse{State: ppState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsPowerPlanModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("stub-only Read: captured=%v diags=%q, want false + warning", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		fc2 := &fakePowerPlanClient{readOut: okPowerPlanState()}
+		r2 := &windowsPowerPlanResource{pp: fc2}
+		req2 := resource.ReadRequest{State: ppState(t, legacyOver)}
+		allocPowerPlanPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, powerPlanPrivateKey, usableRaw)
+		resp2 := &resource.ReadResponse{State: ppState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsPowerPlanModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() || strings.Contains(diagJoined(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("usable/legacy Read: captured=%v diags=%q, want true filled no warning", m2.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp2.Diagnostics))
+		}
+	})
+	captureSetup := func(t *testing.T, priorOver map[string]tftypes.Value) (*fakePowerPlanClient, *windowsPowerPlanResource, resource.UpdateRequest, *resource.UpdateResponse) {
+		t.Helper()
+		diskSub := "238c9fa8-0aad-41ed-83f4-97be242c8f20"
+		diskGUID := "29f6c1db-86da-48c5-9fdb-f2b67b1f44da"
+		active := okPowerPlanState()
+		active.Settings = []winclient.PowerPlanSettingState{
+			{SubgroupGUID: diskSub, SettingGUID: diskGUID, ACValue: ppInt64(100), DCValue: ppInt64(100), PlanGUID: winclient.PowerPlanHighPerformanceGUID},
+		}
+		target := &winclient.PowerPlanState{
+			MachineID: active.MachineID,
+			PlanGUID:  winclient.PowerPlanBalancedGUID,
+			Settings: []winclient.PowerPlanSettingState{
+				{SubgroupGUID: diskSub, SettingGUID: diskGUID, ACValue: ppInt64(0), PlanGUID: winclient.PowerPlanBalancedGUID},
+			},
+		}
+		fc := &fakePowerPlanClient{readOut: active, readPlanOut: target, applyOut: okPowerPlanState()}
+		r := &windowsPowerPlanResource{pp: fc}
+		plan := ppPlan(t, map[string]tftypes.Value{
+			"plan":               tftypes.NewValue(tftypes.String, "balanced"),
+			"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+			"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+				ppSettingVal("SUB_DISK", "DISKIDLE", 45, nil),
+			}),
+		})
+		req := resource.UpdateRequest{Plan: plan, State: ppState(t, priorOver)}
+		allocPowerPlanPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, powerPlanPrivateKey, stubRaw)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(ctx)}}
+		allocPowerPlanPrivate(t, resp)
+		return fc, r, req, resp
+	}
+	t.Run("Update re-baseline preserves OwnedPlanGUID", func(t *testing.T) {
+		fc, r, req, resp := captureSetup(t, trueVal)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("re-baseline diags: %v", ppDiagSummaries(resp.Diagnostics))
+		}
+		if fc.applyCalls != 1 {
+			t.Fatalf("applyCalls=%d want 1", fc.applyCalls)
+		}
+		var m windowsPowerPlanModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() || !strings.Contains(diagJoined(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline: captured=%v diags=%q", m.RestoreSnapshotCaptured.ValueBool(), diagJoined(resp.Diagnostics))
+		}
+		snap, ok := getPowerPlanSnapshot(ctx, resp.Private.GetKey)
+		if !ok || snap == nil || snap.PlanGUID == "" {
+			t.Fatalf("captured snapshot = %+v ok=%v", snap, ok)
+		}
+		if snap.OwnedPlanGUID != "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6" {
+			t.Errorf("OwnedPlanGUID must survive re-baseline capture, got %q", snap.OwnedPlanGUID)
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta=%q want rebaseline", meta.Origin)
+		}
+	})
+	t.Run("Update late-enable with stub has no re-baseline warning", func(t *testing.T) {
+		_, r, req, resp := captureSetup(t, nil)
+		r.Update(ctx, req, resp)
+		if strings.Contains(diagJoined(resp.Diagnostics), "re-baselined") || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginLateEnable {
+			t.Errorf("late-enable: diags=%q meta=%q", diagJoined(resp.Diagnostics), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+		snap, _ := getPowerPlanSnapshot(ctx, resp.Private.GetKey)
+		if snap == nil || snap.OwnedPlanGUID != "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6" {
+			t.Errorf("late-enable must preserve OwnedPlanGUID, got %+v", snap)
+		}
+	})
+	t.Run("Update capture failure aborts before Apply", func(t *testing.T) {
+		fc := &fakePowerPlanClient{
+			readErr:  winclient.NewPowerPlanError(winclient.PowerPlanErrorUnknown, "ssh boom", nil, nil),
+			applyOut: okPowerPlanState(),
+		}
+		r := &windowsPowerPlanResource{pp: fc}
+		req := resource.UpdateRequest{Plan: ppPlan(t, trueVal), State: ppState(t, trueVal)}
+		allocPowerPlanPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(ctx)}}
+		allocPowerPlanPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if !resp.Diagnostics.HasError() || fc.applyCalls != 0 {
+			t.Errorf("capture failure: hasError=%v applyCalls=%d, want error + 0", resp.Diagnostics.HasError(), fc.applyCalls)
+		}
+	})
+	t.Run("Create captured follows flag with meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{{"false", nil, false}, {"true", trueVal, true}} {
+			fc := &fakePowerPlanClient{readOut: okPowerPlanState(), applyOut: okPowerPlanState()}
+			r := &windowsPowerPlanResource{pp: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(ctx)}}
+			allocPowerPlanPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: ppPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %v", tc.name, ppDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsPowerPlanModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want || (tc.want && getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginCreate) {
+				t.Errorf("%s captured=%v want %v meta=%q", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want, getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakePowerPlanClient{readOut: okPowerPlanState()}
+		r := &windowsPowerPlanResource{pp: fc}
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(ctx)}}
+		allocPowerPlanPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "current"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %v", ppDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsPowerPlanModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() || getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin != restoreOriginImport {
+			t.Errorf("import captured=%v meta=%q", m.RestoreSnapshotCaptured.ValueBool(), getRestoreSnapshotMeta(ctx, resp.Private.GetKey).Origin)
+		}
+	})
+	t.Run("Delete origin rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		restored := okPowerPlanState()
+		restored.PlanGUID = winclient.PowerPlanBalancedGUID
+		fc := &fakePowerPlanClient{restoreOut: restored, readOut: restored}
+		r := &windowsPowerPlanResource{pp: fc}
+		req := resource.DeleteRequest{State: ppState(t, trueVal)}
+		allocPowerPlanPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, powerPlanPrivateKey, usableRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete origin missing: %q", diagJoined(resp.Diagnostics))
+		}
+		fc2 := &fakePowerPlanClient{restoreOut: restored, readOut: restored}
+		r2 := &windowsPowerPlanResource{pp: fc2}
+		req2 := resource.DeleteRequest{State: ppState(t, trueVal)}
+		allocPowerPlanPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, powerPlanPrivateKey, usableRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		if resp2.Diagnostics.HasError() || strings.Contains(diagJoined(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete: diags=%q, want no origin line", diagJoined(resp2.Diagnostics))
+		}
+	})
 }

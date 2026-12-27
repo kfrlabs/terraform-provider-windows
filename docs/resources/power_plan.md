@@ -88,7 +88,7 @@ output "plan_name" {
 ### Optional
 
 - `create_if_missing` (Boolean) When `true`, duplicate the plan template on the host (`powercfg /duplicatescheme`) when the desired plan is absent. Only well-known template GUIDs (`balanced`, `high_performance`, `power_saver`, `ultimate_performance` aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with `plan_not_found`. Defaults to `false`: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.
-- `restore_on_destroy` (Boolean) When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan.
+- `restore_on_destroy` (Boolean) When `true`, destroy re-activates the plan that was active at creation (or import) time and restores the captured setting values. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live power plan at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live power plan. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.
 - `settings` (Attributes List) Power setting overrides applied to the selected plan, in order. Only listed settings are managed; every other setting is left untouched. (see [below for nested schema](#nestedatt--settings))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
@@ -97,6 +97,7 @@ output "plan_name" {
 - `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`). Stable across power plan changes.
 - `plan_guid` (String) Resolved GUID of the active power plan as observed on the host.
 - `plan_name` (String) Localised display name (`ElementName`) of the active power plan as observed on the host. Informational only: never used for identity or drift.
+- `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 
 <a id="nestedatt--settings"></a>
 ### Nested Schema for `settings`

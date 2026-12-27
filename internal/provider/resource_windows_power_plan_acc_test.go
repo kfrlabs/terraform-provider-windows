@@ -317,7 +317,7 @@ resource "windows_power_plan" "imp" {
 				// informational text; plan keeps the configured
 				// spelling after apply but import has no prior
 				// config so it surfaces the observed GUID.
-				ImportStateVerifyIgnore: []string{"restore_on_destroy", "plan"},
+				ImportStateVerifyIgnore: []string{"restore_on_destroy", "restore_snapshot_captured", "plan"},
 			},
 		},
 	})

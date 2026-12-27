@@ -233,6 +233,7 @@ func TestAccWindowsPagefile_Basic(t *testing.T) {
 				ImportStateVerify: true,
 				ImportStateVerifyIgnore: []string{
 					"restore_on_destroy",
+					"restore_snapshot_captured",
 					"active_volumes",
 					"reboot_required",
 					"timeouts",

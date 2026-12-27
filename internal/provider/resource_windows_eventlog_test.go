@@ -133,18 +133,19 @@ func okModernEventLogState(name string) *winclient.EventLogState {
 
 func elObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                 tftypes.String,
-		"name":               tftypes.String,
-		"maximum_size_bytes": tftypes.Number,
-		"retention":          tftypes.String,
-		"enabled":            tftypes.Bool,
-		"log_file_path":      tftypes.String,
-		"restore_on_destroy": tftypes.Bool,
-		"log_type":           tftypes.String,
-		"is_classic_log":     tftypes.Bool,
-		"record_count":       tftypes.Number,
-		"file_size_bytes":    tftypes.Number,
-		"policy_override":    tftypes.Bool,
+		"id":                        tftypes.String,
+		"name":                      tftypes.String,
+		"maximum_size_bytes":        tftypes.Number,
+		"retention":                 tftypes.String,
+		"enabled":                   tftypes.Bool,
+		"log_file_path":             tftypes.String,
+		"restore_on_destroy":        tftypes.Bool,
+		"restore_snapshot_captured": tftypes.Bool,
+		"log_type":                  tftypes.String,
+		"is_classic_log":            tftypes.Bool,
+		"record_count":              tftypes.Number,
+		"file_size_bytes":           tftypes.Number,
+		"policy_override":           tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -169,19 +170,20 @@ func elNullTimeouts() tftypes.Value {
 
 func elObjBase() map[string]tftypes.Value {
 	return map[string]tftypes.Value{
-		"id":                 tftypes.NewValue(tftypes.String, "Application"),
-		"name":               tftypes.NewValue(tftypes.String, "Application"),
-		"maximum_size_bytes": elNullNum(),
-		"retention":          elNullStr(),
-		"enabled":            elNullBool(),
-		"log_file_path":      elNullStr(),
-		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, false),
-		"log_type":           elNullStr(),
-		"is_classic_log":     elNullBool(),
-		"record_count":       elNullNum(),
-		"file_size_bytes":    elNullNum(),
-		"policy_override":    elNullBool(),
-		"timeouts":           elNullTimeouts(),
+		"id":                        tftypes.NewValue(tftypes.String, "Application"),
+		"name":                      tftypes.NewValue(tftypes.String, "Application"),
+		"maximum_size_bytes":        elNullNum(),
+		"retention":                 elNullStr(),
+		"enabled":                   elNullBool(),
+		"log_file_path":             elNullStr(),
+		"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, false),
+		"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, false),
+		"log_type":                  elNullStr(),
+		"is_classic_log":            elNullBool(),
+		"record_count":              elNullNum(),
+		"file_size_bytes":           elNullNum(),
+		"policy_override":           elNullBool(),
+		"timeouts":                  elNullTimeouts(),
 	}
 }
 
@@ -1727,4 +1729,281 @@ func TestWindowsEventLogResource_Configure(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Errorf("unexpected error: %v", resp.Diagnostics)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore snapshot (#658): captured attribute, ModifyPlan detection,
+// re-baseline on Update, provenance meta, Delete origin messaging
+// ---------------------------------------------------------------------------
+
+func TestWindowsEventLogRestoreSnapshot658(t *testing.T) {
+	ctx := context.Background()
+	trueVal := map[string]tftypes.Value{"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true)}
+	diagJoined := func(d diag.Diagnostics) string { return strings.Join(elDiagSummaries(d), "\n") }
+
+	runModifyPlan := func(t *testing.T, planOver, stateOver map[string]tftypes.Value, seed []byte) (windowsEventLogModel, diag.Diagnostics) {
+		t.Helper()
+		r := &windowsEventLogResource{}
+		plan := elPlan(t, planOver)
+		req := resource.ModifyPlanRequest{
+			Config: elConfig(t, planOver),
+			Plan:   plan,
+			State:  elState(t, stateOver),
+		}
+		allocPrivate(t, &req)
+		if seed != nil {
+			if diags := req.Private.SetKey(ctx, eventLogPrivateKey, seed); diags.HasError() {
+				t.Fatalf("seed snapshot: %v", diags)
+			}
+		}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: plan.Schema, Raw: plan.Raw.Copy()}}
+		r.ModifyPlan(ctx, req, resp)
+		var m windowsEventLogModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m, resp.Diagnostics
+	}
+	snapRaw, _ := json.Marshal(okEventLogState("Application"))
+
+	t.Run("ModifyPlan true+absent warns and plans unknown", func(t *testing.T) {
+		m, diags := runModifyPlan(t, trueVal, trueVal, nil)
+		if !m.RestoreSnapshotCaptured.IsUnknown() {
+			t.Errorf("captured = %v, want unknown (forces re-baselining Update)", m.RestoreSnapshotCaptured)
+		}
+		if !strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("missing warning = %q", diagJoined(diags))
+		}
+	})
+	t.Run("ModifyPlan true+present plans true without warning", func(t *testing.T) {
+		m, diags := runModifyPlan(t, trueVal, trueVal, snapRaw)
+		if !m.RestoreSnapshotCaptured.ValueBool() {
+			t.Errorf("captured = %v, want true", m.RestoreSnapshotCaptured)
+		}
+		if strings.Contains(diagJoined(diags), "Destroy will not restore") {
+			t.Errorf("present snapshot must not warn, got %q", diagJoined(diags))
+		}
+	})
+	t.Run("ModifyPlan false plans false without warning", func(t *testing.T) {
+		m, diags := runModifyPlan(t, nil, nil, nil)
+		if m.RestoreSnapshotCaptured.ValueBool() || m.RestoreSnapshotCaptured.IsUnknown() {
+			t.Errorf("captured = %v, want known false", m.RestoreSnapshotCaptured)
+		}
+		if len(diags) != 0 {
+			t.Errorf("false flag must not diagnose, got %v", diags)
+		}
+	})
+	t.Run("ModifyPlan null plan/state is a no-op", func(t *testing.T) {
+		r := &windowsEventLogResource{}
+		s := windowsEventLogSchemaDefinition(ctx)
+		fullPlan := elPlan(t, trueVal)
+		nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(elObjType(), nil)}
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: s, Raw: fullPlan.Raw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Config: elConfig(t, trueVal), Plan: fullPlan, State: nullState}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("null-state ModifyPlan diags: %v", resp.Diagnostics)
+		}
+		if !resp.Plan.Raw.Equal(fullPlan.Raw) {
+			t.Error("null-state ModifyPlan must leave the plan untouched")
+		}
+		nullPlan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(elObjType(), nil)}
+		respDestroy := &resource.ModifyPlanResponse{Plan: nullPlan}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: nullPlan, State: elState(t, trueVal)}, respDestroy)
+		if respDestroy.Diagnostics.HasError() || !respDestroy.Plan.Raw.IsNull() {
+			t.Error("null-plan ModifyPlan must be a no-op")
+		}
+	})
+	t.Run("Read true+absent captured false + warning; present true; legacy fills", func(t *testing.T) {
+		// Absent: flag true, no private snapshot.
+		fc := &fakeEventLogClient{readOut: okEventLogState("Application")}
+		r := &windowsEventLogResource{el: fc}
+		req := resource.ReadRequest{State: elState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.ReadResponse{State: elState(t, nil)}
+		r.Read(ctx, req, resp)
+		var m windowsEventLogModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() {
+			t.Error("Read true+absent: captured must be false")
+		}
+		if !strings.Contains(diagJoined(resp.Diagnostics), "Destroy will not restore") {
+			t.Errorf("Read true+absent must warn, got %q", diagJoined(resp.Diagnostics))
+		}
+		// Present + legacy state (captured attr null in prior state): Read fills true.
+		fc2 := &fakeEventLogClient{readOut: okEventLogState("Application")}
+		r2 := &windowsEventLogResource{el: fc2}
+		legacyOver := map[string]tftypes.Value{
+			"restore_on_destroy":        tftypes.NewValue(tftypes.Bool, true),
+			"restore_snapshot_captured": tftypes.NewValue(tftypes.Bool, nil),
+		}
+		req2 := resource.ReadRequest{State: elState(t, legacyOver)}
+		allocPrivate(t, &req2)
+		if diags := req2.Private.SetKey(ctx, eventLogPrivateKey, snapRaw); diags.HasError() {
+			t.Fatalf("seed: %v", diags)
+		}
+		resp2 := &resource.ReadResponse{State: elState(t, nil)}
+		r2.Read(ctx, req2, resp2)
+		var m2 windowsEventLogModel
+		resp2.Diagnostics.Append(resp2.State.Get(ctx, &m2)...)
+		if !m2.RestoreSnapshotCaptured.ValueBool() {
+			t.Error("Read present (legacy state): captured must fill true")
+		}
+		if strings.Contains(diagJoined(resp2.Diagnostics), "Destroy will not restore") {
+			t.Errorf("Read present must not warn, got %q", diagJoined(resp2.Diagnostics))
+		}
+	})
+	t.Run("Update re-baseline captures and warns", func(t *testing.T) {
+		fc := &fakeEventLogClient{readOut: okEventLogState("Application"), applyOut: okEventLogState("Application")}
+		r := &windowsEventLogResource{el: fc}
+		req := resource.UpdateRequest{Plan: elPlan(t, trueVal), State: elState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", elDiagSummaries(resp.Diagnostics))
+		}
+		if fc.applyCalls != 1 {
+			t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+		}
+		var m windowsEventLogModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() {
+			t.Error("re-baseline Update final captured must be true")
+		}
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined") || !strings.Contains(diagJoined(resp.Diagnostics), "pre-Terraform values were never captured") {
+			t.Errorf("re-baseline warning missing, got %q", diagJoined(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginRebaseline {
+			t.Errorf("meta origin = %q, want rebaseline", meta.Origin)
+		}
+	})
+	t.Run("Update re-baseline capture failure aborts before Apply", func(t *testing.T) {
+		fc := &fakeEventLogClient{
+			readErr:  winclient.NewEventLogError(winclient.EventLogErrorAccessDenied, "denied", nil, nil),
+			applyOut: okEventLogState("Application"),
+		}
+		r := &windowsEventLogResource{el: fc}
+		req := resource.UpdateRequest{Plan: elPlan(t, trueVal), State: elState(t, trueVal)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("capture failure must error")
+		}
+		if fc.applyCalls != 0 {
+			t.Error("host must not be changed when the re-baseline capture fails")
+		}
+	})
+	t.Run("Update late-enable has no re-baseline warning", func(t *testing.T) {
+		fc := &fakeEventLogClient{readOut: okEventLogState("Application"), applyOut: okEventLogState("Application")}
+		r := &windowsEventLogResource{el: fc}
+		req := resource.UpdateRequest{Plan: elPlan(t, trueVal), State: elState(t, nil)}
+		allocPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", elDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsEventLogModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if !m.RestoreSnapshotCaptured.ValueBool() {
+			t.Error("late-enable final captured must be true")
+		}
+		if strings.Contains(diagJoined(resp.Diagnostics), "re-baselined") {
+			t.Errorf("late-enable must not warn re-baseline, got %q", diagJoined(resp.Diagnostics))
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginLateEnable {
+			t.Errorf("meta origin = %q, want late_enable", meta.Origin)
+		}
+	})
+	t.Run("Create captured follows the flag, meta create", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			plan map[string]tftypes.Value
+			want bool
+		}{
+			{"flag false", nil, false},
+			{"flag true", trueVal, true},
+		} {
+			fc := &fakeEventLogClient{readOut: okEventLogState("Application"), applyOut: okEventLogState("Application")}
+			r := &windowsEventLogResource{el: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+			allocPrivate(t, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: elPlan(t, tc.plan)}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("%s Create diags: %v", tc.name, elDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsEventLogModel
+			resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+			if m.RestoreSnapshotCaptured.ValueBool() != tc.want {
+				t.Errorf("%s: captured = %v, want %v", tc.name, m.RestoreSnapshotCaptured.ValueBool(), tc.want)
+			}
+			meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey)
+			if tc.want && meta.Origin != restoreOriginCreate {
+				t.Errorf("%s: meta origin = %q, want create", tc.name, meta.Origin)
+			}
+			if !tc.want && meta.Origin != restoreOriginUnknown {
+				t.Errorf("%s: meta = %+v, want absent/unknown", tc.name, meta)
+			}
+		}
+	})
+	t.Run("Import captured false + meta import", func(t *testing.T) {
+		fc := &fakeEventLogClient{readOut: okEventLogState("Application")}
+		r := &windowsEventLogResource{el: fc}
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: windowsEventLogSchemaDefinition(ctx)}}
+		allocPrivate(t, resp)
+		r.ImportState(ctx, resource.ImportStateRequest{ID: "Application"}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Import diags: %v", elDiagSummaries(resp.Diagnostics))
+		}
+		var m windowsEventLogModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &m)...)
+		if m.RestoreSnapshotCaptured.ValueBool() {
+			t.Error("import captured must be false (model flag is false)")
+		}
+		if meta := getRestoreSnapshotMeta(ctx, resp.Private.GetKey); meta.Origin != restoreOriginImport {
+			t.Errorf("meta origin = %q, want import", meta.Origin)
+		}
+	})
+	t.Run("Delete origin messages rebaseline and legacy", func(t *testing.T) {
+		metaRaw, _ := encodeRestoreSnapshotMeta(restoreSnapshotMeta{Origin: restoreOriginRebaseline, CapturedAt: "2026-12-27T01:02:03Z"})
+		fc := &fakeEventLogClient{restoreOut: okEventLogState("Application")}
+		r := &windowsEventLogResource{el: fc}
+		req := resource.DeleteRequest{State: elState(t, trueVal)}
+		allocPrivate(t, &req)
+		_ = req.Private.SetKey(ctx, eventLogPrivateKey, snapRaw)
+		_ = req.Private.SetKey(ctx, restoreSnapshotMetaPrivateKey, metaRaw)
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Delete diags: %v", elDiagSummaries(resp.Diagnostics))
+		}
+		if !strings.Contains(diagJoined(resp.Diagnostics), "re-baselined at 2026-12-27T01:02:03Z") {
+			t.Errorf("Delete must carry the re-baseline origin line, got %q", diagJoined(resp.Diagnostics))
+		}
+		// Legacy: snapshot without meta -> no origin line, restore still runs.
+		fc2 := &fakeEventLogClient{restoreOut: okEventLogState("Application")}
+		r2 := &windowsEventLogResource{el: fc2}
+		req2 := resource.DeleteRequest{State: elState(t, trueVal)}
+		allocPrivate(t, &req2)
+		_ = req2.Private.SetKey(ctx, eventLogPrivateKey, snapRaw)
+		resp2 := &resource.DeleteResponse{}
+		r2.Delete(ctx, req2, resp2)
+		if resp2.Diagnostics.HasError() {
+			t.Fatalf("legacy Delete diags: %v", elDiagSummaries(resp2.Diagnostics))
+		}
+		if strings.Contains(diagJoined(resp2.Diagnostics), "Restoring values") {
+			t.Errorf("legacy Delete must not add an origin line, got %q", diagJoined(resp2.Diagnostics))
+		}
+	})
+	t.Run("schema attr is computed-only", func(t *testing.T) {
+		s := windowsEventLogSchemaDefinition(ctx)
+		attr, ok := s.Attributes["restore_snapshot_captured"].(schema.BoolAttribute)
+		if !ok || !attr.Computed || attr.Optional || attr.Required {
+			t.Errorf("restore_snapshot_captured = %+v ok=%v, want Computed-only", attr, ok)
+		}
+	})
 }

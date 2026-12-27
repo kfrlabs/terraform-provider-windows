@@ -44,6 +44,7 @@ var (
 	_ resource.Resource                = (*windowsTimezoneResource)(nil)
 	_ resource.ResourceWithConfigure   = (*windowsTimezoneResource)(nil)
 	_ resource.ResourceWithImportState = (*windowsTimezoneResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*windowsTimezoneResource)(nil)
 )
 
 // NewWindowsTimezoneResource is the constructor registered in provider.go.
@@ -72,16 +73,17 @@ const timezonePrivateKey = "original_state"
 // ID is anchored on MachineID (HKLM MachineGuid): it survives zone changes
 // and is refreshed from the live host on every Read.
 type windowsTimezoneModel struct {
-	ID                     types.String   `tfsdk:"id"`
-	TimezoneID             types.String   `tfsdk:"timezone_id"`
-	DaylightSavingDisabled types.Bool     `tfsdk:"daylight_saving_disabled"`
-	DisplayName            types.String   `tfsdk:"display_name"`
-	BaseUTCOffset          types.String   `tfsdk:"base_utc_offset"`
-	SupportsDST            types.Bool     `tfsdk:"supports_daylight_saving_time"`
-	CurrentUTCOffset       types.String   `tfsdk:"current_utc_offset"`
-	TzautoupdateEnabled    types.Bool     `tfsdk:"tzautoupdate_enabled"`
-	RestoreOnDestroy       types.Bool     `tfsdk:"restore_on_destroy"`
-	Timeouts               timeouts.Value `tfsdk:"timeouts"`
+	ID                      types.String   `tfsdk:"id"`
+	TimezoneID              types.String   `tfsdk:"timezone_id"`
+	DaylightSavingDisabled  types.Bool     `tfsdk:"daylight_saving_disabled"`
+	DisplayName             types.String   `tfsdk:"display_name"`
+	BaseUTCOffset           types.String   `tfsdk:"base_utc_offset"`
+	SupportsDST             types.Bool     `tfsdk:"supports_daylight_saving_time"`
+	CurrentUTCOffset        types.String   `tfsdk:"current_utc_offset"`
+	TzautoupdateEnabled     types.Bool     `tfsdk:"tzautoupdate_enabled"`
+	RestoreOnDestroy        types.Bool     `tfsdk:"restore_on_destroy"`
+	RestoreSnapshotCaptured types.Bool     `tfsdk:"restore_snapshot_captured"`
+	Timeouts                timeouts.Value `tfsdk:"timeouts"`
 }
 
 // timezoneIDValidator rejects IANA-style IDs containing "/". Windows time
@@ -190,12 +192,18 @@ func windowsTimezoneSchemaDefinition(ctx context.Context) schema.Schema {
 				Description:         "Whether the tzautoupdate service may change the time zone automatically. When true, every operation warns.",
 				MarkdownDescription: "Whether the `tzautoupdate` service may change the time zone automatically. When `true`, every operation warns that Windows can move the zone out from under Terraform.",
 			},
+			"restore_snapshot_captured": schema.BoolAttribute{
+				Computed:            true,
+				Description:         "Whether a usable restore snapshot is currently captured. True only when `restore_on_destroy` is true and a usable snapshot is present, so destroy will restore the captured values; false otherwise. If `restore_on_destroy` is true but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+				MarkdownDescription: "Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.",
+			},
+
 			"restore_on_destroy": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values.",
-				MarkdownDescription: "When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values.",
+				Description:         "When true, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to false: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with restore_on_destroy=false (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
+				MarkdownDescription: "When `true`, destroy re-applies the pre-existing time zone values captured at creation (or import) time. Defaults to `false`: destroy makes no remote change. Enabling it after creation snapshots the current live time zone values at that update (not the original pre-Terraform state). The restore snapshot is dropped whenever an update runs with `restore_on_destroy=false` (including an import-time snapshot on the first such update); a later enablement captures the then-live time zone values. If the provider is upgraded while restore_on_destroy is already true and no snapshot exists, the next apply captures the current values as a re-baseline (pre-Terraform values cannot be recovered); on older provider versions toggling restore_on_destroy false to true forces the same capture.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -205,6 +213,26 @@ func windowsTimezoneSchemaDefinition(ctx context.Context) schema.Schema {
 			"timeouts": timeoutsAttribute(ctx, tzTimeoutsOpts),
 		},
 	}
+}
+
+// ModifyPlan (#658) plans restore_snapshot_captured deterministically: a known
+// true flag with a usable private snapshot plans true, a true flag without one
+// warns and plans unknown (forcing the one-time re-baselining Update), and a
+// false flag plans false. Null plan/state (create/destroy) is a no-op.
+func (r *windowsTimezoneResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	flag, decided := plannedRestoreOnDestroyFlag(ctx, req.Config, req.Plan)
+	if !decided {
+		return
+	}
+	usable := false
+	if req.Private != nil {
+		snap, ok := getTimezoneSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	applyRestoreSnapshotPlanValue(ctx, resp, flag, usable)
 }
 
 // Configure extracts the shared *winclient.Client from provider data.
@@ -251,6 +279,10 @@ func (r *windowsTimezoneResource) ImportState(ctx context.Context, req resource.
 		addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
 		return
 	}
+	if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginImport); err != nil {
+		addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
+		return
+	}
 
 	m := modelFromTimezoneState(live, windowsTimezoneModel{})
 	// Import starts from no prior state, so there are no user-configured
@@ -259,6 +291,7 @@ func (r *windowsTimezoneResource) ImportState(ctx context.Context, req resource.
 	// null instead (the subsequent Read fills in the configured values).
 	m.Timeouts = tzNullTimeouts()
 	m.RestoreOnDestroy = types.BoolValue(false)
+	m.RestoreSnapshotCaptured = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -285,6 +318,7 @@ func (r *windowsTimezoneResource) Create(ctx context.Context, req resource.Creat
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		pre, err := r.tz.Read(ctx)
 		if err != nil {
@@ -295,6 +329,11 @@ func (r *windowsTimezoneResource) Create(ctx context.Context, req resource.Creat
 			addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
 			return
 		}
+		if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, restoreOriginCreate); err != nil {
+			addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
+			return
+		}
+		usableAfter = true
 	}
 
 	in := winclient.TimezoneInput{
@@ -315,6 +354,7 @@ func (r *windowsTimezoneResource) Create(ctx context.Context, req resource.Creat
 		return
 	}
 	final := modelFromTimezoneState(state, plan)
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	maybeWarnTzautoupdate(&resp.Diagnostics, final)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
@@ -343,6 +383,15 @@ func (r *windowsTimezoneResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 	final := modelFromTimezoneState(live, state)
+	usable := false
+	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
+		snap, ok := getTimezoneSnapshot(ctx, req.Private.GetKey)
+		usable = ok && snap != nil
+	}
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
+	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
+		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
+	}
 	maybeWarnTzautoupdate(&resp.Diagnostics, final)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
@@ -380,15 +429,22 @@ func (r *windowsTimezoneResource) Update(ctx context.Context, req resource.Updat
 	// happens before Set so the snapshot is the pre-existing state; a
 	// capture failure aborts before any host change. With the flag
 	// false the snapshot is not carried forward (dropped).
+	usableAfter := false
 	if plan.RestoreOnDestroy.ValueBool() {
 		snap, ok := getTimezoneSnapshot(ctx, req.Private.GetKey)
-		if ok && snap != nil {
+		usableBefore := ok && snap != nil
+		if usableBefore {
 			// Carry the existing snapshot forward verbatim; never
 			// replace it with the pre-update state.
 			if err := setTimezoneSnapshot(ctx, resp.Private.SetKey, snap); err != nil {
 				addTimezoneDiag(&resp.Diagnostics, "Error carrying forward pre-existing windows_timezone state", err)
 				return
 			}
+			if err := carryRestoreSnapshotMeta(ctx, req.Private.GetKey, resp.Private.SetKey); err != nil {
+				addTimezoneDiag(&resp.Diagnostics, "Error carrying forward pre-existing windows_timezone state", err)
+				return
+			}
+			usableAfter = true
 		} else {
 			pre, err := r.tz.Read(ctx)
 			if err != nil {
@@ -399,6 +455,15 @@ func (r *windowsTimezoneResource) Update(ctx context.Context, req resource.Updat
 				addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
 				return
 			}
+			origin := restoreSnapshotCaptureOrigin(prior.RestoreOnDestroy, usableBefore)
+			if err := setRestoreSnapshotMeta(ctx, resp.Private.SetKey, origin); err != nil {
+				addTimezoneDiag(&resp.Diagnostics, "Error capturing pre-existing windows_timezone state", err)
+				return
+			}
+			if origin == restoreOriginRebaseline {
+				addRestoreSnapshotRebaselineWarning(&resp.Diagnostics)
+			}
+			usableAfter = true
 		}
 	}
 
@@ -420,6 +485,7 @@ func (r *windowsTimezoneResource) Update(ctx context.Context, req resource.Updat
 		return
 	}
 	final := modelFromTimezoneState(state, plan)
+	final.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
 	maybeWarnTzautoupdate(&resp.Diagnostics, final)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
@@ -470,6 +536,10 @@ func (r *windowsTimezoneResource) Delete(ctx context.Context, req resource.Delet
 				"(the resource may predate snapshotting or the snapshot was lost). Leaving the host untouched.",
 		)
 		return
+	}
+
+	if req.Private != nil {
+		addRestoreSnapshotOriginWarning(&resp.Diagnostics, getRestoreSnapshotMeta(ctx, req.Private.GetKey))
 	}
 
 	if _, err := r.tz.Set(ctx, winclient.TimezoneInput{
@@ -558,16 +628,21 @@ func modelFromTimezoneState(state *winclient.TimezoneState, prior windowsTimezon
 	if restore.IsNull() || restore.IsUnknown() {
 		restore = types.BoolValue(false)
 	}
+	captured := prior.RestoreSnapshotCaptured
+	if captured.IsNull() || captured.IsUnknown() {
+		captured = types.BoolValue(false)
+	}
 	return windowsTimezoneModel{
-		ID:                     types.StringValue(state.MachineID),
-		TimezoneID:             timezoneID,
-		DaylightSavingDisabled: daylight,
-		DisplayName:            types.StringValue(state.DisplayName),
-		BaseUTCOffset:          types.StringValue(state.BaseUTCOffset),
-		SupportsDST:            types.BoolValue(state.SupportsDaylightSavingTime),
-		CurrentUTCOffset:       types.StringValue(state.CurrentUTCOffset),
-		TzautoupdateEnabled:    types.BoolValue(state.TzautoupdateEnabled),
-		RestoreOnDestroy:       restore,
+		ID:                      types.StringValue(state.MachineID),
+		TimezoneID:              timezoneID,
+		DaylightSavingDisabled:  daylight,
+		DisplayName:             types.StringValue(state.DisplayName),
+		BaseUTCOffset:           types.StringValue(state.BaseUTCOffset),
+		SupportsDST:             types.BoolValue(state.SupportsDaylightSavingTime),
+		CurrentUTCOffset:        types.StringValue(state.CurrentUTCOffset),
+		TzautoupdateEnabled:     types.BoolValue(state.TzautoupdateEnabled),
+		RestoreOnDestroy:        restore,
+		RestoreSnapshotCaptured: captured,
 		// Preserve the user-configured per-operation timeouts across the
 		// projection (Set overwrites the full state object).
 		Timeouts: prior.Timeouts,
