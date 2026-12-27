@@ -133,7 +133,6 @@ func psParseSubstitute(body, adv string) string {
 		"@@HIVE@@", psQuote(adv),
 		"@@PSTORE@@", psQuote(adv),
 		"@@SUBKEY@@", psQuote(adv),
-		"@@VALUE@@", psQuote(adv),
 		"@@SCOPE@@", psQuote(adv),
 		"@@KIND@@", psQuote(adv),
 		"@@ID@@", psQuote(adv),
@@ -447,13 +446,14 @@ func psParseRegistry() []psParseBuilder {
 			return psDirectoryHeader + "\n" + psParseSubstitute(psDirectoryDeleteBody, s) + "\n" + call + "\n", nil
 		}},
 		{Name: "psEnvVarSetBody", Render: func(s string) (string, error) {
+			// #664: the value no longer travels in the script body (stdin
+			// JSON), so there is no value placeholder to render.
 			repl := strings.NewReplacer(
 				"@@HIVE_IDENT@@", "LocalMachine",
 				"@@SUBKEY@@", psQuote(s),
 				"@@SCOPE@@", psQuote("Machine"),
 				"@@SCOPE_RAW@@", "Machine",
 				"@@NAME@@", psQuote(s),
-				"@@VALUE@@", psQuote(s),
 				"@@EXPAND@@", "$true",
 			)
 			return psEnvVarHeader + "\n" + repl.Replace(psEnvVarSetBody), nil

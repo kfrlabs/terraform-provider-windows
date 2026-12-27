@@ -25,7 +25,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -197,36 +196,41 @@ func windowsEnvVarSchemaDefinition(ctx context.Context) schema.Schema {
 					"contain `%VAR%` tokens; they are stored as-is and read back unexpanded. " +
 					"Exactly one of `value` / `value_wo` must be set. Sensitive: redacted in " +
 					"plan/apply output (the value still persists in state — use `value_wo` to " +
-					"keep it out of state entirely).",
+					"keep it out of state entirely). State imported by provider versions " +
+					"before #664 may already contain the observed value; that history " +
+					"cannot be un-leaked — rotate the secret and purge the affected " +
+					"state history (including state backups and logs).",
 			},
 			"value_wo": schema.StringAttribute{
 				Optional:  true,
 				Sensitive: true,
 				WriteOnly: true,
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
 				Validators: []validator.String{
 					stringvalidator.AlsoRequires(path.MatchRoot("value_wo_version")),
 				},
 				MarkdownDescription: "Write-only value of the environment variable (TPF v1.14+ WriteOnly). " +
 					"The plaintext is never persisted in state — state keeps `value` null in this mode. " +
 					"Exactly one of `value` / `value_wo` must be set, and `value_wo` requires " +
-					"`value_wo_version`: bump the version (which forces replacement) to rotate the " +
-					"value; changing only the write-only value without bumping the version is a no-op.",
+					"`value_wo_version`. Rotation requires bumping `value_wo_version`: a changed " +
+					"value alone produces no plan diff (WriteOnly values are undetectable " +
+					"state-side), while bumping the version rotates the value in place via " +
+					"Update with the configured value (no replacement). Changing only the " +
+					"write-only value without bumping the version is a no-op.",
 			},
 			"value_wo_version": schema.Int64Attribute{
 				Optional: true,
-				PlanModifiers: []planmodifier.Int64{
-					int64planmodifier.RequiresReplace(),
-				},
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
 					int64validator.AlsoRequires(path.MatchRoot("value_wo")),
 				},
-				MarkdownDescription: "Version counter for `value_wo` rotation. Bump to replace the variable " +
-					"with the new write-only value. Conventionally starts at `1`. Changing only the " +
-					"write-only value without bumping the version leaves the stored value untouched.",
+				MarkdownDescription: "Version counter for `value_wo` rotation. Bump to rotate the " +
+					"value in place via Update. Conventionally starts at `1`. Changing only " +
+					"the write-only value without bumping the version leaves the stored " +
+					"value untouched: a changed WriteOnly value alone produces no plan " +
+					"diff. After `terraform import` this holds the state-only sentinel " +
+					"`0` (never a valid configured value, which must be at least `1`); " +
+					"setting `value` — or `value_wo` with a version of at least `1` — " +
+					"before the first apply reconciles the imported variable in place.",
 			},
 			"scope": schema.StringAttribute{
 				Required: true,
@@ -636,6 +640,15 @@ func (r *windowsEnvVarResource) Delete(ctx context.Context, req resource.DeleteR
 // ID format: "<scope>:<name>"  (e.g. "machine:JAVA_HOME" or "user:MY_VAR").
 // Splits on the first colon (ADR-EV-4). Returns a Terraform error (not
 // RemoveResource) when the variable does not exist (EC-10).
+//
+// #664: the observed value is NOT persisted in imported state (it may be a
+// secret). State instead carries value=null and the state-only sentinel
+// value_wo_version=0 — below the configured AtLeast(1) floor, so it is
+// never a valid configured value and the first apply always diffs. The
+// following Read does not report the observed value as drift either: the
+// Read gate (version non-null, including the 0 sentinel) keeps value null
+// until the operator configures `value`, or `value_wo` with a version,
+// which the first apply then reconciles in place via Update.
 func (r *windowsEnvVarResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	// #568: bound the import remote calls with the resource default.
 	ctx, cancel := context.WithTimeout(ctx, envVarDefaultTimeout)
@@ -696,16 +709,31 @@ func (r *windowsEnvVarResource) ImportState(ctx context.Context, req resource.Im
 		return
 	}
 
+	// #664: never persist the observed value in imported state. value stays
+	// null and value_wo_version carries the state-only sentinel 0 (below
+	// the configured AtLeast(1) floor): the first apply — with `value`, or
+	// `value_wo` plus a version >= 1 — therefore always diffs and
+	// reconciles the variable in place, with no delete/blank/replace.
+	resp.Diagnostics.AddWarning(
+		"Imported environment variable value not stored in state",
+		fmt.Sprintf(
+			"The observed value of %q (scope=%q) was NOT stored in state, so the imported secret is not persisted by this import. "+
+				"Before the next apply, set `value`, or set `value_wo` together with `value_wo_version` (>= 1). "+
+				"The first apply reconciles the variable in place (no delete, blanking, or replacement).",
+			name, string(scope),
+		),
+	)
+
 	model := windowsEnvVarModel{
 		ID:             types.StringValue(envVarID(scope, name)),
 		Scope:          types.StringValue(string(scope)),
 		Name:           types.StringValue(name),
-		Value:          types.StringValue(evState.Value),
+		Value:          types.StringNull(),
 		ValueWO:        types.StringNull(),
-		ValueWOVersion: types.Int64Null(),
+		ValueWOVersion: types.Int64Value(0),
 		Expand:         types.BoolValue(evState.Expand),
-		// Import starts from no prior state: use a schema-typed null (the
-		// subsequent Read fills in the configured values).
+		// Import starts from no prior state: use a schema-typed null (a
+		// zero timeouts.Value without attribute types would be rejected).
 		Timeouts: evNullTimeouts(),
 	}
 
