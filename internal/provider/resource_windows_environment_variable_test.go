@@ -23,7 +23,7 @@
 //	Update (error)       — client error produces diagnostic
 //	Delete (happy path)  — Delete called
 //	Delete (error)       — client error produces diagnostic
-//	ImportState (happy)  — full model populated from client
+//	ImportState (happy)  — model populated from client; observed value NOT stored (#664)
 //	ImportState (bad ID) — EC-10 / EC-13 diagnostic errors
 //	ImportState (not found) — EC-10 error not RemoveResource
 //	ImportState (scope)  — unknown scope diagnostic
@@ -61,6 +61,7 @@ type fakeEnvVarClient struct {
 	deleteErr error
 
 	lastSetInput    winclient.EnvVarInput
+	setCalls        int
 	lastReadScope   winclient.EnvVarScope
 	lastReadName    string
 	lastDeleteScope winclient.EnvVarScope
@@ -69,6 +70,7 @@ type fakeEnvVarClient struct {
 }
 
 func (f *fakeEnvVarClient) Set(_ context.Context, input winclient.EnvVarInput) (*winclient.EnvVarState, error) {
+	f.setCalls++
 	f.lastSetInput = input
 	return f.setOut, f.setErr
 }
@@ -405,6 +407,52 @@ func TestEnvVarSchema_ValueSensitivityAndWriteOnly(t *testing.T) {
 	}
 	if _, ok := s.Attributes["value_wo_version"]; !ok {
 		t.Error("schema missing value_wo_version")
+	}
+}
+
+// #664: write-only rotation is in-place via Update — neither value_wo nor
+// value_wo_version may carry RequiresReplace (that forced a
+// destroy/recreate, leaving a window with the variable deleted/blanked).
+// name and scope keep RequiresReplace (ForceNew).
+func TestEnvVarSchema_RequiresReplaceOnlyNameAndScope(t *testing.T) {
+	s := windowsEnvVarSchemaDefinition(context.Background())
+	attrRequiresReplace := func(name string) bool {
+		t.Helper()
+		attr, ok := s.Attributes[name]
+		if !ok {
+			t.Fatalf("schema missing attribute %q", name)
+		}
+		var descs []string
+		switch v := attr.(type) {
+		case rschema.StringAttribute:
+			for _, m := range v.PlanModifiers {
+				descs = append(descs, m.Description(context.Background()), m.MarkdownDescription(context.Background()))
+			}
+		case rschema.Int64Attribute:
+			for _, m := range v.PlanModifiers {
+				descs = append(descs, m.Description(context.Background()), m.MarkdownDescription(context.Background()))
+			}
+		default:
+			t.Fatalf("attribute %q is %T, want String/Int64 attribute", name, attr)
+		}
+		for _, d := range descs {
+			// RequiresReplace() describes itself as destroy-and-recreate.
+			l := strings.ToLower(d)
+			if strings.Contains(l, "recreate") || strings.Contains(l, "replace") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, name := range []string{"name", "scope"} {
+		if !attrRequiresReplace(name) {
+			t.Errorf("%s must keep RequiresReplace (ForceNew)", name)
+		}
+	}
+	for _, name := range []string{"value_wo", "value_wo_version"} {
+		if attrRequiresReplace(name) {
+			t.Errorf("%s must NOT have RequiresReplace (#664: rotation is in-place via Update)", name)
+		}
 	}
 }
 
@@ -841,6 +889,54 @@ func TestEnvVarImportState_HappyPath_Machine(t *testing.T) {
 	}
 }
 
+// #664: import must not persist the observed (possibly secret) value in
+// state. It stores value=null plus the state-only sentinel
+// value_wo_version=0 (below the configured AtLeast(1) floor so the first
+// apply always diffs), keeps the observed non-secret fields, and warns.
+func TestEnvVarImportState_DoesNotPersistObservedValue(t *testing.T) {
+	const canary = "canary-observed-secret-664"
+	fake := &fakeEnvVarClient{readOut: &winclient.EnvVarState{
+		Scope:  winclient.EnvVarScopeMachine,
+		Name:   "JAVA_HOME",
+		Value:  canary,
+		Expand: true,
+	}}
+	r := &windowsEnvVarResource{client: fake}
+
+	resp := &resource.ImportStateResponse{
+		State: tfsdk.State{Schema: windowsEnvVarSchemaDefinition(context.Background())},
+	}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: "machine:JAVA_HOME"}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	foundWarning := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning && strings.Contains(d.Summary(), "not stored in state") {
+			foundWarning = true
+		}
+	}
+	if !foundWarning {
+		t.Errorf("import must warn that the observed value was not stored, got: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsEnvVarModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("imported state value must be null (observed secret %q not persisted), got %q", canary, m.Value.ValueString())
+	}
+	if m.ValueWOVersion.IsNull() || m.ValueWOVersion.ValueInt64() != 0 {
+		t.Errorf("imported state value_wo_version must be the 0 sentinel, got %v", m.ValueWOVersion)
+	}
+	if m.ID.ValueString() != "machine:JAVA_HOME" || m.Name.ValueString() != "JAVA_HOME" || m.Scope.ValueString() != "machine" {
+		t.Errorf("imported identity fields wrong: %+v", m)
+	}
+	if !m.Expand.ValueBool() {
+		t.Error("imported expand must carry the observed kind (true)")
+	}
+}
+
 func TestEnvVarImportState_HappyPath_User(t *testing.T) {
 	state := &winclient.EnvVarState{
 		Scope:  winclient.EnvVarScopeUser,
@@ -1269,6 +1365,40 @@ func TestEnvVarRead_WriteOnlyKeepsValueNull(t *testing.T) {
 	}
 }
 
+// #664: Read after import (state-only sentinel version 0, value null) must
+// keep value null — the gate checks IsNull/IsUnknown only, so the known 0
+// sentinel takes the write-only branch. The observed secret is not written
+// back into state and no drift is reported via a refreshed plain value.
+func TestEnvVarRead_AfterImportSentinelKeepsValueNull(t *testing.T) {
+	fake := &fakeEnvVarClient{readOut: &winclient.EnvVarState{
+		Scope:  winclient.EnvVarScopeMachine,
+		Name:   "JAVA_HOME",
+		Value:  "canary-observed-secret-664",
+		Expand: false,
+	}}
+	r := &windowsEnvVarResource{client: fake}
+	prior := evState(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 0),
+	})
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: prior.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("Read after import must keep value null, got %q", m.Value.ValueString())
+	}
+	if m.ValueWOVersion.IsNull() || m.ValueWOVersion.ValueInt64() != 0 {
+		t.Errorf("state must preserve the 0 sentinel version, got %v", m.ValueWOVersion)
+	}
+}
+
 // #574: plain-value mode still round-trips the observed value.
 func TestEnvVarRead_PlainValueRefreshes(t *testing.T) {
 	fake := &fakeEnvVarClient{readOut: okEvState()}
@@ -1330,6 +1460,196 @@ func TestEnvVarUpdate_WriteOnlyKeepsValueNull(t *testing.T) {
 	}
 	if m.ValueWOVersion.ValueInt64() != 1 {
 		t.Errorf("state must carry value_wo_version=1, got %v", m.ValueWOVersion)
+	}
+}
+
+// #664: bumping value_wo_version (1 -> 2) rotates the write-only value in
+// place via Update: exactly one Set with the new configured secret, zero
+// Delete (no destroy/recreate window), and state keeps value null at v2.
+func TestEnvVarUpdate_WriteOnlyVersionBumpInPlace(t *testing.T) {
+	fake := &fakeEnvVarClient{setOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	s := windowsEnvVarSchemaDefinition(context.Background())
+
+	plan := evPlan(t, map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 2),
+	})
+	config := tfsdk.Config{Schema: s, Raw: evObj(map[string]tftypes.Value{
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, "rotated-secret"),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 2),
+	})}
+	req := resource.UpdateRequest{Plan: plan, Config: config, State: evState(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s}}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	if fake.setCalls != 1 {
+		t.Errorf("version bump must call Set exactly once (in-place Update), got %d calls", fake.setCalls)
+	}
+	if fake.lastSetInput.Value != "rotated-secret" {
+		t.Errorf("Update must forward the new configured write-only secret, got %q", fake.lastSetInput.Value)
+	}
+	if fake.deleteCalled {
+		t.Error("in-place rotation must never call Delete (no absent/blank window)")
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("write-only rotation must keep state value null, got %q", m.Value.ValueString())
+	}
+	if m.ValueWOVersion.IsNull() || m.ValueWOVersion.ValueInt64() != 2 {
+		t.Errorf("state must carry value_wo_version=2, got %v", m.ValueWOVersion)
+	}
+}
+
+// #664: import -> WO adoption. State carries the sentinel version 0 with
+// value null; a config of value_wo + version 1 diffs against it (the
+// sentinel is below every valid configured version) and the first apply
+// reconciles in place via Update: one Set with the configured secret, no
+// Delete.
+func TestEnvVarUpdate_ImportSentinelWOAdoptionInPlace(t *testing.T) {
+	fake := &fakeEnvVarClient{setOut: okEvState()}
+	r := &windowsEnvVarResource{client: fake}
+	s := windowsEnvVarSchemaDefinition(context.Background())
+
+	plan := evPlan(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})
+	config := tfsdk.Config{Schema: s, Raw: evObj(map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo":         tftypes.NewValue(tftypes.String, "adopted-secret"),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 1),
+	})}
+	req := resource.UpdateRequest{Plan: plan, Config: config, State: evState(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 0),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s}}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	if fake.setCalls != 1 {
+		t.Errorf("first WO apply after import must call Set exactly once, got %d calls", fake.setCalls)
+	}
+	if fake.lastSetInput.Value != "adopted-secret" {
+		t.Errorf("Update must forward the configured write-only secret, got %q", fake.lastSetInput.Value)
+	}
+	if fake.deleteCalled {
+		t.Error("import adoption must reconcile in place, never call Delete")
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.Value.IsNull() {
+		t.Errorf("adopted write-only state must keep value null, got %q", m.Value.ValueString())
+	}
+	if m.ValueWOVersion.IsNull() || m.ValueWOVersion.ValueInt64() != 1 {
+		t.Errorf("state must carry value_wo_version=1 after adoption, got %v", m.ValueWOVersion)
+	}
+}
+
+// #664: import -> plain adoption (reviewer-requested counterpart to the WO
+// adoption above). State carries the sentinel version 0 with value null; a
+// config with a plain `value` (and no WO attributes) diffs against it and
+// the first apply reconciles in place via Update: one Set with the plain
+// value, no Delete, and the sentinel is cleared (version back to null) in
+// the resulting state. A follow-up Read with the adopted state must then
+// take the plain branch of the Read gate (version null) and refresh the
+// observed value, instead of keeping value null as the WO gate would.
+func TestEnvVarUpdate_ImportSentinelPlainAdoptionInPlace(t *testing.T) {
+	const canaryPlain = "adopted-plain-value-664"
+	fake := &fakeEnvVarClient{setOut: &winclient.EnvVarState{
+		Scope:  winclient.EnvVarScopeMachine,
+		Name:   "JAVA_HOME",
+		Value:  canaryPlain,
+		Expand: false,
+	}}
+	r := &windowsEnvVarResource{client: fake}
+	s := windowsEnvVarSchemaDefinition(context.Background())
+
+	plan := evPlan(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, canaryPlain),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+	})
+	config := tfsdk.Config{Schema: s, Raw: evObj(map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, canaryPlain),
+		"value_wo":         tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, nil),
+	})}
+	req := resource.UpdateRequest{Plan: plan, Config: config, State: evState(t, map[string]tftypes.Value{
+		"id":               tftypes.NewValue(tftypes.String, "machine:JAVA_HOME"),
+		"value":            tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version": tftypes.NewValue(tftypes.Number, 0),
+	})}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s}}
+	r.Update(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", evDiagSummaries(resp.Diagnostics))
+	}
+	if fake.setCalls != 1 {
+		t.Errorf("first plain apply after import must call Set exactly once, got %d calls", fake.setCalls)
+	}
+	if fake.lastSetInput.Value != canaryPlain {
+		t.Errorf("Update must forward the configured plain value, got %q", fake.lastSetInput.Value)
+	}
+	if fake.deleteCalled {
+		t.Error("plain import adoption must reconcile in place, never call Delete")
+	}
+	var m windowsEnvVarModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.Value.IsNull() || m.Value.ValueString() != canaryPlain {
+		t.Errorf("adopted plain state must carry value=%q, got %v", canaryPlain, m.Value)
+	}
+	if !m.ValueWOVersion.IsNull() {
+		t.Errorf("plain adoption must clear the 0 sentinel (value_wo_version null), got %v", m.ValueWOVersion)
+	}
+
+	// Follow-up Read on the adopted state (sentinel cleared, version null):
+	// the plain branch of the Read gate must refresh the observed value.
+	const refreshedPlain = "refreshed-plain-value-664"
+	fake.readOut = &winclient.EnvVarState{
+		Scope:  winclient.EnvVarScopeMachine,
+		Name:   "JAVA_HOME",
+		Value:  refreshedPlain,
+		Expand: false,
+	}
+	readPrior := resp.State
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: readPrior.Schema, Raw: readPrior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: readPrior}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read after plain adoption: unexpected error: %v", evDiagSummaries(readResp.Diagnostics))
+	}
+	var rm windowsEnvVarModel
+	if d := readResp.State.Get(context.Background(), &rm); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if rm.Value.IsNull() || rm.Value.ValueString() != refreshedPlain {
+		t.Errorf("Read after plain adoption must refresh value to %q (plain gate branch), got %v", refreshedPlain, rm.Value)
+	}
+	if !rm.ValueWOVersion.IsNull() {
+		t.Errorf("Read after plain adoption must keep value_wo_version null, got %v", rm.ValueWOVersion)
 	}
 }
 

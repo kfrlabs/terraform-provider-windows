@@ -5,8 +5,11 @@
 // machine-parseable output.
 //
 // Security invariants:
-//   - All user-supplied strings (name, value) are interpolated via psQuote
-//     (single-quoted PS literal) — no raw concatenation of user input.
+//   - Name, subkey and scope are interpolated via psQuote (single-quoted PS
+//     literal) — no raw concatenation of user input. The value is a secret
+//     payload and never enters the script body: per the psquote.go
+//     invariant it travels as JSON on stdin via RunPowerShellWithInput
+//     (#664), in both plain and write-only modes.
 //   - Scripts are sent via -EncodedCommand (UTF-16LE base64) by Client.RunPowerShell.
 //   - WM_SETTINGCHANGE broadcast failure is non-fatal (ADR-EV-2).
 package winclient
@@ -81,11 +84,31 @@ const psEnvVarHeaderRemainder = `function Send-EnvBroadcast {
 `
 
 // psEnvVarSetBody is the Set (Create/Update) PS script body.
-// Placeholders: @@HIVE_IDENT@@, @@SUBKEY@@, @@SCOPE@@, @@NAME@@, @@VALUE@@, @@EXPAND@@
+// Placeholders: @@HIVE_IDENT@@, @@SUBKEY@@, @@SCOPE@@, @@NAME@@, @@EXPAND@@
+// The value payload arrives as JSON on stdin ($evInput, decoded with
+// ReadToEnd+ConvertFrom-Json) and is materialised into $evValue here; only
+// hive/subkey/name/scope travel in the script body (via psQuote). A stdin
+// JSON parse failure or a null parsed value is invalid_input and never
+// echoes the payload. Unlike windows_registry_value there is no whitespace
+// guard on the raw stdin: an empty string is a valid environment value
+// (the JSON document {"value":""} is still non-empty input).
 const psEnvVarSetBody = `
 & {
   $_evKey = $null
   try {
+    try { $evRaw = [Console]::In.ReadToEnd() } catch {
+      Emit-Err 'invalid_input' 'invalid environment variable payload on stdin' @{}
+      return
+    }
+    try { $evInput = ($evRaw | ConvertFrom-Json) } catch {
+      Emit-Err 'invalid_input' 'invalid environment variable payload on stdin' @{}
+      return
+    }
+    if ($null -eq $evInput -or $null -eq $evInput.value) {
+      Emit-Err 'invalid_input' 'invalid environment variable payload on stdin' @{}
+      return
+    }
+    $evValue = [string]$evInput.value
     $root = [Microsoft.Win32.Registry]::@@HIVE_IDENT@@
     $_evKey = $root.OpenSubKey(@@SUBKEY@@, $true)
     if ($null -eq $_evKey) {
@@ -99,9 +122,9 @@ const psEnvVarSetBody = `
       $existKind = $_evKey.GetValueKind(@@NAME@@)
       $existVal  = $_evKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     } catch [System.IO.IOException] {}
-    $skipWrite = ($null -ne $existKind -and $existKind -eq $targetKind -and $existVal -ceq @@VALUE@@)
+    $skipWrite = ($null -ne $existKind -and $existKind -eq $targetKind -and $existVal -ceq $evValue)
     if (-not $skipWrite) {
-      $_evKey.SetValue(@@NAME@@, @@VALUE@@, $targetKind)
+      $_evKey.SetValue(@@NAME@@, $evValue, $targetKind)
     }
     $postKind = $_evKey.GetValueKind(@@NAME@@)
     $postVal  = $_evKey.GetValue(@@NAME@@, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
@@ -189,8 +212,13 @@ const psEnvVarDeleteBody = `
 `
 
 // runEnvVarPowerShell is the package-level hook for test substitution.
-var runEnvVarPowerShell = func(ctx context.Context, c *Client, script string) (string, string, error) {
-	return c.RunPowerShell(ctx, script)
+// Production code must not reassign this outside tests. When stdin is empty
+// the plain RunPowerShell path is used.
+var runEnvVarPowerShell = func(ctx context.Context, c *Client, script, stdin string) (string, string, error) {
+	if stdin == "" {
+		return c.RunPowerShell(ctx, script)
+	}
+	return c.RunPowerShellWithInput(ctx, script, stdin)
 }
 
 // evPSResponse is the parsed JSON envelope for env var operations. It
@@ -213,14 +241,15 @@ type evReadData struct {
 }
 
 // runScript executes a PS script and parses the JSON envelope through the
-// shared runEnvelope helper (#198).
-func (e *EnvVarClientImpl) runScript(ctx context.Context, op, script string) (*evPSResponse, error) {
+// shared runEnvelope helper (#198). stdin carries the secret value payload
+// for Set and is never copied into error context or logs.
+func (e *EnvVarClientImpl) runScript(ctx context.Context, op, script, stdin string) (*evPSResponse, error) {
 	baseContext := map[string]string{"host": e.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
-			return runEnvVarPowerShell(ctx, e.c, full)
+			return runEnvVarPowerShell(ctx, e.c, full, stdin)
 		},
-		op, script, "", baseContext)
+		op, script, stdin, baseContext)
 	if eerr == nil {
 		return resp, nil
 	}
@@ -247,13 +276,40 @@ func mapEnvVarErrorKind(k string) EnvVarErrorKind {
 	}
 }
 
+// evSetStdin is the JSON document streamed on stdin for Set. It carries the
+// value payload so the secret never appears in the script body; the script
+// decodes it with ReadToEnd+ConvertFrom-Json. The field deliberately has no
+// omitempty: an empty environment value is valid and must be preserved as
+// {"value":""} rather than dropped (which would make stdin look empty and
+// select the plain RunPowerShell path).
+type evSetStdin struct {
+	Value string `json:"value"`
+}
+
+// buildEVSetStdin encodes the Set value payload as JSON for stdin transport,
+// mirroring buildRVSetStdin for windows_registry_value.
+func buildEVSetStdin(value string) (string, error) {
+	raw, err := json.Marshal(evSetStdin{Value: value})
+	if err != nil {
+		return "", &EnvVarError{Resource: "windows_environment_variable", Kind: EnvVarErrorInvalidInput,
+			Message: "cannot encode environment variable payload", Cause: err}
+	}
+	return string(raw), nil
+}
+
 // Set implements EnvVarClient.Set.
 //
 // Creates or overwrites a Windows environment variable using
 // RegistryKey.SetValue with the correct kind (REG_SZ or REG_EXPAND_SZ).
-// Performs an idempotent pre-check (EC-3) and sends WM_SETTINGCHANGE
-// broadcast on actual writes (ADR-EV-2).
+// The value payload travels as JSON on stdin, never in the script body
+// (#664). Performs an idempotent pre-check (EC-3) and sends
+// WM_SETTINGCHANGE broadcast on actual writes (ADR-EV-2).
 func (e *EnvVarClientImpl) Set(ctx context.Context, input EnvVarInput) (*EnvVarState, error) {
+	stdin, err := buildEVSetStdin(input.Value)
+	if err != nil {
+		return nil, err
+	}
+
 	hiveIdent, subkey, err := registryPathForScope(input.Scope)
 	if err != nil {
 		return nil, &EnvVarError{Resource: "windows_environment_variable", Kind: EnvVarErrorInvalidInput, Message: err.Error()}
@@ -265,13 +321,12 @@ func (e *EnvVarClientImpl) Set(ctx context.Context, input EnvVarInput) (*EnvVarS
 		"@@SCOPE@@", psQuote(string(input.Scope)),
 		"@@SCOPE_RAW@@", string(input.Scope),
 		"@@NAME@@", psQuote(input.Name),
-		"@@VALUE@@", psQuote(input.Value),
 		"@@EXPAND@@", "$"+psBool(input.Expand),
 	)
 
 	script := psEnvVarHeader + repl.Replace(psEnvVarSetBody)
 
-	resp, runErr := e.runScript(ctx, "set", script)
+	resp, runErr := e.runScript(ctx, "set", script, stdin)
 	if runErr != nil {
 		return nil, runErr
 	}
@@ -313,7 +368,7 @@ func (e *EnvVarClientImpl) Read(ctx context.Context, scope EnvVarScope, name str
 
 	script := psEnvVarHeader + repl.Replace(psEnvVarReadBody)
 
-	resp, runErr := e.runScript(ctx, "read", script)
+	resp, runErr := e.runScript(ctx, "read", script, "")
 	if runErr != nil {
 		return nil, runErr
 	}
@@ -358,7 +413,7 @@ func (e *EnvVarClientImpl) Delete(ctx context.Context, scope EnvVarScope, name s
 
 	script := psEnvVarHeader + repl.Replace(psEnvVarDeleteBody)
 
-	_, runErr := e.runScript(ctx, "delete", script)
+	_, runErr := e.runScript(ctx, "delete", script, "")
 	if runErr != nil {
 		return runErr
 	}

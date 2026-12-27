@@ -51,6 +51,22 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_environment_variable` (#664): the value now travels to the
+  host as JSON on stdin (`RunPowerShellWithInput`), never interpolated
+  into the PowerShell script body, in both plain `value` and write-only
+  `value_wo` modes (name/subkey/scope still travel via `psQuote`).
+  Rotating `value_wo` by bumping `value_wo_version` now updates in place
+  via `Update` instead of forcing replacement, so there is no window in
+  which the variable is deleted or blanked; changing only the write-only
+  value without bumping the version remains a no-op. Import no longer
+  persists the observed value in state: it stores `value = null` with
+  the state-only sentinel `value_wo_version = 0` (below the configured
+  `>= 1` floor) and warns, and the first apply — with `value`, or
+  `value_wo` plus a version — reconciles the variable in place. State
+  imported by earlier versions may already contain the observed value;
+  that history cannot be un-leaked by this change — rotate the secret
+  and purge the affected state history (including state backups and
+  logs).
 - ssh-agent re-dial (#663): a re-dial after a failed agent round-trip is
   now bounded by the operation deadline (the earlier of the dial
   timeout and the in-flight dial's bound) and is aborted promptly by

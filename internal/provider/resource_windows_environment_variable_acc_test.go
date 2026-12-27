@@ -163,6 +163,69 @@ resource "windows_environment_variable" "imp" {
 				ImportState:       true,
 				ImportStateId:     "machine:TF_ACC_IMPORT_VAR",
 				ImportStateVerify: true,
+				// #664: import no longer persists the observed value (null
+				// in imported state) and records the state-only sentinel
+				// value_wo_version=0, so both differ from the created
+				// state. value_wo is WriteOnly and never in state.
+				ImportStateVerifyIgnore: []string{"value", "value_wo_version"},
+			},
+		},
+	})
+}
+
+// TestAccWindowsEnvironmentVariable_WriteOnlyRotateInPlace — #664: bumping
+// value_wo_version rotates the write-only value in place via Update (no
+// replacement). Acceptance can only assert convergence — the host value
+// after each apply, read back through the data source in the final step —
+// it cannot prove the absence of a delete/blank window mid-apply; that
+// in-place guarantee is pinned by the unit tests
+// (TestEnvVarUpdate_WriteOnlyVersionBumpInPlace asserts exactly one Set and
+// zero Delete against the fake client).
+func TestAccWindowsEnvironmentVariable_WriteOnlyRotateInPlace(t *testing.T) {
+	testAccEnvVarPreCheck(t)
+
+	cfg := func(value string, version int) string {
+		return fmt.Sprintf(`
+resource "windows_environment_variable" "wo" {
+  name             = "TF_ACC_WO_VAR"
+  value_wo         = %q
+  value_wo_version = %d
+  scope            = "machine"
+}
+`, value, version)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("wo-first-secret", 1),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_environment_variable.wo", "value_wo_version", "1"),
+					resource.TestCheckResourceAttr("windows_environment_variable.wo", "id", "machine:TF_ACC_WO_VAR"),
+				),
+			},
+			{
+				Config: cfg("wo-rotated-secret", 2),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_environment_variable.wo", "value_wo_version", "2"),
+					resource.TestCheckResourceAttr("windows_environment_variable.wo", "id", "machine:TF_ACC_WO_VAR"),
+				),
+			},
+			{
+				// Convergence check: the same WO config plus a data source
+				// read-back proves the host now carries the rotated value.
+				// The variable already exists on the host at this point, so
+				// the data source read lands on the rotated value.
+				Config: cfg("wo-rotated-secret", 2) + `
+data "windows_environment_variable" "chk" {
+  name  = "TF_ACC_WO_VAR"
+  scope = "machine"
+}
+`,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_environment_variable.wo", "value_wo_version", "2"),
+					resource.TestCheckResourceAttr("data.windows_environment_variable.chk", "value", "wo-rotated-secret"),
+				),
 			},
 		},
 	})
