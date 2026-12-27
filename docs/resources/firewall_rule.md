@@ -139,17 +139,17 @@ resource "windows_firewall_rule" "web_https" {
 - `description` (String) Free-form description of the firewall rule. Mutable in-place.
 - `edge_traversal_policy` (String) Edge-traversal behaviour. One of: `Block`, `Allow`, `DeferToUser`, `DeferToApp`.
 - `enabled` (Boolean) Whether the rule is active. Defaults to true on creation.
-- `group` (String) Rule group (RuleGroup). Immutable after creation (ForceNew). Set-NetFirewallRule cannot rename a Group.
+- `group` (String) Rule group (RuleGroup). Immutable after creation (ForceNew). Set-NetFirewallRule cannot rename a Group. The value is sent verbatim through PowerShell quoting, so parentheses, `$`, `%`, quotes and other punctuation (including resource strings such as `@%SystemRoot%\system32\firewallapi.dll,-37302`) are accepted as written; only line breaks (CR/LF) and null bytes are rejected.
 - `interface_type` (String) Interface type. One of: `Any`, `Wireless`, `Wired`, `RemoteAccess`. Populated from Get-NetFirewallInterfaceTypeFilter.
 - `local_address` (List of String) Local addresses: IP addresses, CIDR ranges, IP-IP ranges, or address keywords (`Any`, `LocalSubnet`, `DNS`, `DHCP`, `WINS`, `DefaultGateway`, `Internet`, `Intranet`, `IntranetRemoteAccess`, `PlayToDevice`, `CaptivePortal`; the keywords other than `Any` optionally suffixed with `4` or `6` to restrict the family, e.g. `LocalSubnet4`). Populated from Get-NetFirewallAddressFilter.
 - `local_port` (List of String) Local TCP/UDP port(s). Accepts numeric ports, port ranges, and port keywords (`Any`, `RPC`, `RPCEPMap`, `Teredo`, `IPHTTPSIn`, `IPHTTPSOut`, `PlayToDiscovery`). Valid only when protocol is `TCP` or `UDP` (CV-2). Populated from Get-NetFirewallPortFilter.
 - `policy_store` (String) Policy store the rule lives in. Defaults to `PersistentStore`. Immutable after creation (ForceNew). `GroupPolicy` and `RSOP` are read-only. One of: `PersistentStore`, `ActiveStore`, `GroupPolicy`, `RSOP`, `SystemDefaults`, `StaticServiceStore`, `ConfigurableServiceStore`.
 - `profile` (List of String) Network profiles the rule applies to. Valid elements: `Any`, `Domain`, `Private`, `Public`, `NotApplicable`. `Any` must appear alone (enforced in ConfigValidators CV-1).
-- `program` (String) Full path to the matched program executable, or `"Any"`. Populated from Get-NetFirewallApplicationFilter.
+- `program` (String) Full path to the matched program executable, or `"Any"`. Populated from Get-NetFirewallApplicationFilter. The value is sent verbatim through PowerShell quoting, so parentheses, `$`, `%`, quotes and other punctuation are accepted as written; only line breaks (CR/LF) and null bytes are rejected, and `*`/`?` wildcards are rejected except for the exact value `"*"` (the legacy `Any` sentinel), because Windows rejects embedded wildcards in program paths.
 - `protocol` (String) IP protocol keyword (`TCP`, `UDP`, `ICMPv4`, `ICMPv6`, `IGMP`, `Any`) or numeric string 0-255. Populated from Get-NetFirewallPortFilter.
 - `remote_address` (List of String) Remote addresses. Same constraints as local_address. Populated from Get-NetFirewallAddressFilter.
 - `remote_port` (List of String) Remote TCP/UDP port(s). Same constraints as local_port. Populated from Get-NetFirewallPortFilter.
-- `service` (String) Short name of the matched Windows service, or `"Any"`. Populated from Get-NetFirewallServiceFilter.
+- `service` (String) Short name of the matched Windows service, or `"Any"`. Populated from Get-NetFirewallServiceFilter. The value is sent verbatim through PowerShell quoting, so `$`, `%`, quotes and other punctuation are accepted as written; only line breaks (CR/LF) and null bytes are rejected.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `unsafe_skip_management_check` (Boolean) Bypasses the management-path guard entirely. The change may apply and still end in an apply error (transport lost, timeout); the host must stay reachable at the provider `host` address afterwards. Defaults to `false`.
 

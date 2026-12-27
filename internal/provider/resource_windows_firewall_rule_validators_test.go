@@ -5,8 +5,11 @@
 //   - firewallAddressValidator: `Any`/address keywords (#559)/IP/CIDR/
 //     IP-IP ranges; rejects garbage and shell metacharacters (`;`,
 //     `$()`, quotes, backticks).
-//   - firewallSafeStringValidator (program/service/group): rejects line
-//     breaks, null bytes and shell/PowerShell metacharacters.
+//   - firewallProgramValidator / firewallServiceValidator /
+//     firewallGroupValidator (program/service/group, #655): structural
+//     only — rejects CR/LF/NUL, and program additionally '*'/'?' except
+//     the exact value "*"; metacharacters psQuote carries verbatim
+//     (parentheses, $, %, quotes, backticks) are accepted.
 //   - firewallRuleNameValidator (name): rejects PowerShell wildcard
 //     characters (* ? [ ] `) (#543).
 package provider
@@ -28,9 +31,14 @@ import (
 
 func validateFWString(t *testing.T, v schemavalidator.String, val string) bool {
 	t.Helper()
+	return validateFWStringValue(t, v, types.StringValue(val))
+}
+
+func validateFWStringValue(t *testing.T, v schemavalidator.String, val types.String) bool {
+	t.Helper()
 	req := schemavalidator.StringRequest{
 		Path:        path.Root("test"),
-		ConfigValue: types.StringValue(val),
+		ConfigValue: val,
 	}
 	resp := &schemavalidator.StringResponse{}
 	v.ValidateString(context.Background(), req, resp)
@@ -106,15 +114,85 @@ func TestFirewallAddressValidator_RejectsGarbageAndInjection(t *testing.T) {
 	}
 }
 
-func TestFirewallSafeStringValidator_RejectsInjection(t *testing.T) {
-	v := firewallSafeStringValidator{}
-	for _, bad := range []string{
-		"a\nb", "a\rb", "a\x00b",
+// #655: program validator is structural only. Metacharacters travel
+// verbatim through psQuote and are accepted (the previous blacklist
+// rejected real host values such as "Program Files (x86)" paths);
+// CR/LF/NUL and embedded '*'/'?' are rejected. Null/unknown skip.
+func TestFirewallProgramValidator_StructuralOnly(t *testing.T) {
+	v := firewallProgramValidator{}
+	for _, ok := range []string{
+		"", "Any", "*",
+		`C:\Program Files (x86)\App\app.exe`,
+		`%SystemRoot%\System32\app.exe`,
+		`C:\O'Brien\app.exe`, `C:\a&b\app.exe`,
 		`C:\app.exe; rm -rf`, `$(whoami)`, "`id`",
 		`"quoted"`, "'quoted'", "a&b", "a|b", "a>b", "a<b",
 	} {
+		if validateFWString(t, v, ok) {
+			t.Errorf("program %q should be accepted", ok)
+		}
+	}
+	for _, bad := range []string{
+		"a\nb", "a\rb", "a\x00b",
+		`C:\Probe*\app.exe`, `C:\Probe?\app.exe`, "**", "a*", "a?", " *",
+	} {
 		if !validateFWString(t, v, bad) {
-			t.Errorf("value %q should be rejected", bad)
+			t.Errorf("program %q should be rejected", bad)
+		}
+	}
+	for _, skip := range []types.String{types.StringNull(), types.StringUnknown()} {
+		if validateFWStringValue(t, v, skip) {
+			t.Errorf("program %v should skip validation", skip)
+		}
+	}
+}
+
+// #655: service validator rejects only CR/LF/NUL (no wildcard rule).
+func TestFirewallServiceValidator_StructuralOnly(t *testing.T) {
+	v := firewallServiceValidator{}
+	for _, ok := range []string{
+		"", "Any", "*", "MSSQL$INSTANCE", "O'Brien", "a&b", "a|b", "a>b", "a<b",
+		`$(whoami)`, "`id`", `"quoted"`, "'quoted'", "a;b",
+	} {
+		if validateFWString(t, v, ok) {
+			t.Errorf("service %q should be accepted", ok)
+		}
+	}
+	for _, bad := range []string{"a\nb", "a\rb", "a\x00b"} {
+		if !validateFWString(t, v, bad) {
+			t.Errorf("service %q should be rejected", bad)
+		}
+	}
+	for _, skip := range []types.String{types.StringNull(), types.StringUnknown()} {
+		if validateFWStringValue(t, v, skip) {
+			t.Errorf("service %v should skip validation", skip)
+		}
+	}
+}
+
+// #655: group validator rejects only CR/LF/NUL so host resource
+// strings round-trip verbatim. "" is the Read-emitted unset value.
+func TestFirewallGroupValidator_StructuralOnly(t *testing.T) {
+	v := firewallGroupValidator{}
+	for _, ok := range []string{
+		"", "Any", "*",
+		`@%SystemRoot%\system32\firewallapi.dll,-37302`,
+		"@FirewallAPI.dll,-32752",
+		"(parenthesised group)", "My Rule Group-1.2",
+		"a&b;$(x)`y`", `"quoted"`,
+	} {
+		if validateFWString(t, v, ok) {
+			t.Errorf("group %q should be accepted", ok)
+		}
+	}
+	for _, bad := range []string{"a\nb", "a\rb", "a\x00b"} {
+		if !validateFWString(t, v, bad) {
+			t.Errorf("group %q should be rejected", bad)
+		}
+	}
+	for _, skip := range []types.String{types.StringNull(), types.StringUnknown()} {
+		if validateFWStringValue(t, v, skip) {
+			t.Errorf("group %v should skip validation", skip)
 		}
 	}
 }
@@ -144,16 +222,9 @@ func TestFirewallRuleNameValidator_RejectsWildcards(t *testing.T) {
 	}
 }
 
-func TestFirewallSafeStringValidator_AcceptsClean(t *testing.T) {
-	v := firewallSafeStringValidator{}
-	for _, ok := range []string{
-		"", "Any", `C:\Program Files\App\app.exe`, "MyService", "My Rule Group-1.2",
-	} {
-		if validateFWString(t, v, ok) {
-			t.Errorf("value %q should be accepted", ok)
-		}
-	}
-}
+// (The former TestFirewallSafeStringValidator_AcceptsClean corpus is
+// subsumed by the per-attribute StructuralOnly tables above, which now
+// also pin "" acceptance for all three attributes.)
 
 func TestFirewallRuleSchema_HasAddressAndSafeValidators(t *testing.T) {
 	s := windowsFirewallRuleSchemaDefinition(context.Background())
@@ -283,6 +354,21 @@ func TestFirewallCanonicalListSemanticEquals_Address(t *testing.T) {
 	state = firewallCanonicalListFromStrings(firewallListKindAddress, []string{"192.0.2.1"})
 	if equal, _ := planned.ListSemanticEquals(context.Background(), state); !equal {
 		t.Error(`address "192.0.2.1/32" must equal state "192.0.2.1"`)
+	}
+	// #655: non-canonical spellings compare equal by value — expanded/
+	// uppercase IPv6, unmasked CIDR, and IPv4-mapped range endpoints
+	// all fold to the host spelling on both sides.
+	for _, tc := range []struct{ config, state string }{
+		{"2001:0DB8::1", "2001:db8::1"},
+		{"10.0.0.1/8", "10.0.0.0/8"},
+		{"::ffff:c000:201-::ffff:c000:210", "::ffff:192.0.2.1-::ffff:192.0.2.16"},
+		{"::ffff:c000:201", "::ffff:192.0.2.1"},
+	} {
+		planned = firewallCanonicalListFromStrings(firewallListKindAddress, []string{tc.config})
+		state = firewallCanonicalListFromStrings(firewallListKindAddress, []string{tc.state})
+		if equal, _ := planned.ListSemanticEquals(context.Background(), state); !equal {
+			t.Errorf("address %q must equal state %q", tc.config, tc.state)
+		}
 	}
 	// Null/unknown never compare equal.
 	if equal, _ := firewallCanonicalListNull(firewallListKindAddress).ListSemanticEquals(context.Background(), state); equal {

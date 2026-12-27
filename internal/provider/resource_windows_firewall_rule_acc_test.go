@@ -165,6 +165,109 @@ resource "windows_firewall_rule" "imp" {
 	})
 }
 
+// TestAccWindowsFirewallRule_ImportProgramParentheses — #655: a rule
+// whose program path contains parentheses (the old blacklist rejected
+// them) imports cleanly, declares verbatim, and converges to an
+// empty plan.
+func TestAccWindowsFirewallRule_ImportProgramParentheses(t *testing.T) {
+	testAccFirewallRulePreCheck(t)
+
+	cfg := `
+resource "windows_firewall_rule" "imppar" {
+  name         = "tf-acc-fw-import-x86"
+  display_name = "tf-acc fw import x86"
+  enabled      = true
+  direction    = "Inbound"
+  action       = "Allow"
+  protocol     = "TCP"
+  local_port   = ["7071"]
+  program      = "C:\\Program Files (x86)\\tf-acc\\app.exe"
+}
+`
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_firewall_rule.imppar", "program", `C:\Program Files (x86)\tf-acc\app.exe`),
+				),
+			},
+			{
+				ResourceName:            "windows_firewall_rule.imppar",
+				ImportState:             true,
+				ImportStateId:           "tf-acc-fw-import-x86",
+				ImportStateVerify:       false,
+				ImportStateVerifyIgnore: []string{"timeouts"},
+			},
+			{
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsFirewallRule_NonCanonicalRemoteAddressConverges —
+// #655: expanded/uppercase IPv6 and unmasked CIDR spellings in
+// configuration converge with the host's compressed/masked read-back
+// to an empty plan. State spellings are NOT the convergence proof:
+// post-apply state projects the plan verbatim, and on refresh the
+// framework's semantic-equality handling keeps the prior (configured)
+// spelling whenever the canonicalised lists compare equal — canonical
+// forms are internal comparison forms, not necessarily state
+// spellings. Convergence is proven by the empty post-refresh plan
+// (asserted by the RefreshState step itself, then again by the final
+// PlanOnly step), which can only be empty if the configured spellings
+// and the host read-back describe the same filter. (A Check on a
+// PlanOnly step is never invoked by terraform-plugin-testing —
+// config-step checks run only after apply — hence the RefreshState
+// step carries the refresh assertions.) Set-membership checks
+// throughout: element order in state is not stable.
+func TestAccWindowsFirewallRule_NonCanonicalRemoteAddressConverges(t *testing.T) {
+	testAccFirewallRulePreCheck(t)
+
+	cfg := `
+resource "windows_firewall_rule" "noncanon" {
+  name            = "tf-acc-fw-noncanon"
+  display_name    = "tf-acc fw noncanon"
+  enabled         = true
+  direction       = "Inbound"
+  action          = "Allow"
+  protocol        = "TCP"
+  local_port      = ["7072"]
+  remote_address  = ["2001:0DB8::1", "10.0.0.1/8"]
+}
+`
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "2001:0DB8::1"),
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "10.0.0.1/8"),
+				),
+			},
+			{
+				// Refresh (Read) preserves the configured spellings in
+				// state by semantic equality (both sides canonicalise
+				// equal); the framework asserts the post-refresh plan
+				// is empty, which is the convergence proof.
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "2001:0DB8::1"),
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "10.0.0.1/8"),
+				),
+			},
+			{
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
 // boolLit renders a Go bool as an HCL boolean literal.
 func boolLit(b bool) string {
 	if b {

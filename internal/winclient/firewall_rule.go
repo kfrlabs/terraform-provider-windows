@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -968,6 +969,69 @@ func FirewallPortKeywordCanonical(value string) (string, bool) {
 	return canon, ok
 }
 
+// validateFirewallFreeString is the shared structural core behind
+// ValidateFirewallProgram, ValidateFirewallService and
+// ValidateFirewallGroup (#655): it rejects only CR, LF and NUL, the
+// characters that cannot survive the single-quoted psQuote literal the
+// values travel in (a line break would break the single-line $params
+// layout of the generated script, and a NUL cannot be represented at
+// all). There is deliberately
+// no charset allowlist — values such as parenthesised paths
+// (C:\Program Files (x86)\app.exe), environment tokens (%SystemRoot%),
+// apostrophes, ampersands, $-instance names (MSSQL$INSTANCE) and
+// firewall resource strings (@%SystemRoot%\system32\firewallapi.dll,-37302)
+// must round-trip verbatim. Leading/trailing whitespace is accepted as
+// written: the host compares the exact string, so trimming here could
+// break exotic host values. The empty string is accepted (group "" is
+// the Read-emitted unset value; program/service "" keeps legacy
+// configurations that pass today working).
+func validateFirewallFreeString(field, value string) error {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+			fmt.Sprintf("%s %q must not contain line breaks or null bytes", field, value), nil,
+			map[string]string{field: value})
+	}
+	return nil
+}
+
+// ValidateFirewallProgram checks the program filter value structurally
+// (#655): no CR/LF/NUL (see validateFirewallFreeString), and no '*'
+// or '?' wildcards anywhere — Windows itself rejects embedded
+// wildcards in program paths (lab-verified: "C:\Probe*\app.exe" and
+// "C:\Probe?\app.exe" both fail). The exact value "*" is accepted as
+// the legacy Any sentinel spelling (Read normalises it to "Any").
+// The provider plan validator delegates here; Create/Update mirror it
+// on the mutating paths only (never Read).
+func ValidateFirewallProgram(value string) error {
+	if err := validateFirewallFreeString("program", value); err != nil {
+		return err
+	}
+	if value != "*" && strings.ContainsAny(value, "*?") {
+		return NewFirewallRuleError(FirewallRuleErrorInvalidInput,
+			fmt.Sprintf("program %q must not contain '*' or '?' wildcards; only the exact value \"*\" is accepted (the legacy Any sentinel), and Windows rejects embedded wildcards in program paths", value), nil,
+			map[string]string{"program": value})
+	}
+	return nil
+}
+
+// ValidateFirewallService checks the service filter value structurally
+// (#655): no CR/LF/NUL (see validateFirewallFreeString). The provider
+// plan validator delegates here; Create/Update mirror it on the
+// mutating paths only (never Read).
+func ValidateFirewallService(value string) error {
+	return validateFirewallFreeString("service", value)
+}
+
+// ValidateFirewallGroup checks the rule-group value structurally
+// (#655): no CR/LF/NUL (see validateFirewallFreeString). Resource
+// strings such as "@%SystemRoot%\system32\firewallapi.dll,-37302" are
+// accepted verbatim. The provider plan validator delegates here;
+// Create mirrors it (group is only emitted there — it is ForceNew and
+// Set-NetFirewallRule never receives it on Update).
+func ValidateFirewallGroup(value string) error {
+	return validateFirewallFreeString("group", value)
+}
+
 // ValidateFirewallAddressToken checks one local/remote address token
 // against the full grammar Windows Firewall accepts and Read can
 // produce (#559): an address keyword (Any, LocalSubnet, DNS, DHCP,
@@ -1142,15 +1206,35 @@ func CanonicalFirewallPort(value string) string {
 	return v
 }
 
-// CanonicalFirewallAddress folds one address token to canonical form (F03):
-// surrounding whitespace is trimmed and address keywords are
-// case-folded to their canonical spelling (any→Any, localsubnet→LocalSubnet).
-// Host-route suffixes are stripped (F11): Windows drops them on read
-// ("192.0.2.1/32"→"192.0.2.1", "2001:db8:1::5/128"→"2001:db8:1::5"), so both
-// plan and state fold "a.b.c.d/32" (valid IPv4) and ".../128" (valid IPv6)
-// to the bare IP. Other CIDR suffixes (/16, /64, ...) are preserved.
-// Mask-to-CIDR conversion lives in normaliseFirewallAddress and is applied
-// separately in the Read pipeline.
+// canonicalFirewallBareIP re-emits one bare IP token through
+// net/netip (#655): expanded/uppercase spellings compress to the host
+// form ("2001:0DB8::1"→"2001:db8::1") and IPv4-mapped IPv6 keeps its
+// dotted form ("::ffff:c000:201"→"::ffff:192.0.2.1", lab-verified —
+// net.IP.String would collapse the mapping). Zone-bearing addresses
+// report false so the caller falls through verbatim.
+func canonicalFirewallBareIP(value string) (string, bool) {
+	addr, err := netip.ParseAddr(value)
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// CanonicalFirewallAddress folds one address token to canonical form (F03,
+// #655): surrounding whitespace is trimmed, address keywords are
+// case-folded to their canonical spelling (any→Any,
+// localsubnet→LocalSubnet), bare IPs are re-emitted via net/netip
+// (compressed, lowercase, IPv4-mapped dotted form preserved), CIDR
+// tokens are masked to their network address ("10.0.0.1/8"→
+// "10.0.0.0/8"), and IP-IP ranges rebuild from their endpoints
+// canonicalised individually (a degenerate lo==hi range is preserved,
+// not collapsed). Host-route suffixes are stripped (F11): Windows
+// drops them on read ("192.0.2.1/32"→"192.0.2.1",
+// "2001:db8:1::5/128"→"2001:db8:1::5"), so both plan and state fold
+// them to the bare IP. Zone-bearing and unparseable tokens pass
+// through verbatim. Mask-to-CIDR conversion lives in
+// normaliseFirewallAddress and is applied separately, before this
+// function, in the Read pipeline.
 func CanonicalFirewallAddress(value string) string {
 	v := strings.TrimSpace(value)
 	// Address keywords fold to the spelling Windows reports (any→Any,
@@ -1159,30 +1243,34 @@ func CanonicalFirewallAddress(value string) string {
 	if canon, ok := FirewallAddressKeywordCanonical(v); ok {
 		return canon
 	}
-	// IP-IP ranges: rebuild without interior whitespace so a spaced
-	// configured spelling folds to the host form.
+	// IP-IP ranges: each endpoint canonicalised individually so a
+	// spaced or expanded/mapped spelling folds to the host form
+	// ("::ffff:c000:201-::ffff:c000:210"→
+	// "::ffff:192.0.2.1-::ffff:192.0.2.16", lab-verified). A
+	// zone-bearing or unparseable endpoint falls through verbatim.
 	if lo, hi, ok := strings.Cut(v, "-"); ok && !strings.Contains(hi, "-") {
-		loT, hiT := strings.TrimSpace(lo), strings.TrimSpace(hi)
-		if net.ParseIP(loT) != nil && net.ParseIP(hiT) != nil {
-			return loT + "-" + hiT
+		loCanon, loOK := canonicalFirewallBareIP(strings.TrimSpace(lo))
+		hiCanon, hiOK := canonicalFirewallBareIP(strings.TrimSpace(hi))
+		if loOK && hiOK {
+			return loCanon + "-" + hiCanon
 		}
 	}
-	// F11: fold host routes to the bare IP (both plan and state sides share
-	// this function, as do ListSemanticEquals and ModifyPlan folding).
-	if _, ipNet, err := net.ParseCIDR(v); err == nil {
-		if ones, bits := ipNet.Mask.Size(); (bits == 32 && ones == 32) || (bits == 128 && ones == 128) {
-			if host, _, ok := strings.Cut(v, "/"); ok {
-				if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
-					if ip.To4() != nil && bits == 32 {
-						return ip.To4().String()
-					}
-					// IPv6 /128 (or IPv4-in-IPv6 edge): canonical IP spelling.
-					if bits == 128 {
-						return ip.String()
-					}
-				}
-			}
+	// CIDR tokens: host routes (/32, /128) fold to the bare IP (F11,
+	// via the netip address spelling so IPv4-mapped forms are
+	// preserved); other prefixes mask to the network address
+	// ("10.0.0.1/8"→"10.0.0.0/8", lab-verified). Both plan and state
+	// sides share this function, as do ListSemanticEquals and
+	// ModifyPlan folding.
+	if prefix, err := netip.ParsePrefix(v); err == nil {
+		if prefix.Bits() == prefix.Addr().BitLen() {
+			return prefix.Addr().String()
 		}
+		return prefix.Masked().String()
+	}
+	// Bare IPs re-emit in canonical spelling; zone-bearing forms
+	// (ParseAddr accepts them) fall through verbatim.
+	if canon, ok := canonicalFirewallBareIP(v); ok {
+		return canon
 	}
 	return v
 }
@@ -1324,6 +1412,19 @@ func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput
 	if err := ValidateFirewallRuleName(input.Name); err != nil {
 		return nil, err
 	}
+	// #655: structural defence-in-depth on the mutating path (the
+	// provider validators delegate to the same helpers at plan time).
+	// Runs before the management-path probe and before any script is
+	// built; Read is deliberately never guarded this way.
+	if err := ValidateFirewallProgram(input.Program); err != nil {
+		return nil, err
+	}
+	if err := ValidateFirewallService(input.Service); err != nil {
+		return nil, err
+	}
+	if err := ValidateFirewallGroup(input.Group); err != nil {
+		return nil, err
+	}
 	if err := checkWritableStore(input.PolicyStore); err != nil {
 		return nil, err
 	}
@@ -1383,6 +1484,17 @@ func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore strin
 		return nil, err
 	}
 	if err := ValidateFirewallRuleName(input.Name); err != nil {
+		return nil, err
+	}
+	// #655: structural defence-in-depth on the mutating path (see
+	// Create). Group is deliberately not re-validated here: it is
+	// ForceNew and buildFirewallParams never emits it on Update, so
+	// an exotic host group carried in state must not block unrelated
+	// in-place changes.
+	if err := ValidateFirewallProgram(input.Program); err != nil {
+		return nil, err
+	}
+	if err := ValidateFirewallService(input.Service); err != nil {
 		return nil, err
 	}
 	if err := checkWritableStore(policyStore); err != nil {

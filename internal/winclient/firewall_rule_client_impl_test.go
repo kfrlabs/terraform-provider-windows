@@ -1324,6 +1324,30 @@ func TestCanonicalFirewallAddress(t *testing.T) {
 		{"dns4", "DNS4"},
 		{"192.168.1.10-192.168.1.20", "192.168.1.10-192.168.1.20"},
 		{"192.168.1.10 - 192.168.1.20", "192.168.1.10-192.168.1.20"},
+		// #655: bare IPs re-emit via net/netip (compressed, lowercase).
+		{"2001:0DB8::1", "2001:db8::1"},
+		{"2001:0DB8:0000:0000:0000:0000:0000:0001", "2001:db8::1"},
+		{"192.0.2.1", "192.0.2.1"},
+		// #655: CIDRs mask to the network address (host-verified).
+		{"10.0.0.1/8", "10.0.0.0/8"},
+		{"2001:0DB8:0000::0001/32", "2001:db8::/32"},
+		{"::ffff:c000:201/120", "::ffff:192.0.2.0/120"},
+		// #655: IPv4-mapped IPv6 keeps its dotted form (host-verified;
+		// net.IP.String would collapse it, netip preserves it).
+		{"::ffff:192.0.2.1", "::ffff:192.0.2.1"},
+		{"::ffff:c000:201", "::ffff:192.0.2.1"},
+		{"::ffff:c000:201/128", "::ffff:192.0.2.1"},
+		// #655: range endpoints canonicalise individually; a
+		// degenerate lo==hi range is preserved, not collapsed.
+		{"::ffff:c000:201-::ffff:c000:210", "::ffff:192.0.2.1-::ffff:192.0.2.16"},
+		{"10.0.0.1-10.0.0.1", "10.0.0.1-10.0.0.1"},
+		{"2001:0DB8::1-2001:0DB8::9", "2001:db8::1-2001:db8::9"},
+		// #655: zone-bearing and unparseable tokens pass verbatim.
+		{"fe80::1%eth0", "fe80::1%eth0"},
+		{"FE80::1%ETH0", "FE80::1%ETH0"},
+		{"fe80::1%eth0-fe80::2%eth0", "fe80::1%eth0-fe80::2%eth0"},
+		{"999.999.999.999", "999.999.999.999"},
+		{"garbage", "garbage"},
 	} {
 		t.Run(tt.in, func(t *testing.T) {
 			if got := CanonicalFirewallAddress(tt.in); got != tt.want {
@@ -1364,6 +1388,148 @@ func TestValidateFirewallAddressToken(t *testing.T) {
 		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
 			t.Errorf("ValidateFirewallAddressToken(%q) wrong kind: %v", bad, err)
 		}
+	}
+}
+
+// #655: program/service/group validators are structural only — CR/LF/NUL
+// are rejected, program additionally rejects '*'/'?' except the exact
+// value "*". Everything psQuote can carry verbatim (parentheses, %, $,
+// quotes, backticks, semicolons) is accepted so host values round-trip.
+func TestValidateFirewallProgram(t *testing.T) {
+	for _, ok := range []string{
+		"", "Any", "*",
+		`C:\Program Files (x86)\App\app.exe`,
+		`%SystemRoot%\System32\app.exe`,
+		`C:\O'Brien\app.exe`, `C:\a&b\app.exe`, `C:\MSSQL$INSTANCE\app.exe`,
+		`C:\a;b\app.exe`, "$(whoami)", "`id`", `"quoted"`, "'quoted'",
+		`  C:\spaced\app.exe  `,
+	} {
+		if err := ValidateFirewallProgram(ok); err != nil {
+			t.Errorf("ValidateFirewallProgram(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"C:\\Probe*\\app.exe", "C:\\Probe?\\app.exe", "**", "a*", "a?", "?", "C:\\*\\app.exe", " *",
+		"a\nb", "a\rb", "a\x00b", "\n",
+	} {
+		err := ValidateFirewallProgram(bad)
+		if err == nil {
+			t.Errorf("ValidateFirewallProgram(%q) = nil, want invalid_input", bad)
+		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("ValidateFirewallProgram(%q) wrong kind: %v", bad, err)
+		} else if !errors.Is(err, ErrFirewallRuleInvalidInput) {
+			t.Errorf("ValidateFirewallProgram(%q) must match ErrFirewallRuleInvalidInput: %v", bad, err)
+		}
+	}
+}
+
+func TestValidateFirewallService(t *testing.T) {
+	for _, ok := range []string{
+		"", "Any", "*", "MSSQL$INSTANCE", "O'Brien svc", "a&b",
+		"$(whoami)", "`id`", `"quoted"`, "'quoted'", "a;b", "a|b", "svc>name",
+		`%SystemRoot%\svc`,
+	} {
+		if err := ValidateFirewallService(ok); err != nil {
+			t.Errorf("ValidateFirewallService(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"a\nb", "a\rb", "a\x00b", "svc\n", "\r"} {
+		err := ValidateFirewallService(bad)
+		if err == nil {
+			t.Errorf("ValidateFirewallService(%q) = nil, want invalid_input", bad)
+		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("ValidateFirewallService(%q) wrong kind: %v", bad, err)
+		}
+	}
+}
+
+func TestValidateFirewallGroup(t *testing.T) {
+	for _, ok := range []string{
+		"", "Any", "*",
+		`@%SystemRoot%\system32\firewallapi.dll,-37302`,
+		"@FirewallAPI.dll,-32752",
+		"(parenthesised group)", "My Rule Group-1.2", "a&b;$(x)`y`",
+	} {
+		if err := ValidateFirewallGroup(ok); err != nil {
+			t.Errorf("ValidateFirewallGroup(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{"a\nb", "a\rb", "a\x00b", "group\r\nx"} {
+		err := ValidateFirewallGroup(bad)
+		if err == nil {
+			t.Errorf("ValidateFirewallGroup(%q) = nil, want invalid_input", bad)
+		} else if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("ValidateFirewallGroup(%q) wrong kind: %v", bad, err)
+		}
+	}
+}
+
+// #655: Create mirrors the structural validators before any probe or
+// script dispatch, returning the typed invalid_input error.
+func TestFirewallCreate_RejectsInvalidProgramServiceGroup(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		runs++
+		return frOKNull(), "", nil
+	})()
+
+	base := FirewallRuleInput{
+		Name: "RULE-MIN", DisplayName: "R", Direction: "Inbound", Action: "Allow",
+		PolicyStore: "PersistentStore",
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*FirewallRuleInput)
+	}{
+		{"program wildcard", func(in *FirewallRuleInput) { in.Program = `C:\Probe*\app.exe` }},
+		{"program newline", func(in *FirewallRuleInput) { in.Program = "a\nb" }},
+		{"service NUL", func(in *FirewallRuleInput) { in.Service = "a\x00b" }},
+		{"group CR", func(in *FirewallRuleInput) { in.Group = "a\rb" }},
+	} {
+		input := base
+		tc.mutate(&input)
+		_, err := fw.Create(context.Background(), input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("Create %s: got %v, want invalid_input", tc.name, err)
+		}
+	}
+	if runs != 0 {
+		t.Errorf("invalid Create inputs must be refused before dispatch, ran %d scripts", runs)
+	}
+}
+
+// #655: Update mirrors the program/service structural validators before
+// any probe or script dispatch.
+func TestFirewallUpdate_RejectsInvalidProgramService(t *testing.T) {
+	fw := frNewClient(t)
+	runs := 0
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		runs++
+		return frOKNull(), "", nil
+	})()
+
+	base := FirewallRuleInput{
+		Name: "RULE-MIN", DisplayName: "R", Direction: "Inbound", Action: "Allow",
+		PolicyStore: "PersistentStore",
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*FirewallRuleInput)
+	}{
+		{"program ?", func(in *FirewallRuleInput) { in.Program = `C:\Probe?\app.exe` }},
+		{"service newline", func(in *FirewallRuleInput) { in.Service = "a\nb" }},
+	} {
+		input := base
+		input.Name = "RULE-MIN"
+		tc.mutate(&input)
+		_, err := fw.Update(context.Background(), "RULE-MIN", "PersistentStore", input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Errorf("Update %s: got %v, want invalid_input", tc.name, err)
+		}
+	}
+	if runs != 0 {
+		t.Errorf("invalid Update inputs must be refused before dispatch, ran %d scripts", runs)
 	}
 }
 
@@ -1444,6 +1610,20 @@ func TestCanonicalFirewallAddressList_SortsAndFoldsAny(t *testing.T) {
 	}
 }
 
+// #655: duplicates collapse by canonical value, not by spelling.
+func TestCanonicalFirewallAddressList_CollapsesCanonicalDuplicates(t *testing.T) {
+	got := CanonicalFirewallAddressList([]string{"2001:0DB8::1", "2001:db8::1", "10.0.0.1/8", "10.0.0.0/8"})
+	want := []string{"10.0.0.0/8", "2001:db8::1"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}
+
 func TestParseFirewallRuleState_CanonicalisesWindowsSpellings(t *testing.T) {
 	data := testFRStateData
 	dataCopy := make(map[string]any, len(data))
@@ -1508,6 +1688,40 @@ func TestBuildFirewallParams_UpdateAlwaysEmitsDescription(t *testing.T) {
 	got = buildFirewallParams("create", "R", "PersistentStore", empty)
 	if strings.Contains(got, "Description") {
 		t.Errorf("create with empty description must omit Description:\n%s", got)
+	}
+}
+
+// #655: program/service/group values containing a quote, semicolon,
+// $() subexpression or backtick are emitted as ONE psQuote literal
+// (embedded single-quotes doubled), never as an unquoted fragment —
+// this is what makes the relaxed structural validators safe.
+func TestBuildFirewallParams_QuotesAdversarialValues(t *testing.T) {
+	program := "C:\\a'b; $(whoami) `id`\\app.exe"
+	service := "svc'; $(calc) `x`"
+	group := "g'); $(x) `y`"
+	input := FirewallRuleInput{
+		Name: "R", DisplayName: "R", Direction: "Inbound", Action: "Allow",
+		Program: program, Service: service, Group: group,
+	}
+	got := buildFirewallParams("create", "R", "PersistentStore", input)
+	for _, want := range []string{
+		"Program = 'C:\\a''b; $(whoami) `id`\\app.exe'",
+		"Service = 'svc''; $(calc) `x`'",
+		"Group = 'g''); $(x) `y`'",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing psQuote'd literal %q in params:\n%s", want, got)
+		}
+	}
+	// The unescaped-quote forms must not appear: a bare ' would
+	// terminate the literal and expose the payload as code.
+	for _, frag := range []string{"C:\\a'b;", "svc';", "g');"} {
+		if strings.Contains(got, frag) {
+			t.Errorf("unquoted fragment %q leaked into params:\n%s", frag, got)
+		}
+	}
+	if !strings.Contains(got, psQuote(program)) || !strings.Contains(got, psQuote(service)) || !strings.Contains(got, psQuote(group)) {
+		t.Errorf("params must carry the exact psQuote rendering:\n%s", got)
 	}
 }
 
