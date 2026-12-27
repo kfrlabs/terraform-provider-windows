@@ -27,6 +27,15 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_environment_variable` (#574): `value` is now Sensitive on
+  the resource and the data source (redacted in plan/apply output)
+  and a write-only variant exists: `value_wo` + `value_wo_version`,
+  following the certificate/file pattern. Exactly one of `value` /
+  `value_wo` must be set; in write-only mode the secret is never
+  persisted in state (`value` stays null through create/read/update)
+  and rotating it means bumping `value_wo_version` (replacement).
+  `value` changed from Required to Optional (existing configs are
+  unaffected; the schema gains the two new optional attributes).
 - `winclient` (#573): ssh-agent interactions are now deadline-bounded.
   The agent `Signers` callback previously blocked on the agent socket
   with no deadline, so a wedged agent hung the provider past both the

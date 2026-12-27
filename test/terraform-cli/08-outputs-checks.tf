@@ -90,6 +90,8 @@ output "check_group_member_sid" {
 }
 
 output "check_env_var" {
+  # `value` is Sensitive on both schemas (#574); the output must declare it.
+  sensitive = true
   value = {
     resource = windows_environment_variable.app_home.value
     data     = data.windows_environment_variable.app_home.value

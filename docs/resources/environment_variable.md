@@ -64,12 +64,16 @@ resource "windows_environment_variable" "my_token" {
 
 - `name` (String) Windows environment variable name (e.g. `JAVA_HOME`). Must be non-empty and must not contain `=`. **ForceNew:** changing `name` destroys the old variable and creates a new one.
 - `scope` (String) Scope of the environment variable. `"machine"` targets `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment` (requires **Local Administrator**). `"user"` targets `HKCU\\Environment`. **ForceNew:** changing `scope` destroys the old variable and creates a new one.
-- `value` (String) Value of the environment variable, written verbatim to the registry. An empty string is valid. For `expand = true`, the value should contain `%VAR%` tokens; they are stored as-is and read back unexpanded.
 
 ### Optional
 
+> **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
+
 - `expand` (Boolean) Controls the registry value kind. `false` (default): `REG_SZ` — plain string. `true`: `REG_EXPAND_SZ` — Windows expands `%VAR%` tokens for applications. Updatable in-place: changing `expand` rewrites the registry kind without replacement.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
+- `value` (String, Sensitive) Value of the environment variable, written verbatim to the registry. An empty string is valid. For `expand = true`, the value should contain `%VAR%` tokens; they are stored as-is and read back unexpanded. Exactly one of `value` / `value_wo` must be set. Sensitive: redacted in plan/apply output (the value still persists in state — use `value_wo` to keep it out of state entirely).
+- `value_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only value of the environment variable (TPF v1.14+ WriteOnly). The plaintext is never persisted in state — state keeps `value` null in this mode. Exactly one of `value` / `value_wo` must be set, and `value_wo` requires `value_wo_version`: bump the version (which forces replacement) to rotate the value; changing only the write-only value without bumping the version is a no-op.
+- `value_wo_version` (Number) Version counter for `value_wo` rotation. Bump to replace the variable with the new write-only value. Conventionally starts at `1`. Changing only the write-only value without bumping the version leaves the stored value untouched.
 
 ### Read-Only
 

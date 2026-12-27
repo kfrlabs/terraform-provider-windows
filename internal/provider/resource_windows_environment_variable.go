@@ -16,12 +16,16 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -67,12 +71,35 @@ const envVarDefaultTimeout = 10 * time.Minute
 // The computed id is assembled at Create/Import time as "<scope>:<name>"
 // (e.g. "machine:JAVA_HOME"). It is never mutated by Update operations.
 type windowsEnvVarModel struct {
-	ID       types.String   `tfsdk:"id"`
-	Name     types.String   `tfsdk:"name"`
-	Value    types.String   `tfsdk:"value"`
-	Scope    types.String   `tfsdk:"scope"`
-	Expand   types.Bool     `tfsdk:"expand"`
-	Timeouts timeouts.Value `tfsdk:"timeouts"`
+	ID             types.String   `tfsdk:"id"`
+	Name           types.String   `tfsdk:"name"`
+	Value          types.String   `tfsdk:"value"`
+	ValueWO        types.String   `tfsdk:"value_wo"`
+	ValueWOVersion types.Int64    `tfsdk:"value_wo_version"`
+	Scope          types.String   `tfsdk:"scope"`
+	Expand         types.Bool     `tfsdk:"expand"`
+	Timeouts       timeouts.Value `tfsdk:"timeouts"`
+}
+
+// effectiveEnvVarValue resolves the value to write on Create/Update
+// (#574): the write-only value (config first, then plan — the plan
+// handed to ApplyResourceChange carries null for WriteOnly attributes,
+// the certificate effectiveCertificatePFX precedent) wins; isWO
+// reports write-only mode, in which state must keep `value` null so
+// the secret is never persisted. ok is false when NEITHER source is
+// known-set (distinct from an explicitly configured empty string,
+// which is valid): callers must fail closed with a diagnostic rather
+// than silently writing "" (certificate precedent).
+func effectiveEnvVarValue(plan, config windowsEnvVarModel) (value string, isWO bool, ok bool) {
+	for _, m := range []windowsEnvVarModel{config, plan} {
+		if !m.ValueWO.IsNull() && !m.ValueWO.IsUnknown() {
+			return m.ValueWO.ValueString(), true, true
+		}
+	}
+	if plan.Value.IsNull() || plan.Value.IsUnknown() {
+		return "", false, false
+	}
+	return plan.Value.ValueString(), false, true
 }
 
 // ---------------------------------------------------------------------------
@@ -163,10 +190,43 @@ func windowsEnvVarSchemaDefinition(ctx context.Context) schema.Schema {
 					"**ForceNew:** changing `name` destroys the old variable and creates a new one.",
 			},
 			"value": schema.StringAttribute{
-				Required: true,
+				Optional:  true,
+				Sensitive: true,
 				MarkdownDescription: "Value of the environment variable, written verbatim to the " +
 					"registry. An empty string is valid. For `expand = true`, the value should " +
-					"contain `%VAR%` tokens; they are stored as-is and read back unexpanded.",
+					"contain `%VAR%` tokens; they are stored as-is and read back unexpanded. " +
+					"Exactly one of `value` / `value_wo` must be set. Sensitive: redacted in " +
+					"plan/apply output (the value still persists in state — use `value_wo` to " +
+					"keep it out of state entirely).",
+			},
+			"value_wo": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("value_wo_version")),
+				},
+				MarkdownDescription: "Write-only value of the environment variable (TPF v1.14+ WriteOnly). " +
+					"The plaintext is never persisted in state — state keeps `value` null in this mode. " +
+					"Exactly one of `value` / `value_wo` must be set, and `value_wo` requires " +
+					"`value_wo_version`: bump the version (which forces replacement) to rotate the " +
+					"value; changing only the write-only value without bumping the version is a no-op.",
+			},
+			"value_wo_version": schema.Int64Attribute{
+				Optional: true,
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
+				},
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+					int64validator.AlsoRequires(path.MatchRoot("value_wo")),
+				},
+				MarkdownDescription: "Version counter for `value_wo` rotation. Bump to replace the variable " +
+					"with the new write-only value. Conventionally starts at `1`. Changing only the " +
+					"write-only value without bumping the version leaves the stored value untouched.",
 			},
 			"scope": schema.StringAttribute{
 				Required: true,
@@ -201,10 +261,15 @@ func windowsEnvVarSchemaDefinition(ctx context.Context) schema.Schema {
 	}
 }
 
-// windowsEnvVarConfigValidators returns resource-level ConfigValidators.
-// No cross-attribute invariants are required in v1.
+// windowsEnvVarConfigValidators returns resource-level ConfigValidators:
+// exactly one of value / value_wo must be set (#574).
 func windowsEnvVarConfigValidators() []resource.ConfigValidator {
-	return []resource.ConfigValidator{}
+	return []resource.ConfigValidator{
+		resourcevalidator.ExactlyOneOf(
+			path.MatchRoot("value"),
+			path.MatchRoot("value_wo"),
+		),
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -313,8 +378,11 @@ func addEnvVarDiag(diags *diag.Diagnostics, op string, err error) {
 
 // Create creates a new Windows environment variable and sets the resource ID.
 func (r *windowsEnvVarResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var plan windowsEnvVarModel
+	var plan, config windowsEnvVarModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -328,10 +396,18 @@ func (r *windowsEnvVarResource) Create(ctx context.Context, req resource.CreateR
 	defer cancel()
 
 	scope := winclient.EnvVarScope(plan.Scope.ValueString())
+	effectiveValue, isWO, valueOK := effectiveEnvVarValue(plan, config)
+	if !valueOK {
+		resp.Diagnostics.AddError(
+			"Missing environment variable value",
+			"Exactly one of value / value_wo must be set (the plan-time ExactlyOneOf validator normally enforces this; reaching apply with neither set would silently write an empty value).",
+		)
+		return
+	}
 	input := winclient.EnvVarInput{
 		Scope:  scope,
 		Name:   plan.Name.ValueString(),
-		Value:  plan.Value.ValueString(),
+		Value:  effectiveValue,
 		Expand: plan.Expand.ValueBool(),
 	}
 
@@ -353,15 +429,22 @@ func (r *windowsEnvVarResource) Create(ctx context.Context, req resource.CreateR
 	}
 
 	model := windowsEnvVarModel{
-		ID:     types.StringValue(envVarID(scope, input.Name)),
-		Scope:  plan.Scope,
-		Name:   plan.Name,
-		Value:  types.StringValue(evState.Value),
-		Expand: types.BoolValue(evState.Expand),
+		ID:             types.StringValue(envVarID(scope, input.Name)),
+		Scope:          plan.Scope,
+		Name:           plan.Name,
+		Expand:         types.BoolValue(evState.Expand),
+		ValueWO:        types.StringNull(),
+		ValueWOVersion: plan.ValueWOVersion,
 		// Preserve the user-configured per-operation timeouts: the remote
 		// projection carries only Win32-observed fields, and Set overwrites
 		// the full state object.
 		Timeouts: plan.Timeouts,
+	}
+	if isWO {
+		// #574: write-only mode must never persist the secret in state.
+		model.Value = types.StringNull()
+	} else {
+		model.Value = types.StringValue(evState.Value)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
@@ -431,7 +514,14 @@ func (r *windowsEnvVarResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	state.Value = types.StringValue(evState.Value)
+	// #574: in write-only mode the observed value must not be written
+	// back into state (it would persist the secret and diff forever
+	// against the null configured value).
+	if state.ValueWOVersion.IsNull() || state.ValueWOVersion.IsUnknown() {
+		state.Value = types.StringValue(evState.Value)
+	} else {
+		state.Value = types.StringNull()
+	}
 	state.Expand = types.BoolValue(evState.Expand)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -441,8 +531,11 @@ func (r *windowsEnvVarResource) Read(ctx context.Context, req resource.ReadReque
 //
 // name and scope are ForceNew so they cannot change here.
 func (r *windowsEnvVarResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan windowsEnvVarModel
+	var plan, config windowsEnvVarModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -456,10 +549,18 @@ func (r *windowsEnvVarResource) Update(ctx context.Context, req resource.UpdateR
 	defer cancel()
 
 	scope := winclient.EnvVarScope(plan.Scope.ValueString())
+	effectiveValue, isWO, valueOK := effectiveEnvVarValue(plan, config)
+	if !valueOK {
+		resp.Diagnostics.AddError(
+			"Missing environment variable value",
+			"Exactly one of value / value_wo must be set (the plan-time ExactlyOneOf validator normally enforces this; reaching apply with neither set would silently write an empty value).",
+		)
+		return
+	}
 	input := winclient.EnvVarInput{
 		Scope:  scope,
 		Name:   plan.Name.ValueString(),
-		Value:  plan.Value.ValueString(),
+		Value:  effectiveValue,
 		Expand: plan.Expand.ValueBool(),
 	}
 
@@ -480,7 +581,13 @@ func (r *windowsEnvVarResource) Update(ctx context.Context, req resource.UpdateR
 		})
 	}
 
-	plan.Value = types.StringValue(evState.Value)
+	if isWO {
+		// #574: never persist the write-only secret in state.
+		plan.Value = types.StringNull()
+		plan.ValueWO = types.StringNull()
+	} else {
+		plan.Value = types.StringValue(evState.Value)
+	}
 	plan.Expand = types.BoolValue(evState.Expand)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -590,11 +697,13 @@ func (r *windowsEnvVarResource) ImportState(ctx context.Context, req resource.Im
 	}
 
 	model := windowsEnvVarModel{
-		ID:     types.StringValue(envVarID(scope, name)),
-		Scope:  types.StringValue(string(scope)),
-		Name:   types.StringValue(name),
-		Value:  types.StringValue(evState.Value),
-		Expand: types.BoolValue(evState.Expand),
+		ID:             types.StringValue(envVarID(scope, name)),
+		Scope:          types.StringValue(string(scope)),
+		Name:           types.StringValue(name),
+		Value:          types.StringValue(evState.Value),
+		ValueWO:        types.StringNull(),
+		ValueWOVersion: types.Int64Null(),
+		Expand:         types.BoolValue(evState.Expand),
 		// Import starts from no prior state: use a schema-typed null (the
 		// subsequent Read fills in the configured values).
 		Timeouts: evNullTimeouts(),
