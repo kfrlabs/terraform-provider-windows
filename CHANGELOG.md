@@ -51,6 +51,30 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#655): the `program`, `service` and `group`
+  validators are now structural only. Values are sent verbatim
+  through PowerShell quoting (`psQuote`), so the previous blacklist
+  rejection of `;`, `$`, parentheses, backticks, quotes, `&`, `|` and
+  `<`/`>` is gone: parenthesised paths such as
+  `C:\Program Files (x86)\app.exe`, `%SystemRoot%` tokens, `MSSQL$INSTANCE`
+  service names and resource-string groups such as
+  `@%SystemRoot%\system32\firewallapi.dll,-37302` now validate and
+  round-trip. Only line breaks (CR/LF) and null bytes are rejected,
+  and `program` additionally rejects `*`/`?` wildcards except the
+  exact value `"*"`, because Windows itself rejects embedded
+  wildcards in program paths (such values previously passed plan
+  validation and failed at apply). Address canonicalisation is now
+  by value via `net/netip`: CIDRs mask to their network address,
+  IPv6 spellings compress to lowercase, IPv4-mapped forms
+  (`::ffff:c000:201`) normalise to their dotted form and are
+  preserved, range endpoints canonicalise individually, and
+  duplicates collapse by canonical value — so non-canonical address
+  spellings in configuration converge with an empty plan. No
+  migration is required: configurations whose program contains
+  embedded `*` or `?` wildcards (previously accepted by plan
+  validation but rejected by Windows at apply) are now rejected
+  at plan time instead, while all other existing configurations
+  still validate and host values round-trip unchanged.
 - Restore snapshots (#658): `windows_eventlog`, `windows_timezone`,
   `windows_ntp`, `windows_firewall_profile`, `windows_power_plan` and
   `windows_pagefile` with `restore_on_destroy = true` but no captured

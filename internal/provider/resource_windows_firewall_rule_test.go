@@ -1778,6 +1778,35 @@ func TestFirewallRuleModifyPlan_DegenerateRangeDedupFoldsToPrior(t *testing.T) {
 	}
 }
 
+// #655: non-canonical address spellings in config (expanded/uppercase
+// IPv6, unmasked CIDR, expanded IPv4-mapped range endpoints) fold to
+// the prior canonical state, so the post-import plan stays empty.
+func TestFirewallRuleModifyPlan_NonCanonicalAddressSpellingsFoldToPrior(t *testing.T) {
+	planRaw := fwObj(map[string]tftypes.Value{
+		"name":           tftypes.NewValue(tftypes.String, "fw-655"),
+		"display_name":   tftypes.NewValue(tftypes.String, "FW 655"),
+		"direction":      tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":         tftypes.NewValue(tftypes.String, "Allow"),
+		"protocol":       tftypes.NewValue(tftypes.String, "TCP"),
+		"remote_address": fwStrList("2001:0DB8::1", "10.0.0.1/8", "::ffff:c000:201-::ffff:c000:210"),
+	})
+	stateRaw := fwObj(map[string]tftypes.Value{
+		"name":           tftypes.NewValue(tftypes.String, "fw-655"),
+		"display_name":   tftypes.NewValue(tftypes.String, "FW 655"),
+		"direction":      tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":         tftypes.NewValue(tftypes.String, "Allow"),
+		"protocol":       tftypes.NewValue(tftypes.String, "TCP"),
+		"remote_address": fwStrList("::ffff:192.0.2.1-::ffff:192.0.2.16", "10.0.0.0/8", "2001:db8::1"),
+	})
+
+	got := fwModifyPlan(t, planRaw, stateRaw)
+
+	want := []string{"::ffff:192.0.2.1-::ffff:192.0.2.16", "10.0.0.0/8", "2001:db8::1"}
+	if gotRemote := fwListStrings(t, got.RemoteAddress); !reflect.DeepEqual(gotRemote, want) {
+		t.Errorf("non-canonical remote_address spellings must fold to prior: got %v, want %v", gotRemote, want)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Management-path guard (#544)
 // ---------------------------------------------------------------------------

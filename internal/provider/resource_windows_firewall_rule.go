@@ -257,9 +257,12 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional: true,
 				Computed: true,
 				Description: "Rule group (RuleGroup). Immutable after creation (ForceNew). " +
-					"Set-NetFirewallRule cannot rename a Group.",
+					"Set-NetFirewallRule cannot rename a Group. " +
+					"The value is sent verbatim through PowerShell quoting, so parentheses, `$`, `%`, quotes and other punctuation " +
+					"(including resource strings such as `@%SystemRoot%\\system32\\firewallapi.dll,-37302`) are accepted as written; " +
+					"only line breaks (CR/LF) and null bytes are rejected.",
 				Validators: []validator.String{
-					firewallSafeStringValidator{},
+					firewallGroupValidator{},
 				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
@@ -404,9 +407,12 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Full path to the matched program executable, or `\"Any\"`. Populated from Get-NetFirewallApplicationFilter.",
+				Description: "Full path to the matched program executable, or `\"Any\"`. Populated from Get-NetFirewallApplicationFilter. " +
+					"The value is sent verbatim through PowerShell quoting, so parentheses, `$`, `%`, quotes and other punctuation are accepted as written; " +
+					"only line breaks (CR/LF) and null bytes are rejected, and `*`/`?` wildcards are rejected except for the exact value `\"*\"` " +
+					"(the legacy `Any` sentinel), because Windows rejects embedded wildcards in program paths.",
 				Validators: []validator.String{
-					firewallSafeStringValidator{},
+					firewallProgramValidator{},
 				},
 			},
 
@@ -416,9 +422,11 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				Description: "Short name of the matched Windows service, or `\"Any\"`. Populated from Get-NetFirewallServiceFilter.",
+				Description: "Short name of the matched Windows service, or `\"Any\"`. Populated from Get-NetFirewallServiceFilter. " +
+					"The value is sent verbatim through PowerShell quoting, so `$`, `%`, quotes and other punctuation are accepted as written; " +
+					"only line breaks (CR/LF) and null bytes are rejected.",
 				Validators: []validator.String{
-					firewallSafeStringValidator{},
+					firewallServiceValidator{},
 				},
 			},
 
@@ -1132,11 +1140,9 @@ func firewallTokenErrorDetail(err error) string {
 // cmdlets treat -Name as a wildcard pattern, so a name such as "ZZZ*"
 // would match unmanaged rules on Update/Delete instead of one exact rule.
 // Backtick is the PowerShell wildcard escape character (see
-// winclient psEscapeWildcard) and is rejected for the same reason; it is
-// also already rejected for program/service/group by
-// firewallSafeStringValidator below. Mirrors
-// winclient.ValidateFirewallRuleName (defence in depth on the mutating
-// CRUD paths, ImportState and the data source Read).
+// winclient psEscapeWildcard) and is rejected for the same reason.
+// Mirrors winclient.ValidateFirewallRuleName (defence in depth on the
+// mutating CRUD paths, ImportState and the data source Read).
 type firewallRuleNameValidator struct{}
 
 func (v firewallRuleNameValidator) Description(_ context.Context) string {
@@ -1158,31 +1164,83 @@ func (v firewallRuleNameValidator) ValidateString(_ context.Context, req validat
 	}
 }
 
-// firewallSafeStringValidator guards program/service/group: values travel
-// through psQuote, but plan-time rejection of line breaks, null bytes and
-// shell/PowerShell metacharacters (`;`, `$`, `(`, `)`, backtick, quotes,
-// `&`, `|`, `<`, `>`) keeps obvious injection payloads out of config.
-type firewallSafeStringValidator struct{}
+// firewallProgramValidator, firewallServiceValidator and
+// firewallGroupValidator guard program/service/group (#655). Values
+// travel through psQuote (a single-quoted PowerShell literal), so
+// shell/PowerShell metacharacters — parentheses, `$`, `%`, quotes,
+// backticks, `;`, `&` — are inert and accepted verbatim; rejecting
+// them broke round-tripping real host values (parenthesised
+// "Program Files (x86)" paths, %SystemRoot% tokens, MSSQL$INSTANCE
+// service names, firewall resource-string groups). The validators
+// are therefore structural only: they reject CR/LF/NUL (which cannot
+// survive the quoted literal), and program additionally rejects '*'
+// and '?' anywhere except the exact value "*" (Windows itself
+// rejects embedded wildcards in program paths, lab-verified). The
+// winclient helpers own the rule so provider and Create/Update agree.
+// Null/unknown values skip validation (framework convention); the
+// empty string is accepted, as before (group "" is the Read-emitted
+// unset value, and "" program/service configs pass today).
+type firewallProgramValidator struct{}
 
-func (v firewallSafeStringValidator) Description(_ context.Context) string {
-	return "must not contain line breaks, null bytes, or characters ; $ ( ) ` \" ' & | < >"
+func (v firewallProgramValidator) Description(_ context.Context) string {
+	return "Program must not contain line breaks or null bytes, and must not contain '*' or '?' unless the value is exactly \"*\"."
 }
 
-func (v firewallSafeStringValidator) MarkdownDescription(ctx context.Context) string {
+func (v firewallProgramValidator) MarkdownDescription(ctx context.Context) string {
 	return v.Description(ctx)
 }
 
-func (v firewallSafeStringValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v firewallProgramValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
 	val := req.ConfigValue.ValueString()
-	if val == "" {
+	if err := winclient.ValidateFirewallProgram(val); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid program value", firewallTokenErrorDetail(err))
+	}
+}
+
+// firewallServiceValidator validates the service attribute (#655); see
+// firewallProgramValidator for the structural-only rationale.
+type firewallServiceValidator struct{}
+
+func (v firewallServiceValidator) Description(_ context.Context) string {
+	return "Service must not contain line breaks or null bytes."
+}
+
+func (v firewallServiceValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v firewallServiceValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}
-	if strings.ContainsAny(val, "\r\n\x00;$()`\"'&|<>") {
-		resp.Diagnostics.AddAttributeError(req.Path, "Invalid value",
-			fmt.Sprintf("value %q must not contain line breaks, null bytes, or characters ; $ ( ) ` \" ' & | < >.", val))
+	val := req.ConfigValue.ValueString()
+	if err := winclient.ValidateFirewallService(val); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid service value", firewallTokenErrorDetail(err))
+	}
+}
+
+// firewallGroupValidator validates the group attribute (#655); see
+// firewallProgramValidator for the structural-only rationale.
+type firewallGroupValidator struct{}
+
+func (v firewallGroupValidator) Description(_ context.Context) string {
+	return "Group must not contain line breaks or null bytes."
+}
+
+func (v firewallGroupValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v firewallGroupValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	val := req.ConfigValue.ValueString()
+	if err := winclient.ValidateFirewallGroup(val); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid group value", firewallTokenErrorDetail(err))
 	}
 }
 
