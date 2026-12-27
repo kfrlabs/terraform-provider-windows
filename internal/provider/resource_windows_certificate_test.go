@@ -84,6 +84,7 @@ type fakeCertificateClient struct {
 	deleteStore    string
 	deleteThumb    string
 	deleteKey      bool
+	deleteOut      *winclient.CertificateDeleteResult
 	deleteErr      error
 }
 
@@ -107,9 +108,9 @@ func (f *fakeCertificateClient) UpdateFriendlyName(_ context.Context, location, 
 	return f.updateOut, f.updateErr
 }
 
-func (f *fakeCertificateClient) Delete(_ context.Context, location, store, thumbprint string, deletePrivateKey bool) error {
+func (f *fakeCertificateClient) Delete(_ context.Context, location, store, thumbprint string, deletePrivateKey bool) (*winclient.CertificateDeleteResult, error) {
 	f.deleteLocation, f.deleteStore, f.deleteThumb, f.deleteKey = location, store, thumbprint, deletePrivateKey
-	return f.deleteErr
+	return f.deleteOut, f.deleteErr
 }
 
 // certFixturePEM mints a throwaway self-signed certificate for tests (no
@@ -1501,6 +1502,44 @@ func TestWindowsCertificateResource_Delete_PermissionDenied(t *testing.T) {
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error diagnostic for delete failure")
+	}
+}
+
+// #686 (B1): an unsupported key type on destroy must warn (never fail)
+// naming the thumbprint and key type, so a leftover key is not mistaken
+// for a clean deletion. The winclient Delete result threads the outcome
+// host-side (Emit-OK payload); this pins the provider half.
+func TestWindowsCertificateResource_Delete_UnsupportedKeyWarning(t *testing.T) {
+	const thumb = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+	fc := &fakeCertificateClient{deleteOut: &winclient.CertificateDeleteResult{
+		Thumbprint: thumb, UnsupportedKeyType: "DSA",
+	}}
+	r := &windowsCertificateResource{certs: fc}
+	state := certState(t, map[string]tftypes.Value{
+		"id":                 tftypes.NewValue(tftypes.String, "LocalMachine/My/"+thumb),
+		"delete_private_key": tftypes.NewValue(tftypes.Bool, true),
+	})
+	resp := &resource.DeleteResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unsupported key type must warn, not fail the destroy: %v", certDiagSummaries(resp.Diagnostics))
+	}
+	var warnings []string
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning {
+			warnings = append(warnings, d.Summary()+": "+d.Detail())
+		}
+	}
+	if len(warnings) == 0 {
+		t.Fatalf("expected a warning diagnostic, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, thumb) || !strings.Contains(joined, "DSA") {
+		t.Errorf("warning must name thumbprint and key type, got %q", joined)
+	}
+	if !fc.deleteKey {
+		t.Error("delete_private_key=true must reach the client")
 	}
 }
 

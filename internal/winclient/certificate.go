@@ -431,14 +431,15 @@ function Get-CertificateKeyTypeName([object]$C) {
 
 # Get-CertificateAllStoreKeyedPublicKeys enumerates every enumerable
 # certificate store in both locations (Cert: provider discovery, so custom
-# stores are included; the well-known names are probed only when discovery
-# fails, and the target store is always included) and returns the public
-# keys of certificates that carry a private key (#686 cross-store widening
-# of the #612 sharing guard; returning via the unary comma keeps a
-# single-element or empty result an array for the caller). Any store-open
-# or public-key read failure throws so the caller fails closed (skips every
-# deletion and reports the candidates) instead of deleting a key that a
-# certificate in an unenumerated store still needs. A certificate whose
+# stores are included, and the target store is always included) and returns
+# the public keys of certificates that carry a private key (#686
+# cross-store widening of the #612 sharing guard; returning via the unary
+# comma keeps a single-element or empty result an array for the caller).
+# Any Cert: discovery failure, store-open or public-key read failure
+# throws so the caller fails closed (skips every deletion and reports the
+# candidates) instead of deleting a key that a certificate in an
+# unenumerated store still needs — a failed discovery must never silently
+# narrow the snapshot to a subset of store names. A certificate whose
 # HasPrivateKey read throws counts as keyed (fail-closed protection); a
 # genuinely keyless stored certificate never protects a candidate, which
 # is what lets the already_exists keyless-leaf path remove its
@@ -447,7 +448,9 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
   $keyed = @()
   foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     $names = @()
-    $discovered = $false
+    # Discovery failure throws (fail closed, #686 review): narrowing to
+    # well-known store names would miss a same-key certificate in a
+    # custom store and let its shared key be deleted.
     try {
       foreach ($item in @(Get-ChildItem -Path ('Cert:\' + $loc) -ErrorAction Stop)) {
         $n = $null
@@ -455,12 +458,8 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
         if ([string]::IsNullOrEmpty($n)) { try { $n = [string]$item.Name } catch { $n = $null } }
         if (-not [string]::IsNullOrEmpty($n) -and $names -notcontains $n) { $names += $n }
       }
-      $discovered = $true
-    } catch { $discovered = $false }
-    if (-not $discovered) {
-      foreach ($known in @('My', 'Root', 'CA', 'Trust', 'AuthRoot', 'Disallowed', 'TrustedPeople', 'TrustedPublisher', 'AddressBook')) {
-        if ($names -notcontains $known) { $names += $known }
-      }
+    } catch {
+      throw ('Unable to enumerate certificate stores under Cert:\' + $loc + ': ' + [string]$_.Exception.Message)
     }
     if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }
     foreach ($name in $names) {
@@ -509,15 +508,19 @@ function Remove-CertificatePrivateKey([object]$C) {
     $cngKey = $null
     try { $cngKey = $pk.Key } catch { $cngKey = $null }
     if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }
-    try {
-      $persistProp = $pk.PSObject.Properties['PersistKeyInCsp']
-      if ($null -ne $persistProp) {
-        $pk.PersistKeyInCsp = $false
-        try { $pk.Clear() } catch { }
-        try { $pk.Dispose() } catch { }
-        return 'deleted'
-      }
-    } catch { }
+    $persistProp = $null
+    try { $persistProp = $pk.PSObject.Properties['PersistKeyInCsp'] } catch { $persistProp = $null }
+    if ($null -ne $persistProp) {
+      # Drop persistence, then clear/dispose — failures propagate like
+      # the RSA CSP fallback above (#686 review): a swallowed
+      # Clear()/Dispose() failure must never be reported as 'deleted'
+      # while the container may still be on the host. Callers record
+      # the throw as a cleanup/key-deletion failure.
+      $pk.PersistKeyInCsp = $false
+      $pk.Clear()
+      $pk.Dispose()
+      return 'deleted'
+    }
   }
   $keyType = Get-CertificateKeyTypeName $C
   Write-Warning ('Unable to delete the private key (unsupported key type ' + $keyType + '; the key may remain in the host key store). Continuing with certificate removal.')
@@ -1274,10 +1277,15 @@ $friendlyName = %s
 // key is really gone (deleted out-of-band, F15): a proven absence warns
 // and continues with the store removal, any doubt keeps the loud
 // key_delete_failed error with the machine-readable proof reason in the
-// delete_key context (F14 guard). An unsupported key type (#686) warns
-// naming the thumbprint and key type and still removes the store entry:
-// destroy stays usable for DSA/Ed25519-class keys, but the leftover key
-// is never silently indistinguishable from a deletion.
+// delete_key context (F14 guard). An unsupported key type (#686) still
+// removes the store entry (destroy stays usable for DSA/Ed25519-class
+// keys) but the outcome rides the Emit-OK payload as
+// unsupported_key="<thumbprint>=<key type>": the envelope prelude
+// silences Write-Warning ($WarningPreference='SilentlyContinue') and
+// the envelope parser ignores PS warnings, so a warning alone would be
+// discarded host-side and the leftover key would look like a clean
+// deletion. The Go Delete maps the payload field onto
+// CertificateDeleteResult.UnsupportedKeyType and the provider warns.
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
 	deleteToken := "$false"
 	if deleteKey {
@@ -1300,6 +1308,7 @@ $deleteKey = %s
       Emit-OK $null
       return
     }
+    $unsupportedKey = $null
     if ($deleteKey -and $cert[0].HasPrivateKey) {
       $keyOutcome = $null
       try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] } catch {
@@ -1315,10 +1324,13 @@ $deleteKey = %s
           return
         }
       }
-      # Structured outcome (#686): an unsupported key type warns (never
-      # throws, so the store entry is still removed) but is now named
-      # with its key type instead of looking like a clean deletion.
+      # Structured outcome (#686): an unsupported key type never throws
+      # (the store entry is still removed) but rides the Emit-OK
+      # payload below as "<thumbprint>=<key type>" so the provider can
+      # warn — a Write-Warning alone is silenced by the envelope
+      # prelude and discarded by the envelope parser.
       if ($null -ne $keyOutcome -and ([string]$keyOutcome).StartsWith('unsupported:')) {
+        $unsupportedKey = ($thumbprint + '=' + ([string]$keyOutcome).Substring('unsupported:'.Length))
         Write-Warning ('The private key for certificate ' + $thumbprint + ' has unsupported key type ' + ([string]$keyOutcome).Substring('unsupported:'.Length) + ' and could not be removed from the host key store; it may remain on the host after certificate removal.')
       }
     }
@@ -1331,7 +1343,9 @@ $deleteKey = %s
       Emit-Err $kind ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'remove' }
       return
     }
-    Emit-OK ([ordered]@{ removed = $true })
+    $deleteOut = [ordered]@{ removed = $true }
+    if ($null -ne $unsupportedKey) { $deleteOut['unsupported_key'] = $unsupportedKey }
+    Emit-OK $deleteOut
   } finally { $store.Close() }
 }
 `, psQuote(location), psQuote(store), psQuote(thumbprint), deleteToken)
@@ -1675,20 +1689,66 @@ func (n *CertificateClientImpl) UpdateFriendlyName(ctx context.Context, storeLoc
 // Delete
 // ---------------------------------------------------------------------------
 
-// Delete removes the certificate from the store. A missing certificate or
-// store is a successful no-op (nil). A private-key deletion failure
-// (key_delete_failed, e.g. an unopenable key container at step delete_key)
-// is always an error: the certificate entry still exists, so returning nil
-// would report a successful destroy while orphaning the certificate and
-// its key (F14).
-func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error {
+// certificateDeleteJSON mirrors the remove script's Emit-OK payload:
+// removed is true when the store entry was removed, and
+// unsupported_key ("<thumbprint>=<key type>", #686) is present only when
+// the private key could not be removed because its type has no deletion
+// API on the host. A missing certificate emits a null payload instead.
+type certificateDeleteJSON struct {
+	Removed        bool   `json:"removed"`
+	UnsupportedKey string `json:"unsupported_key"`
+}
+
+// parseCertificateDeleteResult projects a remove-script Emit-OK payload
+// onto a CertificateDeleteResult for the requested thumbprint. A null
+// payload (certificate already gone) yields an empty result. The
+// unsupported_key entry is split on its first '=': the thumbprint side
+// is normalised, the key type passes through verbatim. A malformed
+// entry (no '=') is treated as a bare key type against the requested
+// thumbprint — the certificate is already removed host-side at this
+// point, so a parse problem here must warn, never fail the destroy.
+func parseCertificateDeleteResult(raw json.RawMessage, thumb string) *CertificateDeleteResult {
+	result := &CertificateDeleteResult{Thumbprint: thumb}
+	if len(raw) == 0 || string(raw) == "null" {
+		return result
+	}
+	var j certificateDeleteJSON
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return result
+	}
+	entry := strings.TrimSpace(j.UnsupportedKey)
+	if entry == "" {
+		return result
+	}
+	if eq := strings.Index(entry, "="); eq > 0 {
+		if parsed := normalizeCertificateThumbprint(entry[:eq]); parsed != "" {
+			result.Thumbprint = parsed
+		}
+		result.UnsupportedKeyType = strings.TrimSpace(entry[eq+1:])
+	} else {
+		result.UnsupportedKeyType = entry
+	}
+	return result
+}
+
+// Delete removes the certificate from the store and reports the outcome
+// in a CertificateDeleteResult. A missing certificate or store is a
+// successful no-op (non-nil empty result, nil error). A private-key
+// deletion failure (key_delete_failed, e.g. an unopenable key container
+// at step delete_key) is always an error with a nil result: the
+// certificate entry still exists, so returning success would report a
+// successful destroy while orphaning the certificate and its key (F14).
+// An unsupported key type (#686) is not an error — the certificate entry
+// was removed — but the result names the key type so the caller can
+// warn that the key may remain on the host.
+func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) (*CertificateDeleteResult, error) {
 	location, err := CanonicalCertificateStoreLocation(storeLocation)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	store, err := canonicalCertificateStoreName(storeName)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	thumb := normalizeCertificateThumbprint(thumbprint)
 	resp, rerr := n.runCertificateEnvelope(ctx, "delete",
@@ -1697,10 +1757,9 @@ func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, store
 	if rerr != nil {
 		if IsCertificateError(rerr, CertificateErrorNotFound) ||
 			IsCertificateError(rerr, CertificateErrorStoreNotFound) {
-			return nil
+			return &CertificateDeleteResult{Thumbprint: thumb}, nil
 		}
-		return rerr
+		return nil, rerr
 	}
-	_ = resp
-	return nil
+	return parseCertificateDeleteResult(resp.Data, thumb), nil
 }

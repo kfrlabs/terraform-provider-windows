@@ -254,6 +254,29 @@ type CertificateInfo struct {
 }
 
 // ---------------------------------------------------------------------------
+// CertificateDeleteResult — outcome of Delete beyond success/failure
+// ---------------------------------------------------------------------------
+
+// CertificateDeleteResult reports what Delete did on the host, beyond the
+// bare success/error outcome (#686 destroy reporting).
+type CertificateDeleteResult struct {
+	// Thumbprint is the canonical thumbprint of the certificate whose
+	// removal was requested (uppercase hex).
+	Thumbprint string
+
+	// UnsupportedKeyType is non-empty when Delete was asked to remove
+	// the private key but the key type has no deletion API on the host
+	// (e.g. DSA or Ed25519-class keys): the certificate entry was still
+	// removed, but the key may remain in the host key store and may
+	// still be exportable, so the caller must warn (naming thumbprint
+	// and key type) instead of looking like a clean deletion. Empty
+	// when the key was deleted, when the certificate carried no key,
+	// when key deletion was not requested, or when the certificate was
+	// already gone.
+	UnsupportedKeyType string
+}
+
+// ---------------------------------------------------------------------------
 // CertificateClient — CRUD interface
 // ---------------------------------------------------------------------------
 
@@ -287,11 +310,16 @@ type CertificateClient interface {
 	// and reads the result back.
 	UpdateFriendlyName(ctx context.Context, storeLocation, storeName, thumbprint, friendlyName string) (*CertificateInfo, error)
 
-	// Delete removes the certificate from the store. When deletePrivateKey
-	// is true the private key is deleted from the key store before the
+	// Delete removes the certificate from the store and reports the
+	// outcome in a CertificateDeleteResult. When deletePrivateKey is
+	// true the private key is deleted from the key store before the
 	// certificate entry is removed, so a key-deletion failure leaves the
 	// certificate behind instead of orphaning the key. A missing
-	// certificate or store is a successful no-op (nil); a private-key
-	// deletion failure (key_delete_failed) is always an error.
-	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error
+	// certificate or store is a successful no-op (non-nil empty result,
+	// nil error); a private-key deletion failure (key_delete_failed) is
+	// always an error with a nil result. When the key type has no
+	// deletion API on the host, the certificate is still removed and
+	// the result's UnsupportedKeyType names the type (#686): the caller
+	// warns instead of reporting a clean destroy.
+	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) (*CertificateDeleteResult, error)
 }

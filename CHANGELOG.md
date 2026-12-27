@@ -61,12 +61,19 @@ All notable changes to this project will be documented in this file.
   `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
   provider warning naming thumbprint and key type on a successful
   create, and in the error diagnostic context on a failed create
-  (`already_exists`, `Add` failures). Destroy likewise warns naming
-  thumbprint and key type for an unsupported key instead of looking
-  like a clean deletion. The sharing guard now enumerates every
+  (`already_exists`, `Add` failures). A generic CSP key whose
+  `Clear()`/`Dispose()` fails is now recorded as a cleanup failure
+  instead of a deletion. Destroy likewise warns naming thumbprint
+  and key type for an unsupported key instead of looking like a clean
+  deletion: the outcome rides the remove script's `Emit-OK` payload
+  (`unsupported_key`) through the winclient `Delete` result to a
+  provider warning diagnostic (destroy itself has no cross-store
+  sharing guard — see the `delete_private_key` attribute docs). The
+  sharing guard now enumerates every
   enumerable store in both locations (custom stores via `Cert:`
-  discovery, well-known names as fallback, the target store always
-  included; fail-closed skip + report when enumeration fails), a
+  discovery, the target store always included; a `Cert:` discovery
+  failure fails closed — skip + report — instead of narrowing the
+  snapshot to a subset of store names), a
   genuinely keyless stored certificate never protects a candidate
   so the `already_exists` keyless-leaf path removes its
   just-imported container, and same-key duplicates are deleted

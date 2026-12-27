@@ -936,30 +936,49 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 		// Generic CNG deletion by unique name (instance Delete).
 		"if ($pk -is [Security.Cryptography.CngKey]) { $pk.Delete(); return 'deleted' }",
 		"if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }",
-		// Legacy CSP fallback (DSA-class keys).
+		// Legacy CSP fallback (DSA-class keys): persistence is dropped,
+		// then Clear/Dispose run unguarded so a failure propagates
+		// (attempted-and-failed) instead of being swallowed into a
+		// false 'deleted' (#686 review, contrast the RSA fallback).
 		"$pk.PSObject.Properties['PersistKeyInCsp']",
 		"$pk.PersistKeyInCsp = $false",
+		"$pk.Clear()",
+		"$pk.Dispose()",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("remove script must contain %q", want)
 		}
 	}
+	clearIdx := strings.Index(s, "$pk.Clear()")
+	disposeIdx := strings.Index(s, "$pk.Dispose()")
+	if clearIdx < 0 || disposeIdx <= clearIdx {
+		t.Errorf("CSP fallback must Clear before Dispose: clear=%d dispose=%d", clearIdx, disposeIdx)
+	}
 	// The pre-#686 shape warned and returned void, indistinguishable
-	// from success: it must be gone.
+	// from success: it must be gone. So must the swallowed
+	// Clear()/Dispose() shape, which reported 'deleted' unconditionally.
 	for _, banned := range []string{
 		"DSA keys are not removed from the key store",
 		"Write-Warning 'Unable to delete the private key (unsupported key type; DSA keys are not removed",
+		"try { $pk.Clear() } catch { }",
+		"try { $pk.Dispose() } catch { }",
 	} {
 		if strings.Contains(s, banned) {
 			t.Errorf("remove script must not contain the legacy silent-skip shape %q", banned)
 		}
 	}
-	// The Delete caller captures the outcome and warns naming the key
-	// type (still warn-not-throw, so the store entry is removed).
+	// The Delete caller captures the outcome, records it in the
+	// Emit-OK payload (still never throws, so the store entry is
+	// removed) and warns naming the key type. The payload is the
+	// machine-readable channel: the envelope prelude silences
+	// Write-Warning and the parser discards PS warnings (#686 B1).
 	for _, want := range []string{
 		"$keyOutcome = Remove-CertificatePrivateKey $cert[0]",
 		"StartsWith('unsupported:')",
 		"has unsupported key type ",
+		"$unsupportedKey = ($thumbprint + '=' + ([string]$keyOutcome).Substring('unsupported:'.Length))",
+		"$deleteOut['unsupported_key'] = $unsupportedKey",
+		"Emit-OK $deleteOut",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("delete script must capture and name the unsupported outcome via %q", want)
@@ -1000,7 +1019,10 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 		"function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName)",
 		"foreach ($loc in @('LocalMachine', 'CurrentUser'))",
 		"Get-ChildItem -Path ('Cert:\\' + $loc)",
-		"'TrustedPublisher'",
+		// B2 (#686 review): a Cert: discovery failure throws so the
+		// caller fails closed (guard unavailable: skip + report),
+		// instead of silently narrowing the snapshot.
+		"throw ('Unable to enumerate certificate stores under Cert:\\' + $loc + ': ' + [string]$_.Exception.Message)",
 		"if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }",
 		"$st.Open('ReadOnly')",
 		"try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }",
@@ -1008,6 +1030,24 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("cross-store guard helper must contain %q", want)
+		}
+	}
+	// The narrowing fallback is gone: the helper segment (scoped so
+	// unrelated well-known store-name lists elsewhere in the script
+	// cannot mask it) must contain no $discovered flag and no
+	// well-known-names fallback list.
+	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedPublicKeys")
+	removeStart := strings.Index(s, "function Remove-CertificatePrivateKey")
+	if helperStart < 0 || removeStart <= helperStart {
+		t.Fatalf("guard helpers out of order: helper=%d remove=%d", helperStart, removeStart)
+	}
+	helper := s[helperStart:removeStart]
+	for _, banned := range []string{
+		"$discovered",
+		"foreach ($known in @('My', 'Root', 'CA', 'Trust', 'AuthRoot', 'Disallowed', 'TrustedPeople', 'TrustedPublisher', 'AddressBook'))",
+	} {
+		if strings.Contains(helper, banned) {
+			t.Errorf("guard helper must not narrow the snapshot on discovery failure via %q", banned)
 		}
 	}
 	bodyIdx := strings.Index(s, "\n$storeLocation =")
@@ -1590,8 +1630,12 @@ func TestCertificateDelete(t *testing.T) {
 	var calls []certStubCall
 	defer certStubRun([]frResponse{{stdout: certOK(t, map[string]any{"removed": true})}}, &calls)()
 
-	if err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true); err != nil {
+	result, err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true)
+	if err != nil {
 		t.Fatalf("Delete: %v", err)
+	}
+	if result == nil || result.UnsupportedKeyType != "" {
+		t.Errorf("clean delete: result = %+v, want non-nil with empty UnsupportedKeyType", result)
 	}
 	if !strings.Contains(calls[0].script, "$deleteKey = $true") {
 		t.Error("delete must render $true for key removal")
@@ -1606,13 +1650,21 @@ func TestCertificateDelete(t *testing.T) {
 		{"cert gone", frResponse{stdout: certErr(t, "not_found", "gone")}},
 	} {
 		defer certStubRun([]frResponse{tc.resp}, &calls)()
-		if err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", false); err != nil {
+		res, err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", false)
+		if err != nil {
 			t.Errorf("%s: want nil, got %v", tc.name, err)
+		}
+		if res == nil || res.UnsupportedKeyType != "" {
+			t.Errorf("%s: result = %+v, want non-nil empty result", tc.name, res)
 		}
 	}
 	defer certStubRun([]frResponse{{stdout: certErr(t, "access_denied", "nope")}}, &calls)()
-	if err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true); !IsCertificateError(err, CertificateErrorAccessDenied) {
+	res, err := impl.Delete(context.Background(), "LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true)
+	if !IsCertificateError(err, CertificateErrorAccessDenied) {
 		t.Errorf("want access_denied, got %v", err)
+	}
+	if res != nil {
+		t.Errorf("failed delete: result = %+v, want nil", res)
 	}
 }
 
@@ -1644,8 +1696,84 @@ func TestCertificateDelete_KeyDeleteFailed(t *testing.T) {
 	var calls []certStubCall
 	restore := certStubRun([]frResponse{{stdout: certErr(t, "key_delete_failed", "Keyset does not exist")}}, &calls)
 	defer restore()
-	if err := impl.Delete(context.Background(), "CurrentUser", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true); !IsCertificateError(err, CertificateErrorKeyDeleteFailed) {
+	res, err := impl.Delete(context.Background(), "CurrentUser", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true)
+	if !IsCertificateError(err, CertificateErrorKeyDeleteFailed) {
 		t.Errorf("key-container failure: want key_delete_failed error, got %v", err)
+	}
+	if res != nil {
+		t.Errorf("key-container failure: result = %+v, want nil", res)
+	}
+}
+
+// #686 (B1, behavioural threading): the remove script's unsupported
+// outcome must survive the whole Go pipeline — Emit-OK payload
+// unsupported_key="<thumbprint>=<key type>" → CertificateDeleteResult →
+// (provider warning, pinned in the provider tests). A fake runner
+// returns host-shaped envelopes; this proves Go-side threading and the
+// script payload shape only, never host key deletion (lab proof).
+// Before this fix the outcome travelled only via Write-Warning, which
+// the envelope prelude silences and the envelope parser discards, so a
+// destroy of a DSA/Ed25519-class certificate looked clean while the key
+// stayed behind.
+func TestCertificateDelete_UnsupportedKeyThreading686(t *testing.T) {
+	const thumb = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+	impl := certNewClient(t)
+	var calls []certStubCall
+
+	// Unsupported-key payload: lowercase thumbprint in the entry and in
+	// the request both normalise; the key type passes through verbatim.
+	restore := certStubRun([]frResponse{{stdout: certOK(t, map[string]any{
+		"removed":         true,
+		"unsupported_key": strings.ToLower(thumb) + "=DSA",
+	})}}, &calls)
+	result, err := impl.Delete(context.Background(), "LocalMachine", "My", strings.ToLower(thumb), true)
+	restore()
+	if err != nil {
+		t.Fatalf("Delete unsupported: %v", err)
+	}
+	if result == nil {
+		t.Fatal("Delete unsupported: result is nil")
+	}
+	if result.Thumbprint != thumb {
+		t.Errorf("result.Thumbprint = %q, want normalised %q", result.Thumbprint, thumb)
+	}
+	if result.UnsupportedKeyType != "DSA" {
+		t.Errorf("result.UnsupportedKeyType = %q, want %q", result.UnsupportedKeyType, "DSA")
+	}
+	// The script must build the payload field from the structured
+	// outcome (never from a warning): thumbprint=keytype under
+	// unsupported_key on the Emit-OK data.
+	script := calls[0].script
+	for _, want := range []string{
+		"$unsupportedKey = ($thumbprint + '=' + ([string]$keyOutcome).Substring('unsupported:'.Length))",
+		"$deleteOut['unsupported_key'] = $unsupportedKey",
+		"Emit-OK $deleteOut",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("remove script must thread the unsupported outcome via %q", want)
+		}
+	}
+	emitIdx := strings.Index(script, "Emit-OK $deleteOut")
+	assignIdx := strings.Index(script, "$deleteOut['unsupported_key']")
+	if assignIdx < 0 || emitIdx <= assignIdx {
+		t.Error("unsupported_key must be set on the payload before Emit-OK")
+	}
+
+	// Clean removal (no unsupported_key field) and a malformed bare
+	// key-type entry both parse without failing the destroy.
+	restore = certStubRun([]frResponse{{stdout: certOK(t, map[string]any{"removed": true})}}, &calls)
+	result, err = impl.Delete(context.Background(), "LocalMachine", "My", thumb, true)
+	restore()
+	if err != nil || result == nil || result.UnsupportedKeyType != "" {
+		t.Errorf("clean delete: result=%+v err=%v, want empty type", result, err)
+	}
+	restore = certStubRun([]frResponse{{stdout: certOK(t, map[string]any{
+		"removed": true, "unsupported_key": "Ed25519",
+	})}}, &calls)
+	result, err = impl.Delete(context.Background(), "LocalMachine", "My", thumb, true)
+	restore()
+	if err != nil || result == nil || result.UnsupportedKeyType != "Ed25519" || result.Thumbprint != thumb {
+		t.Errorf("bare key type: result=%+v err=%v, want Ed25519 against the requested thumbprint", result, err)
 	}
 }
 

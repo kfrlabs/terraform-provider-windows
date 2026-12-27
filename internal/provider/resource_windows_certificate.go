@@ -139,7 +139,9 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 			"no-op. Changing any identity attribute replaces the certificate: use a `lifecycle` " +
 			"`create_before_destroy` block when the new certificate must be usable before the old one is removed.\n\n" +
 			"Only `friendly_name` is updated in place. `delete_private_key` (default `true`) controls whether " +
-			"destroy also deletes the private key from the key store.\n\n" +
+			"destroy also deletes the private key from the key store, regardless of whether certificates in " +
+			"other stores share the same key (destroy has no cross-store sharing guard); unsupported key types " +
+			"may remain on the host (reported on destroy) and must be removed manually.\n\n" +
 			"Import format: `<store_location>/<store_name>/<thumbprint>` (e.g. `LocalMachine/My/A1B2...`). " +
 			"A PFX-backed certificate is recognised by its private key and imports with `pfx_wo_version = 1`: " +
 			"add the bundle and password back in configuration before the next apply.",
@@ -261,7 +263,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(true),
-				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy.",
+				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted regardless of whether certificates in other stores share the same key: destroy has no cross-store sharing guard, so set `false` when another store still needs the key. Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually.",
 			},
 
 			"thumbprint": schema.StringAttribute{
@@ -1147,7 +1149,10 @@ func (r *windowsCertificateResource) Update(ctx context.Context, req resource.Up
 // ---------------------------------------------------------------------------
 
 // Delete removes the certificate from the store, deleting the private key
-// first when delete_private_key is true.
+// first when delete_private_key is true. An unsupported key type (#686)
+// does not fail the destroy — the certificate entry is already removed —
+// but warns naming the thumbprint and key type, because the key may
+// remain in the host key store.
 func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsCertificateModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -1179,12 +1184,30 @@ func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.De
 	if !state.DeletePrivateKey.IsNull() && !state.DeletePrivateKey.IsUnknown() {
 		deleteKey = state.DeletePrivateKey.ValueBool()
 	}
-	if err := r.certs.Delete(ctx, location, store, thumbprint, deleteKey); err != nil {
+	result, err := r.certs.Delete(ctx, location, store, thumbprint, deleteKey)
+	if err != nil {
 		if winclient.IsCertificateError(err, winclient.CertificateErrorNotFound) {
 			return // already gone
 		}
 		addCertificateDiag(&resp.Diagnostics, "Error deleting Windows certificate", err)
 		return
+	}
+	// #686: an unsupported key type removed the certificate but left
+	// the private key on the host. Warn (never fail the destroy — the
+	// store entry is already gone) naming thumbprint and key type so
+	// the leftover, possibly exportable, key is not mistaken for a
+	// clean deletion and can be removed manually.
+	if result != nil && strings.TrimSpace(result.UnsupportedKeyType) != "" {
+		keyThumbprint := thumbprint
+		if strings.TrimSpace(result.Thumbprint) != "" {
+			keyThumbprint = result.Thumbprint
+		}
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("delete_private_key"),
+			"Private key not removed on destroy",
+			fmt.Sprintf("The certificate %s was removed, but its private key of unsupported type %s could not be removed from the host key store and may remain on the host (and may still be exportable). Remove the leftover key manually if it is not needed.",
+				keyThumbprint, result.UnsupportedKeyType),
+		)
 	}
 }
 
