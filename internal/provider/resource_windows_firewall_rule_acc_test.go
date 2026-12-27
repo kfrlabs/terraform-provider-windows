@@ -211,7 +211,13 @@ resource "windows_firewall_rule" "imppar" {
 // TestAccWindowsFirewallRule_NonCanonicalRemoteAddressConverges —
 // #655: expanded/uppercase IPv6 and unmasked CIDR spellings in
 // configuration converge to the host's compressed/masked read-back
-// with an empty follow-up plan.
+// with an empty follow-up plan. Post-apply state projects the plan
+// (config spellings) verbatim, so step 1 asserts membership of the
+// configured spellings; the RefreshState step runs a real Read first,
+// so its checks observe the canonical host forms (a Check on a
+// PlanOnly step is never invoked by terraform-plugin-testing —
+// config-step checks run only after apply). Set-membership checks
+// throughout: element order in state is not stable.
 func TestAccWindowsFirewallRule_NonCanonicalRemoteAddressConverges(t *testing.T) {
 	testAccFirewallRulePreCheck(t)
 
@@ -233,8 +239,17 @@ resource "windows_firewall_rule" "noncanon" {
 			{
 				Config: cfg,
 				Check: resource.ComposeTestCheckFunc(
-					resource.TestCheckResourceAttr("windows_firewall_rule.noncanon", "remote_address.0", "10.0.0.0/8"),
-					resource.TestCheckResourceAttr("windows_firewall_rule.noncanon", "remote_address.1", "2001:db8::1"),
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "2001:0DB8::1"),
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "10.0.0.1/8"),
+				),
+			},
+			{
+				// Refresh (Read) rewrites state to the host spellings;
+				// the framework then asserts the follow-up plan is empty.
+				RefreshState: true,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "2001:db8::1"),
+					resource.TestCheckTypeSetElemAttr("windows_firewall_rule.noncanon", "remote_address.*", "10.0.0.0/8"),
 				),
 			},
 			{
