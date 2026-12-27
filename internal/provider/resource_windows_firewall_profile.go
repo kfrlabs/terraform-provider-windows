@@ -154,7 +154,11 @@ func windowsFirewallProfileSchemaDefinition(ctx context.Context) schema.Schema {
 			"binary serving the session), service, interface alias and interface type (`Any`) all admit " +
 			"the session, while a covering enabled inbound `Block` defeats coverage unless its scope " +
 			"provably excludes the session (for `remote_port`: `Any` or `1024-65535` coverage on " +
-			"an `Allow`, and no numeric token overlapping `1024-65535` on a `Block`), and " +
+			"an `Allow`, and no numeric token overlapping `1024-65535` on a `Block`; for `service`, any " +
+			"specific service on a competing `Block` counts unless the service probed from this " +
+			"session's `sshd` listener/ancestry proves exclusion — an unknown probe counts as " +
+			"competing, so a `Block` scoped to a renamed `sshd` service defeats coverage when it " +
+			"matches the probed name or the probe fails), and " +
 			"with `allow_local_firewall_rules = false` locally stored rules no longer count (only " +
 			"Group Policy rules do). The same guard runs before a `restore_on_destroy` restore. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply and still " +
