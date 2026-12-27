@@ -519,18 +519,22 @@ func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
 			"New-NetFirewallRule -DisplayName '%s' -Direction Inbound -Protocol TCP -LocalPort %d -Action Allow -ErrorAction Stop | Out-Null",
 			accSSHServerDisplayName, orig.Port), before)
 	}
-	present := func(name string) resource.TestCheckFunc {
+	// present/absent take *string and dereference at CHECK time: the
+	// Steps slice is built BEFORE any PreConfig runs, so a by-value
+	// name parameter would capture "" eagerly (CI attempt-2). By-
+	// reference capture is load-bearing here.
+	present := func(name *string) resource.TestCheckFunc {
 		return func(*terraform.State) error {
-			if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), name) {
-				return fmt.Errorf("expected legacy rule %q to survive, names=%v", name, accSSHServerRuleNames(t))
+			if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), *name) {
+				return fmt.Errorf("expected legacy rule %q to survive, names=%v", *name, accSSHServerRuleNames(t))
 			}
 			return nil
 		}
 	}
-	absent := func(name string) resource.TestCheckFunc {
+	absent := func(name *string) resource.TestCheckFunc {
 		return func(*terraform.State) error {
-			if accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), name) {
-				return fmt.Errorf("expected legacy rule %q to be swept, names=%v", name, accSSHServerRuleNames(t))
+			if accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), *name) {
+				return fmt.Errorf("expected legacy rule %q to be swept, names=%v", *name, accSSHServerRuleNames(t))
 			}
 			return nil
 		}
@@ -559,7 +563,7 @@ func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
 			// The reseeded legacy rule must survive destroy too (Delete
 			// gate: marker consumed) and the unique rule must be gone;
 			// clean the host up afterwards.
-			if err := present(secondSeeded)(nil); err != nil {
+			if err := present(&secondSeeded)(nil); err != nil {
 				return err
 			}
 			if err := uniqueAbsent()(nil); err != nil {
@@ -576,7 +580,7 @@ func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
 				Config:    sshServerAccConfigFW(true),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
-					absent(firstSeeded),
+					absent(&firstSeeded),
 					uniquePresent(),
 				),
 			},
@@ -589,7 +593,7 @@ func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
 				Config:    sshServerAccConfigFW(false),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "false"),
-					present(secondSeeded),
+					present(&secondSeeded),
 					uniqueAbsent(),
 				),
 			},
@@ -600,7 +604,7 @@ func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
 				Config: sshServerAccConfigFW(true),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
-					present(secondSeeded),
+					present(&secondSeeded),
 					uniquePresent(),
 				),
 			},
