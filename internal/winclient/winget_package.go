@@ -501,12 +501,38 @@ try {
   $reboot = $false
   if ($r.ExitCode -eq $WG_NO_APPS) {
     # Nothing matched: the package is not installed. Absent is the desired
-    # state for Delete, so report success for idempotency (EC-3).
+    # state for Delete, so report success for idempotency (EC-3) -- but
+    # only once the re-read below confirms the package is really absent.
   } elseif ($r.ExitCode -in $WG_REBOOT_OK) {
     $reboot = $true
   } elseif ($r.ExitCode -ne 0) {
     Emit-WGErr $r.ExitCode ('winget uninstall failed for ' + $wpId + ' from ' + $wpSrc) (Get-WGTail $r) $false $ctx
     return
+  }
+  # #652 post-condition: an exit code of 0 (or NO_APPLICATIONS_FOUND) is
+  # not proof the package is gone -- winget can report success while the
+  # uninstaller leaves the package registered. Re-read and fail closed
+  # on any detection (non-null state), retaining the resource in state
+  # for a retry. Reboot-required exit codes skip the check: the package
+  # may legitimately still be listed until the reboot completes, and
+  # the reboot_required flag already tells the operator about it. The
+  # failure path polls a few times (up to five retries, 2s apart, ~10s)
+  # before failing: an uninstaller can still be finishing its cleanup
+  # when the first re-read runs, and a transient detection right after
+  # exit 0 must not fail a destroy that is about to converge. The happy
+  # path (first re-read already absent) pays no settle delay.
+  if (-not $reboot) {
+    $state = Get-WPState $wpId $wpSrc
+    $settleAttempt = 0
+    while (($null -ne $state) -and ($settleAttempt -lt 5)) {
+      Start-Sleep -Seconds 2
+      $settleAttempt++
+      $state = Get-WPState $wpId $wpSrc
+    }
+    if ($null -ne $state) {
+      Emit-Err 'uninstall_not_converged' ('winget uninstall of ' + $wpId + ' from ' + $wpSrc + ' did not converge: the package is still installed (version ' + [string]$state['installed_version'] + ') after uninstall; the resource was left in state so a retry can converge it') @{ package_id = $wpId; source = $wpSrc; installed_version = [string]$state['installed_version'] }
+      return
+    }
   }
   Emit-OK ([ordered]@{ package_id = $wpId; source = $wpSrc; installed_version = ''; available_version = ''; name = ''; reboot_required = $reboot })
 } catch {
@@ -545,7 +571,8 @@ func wpMapKind(k string) WingetPackageErrorKind {
 		WingetPackageErrorCatalogError,
 		WingetPackageErrorResourceInUse,
 		WingetPackageErrorUpgradeNotConverged,
-		WingetPackageErrorInstallNotConverged:
+		WingetPackageErrorInstallNotConverged,
+		WingetPackageErrorUninstallNotConverged:
 		return WingetPackageErrorKind(k)
 	default:
 		return WingetPackageErrorUnknown
@@ -973,13 +1000,34 @@ func (w *WingetPackageClientImpl) Update(ctx context.Context, input WingetPackag
 
 // Uninstall removes the package via "winget uninstall". The NO_APPLICATIONS_FOUND
 // exit code (nothing installed under the given id) is treated as success for
-// idempotency (EC-3). Reboot exit codes are propagated via
-// WingetPackageState.RebootRequired = true with nil error (EC-6).
+// idempotency (EC-3) only when the script's re-read confirms the package is
+// absent (#652). Reboot exit codes are propagated via
+// WingetPackageState.RebootRequired = true with nil error (EC-6) and skip the
+// re-read post-condition.
 func (w *WingetPackageClientImpl) Uninstall(ctx context.Context, packageID, source string) (*WingetPackageState, error) {
 	script := wpReplace(wpUninstallBody, packageID, source, "", "")
 	resp, err := w.runRetryable(ctx, "Uninstall", packageID, script)
 	if err != nil {
 		return nil, err
 	}
-	return parseWPState(resp)
+	state, err := parseWPState(resp)
+	if err != nil {
+		return nil, err
+	}
+	// #652 Go-side post-condition (defence in depth behind the script's
+	// non-null re-read check): a success payload that still describes an
+	// installed package must fail as uninstall_not_converged instead of
+	// being recorded as a converged destroy. The script's fabricated
+	// empty success state carries InstalledVersion == "" and Name == "",
+	// so "detected" here is InstalledVersion != "" or Name != "" (the
+	// same detected signal wpEmptyVersionError uses for a real row whose
+	// version winget could not report). RebootRequired exempts the check,
+	// mirroring the script.
+	if state != nil && !state.RebootRequired && (state.InstalledVersion != "" || state.Name != "") {
+		return nil, NewWingetPackageError(WingetPackageErrorUninstallNotConverged,
+			fmt.Sprintf("winget uninstall of %q did not converge: the package is still detected (installed version %q) after uninstall (re-run terraform apply to retry; if it persists, check \"winget list\" output on the host)", packageID, state.InstalledVersion),
+			nil,
+			map[string]string{"package_id": packageID, "installed_version": state.InstalledVersion})
+	}
+	return state, nil
 }

@@ -185,6 +185,8 @@ func TestWPError_Is_AllSentinels(t *testing.T) {
 		{WingetPackageErrorSourceUnreachable, ErrWingetPackageSourceUnreachable},
 		{WingetPackageErrorCatalogError, ErrWingetPackageCatalogError},
 		{WingetPackageErrorResourceInUse, ErrWingetPackageResourceInUse},
+		{WingetPackageErrorInstallNotConverged, ErrWingetPackageInstallNotConverged},
+		{WingetPackageErrorUninstallNotConverged, ErrWingetPackageUninstallNotConverged},
 		{WingetPackageErrorUnknown, ErrWingetPackageUnknown},
 	}
 	for _, tc := range cases {
@@ -251,6 +253,7 @@ func TestWPMapKind_AllKnown(t *testing.T) {
 		{"resource_in_use", WingetPackageErrorResourceInUse},
 		{"upgrade_not_converged", WingetPackageErrorUpgradeNotConverged},
 		{"install_not_converged", WingetPackageErrorInstallNotConverged},
+		{"uninstall_not_converged", WingetPackageErrorUninstallNotConverged},
 	}
 	for _, tc := range cases {
 		got := wpMapKind(tc.in)
@@ -1124,15 +1127,133 @@ func TestWPUninstall_PackageNotInstalled(t *testing.T) {
 	}
 }
 
+// #652 Go-side post-condition: a success payload that still describes an
+// installed package must fail as uninstall_not_converged (defence in depth
+// behind the script re-read), with the installed version in context.
+func TestWPUninstall_StillDetectedNotConverged652(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateData("Foo.Bar", "winget", "1.2.3", "Foo")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Uninstall(context.Background(), "Foo.Bar", "winget")
+	if err == nil {
+		t.Fatal("expected uninstall_not_converged for a still-detected package")
+	}
+	if !IsWingetPackageError(err, WingetPackageErrorUninstallNotConverged) {
+		t.Errorf("expected uninstall_not_converged, got %v", err)
+	}
+	if !errors.Is(err, ErrWingetPackageUninstallNotConverged) {
+		t.Errorf("errors.Is(ErrWingetPackageUninstallNotConverged) should match, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("expected a WingetPackageError, got %T", err)
+	}
+	if we.Context["package_id"] != "Foo.Bar" || we.Context["installed_version"] != "1.2.3" {
+		t.Errorf("uninstall_not_converged context = %v, want package_id/installed_version", we.Context)
+	}
+}
+
+// A detected row whose version winget could not report (Name set,
+// InstalledVersion empty) is still a detected package: the script's
+// non-null re-read fails closed on it, and the Go guard mirrors that
+// detected signal instead of trusting the empty version.
+func TestWPUninstall_StillDetectedEmptyVersion652(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateData("Foo.Bar", "winget", "", "Foo")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	_, err := wp.Uninstall(context.Background(), "Foo.Bar", "winget")
+	if !IsWingetPackageError(err, WingetPackageErrorUninstallNotConverged) {
+		t.Errorf("expected uninstall_not_converged for a detected package with empty version, got %v", err)
+	}
+}
+
+// Reboot-required results are exempt from the post-condition on both the
+// script and Go sides: the package may still be listed until the reboot,
+// and RebootRequired already carries the signal.
+func TestWPUninstall_RebootRequiredStillDetected652(t *testing.T) {
+	wp := wpNewClient(t)
+	data := wpStateDataReboot("Foo.Bar", "winget", "1.2.3", "Foo")
+	defer wpStubSequence([]wpResponse{{stdout: wpOK(t, data)}})()
+
+	st, err := wp.Uninstall(context.Background(), "Foo.Bar", "winget")
+	if err != nil {
+		t.Fatalf("reboot-required uninstall must succeed, got %v", err)
+	}
+	if st == nil || !st.RebootRequired {
+		t.Errorf("expected RebootRequired=true, got %+v", st)
+	}
+}
+
+// The script-side uninstall_not_converged kind must survive wpMapKind as
+// itself and must not be retried (runRetryable only retries
+// resource_in_use/source_unreachable).
+func TestWPUninstall_RemoteNotConvergedNotRetried652(t *testing.T) {
+	wp := wpNewClient(t)
+	callCount := 0
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		callCount++
+		return `{"ok":false,"kind":"uninstall_not_converged","message":"still installed","context":{"package_id":"Foo.Bar","installed_version":"1.2.3"}}` + "\n", "", nil
+	})()
+
+	_, err := wp.Uninstall(context.Background(), "Foo.Bar", "winget")
+	if !IsWingetPackageError(err, WingetPackageErrorUninstallNotConverged) {
+		t.Errorf("expected uninstall_not_converged, got %v", err)
+	}
+	if !errors.Is(err, ErrWingetPackageUninstallNotConverged) {
+		t.Errorf("errors.Is(ErrWingetPackageUninstallNotConverged) should match, got %v", err)
+	}
+	if callCount != 1 {
+		t.Errorf("uninstall_not_converged must not be retried, callCount = %d", callCount)
+	}
+}
+
 func TestWPUninstallBody_TreatsNoApplicationsFoundAsSuccess(t *testing.T) {
 	// "winget uninstall" exits NO_APPLICATIONS_FOUND ($WG_NO_APPS,
-	// 0x8A150014) when nothing is installed under the given id. The uninstall
-	// body must convert that into an Emit-OK empty state (EC-3 idempotency)
-	// rather than an error, so `terraform destroy` succeeds when the package
-	// is already gone. Pin the script text since the branch lives in
-	// PowerShell.
+	// 0x8A150014) when nothing is installed under the given id. That stays
+	// a success for idempotency (EC-3) -- but since #652 only when the
+	// re-read confirms the package is really absent: an acceptable exit
+	// code (0 or NO_APPLICATIONS_FOUND) with a still-detected package must
+	// fail closed as uninstall_not_converged instead of fabricating an
+	// empty success state, after a bounded settle poll on that failure
+	// path only. Reboot-required codes skip the re-read. Pin the script
+	// text since the branches live in PowerShell.
 	if !strings.Contains(wpUninstallBody, "$WG_NO_APPS") {
 		t.Error("uninstall body must guard on $WG_NO_APPS (NO_APPLICATIONS_FOUND)")
+	}
+	if !strings.Contains(wpUninstallBody, "Emit-Err 'uninstall_not_converged'") {
+		t.Error("uninstall body must Emit-Err uninstall_not_converged when the re-read still detects the package (#652)")
+	}
+	if !strings.Contains(wpUninstallBody, "installed_version = [string]$state['installed_version']") {
+		t.Error("uninstall_not_converged must carry the installed_version context (#652)")
+	}
+	// Bounded settle poll on the failure path only: while the re-read
+	// still detects the package, retry up to five times 2s apart before
+	// failing, so an uninstaller still finishing its cleanup does not
+	// fail a destroy that is about to converge. The happy path (first
+	// re-read absent) never enters the loop.
+	for _, want := range []string{
+		"while (($null -ne $state) -and ($settleAttempt -lt 5))",
+		"Start-Sleep -Seconds 2",
+		"$settleAttempt++",
+		"$state = Get-WPState $wpId $wpSrc",
+	} {
+		if !strings.Contains(wpUninstallBody, want) {
+			t.Errorf("uninstall body is missing the settle poll fragment %q (#652 review)", want)
+		}
+	}
+	rebootIdx := strings.Index(wpUninstallBody, "$WG_REBOOT_OK")
+	guardIdx := strings.Index(wpUninstallBody, "if (-not $reboot)")
+	stateIdx := strings.Index(wpUninstallBody, "Get-WPState $wpId $wpSrc")
+	pollIdx := strings.Index(wpUninstallBody, "while (($null -ne $state)")
+	errIdx := strings.Index(wpUninstallBody, "Emit-Err 'uninstall_not_converged'")
+	okIdx := strings.LastIndex(wpUninstallBody, "Emit-OK")
+	if rebootIdx < 0 || guardIdx < 0 || stateIdx < 0 || pollIdx < 0 || errIdx < 0 || okIdx < 0 {
+		t.Fatalf("uninstall body is missing the reboot bypass, re-read, settle poll or post-condition emit (reboot=%d guard=%d state=%d poll=%d err=%d ok=%d)", rebootIdx, guardIdx, stateIdx, pollIdx, errIdx, okIdx)
+	}
+	if rebootIdx >= guardIdx || guardIdx >= stateIdx || stateIdx >= pollIdx || pollIdx >= errIdx || errIdx >= okIdx {
+		t.Errorf("reboot bypass must wrap the Get-WPState re-read and its settle poll, and uninstall_not_converged must precede the success Emit-OK (reboot=%d guard=%d state=%d poll=%d err=%d ok=%d)", rebootIdx, guardIdx, stateIdx, pollIdx, errIdx, okIdx)
 	}
 	noAppsIdx := strings.Index(wpUninstallBody, "$WG_NO_APPS")
 	if !strings.Contains(wpUninstallBody[noAppsIdx:], "Emit-OK") {

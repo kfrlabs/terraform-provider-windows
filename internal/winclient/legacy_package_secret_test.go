@@ -225,6 +225,11 @@ func TestLPDeleteScript_HonorsKeepLog(t *testing.T) {
 	for _, marker := range []string{
 		`Emit-Err 'timeout' ("uninstall timed out after "`,
 		`Emit-Err $kind ("msiexec exited with code "`,
+		// #652: the MSI confirm failures return before the log deletion
+		// too, so a still-installed product retains its uninstall log
+		// (with exit_code+log_path context) for troubleshooting.
+		`Emit-Err 'msi_inspect_failed' ("failed to query MSI ProductState after uninstall: "`,
+		`Emit-Err 'still_installed' ("msiexec exited with code "`,
 	} {
 		if idx := strings.Index(lpDeleteBody, marker); idx < 0 || idx > delIdx {
 			t.Errorf("failure marker %q must precede the uninstall log deletion", marker)

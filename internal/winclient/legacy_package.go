@@ -497,6 +497,34 @@ function Confirm-LpGone {
   return $false
 }
 
+# Polls until an MSI product is really gone (or ~60s elapse), mirroring
+# Confirm-LpGone's budget. Gone means the Uninstall entry is absent OR --
+# when a (possibly empty) entry key still exists -- Windows Installer no
+# longer reports the product as installed: ProductState is authoritative
+# in that case, exactly as in lpReadBody (installed iff ProductState is
+# in {3,4,5}; msiexec /x can leave an empty Uninstall key behind). A COM
+# probe failure throws to the caller, which fails closed as
+# msi_inspect_failed instead of trusting the msiexec exit code.
+function Confirm-LpMsiGone {
+  param([string]$Id)
+  for ($i = 0; $i -lt 30; $i++) {
+    $left = @(Get-LpUninstallEntry -Id $Id -Type 'msi' -Pattern '')
+    if ($left.Count -eq 0) { return $true }
+    $msiInst = $null
+    try {
+      $msiInst = New-Object -ComObject WindowsInstaller.Installer
+      $productState = [int]$msiInst.ProductState($Id)
+    } finally {
+      if ($null -ne $msiInst -and [System.Runtime.InteropServices.Marshal]::IsComObject($msiInst)) {
+        [System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($msiInst) | Out-Null
+      }
+    }
+    if ($productState -notin @(3, 4, 5)) { return $true }
+    Start-Sleep -Seconds 2
+  }
+  return $false
+}
+
 function Invoke-LpProcess {
   param(
     [string]$FilePath,
@@ -972,15 +1000,51 @@ if ($isMsi) {
     return
   }
   $exitCode = [int]$r.ExitCode
-  if ($valid -notcontains $exitCode) {
+  # Exit 1605 (ERROR_UNKNOWN_PRODUCT) is exempt from valid_exit_codes: it
+  # takes the confirm path below instead of being rejected here. After a
+  # still_installed/msi_inspect_failed attempt the product may already be
+  # gone while an empty Uninstall key remains (so the entry pre-check
+  # above still finds a match), and a retry's msiexec /x then exits 1605.
+  # Rejecting that as exit_code_invalid would deadlock every retry; the
+  # Confirm-LpMsiGone poll below decides instead (gone = success path,
+  # still present = still_installed). All other codes keep their meaning.
+  if (($valid -notcontains $exitCode) -and ($exitCode -ne 1605)) {
     $kind = 'exit_code_invalid'
     if ($exitCode -eq 1618) { $kind = 'msi_in_progress' }
     Emit-Err $kind ("msiexec exited with code " + $exitCode + " (valid: " + ($valid -join ',') + ")") @{ exit_code = [string]$exitCode; log_path = $logPath }
     return
   }
-  # Uninstall succeeded: unless keep_log is set, delete the verbose MSI log
-  # (it records public property values, i.e. any secrets passed as install
-  # or uninstall arguments). Failure paths return above and keep the log.
+  # #652 post-condition: an acceptable msiexec exit code is not proof the
+  # product is gone (a failed or partial remove can still exit 0 and
+  # leave the product registered). Confirm the product is really gone --
+  # Uninstall entry absent, or ProductState no longer installed when an
+  # entry key remains -- before reporting success. This confirm also
+  # decides exit 1605 (see the valid-code check above): gone takes the
+  # success path below, still present fails as still_installed with the
+  # 1605 exit code in context. Exit code 3010 is the documented
+  # exception: it means "success, reboot required to finish", so the
+  # product may legitimately still be reported installed until the
+  # reboot and the confirm poll is skipped. A COM probe failure fails
+  # closed as msi_inspect_failed; every failure path below returns
+  # before the log deletion, so the uninstall log is retained.
+  if ($exitCode -ne 3010) {
+    try {
+      $gone = Confirm-LpMsiGone -Id $id
+    } catch {
+      Emit-Err 'msi_inspect_failed' ("failed to query MSI ProductState after uninstall: " + $_.Exception.Message) @{ exit_code = [string]$exitCode; log_path = $logPath; product_id = $id }
+      return
+    }
+    if (-not $gone) {
+      Emit-Err 'still_installed' ("msiexec exited with code " + $exitCode + " but the package is still installed after 60s; the entry was left in state so a retry or manual uninstall can converge it") @{ exit_code = [string]$exitCode; log_path = $logPath }
+      return
+    }
+  }
+  # Uninstall succeeded and is confirmed gone (including a 1605 confirmed
+  # gone by the poll above, or exit 3010 reported a pending reboot, which
+  # skips the confirm above): unless keep_log is set, delete the verbose
+  # MSI log (it records public property values,
+  # i.e. any secrets passed as install or uninstall arguments). Failure
+  # paths return above and keep the log.
   if (-not $cfg.keep_log) {
     Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
   }

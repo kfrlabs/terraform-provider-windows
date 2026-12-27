@@ -72,6 +72,14 @@ const (
 	// The Install counterpart of upgrade_not_converged.
 	WingetPackageErrorInstallNotConverged = "install_not_converged"
 
+	// WingetPackageErrorUninstallNotConverged is returned when Uninstall
+	// completes with an acceptable exit code but the package is still
+	// detected on re-read (#652). Recording that as a converged destroy
+	// would drop a still-installed package from state, so Delete fails
+	// loudly and the resource stays in state for a retry. Reboot exit
+	// codes are exempt (see the Uninstall post-condition).
+	WingetPackageErrorUninstallNotConverged = "uninstall_not_converged"
+
 	// WingetPackageErrorUnknown is returned for unexpected PowerShell errors
 	// or SSH transport failures not matching any of the above categories.
 	WingetPackageErrorUnknown = "unknown"
@@ -109,17 +117,18 @@ func IsWingetPackageError(err error, kind WingetPackageErrorKind) bool {
 // errors.Is(returnedErr, ErrWingetPackageModuleMissing) returns true for any
 // *WingetPackageError{Kind: WingetPackageErrorModuleMissing}.
 var (
-	ErrWingetPackageModuleMissing       = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorModuleMissing}
-	ErrWingetPackageAlreadyInstalled    = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorAlreadyInstalled}
-	ErrWingetPackageVersionNotAvailable = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorVersionNotAvailable}
-	ErrWingetPackageBlockedByPolicy     = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorBlockedByPolicy}
-	ErrWingetPackagePermission          = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorPermission}
-	ErrWingetPackageSourceUnreachable   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorSourceUnreachable}
-	ErrWingetPackageCatalogError        = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorCatalogError}
-	ErrWingetPackageResourceInUse       = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorResourceInUse}
-	ErrWingetPackageUpgradeNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUpgradeNotConverged}
-	ErrWingetPackageInstallNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorInstallNotConverged}
-	ErrWingetPackageUnknown             = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUnknown}
+	ErrWingetPackageModuleMissing         = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorModuleMissing}
+	ErrWingetPackageAlreadyInstalled      = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorAlreadyInstalled}
+	ErrWingetPackageVersionNotAvailable   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorVersionNotAvailable}
+	ErrWingetPackageBlockedByPolicy       = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorBlockedByPolicy}
+	ErrWingetPackagePermission            = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorPermission}
+	ErrWingetPackageSourceUnreachable     = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorSourceUnreachable}
+	ErrWingetPackageCatalogError          = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorCatalogError}
+	ErrWingetPackageResourceInUse         = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorResourceInUse}
+	ErrWingetPackageUpgradeNotConverged   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUpgradeNotConverged}
+	ErrWingetPackageInstallNotConverged   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorInstallNotConverged}
+	ErrWingetPackageUninstallNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUninstallNotConverged}
+	ErrWingetPackageUnknown               = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUnknown}
 )
 
 // ---------------------------------------------------------------------------

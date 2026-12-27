@@ -548,7 +548,10 @@ func TestLPUninstallEntry_EmptyResultIsBare(t *testing.T) {
 // was reported as success and Terraform dropped a still-installed package
 // from state. Delete must confirm the Uninstall entry is really gone
 // (bounded poll for self-relocating uninstallers) and fail loud with
-// still_installed instead of a silent success.
+// still_installed instead of a silent success. Since #652 the MSI path
+// confirms too (via the ProductState-aware Confirm-LpMsiGone -- see
+// TestLPDeleteScript_VerifiesMsiRemoval); the EXE branch keeps its
+// Confirm-LpGone entry poll unchanged.
 func TestLPDeleteScript_VerifiesExeRemoval(t *testing.T) {
 	if !strings.Contains(lpRemainder, "function Confirm-LpGone") {
 		t.Fatal("lpRemainder is missing the Confirm-LpGone helper")
@@ -561,20 +564,117 @@ func TestLPDeleteScript_VerifiesExeRemoval(t *testing.T) {
 			t.Errorf("delete script is missing %q", want)
 		}
 	}
-	stillIdx := strings.Index(lpDeleteBody, "Emit-Err 'still_installed'")
-	okIdx := strings.LastIndex(lpDeleteBody, "Emit-OK $null")
-	if stillIdx < 0 || okIdx < 0 || stillIdx > okIdx {
-		t.Error("still_installed must precede the final success envelope")
-	}
-	// MSI uninstall is synchronous (msiexec /x waits): the MSI path keeps
-	// the exit-code verdict and must stay untouched by the EXE poll.
+	// The EXE branch keeps the plain entry poll and must not pick up the
+	// MSI ProductState probe; the MSI branch now confirms with
+	// Confirm-LpMsiGone instead of trusting the exit code (#652). The
+	// still_installed/success ordering below is computed within the EXE
+	// slice only: searching the whole body would hit the MSI
+	// still_installed first and make the EXE assertion vacuous.
 	msiIdx := strings.Index(lpDeleteBody, "if ($isMsi)")
 	exeIdx := strings.Index(lpDeleteBody, "# EXE branch")
 	if msiIdx < 0 || exeIdx < 0 || msiIdx > exeIdx {
 		t.Fatal("delete script layout changed (if ($isMsi) / # EXE branch)")
 	}
-	if strings.Contains(lpDeleteBody[msiIdx:exeIdx], "Confirm-LpGone") {
-		t.Error("MSI delete path must not call Confirm-LpGone")
+	exeBody := lpDeleteBody[exeIdx:]
+	stillIdx := strings.Index(exeBody, "Emit-Err 'still_installed'")
+	okIdx := strings.LastIndex(exeBody, "Emit-OK $null")
+	if stillIdx < 0 || okIdx < 0 || stillIdx > okIdx {
+		t.Error("EXE still_installed must precede the EXE-branch success envelope")
+	}
+	if !strings.Contains(lpDeleteBody[msiIdx:exeIdx], "Confirm-LpMsiGone") {
+		t.Error("MSI delete path must confirm removal via Confirm-LpMsiGone (#652)")
+	}
+	if strings.Contains(exeBody, "Confirm-LpMsiGone") {
+		t.Error("EXE delete path must keep Confirm-LpGone and not use Confirm-LpMsiGone")
+	}
+	if strings.Contains(exeBody, "ProductState") {
+		t.Error("EXE delete path must stay untouched by the MSI ProductState probe")
+	}
+}
+
+// TestLPDeleteScript_VerifiesMsiRemoval pins the #652 MSI post-condition:
+// after an acceptable msiexec exit code, Delete must confirm the product
+// is gone (Uninstall entry absent, or ProductState no longer in
+// {3,4,5} when an entry key remains -- ProductState authoritative,
+// mirroring lpReadBody) before deleting the uninstall log or reporting
+// success. Exit 3010 (reboot required) skips the confirm. Exit 1605
+// (ERROR_UNKNOWN_PRODUCT, e.g. a retry after still_installed left an
+// empty Uninstall key behind) reaches the same confirm instead of being
+// rejected as exit_code_invalid, without needing to be in
+// valid_exit_codes. A COM probe failure fails closed as
+// msi_inspect_failed, a lingering product as still_installed with
+// exit_code+log_path context, and both retain the log (they return
+// before its deletion).
+func TestLPDeleteScript_VerifiesMsiRemoval(t *testing.T) {
+	helperIdx := strings.Index(lpRemainder, "function Confirm-LpMsiGone")
+	if helperIdx < 0 {
+		t.Fatal("lpRemainder is missing the Confirm-LpMsiGone helper (#652)")
+	}
+	helper := lpRemainder[helperIdx:]
+	if next := strings.Index(helper, "function Invoke-LpProcess"); next >= 0 {
+		helper = helper[:next]
+	}
+	for _, want := range []string{
+		"Get-LpUninstallEntry -Id $Id -Type 'msi' -Pattern ''",
+		"[int]$msiInst.ProductState($Id)",
+		"-notin @(3, 4, 5)",
+		"for ($i = 0; $i -lt 30; $i++)",
+		"Start-Sleep -Seconds 2",
+	} {
+		if !strings.Contains(helper, want) {
+			t.Errorf("Confirm-LpMsiGone is missing %q", want)
+		}
+	}
+
+	msiIdx := strings.Index(lpDeleteBody, "if ($isMsi)")
+	exeIdx := strings.Index(lpDeleteBody, "# EXE branch")
+	if msiIdx < 0 || exeIdx < 0 || msiIdx > exeIdx {
+		t.Fatal("delete script layout changed (if ($isMsi) / # EXE branch)")
+	}
+	msiBody := lpDeleteBody[msiIdx:exeIdx]
+	for _, want := range []string{
+		"Confirm-LpMsiGone -Id $id",
+		"Emit-Err 'msi_inspect_failed'",
+		"Emit-Err 'still_installed'",
+		"log_path = $logPath",
+		"exit_code = [string]$exitCode",
+		// 1605 retry path: the valid-exit-code rejection must exempt
+		// 1605 so it reaches the confirm poll below (gone = success,
+		// still present = still_installed) instead of deadlocking as
+		// exit_code_invalid on a retry with an empty Uninstall key left.
+		"($valid -notcontains $exitCode) -and ($exitCode -ne 1605)",
+	} {
+		if !strings.Contains(msiBody, want) {
+			t.Errorf("MSI delete branch is missing %q (#652)", want)
+		}
+	}
+	// Exit 3010 is the reboot-required exception: the confirm poll is
+	// guarded by $exitCode -ne 3010, so 3010 (already required to be in
+	// valid_exit_codes by the check above) succeeds without confirming.
+	bypassIdx := strings.Index(msiBody, "$exitCode -ne 3010")
+	retry1605Idx := strings.Index(msiBody, "$exitCode -ne 1605")
+	confirmIdx := strings.Index(msiBody, "Confirm-LpMsiGone -Id $id")
+	if bypassIdx < 0 || confirmIdx < 0 || bypassIdx > confirmIdx {
+		t.Errorf("3010 bypass must guard the MSI confirm (bypass=%d confirm=%d)", bypassIdx, confirmIdx)
+	}
+	// 1605 retry path: the valid-code rejection exempts 1605 before the
+	// confirm, and a confirmed-gone 1605 then takes the same success
+	// path (log deletion, then Emit-OK) as any other confirmed remove.
+	if retry1605Idx < 0 || retry1605Idx > confirmIdx {
+		t.Errorf("1605 exemption must precede the MSI confirm (retry1605=%d confirm=%d)", retry1605Idx, confirmIdx)
+	}
+	// Confirm (and its failure emits) must precede the uninstall-log
+	// deletion, which must precede the MSI success envelope: on
+	// still_installed/msi_inspect_failed the log is retained.
+	inspectIdx := strings.Index(msiBody, "Emit-Err 'msi_inspect_failed'")
+	stillIdx := strings.Index(msiBody, "Emit-Err 'still_installed'")
+	logDelIdx := strings.Index(msiBody, "Remove-Item -LiteralPath $logPath")
+	okIdx := strings.LastIndex(msiBody, "Emit-OK $null")
+	if retry1605Idx < 0 || inspectIdx < 0 || stillIdx < 0 || logDelIdx < 0 || okIdx < 0 {
+		t.Fatalf("MSI delete branch is missing confirm/log-delete/emit markers (retry1605=%d inspect=%d still=%d logdel=%d ok=%d)", retry1605Idx, inspectIdx, stillIdx, logDelIdx, okIdx)
+	}
+	if retry1605Idx >= confirmIdx || confirmIdx >= inspectIdx || inspectIdx >= logDelIdx || stillIdx >= logDelIdx || logDelIdx >= okIdx {
+		t.Errorf("1605 exemption and MSI confirm failures must precede log deletion and the success envelope (retry1605=%d confirm=%d inspect=%d still=%d logdel=%d ok=%d)", retry1605Idx, confirmIdx, inspectIdx, stillIdx, logDelIdx, okIdx)
 	}
 }
 

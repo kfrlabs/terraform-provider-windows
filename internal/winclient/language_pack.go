@@ -541,6 +541,21 @@ function Invoke-LanguagePackApply(
       Emit-Err 'install_failed' ('Language pack ' + $Tag + ' is not installed after apply (post-check). See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.') @{ language = $Tag; capability = $capName; phase = 'postcheck' }
       return
     }
+    # #652 post-condition: requested optional capabilities must be
+    # present too, not just the Basic pack. Add-WindowsCapability for an
+    # optional FoD can return without error yet leave it absent; without
+    # this check apply records the request as converged and no later
+    # plan retries it. Unrequested optionals are never required. Missing
+    # names use the same Language.<Kind>~~~<tag>~0.0.1.0 convention as
+    # the delete-side cleanup/post-check.
+    $missingOpt = @()
+    if ($WantSpeech -and -not $live['speech_installed']) { $missingOpt += ('Language.Speech~~~' + $Tag + '~0.0.1.0') }
+    if ($WantHW -and -not $live['handwriting_installed']) { $missingOpt += ('Language.Handwriting~~~' + $Tag + '~0.0.1.0') }
+    if ($WantOCR -and -not $live['ocr_installed']) { $missingOpt += ('Language.OCR~~~' + $Tag + '~0.0.1.0') }
+    if ($missingOpt.Count -gt 0) {
+      Emit-Err 'install_failed' ('Language pack ' + $Tag + ' is missing requested optional capabilities after apply (post-check): ' + ($missingOpt -join '; ') + '. See C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log.') @{ language = $Tag; capability = ($missingOpt -join '; '); phase = 'postcheck' }
+      return
+    }
     if ($reboot) { $live['reboot_required'] = $true }
     Emit-OK $live
   } catch {
@@ -570,6 +585,25 @@ func applyCall(in LanguagePackInput, prune bool) string {
 		" -Prune:" + b(prune)
 }
 
+// missingRequestedLanguagePackOptionals returns the FoD capability names
+// for requested optionals (speech/handwriting/OCR) that the live payload
+// does not report as installed (#652). Unrequested optionals are never
+// required. Names use the delete-side Language.<Kind>~~~<tag>~0.0.1.0
+// convention.
+func missingRequestedLanguagePackOptionals(input LanguagePackInput, live *languagePackLivePayload) []string {
+	var missing []string
+	if input.InstallSpeech && !live.SpeechInstalled {
+		missing = append(missing, "Language.Speech~~~"+input.Language+"~0.0.1.0")
+	}
+	if input.InstallHandwriting && !live.HandwritingInstalled {
+		missing = append(missing, "Language.Handwriting~~~"+input.Language+"~0.0.1.0")
+	}
+	if input.InstallOCR && !live.OCRInstalled {
+		missing = append(missing, "Language.OCR~~~"+input.Language+"~0.0.1.0")
+	}
+	return missing
+}
+
 // Create installs the language pack and applies UI/input/regional settings.
 func (l *LanguagePackClientImpl) Create(ctx context.Context, input LanguagePackInput) (*LanguagePackState, error) {
 	if strings.TrimSpace(input.Language) == "" {
@@ -594,6 +628,14 @@ func (l *LanguagePackClientImpl) Create(ctx context.Context, input LanguagePackI
 		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
 			fmt.Sprintf("language_pack create: language pack %q is not installed after apply (post-check)", input.Language),
 			nil, map[string]string{"language": input.Language, "phase": "postcheck"})
+	}
+	// #652 Go-side post-condition: requested Speech/Handwriting/OCR
+	// optionals must be live too (mirrors the script post-check above);
+	// unrequested optionals are never required.
+	if missing := missingRequestedLanguagePackOptionals(input, live); len(missing) > 0 {
+		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
+			fmt.Sprintf("language_pack create: language pack %q is missing requested optional capabilities after apply (post-check): %s", input.Language, strings.Join(missing, "; ")),
+			nil, map[string]string{"language": input.Language, "capability": strings.Join(missing, "; "), "phase": "postcheck"})
 	}
 	return stateFromLive(input, live), nil
 }
@@ -621,6 +663,12 @@ func (l *LanguagePackClientImpl) Update(ctx context.Context, input LanguagePackI
 		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
 			fmt.Sprintf("language_pack update: language pack %q is not installed after apply (post-check)", input.Language),
 			nil, map[string]string{"language": input.Language, "phase": "postcheck"})
+	}
+	// #652 Go-side post-condition, mirroring Create (see there).
+	if missing := missingRequestedLanguagePackOptionals(input, live); len(missing) > 0 {
+		return nil, NewLanguagePackError(LanguagePackErrorInstallFailed,
+			fmt.Sprintf("language_pack update: language pack %q is missing requested optional capabilities after apply (post-check): %s", input.Language, strings.Join(missing, "; ")),
+			nil, map[string]string{"language": input.Language, "capability": strings.Join(missing, "; "), "phase": "postcheck"})
 	}
 	return stateFromLive(input, live), nil
 }
