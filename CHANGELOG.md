@@ -51,6 +51,31 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_ssh_server` (#654): the pre-#581 legacy firewall migration is
+  now a bounded, one-time, tightened sweep. On the first apply whose
+  firewall block runs (and on destroy, if that never happened), rules
+  exactly matching the lab-verified pre-#581 creation fingerprint
+  (braced-GUID name, `Any` profile, inbound/allow, edge traversal
+  `Block`, single TCP port filter for the sshd port, `Any`/`Any`
+  addresses and `Any` program/service/interface-type) are removed after
+  the unique managed rule is ensured, with one apply-time warning per
+  removed rule naming it and its address scope; any deviation makes a
+  same-display-name rule foreign and untouchable. The sweep runs at
+  most once per resource instance (tracked in private state, set only
+  after a successful firewall apply). New opt-out:
+  `migrate_legacy_firewall_rule = false` disables the sweep entirely
+  (including on destroy) and records no marker. Operators with
+  hand-made rules byte-identical to the legacy fingerprint should set
+  the opt-out before upgrading: such rules are indistinguishable from
+  genuine legacy ones and will be swept (with a warning) on the first
+  post-upgrade firewall apply. Separately, drift of the unique managed
+  rule is now converged in place to its full desired shape on every
+  firewall apply (display name, direction, action, profile, enabled,
+  edge traversal and all five filters; the desired shape keeps the
+  creation defaults, so out-of-band narrowing such as a profile or
+  remote-address restriction is widened back), presence is judged on
+  that same strict shape, and an apply that still has not converged
+  fails loudly instead of persisting `firewall_enabled = true`.
 - `windows_environment_variable` (#664): the value now travels to the
   host as JSON on stdin (`RunPowerShellWithInput`), never interpolated
   into the PowerShell script body, in both plain `value` and write-only

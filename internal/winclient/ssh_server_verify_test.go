@@ -533,7 +533,7 @@ func TestSSHServerVerifyDelete_RestartVerifiedAndNoneSkips(t *testing.T) {
 			}
 			return &SSHServerState{ID: SSHServerSingletonID, Port: 22, ServiceState: "running"}, nil
 		}
-		if err := s.Delete(context.Background()); err != nil {
+		if _, err := s.Delete(context.Background(), false); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
 		if reads < 2 || *drains != 1 {
@@ -549,7 +549,7 @@ func TestSSHServerVerifyDelete_RestartVerifiedAndNoneSkips(t *testing.T) {
 		s.verifyRead = func(context.Context) (*SSHServerState, error) {
 			return nil, errSSHServerFakeRefused
 		}
-		err := s.Delete(context.Background())
+		_, err := s.Delete(context.Background(), false)
 		if err == nil {
 			t.Fatal("Delete must fail loudly when the post-restore restart never lands")
 		}
@@ -570,7 +570,7 @@ func TestSSHServerVerifyDelete_RestartVerifiedAndNoneSkips(t *testing.T) {
 			reads++
 			return nil, errSSHServerFakeRefused
 		}
-		if err := s.Delete(context.Background()); err != nil {
+		if _, err := s.Delete(context.Background(), false); err != nil {
 			t.Fatalf("Delete: %v", err)
 		}
 		if reads != 0 || *drains != 0 {
@@ -701,7 +701,7 @@ func TestSSHServerVerify_ScriptPinsDetachedAction(t *testing.T) {
 	del := psSSHServerDeleteBody
 	for _, frag := range []string{
 		"if ($pendingRestart) { $detachedAction = 'restart' }",
-		"Emit-OK @{ deleted = $true; detached_action = $detachedAction }",
+		"Emit-OK @{ deleted = $true; detached_action = $detachedAction; legacy_firewall_removed = @($legacyFwRemoved) }",
 	} {
 		if !strings.Contains(del, frag) {
 			t.Errorf("delete body must contain %q (F23a explicit intent)", frag)

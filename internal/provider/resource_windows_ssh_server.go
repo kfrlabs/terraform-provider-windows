@@ -104,9 +104,13 @@ type windowsSSHServerModel struct {
 	ServiceStartup       types.String `tfsdk:"service_startup"`
 	ServiceState         types.String `tfsdk:"service_state"`
 	FirewallEnabled      types.Bool   `tfsdk:"firewall_enabled"`
-	AuthorizedKeys       types.Map    `tfsdk:"authorized_keys"`
-	HostKeyFingerprints  types.List   `tfsdk:"host_key_fingerprints"`
-	ConfigHash           types.String `tfsdk:"config_hash"`
+	// MigrateLegacyFirewallRule is the issue-#654 sweep opt-out:
+	// Optional-only (no Computed), projected from plan/prior state
+	// (never host-observed); null = migrate, false = never sweep.
+	MigrateLegacyFirewallRule types.Bool   `tfsdk:"migrate_legacy_firewall_rule"`
+	AuthorizedKeys            types.Map    `tfsdk:"authorized_keys"`
+	HostKeyFingerprints       types.List   `tfsdk:"host_key_fingerprints"`
+	ConfigHash                types.String `tfsdk:"config_hash"`
 
 	// Enhanced surface (issue #520 gaps 2-5, additive on #515).
 	KexAlgorithms             types.List   `tfsdk:"kex_algorithms"`
@@ -354,6 +358,11 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				},
 				Description:         "Whether the inbound firewall rule for the sshd port is managed.",
 				MarkdownDescription: "Whether the inbound firewall rule for the sshd port is managed.",
+			},
+			"migrate_legacy_firewall_rule": schema.BoolAttribute{
+				Optional:            true,
+				Description:         "One-time tightened migration of pre-#581 legacy SSH firewall rules (issue #654). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, Any profile, Any/Any addresses, single TCP local port equal to the sshd port) and warns once per removed rule; the sweep then never runs again for this resource instance. false opts out entirely: the sweep never runs (including on destroy) and no migration marker is recorded. Foreign same-display-name rules deviating from the fingerprint in any functional field are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set false before upgrading if that matters.",
+				MarkdownDescription: "One-time tightened migration of pre-#581 legacy SSH firewall rules (issue #654). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, `Any` profile, `Any`/`Any` addresses, single TCP local port equal to the sshd port) and warns once per removed rule; the sweep then never runs again for this resource instance. `false` opts out entirely: the sweep never runs (including on destroy) and no migration marker is recorded. Foreign same-display-name rules deviating from the fingerprint in any functional field are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set `false` before upgrading if that matters.",
 			},
 			"authorized_keys": schema.MapAttribute{
 				Optional: true,
@@ -1172,6 +1181,75 @@ func sshServerShouldRotateHostKeys(planToken, priorToken types.String, isCreate 
 	return planToken.ValueString() != priorToken.ValueString()
 }
 
+// ---------------------------------------------------------------------------
+// Issue #654 — one-time tightened legacy firewall migration gate
+// ---------------------------------------------------------------------------
+
+// sshServerLegacyFirewallPrivateKey is the private-state key holding the
+// one-time migration marker ("true" JSON). It is set ONLY after a
+// successful apply whose firewall block ran (input.FirewallEnabled
+// non-nil) when the opt-out is not false, so the tightened sweep runs
+// exactly once per resource instance (fresh create/import start
+// unmarked and sweep on their first firewall apply). On client error no
+// marker is set and the next apply retries the sweep.
+const sshServerLegacyFirewallPrivateKey = "legacy_firewall_migration_done"
+
+// sshServerLegacyFirewallOptedOut reports the migrate_legacy_firewall_rule
+// opt-out: only an explicit false opts out (null/unknown = migrate).
+func sshServerLegacyFirewallOptedOut(v types.Bool) bool {
+	return !v.IsNull() && !v.IsUnknown() && !v.ValueBool()
+}
+
+// sshServerLegacyFirewallMarkerPresent reads the one-time migration
+// marker. A nil/unreadable private state (no marker) reads as absent —
+// GetKey is nil-safe in the framework. getKey is a closure over the
+// request Private data (eventlog snapshot pattern).
+func sshServerLegacyFirewallMarkerPresent(ctx context.Context, getKey func(context.Context, string) ([]byte, diag.Diagnostics)) bool {
+	if getKey == nil {
+		return false
+	}
+	raw, diags := getKey(ctx, sshServerLegacyFirewallPrivateKey)
+	return !diags.HasError() && len(raw) > 0
+}
+
+// sshServerLegacyFirewallSweepGate is the computed sweep gate: sweep iff
+// the marker is absent AND the opt-out is not false.
+func sshServerLegacyFirewallSweepGate(markerPresent bool, optOut types.Bool) bool {
+	return !markerPresent && !sshServerLegacyFirewallOptedOut(optOut)
+}
+
+// sshServerSetLegacyFirewallMarker persists the one-time migration
+// marker ("true" — private values must be valid JSON). setKey is a
+// closure over the response Private data; handlers guard the nil
+// response Private (uninitialized in bare unit tests) before calling.
+func sshServerSetLegacyFirewallMarker(ctx context.Context, setKey func(context.Context, string, []byte) diag.Diagnostics) diag.Diagnostics {
+	if setKey == nil {
+		return nil
+	}
+	return setKey(ctx, sshServerLegacyFirewallPrivateKey, []byte("true"))
+}
+
+// sshServerPreserveLegacyFirewallMarker copies an already-present
+// marker from request private state into the response, so applies whose
+// firewall block did not run never lose one-time state.
+func sshServerPreserveLegacyFirewallMarker(ctx context.Context, getKey func(context.Context, string) ([]byte, diag.Diagnostics), setKey func(context.Context, string, []byte) diag.Diagnostics) {
+	if setKey != nil && sshServerLegacyFirewallMarkerPresent(ctx, getKey) {
+		sshServerSetLegacyFirewallMarker(ctx, setKey)
+	}
+}
+
+// sshServerAddLegacyFirewallWarnings emits one apply-time warning per
+// removed legacy rule (issue #654 Q6): Name + Profile + Local/Remote
+// address scope strings captured before removal.
+func sshServerAddLegacyFirewallWarnings(diags *diag.Diagnostics, removed []winclient.SSHServerLegacyFirewallRuleRemoved) {
+	for _, r := range removed {
+		diags.AddWarning(
+			"Legacy SSH firewall rule removed by one-time migration",
+			fmt.Sprintf("Removed legacy pre-#581 firewall rule %q (Profile=%s, LocalAddress=%s, RemoteAddress=%s) during the one-time tightened windows_ssh_server firewall migration (issue #654). The migration sweep runs only once per resource instance; set migrate_legacy_firewall_rule=false to opt out before it runs.",
+				r.Name, r.Profile, r.LocalAddress, r.RemoteAddress))
+	}
+}
+
 // sshServerInputFromPlan converts the Terraform plan/state model into a
 // winclient input. Null values become nil (leave the host value untouched).
 func sshServerInputFromPlan(ctx context.Context, plan windowsSSHServerModel, diags *diag.Diagnostics) winclient.SSHServerInput {
@@ -1392,6 +1470,13 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 		token = types.StringValue(hint.HostKeyRegenerateOnChange.ValueString())
 	}
 
+	// Legacy-firewall opt-out (issue #654): projected from plan/prior
+	// state only, never host-observed (rotation-token pattern above).
+	migrateLegacy := types.BoolNull()
+	if !hint.MigrateLegacyFirewallRule.IsNull() && !hint.MigrateLegacyFirewallRule.IsUnknown() {
+		migrateLegacy = types.BoolValue(hint.MigrateLegacyFirewallRule.ValueBool())
+	}
+
 	// host_keys resource projection gate: discovered default-file
 	// keys (no HostKey lines in sshd_config) are NOT adopted into
 	// resource state. host_keys=null keeps its documented legacy
@@ -1417,6 +1502,7 @@ func sshServerModelFromStateHints(ctx context.Context, st *winclient.SSHServerSt
 		ServiceStartup:            types.StringValue(st.ServiceStartup),
 		ServiceState:              types.StringValue(st.ServiceState),
 		FirewallEnabled:           types.BoolValue(st.FirewallEnabled),
+		MigrateLegacyFirewallRule: migrateLegacy,
 		AuthorizedKeys:            keys,
 		HostKeyFingerprints:       lv,
 		ConfigHash:                types.StringValue(st.ConfigHash),
@@ -1590,6 +1676,15 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 	// Create with any non-null rotation token rotates pre-existing keys once.
 	input.RotateHostKeys = sshServerShouldRotateHostKeys(plan.HostKeyRegenerateOnChange, types.StringNull(), true)
 
+	// Issue #654: compute the one-time legacy-sweep gate — only when
+	// the firewall block will run. CreateRequest carries no prior
+	// private state, so the marker is definitionally absent here and
+	// the gate reduces to the opt-out check.
+	if input.FirewallEnabled != nil {
+		sweep := sshServerLegacyFirewallSweepGate(false, plan.MigrateLegacyFirewallRule)
+		input.LegacyFirewallSweep = &sweep
+	}
+
 	tflog.Debug(ctx, "windows_ssh_server Create", map[string]interface{}{"id": winclient.SSHServerSingletonID})
 
 	if r.ssh == nil {
@@ -1600,6 +1695,15 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 	if err != nil {
 		addSSHServerDiag(&resp.Diagnostics, "Create", err)
 		return
+	}
+
+	// Issue #654: warn per removed legacy rule (apply-time only), then
+	// set the one-time marker — only on this successful path where the
+	// firewall block ran and the opt-out is not false. A client error
+	// above returns before this point, so the sweep retries next apply.
+	sshServerAddLegacyFirewallWarnings(&resp.Diagnostics, st.LegacyFirewallRemoved)
+	if input.FirewallEnabled != nil && !sshServerLegacyFirewallOptedOut(plan.MigrateLegacyFirewallRule) && resp.Private != nil {
+		resp.Diagnostics.Append(sshServerSetLegacyFirewallMarker(ctx, resp.Private.SetKey)...)
 	}
 
 	model := sshServerModelFromStateHints(ctx, st, plan, &resp.Diagnostics)
@@ -1651,6 +1755,12 @@ func (r *windowsSSHServerResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 	model.Timeouts = state.Timeouts
+	// Issue #654: Read never sweeps and never sets the marker, but an
+	// already-present marker must survive the refresh (defensive; the
+	// framework normally carries private state itself).
+	if resp.Private != nil {
+		sshServerPreserveLegacyFirewallMarker(ctx, req.Private.GetKey, resp.Private.SetKey)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &model)...)
 }
 
@@ -1708,6 +1818,17 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 	// Rotation only on token change vs prior state; token removal never rotates.
 	input.RotateHostKeys = sshServerShouldRotateHostKeys(plan.HostKeyRegenerateOnChange, prior.HostKeyRegenerateOnChange, false)
 
+	// Issue #654: compute the one-time legacy-sweep gate (marker absent
+	// AND opt-out not false) — only when the firewall block will run.
+	// The pre-clear Update inside Delete passes FirewallEnabled=nil, so
+	// its gate stays off there regardless.
+	if input.FirewallEnabled != nil {
+		sweep := sshServerLegacyFirewallSweepGate(
+			sshServerLegacyFirewallMarkerPresent(ctx, req.Private.GetKey),
+			plan.MigrateLegacyFirewallRule)
+		input.LegacyFirewallSweep = &sweep
+	}
+
 	tflog.Debug(ctx, "windows_ssh_server Update", map[string]interface{}{"id": plan.ID.ValueString()})
 
 	if r.ssh == nil {
@@ -1718,6 +1839,20 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 	if err != nil {
 		addSSHServerDiag(&resp.Diagnostics, "Update", err)
 		return
+	}
+
+	// Issue #654: warn per removed legacy rule (apply-time only), then
+	// set the one-time marker after a successful apply whose firewall
+	// block ran (opt-out not false); on client error the sweep retries
+	// next apply. Updates without a firewall block preserve any
+	// already-present marker instead.
+	sshServerAddLegacyFirewallWarnings(&resp.Diagnostics, st.LegacyFirewallRemoved)
+	if resp.Private != nil {
+		if input.FirewallEnabled != nil && !sshServerLegacyFirewallOptedOut(plan.MigrateLegacyFirewallRule) {
+			resp.Diagnostics.Append(sshServerSetLegacyFirewallMarker(ctx, resp.Private.SetKey)...)
+		} else {
+			sshServerPreserveLegacyFirewallMarker(ctx, req.Private.GetKey, resp.Private.SetKey)
+		}
 	}
 
 	model := sshServerModelFromStateHints(ctx, st, plan, &resp.Diagnostics)
@@ -1761,6 +1896,12 @@ func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
+	// Issue #654 (Q9): the destroy-time sweep gate is read BEFORE any
+	// pre-clear Update call below — marker absent AND opt-out not false.
+	sweepLegacy := sshServerLegacyFirewallSweepGate(
+		sshServerLegacyFirewallMarkerPresent(ctx, req.Private.GetKey),
+		state.MigrateLegacyFirewallRule)
+
 	if !state.AuthorizedKeys.IsNull() && !state.AuthorizedKeys.IsUnknown() {
 		m := map[string]string{}
 		resp.Diagnostics.Append(state.AuthorizedKeys.ElementsAs(ctx, &m, false)...)
@@ -1782,14 +1923,18 @@ func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.Dele
 
 	tflog.Debug(ctx, "windows_ssh_server Delete", map[string]interface{}{"id": state.ID.ValueString()})
 
-	if err := r.ssh.Delete(ctx); err != nil {
+	removed, err := r.ssh.Delete(ctx, sweepLegacy)
+	if err != nil {
 		// Idempotency: sshd already gone means there is nothing to restore.
 		var rerr *winclient.SSHServerError
 		if errors.As(err, &rerr) && rerr.Kind == string(winclient.SSHServerErrorNotFound) {
 			return
 		}
 		addSSHServerDiag(&resp.Diagnostics, "Delete", err)
+		return
 	}
+	// Issue #654: warn per legacy rule removed by the destroy sweep.
+	sshServerAddLegacyFirewallWarnings(&resp.Diagnostics, removed)
 }
 
 // ImportState adopts the live singleton sshd configuration. The only valid
