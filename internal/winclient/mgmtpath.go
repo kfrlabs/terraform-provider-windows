@@ -78,6 +78,15 @@ type ManagementPath struct {
 	RouteInterfaceIndex int
 	// Source is "ssh_connection" or "tcp_connection".
 	Source string
+	// NetworkProfile is the firewall profile (Domain, Private or Public) of
+	// InterfaceIndex, empty when it could not be determined.
+	NetworkProfile string
+	// SSHDPath is the full path of the sshd binary serving the session, empty
+	// when it could not be determined. SystemRoot and ProgramFiles are the
+	// host values needed to expand program paths compared against it.
+	SSHDPath     string
+	SystemRoot   string
+	ProgramFiles string
 }
 
 // RouteCandidate describes a route about to be created or applied, for the
@@ -370,6 +379,29 @@ const mgmtPathPSBody = `
     return
   }
 
+  $netProfile = ''
+  try {
+    $connProfile = Get-NetConnectionProfile -InterfaceIndex $ipRow.InterfaceIndex -ErrorAction Stop | Select-Object -First 1
+    switch ([string]$connProfile.NetworkCategory) {
+      'Public'              { $netProfile = 'Public' }
+      'Private'             { $netProfile = 'Private' }
+      'DomainAuthenticated' { $netProfile = 'Domain' }
+    }
+  } catch { }
+
+  $sshdPath = ''
+  try {
+    $listener = Get-NetTCPConnection -State Listen -LocalPort $serverPort -ErrorAction Stop | Select-Object -First 1
+    $path = [string](Get-Process -Id $listener.OwningProcess -ErrorAction Stop).Path
+    if ($path -like '*\sshd.exe') { $sshdPath = $path }
+  } catch { }
+  if ($sshdPath -eq '') {
+    try {
+      $image = [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='sshd'" -ErrorAction Stop).PathName
+      if ($image -match '^\s*"([^"]+)"' -or $image -match '^\s*(.+?\.exe)') { $sshdPath = $Matches[1] }
+    } catch { }
+  }
+
   Emit-OK ([ordered]@{
     client_ip                = [string]$clientIP
     client_port              = [int]$clientPort
@@ -381,6 +413,10 @@ const mgmtPathPSBody = `
     route_next_hop           = [string]$routeRow.NextHop
     route_interface_index    = [int]$routeRow.InterfaceIndex
     source                   = [string]$source
+    network_profile          = [string]$netProfile
+    sshd_path                = [string]$sshdPath
+    system_root              = [string]$env:SystemRoot
+    program_files            = [string]$env:ProgramFiles
   })
 }
 `
@@ -430,6 +466,10 @@ type mgmtPathJSON struct {
 	RouteNextHop           string `json:"route_next_hop"`
 	RouteInterfaceIndex    int    `json:"route_interface_index"`
 	Source                 string `json:"source"`
+	NetworkProfile         string `json:"network_profile"`
+	SSHDPath               string `json:"sshd_path"`
+	SystemRoot             string `json:"system_root"`
+	ProgramFiles           string `json:"program_files"`
 }
 
 // ManagementPath resolves how the current SSH session reaches the host, as
@@ -528,5 +568,9 @@ func parseManagementPath(resp *Envelope, baseContext map[string]string) (*Manage
 		RouteNextHop:           j.RouteNextHop,
 		RouteInterfaceIndex:    j.RouteInterfaceIndex,
 		Source:                 j.Source,
+		NetworkProfile:         j.NetworkProfile,
+		SSHDPath:               j.SSHDPath,
+		SystemRoot:             j.SystemRoot,
+		ProgramFiles:           j.ProgramFiles,
 	}, nil
 }

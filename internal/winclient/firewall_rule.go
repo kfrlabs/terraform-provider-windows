@@ -414,11 +414,12 @@ func (c *FirewallRuleClient) runFirewallEnvelope(ctx context.Context, op, name, 
 //     session actually arrived on (classifying against the configured
 //     port first would fail open in that mismatch direction). Shapes
 //     that cannot affect SSH over TCP never probe.
-//   - The predicate is profile-blind by design: the session's firewall
-//     profile is never determined (no SSHProfile lookup), so a rule scoped
-//     to a profile the session does not use can still be refused. That
-//     deliberate over-refusal is traded against failing open on a guessed
-//     profile; unsafe_skip_management_check is the documented escape.
+//   - Blocking and prior-coverage predicates are profile- and scope-blind
+//     by design, so a scoped rule that would not affect this session can
+//     still be refused; unsafe_skip_management_check is the documented
+//     escape. The exception is retention on Update: narrowing the scope of
+//     a covering Allow is refused unless the new value provably admits the
+//     session (see firewall_rule_scope.go).
 //   - Update and Delete classify the PRIOR rule (read back by name, one
 //     extra round trip that is not a probe; Update pays it for every
 //     non-Block operation, since prior coverage can only be judged
@@ -670,6 +671,21 @@ func newFirewallRuleAllowRemovalAtRiskError(op, name, host string, mp *Managemen
 		})
 }
 
+// newFirewallRuleScopeAtRiskError builds the refusal of an update narrowing
+// the scope of the Allow rule that covers the SSH session.
+func newFirewallRuleScopeAtRiskError(name, host string, narrowed []string, mp *ManagementPath) *FirewallRuleError {
+	return NewFirewallRuleError(FirewallRuleErrorMgmtAtRisk,
+		fmt.Sprintf("refusing update of firewall rule %q: it is an enabled inbound Allow rule covering TCP port %d, the SSH port this session arrived on (client %s, server %s:%d via %s), and the new %s cannot be proven to still admit this session. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+			name, mp.ServerPort, mp.ClientIP, mp.ServerIP, mp.ServerPort, mp.Source, strings.Join(narrowed, ", "), host),
+		nil, map[string]string{
+			"host": host, "operation": "update", "rule": name,
+			"management_server_ip":   mp.ServerIP.String(),
+			"management_server_port": strconv.Itoa(mp.ServerPort),
+			"management_source":      mp.Source,
+			"narrowed_attributes":    strings.Join(narrowed, ","),
+		})
+}
+
 // ensureFirewallRuleManagementSafeForCreate refuses, fail-closed, a Create
 // whose shape would block the SSH port. Classification is shape-first and
 // port-independent: only a Block-shaped rule (enabled inbound Block over
@@ -762,17 +778,28 @@ func (c *FirewallRuleClient) ensureFirewallRuleManagementSafeForUpdate(ctx conte
 	}
 	// Retention shortcut (#559 review): a proposal that keeps the
 	// allowing shape with a canonical port filter identical to the
-	// prior one provably retains whatever the prior covered, even
+	// prior one provably retains whatever ports the prior covered, even
 	// when the tokens are keywords whose coverage the directional
 	// predicate cannot prove — a description-only update must not be
-	// refused. The shape condition is load-bearing: disabling or
-	// re-scoping the rule loses coverage regardless of ports.
-	if !firewallPriorAllowsAt(prior, mp.ServerPort) || firewallAllowsAt(input, mp.ServerPort) ||
-		(firewallAllowingShape(input) &&
-			strings.Join(CanonicalFirewallPortList(input.LocalPort), ",") == strings.Join(CanonicalFirewallPortList(prior.LocalPort), ",")) {
+	// refused. The shape condition is load-bearing: disabling the rule
+	// loses coverage regardless of ports.
+	if !firewallPriorAllowsAt(prior, mp.ServerPort) {
 		return nil
 	}
-	return newFirewallRuleAllowRemovalAtRiskError("update", name, c.c.cfg.Host, mp)
+	portsRetained := firewallAllowsAt(input, mp.ServerPort) ||
+		(firewallAllowingShape(input) &&
+			strings.Join(CanonicalFirewallPortList(input.LocalPort), ",") == strings.Join(CanonicalFirewallPortList(prior.LocalPort), ","))
+	if !portsRetained {
+		return newFirewallRuleAllowRemovalAtRiskError("update", name, c.c.cfg.Host, mp)
+	}
+	// Scope narrowing (#648): unchanged attributes pass, changed ones
+	// must provably admit the session.
+	if firewallPriorScopeMayAdmit(prior, mp) {
+		if narrowed := firewallNarrowedScope(prior, input, mp); len(narrowed) > 0 {
+			return newFirewallRuleScopeAtRiskError(name, c.c.cfg.Host, narrowed, mp)
+		}
+	}
+	return nil
 }
 
 // ensureFirewallRuleManagementSafeForDelete refuses, fail-closed, a Delete
