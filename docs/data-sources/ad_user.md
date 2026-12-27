@@ -54,7 +54,7 @@ output "ad_user_info" {
 
 ### Optional
 
-- `distinguished_name` (String) Distinguished name of the user object. Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set.
+- `distinguished_name` (String) Distinguished name of the user object, as returned by AD in canonical escaped form (e.g. \#Hash) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set.
 - `object_guid` (String) ObjectGUID of the user object (unbraced lowercase GUID string; a braced GUID input is normalised). Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set. Equal to id after read.
 - `sam_account_name` (String) Pre-Windows-2000 logon name (-SamAccountName). Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
@@ -85,7 +85,7 @@ output "ad_user_info" {
 - `id` (String) Data source ID: the objectGUID as an unbraced lowercase GUID string, synthesized as id = "<objectGUID>". Stable across rename/move.
 - `initials` (String) Middle initials (-Initials); empty string when unset in AD.
 - `logon_workstations` (List of String) Computer names this user may log on from (-LogonWorkstations); null when unrestricted in AD (never an empty list in state).
-- `manager` (String) Distinguished name of the manager user (-Manager); empty string when unset in AD.
+- `manager` (String) Distinguished name of the manager user (-Manager); empty string when unset in AD. As returned by AD in canonical escaped form (e.g. \#Hash) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). The resource twin preserves the configured spelling for manager in state, so textual resource==data equality can fail when the configuration uses an unescaped DN spelling; compare canonically or configure the escaped form.
 - `mobile_phone` (String) Mobile phone (-MobilePhone); empty string when unset in AD.
 - `name` (String) CN of the user (-Name) as returned by AD.
 - `office` (String) Office location (-Office); empty string when unset in AD.
@@ -94,7 +94,7 @@ output "ad_user_info" {
 - `other_name` (String) Middle/other name (-OtherName); empty string when unset in AD.
 - `password_never_expires` (Boolean) True when the password never expires (-PasswordNeverExpires).
 - `password_not_required` (Boolean) True when the account may have no password (-PasswordNotRequired).
-- `path` (String) Distinguished name of the containing container/OU, derived as the parent DN of distinguished_name (first RDN stripped, escaped commas respected).
+- `path` (String) Distinguished name of the containing container/OU, derived as the parent DN of distinguished_name (first RDN stripped, escaped commas respected). As returned by AD in canonical escaped form (e.g. \#B) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). The resource twin preserves the configured spelling for path in state, so textual resource==data equality can fail when the configuration uses an unescaped DN spelling; compare canonically or configure the escaped form.
 - `po_box` (String) PO box (-POBox); empty string when unset in AD.
 - `postal_code` (String) Postal code (-PostalCode); empty string when unset in AD.
 - `profile_path` (String) Profile path (-ProfilePath); empty string when unset in AD.

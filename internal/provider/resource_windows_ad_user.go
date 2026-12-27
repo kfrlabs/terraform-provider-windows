@@ -449,7 +449,7 @@ func (r *windowsADUserResource) Schema(
 			"path": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared. Either the escaped canonical spelling AD returns (e.g. \"OU=A \\#B,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state.",
+				Description: "Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared. Either the escaped canonical spelling AD returns (e.g. \"OU=A \\#B,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state. The data source twin always surfaces the AD-canonical escaped spelling for this attribute, so the resource state spelling may differ textually from the data source for the same DN when configured unescaped.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -645,7 +645,7 @@ func (r *windowsADUserResource) Schema(
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Distinguished name of the manager user (-Manager), static default \"\". Either the escaped canonical spelling AD returns (e.g. \"CN=Doe\\, John,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state. Clear via -Clear manager.",
+				Description: "Distinguished name of the manager user (-Manager), static default \"\". Either the escaped canonical spelling AD returns (e.g. \"CN=Doe\\, John,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state. Clear via -Clear manager. The data source twin always surfaces the AD-canonical escaped spelling for this attribute, so the resource state spelling may differ textually from the data source for the same DN when configured unescaped.",
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(
 						adUserManagerDNRegex,

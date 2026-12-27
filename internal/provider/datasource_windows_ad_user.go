@@ -144,7 +144,7 @@ func (d *windowsADUserDataSource) Schema(ctx context.Context, _ datasource.Schem
 						"when used as lookup key, must be a distinguished name (e.g. \"CN=Jane Doe,OU=People,DC=example,DC=com\")",
 					),
 				},
-				Description: "Distinguished name of the user object. Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set.",
+				Description: "Distinguished name of the user object, as returned by AD in canonical escaped form (e.g. \\#Hash) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). Lookup key: exactly one of sam_account_name, distinguished_name, object_guid must be set.",
 			},
 			"object_guid": datasourceschema.StringAttribute{
 				Optional: true,
@@ -173,7 +173,7 @@ func (d *windowsADUserDataSource) Schema(ctx context.Context, _ datasource.Schem
 			},
 			"path": datasourceschema.StringAttribute{
 				Computed:    true,
-				Description: "Distinguished name of the containing container/OU, derived as the parent DN of distinguished_name (first RDN stripped, escaped commas respected).",
+				Description: "Distinguished name of the containing container/OU, derived as the parent DN of distinguished_name (first RDN stripped, escaped commas respected). As returned by AD in canonical escaped form (e.g. \\#B) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). The resource twin preserves the configured spelling for path in state, so textual resource==data equality can fail when the configuration uses an unescaped DN spelling; compare canonically or configure the escaped form.",
 			},
 			"given_name": datasourceschema.StringAttribute{
 				Computed:    true,
@@ -267,7 +267,7 @@ func (d *windowsADUserDataSource) Schema(ctx context.Context, _ datasource.Schem
 			},
 			"manager": datasourceschema.StringAttribute{
 				Computed:    true,
-				Description: "Distinguished name of the manager user (-Manager); empty string when unset in AD.",
+				Description: "Distinguished name of the manager user (-Manager); empty string when unset in AD. As returned by AD in canonical escaped form (e.g. \\#Hash) irrespective of the lookup spelling used (sam_account_name, distinguished_name or object_guid; escaped or unescaped DN). The resource twin preserves the configured spelling for manager in state, so textual resource==data equality can fail when the configuration uses an unescaped DN spelling; compare canonically or configure the escaped form.",
 			},
 			// ---- Contact (computed) ----
 			"email_address": datasourceschema.StringAttribute{
