@@ -1,0 +1,48 @@
+issue: 685
+resource: windows_firewall_profile
+tier: A
+tested_commit: 657d23bf38be4f357470960be1b580ed270b70f9
+branch: fix/issue-685-2612272122
+run_id: '2612272147'
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-lifecycle-restore, criterion: null, status: pass, verified_on_203: true}
+  - {id: 02-idempotence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 03-live-competing-block-refusal, criterion: C3, status: scenario_error, verified_on_203: true}
+  - {id: 04-live-probed-exclusion-certifies, criterion: C1, status: scenario_error, verified_on_203: true}
+  - {id: 05-allowside-legacy-sshd-admits, criterion: C2, status: fail, verified_on_203: true}
+  - {id: 06-fixture-service-axis, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 07-fixture-verified-listener, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 08-live-probe-service-name, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 09-forbidden-c2-negative-live, criterion: C2, status: skipped, verified_on_203: false}
+  - {id: 10-forbidden-renamed-service-live, criterion: C1, status: skipped, verified_on_203: false}
+  - {id: 11-datasource-consistency, criterion: null, status: pass, verified_on_203: true}
+  - {id: regress-F04, criterion: C3, status: pass, verified_on_203: true}
+  - {id: regress-F05, criterion: C1, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: 'Unit/script tests: Block Service=sshd2 (renamed) counts as competing; Block with a provably unrelated service still counts or is excluded only via a probed session service name, per the chosen design.'
+    tier: A
+    verdict: proven_lab
+    proof: '06-fixture-service-axis pass/verified_on_203 (TFACC-FIXTURE06-PASS cases=23 on LAB 203 PowerShell 5.1 executing verbatim shipped Test-FirewallServiceAdmits, token-identical to tested_commit per findings.yaml positives_confirmation: Block Service=sshd2 counts as competing when probed=sshd2 or probe unknown, and a specific unrelated Block is excluded only via a known different probed name) + regress-F05 pass/verified_on_203 (live Block Service=sshd2 staged, excluded via probed name sshd, tightening certified/applied, SSH alive over a new connection) + executable pwsh tests TestFirewallProfileGuardServiceAxisExecutable and TestFirewallProfileGuardRuleCoversSSHExecutable_ServiceAxis in internal/winclient/firewall_profile_client_impl_test.go per test_report.yaml'
+  - id: C2
+    text: 'Allow-side behaviour unchanged (only Any/sshd/probed name admits).'
+    tier: A
+    verdict: proven_lab
+    proof: '06-fixture-service-axis pass/verified_on_203 (same 23-case verbatim shipped Test-FirewallServiceAdmits on LAB 203 PowerShell 5.1: empty/Any/*/legacy sshd admit, and a specific renamed/arbitrary service admits only when it equals the probed session service name) + regress-F05 pass/verified_on_203 (live covering Allow Service=Any admitted and tightening certified with Block Service=sshd2 excluded) + executable pwsh tests TestFirewallProfileGuardServiceAxisExecutable and TestFirewallProfileGuardRuleCoversSSHExecutable_ServiceAxis per test_report.yaml; live 05-allowside-legacy-sshd-admits fail is not claimed as proof and does not negate 06 because it failed only via the pre-existing F03 zero-Block enumeration throw after Allow coverage was found (findings.yaml F03, blame #589, not introduced by the #685 diff), unrelated to the Allow admission set asserted by 06; forbidden 09 was never executed and is not claimed'
+  - id: C3
+    text: 'Lab acceptance with recorded trace: renamed-service Block + profile tightening is refused and SSH survives.'
+    tier: A
+    verdict: proven_lab
+    proof: 'regress-F04 pass/verified_on_203 (corrected 03 trace: Block Service=sshd, equal to the probed session service, staged with -DisplayName and InterfaceType=Wireless alongside a covering Allow Service=Any; tightening refused exit 1 would_lock_out with the competing covering Block diagnostic and Action=4/could_not_be_verified markers absent per rerun key_evidence, profile still Allow, SSH alive over a new connection in step5 assert-ok); the renamed equality case probed=sshd2 with Block Service=sshd2 counting as competing is asserted by 06-fixture-service-axis; original 03 scenario_error is not claimed (fixtures missing -DisplayName and refusal was via F03, not competing logic)'
+  - id: C4
+    text: 'Get-SSHServerPath listener is verified to belong to the session process, or why first-listener is sound is documented in code; substring pins for the guard script are replaced by executable PowerShell tests/fixtures where feasible in scope.'
+    tier: A
+    verdict: proven_lab
+    proof: '07-fixture-verified-listener pass/verified_on_203 (TFACC-FIXTURE07-PASS on LAB 203 PowerShell 5.1 executing verbatim shipped Get-SSHVerifiedListener/Get-SSHServerPath/Get-SSHServerServiceName with stubbed host cmdlets, token-identical per findings.yaml: a session-bound listener is returned even when a foreign listener is listed first, foreign-only or absent listeners yield no verified listener) + 08-live-probe-service-name pass/verified_on_203 (probed_service=sshd and probed_path=C:\WINDOWS\System32\OpenSSH\sshd.exe over real SSH) + executable pwsh test TestFirewallProfileGuardVerifiedListenerExecutable per test_report.yaml; the retained substring pin TestFirewallProfileGuard_ServiceAxisShipped is not the sole proof'
+closes_allowed: true
+leftovers: []

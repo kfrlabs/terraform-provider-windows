@@ -51,6 +51,20 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_profile` (#685): the lockout guard's service axis
+  now probes the Windows service owning this session's `sshd`
+  (session-verified listener / session ancestry) instead of only
+  admitting `Any`/empty/`*`/`sshd`. A competing inbound `Block`
+  scoped to any specific service — including a renamed `sshd`
+  service (e.g. `sshd2`) — now counts as competing unless the
+  probed session service name proves it excludes this session, and
+  an unknown probe counts as competing (fail-closed), so profile
+  tightening that was previously certified can now be refused
+  with `would_lock_out`. On the `Allow` side only
+  `Any`/empty/`*`, the legacy `sshd`, or the probed session
+  service name admit, as before. When the probe cannot prove
+  exclusion, set `unsafe_skip_management_check = true` to bypass.
+  No state migration is required.
 - `windows_firewall_rule` (#684): the anti-lockout guard no longer proves
   a rule's `program` is a different file from the running `sshd` by
   spelling inequality. Junction/reparse, 8.3 short-name, forward-slash,

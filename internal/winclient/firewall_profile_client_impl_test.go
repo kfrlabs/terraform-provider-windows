@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -391,6 +392,357 @@ func TestFirewallProfileApply_GuardCoversAnyProtocol(t *testing.T) {
 	if !strings.Contains(gotScript, "$f.Protocol -eq 'Any'") {
 		t.Errorf("guard must treat Protocol 'Any' as covering alongside 'TCP', got:\n%s", gotScript)
 	}
+}
+
+// TestFirewallProfileGuard_ServiceAxisShipped pins the #685 service-axis
+// asymmetry on the emitted guard: the probed session service name reaches
+// both judgement calls, a Block counts for any specific service unless
+// the probed name proves exclusion, the listener is session-bound, and no
+// renamed service name is hard-coded into the script.
+func TestFirewallProfileGuard_ServiceAxisShipped(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	block := "Block"
+	f := false
+	if _, err := c.Apply(context.Background(), "Public", FirewallProfileSettings{
+		DefaultInboundAction: &block, AllowInboundRules: &f,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"function Test-FirewallServiceAdmits",
+		// Block: unknown probe ('') counts as competing (fail closed);
+		// a known probed name admits only itself.
+		"if ($SshdService -eq '' -or $svc -eq $SshdService) { return $true }",
+		// Allow: legacy 'sshd' admission unchanged (C2) plus the
+		// probed session service name.
+		"if ($svc -eq 'sshd') { return $true }",
+		"if ($SshdService -ne '' -and $svc -eq $SshdService) { return $true }",
+		"Get-SSHServerServiceName $sshServerPort $sshClientIP $sshClientPort $sshServerIP",
+		"$sshdPath $sshdService $false",
+		"$sshdPath $sshdService $true",
+		// C4: listener binding via session ancestry, not first-listener.
+		"function Get-SSHVerifiedListener",
+		"Get-SSHProcessAncestors $PID",
+		"$bound.ContainsKey([int]$l.OwningProcess)",
+		"Get-CimInstance -ClassName Win32_Service -Filter ('ProcessId=' + $candId)",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("guard script missing %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "sshd2") {
+		t.Error("no renamed service name may be hard-coded into the guard script (#685)")
+	}
+}
+
+// fpPwshBinary locates a PowerShell executable (pwsh, else Windows
+// PowerShell) for the executable guard tests below. Without one the
+// caller skips honestly: the substring pins still run, but they never
+// substitute for the executable proof.
+func fpPwshBinary(t *testing.T) (string, bool) {
+	t.Helper()
+	bin, err := exec.LookPath("pwsh")
+	if err != nil {
+		bin, err = exec.LookPath("powershell")
+	}
+	if err != nil {
+		t.Skip("no pwsh/powershell on PATH; executable PowerShell test skipped")
+		return "", false
+	}
+	return bin, true
+}
+
+// fpRunPwshScript runs script under bin and requires the harness 'ok'
+// marker; on failure the full script is dumped so the failing PowerShell
+// case is reproducible by hand.
+func fpRunPwshScript(t *testing.T, bin, script string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("executable PowerShell cases failed (%v):\n%s\nscript:\n%s", err, out, script)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Errorf("expected ok from pwsh harness, got:\n%s", out)
+	}
+}
+
+// fpGuardSlice extracts the [startMarker, endMarker) slice of the shipped
+// guard fragment so executable tests run the production PowerShell text,
+// not a copy that could drift from it.
+func fpGuardSlice(t *testing.T, startMarker, endMarker string) string {
+	t.Helper()
+	start := strings.Index(fpGuardFragment, startMarker)
+	if start < 0 {
+		t.Fatalf("cannot extract %q from guard fragment", startMarker)
+	}
+	if endMarker == "" {
+		return fpGuardFragment[start:]
+	}
+	end := strings.Index(fpGuardFragment[start:], endMarker)
+	if end <= 0 {
+		t.Fatalf("cannot extract %q .. %q from guard fragment (start=%d)", startMarker, endMarker, start)
+	}
+	return fpGuardFragment[start : start+end]
+}
+
+// TestFirewallProfileGuardServiceAxisExecutable executes the extracted
+// pure service-axis function under pwsh/powershell when one is available
+// (CI ps-parse hosts; skipped elsewhere): renamed-service Blocks count
+// as competing, probed-name exclusion is the only Block exclusion, an
+// unknown probe fails closed, and Allow admission is unchanged apart
+// from the probed name (C1/C2). The table also pins the production
+// trimming of the rule service and PowerShell's case-insensitive '-eq'
+// (probed-name match and legacy 'sshd' admission), plus an arbitrary
+// probed name so no renamed service can be hard-coded (#685).
+func TestFirewallProfileGuardServiceAxisExecutable(t *testing.T) {
+	bin, ok := fpPwshBinary(t)
+	if !ok {
+		return
+	}
+	script := fpGuardSlice(t, "function Test-FirewallServiceAdmits", "# True when one candidate rule admits this SSH session") + `
+$failures = @()
+$cases = @(
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='wuauserv'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='sshd'; Probe='sshd2'; ForBlock=$true; Want=$false }
+  @{ Svc='Any'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc=''; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc=''; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='Any'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='*'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='SSHD2'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$false; Want=$false }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$false; Want=$false }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$false; Want=$false }
+  # Block: legacy 'sshd' still competes, excluded only by a known
+  # probed name that differs; service is trimmed; '-eq' is
+  # case-insensitive; an arbitrary probed name matches itself.
+  @{ Svc='sshd'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='sshd'; Probe='sshd'; ForBlock=$true; Want=$true }
+  @{ Svc='SSHD'; Probe='sshd2'; ForBlock=$true; Want=$false }
+  @{ Svc='sshd2'; Probe='SSHD2'; ForBlock=$true; Want=$true }
+  @{ Svc=' sshd2 '; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc=' sshd2 '; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc=' sshd2 '; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='   '; Probe='sshd'; ForBlock=$true; Want=$true }
+  @{ Svc='wuauserv'; Probe='wuauserv'; ForBlock=$true; Want=$true }
+  @{ Svc='CustomSshSvc'; Probe='customsshsvc'; ForBlock=$true; Want=$true }
+  @{ Svc='CustomSshSvc'; Probe='sshd2'; ForBlock=$true; Want=$false }
+  @{ Svc='any'; Probe='sshd'; ForBlock=$true; Want=$true }
+  @{ Svc=' * '; Probe='sshd'; ForBlock=$true; Want=$true }
+  # Allow: legacy 'sshd' admission unchanged (with or without a probe,
+  # case-insensitively, trimmed); only ''/Any/*/sshd/probed admits.
+  @{ Svc='sshd'; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='SSHD'; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='SSHD'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc=' sshd '; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc=' sshd2 '; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc=' sshd2 '; Probe='sshd'; ForBlock=$false; Want=$false }
+  @{ Svc='   '; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='wuauserv'; Probe='wuauserv'; ForBlock=$false; Want=$true }
+  @{ Svc='CustomSshSvc'; Probe='customsshsvc'; ForBlock=$false; Want=$true }
+  @{ Svc='CustomSshSvc'; Probe='sshd2'; ForBlock=$false; Want=$false }
+  @{ Svc='any'; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc=' * '; Probe='sshd'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='SSHD2'; ForBlock=$false; Want=$true }
+)
+foreach ($c in $cases) {
+  $got = Test-FirewallServiceAdmits -Svc $c.Svc -SshdService $c.Probe -ForBlock $c.ForBlock
+  if ($got -ne $c.Want) {
+    $failures += ('svc={0} probe={1} block={2} want={3} got={4}' -f $c.Svc, $c.Probe, $c.ForBlock, $c.Want, $got)
+  }
+}
+if ($failures.Count -gt 0) { throw ($failures -join '; ') }
+Write-Output 'ok'
+`
+	fpRunPwshScript(t, bin, script)
+}
+
+// TestFirewallProfileGuardRuleCoversSSHExecutable_ServiceAxis executes
+// the shipped Test-FirewallRuleCoversSSH (with the shipped
+// Test-FirewallPortCovers) under pwsh/powershell, stubbing only the
+// Get-NetFirewall*Filter cmdlets with host-shaped filter objects. Every
+// other dimension of the built rule admits the session, so the service
+// axis alone decides: a renamed-service Block (sshd2) counts as
+// competing when the probed session service is sshd2 or unknown, is
+// excluded only when the probed name is known and different, and an
+// Allow admits only ”/Any/*/sshd/probed (C1/C2 at rule level, not just
+// the pure helper). Skipped honestly without pwsh/powershell.
+func TestFirewallProfileGuardRuleCoversSSHExecutable_ServiceAxis(t *testing.T) {
+	bin, ok := fpPwshBinary(t)
+	if !ok {
+		return
+	}
+	portStart := strings.Index(fpPsHeaderRemainder, "function Test-FirewallPortCovers")
+	if portStart < 0 {
+		t.Fatal("cannot extract Test-FirewallPortCovers from fpPsHeaderRemainder")
+	}
+	script := fpPsHeaderRemainder[portStart:] + "\n" +
+		fpGuardSlice(t, "function Compare-FirewallIPBytes", "# Effective post-apply values") + `
+function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.PortFilter } }
+function Get-NetFirewallAddressFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.AddressFilter } }
+function Get-NetFirewallApplicationFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.AppFilter } }
+function Get-NetFirewallServiceFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.ServiceFilter } }
+function Get-NetFirewallInterfaceFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.InterfaceFilter } }
+function Get-NetFirewallInterfaceTypeFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline=$true)]$InputRule) process { $InputRule.InterfaceTypeFilter } }
+function New-FpSvcRule([string]$Svc) {
+  [pscustomobject]@{
+    Profile = 'Public'
+    PolicyStore = 'PersistentStore'
+    PortFilter = [pscustomobject]@{ Protocol = 'TCP'; LocalPort = '22'; RemotePort = 'Any' }
+    AddressFilter = [pscustomobject]@{ RemoteAddress = 'Any'; LocalAddress = 'Any' }
+    AppFilter = [pscustomobject]@{ Program = 'Any' }
+    ServiceFilter = [pscustomobject]@{ Service = $Svc }
+    InterfaceFilter = [pscustomobject]@{ InterfaceAlias = 'Any' }
+    InterfaceTypeFilter = [pscustomobject]@{ InterfaceType = 'Any' }
+  }
+}
+$failures = @()
+$cases = @(
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='wuauserv'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='Any'; Probe='sshd'; ForBlock=$true; Want=$true }
+  @{ Svc=''; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$false; Want=$false }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$false; Want=$false }
+  @{ Svc='sshd'; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='sshd'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='Any'; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='wuauserv'; Probe='wuauserv'; ForBlock=$false; Want=$true }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$false; Want=$false }
+)
+foreach ($c in $cases) {
+  $rule = New-FpSvcRule $c.Svc
+  $got = Test-FirewallRuleCoversSSH -Rule $rule -Port 22 -ClientIP '10.0.0.5' -ServerIP '10.0.0.9' -AllowLocal 'True' -SshProfile 'Public' -ClientPort 54321 -Alias 'Ethernet0' -SshdPath 'C:\nope\sshd.exe' -SshdService $c.Probe -ForBlock $c.ForBlock
+  if ($got -ne $c.Want) {
+    $failures += ('svc={0} probe={1} block={2} want={3} got={4}' -f $c.Svc, $c.Probe, $c.ForBlock, $c.Want, $got)
+  }
+}
+if ($failures.Count -gt 0) { throw ($failures -join '; ') }
+Write-Output 'ok'
+`
+	fpRunPwshScript(t, bin, script)
+}
+
+// TestFirewallProfileGuardVerifiedListenerExecutable executes the
+// shipped Get-SSHVerifiedListener / Get-SSHServerPath /
+// Get-SSHServerServiceName ladder under pwsh/powershell with the host
+// cmdlets (Get-NetTCPConnection, Get-CimInstance, Get-Process,
+// Get-SSHProcessAncestors, Get-SSHSessionBoundIds) stubbed by canned
+// host-shaped objects (C4): the verified listener must be the
+// session-bound one even when a foreign listener is listed first, a
+// foreign-only listener yields no verified listener and never supplies
+// path or service, the probed service name comes from the verified
+// listener pid or a session-bound ancestor (” when unprobed, which
+// Test-FirewallServiceAdmits treats fail-closed), and the server path
+// ladder is verified-listener, then session-bound sshd ancestor, then
+// the conventional sshd service image. Skipped honestly without
+// pwsh/powershell.
+func TestFirewallProfileGuardVerifiedListenerExecutable(t *testing.T) {
+	bin, ok := fpPwshBinary(t)
+	if !ok {
+		return
+	}
+	script := fpGuardSlice(t, "function Get-SSHVerifiedListener", "# Service-axis admission") + `
+function Get-SSHSessionBoundIds { param([int]$Port, [string]$ClientIP, [int]$ClientPort, [string]$ServerIP) return $global:FpBound }
+function Get-NetTCPConnection { [CmdletBinding()] param([string]$State, [int]$LocalPort) foreach ($l in @($global:FpListeners)) { $l } }
+function Get-Process { [CmdletBinding()] param([int]$Id) if ($null -ne $global:FpProcPaths -and $global:FpProcPaths.ContainsKey($Id)) { [pscustomobject]@{ Id = $Id; Path = $global:FpProcPaths[$Id] } } }
+function Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string]$Filter)
+  if ($Filter -match '^ProcessId=(\d+)$') {
+    $cand = [int]$Matches[1]
+    if ($null -ne $global:FpSvcByPid -and $global:FpSvcByPid.ContainsKey($cand)) { [pscustomobject]@{ Name = $global:FpSvcByPid[$cand] } }
+    return
+  }
+  if ($Filter -match "Name='sshd'" -and $global:FpLegacyImage -ne '') { [pscustomobject]@{ Name = 'sshd'; PathName = $global:FpLegacyImage } }
+}
+function Get-SSHProcessAncestors { param([int]$StartId) return $global:FpAncestors }
+function Reset-FpStubs {
+  $global:FpBound = @{}
+  $global:FpListeners = @()
+  $global:FpProcPaths = @{}
+  $global:FpSvcByPid = @{}
+  $global:FpAncestors = @{}
+  $global:FpLegacyImage = ''
+}
+function Assert-FpEq([string]$Name, [object]$Want, [object]$Got) {
+  $wantStr = '<null>'
+  $gotStr = '<null>'
+  if ($null -ne $Want) { $wantStr = [string]$Want }
+  if ($null -ne $Got) { $gotStr = [string]$Got }
+  if ($wantStr -ne $gotStr) { $global:FpFailures += ($Name + ': want=' + $wantStr + ' got=' + $gotStr) }
+}
+$global:FpFailures = @()
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 9999 }, [pscustomobject]@{ OwningProcess = 4242 })
+$global:FpBound = @{ 4242 = $true }
+$listener = Get-SSHVerifiedListener 22 '10.0.0.5' 23456 '10.0.0.9'
+$listenerPid = $null
+if ($null -ne $listener) { $listenerPid = $listener.OwningProcess }
+Assert-FpEq 'verified-listener-skips-foreign-first' '4242' $listenerPid
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 9999 })
+$global:FpBound = @{}
+Assert-FpEq 'verified-listener-foreign-only' $null (Get-SSHVerifiedListener 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpBound = @{ 4242 = $true }
+Assert-FpEq 'verified-listener-none-listening' $null (Get-SSHVerifiedListener 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 4242 })
+$global:FpBound = @{ 4242 = $true; 1111 = $true }
+$global:FpSvcByPid = @{ 4242 = 'sshd2' }
+Assert-FpEq 'service-name-via-verified-listener' 'sshd2' (Get-SSHServerServiceName 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpBound = @{ 4242 = $true; 1111 = $true }
+$global:FpSvcByPid = @{ 4242 = 'sshd2' }
+Assert-FpEq 'service-name-via-bound-ancestor' 'sshd2' (Get-SSHServerServiceName 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpBound = @{ 1111 = $true }
+Assert-FpEq 'service-name-unknown-empty' '' (Get-SSHServerServiceName 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 4242 })
+$global:FpBound = @{ 4242 = $true }
+$global:FpProcPaths = @{ 4242 = 'C:\Custom\sshd.exe' }
+$global:FpLegacyImage = 'C:\Legacy\sshd.exe'
+Assert-FpEq 'server-path-verified-listener-wins' 'C:\Custom\sshd.exe' (Get-SSHServerPath 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 9999 })
+$global:FpBound = @{}
+$global:FpProcPaths = @{ 9999 = 'C:\Foreign\sshd.exe' }
+$global:FpAncestors = @{ 5555 = [pscustomobject]@{ ExecutablePath = 'C:\Session\sshd.exe' } }
+Assert-FpEq 'server-path-ancestor-foreign-listener-ignored' 'C:\Session\sshd.exe' (Get-SSHServerPath 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpListeners = @([pscustomobject]@{ OwningProcess = 9999 })
+$global:FpBound = @{}
+$global:FpProcPaths = @{ 9999 = 'C:\Foreign\sshd.exe' }
+$global:FpAncestors = @{ 5555 = [pscustomobject]@{ ExecutablePath = 'C:\Windows\powershell.exe' } }
+$global:FpLegacyImage = 'C:\Legacy\sshd.exe'
+Assert-FpEq 'server-path-legacy-foreign-listener-ignored' 'C:\Legacy\sshd.exe' (Get-SSHServerPath 22 '10.0.0.5' 23456 '10.0.0.9')
+Reset-FpStubs
+$global:FpAncestors = @{ 5555 = [pscustomobject]@{ ExecutablePath = 'C:\Windows\powershell.exe' } }
+Assert-FpEq 'server-path-none' $null (Get-SSHServerPath 22 '10.0.0.5' 23456 '10.0.0.9')
+if ($global:FpFailures.Count -gt 0) { throw ($global:FpFailures -join '; ') }
+Write-Output 'ok'
+`
+	fpRunPwshScript(t, bin, script)
 }
 
 func TestBuildFirewallProfileRestoreParams_Verbatim(t *testing.T) {
@@ -767,8 +1119,8 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 		"$sshServerPort = 0",
 		"[int]::TryParse($sshTokens[3], [ref]$sshServerPort)",
 		"Test-FirewallRuleCoversSSH $r $sshServerPort",
-		"$sshClientPort $sshAlias $sshdPath $false",
-		"$sshClientPort $sshAlias $sshdPath $true",
+		"$sshClientPort $sshAlias $sshdPath $sshdService $false",
+		"$sshClientPort $sshAlias $sshdPath $sshdService $true",
 		"Test-FirewallRemotePortAdmits",
 		// A Block counts when it overlaps the future ephemeral window,
 		// not only when it contains the current source port (#649 review).
@@ -903,6 +1255,9 @@ func fpAssertGuardShipped(t *testing.T, script string) {
 		"Get-NetFirewallInterfaceTypeFilter",
 		"Get-NetFirewallPortFilter",
 		"Test-FirewallRuleCoversSSH",
+		"Test-FirewallServiceAdmits",
+		"Get-SSHServerServiceName",
+		"Get-SSHVerifiedListener",
 		"Test-FirewallAddressCovers",
 		"PersistentStore",
 		"$sshClientIP = $sshTokens[0]",
