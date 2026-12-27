@@ -107,7 +107,7 @@ resource "windows_ad_user" "jdoe" {
 - `home_phone` (String) Home phone (-HomePhone), static default "". Clear via -Clear homePhone.
 - `initials` (String) Middle initials (-Initials), static default "". Clear via -Clear initials.
 - `logon_workstations` (List of String) Computer names this user may log on from (-LogonWorkstations comma-separated string). Optional-only: null/omitted means unrestricted and clears via -Clear userWorkStations; past an explicit value AD returns the list as stored. AD does not verify the named computers exist.
-- `manager` (String) Distinguished name of the manager user (-Manager), static default ""; stored exactly as the DN string AD returns. Clear via -Clear manager.
+- `manager` (String) Distinguished name of the manager user (-Manager), static default "". Either the escaped canonical spelling AD returns (e.g. "CN=Doe\, John,DC=example,DC=com") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state. Clear via -Clear manager.
 - `mobile_phone` (String) Mobile phone (-MobilePhone), static default "". Clear via -Clear mobile.
 - `office` (String) Office location (-Office), static default "". Clear via -Clear physicalDeliveryOfficeName.
 - `office_phone` (String) Office phone (-OfficePhone), static default "". Clear via -Clear telephoneNumber.
@@ -117,7 +117,7 @@ resource "windows_ad_user" "jdoe" {
 - `password_not_required` (Boolean) Account may have no password (-PasswordNotRequired), static default false. true permits creating/enabling the account without password_wo.
 - `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) WriteOnly initial/rotation password (TPF WriteOnly, never in state). Sent on stdin only, converted to SecureString on the host. Requires password_wo_version (AlsoRequires). Changing only this value without bumping the version is a silent no-op. After import it is null; set it together with a fresh version before the next apply.
 - `password_wo_version` (Number) Rotation counter for password_wo. Create applies the password when password_wo is set; update re-applies only when this value differs from prior state. On any partial failure it is restored from prior state (create: not advanced from null) so the retry still diffs (ADR-0012).
-- `path` (String) Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared.
+- `path` (String) Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared. Either the escaped canonical spelling AD returns (e.g. "OU=A \#B,DC=example,DC=com") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state.
 - `po_box` (String) PO box (-POBox), static default "". Clear via -Clear postOfficeBox.
 - `postal_code` (String) Postal code (-PostalCode), static default "". Clear via -Clear postalCode.
 - `profile_path` (String) Profile path (-ProfilePath), static default "". Clear via -Clear profilePath.

@@ -801,6 +801,62 @@ func TestADUserSchema_LengthValidators(t *testing.T) {
 	}
 }
 
+// TestADUserSchema_LengthValidatorsF20 pins the F20 rangeUpper
+// bounds live-probed on LAB-AD-01 (run 2612270133, probes
+// p_schema2/p_limits): given_name/surname/department/company/
+// other_name/organization 64, initials 6, office 128, employee_id
+// 16, division 256, employee_number 512, display_name 256 (the
+// last three of the audit sweep — middleName/o/displayName — are
+// confirmed by the same schema probe). At-limit values (ASCII and
+// multi-byte, proving rune counting) must pass; limit+1 must fail
+// at plan time instead of reaching AD. "" passes (UTF8LengthAtMost
+// accepts empty; the -Clear contract) except on display_name,
+// which carries LengthAtLeast(1).
+func TestADUserSchema_LengthValidatorsF20(t *testing.T) {
+	bounds := map[string]int{
+		"given_name":      64,
+		"surname":         64,
+		"initials":        6,
+		"other_name":      64,
+		"display_name":    256,
+		"department":      64,
+		"division":        256,
+		"company":         64,
+		"organization":    64,
+		"office":          128,
+		"employee_id":     16,
+		"employee_number": 512,
+	}
+	for attr, limit := range bounds {
+		t.Run(attr, func(t *testing.T) {
+			ok := []string{
+				strings.Repeat("a", limit),
+				// limit runes / 2x bytes: must pass (UTF8, not bytes).
+				strings.Repeat("é", limit),
+			}
+			if attr != "display_name" {
+				ok = append(ok, "")
+			}
+			for _, g := range ok {
+				if adUserHasError(adUserRunStringValidators(t, attr, types.StringValue(g), nil)) {
+					t.Errorf("%s %d-rune value must pass validators", attr, utf8.RuneCountInString(g))
+				}
+			}
+			for _, b := range []string{strings.Repeat("a", limit+1), strings.Repeat("é", limit+1)} {
+				if !adUserHasError(adUserRunStringValidators(t, attr, types.StringValue(b), nil)) {
+					t.Errorf("%s %d-rune value must fail validators (limit %d)", attr, utf8.RuneCountInString(b), limit)
+				}
+			}
+			if adUserHasError(adUserRunStringValidators(t, attr, types.StringNull(), nil)) {
+				t.Errorf("%s null must skip validators", attr)
+			}
+			if adUserHasError(adUserRunStringValidators(t, attr, types.StringUnknown(), nil)) {
+				t.Errorf("%s unknown must skip validators", attr)
+			}
+		})
+	}
+}
+
 func TestADUserConfigValidator_ChangePasswordConflictsWithNeverExpires(t *testing.T) {
 	r := &windowsADUserResource{}
 	validators := r.ConfigValidators(context.Background())
@@ -1229,6 +1285,237 @@ func TestADUserModifyPlan_UpdateMarksDNUnknownOnMoveOrRename(t *testing.T) {
 		m := run(t, planWith(map[string]tftypes.Value{"name": unkStr}))
 		if !m.DistinguishedName.IsUnknown() {
 			t.Errorf("distinguished_name = %v, want unknown when planned name is unknown", m.DistinguishedName)
+		}
+	})
+}
+
+// TestADUserDNCanonicalisation_F19 pins mechanism B
+// (spelling-preserving echo) for the four convergence directions.
+// AD returns DNs in escaped canonical form; the configuration may
+// spell the same DN unescaped. Create must echo the planned
+// spelling, ModifyPlan must fold a spelling-only update diff back
+// to the prior spelling without marking distinguished_name unknown,
+// Update must echo the planned spelling, and Read must keep the
+// recorded spelling — while genuine DN changes still surface.
+func TestADUserDNCanonicalisation_F19(t *testing.T) {
+	ctx := context.Background()
+	const (
+		pathEscaped   = `OU=tfacc-OU (A \#B),DC=lab,DC=priv`
+		pathUnescaped = `OU=tfacc-OU (A #B),DC=lab,DC=priv`
+		mgrEscaped    = `CN=Doe\, John mgr \#Hash,CN=Users,DC=lab,DC=priv`
+		mgrUnescaped  = `CN=Doe\, John mgr #Hash,CN=Users,DC=lab,DC=priv`
+		dnEscaped     = `CN=tfacc-dn1 \#Hash,OU=tfacc-OU (A \#B),DC=lab,DC=priv`
+	)
+	s := adUserTestSchema(t)
+
+	observedEscaped := func() *winclient.ADUserState {
+		st := adUserSampleADState()
+		st.Name = "tfacc-dn1 #Hash"
+		st.DistinguishedName = dnEscaped
+		st.Path = pathEscaped
+		st.Manager = mgrEscaped
+		return st
+	}
+
+	t.Run("create with unescaped DNs echoes planned spelling", func(t *testing.T) {
+		fake := &fakeADUserClient{createOut: observedEscaped()}
+		r := &windowsADUserResource{client: fake}
+		planRaw := adUserObj(t, map[string]tftypes.Value{
+			"name": adStrV("tfacc-dn1 #Hash"), "path": adStrV(pathUnescaped), "manager": adStrV(mgrUnescaped),
+		})
+		req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: planRaw}, Config: tfsdk.Config{Schema: s, Raw: planRaw}}
+		resp := &resource.CreateResponse{State: tfsdk.State{Schema: s}}
+		r.Create(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Create diags: %v", luDiagDetails(resp.Diagnostics))
+		}
+		var out windowsADUserModel
+		if diags := resp.State.Get(ctx, &out); diags.HasError() {
+			t.Fatalf("Get state: %v", diags)
+		}
+		if out.Path.ValueString() != pathUnescaped {
+			t.Errorf("state path = %q, want planned spelling %q", out.Path.ValueString(), pathUnescaped)
+		}
+		if out.Manager.ValueString() != mgrUnescaped {
+			t.Errorf("state manager = %q, want planned spelling %q", out.Manager.ValueString(), mgrUnescaped)
+		}
+		// name is not a DN: the raw "#" spelling passes through.
+		if out.Name.ValueString() != "tfacc-dn1 #Hash" {
+			t.Errorf("state name = %q, want raw %q", out.Name.ValueString(), "tfacc-dn1 #Hash")
+		}
+		if out.DistinguishedName.ValueString() != dnEscaped {
+			t.Errorf("state distinguished_name = %q, want AD-canonical %q", out.DistinguishedName.ValueString(), dnEscaped)
+		}
+	})
+
+	t.Run("create with escaped DNs keeps escaped spelling", func(t *testing.T) {
+		fake := &fakeADUserClient{createOut: observedEscaped()}
+		r := &windowsADUserResource{client: fake}
+		planRaw := adUserObj(t, map[string]tftypes.Value{
+			"name": adStrV("tfacc-dn1 #Hash"), "path": adStrV(pathEscaped), "manager": adStrV(mgrEscaped),
+		})
+		req := resource.CreateRequest{Plan: tfsdk.Plan{Schema: s, Raw: planRaw}, Config: tfsdk.Config{Schema: s, Raw: planRaw}}
+		resp := &resource.CreateResponse{State: tfsdk.State{Schema: s}}
+		r.Create(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Create diags: %v", luDiagDetails(resp.Diagnostics))
+		}
+		var out windowsADUserModel
+		if diags := resp.State.Get(ctx, &out); diags.HasError() {
+			t.Fatalf("Get state: %v", diags)
+		}
+		if out.Path.ValueString() != pathEscaped || out.Manager.ValueString() != mgrEscaped {
+			t.Errorf("state path/manager = %q/%q, want escaped spellings", out.Path.ValueString(), out.Manager.ValueString())
+		}
+	})
+
+	modifyPlan := func(t *testing.T, priorPath, priorMgr, planPath, planMgr string) windowsADUserModel {
+		t.Helper()
+		stateRaw := adUserObj(t, map[string]tftypes.Value{
+			"id": adStrV(adUserTestGUID), "path": adStrV(priorPath), "manager": adStrV(priorMgr),
+			"distinguished_name": adStrV(dnEscaped),
+		})
+		planRaw := adUserObj(t, map[string]tftypes.Value{
+			"id": adStrV(adUserTestGUID), "path": adStrV(planPath), "manager": adStrV(planMgr),
+			"distinguished_name": adStrV(dnEscaped),
+		})
+		req, resp := adUserModifyPlanReq(t, planRaw, stateRaw, planRaw)
+		(&windowsADUserResource{}).ModifyPlan(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+		}
+		var m windowsADUserModel
+		if diags := resp.Plan.Get(ctx, &m); diags.HasError() {
+			t.Fatalf("plan Get after ModifyPlan: %v", diags)
+		}
+		return m
+	}
+
+	t.Run("escaped state to unescaped config folds plan, DN stays known", func(t *testing.T) {
+		m := modifyPlan(t, pathEscaped, mgrEscaped, pathUnescaped, mgrUnescaped)
+		if m.Path.ValueString() != pathEscaped {
+			t.Errorf("planned path = %q, want folded prior spelling %q", m.Path.ValueString(), pathEscaped)
+		}
+		if m.Manager.ValueString() != mgrEscaped {
+			t.Errorf("planned manager = %q, want folded prior spelling %q", m.Manager.ValueString(), mgrEscaped)
+		}
+		if m.DistinguishedName.IsUnknown() {
+			t.Error("distinguished_name must stay known for a spelling-only path difference")
+		}
+	})
+
+	t.Run("unescaped state to escaped config folds plan, DN stays known", func(t *testing.T) {
+		m := modifyPlan(t, pathUnescaped, mgrUnescaped, pathEscaped, mgrEscaped)
+		if m.Path.ValueString() != pathUnescaped {
+			t.Errorf("planned path = %q, want folded prior spelling %q", m.Path.ValueString(), pathUnescaped)
+		}
+		if m.Manager.ValueString() != mgrUnescaped {
+			t.Errorf("planned manager = %q, want folded prior spelling %q", m.Manager.ValueString(), mgrUnescaped)
+		}
+		if m.DistinguishedName.IsUnknown() {
+			t.Error("distinguished_name must stay known for a spelling-only path difference")
+		}
+	})
+
+	t.Run("spaced and case variants fold too", func(t *testing.T) {
+		m := modifyPlan(t, pathEscaped, mgrEscaped,
+			`ou=tfacc-ou (a #b), dc=LAB, dc=priv`, mgrUnescaped)
+		if m.Path.ValueString() != pathEscaped {
+			t.Errorf("planned path = %q, want folded prior spelling %q", m.Path.ValueString(), pathEscaped)
+		}
+		if m.DistinguishedName.IsUnknown() {
+			t.Error("distinguished_name must stay known for a spelling-only path difference")
+		}
+	})
+
+	t.Run("genuinely different path still marks DN unknown", func(t *testing.T) {
+		m := modifyPlan(t, pathEscaped, mgrEscaped,
+			`OU=tfacc-OU (A #C),DC=lab,DC=priv`, mgrEscaped)
+		if !m.DistinguishedName.IsUnknown() {
+			t.Error("distinguished_name must be unknown after a genuine move")
+		}
+		if m.Path.ValueString() != `OU=tfacc-OU (A #C),DC=lab,DC=priv` {
+			t.Errorf("planned path = %q, want the genuine new path", m.Path.ValueString())
+		}
+	})
+
+	update := func(t *testing.T, priorPath, priorMgr, planPath, planMgr string, out *winclient.ADUserState) windowsADUserModel {
+		t.Helper()
+		fake := &fakeADUserClient{updateOut: out}
+		r := &windowsADUserResource{client: fake}
+		stateRaw := adUserObj(t, map[string]tftypes.Value{
+			"id": adStrV(adUserTestGUID), "path": adStrV(priorPath), "manager": adStrV(priorMgr),
+			"distinguished_name": adStrV(dnEscaped), "description": adStrV("old desc"),
+		})
+		planRaw := adUserObj(t, map[string]tftypes.Value{
+			"id": adStrV(adUserTestGUID), "path": adStrV(planPath), "manager": adStrV(planMgr),
+			"distinguished_name": adStrV(dnEscaped), "description": adStrV("new desc"),
+		})
+		req := resource.UpdateRequest{
+			Plan: tfsdk.Plan{Schema: s, Raw: planRaw}, State: tfsdk.State{Schema: s, Raw: stateRaw},
+			Config: tfsdk.Config{Schema: s, Raw: planRaw},
+		}
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: stateRaw}}
+		r.Update(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", luDiagDetails(resp.Diagnostics))
+		}
+		var m windowsADUserModel
+		if diags := resp.State.Get(ctx, &m); diags.HasError() {
+			t.Fatalf("Get state: %v", diags)
+		}
+		return m
+	}
+
+	t.Run("update escaped state to unescaped plan echoes plan spelling", func(t *testing.T) {
+		m := update(t, pathEscaped, mgrEscaped, pathUnescaped, mgrUnescaped, observedEscaped())
+		if m.Path.ValueString() != pathUnescaped || m.Manager.ValueString() != mgrUnescaped {
+			t.Errorf("state path/manager = %q/%q, want unescaped plan spellings", m.Path.ValueString(), m.Manager.ValueString())
+		}
+	})
+
+	t.Run("update unescaped state to escaped plan echoes plan spelling", func(t *testing.T) {
+		m := update(t, pathUnescaped, mgrUnescaped, pathEscaped, mgrEscaped, observedEscaped())
+		if m.Path.ValueString() != pathEscaped || m.Manager.ValueString() != mgrEscaped {
+			t.Errorf("state path/manager = %q/%q, want escaped plan spellings", m.Path.ValueString(), m.Manager.ValueString())
+		}
+	})
+
+	t.Run("read keeps recorded spelling, surfaces genuine drift", func(t *testing.T) {
+		fake := &fakeADUserClient{readOut: observedEscaped()}
+		r := &windowsADUserResource{client: fake}
+		stateRaw := adUserObj(t, map[string]tftypes.Value{
+			"id": adStrV(adUserTestGUID), "path": adStrV(pathUnescaped), "manager": adStrV(mgrUnescaped),
+		})
+		st := tfsdk.State{Schema: s, Raw: stateRaw}
+		req := resource.ReadRequest{State: st}
+		resp := &resource.ReadResponse{State: st}
+		r.Read(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Read diags: %v", luDiagDetails(resp.Diagnostics))
+		}
+		var out windowsADUserModel
+		if diags := resp.State.Get(ctx, &out); diags.HasError() {
+			t.Fatalf("Get state: %v", diags)
+		}
+		if out.Path.ValueString() != pathUnescaped || out.Manager.ValueString() != mgrUnescaped {
+			t.Errorf("refreshed path/manager = %q/%q, want recorded unescaped spellings", out.Path.ValueString(), out.Manager.ValueString())
+		}
+
+		drifted := observedEscaped()
+		drifted.Path = `OU=Other,DC=lab,DC=priv`
+		fake.readOut = drifted
+		resp2 := &resource.ReadResponse{State: st}
+		r.Read(ctx, req, resp2)
+		if resp2.Diagnostics.HasError() {
+			t.Fatalf("Read (drift) diags: %v", luDiagDetails(resp2.Diagnostics))
+		}
+		var out2 windowsADUserModel
+		if diags := resp2.State.Get(ctx, &out2); diags.HasError() {
+			t.Fatalf("Get state (drift): %v", diags)
+		}
+		if out2.Path.ValueString() != `OU=Other,DC=lab,DC=priv` {
+			t.Errorf("drifted path = %q, want observed %q", out2.Path.ValueString(), `OU=Other,DC=lab,DC=priv`)
 		}
 	})
 }

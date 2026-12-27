@@ -449,7 +449,7 @@ func (r *windowsADUserResource) Schema(
 			"path": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared.",
+				Description: "Distinguished name of the container/OU holding the user (-Path; plain DN string, no dependency on windows_ad_organizational_unit #532). Derived on read as the parent DN of distinguished_name. A change moves in place via Move-ADObject -TargetPath; cannot be cleared. Either the escaped canonical spelling AD returns (e.g. \"OU=A \\#B,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -462,24 +462,36 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "First name (-GivenName), static default \"\". Clear via -Clear givenName.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"surname": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Last name (-Surname), static default \"\". Clear via -Clear sn.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"initials": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Middle initials (-Initials), static default \"\". Clear via -Clear initials.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(6),
+				},
 			},
 			"other_name": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Middle name / other name (-OtherName), static default \"\". Clear via -Clear middleName.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"display_name": schema.StringAttribute{
 				Optional:    true,
@@ -487,6 +499,7 @@ func (r *windowsADUserResource) Schema(
 				Description: "Display name (-DisplayName). When omitted it is stored empty in Active Directory at create (AD does not generate one from name/given+surname — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed with no default so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					stringvalidator.UTF8LengthAtMost(256),
 				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
@@ -570,48 +583,69 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Department (-Department), static default \"\". Clear via -Clear department.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"division": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Division (-Division), static default \"\". Clear via -Clear division.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(256),
+				},
 			},
 			"company": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Company (-Company), static default \"\". Clear via -Clear company.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"organization": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Organization (-Organization), static default \"\". Clear via -Clear o.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(64),
+				},
 			},
 			"office": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Office location (-Office), static default \"\". Clear via -Clear physicalDeliveryOfficeName.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(128),
+				},
 			},
 			"employee_id": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Employee ID (-EmployeeID), static default \"\". Clear via -Clear employeeID.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(16),
+				},
 			},
 			"employee_number": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Employee number (-EmployeeNumber), static default \"\". Clear via -Clear employeeNumber.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(512),
+				},
 			},
 			"manager": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
-				Description: "Distinguished name of the manager user (-Manager), static default \"\"; stored exactly as the DN string AD returns. Clear via -Clear manager.",
+				Description: "Distinguished name of the manager user (-Manager), static default \"\". Either the escaped canonical spelling AD returns (e.g. \"CN=Doe\\, John,DC=example,DC=com\") or the equivalent unescaped spelling is accepted: spellings that denote the same DN are treated as equal, and the configured spelling is preserved in state. Clear via -Clear manager.",
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(
 						adUserManagerDNRegex,
@@ -845,6 +879,18 @@ func (r *windowsADUserResource) Configure(
 // `id` (objectGUID) and `sid` are stable across move/rename, and
 // `path` either carries the known new value that triggered the move
 // or (rename only) keeps the same parent DN the read returns.
+//
+// F19: the path comparison is DN-canonical (adUserDNPathChanged) —
+// AD returns escaped DNs while configuration may spell the same DN
+// unescaped, and a plan modifier rewriting a known configured value
+// to the canonical form would be rejected by Terraform core as an
+// invalid plan on create (windows_partition / windows_dns_client
+// precedent). Instead, a spelling-only path/manager difference is
+// folded back to the prior-state spelling here (core accepts a
+// planned value matching prior state), the winclient move/Set diffs
+// compare canonically, and Create/Update/Read echo the planned or
+// prior spelling into state when the observed DN is canonically
+// equal (adUserEchoPreferredDNSpelling).
 func (r *windowsADUserResource) ModifyPlan(
 	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 ) {
@@ -861,8 +907,29 @@ func (r *windowsADUserResource) ModifyPlan(
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if adUserStringChanged(plan.Path, prior.Path) || adUserStringChanged(plan.Name, prior.Name) {
+		if adUserDNPathChanged(plan.Path, prior.Path) || adUserStringChanged(plan.Name, prior.Name) {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("distinguished_name"), types.StringUnknown())...)
+		}
+		// F19: a spelling-only DN difference (configured unescaped
+		// "#B" vs prior escaped "\#B", or vice versa) denotes the
+		// same AD object location/manager, so fold the planned
+		// value back to the prior-state spelling. Terraform core
+		// accepts a planned value that disagrees with configuration
+		// when it exactly matches prior state (the windows_partition
+		// canonicalisation precedent), which makes the plan empty
+		// for these attributes; the winclient move/Set diffs and the
+		// apply-time spelling echo are the second and third legs.
+		if !plan.Path.IsNull() && !plan.Path.IsUnknown() &&
+			!prior.Path.IsNull() && !prior.Path.IsUnknown() &&
+			plan.Path.ValueString() != prior.Path.ValueString() &&
+			winclient.ADUserDNsEqual(plan.Path.ValueString(), prior.Path.ValueString()) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("path"), prior.Path)...)
+		}
+		if !plan.Manager.IsNull() && !plan.Manager.IsUnknown() &&
+			!prior.Manager.IsNull() && !prior.Manager.IsUnknown() &&
+			plan.Manager.ValueString() != prior.Manager.ValueString() &&
+			winclient.ADUserDNsEqual(plan.Manager.ValueString(), prior.Manager.ValueString()) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("manager"), prior.Manager)...)
 		}
 		return
 	}
@@ -901,6 +968,21 @@ func (r *windowsADUserResource) ModifyPlan(
 // an input and is therefore never marked unknown here).
 func adUserStringChanged(planned, prior types.String) bool {
 	return !planned.Equal(prior)
+}
+
+// adUserDNPathChanged reports whether a planned path differs from
+// its prior-state value as a distinguished name (F19). Null/unknown
+// values defer to exact equality (unknown counts as changed, per
+// adUserStringChanged); known values compare canonically via
+// winclient.ADUserDNsEqual, so a spelling-only difference (bare "#"
+// vs escaped "\#", spaces after separators, attribute-name case)
+// does not count as a move and therefore does not spuriously mark
+// distinguished_name unknown.
+func adUserDNPathChanged(planned, prior types.String) bool {
+	if planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() {
+		return !planned.Equal(prior)
+	}
+	return !winclient.ADUserDNsEqual(planned.ValueString(), prior.ValueString())
 }
 
 // adUserEnabledWithoutPassword reports whether the planned account
@@ -1009,6 +1091,7 @@ func (r *windowsADUserResource) Create(
 			// tainted. password_wo_version is NOT advanced from
 			// null so the retry still diffs the password phase.
 			next := adUserModelFromState(st)
+			adUserEchoPreferredDNSpelling(&next, plan.Path, plan.Manager)
 			next.PasswordWoVersion = types.Int64Null()
 			next.Timeouts = plan.Timeouts
 			resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
@@ -1018,6 +1101,7 @@ func (r *windowsADUserResource) Create(
 	}
 
 	next := adUserModelFromState(st)
+	adUserEchoPreferredDNSpelling(&next, plan.Path, plan.Manager)
 	next.PasswordWoVersion = plan.PasswordWoVersion
 	next.Timeouts = plan.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
@@ -1065,6 +1149,10 @@ func (r *windowsADUserResource) Read(
 	}
 
 	next := adUserModelFromState(st)
+	// F19: keep the recorded spelling when the refreshed DN is
+	// canonically the same DN, so a refresh never flips unescaped
+	// state to the escaped form AD returns (perpetual diff).
+	adUserEchoPreferredDNSpelling(&next, state.Path, state.Manager)
 	next.PasswordWoVersion = state.PasswordWoVersion
 	next.Timeouts = state.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
@@ -1138,6 +1226,7 @@ func (r *windowsADUserResource) Update(
 	if err != nil {
 		if st != nil {
 			next := adUserModelFromState(st)
+			adUserEchoPreferredDNSpelling(&next, plan.Path, plan.Manager)
 			// Restore the version marker from PRIOR state: a
 			// failed rotation must never advance it (ADR-0012).
 			next.PasswordWoVersion = prior.PasswordWoVersion
@@ -1149,6 +1238,7 @@ func (r *windowsADUserResource) Update(
 	}
 
 	next := adUserModelFromState(st)
+	adUserEchoPreferredDNSpelling(&next, plan.Path, plan.Manager)
 	next.PasswordWoVersion = plan.PasswordWoVersion
 	next.Timeouts = plan.Timeouts
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
@@ -1257,6 +1347,33 @@ func adUserNullTimeouts() timeouts.Value {
 		attrTypes["delete"] = types.StringType
 	}
 	return timeouts.Value{Object: types.ObjectNull(attrTypes)}
+}
+
+// adUserEchoPreferredDNSpelling preserves the preferred spelling
+// of the DN-valued attributes (path, manager) in the model built
+// from observed state when the observed DN is canonically equal to
+// it (F19 mechanism B): AD returns DNs in escaped canonical form
+// ("\#Hash") while the configuration may spell the same DN
+// unescaped ("#Hash") — writing the observed spelling verbatim
+// would make Terraform core reject the apply as an inconsistent
+// result. Callers pass the planned value on Create/Update (the
+// windows_timezone / windows_smb_share spelling-preservation
+// precedent) and the prior state value on Read, so neither a
+// refresh nor an escaped<->unescaped configuration switch ever
+// flips the recorded spelling without a genuine DN change. A
+// null/unknown/empty preference, or a genuinely different observed
+// DN, keeps the observed value so drift still surfaces.
+func adUserEchoPreferredDNSpelling(m *windowsADUserModel, preferredPath, preferredManager types.String) {
+	if !preferredPath.IsNull() && !preferredPath.IsUnknown() && preferredPath.ValueString() != "" &&
+		m.Path.ValueString() != "" &&
+		winclient.ADUserDNsEqual(preferredPath.ValueString(), m.Path.ValueString()) {
+		m.Path = preferredPath
+	}
+	if !preferredManager.IsNull() && !preferredManager.IsUnknown() && preferredManager.ValueString() != "" &&
+		m.Manager.ValueString() != "" &&
+		winclient.ADUserDNsEqual(preferredManager.ValueString(), m.Manager.ValueString()) {
+		m.Manager = preferredManager
+	}
 }
 
 // adUserModelFromState converts observed winclient state into the

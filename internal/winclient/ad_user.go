@@ -33,7 +33,9 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Compile-time assertion: ADUserClientImpl satisfies ADUserClient.
@@ -567,6 +569,245 @@ func adUserParentDN(dn string) string {
 	return ""
 }
 
+// ---------------------------------------------------------------------------
+// Distinguished-name canonicalisation (F19)
+//
+// Active Directory accepts DN-valued inputs (path/manager) in
+// unescaped form — a bare "#" or ";" in an RDN value, spaces after
+// the "," separators — but always returns the escaped canonical form
+// ("\#Hash", "OU (A \#B)") on read. Comparing DN strings byte-wise
+// therefore reports a spurious diff (and, at the provider layer, a
+// Terraform "inconsistent result after apply") for spellings that
+// denote the very same DN. CanonicalADUserDN reduces a DN to a
+// canonical equality form so ADUserDNsEqual can recognise those
+// spellings as equal; the provider layer uses the same helper to
+// preserve the configured spelling in state when the read-back DN is
+// canonically equal to it (spelling-preserving echo, F19 mechanism B).
+// ---------------------------------------------------------------------------
+
+// adUserDNComponent is one parsed attribute-value assertion of a DN.
+type adUserDNComponent struct {
+	attr  string // upper-cased attribute type
+	value string // unescaped value (unescaped outer spaces trimmed)
+}
+
+// CanonicalADUserDN returns the canonical equality form of dn and
+// whether dn parsed as a DN at all. The canonical form upper-cases
+// attribute types and case-folds values (AD compares DirectoryString
+// values case-insensitively), sorts the components of multi-valued
+// RDNs ("+" joins, whose order carries no meaning), escapes the
+// RFC 4519 special characters (`,` `=` `+` `<` `>` `#` `;` `\` `"`,
+// plus a leading or trailing space) inside values, and renders
+// control characters as hex escapes. Unescaped leading/trailing
+// spaces in a value token (separator whitespace, e.g. "OU=X, DC=lab")
+// are dropped; escaped spaces ("\ ") are value content and survive.
+// "\XX" hex escapes decode to the byte they name, so AD's hex form
+// for control characters compares equal to the literal character.
+// An empty DN or a component without "=" or with an empty value
+// reports ok=false; callers fall back to exact string comparison.
+func CanonicalADUserDN(dn string) (string, bool) {
+	rdns, ok := parseADUserDN(dn)
+	if !ok {
+		return "", false
+	}
+	parts := make([]string, len(rdns))
+	for i, rdn := range rdns {
+		comps := make([]string, len(rdn))
+		for j, av := range rdn {
+			comps[j] = av.attr + "=" + escapeADUserDNValue(av.value)
+		}
+		sort.Strings(comps)
+		parts[i] = strings.Join(comps, "+")
+	}
+	return strings.Join(parts, ","), true
+}
+
+// ADUserDNsEqual reports whether DNs a and b denote the same
+// distinguished name under Active Directory equality: exact matches
+// always qualify; otherwise both sides are reduced with
+// CanonicalADUserDN and compared. An unparseable DN compares
+// strictly (exact only), so a malformed value never silently matches
+// a different one. Empty strings are equal only to each other.
+func ADUserDNsEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	ca, oka := CanonicalADUserDN(a)
+	cb, okb := CanonicalADUserDN(b)
+	if !oka || !okb {
+		return false
+	}
+	return ca == cb
+}
+
+// parseADUserDN splits dn into RDNs of attribute-value assertions.
+// Separators are unescaped "," (RDN), "+" (multi-valued component)
+// and the first unescaped "=" of each component; a backslash escapes
+// the following character for splitting purposes.
+func parseADUserDN(dn string) ([][]adUserDNComponent, bool) {
+	if dn == "" {
+		return nil, false
+	}
+	rdnRaws := splitADUserDN(dn, ',')
+	rdns := make([][]adUserDNComponent, 0, len(rdnRaws))
+	for _, rdnRaw := range rdnRaws {
+		compRaws := splitADUserDN(rdnRaw, '+')
+		rdn := make([]adUserDNComponent, 0, len(compRaws))
+		for _, compRaw := range compRaws {
+			eq := indexUnescapedADUserDN(compRaw, '=')
+			if eq < 0 {
+				return nil, false
+			}
+			attr := strings.ToUpper(strings.TrimSpace(compRaw[:eq]))
+			if attr == "" {
+				return nil, false
+			}
+			value, ok := decodeADUserDNValue(compRaw[eq+1:])
+			if !ok || value == "" {
+				return nil, false
+			}
+			rdn = append(rdn, adUserDNComponent{attr: attr, value: value})
+		}
+		rdns = append(rdns, rdn)
+	}
+	return rdns, true
+}
+
+// splitADUserDN splits s on every unescaped sep. A backslash shields
+// the next byte from separator recognition (hex escapes "\2C" shield
+// only the "2", which is sufficient: neither hex digit is a
+// separator). Multi-byte runes never contain ASCII separator bytes.
+func splitADUserDN(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == sep {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// indexUnescapedADUserDN returns the index of the first unescaped
+// target byte in s, or -1.
+func indexUnescapedADUserDN(s string, target byte) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == target {
+			return i
+		}
+	}
+	return -1
+}
+
+// decodeADUserDNValue unescapes one raw RDN value token. Unescaped
+// leading/trailing spaces are separator whitespace and are dropped;
+// an escaped space ("\ ", or the hex form "\20") is content and is
+// kept. "\XX" (two hex digits) decodes to that byte — the RFC 4519
+// hexstring form AD uses for control characters — so consecutive
+// hex escapes reassemble multi-byte UTF-8 sequences. A dangling
+// trailing backslash is a parse failure, as are reassembled bytes
+// that are not valid UTF-8 (e.g. a lone "\FF"): callers then fall
+// back to strict exact comparison instead of lossily folding
+// distinct invalid bytes to U+FFFD and falsely equating them.
+func decodeADUserDNValue(raw string) (string, bool) {
+	start := 0
+	for start < len(raw) && raw[start] == ' ' {
+		start++
+	}
+	end := len(raw)
+	for end > start && raw[end-1] == ' ' {
+		// A trailing space is escaped (content) when preceded by an
+		// odd run of backslashes.
+		n := 0
+		for i := end - 2; i >= start && raw[i] == '\\'; i-- {
+			n++
+		}
+		if n%2 == 1 {
+			break
+		}
+		end--
+	}
+	tok := raw[start:end]
+	var b []byte
+	for i := 0; i < len(tok); {
+		if tok[i] != '\\' {
+			b = append(b, tok[i])
+			i++
+			continue
+		}
+		if i+1 >= len(tok) {
+			return "", false
+		}
+		if i+2 < len(tok) && isADUserHexDigit(tok[i+1]) && isADUserHexDigit(tok[i+2]) {
+			b = append(b, byte(adUserHexValue(tok[i+1])*16+adUserHexValue(tok[i+2])))
+			i += 3
+			continue
+		}
+		// Escaped character: copy its first byte now; any remaining
+		// bytes of a multi-byte rune follow as ordinary bytes.
+		b = append(b, tok[i+1])
+		i += 2
+	}
+	if !utf8.Valid(b) {
+		return "", false
+	}
+	return string(b), true
+}
+
+// escapeADUserDNValue renders a decoded RDN value in canonical form:
+// case-folded, RFC 4519 specials backslash-escaped, control
+// characters hex-escaped, and a leading/trailing space escaped (an
+// unescaped outer space would be dropped as separator whitespace by
+// decodeADUserDNValue).
+func escapeADUserDNValue(v string) string {
+	v = strings.ToUpper(v)
+	runes := []rune(v)
+	var sb strings.Builder
+	for i, r := range runes {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&sb, "\\%02x", r)
+		case strings.ContainsRune(",=+<>#;\"\\", r):
+			sb.WriteByte('\\')
+			sb.WriteRune(r)
+		case r == ' ' && (i == 0 || i == len(runes)-1):
+			sb.WriteString(`\ `)
+		default:
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
+}
+
+// isADUserHexDigit reports whether c is an ASCII hex digit.
+func isADUserHexDigit(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+// adUserHexValue returns the numeric value of a hex digit byte.
+func adUserHexValue(c byte) int {
+	switch {
+	case '0' <= c && c <= '9':
+		return int(c - '0')
+	case 'a' <= c && c <= 'f':
+		return int(c-'a') + 10
+	default:
+		return int(c-'A') + 10
+	}
+}
+
 // escapeLDAPFilterValue escapes a value for safe interpolation into
 // an LDAP search filter (RFC 4515): backslash, *, ( and ) are
 // hex-escaped, as is NUL. Used only inside a psQuoted -LDAPFilter
@@ -866,6 +1107,12 @@ func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []strin
 		if iv == pv {
 			continue
 		}
+		// Manager is a DN: AD returns it in escaped canonical form,
+		// so a spelling-only difference (bare "#" vs "\#") must not
+		// re-send Set-ADUser -Manager (F19).
+		if f.param == "Manager" && ADUserDNsEqual(iv, pv) {
+			continue
+		}
 		if iv != "" {
 			addSet(f.param, psQuote(iv))
 		} else {
@@ -1017,8 +1264,11 @@ func (a *ADUserClientImpl) Update(ctx context.Context, id string, prior *ADUserS
 		}
 	}
 
-	// (2) Move when the planned path differs from prior state.
-	if input.Path != nil && *input.Path != "" && *input.Path != prior.Path {
+	// (2) Move when the planned path differs from prior state. The
+	// comparison is DN-canonical (F19): AD returns the escaped
+	// canonical form, so a spelling-only difference (bare "#" vs
+	// "\#") must not move the object.
+	if input.Path != nil && *input.Path != "" && !ADUserDNsEqual(*input.Path, prior.Path) {
 		if _, merr := a.runADUserEnvelope(ctx, "move", buildADUserMoveBody(guid, *input.Path), a.adUserStdin()); merr != nil {
 			return a.observedOrErr(ctx, guid, nil, merr)
 		}

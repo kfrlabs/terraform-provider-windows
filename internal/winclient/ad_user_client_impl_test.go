@@ -472,6 +472,177 @@ func TestADUserParentDN(t *testing.T) {
 	}
 }
 
+// TestADUserDNsEqual pins the F19 DN equality rules: AD accepts
+// unescaped DN spellings (bare "#", spaces after separators) but
+// returns the escaped canonical form, so canonical-equal spellings
+// must compare equal while genuinely different DNs never do.
+func TestADUserDNsEqual(t *testing.T) {
+	equal := [][2]string{
+		// Bare "#" (user spelling) vs escaped "\#" (AD read-back).
+		{`OU=tfacc-OU (A #B),DC=lab,DC=priv`, `OU=tfacc-OU (A \#B),DC=lab,DC=priv`},
+		{`CN=mgr #Hash,CN=Users,DC=lab,DC=priv`, `CN=mgr \#Hash,CN=Users,DC=lab,DC=priv`},
+		// Escaped-comma manager CN, both directions of respelling.
+		{`CN=Doe\, John,DC=lab,DC=priv`, `CN=Doe\, John, DC=lab, DC=priv`},
+		// Spaces after "," separators and around "=" are not content.
+		{`OU=People, DC=lab, DC=priv`, `OU=People,DC=lab,DC=priv`},
+		{`OU = People , DC = lab`, `OU=People,DC=lab`},
+		// Attribute names and DirectoryString values are case-insensitive.
+		{`ou=people,dc=LAB,dc=Priv`, `OU=People,DC=lab,DC=priv`},
+		// Hex escapes decode to the byte they name.
+		{`CN=A\2CB,DC=lab`, `CN=A\,B,DC=lab`},
+		{`CN=#Hash,DC=lab`, `CN=\23Hash,DC=lab`},
+		{`CN=\ Lead,DC=lab`, `CN=\20Lead,DC=lab`},
+		{`CN=A\\B,DC=lab`, `CN=A\5cB,DC=lab`},
+		// Valid multi-byte UTF-8 hex escapes decode to the rune they name.
+		{`CN=\C3\A9,DC=lab`, "CN=é,DC=lab"},
+		// Multi-valued RDN component order carries no meaning.
+		{`CN=X+OU=Y,DC=lab`, `OU=Y+CN=X,DC=lab`},
+		// Identical strings, including identical unparseable ones.
+		{`OU=People,DC=lab`, `OU=People,DC=lab`},
+		{"not a dn", "not a dn"},
+		{"", ""},
+	}
+	for _, tc := range equal {
+		if !ADUserDNsEqual(tc[0], tc[1]) {
+			t.Errorf("ADUserDNsEqual(%q, %q) = false, want true", tc[0], tc[1])
+		}
+	}
+	unequal := [][2]string{
+		{`OU=tfacc-OU (A #B),DC=lab,DC=priv`, `OU=tfacc-OU (A \#C),DC=lab,DC=priv`},
+		{`OU=People,DC=lab,DC=priv`, `OU=Other,DC=lab,DC=priv`},
+		{`OU=People,DC=lab,DC=priv`, `OU=People,DC=other,DC=priv`},
+		// An unescaped comma splits RDNs: "Doe, John" is a different DN.
+		{`CN=Doe\, John,DC=lab`, `CN=Doe, John,DC=lab`},
+		// An escaped trailing space is content; dropping it differs.
+		{`CN=X\ ,DC=lab`, `CN=X,DC=lab`},
+		// An escaped leading space is content; dropping it differs.
+		{`CN=\ Lead,DC=lab`, `CN=Lead,DC=lab`},
+		// Hex escapes reassembling to invalid UTF-8 never fold:
+		// distinct invalid bytes differ, and neither equals U+FFFD.
+		{`CN=\FF,DC=lab`, `CN=\FE,DC=lab`},
+		{`CN=\FF,DC=lab`, "CN=\ufffd,DC=lab"},
+		{"", `OU=People,DC=lab`},
+		{`OU=People,DC=lab`, ""},
+		// Unparseable values fall back to strict comparison.
+		{"not a dn", "also not a dn"},
+		{`OU=,DC=lab`, `OU=x,DC=lab`},
+		{`CN=Doe\`, `CN=Doe`},
+	}
+	for _, tc := range unequal {
+		if ADUserDNsEqual(tc[0], tc[1]) {
+			t.Errorf("ADUserDNsEqual(%q, %q) = true, want false", tc[0], tc[1])
+		}
+	}
+}
+
+func TestCanonicalADUserDN(t *testing.T) {
+	cases := map[string]string{
+		`OU=tfacc-OU (A #B),DC=lab,DC=priv`: `OU=TFACC-OU (A \#B),DC=LAB,DC=PRIV`,
+		`CN=Doe\, John,DC=lab`:              `CN=DOE\, JOHN,DC=LAB`,
+		`ou=people, dc=lab`:                 `OU=PEOPLE,DC=LAB`,
+		`CN=\ Lead \ ,DC=lab`:               `CN=\ LEAD \ ,DC=LAB`,
+		`OU=Y+CN=X,DC=lab`:                  `CN=X+OU=Y,DC=LAB`,
+	}
+	for in, want := range cases {
+		got, ok := CanonicalADUserDN(in)
+		if !ok {
+			t.Errorf("CanonicalADUserDN(%q) not ok, want %q", in, want)
+			continue
+		}
+		if got != want {
+			t.Errorf("CanonicalADUserDN(%q) = %q, want %q", in, got, want)
+		}
+		// The canonical form is a fixed point.
+		if again, ok := CanonicalADUserDN(got); !ok || again != got {
+			t.Errorf("CanonicalADUserDN(%q) not idempotent: %q ok=%v", got, again, ok)
+		}
+	}
+	for _, bad := range []string{"", "no-equals-here", "OU=,DC=lab", "=value,DC=lab", `CN=Doe\`} {
+		if got, ok := CanonicalADUserDN(bad); ok {
+			t.Errorf("CanonicalADUserDN(%q) = %q ok=true, want ok=false", bad, got)
+		}
+	}
+}
+
+// TestADUserUpdate_CanonicalSpellingsOnlyReads pins the winclient
+// half of F19: input DNs that are canonically equal to prior state
+// (unescaped user spelling vs escaped AD spelling) must trigger no
+// move and no Set-ADUser manager parameter — the final read is the
+// only remote call.
+func TestADUserUpdate_CanonicalSpellingsOnlyReads(t *testing.T) {
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	prior := adUserSampleState()
+	prior.Path = `OU=tfacc-OU (A \#B),DC=lab,DC=priv`
+	prior.Manager = `CN=Doe\, John mgr \#Hash,CN=Users,DC=lab,DC=priv`
+	in := adUserInputFromState(prior)
+	in.Path = adUserStrPtr(`OU=tfacc-OU (A #B), DC=lab, DC=priv`)
+	in.Manager = `CN=Doe\, John mgr #Hash,CN=Users,DC=lab,DC=priv`
+
+	stub := stubADUserQueue(t, adUserOKResp(t, adUserPayloadData()))
+	if _, err := impl.Update(context.Background(), prior.ID, prior, in, ""); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if len(stub.calls) != 1 {
+		t.Fatalf("calls = %d, want 1 (final read only; no move, no manager set)", len(stub.calls))
+	}
+	if !strings.Contains(stub.calls[0].script, "Get-ADUserData") {
+		t.Error("the single call must be the final read")
+	}
+}
+
+// TestADUserUpdate_DifferentManagerSendsPlannedSpelling is the
+// counterpart of TestADUserUpdate_CanonicalSpellingsOnlyReads: a
+// genuinely different manager DN must produce exactly one Set-ADUser
+// call carrying the manager (via the $__params splat), rendered
+// from the psQuote'd PLANNED spelling — here proved by a single
+// quote in the planned CN, which psQuote must double. The path is
+// only a canonical respelling of prior state, so no move may fire.
+func TestADUserUpdate_DifferentManagerSendsPlannedSpelling(t *testing.T) {
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	prior := adUserSampleState()
+	prior.Path = `OU=tfacc-OU (A \#B),DC=lab,DC=priv`
+	prior.Manager = `CN=Old Boss,CN=Users,DC=lab,DC=priv`
+	in := adUserInputFromState(prior)
+	in.Path = adUserStrPtr(`OU=tfacc-OU (A #B), DC=lab, DC=priv`) // canonical-equal: no move
+	plannedManager := `CN=O'Brien Boss,CN=Users,DC=lab,DC=priv`
+	in.Manager = plannedManager // genuinely different DN
+
+	stub := stubADUserQueue(t,
+		adUserOKResp(t, map[string]any{"set": true}), // manager Set-ADUser
+		adUserOKResp(t, adUserPayloadData()),         // final read
+	)
+	if _, err := impl.Update(context.Background(), prior.ID, prior, in, ""); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if len(stub.calls) != 2 {
+		t.Fatalf("calls = %d, want 2 (manager set, final read; no move)", len(stub.calls))
+	}
+	managerSets := 0
+	for i, c := range stub.calls {
+		if strings.Contains(c.script, "Move-ADObject") {
+			t.Errorf("call %d must not move: path is only canonically respelled", i)
+		}
+		if strings.Contains(c.script, "$__params['Manager']") {
+			managerSets++
+			if !strings.Contains(c.script, "Set-ADUser") {
+				t.Errorf("call %d carries Manager but is not a Set-ADUser call", i)
+			}
+			if want := "$__params['Manager'] = " + psQuote(plannedManager); !strings.Contains(c.script, want) {
+				t.Errorf("call %d must carry psQuote'd planned manager %s", i, want)
+			}
+			if strings.Contains(c.script, plannedManager) {
+				t.Errorf("call %d carries the raw planned manager unquoted", i)
+			}
+		}
+	}
+	if managerSets != 1 {
+		t.Fatalf("manager Set-ADUser calls = %d, want exactly 1", managerSets)
+	}
+	if !strings.Contains(stub.calls[1].script, "Get-ADUserData") {
+		t.Error("the second call must be the final read")
+	}
+}
+
 func TestEscapeLDAPFilterValue(t *testing.T) {
 	if got, want := escapeLDAPFilterValue("a*b(c)d\\e\x00f"), `a\2ab\28c\29d\5ce\00f`; got != want {
 		t.Errorf("escapeLDAPFilterValue = %q, want %q", got, want)
