@@ -334,6 +334,33 @@ func (lc *LocalGroupClient) List(ctx context.Context, filter LocalGroupFilter) (
 		if filter.IncludeMembers {
 			members := make([]LocalGroupMemberState, 0, len(e.Members))
 			for _, m := range e.Members {
+				// Fail the whole List on a non-SID member SID (#656),
+				// mirroring the allFailed precedent: tiers 2/3 used to
+				// emit the unresolved name as the SID. The script-side
+				// allFailed throw surfaces via Classify-LG/mapLGKind as
+				// LocalGroupErrorUnknown, so reuse that kind here rather
+				// than inventing a new one for local_group.
+				if verr := validateMemberSIDSyntax(m.SID); verr != nil {
+					member := m.Name
+					if member == "" {
+						member = m.SID
+					}
+					return nil, NewLocalGroupError(
+						LocalGroupErrorUnknown,
+						fmt.Sprintf(
+							"list: group %q (%s) returned invalid member SID %q for member %q on host %s: %v",
+							e.Name, e.SID.Value, m.SID, member, lc.c.cfg.Host, verr,
+						),
+						nil,
+						map[string]string{
+							"group_sid":  e.SID.Value,
+							"name":       e.Name,
+							"member":     member,
+							"member_sid": m.SID,
+							"host":       lc.c.cfg.Host,
+						},
+					)
+				}
 				members = append(members, mapLGListMember(e.SID.Value, m))
 			}
 			sort.Slice(members, func(i, j int) bool {

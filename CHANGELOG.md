@@ -51,6 +51,23 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_local_group_member` (#656): per-member SID translation
+  failures in the tier 2 (CIM) and tier 3 (`net localgroup`) enumeration
+  fallbacks now fail the tier instead of emitting the unresolved name
+  (e.g. `DOMAIN\user`) as the member SID, which previously dropped the
+  membership from state on the next refresh. When every tier fails — or
+  a tier returns a non-SID member SID, which is now validated Go-side —
+  the read surfaces `enumeration_failed` with the tier and offending
+  entry named, preserving prior state; re-import any
+  `windows_local_group_member` resources previously dropped from state
+  once enumeration succeeds. The `windows_local_groups` inventory
+  likewise fails the whole list on an invalid member SID. Tier 3 now
+  parses `net localgroup` output positionally — it collects the
+  non-blank lines after the member separator and drops the last one
+  (the localized success footer, always last on exit 0) — so the
+  footer can no longer become a phantom member on non-English hosts,
+  and orphaned SID-shaped names returned by CIM are used directly as
+  the SID.
 - `windows_winget_package`, `windows_legacy_package`,
   `windows_language_pack` (#652): uninstall/apply no longer trust a bare
   exit code. Winget uninstall now re-reads the package after an
