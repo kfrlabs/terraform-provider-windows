@@ -781,16 +781,6 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 	}
 }
 
-// mustFPClientWithPort builds a client whose SSH port is port.
-func mustFPClientWithPort(t *testing.T, port int) *Client {
-	t.Helper()
-	c, err := New(Config{Host: "winfp01", Port: port, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return c
-}
-
 func TestFirewallProfileApply_NoOpWithoutSettings(t *testing.T) {
 	var gotScript string
 	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
