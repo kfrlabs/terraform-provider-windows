@@ -38,7 +38,7 @@ func firewallNarrowedScope(prior *FirewallRuleState, input FirewallRuleInput, mp
 		firewallAddressesProvablyAdmit(input.LocalAddress, mp.ServerIP))
 	add("remote_port",
 		firewallListChanged(prior.RemotePort, input.RemotePort, CanonicalFirewallPort),
-		firewallRemotePortsProvablyAdmit(input.RemotePort, mp.ClientPort))
+		firewallRemotePortsProvablyAdmit(input.RemotePort))
 	add("profile",
 		firewallListChanged(prior.Profile, input.Profile, strings.ToLower),
 		firewallProfilesProvablyAdmit(input.Profile, mp.NetworkProfile))
@@ -118,10 +118,10 @@ func firewallAddressesExclude(tokens []string, ip netip.Addr) bool {
 	return len(tokens) > 0
 }
 
-// firewallRemotePortsProvablyAdmit accepts Any or a range containing the
-// client port. A single port never qualifies: the source port is ephemeral,
-// so the next connection would be refused.
-func firewallRemotePortsProvablyAdmit(tokens []string, port int) bool {
+// firewallRemotePortsProvablyAdmit accepts Any or a range covering every
+// non-privileged port. The client source port is ephemeral, so a range that
+// only contains the current one could refuse the next connection.
+func firewallRemotePortsProvablyAdmit(tokens []string) bool {
 	for _, tok := range tokens {
 		tok = strings.TrimSpace(tok)
 		if strings.EqualFold(tok, "Any") {
@@ -133,7 +133,7 @@ func firewallRemotePortsProvablyAdmit(tokens []string, port int) bool {
 		}
 		loN, loErr := strconv.Atoi(strings.TrimSpace(lo))
 		hiN, hiErr := strconv.Atoi(strings.TrimSpace(hi))
-		if loErr == nil && hiErr == nil && loN < hiN && port >= loN && port <= hiN {
+		if loErr == nil && hiErr == nil && loN <= 1024 && hiN >= 65535 {
 			return true
 		}
 	}

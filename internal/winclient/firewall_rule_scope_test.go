@@ -31,6 +31,7 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 		{name: "remote_address keyword", edit: func(i *FirewallRuleInput) { i.RemoteAddress = []string{"LocalSubnet"} }, refused: "remote_address"},
 		{name: "local_address excluding server", edit: func(i *FirewallRuleInput) { i.LocalAddress = []string{"10.0.0.1"} }, refused: "local_address"},
 		{name: "remote_port single client port", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"49890"} }, refused: "remote_port"},
+		{name: "remote_port narrow range around client port", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"49152-65535"} }, refused: "remote_port"},
 		{name: "program", edit: func(i *FirewallRuleInput) { i.Program = `C:\Other\other.exe` }, refused: "program"},
 		{name: "service", edit: func(i *FirewallRuleInput) { i.Service = "W32Time" }, refused: "service"},
 		{name: "interface_type", edit: func(i *FirewallRuleInput) { i.InterfaceType = "Wireless" }, refused: "interface_type"},
@@ -40,7 +41,7 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 		{name: "remote_address containing client", edit: func(i *FirewallRuleInput) { i.RemoteAddress = []string{"172.31.248.0/255.255.255.0"} }},
 		{name: "remote_address range containing client", edit: func(i *FirewallRuleInput) { i.RemoteAddress = []string{"172.31.248.1-172.31.248.100"} }},
 		{name: "local_address server", edit: func(i *FirewallRuleInput) { i.LocalAddress = []string{"172.18.122.203"} }},
-		{name: "remote_port range containing client", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"49152-65535"} }},
+		{name: "remote_port all non-privileged ports", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"1024-65535"} }},
 		{name: "program sshd", edit: func(i *FirewallRuleInput) { i.Program = `C:\Windows\System32\OpenSSH\sshd.exe` }},
 		{name: "service sshd", edit: func(i *FirewallRuleInput) { i.Service = "sshd" }},
 		{
