@@ -94,7 +94,14 @@ func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.Schem
 			"`Get/Add/Remove-WindowsCapability`, distinct from `windows_feature` server " +
 			"roles. Create installs the capability only if not present; destroy removes " +
 			"it only if present. Manage one capability per resource (use `for_each` " +
-			"over a set of names for batch installs).",
+			"over a set of names for batch installs).\n\n" +
+			"Payload size is tool-managed and is not hard-capped by the provider " +
+			"(unlike `windows_file` / `windows_legacy_package`, whose target-side " +
+			"downloads are hard-capped). Before starting the install tool, the provider " +
+			"pre-flights at least 1 GiB of free space on the target's system drive and " +
+			"fails with `insufficient_disk_space` without starting the tool when that " +
+			"headroom is unavailable; a payload larger than the free headroom can " +
+			"still fill the volume mid-operation, bounded only by the operation timeout.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

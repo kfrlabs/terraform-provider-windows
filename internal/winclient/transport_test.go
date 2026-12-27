@@ -985,6 +985,169 @@ func TestReadReplReadyStripsBOM(t *testing.T) {
 	}
 }
 
+// countingInfiniteReader serves byte b forever (no newline, no EOF) and
+// counts every byte its consumer pulled, so a bounded reader can be proved
+// to fail promptly by consumption rather than by wall-clock (#662).
+type countingInfiniteReader struct {
+	b byte
+	n int64
+}
+
+func (r *countingInfiniteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	r.n += int64(len(p))
+	return len(p), nil
+}
+
+// prefixThenInfiniteReader serves prefix once and then byte b forever,
+// counting every byte pulled (prefix bytes included).
+type prefixThenInfiniteReader struct {
+	prefix []byte
+	b      byte
+	off    int
+	n      int64
+}
+
+func (r *prefixThenInfiniteReader) Read(p []byte) (int, error) {
+	if r.off < len(r.prefix) {
+		copied := copy(p, r.prefix[r.off:])
+		r.off += copied
+		r.n += int64(copied)
+		return copied, nil
+	}
+	for i := range p {
+		p[i] = r.b
+	}
+	r.n += int64(len(p))
+	return len(p), nil
+}
+
+// #662: a newline-free flood on the first handshake line must fail promptly
+// with a replHandshakeError naming only the cap, after consuming at most
+// cap + one reader buffer — never the infinite stream.
+func TestReadReplReadyFloodedFirstLine(t *testing.T) {
+	src := &countingInfiniteReader{b: 'A'}
+	stdout := bufio.NewReader(src)
+	_, err := readReplReady(stdout)
+	if err == nil {
+		t.Fatal("flooded first handshake line must fail")
+	}
+	var hsErr *replHandshakeError
+	if !errors.As(err, &hsErr) {
+		t.Fatalf("flooded first line: expected *replHandshakeError, got %T: %v", err, err)
+	}
+	if want := fmt.Sprintf("%d", replHandshakeMaxLineBytes); !strings.Contains(err.Error(), want) {
+		t.Errorf("handshake overflow error must name the %s-byte cap, got: %v", want, err)
+	}
+	if strings.Contains(err.Error(), strings.Repeat("A", 100)) {
+		t.Errorf("handshake overflow error must not contain line content, got: %v", err)
+	}
+	// bufio.Reader's default buffer is 4096; allow one buffer of read-ahead.
+	if limit := int64(replHandshakeMaxLineBytes) + 4096; src.n > limit {
+		t.Errorf("consumed %d bytes from an infinite stream, want <= %d (cap + one buffer)", src.n, limit)
+	}
+	if src.n == 0 {
+		t.Error("counting reader was never read")
+	}
+}
+
+// #662: the same bound applies to the second handshake line, after a valid
+// language line.
+func TestReadReplReadyFloodedSecondLine(t *testing.T) {
+	prefix := replLangPrefix + "FullLanguage" + replLangSuffix + "\n"
+	src := &prefixThenInfiniteReader{prefix: []byte(prefix), b: 'A'}
+	stdout := bufio.NewReader(src)
+	_, err := readReplReady(stdout)
+	if err == nil {
+		t.Fatal("flooded second handshake line must fail")
+	}
+	var hsErr *replHandshakeError
+	if !errors.As(err, &hsErr) {
+		t.Fatalf("flooded second line: expected *replHandshakeError, got %T: %v", err, err)
+	}
+	if want := fmt.Sprintf("%d", replHandshakeMaxLineBytes); !strings.Contains(err.Error(), want) {
+		t.Errorf("handshake overflow error must name the %s-byte cap, got: %v", want, err)
+	}
+	if strings.Contains(err.Error(), strings.Repeat("A", 100)) {
+		t.Errorf("handshake overflow error must not contain line content, got: %v", err)
+	}
+	if limit := int64(len(prefix)) + int64(replHandshakeMaxLineBytes) + 4096; src.n > limit {
+		t.Errorf("consumed %d bytes, want <= %d (valid first line + cap + one buffer)", src.n, limit)
+	}
+}
+
+// #662 boundary: exactly cap bytes pass, cap+1 fail; EOF without a newline
+// returns the partial line with io.EOF exactly like ReadString.
+func TestReadReplHandshakeLineBoundary(t *testing.T) {
+	capBytes := replHandshakeMaxLineBytes
+	atCap := bufio.NewReader(strings.NewReader(strings.Repeat("A", capBytes)))
+	line, err := readReplHandshakeLine(atCap)
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("line of exactly cap bytes at EOF: err = %v, want io.EOF (ReadString partial-line semantics)", err)
+	}
+	if len(line) != capBytes {
+		t.Errorf("line of exactly cap bytes = %d bytes, want %d", len(line), capBytes)
+	}
+
+	overCap := bufio.NewReader(strings.NewReader(strings.Repeat("A", capBytes+1) + "\n"))
+	line, err = readReplHandshakeLine(overCap)
+	if err == nil {
+		t.Fatal("line of cap+1 bytes must fail")
+	}
+	if line != "" {
+		t.Errorf("overflow line = %d bytes, want empty (no content returned)", len(line))
+	}
+	if want := fmt.Sprintf("%d", capBytes); !strings.Contains(err.Error(), want) {
+		t.Errorf("overflow error must name the %s-byte cap, got: %v", want, err)
+	}
+	if strings.Contains(err.Error(), strings.Repeat("A", 100)) {
+		t.Errorf("overflow error must not contain line content, got: %v", err)
+	}
+
+	partial := bufio.NewReader(strings.NewReader("abc"))
+	line, err = readReplHandshakeLine(partial)
+	if line != "abc" {
+		t.Errorf("EOF partial line = %q, want %q", line, "abc")
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Errorf("EOF partial line err = %v, want io.EOF", err)
+	}
+
+	newlineAtCap := bufio.NewReader(strings.NewReader(strings.Repeat("A", capBytes-1) + "\n"))
+	line, err = readReplHandshakeLine(newlineAtCap)
+	if err != nil {
+		t.Fatalf("cap-1 bytes plus newline (= cap total): %v", err)
+	}
+	if len(line) != capBytes {
+		t.Errorf("cap-1 plus newline = %d bytes, want %d", len(line), capBytes)
+	}
+}
+
+// #662: a short ConstrainedLanguage line still fails closed with
+// *replLanguageModeError, not a handshake overflow.
+func TestReadReplReadyConstrainedLanguageShortLine(t *testing.T) {
+	stdout := bufio.NewReader(strings.NewReader(
+		replLangPrefix + "ConstrainedLanguage" + replLangSuffix + "\n" +
+			replReadyPrefix + "0123456789abcdef0123456789abcdef" + replReadySuffix + "\n"))
+	_, err := readReplReady(stdout)
+	if err == nil {
+		t.Fatal("ConstrainedLanguage handshake must fail")
+	}
+	var langErr *replLanguageModeError
+	if !errors.As(err, &langErr) {
+		t.Fatalf("short ConstrainedLanguage line: expected *replLanguageModeError, got %T: %v", err, err)
+	}
+	var hsErr *replHandshakeError
+	if errors.As(err, &hsErr) {
+		t.Errorf("short ConstrainedLanguage line must not be a handshake error: %v", err)
+	}
+	if langErr.mode != "ConstrainedLanguage" {
+		t.Errorf("mode = %q, want ConstrainedLanguage", langErr.mode)
+	}
+}
+
 // Constrained language mode fails closed: the fake REPL announces
 // ConstrainedLanguage, so RunPowerShell must return the typed
 // language-mode error without pinning one-shot and without a fallback

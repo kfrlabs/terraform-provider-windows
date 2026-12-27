@@ -254,6 +254,7 @@ func TestWPMapKind_AllKnown(t *testing.T) {
 		{"upgrade_not_converged", WingetPackageErrorUpgradeNotConverged},
 		{"install_not_converged", WingetPackageErrorInstallNotConverged},
 		{"uninstall_not_converged", WingetPackageErrorUninstallNotConverged},
+		{"insufficient_disk_space", WingetPackageErrorInsufficientDiskSpace},
 	}
 	for _, tc := range cases {
 		got := wpMapKind(tc.in)

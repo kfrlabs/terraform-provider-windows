@@ -68,6 +68,11 @@ const (
 	CapabilityErrorTransitionalState = "transitional_state"
 	// CapabilityErrorTimeout is returned when an operation exceeds its timeout.
 	CapabilityErrorTimeout = "timeout"
+	// CapabilityErrorInsufficientDiskSpace is returned when the system drive
+	// has less than the minimum free-space headroom before an install starts
+	// (#662). Distinct from CapabilityErrorDownloadFailed: the payload
+	// source was never contacted.
+	CapabilityErrorInsufficientDiskSpace = "insufficient_disk_space"
 	// CapabilityErrorUnknown is returned for unrecognised PowerShell errors
 	// or SSH transport failures.
 	CapabilityErrorUnknown = "unknown"
@@ -120,6 +125,8 @@ var (
 	ErrCapabilityTransitionalState = &CapabilityError{Resource: "windows_capability", Kind: CapabilityErrorTransitionalState}
 	// ErrCapabilityTimeout is the sentinel for CapabilityErrorTimeout.
 	ErrCapabilityTimeout = &CapabilityError{Resource: "windows_capability", Kind: CapabilityErrorTimeout}
+	// ErrCapabilityInsufficientDiskSpace is the sentinel for CapabilityErrorInsufficientDiskSpace.
+	ErrCapabilityInsufficientDiskSpace = &CapabilityError{Resource: "windows_capability", Kind: CapabilityErrorInsufficientDiskSpace}
 	// ErrCapabilityUnknown is the sentinel for CapabilityErrorUnknown.
 	ErrCapabilityUnknown = &CapabilityError{Resource: "windows_capability", Kind: CapabilityErrorUnknown}
 )

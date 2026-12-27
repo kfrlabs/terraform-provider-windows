@@ -51,6 +51,25 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Bounded winclient downloads and handshakes (#662): the persistent REPL
+  handshake now reads its two startup lines through a bounded reader capped
+  at 8 KiB per line, so a remote end streaming a newline-free line forever
+  fails promptly with a capped `replHandshakeError` (naming only the cap,
+  never line content) instead of growing memory without bound; EOF
+  partial-line semantics are unchanged, and the overflow takes the existing
+  pinned one-shot fallback, whose output is likewise capped. The five
+  tool-managed install resources (`windows_winget_package`,
+  `windows_powershell_module`, `windows_capability`,
+  `windows_language_pack`, `windows_feature`) now pre-flight at least
+  1 GiB of free space on the target's system drive before starting their
+  install tool and fail with a new typed `insufficient_disk_space` error
+  without starting the tool when that headroom is unavailable (including
+  when free space cannot be determined). Residual risk: the preflight is a
+  minimum-headroom floor, not a hard cap — payload sizes remain
+  tool-managed, so a payload larger than the free headroom can still fill
+  the volume mid-operation, bounded only by the operation timeout. Unlike
+  `windows_file` / `windows_legacy_package`, whose target-side downloads
+  remain hard-capped.
 - `windows_iis_binding` (#661): https certificate detachments and site
   auto-start failures are now hard errors. An `Update` that would detach
   the last certificate from an https binding — a thumbprint deferred as

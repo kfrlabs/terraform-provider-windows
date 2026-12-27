@@ -43,6 +43,44 @@ import (
 // cap is documented in both resources' source_url descriptions.
 const targetDownloadMaxBytes int64 = 1 << 30
 
+// targetFreeSpaceMinBytes is the minimum free-space headroom on the target's
+// system drive that the tool-managed install resources (winget package,
+// PowerShell module, capability, language pack, feature) require before
+// starting their install tool (#662). It is a preflight floor, NOT a hard
+// cap: payloads are tool-managed, so a payload larger than the free
+// headroom can still fill the volume mid-operation; the operation timeout
+// bounds the duration of such a fill, nothing bounds the payload size.
+// Contrast windows_file / windows_legacy_package above, whose downloads are
+// hard-capped at targetDownloadMaxBytes. The PowerShell literal in
+// psWinclientFreeDiskGuard must match this value (pinned by test).
+const targetFreeSpaceMinBytes int64 = 1 << 30
+
+// psWinclientFreeDiskGuard defines Assert-WCFreeDiskSpace, shared by the
+// five tool-managed install resources (#662). It returns $true when the
+// system drive has at least targetFreeSpaceMinBytes free; otherwise it
+// emits an 'insufficient_disk_space' Emit-Err envelope (numbers only, no
+// secrets in detail or context) and returns $false so the caller aborts
+// before invoking the install tool. An undeterminable free space also fails
+// closed with the same kind. The literal below must equal
+// targetFreeSpaceMinBytes.
+const psWinclientFreeDiskGuard = `
+function Assert-WCFreeDiskSpace {
+  $requiredBytes = [int64]1073741824
+  $freeBytes = [int64]0
+  try {
+    $freeBytes = [System.IO.DriveInfo]::new($env:SystemDrive).AvailableFreeSpace
+  } catch {
+    Emit-Err 'insufficient_disk_space' ('Could not determine free disk space on system drive ' + $env:SystemDrive + ': ' + $_.Exception.Message) @{ drive = [string]$env:SystemDrive }
+    return $false
+  }
+  if ($freeBytes -lt $requiredBytes) {
+    Emit-Err 'insufficient_disk_space' ('Insufficient free disk space on system drive ' + $env:SystemDrive + ': ' + $freeBytes + ' bytes free, ' + $requiredBytes + ' bytes required (minimum 1 GiB headroom on the system drive).') @{ drive = [string]$env:SystemDrive; free_bytes = [string]$freeBytes; required_bytes = [string]$requiredBytes }
+    return $false
+  }
+  return $true
+}
+`
+
 // psInvokeDownload returns a PowerShell try/finally fragment that streams
 // urlExpr to outFileExpr, aborting and removing the partial file once
 // maxBytes is exceeded. All four expression arguments are PowerShell

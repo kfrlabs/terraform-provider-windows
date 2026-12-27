@@ -177,19 +177,20 @@ func TestCapabilityError_Sentinels(t *testing.T) {
 
 func TestMapCapabilityKind(t *testing.T) {
 	cases := map[string]CapabilityErrorKind{
-		"not_found":          CapabilityErrorNotFound,
-		"permission_denied":  CapabilityErrorPermissionDenied,
-		"source_missing":     CapabilityErrorSourceMissing,
-		"invalid_parameter":  CapabilityErrorInvalidParameter,
-		"install_failed":     CapabilityErrorInstallFailed,
-		"download_failed":    CapabilityErrorDownloadFailed,
-		"remove_failed":      CapabilityErrorRemoveFailed,
-		"module_missing":     CapabilityErrorModuleMissing,
-		"transitional_state": CapabilityErrorTransitionalState,
-		"timeout":            CapabilityErrorTimeout,
-		"unknown":            CapabilityErrorUnknown,
-		"":                   CapabilityErrorUnknown,
-		"weird_kind":         CapabilityErrorUnknown,
+		"not_found":               CapabilityErrorNotFound,
+		"permission_denied":       CapabilityErrorPermissionDenied,
+		"source_missing":          CapabilityErrorSourceMissing,
+		"invalid_parameter":       CapabilityErrorInvalidParameter,
+		"install_failed":          CapabilityErrorInstallFailed,
+		"download_failed":         CapabilityErrorDownloadFailed,
+		"remove_failed":           CapabilityErrorRemoveFailed,
+		"module_missing":          CapabilityErrorModuleMissing,
+		"transitional_state":      CapabilityErrorTransitionalState,
+		"timeout":                 CapabilityErrorTimeout,
+		"insufficient_disk_space": CapabilityErrorInsufficientDiskSpace,
+		"unknown":                 CapabilityErrorUnknown,
+		"":                        CapabilityErrorUnknown,
+		"weird_kind":              CapabilityErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapCapabilityKind(in); got != want {

@@ -152,6 +152,7 @@ func TestMapLanguagePackKind(t *testing.T) {
 		"reboot_required":                  LanguagePackErrorRebootRequired,
 		"insufficient_privileges":          LanguagePackErrorInsufficientPrivileges,
 		"capability_not_available":         LanguagePackErrorCapabilityNotAvailable,
+		"insufficient_disk_space":          LanguagePackErrorInsufficientDiskSpace,
 		"unknown":                          LanguagePackErrorUnknown,
 		"":                                 LanguagePackErrorUnknown,
 		"totally_unknown":                  LanguagePackErrorUnknown,

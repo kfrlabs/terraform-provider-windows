@@ -200,7 +200,7 @@ func PowershellModuleVersionsEqual(pin, installed string) bool {
 // fallback, repository preflight and the install helper. Scripts must never
 // exit the shared persistent session (#81): guards return $false after
 // Emit-Err and callers stop.
-const psPowershellModuleHeader = psEnvelopePrelude + psClassifyPrelude + psPowershellModuleRemainder
+const psPowershellModuleHeader = psEnvelopePrelude + psClassifyPrelude + psWinclientFreeDiskGuard + psPowershellModuleRemainder
 
 // psPowershellModuleRemainder holds the per-resource classifier and helpers;
 // envelope emitters come from the prelude.
@@ -413,13 +413,17 @@ function Test-PSMRepository([string]$Repo) {
 }
 
 # Runs Install-PSResource with the non-interactive invariant always applied.
-# Throws the cmdlet message on failure for the caller to classify.
+# Returns $false (after the free-disk guard's Emit-Err, #662) when the
+# preflight fails and $true on success; throws the cmdlet message on failure
+# for the caller to classify.
 function Invoke-PSMInstall([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre, [bool]$Reinstall) {
+  if (-not (Assert-WCFreeDiskSpace)) { return $false }
   $params = @{ Name = $Name; Scope = 'AllUsers'; Repository = $Repo; TrustRepository = $true; AcceptLicense = $true; Confirm = $false; ErrorAction = 'Stop' }
   if (-not [string]::IsNullOrWhiteSpace($Pin)) { $params['Version'] = $Pin }
   if ($Pre) { $params['Prerelease'] = $true }
   if ($Reinstall) { $params['Reinstall'] = $true }
   Install-PSResource @params | Out-Null
+  return $true
 }
 
 # Post-install verification shared by Create and Update: re-reads the
@@ -524,7 +528,7 @@ function Invoke-PSMCreate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
       Emit-OK (ConvertTo-PSMData $pick $Repo)
       return
     }
-    Invoke-PSMInstall $Name $Pin $Repo $Pre $true
+    if (-not (Invoke-PSMInstall $Name $Pin $Repo $Pre $true)) { return }
   } catch {
     Emit-PSMInstallErr $_.Exception.Message $Name $Pin $Repo $Pre
     return
@@ -560,9 +564,9 @@ function Invoke-PSMUpdate([string]$Name, [string]$Pin, [string]$Repo, [bool]$Pre
         Emit-OK (ConvertTo-PSMData $managed[0] $Repo)
         return
       }
-      Invoke-PSMInstall $Name $Pin $Repo $Pre $true
+      if (-not (Invoke-PSMInstall $Name $Pin $Repo $Pre $true)) { return }
     } else {
-      Invoke-PSMInstall $Name $Pin $Repo $Pre $true
+      if (-not (Invoke-PSMInstall $Name $Pin $Repo $Pre $true)) { return }
     }
   } catch {
     Emit-PSMInstallErr $_.Exception.Message $Name $Pin $Repo $Pre
@@ -731,7 +735,8 @@ func mapPowershellModuleKind(k string) PowershellModuleErrorKind {
 		PowershellModuleErrorInstallFailed,
 		PowershellModuleErrorRemoveFailed,
 		PowershellModuleErrorInvalidParameter,
-		PowershellModuleErrorTimeout:
+		PowershellModuleErrorTimeout,
+		PowershellModuleErrorInsufficientDiskSpace:
 		return PowershellModuleErrorKind(k)
 	default:
 		return PowershellModuleErrorUnknown

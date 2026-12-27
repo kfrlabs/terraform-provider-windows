@@ -36,7 +36,7 @@ func NewFeatureClient(c *Client) *FeatureClient { return &FeatureClient{c: c} }
 // substrings to FeatureErrorKind values. Detection is best-effort and
 // substring-based because Windows error messages are localised; callers should
 // fall back to FeatureErrorUnknown when the kind is empty.
-const psFeatureHeader = psEnvelopePrelude + psClassifyPrelude + psFeatureRemainder
+const psFeatureHeader = psEnvelopePrelude + psClassifyPrelude + psWinclientFreeDiskGuard + psFeatureRemainder
 
 // psFeatureRemainder Classifier and feature bodies stay here; envelope emitters come from the prelude.
 const psFeatureRemainder = `function Classify-Feature([string]$Msg) {
@@ -134,7 +134,8 @@ func mapFeatureKind(k string) FeatureErrorKind {
 		string(FeatureErrorTimeout),
 		string(FeatureErrorInvalidParameter),
 		string(FeatureErrorInstallFailed),
-		string(FeatureErrorUninstallFailed):
+		string(FeatureErrorUninstallFailed),
+		string(FeatureErrorInsufficientDiskSpace):
 		return FeatureErrorKind(k)
 	default:
 		return FeatureErrorUnknown
@@ -221,7 +222,9 @@ func (f *FeatureClient) Read(ctx context.Context, name string) (*FeatureInfo, er
 }
 
 // psFeatureInstallBody installs a feature and emits the post-state plus the
-// install result. Pre-checks for InstallState=Removed without -Source.
+// install result. Pre-checks for InstallState=Removed without -Source. The
+// #662 free-disk preflight runs only when pending install work is detected
+// (see the $needsWork gate in Run-Install).
 const psFeatureInstallBody = `
 function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [string]$Source, [bool]$Restart) {
   try {
@@ -239,6 +242,33 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
     Emit-Err 'source_missing' ("Feature '" + $Name + "' has install_state=Removed; an SxS/WIM 'source' path is required to install it.") @{ name = $Name; install_state = 'Removed' }
     return
   }
+  # Pending-work gate for the free-disk preflight (#662): adopting an
+  # already-installed feature (or an idempotent Update refresh) must not
+  # fail insufficient_disk_space on a low-disk host when
+  # Install-WindowsFeature would no-op. SubFeatures are a string[] of NAMES
+  # (verified on LAB 203, Server 2025), not feature objects, so each name is
+  # resolved with Get-WindowsFeature and its own SubFeatures are enqueued
+  # (grandchildren covered); the seen set dedupes and prevents cycles.
+  # Management tools are not reliably distinguishable from $cur alone (the
+  # Get-WindowsFeature shape used here carries no separate marker for them),
+  # so a requested $IncludeMgmt with an Installed parent is conservatively
+  # treated as pending work.
+  $needsWork = ($cur.InstallState -ne 'Installed')
+  if ($IncludeSub -and $cur.SubFeatures) {
+    $pendingNames = @($cur.SubFeatures)
+    $seenNames = @{}
+    while ($pendingNames.Count -gt 0) {
+      $sfName = [string]$pendingNames[0]
+      $pendingNames = @($pendingNames | Select-Object -Skip 1)
+      if ($seenNames.Contains($sfName)) { continue }
+      $seenNames[$sfName] = $true
+      $sf = Get-WindowsFeature -Name $sfName -ErrorAction Stop
+      if ([string]$sf.InstallState -ne 'Installed') { $needsWork = $true }
+      if ($sf.SubFeatures) { $pendingNames += @($sf.SubFeatures) }
+    }
+  }
+  if ($IncludeMgmt -and ($cur.InstallState -eq 'Installed')) { $needsWork = $true }
+  if ($needsWork -and -not (Assert-WCFreeDiskSpace)) { return }
   $params = @{ Name = $Name; ErrorAction = 'Stop' }
   if ($IncludeSub)  { $params['IncludeAllSubFeature'] = $true }
   if ($IncludeMgmt) { $params['IncludeManagementTools'] = $true }

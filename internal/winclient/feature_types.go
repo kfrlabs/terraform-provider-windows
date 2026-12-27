@@ -29,7 +29,10 @@ const (
 	// reports Success=false or the post-uninstall re-read still shows the
 	// feature Installed (#556).
 	FeatureErrorUninstallFailed = "uninstall_failed"
-	FeatureErrorUnknown         = "unknown"
+	// FeatureErrorInsufficientDiskSpace is returned when the system drive has
+	// less than the minimum free-space headroom before an install starts (#662).
+	FeatureErrorInsufficientDiskSpace = "insufficient_disk_space"
+	FeatureErrorUnknown               = "unknown"
 )
 
 // FeatureError is the structured error type returned by WindowsFeatureClient.
@@ -47,16 +50,17 @@ func IsFeatureError(err error, kind FeatureErrorKind) bool {
 
 // Sentinel errors usable with errors.Is.
 var (
-	ErrFeatureNotFound          = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorNotFound}
-	ErrFeaturePermission        = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorPermission}
-	ErrFeatureSourceMissing     = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorSourceMissing}
-	ErrFeatureDependencyMissing = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorDependencyMissing}
-	ErrFeatureUnsupportedSKU    = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnsupportedSKU}
-	ErrFeatureTimeout           = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorTimeout}
-	ErrFeatureInvalidParameter  = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInvalidParameter}
-	ErrFeatureInstallFailed     = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInstallFailed}
-	ErrFeatureUninstallFailed   = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUninstallFailed}
-	ErrFeatureUnknown           = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnknown}
+	ErrFeatureNotFound              = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorNotFound}
+	ErrFeaturePermission            = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorPermission}
+	ErrFeatureSourceMissing         = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorSourceMissing}
+	ErrFeatureDependencyMissing     = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorDependencyMissing}
+	ErrFeatureUnsupportedSKU        = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnsupportedSKU}
+	ErrFeatureTimeout               = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorTimeout}
+	ErrFeatureInvalidParameter      = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInvalidParameter}
+	ErrFeatureInstallFailed         = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInstallFailed}
+	ErrFeatureUninstallFailed       = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUninstallFailed}
+	ErrFeatureInsufficientDiskSpace = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorInsufficientDiskSpace}
+	ErrFeatureUnknown               = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnknown}
 )
 
 // FeatureInfo is the observed state of a Windows feature on a host.
