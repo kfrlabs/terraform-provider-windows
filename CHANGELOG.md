@@ -56,7 +56,15 @@ All notable changes to this project will be documented in this file.
   stores. Private-key removal now returns a structured outcome
   (`deleted` / `unsupported:<key type>` / failure): a generic
   CNG/CSP-backed deletion path is attempted for key types without a
-  typed RSA/ECDSA accessor, and keys with no deletion API are
+  typed RSA/ECDSA accessor. Deletion routes by the certificate's own
+  key object first — a legacy-CSP RSA key deletes through its
+  `RSACryptoServiceProvider` object, because the typed `RSACng`
+  accessor's `Delete()` can report success without removing the CSP
+  container — typed CNG deletion runs only for persisted keys, and an
+  RSA `deleted` is proof-gated to verified-absent (no container
+  carrying the certificate's modulus may remain in the keyset; the
+  alternate route is attempted, then the failure is recorded) on
+  both the create-cleanup and destroy paths. Keys with no deletion API are
   threaded into `cleanup_failed_thumbprints` plus
   `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
   provider warning naming thumbprint and key type on a successful
@@ -77,7 +85,12 @@ All notable changes to this project will be documented in this file.
   genuinely keyless stored certificate never protects a candidate
   so the `already_exists` keyless-leaf path removes its
   just-imported container, and same-key duplicates are deleted
-  once without a false cleanup failure. Known limit: keys
+  once without a false cleanup failure. Candidates skipped because
+  a stored keyed certificate shares their public key are now
+  recorded (`cleanup_skipped_thumbprints` on a failed create,
+  merged into `cleanup_failed_thumbprints` on success) instead of
+  silently skipped, so a protected duplicate container is never
+  invisible. Known limit: keys
   persisted by a bundle import that throws before the collection
   materialises cannot be enumerated through the managed API on
   PS 5.1/.NET Framework and may remain on the host — audit the

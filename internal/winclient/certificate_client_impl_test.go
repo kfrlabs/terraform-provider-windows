@@ -732,7 +732,10 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		"$cleanupSkipped += [string]$candidate.Thumbprint",
 		// The keyed-public-key guard precedes every removal, and a
 		// same-key duplicate already deleted is not a failure (#686).
-		"if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }",
+		// Guard-protected candidates are recorded as skipped (F02,
+		// lab run 2612272307) instead of silently continued past.
+		"if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
+		"Remove-CertificatePrivateKey $candidate $storeLocation",
 		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
 		"$deletedPubKeys += $candidatePubKey",
 		"$cleanupFailed += [string]$candidate.Thumbprint",
@@ -754,6 +757,13 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("PFX create body must contain %q", want)
 		}
+	}
+
+	// F01 (lab run 2612272307): the PFX script carries the absence
+	// proof the deletion helper's RSA proof gate calls; without it
+	// the gate would fail closed on an undefined function.
+	if !strings.Contains(s, "function Confirm-CertificateKeyAbsent") {
+		t.Error("PFX create script must include Confirm-CertificateKeyAbsent for the deletion proof gate")
 	}
 
 	// Ordering: Import -> store open -> leaf Add -> cleanup selections
@@ -778,8 +788,8 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 	if !strings.Contains(loopSeg, "if (-not $guardAvailable)") || !strings.Contains(loopSeg, "$cleanupSkipped +=") {
 		t.Error("guard-unavailable candidates must be recorded as skipped before any removal")
 	}
-	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") {
-		t.Error("keyed-public-key guard must precede the removal call inside the loop")
+	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") {
+		t.Error("keyed-public-key guard (recorded skip, F02) must precede the removal call inside the loop")
 	}
 
 	// A removal throw is collected, never swallowed by a bare catch:
@@ -925,7 +935,10 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 // no deletion API exists, and a throw only for attempted-and-failed
 // deletions. Key types without a typed RSA/ECDSA accessor (DSA,
 // Ed25519) must go through the generic CNG-by-unique-name / legacy CSP
-// deletion paths instead of falling through a warning.
+// deletion paths instead of falling through a warning. Lab run
+// 2612272307 (F01) additionally requires own-object-first routing for
+// legacy-CSP keys and a proof-gated RSA 'deleted' — pinned by
+// TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307.
 func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
 	for _, want := range []string{
@@ -933,49 +946,53 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 		"return 'deleted'",
 		"return ('unsupported:' + $keyType)",
 		"unsupported key type",
-		// Generic CNG deletion by unique name (instance Delete).
-		"if ($pk -is [Security.Cryptography.CngKey]) { $pk.Delete(); return 'deleted' }",
-		"if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }",
-		// Legacy CSP fallback (DSA-class keys): persistence is dropped,
-		// then Clear/Dispose run unguarded so a failure propagates
-		// (attempted-and-failed) instead of being swallowed into a
-		// false 'deleted' (#686 review, contrast the RSA fallback).
-		"$pk.PSObject.Properties['PersistKeyInCsp']",
-		"$pk.PersistKeyInCsp = $false",
-		"$pk.Clear()",
-		"$pk.Dispose()",
+		// Own-object CNG deletion (also the generic path for key
+		// types without a typed accessor): the cert's own key object
+		// is authoritative and deletes directly.
+		"if ($ownPk -is [Security.Cryptography.CngKey]) {",
+		"$ownPk.Delete()",
+		"if (($null -ne $ownKey) -and ($ownKey -is [Security.Cryptography.CngKey])) {",
+		"$ownKey.Delete()",
+		// Legacy CSP own-object route (lab run 2612272307, F01):
+		// persistence is dropped, then Clear/Dispose run unguarded
+		// so a failure propagates (attempted-and-failed) instead of
+		// being swallowed into a false 'deleted' (#686 review).
+		"$ownPk.PSObject.Properties['PersistKeyInCsp']",
+		"$ownPk.PersistKeyInCsp = $false",
+		"$ownPk.Clear()",
+		"$ownPk.Dispose()",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("remove script must contain %q", want)
 		}
 	}
-	clearIdx := strings.Index(s, "$pk.Clear()")
-	disposeIdx := strings.Index(s, "$pk.Dispose()")
+	clearIdx := strings.Index(s, "$ownPk.Clear()")
+	disposeIdx := strings.Index(s, "$ownPk.Dispose()")
 	if clearIdx < 0 || disposeIdx <= clearIdx {
-		t.Errorf("CSP fallback must Clear before Dispose: clear=%d dispose=%d", clearIdx, disposeIdx)
+		t.Errorf("legacy-CSP own-object route must Clear before Dispose: clear=%d dispose=%d", clearIdx, disposeIdx)
 	}
 	// Segment-scoped (#686 review): between dropping persistence and
-	// reporting 'deleted' there must be no catch at all, and the
-	// 'deleted' return must come only after Clear+Dispose — a
-	// swallowed failure must never be reported as a deletion.
-	persistIdx := strings.Index(s, "$pk.PersistKeyInCsp = $false")
+	// recording the deletion there must be no catch at all — a
+	// swallowed Clear()/Dispose() failure must never be reported as
+	// a deletion. RSA 'deleted' outcomes additionally pass the
+	// proof gate (see the F01 regression test).
+	persistIdx := strings.Index(s, "$ownPk.PersistKeyInCsp = $false")
 	if persistIdx < 0 {
-		t.Fatal("CSP fallback must drop persistence ($pk.PersistKeyInCsp = $false)")
+		t.Fatal("legacy-CSP own-object route must drop persistence ($ownPk.PersistKeyInCsp = $false)")
 	}
 	seg := s[persistIdx:]
-	retTok := "return 'deleted'"
-	retRel := strings.Index(seg, retTok)
-	if retRel < 0 {
-		t.Fatal("CSP fallback must return 'deleted' after Clear/Dispose")
+	doneRel := strings.Index(seg, "$deleted = $true")
+	if doneRel < 0 {
+		t.Fatal("legacy-CSP own-object route must record the deletion after Clear/Dispose")
 	}
-	seg = seg[:retRel]
+	seg = seg[:doneRel]
 	if strings.Contains(seg, "catch") {
-		t.Errorf("CSP fallback segment must contain no catch (failures must propagate), got:\n%s", seg)
+		t.Errorf("legacy-CSP segment must contain no catch (failures must propagate), got:\n%s", seg)
 	}
-	segClear := strings.Index(seg, "$pk.Clear()")
-	segDispose := strings.Index(seg, "$pk.Dispose()")
+	segClear := strings.Index(seg, "$ownPk.Clear()")
+	segDispose := strings.Index(seg, "$ownPk.Dispose()")
 	if segClear < 0 || segDispose <= segClear {
-		t.Errorf("CSP fallback must Clear then Dispose before returning 'deleted': clear=%d dispose=%d segment:\n%s", segClear, segDispose, seg)
+		t.Errorf("legacy-CSP route must Clear then Dispose before recording the deletion: clear=%d dispose=%d segment:\n%s", segClear, segDispose, seg)
 	}
 	// The pre-#686 shape warned and returned void, indistinguishable
 	// from success: it must be gone. So must the swallowed
@@ -985,6 +1002,11 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 		"Write-Warning 'Unable to delete the private key (unsupported key type; DSA keys are not removed",
 		"try { $pk.Clear() } catch { }",
 		"try { $pk.Dispose() } catch { }",
+		// F01: the typed-accessor-first shape whose Delete()
+		// reported 'deleted' for a legacy-CSP container it never
+		// touched (lab run 2612272307).
+		"try { $rsa.Key.Delete(); return 'deleted' } catch { }",
+		"$rsa.Key.Delete(); return 'deleted'",
 	} {
 		if strings.Contains(s, banned) {
 			t.Errorf("remove script must not contain the legacy silent-skip shape %q", banned)
@@ -996,7 +1018,7 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 	// machine-readable channel: the envelope prelude silences
 	// Write-Warning and the parser discards PS warnings (#686 B1).
 	for _, want := range []string{
-		"$keyOutcome = Remove-CertificatePrivateKey $cert[0]",
+		"$keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation",
 		"StartsWith('unsupported:')",
 		"has unsupported key type ",
 		"$unsupportedKey = ($thumbprint + '=' + ([string]$keyOutcome).Substring('unsupported:'.Length))",
@@ -1017,7 +1039,7 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 	}
 	body := pfx[bodyIdx:]
 	for _, want := range []string{
-		"$removeOutcome = Remove-CertificatePrivateKey $candidate",
+		"$removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation",
 		"([string]$removeOutcome).StartsWith('unsupported:')",
 		"$cleanupUnsupported += ([string]$candidate.Thumbprint + '=' + ([string]$removeOutcome).Substring('unsupported:'.Length))",
 		"$pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',')",
@@ -1080,7 +1102,9 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	body := s[bodyIdx:]
 	for _, want := range []string{
 		"$guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
-		"if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }",
+		// F02 (lab run 2612272307): guard-protected candidates are
+		// recorded as skipped, never silently continued past.
+		"if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
 		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
 		"$cleanupFailed = @($cleanupFailed | Select-Object -Unique)",
 		"$cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)",
@@ -1108,9 +1132,9 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 		t.Errorf("guard snapshot must precede the cleanup loop and removal: snap=%d loop=%d removal=%d", snap, loop, removal)
 	}
 	loopSeg := body[loop:removal]
-	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }") ||
+	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") ||
 		!strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
-		t.Error("keyed guard and same-key dedupe must both gate the removal call inside the loop")
+		t.Error("keyed guard (recorded skip, F02) and same-key dedupe must both gate the removal call inside the loop")
 	}
 	// B2 caller wiring (#686 review): the discovery throw must land
 	// in a catch that marks the guard unavailable (fail closed: skip
@@ -2007,5 +2031,163 @@ func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
 	candIdx := strings.Index(body, "$candidates = @($keyed)")
 	if alreadyIdx < 0 || snapIdx <= alreadyIdx || candIdx <= alreadyIdx {
 		t.Errorf("already_exists capture must precede guard snapshot and candidate selection: already=%d snap=%d cand=%d", alreadyIdx, snapIdx, candIdx)
+	}
+}
+
+// Lab run 2612272307 (F01/F02): on a PS 5.1 host the cert's own
+// PrivateKey for an openssl-PFX RSA key is an
+// RSACryptoServiceProvider (legacy CSP) while GetRSAPrivateKey
+// returns an RSACng whose Key.Delete() succeeds without removing
+// the LM-RSA container — the helper reported 'deleted' and both
+// the create cleanup and destroy silently orphaned key material
+// (01/02/03/06/07). The helper must now route by the cert's own
+// key object first (legacy CSP via PersistKeyInCsp/Clear/Dispose,
+// typed CNG only when persisted) and proof-gate every RSA
+// 'deleted' through Confirm-CertificateKeyAbsent, attempting the
+// alternate route and throwing when the container is still
+// present. Guard-protected cleanup candidates must be recorded
+// as skipped (F02) instead of silently continued. Host behaviour
+// needs the lab rerun; this pins the script contract offline.
+func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.T) {
+	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+	helperStart := strings.Index(s, "function Remove-CertificatePrivateKey")
+	helperEnd := strings.Index(s, "function Format-KeyAbsentReason")
+	if helperStart < 0 || helperEnd <= helperStart {
+		t.Fatalf("remove script must define the deletion helper before the key-absent proof: helper=%d proof=%d", helperStart, helperEnd)
+	}
+	helper := s[helperStart:helperEnd]
+
+	// Own-object capture and the legacy-CSP probe precede every
+	// typed accessor call inside the helper.
+	ownIdx := strings.Index(helper, "$ownPk = $C.PrivateKey")
+	probeIdx := strings.Index(helper, "$ownPk.PSObject.Properties['PersistKeyInCsp']")
+	rsaIdx := strings.Index(helper, "GetRSAPrivateKey($C)")
+	ecdsaIdx := strings.Index(helper, "GetECDsaPrivateKey($C)")
+	if ownIdx < 0 || probeIdx < 0 || rsaIdx < 0 || ecdsaIdx < 0 {
+		t.Fatalf("helper missing landmarks: own=%d probe=%d rsa=%d ecdsa=%d", ownIdx, probeIdx, rsaIdx, ecdsaIdx)
+	}
+	if !(ownIdx < probeIdx && probeIdx < rsaIdx && rsaIdx < ecdsaIdx) {
+		t.Errorf("own-object capture and CSP probe must precede the typed accessors: own=%d probe=%d rsa=%d ecdsa=%d", ownIdx, probeIdx, rsaIdx, ecdsaIdx)
+	}
+
+	// Legacy-CSP own-object route: unguarded Clear/Dispose between
+	// dropping persistence and recording the deletion.
+	persistIdx := strings.Index(helper, "$ownPk.PersistKeyInCsp = $false")
+	if persistIdx < 0 {
+		t.Fatal("legacy-CSP route must drop persistence on the cert's own key object")
+	}
+	seg := helper[persistIdx:]
+	doneRel := strings.Index(seg, "$deleted = $true")
+	if doneRel < 0 {
+		t.Fatal("legacy-CSP route must record the deletion after Clear/Dispose")
+	}
+	seg = seg[:doneRel]
+	if strings.Contains(seg, "catch") {
+		t.Errorf("legacy-CSP route must not swallow failures, segment:\n%s", seg)
+	}
+	if c, d := strings.Index(seg, "$ownPk.Clear()"), strings.Index(seg, "$ownPk.Dispose()"); c < 0 || d <= c {
+		t.Errorf("legacy-CSP route must Clear then Dispose: clear=%d dispose=%d segment:\n%s", c, d, seg)
+	}
+
+	// Typed CNG deletions are gated on a persisted discriminator
+	// (IsPersisted, else the IsEphemeral inverse) for both RSA and
+	// ECDSA; an ECDSA CSP-backed typed object deletes via its own
+	// PersistKeyInCsp route.
+	for _, want := range []string{
+		"$propPersisted = $cngKey.PSObject.Properties['IsPersisted']",
+		"$propEphemeral = $cngKey.PSObject.Properties['IsEphemeral']",
+		"($persisted -eq $true)",
+		"$cngKey.Delete()",
+		"($ePersisted -eq $true)",
+		"$eKey.Delete()",
+		"$ecdsa.PersistKeyInCsp = $false",
+		"GetRSAPublicKey($C)",
+		"key container still present after deletion",
+		"store location unavailable to prove the key container absent",
+		"$routeUsed -ne 'own-csp'",
+		"$routeUsed -ne 'typed-cng'",
+	} {
+		if !strings.Contains(helper, want) {
+			t.Errorf("deletion helper must contain %q", want)
+		}
+	}
+	// The old typed-first false-success shape is gone.
+	for _, banned := range []string{
+		"try { $rsa.Key.Delete(); return 'deleted' } catch { }",
+		"$rsa.Key.Delete(); return 'deleted'",
+		"$rsa.Key.Delete()",
+	} {
+		if strings.Contains(helper, banned) {
+			t.Errorf("deletion helper must not contain the false-'deleted' shape %q", banned)
+		}
+	}
+
+	// Proof gate: every 'deleted' return in the helper sits behind
+	// a Confirm-CertificateKeyAbsent proof for this cert+location.
+	confirmIdx := strings.Index(helper, "Confirm-CertificateKeyAbsent $C $StoreLocation")
+	if confirmIdx < 0 {
+		t.Fatal("RSA proof gate must call Confirm-CertificateKeyAbsent with the cert and store location")
+	}
+	for from := 0; ; {
+		rel := strings.Index(helper[from:], "return 'deleted'")
+		if rel < 0 {
+			break
+		}
+		if abs := from + rel; abs < confirmIdx {
+			t.Errorf("'deleted' return at %d precedes the absence proof at %d", abs, confirmIdx)
+		}
+		from += rel + len("return 'deleted'")
+	}
+
+	// Both callers pass the store location the proof enumerates;
+	// the PFX create script carries the proof helper (without it
+	// the gate fails closed on an undefined function). Brace
+	// balance guards the PS syntax offline.
+	if !strings.Contains(s, "$keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation") {
+		t.Error("remove script must pass $storeLocation to the deletion helper")
+	}
+	if opens, closes := strings.Count(s, "{"), strings.Count(s, "}"); opens != closes {
+		t.Errorf("remove script unbalanced braces: %d '{' vs %d '}'", opens, closes)
+	}
+	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	if opens, closes := strings.Count(pfx, "{"), strings.Count(pfx, "}"); opens != closes {
+		t.Errorf("PFX create script unbalanced braces: %d '{' vs %d '}'", opens, closes)
+	}
+	for _, want := range []string{
+		"function Confirm-CertificateKeyAbsent",
+		"$removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation",
+	} {
+		if !strings.Contains(pfx, want) {
+			t.Errorf("PFX create script must contain %q", want)
+		}
+	}
+
+	// F02: guard-protected candidates are recorded as skipped
+	// (never deleted, never silent), inside the cleanup loop
+	// before the removal call; already-deleted same-key duplicates
+	// keep their silent dedupe (the key is actually gone).
+	bodyIdx := strings.Index(pfx, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := pfx[bodyIdx:]
+	guardLine := "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }"
+	loopIdx := strings.Index(body, "foreach ($candidate in $candidates)")
+	removalIdx := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
+	if loopIdx < 0 || removalIdx <= loopIdx {
+		t.Fatalf("PFX create cleanup loop missing landmarks: loop=%d removal=%d", loopIdx, removalIdx)
+	}
+	loopSeg := body[loopIdx:removalIdx]
+	if !strings.Contains(loopSeg, guardLine) {
+		t.Error("guard-protected candidates must be recorded in $cleanupSkipped before any removal (F02)")
+	}
+	if !strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
+		t.Error("same-key duplicates already deleted must keep the silent dedupe")
+	}
+	if !strings.Contains(body, "$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)") {
+		t.Error("skipped candidates must ride the success-path cleanup_failed payload")
+	}
+	if !strings.Contains(body, "$pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',')") {
+		t.Error("skipped candidates must ride the failure-path cleanup_skipped_thumbprints context")
 	}
 }

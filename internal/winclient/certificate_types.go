@@ -232,8 +232,10 @@ type CertificateInfo struct {
 	// CleanupFailedThumbprints lists thumbprints whose persisted
 	// private keys could not be removed from the host key store after
 	// a successful PFX create (#651): the extras' keys (and, when the
-	// public-key guard snapshot was unavailable, extras whose removal
-	// was skipped entirely) may still be present on the host.
+	// public-key guard snapshot was unavailable or a stored keyed
+	// certificate shares the candidate's public key, candidates whose
+	// removal was skipped entirely — lab run 2612272307, F02) may
+	// still be present on the host.
 	// Create-only signal: the leaf is already stored and tracked, so
 	// the create must not fail — the provider layer warns instead so
 	// the operator can clean the leftover key material up manually.

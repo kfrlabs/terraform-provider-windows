@@ -479,49 +479,250 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
 }
 
 # Remove-CertificatePrivateKey returns a structured outcome (#686):
-# 'deleted' when the key container was removed, 'unsupported:<key type>'
-# when no deletion API exists for the key type (the caller must surface
-# this: the key may still be on the host), and it throws when a deletion
-# was attempted and failed, so callers can always distinguish success,
-# unsupported skip and failure instead of mistaking a warning for success.
-function Remove-CertificatePrivateKey([object]$C) {
-  $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C)
-  if ($null -ne $rsa) {
-    try { $rsa.Key.Delete(); return 'deleted' } catch { }
-    $csp = $rsa -as [Security.Cryptography.RSACryptoServiceProvider]
-    if ($null -ne $csp) { $csp.PersistKeyInCsp = $false; $csp.Clear(); return 'deleted' }
-    throw 'unable to delete the RSA private key (unsupported provider)'
-  }
-  $ecdsa = [Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($C)
-  if ($null -ne $ecdsa) { $ecdsa.Key.Delete(); return 'deleted' }
-  # Generic path for key types without a typed RSA/ECDSA accessor (DSA,
-  # Ed25519, ...): a CNG-backed private key object deletes by its unique
-  # name through the CngKey instance Delete(); a legacy CSP key object is
-  # removed by dropping persistence and clearing/releasing the container.
-  # A failed CNG deletion throws (attempted-and-failed) and never falls
-  # through to unsupported; only when no deletable key object is obtainable
-  # is the outcome unsupported.
-  $pk = $null
-  try { $pk = $C.PrivateKey } catch { $pk = $null }
-  if ($null -ne $pk) {
-    if ($pk -is [Security.Cryptography.CngKey]) { $pk.Delete(); return 'deleted' }
-    $cngKey = $null
-    try { $cngKey = $pk.Key } catch { $cngKey = $null }
-    if ($null -ne $cngKey -and $cngKey -is [Security.Cryptography.CngKey]) { $cngKey.Delete(); return 'deleted' }
+# 'deleted' when the key container was removed (for RSA keys, verified
+# absent — see the proof gate below), 'unsupported:<key type>' when no
+# deletion API exists for the key type (the caller must surface this:
+# the key may still be on the host), and it throws when a deletion was
+# attempted and failed, so callers can always distinguish success,
+# unsupported skip and failure instead of mistaking a warning for
+# success. $StoreLocation is the caller's store location; the RSA
+# proof gate needs it to enumerate the right keyset and fails closed
+# (throw) when it is omitted.
+#
+# Deletion routes by the certificate's OWN key object first (lab run
+# 2612272307, F01): for an openssl-PFX RSA key the cert's PrivateKey is
+# an RSACryptoServiceProvider (legacy CSP, LM-RSA container file) while
+# GetRSAPrivateKey returns an RSACng wrapping a non-persisted handle —
+# its Key.Delete() succeeds without touching the CSP container, so the
+# old typed-accessor-first order reported 'deleted' while orphaning
+# the container on both the create-cleanup and destroy paths. A legacy
+# CSP own object (any key type exposing PersistKeyInCsp) therefore
+# deletes first, via that object: dropping persistence and
+# Clear()/Dispose() run unguarded, so a failure throws instead of
+# being swallowed into a false 'deleted' (#686 review). The typed RSA
+# accessor is used only when it returns a CSP object or a persisted
+# CNG key (IsPersisted — or the IsEphemeral inverse — where the host
+# exposes either discriminator); when the discriminator is unavailable
+# or reports a non-persisted key, deletion falls through to the cert's
+# own key object rather than trusting the typed handle.
+#
+# Proof gate (RSA only): 'deleted' is returned only after
+# Confirm-CertificateKeyAbsent proves no container still carries the
+# certificate's RSA modulus in the store keyset (that helper is
+# RSA-only by design — non-RSA keys are never proven absent — so the
+# gate is scoped by the same GetRSAPublicKey probe it uses). When the
+# proof fails the alternate route is attempted best-effort (a fresh
+# own-object deletion, or the typed persisted-CNG deletion, whichever
+# the primary route did not use) and re-proven; only a proven absence
+# returns 'deleted', otherwise the helper throws so callers record a
+# cleanup/key-deletion failure instead of trusting a silent no-op
+# Delete(). The gate lives here so both callers benefit: the PFX
+# create cleanup and the remove script (whose own
+# Confirm-CertificateKeyAbsent check on a throw then runs as a second
+# barrier with the original throw semantics preserved). Callers must
+# include psCertificateKeyAbsent in the script; when confirmation is
+# unavailable the gate fails closed (throw), never a false 'deleted'.
+#
+# ECDSA mirrors the own-object-first routing and the IsPersisted gate
+# on the typed accessor (a CSP-backed ECDsaCryptoServiceProvider-class
+# own object is caught by the PersistKeyInCsp route above), but it is
+# not modulus-proof-gated: Confirm-CertificateKeyAbsent cannot prove
+# EC keys absent, and the legacy-CSP ephemeral-handle trap that hits
+# RSA has no EC counterpart on PS 5.1/.NET Framework — private EC
+# keys are always CNG BCrypt objects, so a PersistKeySet import backs
+# the typed accessor with the same persisted CngKey the cert's own
+# ECDsaCng wraps, and a genuinely ephemeral EC key has no persisted
+# container to orphan. A failed typed/own ECDSA deletion still throws.
+function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
+  # Capture the cert's own key object before any typed accessor runs:
+  # the typed accessors may materialise a different (ephemeral) key
+  # object than the one backing the cert (F01 above).
+  $ownPk = $null
+  try { $ownPk = $C.PrivateKey } catch { $ownPk = $null }
+  $ownIsCsp = $false
+  if ($null -ne $ownPk) {
     $persistProp = $null
-    try { $persistProp = $pk.PSObject.Properties['PersistKeyInCsp'] } catch { $persistProp = $null }
-    if ($null -ne $persistProp) {
-      # Drop persistence, then clear/dispose — failures propagate like
-      # the RSA CSP fallback above (#686 review): a swallowed
-      # Clear()/Dispose() failure must never be reported as 'deleted'
-      # while the container may still be on the host. Callers record
-      # the throw as a cleanup/key-deletion failure.
-      $pk.PersistKeyInCsp = $false
-      $pk.Clear()
-      $pk.Dispose()
-      return 'deleted'
+    try { $persistProp = $ownPk.PSObject.Properties['PersistKeyInCsp'] } catch { $persistProp = $null }
+    if ($null -ne $persistProp) { $ownIsCsp = $true }
+  }
+  $deleted = $false
+  $routeUsed = ''
+  $rsaSeen = $false
+  $ecdsaSeen = $false
+  if ($ownIsCsp) {
+    # Legacy CSP via the cert's own object (F01): drop persistence,
+    # then clear/dispose unguarded — a failure propagates so callers
+    # record it instead of a false 'deleted' (#686 review).
+    $ownPk.PersistKeyInCsp = $false
+    $ownPk.Clear()
+    $ownPk.Dispose()
+    $deleted = $true
+    $routeUsed = 'own-csp'
+  } else {
+    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C)
+    if ($null -ne $rsa) {
+      $rsaSeen = $true
+      $typedCsp = $rsa -as [Security.Cryptography.RSACryptoServiceProvider]
+      if ($null -ne $typedCsp) {
+        $typedCsp.PersistKeyInCsp = $false
+        $typedCsp.Clear()
+        $typedCsp.Dispose()
+        $deleted = $true
+        $routeUsed = 'typed-csp'
+      } else {
+        $cngKey = $null
+        try { $cngKey = $rsa.Key } catch { $cngKey = $null }
+        $persisted = $null
+        if (($null -ne $cngKey) -and ($cngKey -is [Security.Cryptography.CngKey])) {
+          try {
+            $propPersisted = $cngKey.PSObject.Properties['IsPersisted']
+            if ($null -ne $propPersisted) {
+              $persisted = [bool]$cngKey.IsPersisted
+            } else {
+              $propEphemeral = $cngKey.PSObject.Properties['IsEphemeral']
+              if ($null -ne $propEphemeral) { $persisted = (-not [bool]$cngKey.IsEphemeral) }
+            }
+          } catch { $persisted = $null }
+        }
+        if (($persisted -eq $true) -and ($null -ne $cngKey) -and ($cngKey -is [Security.Cryptography.CngKey])) {
+          $cngKey.Delete()
+          $deleted = $true
+          $routeUsed = 'typed-cng'
+        }
+        # Otherwise the typed handle is not trusted (non-persisted or
+        # the host exposes no discriminator): fall through to the
+        # cert's own key object below instead of deleting through it.
+      }
+    } else {
+      $ecdsa = [Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($C)
+      if ($null -ne $ecdsa) {
+        $ecdsaSeen = $true
+        $eKey = $null
+        try { $eKey = $ecdsa.Key } catch { $eKey = $null }
+        $ePersisted = $null
+        if (($null -ne $eKey) -and ($eKey -is [Security.Cryptography.CngKey])) {
+          try {
+            $ePropPersisted = $eKey.PSObject.Properties['IsPersisted']
+            if ($null -ne $ePropPersisted) {
+              $ePersisted = [bool]$eKey.IsPersisted
+            } else {
+              $ePropEphemeral = $eKey.PSObject.Properties['IsEphemeral']
+              if ($null -ne $ePropEphemeral) { $ePersisted = (-not [bool]$eKey.IsEphemeral) }
+            }
+          } catch { $ePersisted = $null }
+        }
+        if (($ePersisted -eq $true) -and ($null -ne $eKey) -and ($eKey -is [Security.Cryptography.CngKey])) {
+          $eKey.Delete()
+          $deleted = $true
+          $routeUsed = 'typed-ecdsa-cng'
+        } else {
+          $typedPersistProp = $null
+          try { $typedPersistProp = $ecdsa.PSObject.Properties['PersistKeyInCsp'] } catch { $typedPersistProp = $null }
+          if ($null -ne $typedPersistProp) {
+            $ecdsa.PersistKeyInCsp = $false
+            $ecdsa.Clear()
+            $ecdsa.Dispose()
+            $deleted = $true
+            $routeUsed = 'typed-ecdsa-csp'
+          }
+          # Otherwise fall through to the cert's own key object below.
+        }
+      }
+    }
+    if (-not $deleted) {
+      # Own-object routes (also the generic path for key types without
+      # a typed RSA/ECDSA accessor — DSA, Ed25519, ...): the cert's own
+      # object is authoritative, so its CNG key deletes directly (a
+      # failed CNG deletion throws — attempted-and-failed — and never
+      # falls through to unsupported). An ephemeral own key has no
+      # persisted container to remove; for RSA the proof gate below
+      # arbitrates that case by absence.
+      if ($ownPk -is [Security.Cryptography.CngKey]) {
+        $ownPk.Delete()
+        $deleted = $true
+        $routeUsed = 'own-cngkey'
+      } elseif ($null -ne $ownPk) {
+        $ownKey = $null
+        try { $ownKey = $ownPk.Key } catch { $ownKey = $null }
+        if (($null -ne $ownKey) -and ($ownKey -is [Security.Cryptography.CngKey])) {
+          $ownKey.Delete()
+          $deleted = $true
+          $routeUsed = 'own-key'
+        }
+      }
     }
   }
+  # RSA proof gate: never report 'deleted' for an RSA key whose
+  # container cannot be proven absent (F01). Scoped by the same
+  # GetRSAPublicKey probe Confirm-CertificateKeyAbsent uses, so
+  # non-RSA keys (which it can never prove absent) keep the routed
+  # deletion/throw semantics above.
+  $isRsa = $false
+  try { $isRsa = ($null -ne [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($C)) } catch { $isRsa = $false }
+  if ($isRsa -and ($deleted -or $rsaSeen)) {
+    if ([string]::IsNullOrWhiteSpace([string]$StoreLocation)) {
+      throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent (the key may remain in the host key store)'
+    }
+    $absent = $null
+    try { $absent = Confirm-CertificateKeyAbsent $C $StoreLocation } catch { $absent = $null }
+    if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }
+    $proofReason = 'step=confirm-failed;hresult=0xFFFFFFFF;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match='
+    if (($null -ne $absent) -and ($null -ne $absent.Reason)) { $proofReason = [string]$absent.Reason }
+    # The primary route left a container behind (or absence is
+    # unprovable): attempt the alternate route best-effort — a fresh
+    # own-object deletion when the primary was not the own-CSP route,
+    # and the typed deletion when the primary was not typed-CNG. The
+    # re-proof below arbitrates; a speculative no-op Delete() can no
+    # longer masquerade as success.
+    try {
+      $altPk = $null
+      try { $altPk = $C.PrivateKey } catch { $altPk = $null }
+      if (($routeUsed -ne 'own-csp') -and ($null -ne $altPk)) {
+        $altPersistProp = $null
+        try { $altPersistProp = $altPk.PSObject.Properties['PersistKeyInCsp'] } catch { $altPersistProp = $null }
+        if ($null -ne $altPersistProp) {
+          $altPk.PersistKeyInCsp = $false
+          $altPk.Clear()
+          $altPk.Dispose()
+        } elseif ($altPk -is [Security.Cryptography.CngKey]) {
+          $altPk.Delete()
+        } else {
+          $altOwnKey = $null
+          try { $altOwnKey = $altPk.Key } catch { $altOwnKey = $null }
+          if (($null -ne $altOwnKey) -and ($altOwnKey -is [Security.Cryptography.CngKey])) { $altOwnKey.Delete() }
+        }
+      }
+    } catch { }
+    try {
+      if ($routeUsed -ne 'typed-cng') {
+        $altRsa = $null
+        try { $altRsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C) } catch { $altRsa = $null }
+        if ($null -ne $altRsa) {
+          $altTypedCsp = $altRsa -as [Security.Cryptography.RSACryptoServiceProvider]
+          if ($null -ne $altTypedCsp) {
+            $altTypedCsp.PersistKeyInCsp = $false
+            $altTypedCsp.Clear()
+            $altTypedCsp.Dispose()
+          } else {
+            $altTypedKey = $null
+            try { $altTypedKey = $altRsa.Key } catch { $altTypedKey = $null }
+            if (($null -ne $altTypedKey) -and ($altTypedKey -is [Security.Cryptography.CngKey])) { $altTypedKey.Delete() }
+          }
+        }
+      }
+    } catch { }
+    $absentAfterAlt = $null
+    try { $absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation } catch { $absentAfterAlt = $null }
+    if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }
+    if (($null -ne $absentAfterAlt) -and ($null -ne $absentAfterAlt.Reason)) { $proofReason = [string]$absentAfterAlt.Reason }
+    throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')')
+  }
+  if ($deleted) { return 'deleted' }
+  if ($ecdsaSeen) { throw 'unable to delete the ECDSA private key (unsupported provider)' }
+  if ($rsaSeen) { throw 'unable to delete the RSA private key (unsupported provider)' }
+  # No typed accessor and no deletable own key object (DSA, Ed25519,
+  # smart-card-class keys): the outcome is unsupported, which callers
+  # must surface — the key may still be on the host.
   $keyType = Get-CertificateKeyTypeName $C
   Write-Warning ('Unable to delete the private key (unsupported key type ' + $keyType + '; the key may remain in the host key store). Continuing with certificate removal.')
   return ('unsupported:' + $keyType)
@@ -934,7 +1135,12 @@ $friendlyName = %s
 // cleanup_failed_thumbprints / cleanup_unsupported_keys payload
 // fields on success.
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
-	return psCertificateHeader + fmt.Sprintf(`
+	// psCertificateKeyAbsent rides along because
+	// Remove-CertificatePrivateKey proof-gates RSA 'deleted' outcomes
+	// through Confirm-CertificateKeyAbsent (lab run 2612272307, F01);
+	// without it the gate fails closed and every RSA cleanup would
+	// record a false failure.
+	return psCertificateHeader + psCertificateKeyAbsent + fmt.Sprintf(`
 $storeLocation = %s
 $storeName = %s
 $friendlyName = %s
@@ -1128,10 +1334,19 @@ $friendlyName = %s
           $cleanupFailed += [string]$candidate.Thumbprint
           continue
         }
-        if ($storedKeyedPubKeys -contains $candidatePubKey) { continue }
+        # Guard-protected candidate (lab 2612272307, F02): a stored
+        # keyed certificate shares this public key, so the candidate's
+        # container is NOT deleted (the guard compares public keys,
+        # not container identity — it may be the stored cert's own
+        # container). Record the skip instead of silently continuing:
+        # a duplicate container left by the failed import must ride
+        # the skipped surfacing (cleanup_skipped_thumbprints on
+        # failure, merged into cleanup_failed_thumbprints on success)
+        # so protected-but-duplicate material is never invisible.
+        if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }
         if ($deletedPubKeys -contains $candidatePubKey) { continue }
         $removeOutcome = $null
-        try { $removeOutcome = Remove-CertificatePrivateKey $candidate } catch {
+        try { $removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation } catch {
           $cleanupFailed += [string]$candidate.Thumbprint
         }
         if ($null -ne $removeOutcome -and ([string]$removeOutcome).StartsWith('unsupported:')) {
@@ -1272,8 +1487,12 @@ $friendlyName = %s
 // buildCertificateRemoveScript renders the guarded delete. A missing
 // certificate emits Emit-OK null (idempotent delete). The private key is
 // deleted before the store entry is removed, so a key-deletion failure
-// leaves the certificate behind instead of orphaning the key. When the
-// key deletion throws, Confirm-CertificateKeyAbsent proves whether the
+// leaves the certificate behind instead of orphaning the key. RSA
+// 'deleted' outcomes are already proof-gated inside
+// Remove-CertificatePrivateKey (lab run 2612272307, F01: a legacy-CSP
+// container the typed accessor's Delete() never touched must surface
+// as a throw, not a silent success). When the key deletion throws,
+// Confirm-CertificateKeyAbsent proves whether the
 // key is really gone (deleted out-of-band, F15): a proven absence warns
 // and continues with the store removal, any doubt keeps the loud
 // key_delete_failed error with the machine-readable proof reason in the
@@ -1311,7 +1530,7 @@ $deleteKey = %s
     $unsupportedKey = $null
     if ($deleteKey -and $cert[0].HasPrivateKey) {
       $keyOutcome = $null
-      try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] } catch {
+      try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation } catch {
         $keyErr = $_
         $absent = $null
         try { $absent = Confirm-CertificateKeyAbsent $cert[0] $storeLocation } catch { $absent = $null }
@@ -1380,7 +1599,9 @@ type certificateJSON struct {
 	// CleanupFailedThumbprints is present only on the PFX create
 	// payload (#651) when an extra certificate's persisted private
 	// key could not be removed (or removal was skipped because the
-	// public-key guard snapshot was unavailable).
+	// public-key guard snapshot was unavailable, or because a stored
+	// keyed certificate shares the candidate's public key — lab run
+	// 2612272307, F02).
 	CleanupFailedThumbprints flexibleStringList `json:"cleanup_failed_thumbprints"`
 
 	// CleanupUnsupportedKeys is present only on the PFX create
