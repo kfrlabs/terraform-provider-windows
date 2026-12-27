@@ -340,7 +340,7 @@ func TestLGMList_CIMFallback_EC6(t *testing.T) {
 	// EC-6: orphaned SID — tier2 CIM fallback (#561 replaced the WMI tier).
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		return lgOK(t, lgmListRespData("cim", []map[string]any{
-			lgmMemberEntry("S-1-5-21-ORPHAN-999", "S-1-5-21-ORPHAN-999", "Unknown"),
+			lgmMemberEntry("S-1-5-21-100-200-300-9999", "S-1-5-21-100-200-300-9999", "Unknown"),
 		})), "", nil
 	})
 	defer restore()
@@ -353,7 +353,7 @@ func TestLGMList_CIMFallback_EC6(t *testing.T) {
 	if len(members) != 1 {
 		t.Fatalf("expected 1 member, got %d", len(members))
 	}
-	if members[0].MemberSID != "S-1-5-21-ORPHAN-999" {
+	if members[0].MemberSID != "S-1-5-21-100-200-300-9999" {
 		t.Errorf("expected orphan SID, got %q", members[0].MemberSID)
 	}
 	if members[0].PrincipalSource != "Unknown" {
@@ -529,6 +529,219 @@ func TestLGMList_Script561(t *testing.T) {
 	}
 }
 
+// TestLGMList_Script656SIDFailClosed pins #656: tiers 2/3 must never emit
+// the unresolved name as the SID. Tier 2 uses a SID-shaped Name directly
+// (full SID regex, Name = bare SID) and otherwise throws naming the member
+// so the tier catch captures it; tier 3 collects the non-blank lines
+// after the separator and drops the last one positionally (the localized
+// success footer on exit 0 — real net.exe output has no blank line
+// before it), uses the same full SID regex, and throws on Translate
+// failure.
+func TestLGMList_Script656SIDFailClosed(t *testing.T) {
+	sidRe := `'^S-\d+-\d+-\d+(-\d+)*$'`
+	if n := strings.Count(lgmMembersPsFunction, sidRe); n != 2 {
+		t.Errorf("full SID regex occurrences = %d, want 2 (tier2 + tier3)", n)
+	}
+	for _, want := range []string{
+		`$nm -match '^S-\d+-\d+-\d+(-\d+)*$'`,
+		`Name            = $memberName`,
+		`throw "tier2(CIM): cannot translate member '$dn': $($_.Exception.Message)"`,
+		`throw "tier3(net localgroup): cannot translate member '$name': $($_.Exception.Message)"`,
+		`if (-not ($name -match '^S-\d+-\d+-\d+(-\d+)*$'))`,
+	} {
+		if !strings.Contains(lgmMembersPsFunction, want) {
+			t.Errorf("lgmMembersPsFunction missing %q", want)
+		}
+	}
+	// The partial tier-3 short-circuit ("^S-\d" prefix only) must be gone;
+	// a name merely starting S-<digit> is not a SID and must be translated.
+	if strings.Contains(lgmMembersPsFunction, `'^S-\d'`) {
+		t.Error("lgmMembersPsFunction still contains the partial ^S-\\d short-circuit")
+	}
+	// No empty catch{} adjacent to a Translate in tiers 2/3: each Translate
+	// must be followed (within its catch window) by a throw naming the member.
+	if n := strings.Count(lgmMembersPsFunction, ".Translate("); n != 2 {
+		t.Fatalf("Translate occurrences = %d, want 2 (tier2 + tier3)", n)
+	}
+	for offset := 0; ; {
+		rel := strings.Index(lgmMembersPsFunction[offset:], ".Translate(")
+		if rel < 0 {
+			break
+		}
+		idx := offset + rel
+		end := idx + 240
+		if end > len(lgmMembersPsFunction) {
+			end = len(lgmMembersPsFunction)
+		}
+		window := lgmMembersPsFunction[idx:end]
+		if strings.Contains(window, "catch {}") {
+			t.Errorf("empty catch{} adjacent to Translate at offset %d (#656)", idx)
+		}
+		if !strings.Contains(window, "throw ") {
+			t.Errorf("Translate at offset %d is not followed by a throw (#656)", idx)
+		}
+		offset = idx + len(".Translate(")
+	}
+	// Tier 3 positional parse (#656 review, live LAB 203 capture): real
+	// net.exe output has no blank line between the last member (or the
+	// separator, for an empty group) and the localized success footer,
+	// so tier 3 must collect the non-blank lines after the separator
+	// (skipping blanks, never breaking on them) and drop the last
+	// collected line positionally — on exit 0 the footer is always
+	// last — before processing the rest as members.
+	netIdx := strings.Index(lgmMembersPsFunction, "& net localgroup $grpName 2>&1")
+	if netIdx < 0 {
+		t.Fatal("lgmMembersPsFunction missing the net localgroup call")
+	}
+	tier3 := lgmMembersPsFunction[netIdx:]
+	blankIdx := strings.Index(tier3, "if ($name -eq '')")
+	if blankIdx < 0 {
+		t.Fatal("tier3 missing the blank-name skip check")
+	}
+	blankLine := tier3[blankIdx:]
+	if nl := strings.Index(blankLine, "\n"); nl >= 0 {
+		blankLine = blankLine[:nl]
+	}
+	if !strings.Contains(blankLine, "{ continue }") {
+		t.Errorf("tier3 blank line must be skipped with continue, got %q", blankLine)
+	}
+	if strings.Contains(blankLine, "break") {
+		t.Errorf("tier3 blank line must not break (no blank separator in real net.exe output), got %q", blankLine)
+	}
+	if strings.Contains(tier3, "{ break }") {
+		t.Error("tier3 must not break anywhere: parsing is positional (collect, drop last, process)")
+	}
+	collectIdx := strings.Index(tier3, "$names += $name")
+	if collectIdx < 0 {
+		t.Fatal("tier3 missing the post-separator name collection")
+	}
+	dropIdx := strings.Index(tier3, "$names.Count - 2")
+	if dropIdx < 0 {
+		t.Fatal("tier3 missing the positional last-line (footer) drop")
+	}
+	if !strings.Contains(tier3, "$names.Count -eq 1") {
+		t.Error("tier3 drop must guard the footer-only (empty group) single-line case")
+	}
+	processIdx := strings.Index(tier3, "foreach ($name in $names)")
+	if processIdx < 0 {
+		t.Fatal("tier3 missing the member processing loop over the collected names")
+	}
+	if collectIdx > dropIdx {
+		t.Errorf("tier3 must collect (%d) before dropping the last line (%d)", collectIdx, dropIdx)
+	}
+	if dropIdx > processIdx {
+		t.Errorf("tier3 must drop the last line (%d) before processing members (%d)", dropIdx, processIdx)
+	}
+	// The localized English footer must never be matched: on a non-English
+	// host it would otherwise be parsed as a phantom member (#656). Built
+	// by concatenation so this file carries no literal footer either.
+	footer := "The command " + "completed"
+	if strings.Contains(lgmMembersPsFunction, footer) {
+		t.Errorf("lgmMembersPsFunction still matches the English footer %q", footer)
+	}
+}
+
+// TestLGMList_InvalidMemberSID656 pins the Go-side fail-closed check
+// (#656): a tier returning a non-SID (the old unresolved-name artefact) or
+// an empty SID must fail List with enumeration_failed naming the tier and
+// the offending entry, preserving prior state, instead of persisting a
+// bogus MemberSID.
+func TestLGMList_InvalidMemberSID656(t *testing.T) {
+	cases := []struct {
+		name       string
+		tier       string
+		sid        string
+		memberName string
+	}{
+		{"nameAsSID", "cim", `DOMAIN\user`, `DOMAIN\user`},
+		{"emptySID", "net_localgroup", "", `DOMAIN\user`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				return lgOK(t, lgmListRespData(tc.tier, []map[string]any{
+					lgmMemberEntry(tc.sid, tc.memberName, "Unknown"),
+				})), "", nil
+			})
+			defer restore()
+
+			mc := lgmNewClient(t)
+			members, err := mc.List(context.Background(), "S-1-5-32-544")
+			if err == nil {
+				t.Fatalf("invalid member SID %q must fail List, got members=%v err=nil", tc.sid, members)
+			}
+			if members != nil {
+				t.Errorf("invalid member SID List members = %v, want nil", members)
+			}
+			if !IsLocalGroupMemberError(err, LocalGroupMemberErrorEnumerationFailed) {
+				t.Errorf("invalid member SID kind = %v, want enumeration_failed", err)
+			}
+			if !errors.Is(err, ErrLocalGroupMemberEnumerationFailed) {
+				t.Errorf("errors.Is(err, ErrLocalGroupMemberEnumerationFailed) = false: %v", err)
+			}
+			msg := err.Error()
+			// The message %q-quotes the offending entry, so a backslash in
+			// it renders escaped ("DOMAIN\\user"); Context below carries
+			// the exact unescaped values.
+			memberEscaped := strings.ReplaceAll(tc.memberName, `\`, `\\`)
+			for _, want := range []string{tc.tier, memberEscaped, "re-import", "previously dropped"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("error must contain %q (tier + offending entry + re-import hint), got %q", want, msg)
+				}
+			}
+			if tc.sid != "" {
+				sidEscaped := strings.ReplaceAll(tc.sid, `\`, `\\`)
+				if !strings.Contains(msg, sidEscaped) {
+					t.Errorf("error must name the offending SID %q, got %q", tc.sid, msg)
+				}
+			}
+			var lgme *LocalGroupMemberError
+			if !errors.As(err, &lgme) {
+				t.Fatalf("expected *LocalGroupMemberError, got %T", err)
+			}
+			if lgme.Context["tier"] != tc.tier {
+				t.Errorf("context[tier] = %q, want %q", lgme.Context["tier"], tc.tier)
+			}
+			if lgme.Context["group_sid"] != "S-1-5-32-544" {
+				t.Errorf("context[group_sid] = %q, want S-1-5-32-544", lgme.Context["group_sid"])
+			}
+			if lgme.Context["member_sid"] != tc.sid {
+				t.Errorf("context[member_sid] = %q, want %q", lgme.Context["member_sid"], tc.sid)
+			}
+			if lgme.Context["member"] != tc.memberName {
+				t.Errorf("context[member] = %q, want %q", lgme.Context["member"], tc.memberName)
+			}
+			if lgme.Context["host"] != "winlg01" {
+				t.Errorf("context[host] = %q, want winlg01", lgme.Context["host"])
+			}
+		})
+	}
+}
+
+// TestLGMList_GetInvalidMemberSID656 pins #656 at the Get level: Get
+// delegates to List, so a name-as-SID envelope must surface
+// enumeration_failed rather than (nil, nil) membership-absent.
+func TestLGMList_GetInvalidMemberSID656(t *testing.T) {
+	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lgOK(t, lgmListRespData("cim", []map[string]any{
+			lgmMemberEntry(`DOMAIN\user`, `DOMAIN\user`, "Unknown"),
+		})), "", nil
+	})
+	defer restore()
+
+	mc := lgmNewClient(t)
+	state, err := mc.Get(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500")
+	if state != nil {
+		t.Errorf("Get state = %+v, want nil", state)
+	}
+	if err == nil {
+		t.Fatal("Get with invalid member SID must error, not return (nil, nil)")
+	}
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorEnumerationFailed) {
+		t.Errorf("Get kind = %v, want enumeration_failed (not (nil, nil))", err)
+	}
+}
+
 func TestLGMList_GroupNotFound_EC5(t *testing.T) {
 	// EC-5: group SID not found → ErrLocalGroupMemberGroupNotFound.
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
@@ -575,7 +788,7 @@ func TestLGMList_MemberNameFallsBackToSID(t *testing.T) {
 	// When Name is empty, MemberName should fall back to MemberSID (EC-6 orphan).
 	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
 		return lgOK(t, lgmListRespData("primary", []map[string]any{
-			{"SID": "S-1-5-21-ORPHAN-999", "Name": "", "PrincipalSource": "Unknown"},
+			{"SID": "S-1-5-21-100-200-300-9999", "Name": "", "PrincipalSource": "Unknown"},
 		})), "", nil
 	})
 	defer restore()
@@ -588,7 +801,7 @@ func TestLGMList_MemberNameFallsBackToSID(t *testing.T) {
 	if len(members) == 0 {
 		t.Fatal("expected at least 1 member")
 	}
-	if members[0].MemberName != "S-1-5-21-ORPHAN-999" {
+	if members[0].MemberName != "S-1-5-21-100-200-300-9999" {
 		t.Errorf("empty Name should fall back to SID, got MemberName=%q", members[0].MemberName)
 	}
 }
@@ -1010,7 +1223,7 @@ func TestLGMRemove_OrphanedSID_EC6(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-ORPHAN-999")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-9999")
 	if err != nil {
 		t.Errorf("EC-6: orphaned SID remove should succeed, got %v", err)
 	}

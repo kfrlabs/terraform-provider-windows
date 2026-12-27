@@ -216,15 +216,26 @@ function Get-LgmMembers([string]$GroupSID) {
             }
             if (-not $dom -or -not $nm) { throw "unparseable Win32_GroupUser reference: $([string]$pcRef)" }
             $dn  = "$dom\$nm"
-            $sid = $dn
-            try {
-                $ntAcc = New-Object System.Security.Principal.NTAccount($dom, $nm)
-                $sid   = $ntAcc.Translate(
-                             [System.Security.Principal.SecurityIdentifier]).Value
-            } catch {}
+            # A SID-shaped Name is an orphaned SID carried verbatim by CIM:
+            # use it directly (Name = bare SID) and never fall back to
+            # emitting the unresolved "DOMAIN\name" as the SID (#656).
+            $sid = $null
+            $memberName = $dn
+            if ($nm -match '^S-\d+-\d+-\d+(-\d+)*$') {
+                $sid = $nm
+                $memberName = $nm
+            } else {
+                try {
+                    $ntAcc = New-Object System.Security.Principal.NTAccount($dom, $nm)
+                    $sid   = $ntAcc.Translate(
+                                 [System.Security.Principal.SecurityIdentifier]).Value
+                } catch {
+                    throw "tier2(CIM): cannot translate member '$dn': $($_.Exception.Message)"
+                }
+            }
             $members += [ordered]@{
                 SID             = $sid
-                Name            = $dn
+                Name            = $memberName
                 PrincipalSource = 'Unknown'
                 ObjectClass     = 'Unknown'
             }
@@ -256,20 +267,42 @@ function Get-LgmMembers([string]$GroupSID) {
         $members = @()
         $inSect  = $false
         $sawSeparator = $false
+        $names = @()
         foreach ($line in $output) {
             $s = [string]$line
-            if ($s -match '^-+')                   { $inSect = $true; $sawSeparator = $true; continue }
-            if ($s -match 'The command completed') { break }
-            if (-not $inSect)                     { continue }
+            if ($s -match '^-+') { $inSect = $true; $sawSeparator = $true; continue }
+            if (-not $inSect)   { continue }
             $name = $s.Trim()
-            if ($name -eq '')                     { continue }
+            if ($name -eq '')   { continue }
+            $names += $name
+        }
+        if (-not $sawSeparator) { throw "net localgroup $grpName output contained no member separator line" }
+        # Positional footer drop (#656; live LAB 203 capture): real net.exe
+        # output has NO blank line between the last member (or the
+        # separator, for an empty group) and the localized success
+        # footer — blank lines occur only before the separator — so a
+        # blank-line break would never fire and the footer would reach
+        # Translate. This parse runs only on exit 0 (the $netExit check
+        # above throws otherwise), and on exit 0 the footer is always
+        # the last non-blank line, so drop it positionally instead of
+        # matching its localized text. Skipping blanks above also
+        # covers a blank-before-footer variant. Count 1 is the footer
+        # alone (empty group): no members remain.
+        if ($names.Count -eq 1) {
+            $names = @()
+        } elseif ($names.Count -gt 1) {
+            $names = @($names[0..($names.Count - 2)])
+        }
+        foreach ($name in $names) {
             $sid = $name
-            if (-not ($name -match '^S-\d')) {
+            if (-not ($name -match '^S-\d+-\d+-\d+(-\d+)*$')) {
                 try {
                     $ntAcc = New-Object System.Security.Principal.NTAccount($name)
                     $sid   = $ntAcc.Translate(
                                  [System.Security.Principal.SecurityIdentifier]).Value
-                } catch {}
+                } catch {
+                    throw "tier3(net localgroup): cannot translate member '$name': $($_.Exception.Message)"
+                }
             }
             $members += [ordered]@{
                 SID             = $sid
@@ -278,7 +311,6 @@ function Get-LgmMembers([string]$GroupSID) {
                 ObjectClass     = 'Unknown'
             }
         }
-        if (-not $sawSeparator) { throw "net localgroup $grpName output contained no member separator line" }
         return @{ ok = $true; tier = 'net_localgroup'; members = $members }
     } catch {
         $t3Err = $_.Exception.Message
@@ -358,6 +390,38 @@ Emit-OK @{ tier = $res.tier; members = $res.members }
 
 	states := make([]*LocalGroupMemberState, 0, len(data.Members))
 	for _, m := range data.Members {
+		// Fail closed on a non-SID member SID (#656): tiers 2/3 used to
+		// emit the unresolved name ("DOMAIN\user") as the SID when
+		// Translate failed, which dropped the membership from state on
+		// the next refresh. Surface enumeration_failed instead so prior
+		// state is preserved.
+		if verr := validateMemberSIDSyntax(m.SID); verr != nil {
+			tier := data.Tier
+			if tier == "" {
+				tier = "unknown"
+			}
+			member := m.Name
+			if member == "" {
+				member = m.SID
+			}
+			return nil, NewLocalGroupMemberError(
+				LocalGroupMemberErrorEnumerationFailed,
+				fmt.Sprintf(
+					"list: tier %q returned invalid member SID %q for member %q in group %s on host %s: %v; "+
+						"the membership list cannot be trusted, so prior state is preserved — re-import any "+
+						"windows_local_group_member resources previously dropped from state once enumeration succeeds",
+					tier, m.SID, member, groupSID, mc.c.cfg.Host, verr,
+				),
+				nil,
+				map[string]string{
+					"group_sid":  groupSID,
+					"tier":       tier,
+					"member":     member,
+					"member_sid": m.SID,
+					"host":       mc.c.cfg.Host,
+				},
+			)
+		}
 		sid := m.SID
 		name := m.Name
 		if name == "" {

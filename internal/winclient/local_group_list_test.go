@@ -148,7 +148,7 @@ func TestLocalGroupList_MembersPopulated(t *testing.T) {
 		lgListGroup("TestGroup", "desc", "S-1-5-21-1-2-3-1001", []any{
 			lgListMember("S-1-5-21-1-2-3-1003", "WIN01\\carol", "Local", "User"),
 			// Legacy payload without ObjectClass + orphaned SID with no name.
-			map[string]any{"SID": "S-1-5-21-orphan-999", "Name": "", "PrincipalSource": "Unknown"},
+			map[string]any{"SID": "S-1-5-21-1-2-3-9999", "Name": "", "PrincipalSource": "Unknown"},
 		}),
 	}, &script, &calls)()
 	list, err := lc.List(context.Background(), LocalGroupFilter{IncludeBuiltin: true, IncludeMembers: true})
@@ -162,7 +162,7 @@ func TestLocalGroupList_MembersPopulated(t *testing.T) {
 	if len(members) != 2 {
 		t.Fatalf("Members has %d entries, want 2", len(members))
 	}
-	// Sorted by member SID ascending ("...-1-2-3-1003" < "...-orphan-999").
+	// Sorted by member SID ascending ("...-1-2-3-1003" < "...-1-2-3-9999").
 	if members[0].MemberSID != "S-1-5-21-1-2-3-1003" {
 		t.Errorf("members[0].MemberSID = %q, want carol SID (sorted)", members[0].MemberSID)
 	}
@@ -172,7 +172,7 @@ func TestLocalGroupList_MembersPopulated(t *testing.T) {
 	if members[0].ObjectClass != "User" {
 		t.Errorf("members[0].ObjectClass = %q, want User (Tier 1 capture)", members[0].ObjectClass)
 	}
-	if members[1].MemberSID != "S-1-5-21-orphan-999" {
+	if members[1].MemberSID != "S-1-5-21-1-2-3-9999" {
 		t.Errorf("members[1].MemberSID = %q, want orphan SID (sorted)", members[1].MemberSID)
 	}
 	if members[1].MemberName != "" {
@@ -475,5 +475,60 @@ func TestLocalGroupList_IncludeMembersAllFailed561(t *testing.T) {
 	if !strings.Contains(err.Error(), "tier2(CIM): tier2 boom") ||
 		!strings.Contains(err.Error(), "tier3(net localgroup): tier3 boom") {
 		t.Errorf("#561: List error must carry the per-tier messages, got %q", err.Error())
+	}
+}
+
+// TestLocalGroupList_IncludeMembersInvalidSID656 mirrors #656 on the
+// inventory path: a member entry whose SID is the unresolved name must
+// fail the whole List (consistent with the allFailed precedent) instead
+// of surfacing a bogus MemberSID. The kind reuses LocalGroupErrorUnknown,
+// the kind the script-side allFailed throw surfaces as through
+// Classify-LG/mapLGKind.
+func TestLocalGroupList_IncludeMembersInvalidSID656(t *testing.T) {
+	lc := NewLocalGroupClient(newLGTestClient(t))
+	var script string
+	var calls int
+	defer stubLGList(t, []map[string]any{
+		lgListGroup("TestGroup", "desc", "S-1-5-21-1-2-3-1001", []any{
+			lgListMember("S-1-5-21-1-2-3-1003", "WIN01\\carol", "Local", "User"),
+			lgListMember(`DOMAIN\user`, `DOMAIN\user`, "Unknown", "Unknown"),
+		}),
+	}, &script, &calls)()
+	list, err := lc.List(context.Background(), LocalGroupFilter{IncludeBuiltin: true, IncludeMembers: true})
+	if err == nil {
+		t.Fatalf("#656: invalid member SID must fail the whole List, got list=%v", list)
+	}
+	if list != nil {
+		t.Errorf("#656: List on invalid member SID = %v, want nil (no partial inventory)", list)
+	}
+	if !IsLocalGroupError(err, LocalGroupErrorUnknown) {
+		t.Errorf("#656: error kind = %v, want unknown (allFailed precedent)", err)
+	}
+	if !errors.Is(err, ErrLocalGroupUnknown) {
+		t.Errorf("#656: errors.Is(err, ErrLocalGroupUnknown) = false: %v", err)
+	}
+	msg := err.Error()
+	// The message %q-quotes the offending entry, so its backslash renders
+	// escaped; Context below carries the exact unescaped values.
+	for _, want := range []string{"TestGroup", "S-1-5-21-1-2-3-1001", `DOMAIN\\user`} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("#656: error must name group + offending entry (%q), got %q", want, msg)
+		}
+	}
+	var lge *LocalGroupError
+	if !errors.As(err, &lge) {
+		t.Fatalf("#656: expected *LocalGroupError, got %T", err)
+	}
+	if lge.Context["group_sid"] != "S-1-5-21-1-2-3-1001" {
+		t.Errorf("#656: context[group_sid] = %q, want S-1-5-21-1-2-3-1001", lge.Context["group_sid"])
+	}
+	if lge.Context["member_sid"] != `DOMAIN\user` {
+		t.Errorf("#656: context[member_sid] = %q, want DOMAIN\\user", lge.Context["member_sid"])
+	}
+	if lge.Context["member"] != `DOMAIN\user` {
+		t.Errorf("#656: context[member] = %q, want DOMAIN\\user", lge.Context["member"])
+	}
+	if lge.Context["host"] != "winlg01" {
+		t.Errorf("#656: context[host] = %q, want winlg01", lge.Context["host"])
 	}
 }
