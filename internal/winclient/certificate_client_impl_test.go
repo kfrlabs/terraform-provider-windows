@@ -442,10 +442,14 @@ func TestParseCertificateInfo(t *testing.T) {
 	}
 }
 
-// The exportable probe (#562): ConvertTo-CertificateJson must attempt a
-// private export only when a key is present, and emit the verdict as
-// `exportable` alongside has_private_key ($null stays unknown when keyless).
-// Subject lookup opts out via -SkipExportProbe (the data source ignores
+// The exportable probe (#657): ConvertTo-CertificateJson classifies the
+// key by type via Test-CertificatePrivateKeyExportable — RSA/ECDSA CNG
+// keys by CngExportPolicies, legacy CSP RSA by
+// CspKeyContainerInfo.Exportable — and emits the verdict as `exportable`
+// alongside has_private_key ($null stays unknown for unsupported keys,
+// probe errors and keyless certs). The probe must never call
+// ExportParameters (always throws 0x80090029 on CNG keys). Subject
+// lookup opts out via -SkipExportProbe (the data source ignores
 // exportability); Read/Create/SetFriendly keep probing.
 func TestCertificateSerializer_ExportableProbe(t *testing.T) {
 	s := buildCertificateReadScript("LocalMachine", "My", "AB")
@@ -453,9 +457,15 @@ func TestCertificateSerializer_ExportableProbe(t *testing.T) {
 		"[switch]$SkipExportProbe",
 		"$exp = $null",
 		"-not $SkipExportProbe -and $C.HasPrivateKey",
-		"$C.PrivateKey.ExportParameters($true)",
-		"$exp = $true",
-		"$exp = $false",
+		"function Test-CertificatePrivateKeyExportable",
+		"GetRSAPrivateKey($C)",
+		"GetECDsaPrivateKey($C)",
+		"RSACryptoServiceProvider",
+		"CspKeyContainerInfo.Exportable",
+		"ExportPolicy",
+		"[System.Security.Cryptography.CngExportPolicies]::AllowExport",
+		"[System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport",
+		"$exp = Test-CertificatePrivateKeyExportable $C",
 		"has_private_key",
 		"exportable",
 	} {
@@ -463,11 +473,23 @@ func TestCertificateSerializer_ExportableProbe(t *testing.T) {
 			t.Errorf("read script must contain %q", want)
 		}
 	}
-	probe := strings.Index(s, "$C.PrivateKey.ExportParameters($true)")
+	if strings.Contains(s, "$C.PrivateKey.ExportParameters") {
+		t.Error("legacy $C.PrivateKey.ExportParameters probe must be gone")
+	}
+	// No ExportParameters call anywhere in the probe helper itself.
+	helperIdx := strings.Index(s, "function Test-CertificatePrivateKeyExportable")
+	convertIdx := strings.Index(s, "function ConvertTo-CertificateJson")
+	if helperIdx < 0 || convertIdx <= helperIdx {
+		t.Fatal("probe helper must be defined before the serializer")
+	}
+	if helper := s[helperIdx:convertIdx]; strings.Contains(helper, "ExportParameters") {
+		t.Error("exportable probe helper must not call ExportParameters")
+	}
 	gated := strings.Index(s, "-not $SkipExportProbe -and $C.HasPrivateKey")
+	call := strings.Index(s, "$exp = Test-CertificatePrivateKeyExportable $C")
 	payload := strings.Index(s, "return [ordered]@{")
 	keyLine := strings.Index(s, "exportable        = $exp")
-	if gated < 0 || probe <= gated || payload <= probe {
+	if gated < 0 || call <= gated || payload <= call {
 		t.Error("exportable probe must be gated on HasPrivateKey and precede the payload")
 	}
 	if keyLine <= payload {
@@ -482,7 +504,7 @@ func TestCertificateSerializer_ExportableProbe(t *testing.T) {
 		buildCertificateSetFriendlyScript("LocalMachine", "My", "AB", "f"),
 		buildCertificateReadScript("LocalMachine", "My", "AB"),
 	} {
-		if !strings.Contains(other, "$C.PrivateKey.ExportParameters($true)") || !strings.Contains(other, "exportable") {
+		if !strings.Contains(other, "function Test-CertificatePrivateKeyExportable") || !strings.Contains(other, "$exp = Test-CertificatePrivateKeyExportable $C") || !strings.Contains(other, "exportable") {
 			t.Error("consuming certificate scripts must carry the exportable probe")
 		}
 		if strings.Contains(other, " -SkipExportProbe)") {
@@ -499,8 +521,8 @@ func TestCertificateSerializer_ExportableProbe(t *testing.T) {
 	if bodyIdx < 0 {
 		t.Fatal("lookup script missing body")
 	}
-	if body := lookup[bodyIdx:]; strings.Contains(body, "ExportParameters") {
-		t.Error("lookup body must not contain the exportable probe")
+	if body := lookup[bodyIdx:]; strings.Contains(body, "Test-CertificatePrivateKeyExportable $C") {
+		t.Error("lookup body must not execute the exportable probe")
 	}
 }
 
@@ -784,8 +806,10 @@ func TestCertificateScripts_KeyFlagsAndStoreOps(t *testing.T) {
 	if strings.Contains(pem, "UserKeySet") {
 		t.Error("PEM create for LocalMachine must not mention UserKeySet")
 	}
-	if strings.Contains(pem, "Exportable") {
-		t.Error("PEM create must not mention Exportable")
+	// Scoped to the import flag: the shared header probe legitimately
+	// mentions Exportable (CngExportPolicies/CspKeyContainerInfo, #657).
+	if strings.Contains(pem, "X509KeyStorageFlags]::Exportable") {
+		t.Error("PEM create must not set the Exportable key storage flag")
 	}
 	pemUser := buildCertificateCreatePEM("CurrentUser", "My", "friendly")
 	if !strings.Contains(pemUser, "UserKeySet") || !strings.Contains(pemUser, "PersistKeySet") {
@@ -798,8 +822,8 @@ func TestCertificateScripts_KeyFlagsAndStoreOps(t *testing.T) {
 		t.Error("PEM create must add via X509Store.Add")
 	}
 	pfxPlain := buildCertificateCreatePFX("LocalMachine", "My", "", false)
-	if strings.Contains(pfxPlain, "Exportable") {
-		t.Error("non-exportable PFX create must not set Exportable")
+	if strings.Contains(pfxPlain, "X509KeyStorageFlags]::Exportable") {
+		t.Error("non-exportable PFX create must not set the Exportable key storage flag")
 	}
 	if !strings.Contains(pfxPlain, "MachineKeySet") || strings.Contains(pfxPlain, "UserKeySet") {
 		t.Error("PFX create for LocalMachine must use MachineKeySet, not UserKeySet")
@@ -809,8 +833,8 @@ func TestCertificateScripts_KeyFlagsAndStoreOps(t *testing.T) {
 		t.Error("PFX create for CurrentUser must use UserKeySet, not MachineKeySet")
 	}
 	pfxExp := buildCertificateCreatePFX("LocalMachine", "My", "", true)
-	if !strings.Contains(pfxExp, "Exportable") {
-		t.Error("exportable PFX create must set Exportable")
+	if !strings.Contains(pfxExp, "X509KeyStorageFlags]::Exportable") {
+		t.Error("exportable PFX create must set the Exportable key storage flag")
 	}
 	// Only the leaf certificate is added (#554), so Delete removes exactly
 	// what Create added; additional keyed certificates and chain
@@ -950,8 +974,8 @@ func TestCertificateCreatePFXStdin(t *testing.T) {
 	if strings.Contains(calls[0].script, pw) || strings.Contains(calls[0].script, bundle) {
 		t.Error("script body must not contain the PFX secrets")
 	}
-	if !strings.Contains(calls[0].script, "Exportable") {
-		t.Error("exportable PFX create must set the Exportable flag")
+	if !strings.Contains(calls[0].script, "X509KeyStorageFlags]::Exportable") {
+		t.Error("exportable PFX create must set the Exportable key storage flag")
 	}
 }
 

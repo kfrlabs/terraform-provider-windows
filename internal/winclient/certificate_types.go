@@ -208,8 +208,8 @@ type CertificateInfo struct {
 	HasPrivateKey bool
 
 	// Exportable reports whether the private key can be exported, as
-	// observed on the host. Nil means unknown: no private key, or the
-	// host did not report exportability.
+	// observed on the host. Nil means unknown: no private key, an
+	// unsupported key type, or a host probe error (#657).
 	Exportable *bool
 
 	// FriendlyName is the display name, as observed on the host (possibly

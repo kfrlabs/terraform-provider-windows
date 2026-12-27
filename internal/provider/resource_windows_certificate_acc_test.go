@@ -79,10 +79,11 @@ type testAccCertificateMinted struct {
 
 // testAccCertificateMint mints a throwaway self-signed certificate on the
 // target with a unique DNS name and exports it: public DER (converted to PEM
-// provider-side) for format "pem", PFX bundle for format "pfx". With keep
-// false the minted store entry is removed immediately and the material feeds
-// a resource; with keep true the entry stays for data source lookups and is
-// removed in t.Cleanup.
+// provider-side) for format "pem", PFX bundle for format "pfx", and an
+// openssl-minted ECDSA PFX bundle (never inserted into the store) for
+// format "pfx-ecdsa" (#657). With keep false the minted store entry is
+// removed immediately and the material feeds a resource; with keep true
+// the entry stays for data source lookups and is removed in t.Cleanup.
 func testAccCertificateMint(t *testing.T, format string, keep bool) testAccCertificateMinted {
 	t.Helper()
 	suffix := make([]byte, 4)
@@ -91,7 +92,7 @@ func testAccCertificateMint(t *testing.T, format string, keep bool) testAccCerti
 	}
 	dns := fmt.Sprintf("tfacc-%s.example.com", hex.EncodeToString(suffix))
 	password := ""
-	if format == "pfx" {
+	if format != "pem" {
 		pw := make([]byte, 12)
 		if _, err := rand.Read(pw); err != nil {
 			t.Fatalf("rand: %v", err)
@@ -104,17 +105,61 @@ func testAccCertificateMint(t *testing.T, format string, keep bool) testAccCerti
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	exportFlag := ""
-	extraExport := ""
-	if format == "pfx" {
-		exportFlag = " -KeyExportPolicy Exportable"
-		extraExport = fmt.Sprintf(`
+	var script string
+	if format == "pfx-ecdsa" {
+		// New-SelfSignedCertificate -KeyAlgorithm ECDSA fails on Server
+		// 2025 PS 5.1 (0x80090027, lab-verified #657), so mint the ECDSA
+		// PFX with openssl in a temp dir instead. The script emits the
+		// marker line when no openssl is available and the caller skips.
+		script = fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+$dns = '%s'
+$pw = '%s'
+$openssl = $null
+$opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
+if ($null -ne $opensslCmd) { $openssl = $opensslCmd.Source }
+if ($null -eq $openssl) {
+  $fallback = 'C:\Program Files\Git\usr\bin\openssl.exe'
+  if (Test-Path $fallback) { $openssl = $fallback }
+}
+if ($null -eq $openssl) {
+  [Console]::Out.WriteLine('TFACC_ECDSA_PFX_OPENSSL_MISSING')
+} else {
+  $tmpDir = Join-Path $env:TEMP ('tfacc-ecdsa-' + [Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+  try {
+    $env:TFACC_PFX_PW = $pw
+    $keyFile = Join-Path $tmpDir 'key.pem'
+    $certFile = Join-Path $tmpDir 'cert.pem'
+    $pfxFile = Join-Path $tmpDir 'bundle.pfx'
+    & $openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out $keyFile
+    if ($LASTEXITCODE -ne 0) { throw 'openssl genpkey failed' }
+    & $openssl req -x509 -key $keyFile -out $certFile -days 30 -subj ('/CN=' + $dns)
+    if ($LASTEXITCODE -ne 0) { throw 'openssl req failed' }
+    & $openssl pkcs12 -export -inkey $keyFile -in $certFile -out $pfxFile -passout env:TFACC_PFX_PW
+    if ($LASTEXITCODE -ne 0) { throw 'openssl pkcs12 failed' }
+    $certObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([IO.File]::ReadAllBytes($pfxFile), $pw)
+    [Console]::Out.WriteLine($certObj.Thumbprint)
+    [Console]::Out.WriteLine([string]$certObj.Subject)
+    [Console]::Out.WriteLine([Convert]::ToBase64String([IO.File]::ReadAllBytes($pfxFile)))
+  } finally {
+    Remove-Item 'Env:TFACC_PFX_PW' -ErrorAction SilentlyContinue
+    if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
+  }
+}
+`, dns, password)
+	} else {
+		exportFlag := ""
+		extraExport := ""
+		if format == "pfx" {
+			exportFlag = " -KeyExportPolicy Exportable"
+			extraExport = fmt.Sprintf(`
 $pw = ConvertTo-SecureString -String %s -AsPlainText -Force
 Export-PfxCertificate -Cert $certPath -FilePath $tmpFile -Password $pw -Force | Out-Null`, "'"+password+"'")
-	} else {
-		extraExport = `Export-Certificate -Cert $certPath -FilePath $tmpFile -Force | Out-Null`
-	}
-	script := fmt.Sprintf(`
+		} else {
+			extraExport = `Export-Certificate -Cert $certPath -FilePath $tmpFile -Force | Out-Null`
+		}
+		script = fmt.Sprintf(`
 $ErrorActionPreference = 'Stop'
 $dns = '%s'
 $cert = New-SelfSignedCertificate -DnsName $dns -CertStoreLocation 'Cert:\LocalMachine\My'%s -NotAfter (Get-Date).AddDays(30)
@@ -130,9 +175,13 @@ try {
   if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force }
 }
 `, dns, exportFlag, extraExport)
+	}
 	stdout, stderr, err := c.RunPowerShell(ctx, script)
 	if err != nil {
 		t.Fatalf("mint self-signed certificate: %v (stderr: %s)", err, stderr)
+	}
+	if strings.Contains(stdout, "TFACC_ECDSA_PFX_OPENSSL_MISSING") {
+		t.Skip("openssl not found on the target (PATH or Git for Windows); skipping ECDSA PFX mint")
 	}
 	lines := []string{}
 	for _, l := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
@@ -162,7 +211,7 @@ if (Test-Path $p) { Remove-Item $p -Force }`, thumb)
 	}
 
 	minted := testAccCertificateMinted{Subject: subject, Thumbprint: thumb, DNSName: dns}
-	if format == "pfx" {
+	if format != "pem" {
 		minted.Bundle = b64
 		minted.Password = password
 		return minted
@@ -320,6 +369,68 @@ func TestAccWindowsCertificate_PFX(t *testing.T) {
 				ImportState:       true,
 				ImportStateId:     "LocalMachine/My/" + minted.Thumbprint,
 				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsCertificate_PFXECDSA — ECDSA PFX exportable convergence
+// (#657): an exportable ECDSA key must read back exportable = true,
+// survive import verify and converge; flipping the configuration to
+// false must plan a replacement and converge on false. Regression
+// coverage for the previous probe, which reported every CNG ECDSA key
+// non-exportable.
+func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
+	testAccCertificatePreCheck(t)
+	minted := testAccCertificateMint(t, "pfx-ecdsa", false)
+
+	cfgTrue := testAccCertificatePFXFixture(minted.Bundle, minted.Password, `  exportable    = true
+  friendly_name = "tf-acc-pfx-ecdsa"
+`)
+	cfgFalse := testAccCertificatePFXFixture(minted.Bundle, minted.Password, `  exportable    = false
+  friendly_name = "tf-acc-pfx-ecdsa"
+`)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckWindowsCertificateDestroy,
+		Steps: []resource.TestStep{
+			{
+				Config: cfgTrue,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_certificate.test", "has_private_key", "true"),
+					// The observed CNG ExportPolicy must read back
+					// true so the follow-up plan is empty.
+					resource.TestCheckResourceAttr("windows_certificate.test", "exportable", "true"),
+					resource.TestCheckResourceAttr("windows_certificate.test", "thumbprint", minted.Thumbprint),
+					resource.TestCheckResourceAttr("windows_certificate.test", "subject", minted.Subject),
+					resource.TestCheckResourceAttr("windows_certificate.test", "pfx_wo_version", "1"),
+				),
+			},
+			{
+				// Import round-trip: the imported observed
+				// exportable = true must match the configuration
+				// (a probe-unknown import would record null and
+				// fail verify).
+				ResourceName:      "windows_certificate.test",
+				ImportState:       true,
+				ImportStateId:     "LocalMachine/My/" + minted.Thumbprint,
+				ImportStateVerify: true,
+			},
+			{
+				// Flipping exportable to false must surface a
+				// non-empty (replacement) plan.
+				Config:             cfgFalse,
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				Config: cfgFalse,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_certificate.test", "has_private_key", "true"),
+					resource.TestCheckResourceAttr("windows_certificate.test", "exportable", "false"),
+					resource.TestCheckResourceAttr("windows_certificate.test", "thumbprint", minted.Thumbprint),
+					resource.TestCheckResourceAttr("windows_certificate.test", "pfx_wo_version", "1"),
+				),
 			},
 		},
 	})

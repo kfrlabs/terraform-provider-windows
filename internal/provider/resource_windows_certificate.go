@@ -245,7 +245,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.RequiresReplace(),
 				},
-				Description: "Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`. The exportability observed on the host is read back into state, so adopting a certificate whose key exportability differs from this value surfaces as drift and forces replacement.",
+				Description: "Marks the imported private key exportable. PFX bundles only; rejected with `certificate_pem`. Immutable after creation (ForceNew). Defaults to `false`. The exportability observed on the host is read back into state, so adopting a certificate whose key exportability differs from this value surfaces as drift and forces replacement. RSA and ECDSA keys (CNG or legacy CSP) are observed; keys that cannot be opened or classified report unknown and keep the planned value. Importing a keyed certificate whose exportability is unknown records null, so the first plan replaces it once with the declared value.",
 			},
 
 			"friendly_name": schema.StringAttribute{
@@ -1224,14 +1224,25 @@ func (r *windowsCertificateResource) ImportState(ctx context.Context, req resour
 		return
 	}
 
-	importedExportable := false
+	// A keyless certificate has no key to probe (the serializer gates
+	// on HasPrivateKey, so the nil observation is guaranteed): false
+	// is exact, not a guess. A keyed certificate whose exportability
+	// the host did not report (key cannot be opened or classified,
+	// probe error, #657) instead stays null: import has no planned
+	// value to keep, persisting a confident false would drift on the
+	// next plan, and state cannot hold unknowns, so BoolNull (not
+	// BoolUnknown). The first plan then replaces it once with the
+	// declared value.
+	importedExportable := types.BoolValue(false)
 	if info.Exportable != nil {
-		importedExportable = *info.Exportable
+		importedExportable = types.BoolValue(*info.Exportable)
+	} else if info.HasPrivateKey {
+		importedExportable = types.BoolNull()
 	}
 	plan := windowsCertificateModel{
 		StoreLocation:    types.StringValue(location),
 		StoreName:        types.StringValue(store),
-		Exportable:       types.BoolValue(importedExportable),
+		Exportable:       importedExportable,
 		FriendlyName:     types.StringValue(info.FriendlyName),
 		DeletePrivateKey: types.BoolValue(true),
 		Timeouts:         certificateNullTimeouts(),
