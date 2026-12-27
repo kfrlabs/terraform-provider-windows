@@ -274,6 +274,7 @@ func TestMapPowershellModuleKind(t *testing.T) {
 		PowershellModuleErrorRemoveFailed,
 		PowershellModuleErrorInvalidParameter,
 		PowershellModuleErrorTimeout,
+		PowershellModuleErrorInsufficientDiskSpace,
 	} {
 		if got := mapPowershellModuleKind(string(kind)); got != kind {
 			t.Errorf("mapPowershellModuleKind(%q) = %q, want passthrough", string(kind), string(got))

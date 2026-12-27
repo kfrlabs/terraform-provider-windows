@@ -87,7 +87,14 @@ func windowsFeatureSchemaDefinition(ctx context.Context) schema.Schema {
 	return schema.Schema{
 		MarkdownDescription: "Manages installation/uninstallation of a Windows Server role or feature " +
 			"on a remote host via SSH and PowerShell. Backed by Get/Install/Uninstall-WindowsFeature " +
-			"(ServerManager module). Client SKUs are not supported — use Enable/Disable-WindowsOptionalFeature instead.",
+			"(ServerManager module). Client SKUs are not supported — use Enable/Disable-WindowsOptionalFeature instead.\n\n" +
+			"Payload size is tool-managed and is not hard-capped by the provider " +
+			"(unlike `windows_file` / `windows_legacy_package`, whose target-side " +
+			"downloads are hard-capped). Before starting the install tool, the provider " +
+			"pre-flights at least 1 GiB of free space on the target's system drive and " +
+			"fails with `insufficient_disk_space` without starting the tool when that " +
+			"headroom is unavailable; a payload larger than the free headroom can " +
+			"still fill the volume mid-operation, bounded only by the operation timeout.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

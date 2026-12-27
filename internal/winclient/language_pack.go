@@ -60,7 +60,7 @@ type languagePackPSResponse = Envelope
 // psLanguagePackHeader prepends Emit-OK/Emit-Err, the shared
 // Classify-ByPatterns matcher, Classify-LanguagePack and the live-state
 // reader Get-LanguagePackLive.
-const psLanguagePackHeader = psEnvelopePrelude + psClassifyPrelude + psLanguagePackRemainder
+const psLanguagePackHeader = psEnvelopePrelude + psClassifyPrelude + psWinclientFreeDiskGuard + psLanguagePackRemainder
 
 // psLanguagePackRemainder holds the classifier, the reboot probe and the
 // live-state reader. Envelope emitters come from the prelude.
@@ -223,7 +223,8 @@ func mapLanguagePackKind(k string) LanguagePackErrorKind {
 		string(LanguagePackErrorUserLanguageListChangeFailed),
 		string(LanguagePackErrorRebootRequired),
 		string(LanguagePackErrorInsufficientPrivileges),
-		string(LanguagePackErrorCapabilityNotAvailable):
+		string(LanguagePackErrorCapabilityNotAvailable),
+		string(LanguagePackErrorInsufficientDiskSpace):
 		return LanguagePackErrorKind(k)
 	default:
 		return LanguagePackErrorUnknown
@@ -380,6 +381,7 @@ function Invoke-LanguagePackApply(
           if ($st -eq 'Installed') { $installed = $true }
         } catch {}
         if (-not $installed) {
+          if (-not (Assert-WCFreeDiskSpace)) { return }
           try {
             $r = Add-WindowsCapability -Online -Name $capName -ErrorAction Stop
             if ($r -and $r.PSObject.Properties['Online'] -and ($r.Online -eq $false)) {
@@ -400,6 +402,7 @@ function Invoke-LanguagePackApply(
           Emit-Err 'source_not_found' ('DISM source .cab not found on the target: ' + $Source) @{ language = $Tag; source = $Source }
           return
         }
+        if (-not (Assert-WCFreeDiskSpace)) { return }
         try {
           $null = Add-WindowsPackage -Online -PackagePath $Source -NoRestart -ErrorAction Stop
         } catch {
@@ -422,6 +425,7 @@ function Invoke-LanguagePackApply(
       $cur = $null
       try { $cur = (Get-WindowsCapability -Online -Name $optName -ErrorAction Stop).State } catch {}
       if ($cur -ne 'Installed') {
+        if (-not (Assert-WCFreeDiskSpace)) { return }
         try { $null = Add-WindowsCapability -Online -Name $optName -ErrorAction Stop } catch {
           Emit-Err (Classify-LanguagePack $_.Exception.Message) $_.Exception.Message @{ language = $Tag; capability = $optName; phase = 'install_optional' }
           return

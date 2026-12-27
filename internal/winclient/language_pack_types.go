@@ -72,6 +72,10 @@ const (
 	// payload is unavailable (no Windows Update / FoD ISO, or SKU without
 	// capabilities support).
 	LanguagePackErrorCapabilityNotAvailable = "capability_not_available"
+	// LanguagePackErrorInsufficientDiskSpace is returned when the system
+	// drive has less than the minimum free-space headroom before an install
+	// starts (#662).
+	LanguagePackErrorInsufficientDiskSpace = "insufficient_disk_space"
 	// LanguagePackErrorUnknown is returned for unrecognised PS errors or
 	// unexpected SSH transport failures.
 	LanguagePackErrorUnknown = "unknown"
@@ -134,6 +138,8 @@ var (
 	ErrLanguagePackInsufficientPrivileges = &LanguagePackError{Resource: "windows_language_pack", Kind: LanguagePackErrorInsufficientPrivileges}
 	// ErrLanguagePackCapabilityNotAvailable is the sentinel for LanguagePackErrorCapabilityNotAvailable.
 	ErrLanguagePackCapabilityNotAvailable = &LanguagePackError{Resource: "windows_language_pack", Kind: LanguagePackErrorCapabilityNotAvailable}
+	// ErrLanguagePackInsufficientDiskSpace is the sentinel for LanguagePackErrorInsufficientDiskSpace.
+	ErrLanguagePackInsufficientDiskSpace = &LanguagePackError{Resource: "windows_language_pack", Kind: LanguagePackErrorInsufficientDiskSpace}
 	// ErrLanguagePackUnknown is the sentinel for LanguagePackErrorUnknown.
 	ErrLanguagePackUnknown = &LanguagePackError{Resource: "windows_language_pack", Kind: LanguagePackErrorUnknown}
 )
