@@ -51,6 +51,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_local_user` (#659): `account_expires = ""` is now rejected
+  at plan time instead of failing apply with an inconsistent result
+  (planned `""` vs actual `null`); omit the attribute for no expiry.
 - `windows_local_group_member` (#656): per-member SID translation
   failures in the tier 2 (CIM) and tier 3 (`net localgroup`) enumeration
   fallbacks now fail the tier instead of emitting the unresolved name

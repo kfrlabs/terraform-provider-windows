@@ -576,7 +576,7 @@ func TestRFC3339Validator_Null_Skipped(t *testing.T) {
 	}
 }
 
-func TestRFC3339Validator_EmptyString_Skipped(t *testing.T) {
+func TestRFC3339Validator_EmptyString_Rejected(t *testing.T) {
 	v := rfc3339Validator{}
 	req := validator.StringRequest{
 		Path:        path.Root("account_expires"),
@@ -584,8 +584,15 @@ func TestRFC3339Validator_EmptyString_Skipped(t *testing.T) {
 	}
 	resp := &validator.StringResponse{}
 	v.ValidateString(context.Background(), req, resp)
-	if resp.Diagnostics.HasError() {
-		t.Error("empty string should not produce error")
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("empty string must produce an error")
+	}
+	joined := strings.Join(luDiagDetails(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "must not be empty") {
+		t.Errorf("diagnostic must say the value must not be empty: %v", luDiagDetails(resp.Diagnostics))
+	}
+	if !strings.Contains(joined, "omit the attribute") {
+		t.Errorf("diagnostic must guide to omit the attribute: %v", luDiagDetails(resp.Diagnostics))
 	}
 }
 
@@ -675,6 +682,26 @@ func TestAccountExpiresConflictValidator_NeverExpiresTrue_WithExpires_Fails(t *t
 	v.ValidateString(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Error("account_expires with account_never_expires=true must produce error (EC-14)")
+	}
+}
+
+func TestAccountExpiresConflictValidator_EmptyStringWithNeverExpiresTrue_Fails(t *testing.T) {
+	v := accountExpiresConflictValidator{}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+	rawCfg := luObj(map[string]tftypes.Value{
+		"account_never_expires": tftypes.NewValue(tftypes.Bool, true),
+		"account_expires":       tftypes.NewValue(tftypes.String, ""),
+	})
+	cfg := tfsdk.Config{Schema: s, Raw: rawCfg}
+	req := validator.StringRequest{
+		Path:        path.Root("account_expires"),
+		ConfigValue: types.StringValue(""),
+		Config:      cfg,
+	}
+	resp := &validator.StringResponse{}
+	v.ValidateString(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Error("empty account_expires with account_never_expires=true must produce error (EC-14)")
 	}
 }
 
