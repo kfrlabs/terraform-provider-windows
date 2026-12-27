@@ -142,7 +142,7 @@ Counter `attempt` shared with phase 5 (a fix can break the other gate).
 # Phase 5 — Quality audit + docs + review
 1. **quality-gate** with `WORK_DIR, RESOURCE, KIND, BRANCH, ATTEMPT=<n>`. On `audit_status: fail` and `attempt < 3` → **provider-coder** `MODE=fix, FEEDBACK_FILE=<WORK_DIR>/audit_report.yaml, FEEDBACK_SOURCE=quality, ATTEMPT=<attempt+1>`, `/repository/commit-push` with `"fix: ..."`, then re-run **test-engineer THEN quality-gate** (a fix can break a test, as in `/delivery/fix`).
 2. On PASS: the gate generated docs + examples + CHANGELOG entry (via `make docs`, blocking drift gate — never hand-edit `docs/`). `/repository/commit-push` of `docs/ examples/ CHANGELOG.md` with `"docs: <RESOURCE> <KIND> docs and example"`.
-3. `/repository/review` of the full `BRANCH` diff: blocking findings → handled as `quality` feedback (loop back, without incrementing `attempt` if this is the first review).
+3. `/repository/review` of the full `BRANCH` diff, passing the residual checklist from `.opencode/commands/fix-issue.md` ("Residual checklist" section) verbatim: blocking findings → handled as `quality` feedback (loop back, without incrementing `attempt` if this is the first review).
 4. `attempt >= 3` still failing, or `ESCALATE:` → phase 7 (stop).
 
 # Phase 5.5 — Twin datasource pass (only when `KIND=resource`, `DS=true`, and the Phase 1 `twin_datasource.pertinent=true`)

@@ -1,6 +1,6 @@
 # Terraform acceptance lab: LAB 201 → LAB 203 (+ LAB-AD-01 / 204)
 
-Shared reference for `/terraform/acc-resource` and the `acc/*` subagents. Read this file before any action on the lab.
+Shared reference for `/terraform/acc-resource`, `/fix-issue` and the `acc/*` subagents. Read this file before any action on the lab.
 
 ## Machines
 
@@ -178,3 +178,49 @@ Known case (matrix 2612052105, `certificate` cycle 10): a finished remote script
 - **Per-cycle deadline: 120 min** (see `acc/cycles-runner`): on expiry, cleanup, report, next cycle (or `blocked` stop if the lab is stuck, 2 stuck cycles in a row → end of campaign).
 - **Reaper in preflight** (see `acc/lab-preflight`): the lab is strictly sequential, so any `powershell.exe`/`terraform.exe` on 201 and any local `ssh` to 201/203/204 older than the current `RUN_ID` is stale by construction (1800 s ceiling ⇒ a lab `ssh` older than 3600 s is necessarily a ghost): kill and record them (`reaped`).
 - **Golden rule**: no shell to the lab without an explicit time bound, on the OpenChamber side (`timeout`) and on the remote side (non-interactive steps, `-input=false`, `TF_IN_AUTOMATION=1`, never wait on stdin).
+
+## Versioned evidence (`/fix-issue`)
+
+Campaign artifacts (`work/acc/<r>/<run_id>/`) are gitignored: a PR body is
+the only trace they leave, and "lab-verified" in a commit message proves
+nothing. For issue fixes, the proof is versioned instead:
+`acc/evidence-verifier` writes `<WORK_DIR>/evidence.yaml`, and the
+`/fix-issue` orchestrator copies it to
+**`test/acc/<r>/evidence-<issue>.yaml`**, committed with the fix
+(`test(acc): <r> evidence for #<issue>`). `<r>` is the resource suffix
+without `windows_`, or `provider` for a shared transport/config fix. One
+file per issue; a fix spanning several resources gets one file per
+resource, each covering the criteria proven against that resource.
+
+The evidence records the **tested code commit**; the commit that adds the
+evidence file only adds YAML and is not itself lab-tested. Values come
+from the run reports (`run_report.yaml`, preflight status), never from
+memory or from claims in commit messages.
+
+```yaml
+issue: <n>
+resource: windows_<r>
+tier: <A|B|C>                  # /fix-issue risk tier of the fix
+tested_commit: <full sha of the code the lab binary was built from>
+branch: <fix branch>
+run_id: <run_id>
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)   # or LAB-AD-01 (172.18.122.204)
+  target_os: <e.g. Windows Server 2025, PowerShell 5.1>
+  terraform_version: <x.y.z>
+scenarios:                     # from run_report.yaml, verbatim ids/results
+  - {id: <scenario id>, criterion: C1, status: <pass|fail|skipped>, verified_on_203: <bool>}
+criteria:
+  - id: C1
+    text: <criterion as written in the issue>
+    tier: <A|B|C>
+    verdict: <proven_lab|proven_unit|proven_ci|not_proven|not_applicable>
+    proof: <scenario id | test name + file | CI workflow run | what is missing>
+closes_allowed: <bool>         # true only if no criterion is not_proven
+leftovers: [<objects left on the target, normally []>]
+```
+
+Verdict rules are defined in `.opencode/agents/acc/evidence-verifier.md`:
+tier A/B criteria are proven only by lab or CI artifacts asserting their
+core; script substring pins and waived assertions prove nothing.

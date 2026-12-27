@@ -49,6 +49,15 @@ Notation: `<r>` = suffix without `windows_`; `<R>` = PascalCase.
 - [ ] Errors wrapped with `%w`
 - [ ] Descriptions on all schema attributes
 - [ ] `Sensitive: true` on sensitive attributes (KIND=resource)
+- [ ] Every new error kind introduced by the diff is documented where users
+      will see it: in the schema description / template that feeds
+      `docs/resources/<r>.md` or `docs/data-sources/<r>.md` (regenerated via
+      `make docs`, never hand-edited). A kind mentioned only in the
+      CHANGELOG is a HIGH finding.
+- [ ] Every known limit of the fix (uncovered scope axis, unsupported type,
+      depth-bounded verification, documented deviation) is stated in the
+      resource/data-source docs the same way, not only in the CHANGELOG or
+      the PR body. Missing → HIGH finding.
 - [ ] If KIND=datasource:
        - no Create/Update/Delete/ImportState methods in `datasource_windows_<r>.go`
        - no `PlanModifier` or `Default` in the schema
