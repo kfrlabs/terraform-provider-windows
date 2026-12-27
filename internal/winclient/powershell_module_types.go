@@ -66,6 +66,11 @@ const (
 	// or exceeds its per-operation timeout.
 	PowershellModuleErrorTimeout = "timeout"
 
+	// PowershellModuleErrorInsufficientDiskSpace is returned when the system
+	// drive has less than the minimum free-space headroom before an install
+	// starts (#662).
+	PowershellModuleErrorInsufficientDiskSpace = "insufficient_disk_space"
+
 	// PowershellModuleErrorUnknown is returned for unexpected PowerShell
 	// errors or SSH transport failures not matching any of the above
 	// categories.
@@ -104,17 +109,18 @@ func IsPowershellModuleError(err error, kind PowershellModuleErrorKind) bool {
 // errors.Is(returnedErr, ErrPowershellModuleNotFound) returns true for any
 // *PowershellModuleError{Kind: PowershellModuleErrorNotFound}.
 var (
-	ErrPowershellModuleNotFound            = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorNotFound}
-	ErrPowershellModuleVersionNotAvailable = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorVersionNotAvailable}
-	ErrPowershellModuleVersionNotConverged = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorVersionNotConverged}
-	ErrPowershellModuleRepositoryNotFound  = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorRepositoryNotFound}
-	ErrPowershellModulePermissionDenied    = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorPermissionDenied}
-	ErrPowershellModuleModuleMissing       = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorModuleMissing}
-	ErrPowershellModuleInstallFailed       = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorInstallFailed}
-	ErrPowershellModuleRemoveFailed        = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorRemoveFailed}
-	ErrPowershellModuleInvalidParameter    = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorInvalidParameter}
-	ErrPowershellModuleTimeout             = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorTimeout}
-	ErrPowershellModuleUnknown             = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorUnknown}
+	ErrPowershellModuleNotFound              = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorNotFound}
+	ErrPowershellModuleVersionNotAvailable   = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorVersionNotAvailable}
+	ErrPowershellModuleVersionNotConverged   = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorVersionNotConverged}
+	ErrPowershellModuleRepositoryNotFound    = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorRepositoryNotFound}
+	ErrPowershellModulePermissionDenied      = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorPermissionDenied}
+	ErrPowershellModuleModuleMissing         = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorModuleMissing}
+	ErrPowershellModuleInstallFailed         = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorInstallFailed}
+	ErrPowershellModuleRemoveFailed          = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorRemoveFailed}
+	ErrPowershellModuleInvalidParameter      = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorInvalidParameter}
+	ErrPowershellModuleTimeout               = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorTimeout}
+	ErrPowershellModuleInsufficientDiskSpace = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorInsufficientDiskSpace}
+	ErrPowershellModuleUnknown               = &PowershellModuleError{Resource: "windows_powershell_module", Kind: PowershellModuleErrorUnknown}
 )
 
 // ---------------------------------------------------------------------------

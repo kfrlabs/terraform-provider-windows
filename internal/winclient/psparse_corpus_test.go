@@ -839,6 +839,7 @@ func psParseRegistry() []psParseBuilder {
 		// *Header consts (shared envelope prelude included by construction).
 		{Name: "psEnvelopePrelude", Unseeded: true, Render: psParseOk(psEnvelopePrelude)},
 		{Name: "psClassifyPrelude", Unseeded: true, Render: psParseOk(psClassifyPrelude)},
+		{Name: "psWinclientFreeDiskGuard", Unseeded: true, Render: psParseOk(psEnvelopePrelude + "\n" + psWinclientFreeDiskGuard)},
 		{Name: "psReplBootstrap", Unseeded: true, Render: psParseOk(psReplBootstrap)},
 		{Name: "oneShotBootstrap", Unseeded: true, Render: psParseOk(oneShotBootstrap)},
 		{Name: "psHostnameHeader", Unseeded: true, Render: psParseOk(psHostnameHeader)},

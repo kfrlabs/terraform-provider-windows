@@ -80,6 +80,11 @@ const (
 	// codes are exempt (see the Uninstall post-condition).
 	WingetPackageErrorUninstallNotConverged = "uninstall_not_converged"
 
+	// WingetPackageErrorInsufficientDiskSpace is returned when the system
+	// drive has less than the minimum free-space headroom before an install
+	// or upgrade starts (#662). It is not retryable.
+	WingetPackageErrorInsufficientDiskSpace = "insufficient_disk_space"
+
 	// WingetPackageErrorUnknown is returned for unexpected PowerShell errors
 	// or SSH transport failures not matching any of the above categories.
 	WingetPackageErrorUnknown = "unknown"
@@ -128,6 +133,7 @@ var (
 	ErrWingetPackageUpgradeNotConverged   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUpgradeNotConverged}
 	ErrWingetPackageInstallNotConverged   = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorInstallNotConverged}
 	ErrWingetPackageUninstallNotConverged = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUninstallNotConverged}
+	ErrWingetPackageInsufficientDiskSpace = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorInsufficientDiskSpace}
 	ErrWingetPackageUnknown               = &WingetPackageError{Resource: "windows_winget_package", Kind: WingetPackageErrorUnknown}
 )
 

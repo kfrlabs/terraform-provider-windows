@@ -124,7 +124,7 @@ type capabilityPSResponse = Envelope
 // because Windows error messages are localised; callers fall back to a
 // phase-specific kind (install_failed / remove_failed) when the classifier
 // returns "unknown".
-const psCapabilityHeader = psEnvelopePrelude + psClassifyPrelude + psCapabilityRemainder
+const psCapabilityHeader = psEnvelopePrelude + psClassifyPrelude + psWinclientFreeDiskGuard + psCapabilityRemainder
 
 // psCapabilityRemainder holds the classifier, the pending-reboot probe, the
 // cmdlets guard and the payload converter. Envelope emitters come from the
@@ -227,7 +227,8 @@ func mapCapabilityKind(k string) CapabilityErrorKind {
 		string(CapabilityErrorRemoveFailed),
 		string(CapabilityErrorModuleMissing),
 		string(CapabilityErrorTransitionalState),
-		string(CapabilityErrorTimeout):
+		string(CapabilityErrorTimeout),
+		string(CapabilityErrorInsufficientDiskSpace):
 		return CapabilityErrorKind(k)
 	default:
 		return CapabilityErrorUnknown
@@ -410,6 +411,7 @@ function Invoke-CapabilityApply([string]$Name, [string]$Source, [bool]$LimitAcce
       Emit-Err 'source_missing' ("Source path '" + $Source + "' does not exist on the target host.") @{ name = $Name; source = $Source }
       return
     }
+    if (-not (Assert-WCFreeDiskSpace)) { return }
     $params = @{ Name = $Name; Online = $true; ErrorAction = 'Stop' }
     if (-not [string]::IsNullOrWhiteSpace($Source)) { $params['Source'] = $Source }
     if ($LimitAccess) { $params['LimitAccess'] = $true }

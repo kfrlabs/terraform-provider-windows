@@ -73,7 +73,7 @@ func NewWingetPackageClient(c *Client) *WingetPackageClientImpl {
 //   - Assert-Winget        : pre-flight; emits 'module_missing' + returns $false (EC-1).
 //   - Invoke-Winget        : runs winget.exe, captures stdout/stderr/exit code.
 //   - Get-WPState          : reads the installed state of one package.
-const wpHeader = psEnvelopePrelude + wpHeaderRemainder
+const wpHeader = psEnvelopePrelude + psWinclientFreeDiskGuard + wpHeaderRemainder
 
 // wpHeaderRemainder holds the winget exit-code table, Classify-WG and helpers; envelope emitters come from the prelude ($Msg renamed to the canonical $Message; all call sites are positional). Gains WarningPreference + InvariantCulture (suppression/locale-stability only).
 const wpHeaderRemainder = `
@@ -421,6 +421,7 @@ try {
     Emit-Err 'already_installed' ('Package ' + $wpId + ' is already installed (version ' + $existVer + ') from source ' + $wpSrc + '. Import with: terraform import windows_winget_package.<name> ' + $importId) @{ installed_version = $existVer }
     return
   }
+  if (-not (Assert-WCFreeDiskSpace)) { return }
 
   $wgArgs = @('install', '--id', $wpId, '--exact', '--source', $wpSrc, '--silent', '--scope', 'machine',
               '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
@@ -463,6 +464,7 @@ try {
     Emit-Err 'unknown' ('Cannot update ' + $wpId + ': package is not currently installed.') $ctx
     return
   }
+  if (-not (Assert-WCFreeDiskSpace)) { return }
 
   $wgArgs = @('upgrade', '--id', $wpId, '--exact', '--source', $wpSrc, '--silent', '--include-unknown',
               '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
@@ -572,7 +574,8 @@ func wpMapKind(k string) WingetPackageErrorKind {
 		WingetPackageErrorResourceInUse,
 		WingetPackageErrorUpgradeNotConverged,
 		WingetPackageErrorInstallNotConverged,
-		WingetPackageErrorUninstallNotConverged:
+		WingetPackageErrorUninstallNotConverged,
+		WingetPackageErrorInsufficientDiskSpace:
 		return WingetPackageErrorKind(k)
 	default:
 		return WingetPackageErrorUnknown

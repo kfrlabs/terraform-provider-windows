@@ -30,6 +30,39 @@ const (
 	replEndStdoutSuffix = "##"
 )
 
+// replHandshakeMaxLineBytes bounds one REPL handshake line at 8 KiB (#662).
+// Legitimate handshake lines (language mode, ready nonce) are ~50 bytes; a
+// remote end streaming newline-free forever must fail promptly instead of
+// growing memory without bound inside ReadString.
+const replHandshakeMaxLineBytes = 8 << 10
+
+// readReplHandshakeLine reads one '\n'-terminated line with the same
+// semantics as bufio.Reader.ReadString('\n') — including returning a partial
+// line together with the stream error (EOF) when the stream ends without a
+// newline — except that accumulating more than replHandshakeMaxLineBytes
+// fails promptly. Fragments are accumulated with ReadSlice so a newline-free
+// flood never grows memory past the cap plus one reader buffer. The overflow
+// error names only the cap, never any of the line content.
+func readReplHandshakeLine(r *bufio.Reader) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > 0 {
+			buf = append(buf, frag...)
+			if len(buf) > replHandshakeMaxLineBytes {
+				return "", fmt.Errorf("handshake line exceeds %d bytes", replHandshakeMaxLineBytes)
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return string(buf), err
+		}
+		return string(buf), nil
+	}
+}
+
 // psReplBootstrap is the fixed script passed via -EncodedCommand. Unlike the
 // historical one-shot bootstrap, it never returns on its own: it loops,
 // reading one request (two base64 lines: script, then secret input) at a
@@ -399,8 +432,15 @@ func readReplResponseWithProbe(stdout, stderr *bufio.Reader, nonce string, probe
 // NoLanguage — WDAC/AppLocker CLM or a JEA restricted endpoint) fails closed
 // with a *replLanguageModeError: the provider requires FullLanguage, and the
 // one-shot transport requires it too, so there is no fallback.
+//
+// Handshake lines are read through readReplHandshakeLine (#662), bounded at
+// replHandshakeMaxLineBytes. An overflow is wrapped in replHandshakeError
+// like any other non-REPL handshake failure, so Client.run pins the one-shot
+// fallback for it; that is acceptable because the one-shot transport's
+// output is also capped (cappedTailBuffer at replMaxRetainedBytes), so a
+// flooding remote end cannot grow memory unboundedly there either.
 func readReplReady(stdout *bufio.Reader) (marker string, err error) {
-	langLine, err := stdout.ReadString('\n')
+	langLine, err := readReplHandshakeLine(stdout)
 	trimmedLang := strings.TrimRight(langLine, "\r\n")
 	// Belt-and-braces for #102: a BOM-emitting encoder would prefix the
 	// handshake marker with U+FEFF and break the HasPrefix match.
@@ -415,7 +455,7 @@ func readReplReady(stdout *bufio.Reader) (marker string, err error) {
 	if mode != "FullLanguage" {
 		return "", &replLanguageModeError{mode: mode}
 	}
-	line, err := stdout.ReadString('\n')
+	line, err := readReplHandshakeLine(stdout)
 	trimmed := strings.TrimRight(line, "\r\n")
 	trimmed = strings.TrimPrefix(trimmed, "\uFEFF")
 	if !strings.HasPrefix(trimmed, replReadyPrefix) || !strings.HasSuffix(trimmed, replReadySuffix) {

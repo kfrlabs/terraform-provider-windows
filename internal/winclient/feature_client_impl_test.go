@@ -137,17 +137,18 @@ func TestFeatureError_Is_And_IsFeatureError(t *testing.T) {
 
 func TestMapFeatureKind(t *testing.T) {
 	cases := map[string]FeatureErrorKind{
-		"not_found":          FeatureErrorNotFound,
-		"permission_denied":  FeatureErrorPermission,
-		"source_missing":     FeatureErrorSourceMissing,
-		"dependency_missing": FeatureErrorDependencyMissing,
-		"unsupported_sku":    FeatureErrorUnsupportedSKU,
-		"timeout":            FeatureErrorTimeout,
-		"invalid_parameter":  FeatureErrorInvalidParameter,
-		"install_failed":     FeatureErrorInstallFailed,
-		"uninstall_failed":   FeatureErrorUninstallFailed,
-		"":                   FeatureErrorUnknown,
-		"weird_kind":         FeatureErrorUnknown,
+		"not_found":               FeatureErrorNotFound,
+		"permission_denied":       FeatureErrorPermission,
+		"source_missing":          FeatureErrorSourceMissing,
+		"dependency_missing":      FeatureErrorDependencyMissing,
+		"unsupported_sku":         FeatureErrorUnsupportedSKU,
+		"timeout":                 FeatureErrorTimeout,
+		"invalid_parameter":       FeatureErrorInvalidParameter,
+		"install_failed":          FeatureErrorInstallFailed,
+		"uninstall_failed":        FeatureErrorUninstallFailed,
+		"insufficient_disk_space": FeatureErrorInsufficientDiskSpace,
+		"":                        FeatureErrorUnknown,
+		"weird_kind":              FeatureErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapFeatureKind(in); got != want {
@@ -727,6 +728,67 @@ func TestFeatureInstall_NoSynchronousRestart_DeferredReboot(t *testing.T) {
 	}
 	if !strings.Contains(captured, "-Restart:$true") {
 		t.Error("Go call must still forward the Restart opt-in to the Run-Install gate")
+	}
+}
+
+// The #662 free-disk preflight in Run-Install must fire only when pending
+// install work exists: adopting an already-installed feature (or an
+// idempotent Update refresh) must not fail insufficient_disk_space on a
+// low-disk host when Install-WindowsFeature would no-op. Ordering pinned:
+// Removed/source_missing guard -> $needsWork predicate -> conditional disk
+// guard -> Install-WindowsFeature. Requested management tools are treated
+// conservatively as pending work (not distinguishable from $cur alone).
+// SubFeatures are a string[] of names (LAB 203, Server 2025), so each name
+// is resolved via Get-WindowsFeature and nested names enqueued (seen-set
+// dedupe); the old direct-object foreach form must not return.
+func TestFeatureInstallFreeDiskGuardPendingWorkGate(t *testing.T) {
+	var captured string
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		return featOK(t, fakeInstallData("Web-Server", "Installed", true, "Success")), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	if _, _, err := f.Install(context.Background(), FeatureInput{Name: "Web-Server"}); err != nil {
+		t.Fatalf("Install err: %v", err)
+	}
+	for _, want := range []string{
+		"$needsWork = ($cur.InstallState -ne 'Installed')",
+		"if ($IncludeSub -and $cur.SubFeatures)",
+		"$pendingNames = @($cur.SubFeatures)",
+		"$seenNames = @{}",
+		"$pendingNames = @($pendingNames | Select-Object -Skip 1)",
+		"if ($seenNames.Contains($sfName)) { continue }",
+		"$seenNames[$sfName] = $true",
+		"$sf = Get-WindowsFeature -Name $sfName -ErrorAction Stop",
+		"if ([string]$sf.InstallState -ne 'Installed') { $needsWork = $true }",
+		"if ($sf.SubFeatures) { $pendingNames += @($sf.SubFeatures) }",
+		"if ($IncludeMgmt -and ($cur.InstallState -eq 'Installed')) { $needsWork = $true }",
+		"if ($needsWork -and -not (Assert-WCFreeDiskSpace)) { return }",
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("install script missing pending-work predicate fragment %q", want)
+		}
+	}
+	if strings.Contains(captured, "if (-not (Assert-WCFreeDiskSpace)) { return }") {
+		t.Error("install script must not call the free-disk guard unconditionally")
+	}
+	if strings.Contains(captured, "foreach ($sf in $cur.SubFeatures)") {
+		t.Error("install script must resolve SubFeatures names via Get-WindowsFeature, not iterate them as objects")
+	}
+	resolveIdx := strings.Index(captured, "$sf = Get-WindowsFeature -Name $sfName -ErrorAction Stop")
+	sfStateIdx := strings.Index(captured, "[string]$sf.InstallState")
+	if resolveIdx < 0 || sfStateIdx < 0 || resolveIdx >= sfStateIdx {
+		t.Errorf("$sf must be resolved via Get-WindowsFeature (%d) before $sf.InstallState is read (%d)", resolveIdx, sfStateIdx)
+	}
+	removedIdx := strings.Index(captured, "has install_state=Removed")
+	needsIdx := strings.Index(captured, "$needsWork = ($cur.InstallState -ne 'Installed')")
+	guardGateIdx := strings.Index(captured, "if ($needsWork -and -not (Assert-WCFreeDiskSpace))")
+	toolIdx := strings.Index(captured, "Install-WindowsFeature @params")
+	if removedIdx < 0 || removedIdx >= needsIdx || needsIdx >= guardGateIdx || guardGateIdx >= toolIdx {
+		t.Errorf("ordering must be Removed guard (%d) < $needsWork predicate (%d) < disk guard (%d) < Install-WindowsFeature (%d)",
+			removedIdx, needsIdx, guardGateIdx, toolIdx)
 	}
 }
 
