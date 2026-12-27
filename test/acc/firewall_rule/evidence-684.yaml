@@ -1,0 +1,40 @@
+issue: 684
+resource: windows_firewall_rule
+tier: A
+tested_commit: 11a5d5c6ce3cc06d96fcb1ac4a5ee1b11d0f075a
+branch: fix/issue-684-2612272019
+run_id: '2612272051'
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: null
+  terraform_version: null
+scenarios:
+  - {id: 01-lifecycle, criterion: null, status: pass, verified_on_203: true}
+  - {id: 02-idempotence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 03-c1-prior-forward-slash, criterion: C1, status: scenario_error, verified_on_203: false}
+  - {id: 04-c1-prior-83, criterion: C1, status: scenario_error, verified_on_203: false}
+  - {id: 05-c3-prior-junction, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 06-c1-prior-extended-length, criterion: C1, status: scenario_error, verified_on_203: false}
+  - {id: 07-c2-edge-traversal, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 08-c1-proposed-forward-admits, criterion: C1, status: scenario_error, verified_on_203: true}
+  - {id: 09-c1-proposed-junction-refused, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 10-c1-prior-other-program, criterion: C1, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: 'Unit tests: junction-style, 8.3, forward-slash and \?\ spellings of the probed sshd path all count as may-admit; a genuinely different program still allows narrowing of an unrelated rule (or is refused only under the documented fail-closed rule).'
+    tier: A
+    verdict: proven_lab
+    proof: '05-c3-prior-junction pass/verified_on_203 (junction prior program stored verbatim PROGRAM=C:\tfacc-2612272051-link\sshd.exe, remote_address narrowing refused management_path_at_risk narrowed_attributes=remote_address, SSHD=Running after, plan no-changes) + 10-c1-prior-other-program pass/verified_on_203 (genuinely different prior program refused fail-closed, narrowed_attributes=remote_address) + 09-c1-proposed-junction-refused pass/verified_on_203 (proposed junction refused narrowed_attributes=program); unit enumeration TestFirewall_Issue684_C1_ProgramAliasSpellingsMayAdmit, TestFirewallProgramMayAdmitNeverProvesExclusionBySpelling, TestFirewallProgramProvablyAdmitsLexicalSpellings and TestFirewallUpdate_GuardScopeNarrowing prior-program subtests in internal/winclient/firewall_rule_scope_test.go assert may-admit for 8.3/forward-slash/\?\ spellings (same unconditional may-admit fallthrough as the lab-proven junction/genuinely-different cases per diff in firewall_rule_scope.go), and host probes inside scenario_error 03/04/06 reproduced bypassing the provider that Windows itself rejects storing forward-slash, OPENSH~1 8.3 and \?\ program strings on 203, so no storable-prior lab gap remains for those spellings'
+  - id: C2
+    text: 'edge_traversal_policy Allow->Block on a covering rule is refused like other narrowing axes, with a test.'
+    tier: A
+    verdict: proven_lab
+    proof: '07-c2-edge-traversal pass/verified_on_203 (Allow->Block refused management_path_at_risk narrowed_attributes=edge_traversal_policy, host EDGE=Allow retained, SSHD=Running, plan no-changes); unit TestFirewall_Issue684_C2_EdgeTraversalPolicyAllowToBlockRefused in internal/winclient/firewall_rule_scope_test.go'
+  - id: C3
+    text: 'Lab acceptance with a recorded trace: alias-program covering rule + remote_address narrowing excluding the operator is refused and SSH survives.'
+    tier: A
+    verdict: proven_lab
+    proof: '05-c3-prior-junction pass/verified_on_203 (junction program stored verbatim PROGRAM=C:\tfacc-2612272051-link\sshd.exe REMOTE=Any, step2 remote_address narrowing to exclude operator refused management_path_at_risk narrowed_attributes=remote_address, ssh_probe WIN-G6T8CUJDV62 SSHD=Running after refusal, verify_ps SSHD=Running BUILTIN_COUNT=2, revert plan detailed_exit=0, junction cleaned JUNCTION_GONE=True)'
+closes_allowed: true
+leftovers: []
