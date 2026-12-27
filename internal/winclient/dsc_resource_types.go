@@ -238,13 +238,18 @@ type DSCredential struct {
 }
 
 // DSCSecretNameSubstrings are the lower-case substrings that mark a DSC
-// property name as possibly secret-bearing (issue #567). Single source for
-// both the provider's plan-time warning validator (which references this
-// list) and the always-on heuristic redaction in RedactDSCState: a name
-// containing any of these substrings (case-insensitive) is treated as
-// secret-sounding. Keep the list identical everywhere by referencing this
-// variable, never by copying it.
-var DSCSecretNameSubstrings = []string{"password", "secret", "token", "apikey", "api_key", "credential"}
+// property name as possibly secret-bearing (issue #567, widened in #660).
+// Single source for both the provider's plan-time warning validator and
+// the always-on heuristic redaction in RedactDSCState, which both match
+// through DSCSecretLikeName: the name is lower-cased and stripped of
+// underscores before the substring test, so "api_key" and "apikey" are
+// equivalent (the "api_key" entry below is then a harmless duplicate).
+// Keep the list identical everywhere by referencing it, never by copying.
+var DSCSecretNameSubstrings = []string{
+	"password", "secret", "token", "apikey", "api_key", "credential",
+	"privatekey", "passphrase", "connectionstring", "accesskey",
+	"sharedkey", "encryptionkey", "signingkey", "authkey",
+}
 
 // DSCEnsureInput carries the desired configuration for one DSC resource
 // instance. It is consumed by Ensure and Read.
@@ -276,8 +281,16 @@ type DSCEnsureInput struct {
 	// (so they reach the host on the stdin properties line, never in a
 	// script body) but never feed the Terraform ID hash and are dropped
 	// from the Get output by redaction. Only exact "string" schema types
-	// are accepted; string[] secret properties are not supported here.
+	// are accepted here; string[] secret properties use PropertiesWOList.
 	PropertiesWO map[string]string
+
+	// PropertiesWOList maps a string[]-typed DSC property name to its
+	// secret values (the properties_wo_list write-only channel, issue
+	// #660). Same transport and redaction guarantees as PropertiesWO, and
+	// the names are excluded from the Terraform ID hash identically. Only
+	// exact "string[]" schema types are accepted; a property may be
+	// supplied through exactly one write-only channel.
+	PropertiesWOList map[string][]string
 
 	// SecretPropertyNames lists additional property names (case-insensitive)
 	// whose values must be dropped from the Get output even when no value
