@@ -51,6 +51,31 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_certificate` (#686): PFX private-key cleanup no longer
+  silently orphans unsupported key types or keys shared across
+  stores. Private-key removal now returns a structured outcome
+  (`deleted` / `unsupported:<key type>` / failure): a generic
+  CNG/CSP-backed deletion path is attempted for key types without a
+  typed RSA/ECDSA accessor, and keys with no deletion API are
+  threaded into `cleanup_failed_thumbprints` plus
+  `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
+  provider warning naming thumbprint and key type on a successful
+  create, and in the error diagnostic context on a failed create
+  (`already_exists`, `Add` failures). Destroy likewise warns naming
+  thumbprint and key type for an unsupported key instead of looking
+  like a clean deletion. The sharing guard now enumerates every
+  enumerable store in both locations (custom stores via `Cert:`
+  discovery, well-known names as fallback, the target store always
+  included; fail-closed skip + report when enumeration fails), a
+  genuinely keyless stored certificate never protects a candidate
+  so the `already_exists` keyless-leaf path removes its
+  just-imported container, and same-key duplicates are deleted
+  once without a false cleanup failure. Known limit: keys
+  persisted by a bundle import that throws before the collection
+  materialises cannot be enumerated through the managed API on
+  PS 5.1/.NET Framework and may remain on the host — audit the
+  key stores manually (see the `windows_certificate` resource
+  docs). No configuration change is required.
 - `windows_firewall_profile` (#685): the lockout guard's service axis
   now probes the Windows service owning this session's `sshd`
   (session-verified listener / session ancestry) instead of only
