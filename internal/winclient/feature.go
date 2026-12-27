@@ -159,6 +159,13 @@ type installDataPayload struct {
 	Success         bool                `json:"success"`
 	ExitCode        string              `json:"exit_code"`
 	RebootScheduled bool                `json:"reboot_scheduled"`
+	// MissingSubfeatures is present only on the install payload (#652):
+	// the requested sub-features/management tools the script post-check
+	// still found not converged (empty when converged). The uninstall
+	// payload never carries it. flexibleStringList absorbs the bare
+	// string PowerShell's ConvertTo-Json can collapse a one-element
+	// array to, so a legacy/stubbed payload can never fail to parse.
+	MissingSubfeatures flexibleStringList `json:"missing_subfeatures"`
 }
 
 func toFeatureInfo(d *featureDataPayload) *FeatureInfo {
@@ -294,6 +301,76 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   }
   $f = Get-WindowsFeature -Name $Name -ErrorAction Stop
   $pending = Test-PendingReboot -or $restartNeeded
+  # Post-install sub-feature post-condition (#652): an Installed parent
+  # can still carry not-installed sub-features (verified on LAB 203,
+  # Server 2025: Web-Server Installed with Web-Ftp-Server Available),
+  # so trusting the parent re-read alone records requested work as
+  # converged and no later plan retries it. Re-resolve the recursive
+  # SubFeatures tree with the same worklist idiom as the #662
+  # pending-work predicate above (a string[] of names, not objects;
+  # seen-set dedupe; nested names enqueued) and collect every in-scope
+  # node that has not converged. Scope: $IncludeSub requires ALL
+  # recursive sub-features; $IncludeMgmt alone requires only DIRECT
+  # children of the parent (depth 1) whose names match
+  # *Mgmt*/*Management* (-like is case-insensitive) — NOT every
+  # *Mgmt*-named descendant. LAB 203 evidence: with Web-Server
+  # installed, Install-WindowsFeature -Name Web-Server
+  # -IncludeManagementTools -WhatIf reports Success/NoChangeNeeded
+  # (nothing pending) while Web-Mgmt-Compat and Web-Mgmt-Service
+  # (depth-2 descendants of Web-Mgmt-Tools) remain Available:
+  # -IncludeManagementTools installs only the manifest-applicable
+  # (direct) management tools, so a recursive *Mgmt* check would fail
+  # every mgmt-only apply forever naming Compat/Service. Depth is
+  # tracked in the parallel $postDepths queue (the parent's direct
+  # children seed at depth 1, enqueued children at depth+1);
+  # traversal still enqueues nested names in both modes and the scope
+  # predicate alone decides what must converge. Neither flag skips
+  # the check entirely (parent-only, as before); mgmt-only descendants
+  # and management tools not reachable via this SubFeatures tree
+  # (e.g. separate RSAT-style features) are not covered by the
+  # post-check — a documented limitation; -IncludeManagementTools
+  # still installs them. Converged means
+  # InstallState=Installed, or InstallPending when the install result
+  # itself reports a pending restart ($restartNeeded from
+  # RestartNeeded, or a SuccessRestartRequired-family ExitCode): only
+  # then will the pending reboot finish the install. Every other state
+  # (Available, Removed, RemovePending, UninstallPending, empty) is
+  # missing. Returning here, before the deferred-reboot block below,
+  # means a post-check failure never schedules a reboot.
+  $missing = @()
+  if ($IncludeSub -or $IncludeMgmt) {
+    $restartPending = ($restartNeeded -or ($exitCode -like '*RestartRequired*'))
+    $postNames = @()
+    $postDepths = @()
+    if ($f -and $f.SubFeatures) {
+      $postNames = @($f.SubFeatures)
+      foreach ($seedName in $postNames) { $postDepths += 1 }
+    }
+    $postSeen = @{}
+    while ($postNames.Count -gt 0) {
+      $postName = [string]$postNames[0]
+      $postDepth = [int]$postDepths[0]
+      $postNames = @($postNames | Select-Object -Skip 1)
+      $postDepths = @($postDepths | Select-Object -Skip 1)
+      if ($postSeen.Contains($postName)) { continue }
+      $postSeen[$postName] = $true
+      $sf = Get-WindowsFeature -Name $postName -ErrorAction Stop
+      if ($sf.SubFeatures) {
+        $postNames += @($sf.SubFeatures)
+        foreach ($childName in @($sf.SubFeatures)) { $postDepths += ($postDepth + 1) }
+      }
+      $inScope = $IncludeSub -or ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))
+      if (-not $inScope) { continue }
+      $sfState = [string]$sf.InstallState
+      $converged = ($sfState -eq 'Installed') -or ($sfState -eq 'InstallPending' -and $restartPending)
+      if (-not $converged) { $missing += $postName }
+    }
+    if ($missing.Count -gt 0) {
+      $missingJoined = ($missing -join ',')
+      Emit-Err 'install_failed' ("Feature '" + $Name + "' did not converge: requested sub-features/management tools are not installed after install (post-check): " + $missingJoined + ". Retry the apply; if it persists, check the ServerManager/DISM logs on the host.") @{ name = $Name; phase = 'postcheck'; missing_subfeatures = $missingJoined }
+      return
+    }
+  }
   # Deferred reboot (#200): when the caller opted in ($Restart), the cmdlet
   # result above reports RestartNeeded, and the operation succeeded ($success),
   # schedule a detached reboot 60s out so it lands after this resource's
@@ -319,6 +396,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
     success = [bool]$success
     exit_code = [string]$exitCode
     reboot_scheduled = [bool]$rebootScheduled
+    missing_subfeatures = @($missing)
   })
 }
 `
@@ -361,6 +439,26 @@ func (f *FeatureClient) Install(ctx context.Context, in FeatureInput) (*FeatureI
 		}
 		return nil, nil, NewFeatureError(FeatureErrorInstallFailed,
 			fmt.Sprintf("install of feature %q did not converge: Success=%v, ExitCode=%q, observed install_state=%q (retry the apply; if it persists, check the ServerManager/DISM logs on the host)", in.Name, payload.Success, payload.ExitCode, ectx["install_state"]),
+			nil, ectx)
+	}
+	// #652 post-condition (defence in depth): the script normally
+	// Emit-Errs install_failed/phase=postcheck itself when requested
+	// sub-features/management tools have not converged, but a stubbed
+	// or legacy payload still Emit-OKing with a non-empty
+	// missing_subfeatures list must fail the same way here instead of
+	// recording the request as applied. Parent semantics above are
+	// unchanged; with neither flag set the payload list is ignored.
+	if (in.IncludeSubFeatures || in.IncludeManagementTools) && len(payload.MissingSubfeatures) > 0 {
+		missingJoined := strings.Join(payload.MissingSubfeatures, ",")
+		ectx := map[string]string{
+			"name":                in.Name,
+			"exit_code":           payload.ExitCode,
+			"install_state":       info.InstallState,
+			"phase":               "postcheck",
+			"missing_subfeatures": missingJoined,
+		}
+		return nil, nil, NewFeatureError(FeatureErrorInstallFailed,
+			fmt.Sprintf("install of feature %q did not converge: requested sub-features/management tools are not installed after install (post-check): %s (retry the apply; if it persists, check the ServerManager/DISM logs on the host)", in.Name, missingJoined),
 			nil, ectx)
 	}
 	return info, &InstallResult{
