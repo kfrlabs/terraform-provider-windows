@@ -158,7 +158,7 @@ type agentConnGuard struct {
 	sock    string
 	timeout time.Duration
 	// dialFn replaces the real unix dial in tests; nil = dial sock.
-	dialFn func() (net.Conn, error)
+	dialFn func(ctx context.Context) (net.Conn, error)
 
 	mu        sync.Mutex
 	client    agent.Agent
@@ -166,6 +166,10 @@ type agentConnGuard struct {
 	closed    bool
 	connPtr   atomic.Pointer[net.Conn]
 	dialBound atomic.Int64 // unix-nano earliest in-flight dial bound; 0 = none, 1 = interrupt poison
+	// dialCancel is the cancel func of an in-flight dial (if any),
+	// published so interrupt() can abort a wedged re-dial lock-free
+	// instead of letting it run to the full timeout (#663).
+	dialCancel atomic.Pointer[context.CancelFunc]
 	// cancelGen increments on every interrupt(); an operation captures
 	// it before waiting on mu and fails fast if it changed meanwhile
 	// (its dial was cancelled while queued), instead of running to a
@@ -258,20 +262,80 @@ func (g *agentConnGuard) interrupt() {
 	if p := g.connPtr.Load(); p != nil {
 		_ = (*p).SetDeadline(time.Now().Add(-time.Second))
 	}
+	// Poison FIRST, then abort an in-flight (re-)dial (#663): the
+	// dial has no connection to deadline yet, so without cancelling
+	// it a wedged re-dial would block until its own deadline instead
+	// of the interrupt. Poisoning before loading dialCancel pairs
+	// with the re-check after publish in dialLocked to close the
+	// lost-wakeup window: an interrupt landing between that dial's
+	// pre-check and its cancel publish is either seen by the
+	// re-check (poison stored first), or — if it stores poison after
+	// the re-check — necessarily loads the already-published cancel
+	// and calls it.
 	g.dialBound.Store(1)
+	if cancelPtr := g.dialCancel.Load(); cancelPtr != nil && *cancelPtr != nil {
+		(*cancelPtr)()
+	}
 	g.cancelGen.Add(1)
 }
 
 // dialLocked (re)dials the agent socket and rebuilds the pipelined
-// client. g.mu must be held.
-func (g *agentConnGuard) dialLocked() error {
+// client. g.mu must be held. The dial runs under a context bounded
+// by deadline (zero = now+timeout): a re-dial passes the operation
+// deadline (opDeadline) so it cannot outlive the dial that triggered
+// it, and interrupt() cancels the context to abort a wedged dial
+// promptly (#663).
+func (g *agentConnGuard) dialLocked(deadline time.Time) error {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(g.timeout)
+	}
+	// Pre-dial poison check: an interrupt that landed before this
+	// dial started aborts it immediately (consuming the poison)
+	// instead of installing a fresh connection the interrupted
+	// operation would only tear down.
+	if g.dialBound.Load() == 1 {
+		g.dialBound.CompareAndSwap(1, 0)
+		return errors.New("winclient: ssh-agent operation aborted (dial context cancelled)")
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	// Publish the cancel so interrupt() can abort this dial while it
+	// is in flight; clear it only if it is still ours.
+	g.dialCancel.Store(&cancel)
+	defer func() {
+		g.dialCancel.CompareAndSwap(&cancel, nil)
+		cancel()
+	}()
+	// Re-check the poison immediately after publishing the cancel:
+	// an interrupt that landed between the pre-dial check above and
+	// this publish missed the first check, and because interrupt()
+	// stores the poison before loading dialCancel it either is
+	// visible here or will load and call this cancel. Either way
+	// the dial is aborted without dialing instead of running to
+	// its deadline, and the poison is consumed here so it does not
+	// spuriously fail the next dial (#663).
+	if g.dialBound.Load() == 1 {
+		cancel()
+		g.dialBound.CompareAndSwap(1, 0)
+		return errors.New("winclient: ssh-agent operation aborted (dial context cancelled)")
+	}
 	var conn net.Conn
 	var err error
 	if g.dialFn != nil {
-		conn, err = g.dialFn()
+		conn, err = g.dialFn(ctx)
 	} else {
 		d := net.Dialer{Timeout: g.timeout}
-		conn, err = d.DialContext(context.Background(), "unix", g.sock) //nolint:gosec // dialing the operator-configured ssh-agent socket is intended
+		conn, err = d.DialContext(ctx, "unix", g.sock) //nolint:gosec // dialing the operator-configured ssh-agent socket is intended
+	}
+	// Aborted dial (interrupt poison, or the deadline/cancellation
+	// fired while dialing): do not install the connection. Checked
+	// before the error wrap so the poison is consumed here and the
+	// next operation re-dials cleanly instead of failing again.
+	if g.dialBound.Load() == 1 || ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		g.dialBound.CompareAndSwap(1, 0)
+		return errors.New("winclient: ssh-agent operation aborted (dial context cancelled)")
 	}
 	if err != nil {
 		return fmt.Errorf("winclient: connect to ssh-agent at %s: %w", g.sock, err)
@@ -330,7 +394,7 @@ func (g *agentConnGuard) withDeadlineFor(wantConn *net.Conn, fn func() error) er
 		return errors.New("winclient: ssh-agent signer is stale (connection replaced)")
 	}
 	if g.broken || g.client == nil {
-		if err := g.dialLocked(); err != nil {
+		if err := g.dialLocked(g.opDeadline()); err != nil {
 			return err
 		}
 	}
@@ -440,7 +504,7 @@ func agentAuthMethod(timeout time.Duration) (ssh.AuthMethod, *agentConnGuard, er
 		timeout = defaultAgentTimeout
 	}
 	guard := &agentConnGuard{sock: sock, timeout: timeout}
-	if err := guard.dialLocked(); err != nil {
+	if err := guard.dialLocked(time.Time{}); err != nil {
 		return nil, nil, err
 	}
 	return ssh.PublicKeysCallback(guard.signers), guard, nil

@@ -1307,7 +1307,7 @@ func TestAgentSignerWrapperForwardsAlgorithm(t *testing.T) {
 // recover against a healthy agent instead of failing forever.
 func TestAgentGuardRecoversAfterTimeout(t *testing.T) {
 	var healthy atomic.Bool
-	dialFn := func() (net.Conn, error) {
+	dialFn := func(ctx context.Context) (net.Conn, error) {
 		clientEnd, serverEnd := net.Pipe()
 		if !healthy.Load() {
 			// Wedged: drain requests, never reply.
@@ -1523,7 +1523,7 @@ func TestAgentGuardStaleWrapperDoesNotKillLiveConn(t *testing.T) {
 	gen := atomic.Int32{}
 	var mu sync.Mutex
 	var ends []net.Conn
-	dialFn := func() (net.Conn, error) {
+	dialFn := func(ctx context.Context) (net.Conn, error) {
 		clientEnd, serverEnd := net.Pipe()
 		serveFakeAgent(t, serverEnd, pub)
 		mu.Lock()
@@ -1569,4 +1569,194 @@ func TestAgentGuardStaleWrapperDoesNotKillLiveConn(t *testing.T) {
 		t.Error("guard must remain usable after a stale-wrapper failure")
 	}
 	_ = ends
+}
+
+// #663: a re-dial during an operation must be bounded by the
+// operation deadline (the dial-bound hint), not by the full
+// cfg.Timeout: a wedged re-dial under a short dial hint must fail
+// at the hint.
+func TestAgentGuardRedialBoundedByDialHint(t *testing.T) {
+	var recorded time.Time
+	dialFn := func(ctx context.Context) (net.Conn, error) {
+		if dl, ok := ctx.Deadline(); ok {
+			recorded = dl
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 5 * time.Second, broken: true, dialFn: dialFn}
+	defer guard.Close()
+
+	hintCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	hint, _ := hintCtx.Deadline()
+	undo := guard.noteDialContext(hintCtx)
+	defer undo()
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("signers against a wedged re-dial must error at the dial hint")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("re-dial was not bounded by the dial hint (#663)")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("re-dial took %v, want bounded by the 150ms hint (well under the 5s timeout)", elapsed)
+	}
+	if recorded.IsZero() {
+		t.Fatal("dial context carried no deadline")
+	}
+	if recorded.Before(hint.Add(-100*time.Millisecond)) || recorded.After(hint.Add(100*time.Millisecond)) {
+		t.Errorf("dial deadline = %v, want approx the hint %v", recorded, hint)
+	}
+	if !guard.broken || guard.client != nil {
+		t.Errorf("guard must stay broken with no client after an aborted re-dial (broken=%v client=%v)", guard.broken, guard.client)
+	}
+}
+
+// #663: interrupt() must abort an in-flight re-dial promptly via
+// its context, not just deadline the old connection: the dial has
+// no connection yet.
+func TestAgentGuardInterruptAbortsInflightRedial(t *testing.T) {
+	_, _, pub := newTestKey(t)
+	entered := make(chan struct{}, 1)
+	dialFn := func(ctx context.Context) (net.Conn, error) {
+		entered <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 5 * time.Second, broken: true, dialFn: dialFn}
+	undo := guard.noteDialContext(context.Background())
+	defer undo()
+	defer guard.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := guard.signers()
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("re-dial did not start")
+	}
+	guard.interrupt()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("interrupted re-dial must error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("interrupt() did not abort the in-flight re-dial (#663)")
+	}
+	if !guard.broken || guard.client != nil {
+		t.Errorf("guard must stay broken with no client after an interrupted re-dial (broken=%v client=%v)", guard.broken, guard.client)
+	}
+
+	// The poison must have been consumed by the aborted dial:
+	// swapping in a healthy dialer lets the next operation re-dial
+	// cleanly.
+	guard.dialFn = func(ctx context.Context) (net.Conn, error) {
+		clientEnd, serverEnd := net.Pipe()
+		serveFakeAgent(t, serverEnd, pub)
+		return clientEnd, nil
+	}
+	signers, err := guard.signers()
+	if err != nil {
+		t.Fatalf("guard must recover by re-dialing after an interrupted dial: %v", err)
+	}
+	if len(signers) != 1 {
+		t.Errorf("healthy agent must yield one signer, got %d", len(signers))
+	}
+}
+
+// #663: the initial dial (agentAuthMethod) passes a zero deadline,
+// which dialLocked turns into now+timeout.
+func TestAgentGuardInitialDialBoundByTimeout(t *testing.T) {
+	clientEnd, serverEnd := net.Pipe()
+	defer serverEnd.Close()
+	var recorded time.Time
+	dialFn := func(ctx context.Context) (net.Conn, error) {
+		if dl, ok := ctx.Deadline(); ok {
+			recorded = dl
+		}
+		return clientEnd, nil
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 300 * time.Millisecond, dialFn: dialFn}
+	defer guard.Close()
+
+	start := time.Now()
+	guard.mu.Lock()
+	err := guard.dialLocked(time.Time{})
+	guard.mu.Unlock()
+	if err != nil {
+		t.Fatalf("dialLocked(zero deadline): %v", err)
+	}
+	if recorded.IsZero() {
+		t.Fatal("dial context carried no deadline")
+	}
+	if lo, hi := start.Add(250*time.Millisecond), start.Add(2*time.Second); recorded.Before(lo) || recorded.After(hi) {
+		t.Errorf("initial dial deadline = %v, want in [%v, %v]", recorded, lo, hi)
+	}
+	if guard.client == nil || guard.broken || guard.curConn() == nil {
+		t.Errorf("client must be installed after a successful initial dial (client installed=%v broken=%v conn=%v)", guard.client != nil, guard.broken, guard.curConn())
+	}
+}
+
+// #663: a preset interrupt poison must abort dialLocked without
+// dialing at all, and consuming it must let the next dial proceed.
+// (The publish-window race itself has no deterministic injection
+// point and is covered by code inspection plus the suite above;
+// this covers the pre-dial poison path it shares.)
+func TestAgentGuardDialLockedPoisonedSkipsDial(t *testing.T) {
+	var calls atomic.Int32
+	dialFn := func(ctx context.Context) (net.Conn, error) {
+		calls.Add(1)
+		clientEnd, serverEnd := net.Pipe()
+		_ = serverEnd.Close()
+		return clientEnd, nil
+	}
+	guard := &agentConnGuard{sock: "unused", timeout: 5 * time.Second, broken: true, dialFn: dialFn}
+	defer guard.Close()
+	guard.dialBound.Store(1)
+
+	guard.mu.Lock()
+	err := guard.dialLocked(time.Time{})
+	guard.mu.Unlock()
+	if err == nil {
+		t.Fatal("poisoned dialLocked must abort")
+	}
+	if !strings.Contains(err.Error(), "ssh-agent operation aborted (dial context cancelled)") {
+		t.Errorf("poisoned dialLocked error = %v, want the aborted-phrasing error", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Errorf("poisoned dialLocked must not dial, dialFn called %d times", got)
+	}
+	if got := guard.dialBound.Load(); got != 0 {
+		t.Errorf("poison must be consumed by the aborted dial, dialBound = %d", got)
+	}
+	if !guard.broken || guard.client != nil {
+		t.Errorf("guard must stay broken with no client after a poisoned dial (broken=%v client=%v)", guard.broken, guard.client)
+	}
+
+	// Poison consumed: the next dial proceeds and installs a client.
+	guard.mu.Lock()
+	err = guard.dialLocked(time.Time{})
+	guard.mu.Unlock()
+	if err != nil {
+		t.Fatalf("dial after poison consumption must proceed: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("unpoisoned dialLocked must dial once, dialFn called %d times", got)
+	}
+	if guard.client == nil || guard.broken {
+		t.Errorf("client must be installed after a successful dial (client installed=%v broken=%v)", guard.client != nil, guard.broken)
+	}
 }
