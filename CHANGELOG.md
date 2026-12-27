@@ -51,6 +51,26 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_winget_package`, `windows_legacy_package`,
+  `windows_language_pack` (#652): uninstall/apply no longer trust a bare
+  exit code. Winget uninstall now re-reads the package after an
+  acceptable exit code (0 or `NO_APPLICATIONS_FOUND`) and fails as
+  `uninstall_not_converged` when the package is still detected, instead
+  of reporting a converged destroy. Legacy-package MSI uninstall now
+  confirms the product is gone (Uninstall entry absent, or MSI
+  `ProductState` no longer installed when an entry key remains) before
+  reporting success or deleting the uninstall log; a product that is
+  still installed fails as `still_installed` with the log retained, and
+  a retry whose msiexec exits 1605 (product already gone, empty
+  Uninstall key left) takes the same confirmation path instead of
+  failing as `exit_code_invalid`. In both cases the resource stays in
+  state so a retry can converge it.
+  Language-pack apply now also verifies that requested
+  Speech/Handwriting/OCR optionals are installed, failing as
+  `install_failed` (post-check) naming the missing capabilities when
+  they are not. Reboot-required results are exempt from the new
+  confirmation checks: winget reboot exit codes and MSI exit code 3010
+  still succeed without a re-read.
 - `windows_domain_membership` (#647): empty `password`/`password_wo`
   values are now rejected at plan time, and any configured
   `password_wo` (even empty, as defence in depth) purges the persisted

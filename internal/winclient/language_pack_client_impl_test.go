@@ -804,6 +804,110 @@ func TestLanguagePackApply_NotInstalledAfterApply556(t *testing.T) {
 	}
 }
 
+// #652: requested Speech/OCR optionals absent from the live payload must
+// fail Create as install_failed naming the missing capabilities (delete-
+// side naming convention), while an unrequested optional (handwriting
+// here) is never required nor named.
+func TestLanguagePackCreate_RequestedOptionalsMissing652(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		// Installed Basic pack, but every optional flag is false.
+		return lpOKEnvelope(t, lpLiveData("fr-FR", true)), "", nil
+	})()
+	lp := newLPTestClient(t)
+	_, err := lp.Create(context.Background(), LanguagePackInput{
+		Language: "fr-FR", InstallViaCapability: true,
+		InstallSpeech: true, InstallOCR: true,
+	})
+	if !IsLanguagePackError(err, LanguagePackErrorInstallFailed) {
+		t.Fatalf("expected install_failed for requested-but-absent optionals, got %v", err)
+	}
+	for _, want := range []string{
+		"Language.Speech~~~fr-FR~0.0.1.0",
+		"Language.OCR~~~fr-FR~0.0.1.0",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("create error must name missing capability %q, got: %v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "Language.Handwriting~~~fr-FR") {
+		t.Errorf("unrequested handwriting must not be named as missing, got: %v", err)
+	}
+	var lpe *LanguagePackError
+	if !errors.As(err, &lpe) {
+		t.Fatalf("expected a LanguagePackError, got %T", err)
+	}
+	if lpe.Context["phase"] != "postcheck" {
+		t.Errorf("context phase = %q, want postcheck (context %v)", lpe.Context["phase"], lpe.Context)
+	}
+	if !strings.Contains(lpe.Context["capability"], "Language.Speech~~~fr-FR~0.0.1.0") {
+		t.Errorf("context capability must name the missing capabilities, got %v", lpe.Context)
+	}
+}
+
+// #652: the same requested-optional post-condition guards Update.
+func TestLanguagePackUpdate_RequestedOptionalsMissing652(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lpOKEnvelope(t, lpLiveData("fr-FR", true)), "", nil
+	})()
+	lp := newLPTestClient(t)
+	_, err := lp.Update(context.Background(), LanguagePackInput{
+		Language: "fr-FR", InstallViaCapability: true,
+		InstallSpeech: true, InstallHandwriting: true,
+	})
+	if !IsLanguagePackError(err, LanguagePackErrorInstallFailed) {
+		t.Fatalf("expected install_failed for requested-but-absent optionals, got %v", err)
+	}
+	for _, want := range []string{
+		"Language.Speech~~~fr-FR~0.0.1.0",
+		"Language.Handwriting~~~fr-FR~0.0.1.0",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("update error must name missing capability %q, got: %v", want, err)
+		}
+	}
+}
+
+// #652: optionals that were not requested are never required -- absent
+// speech/handwriting/OCR live flags still converge on Create and Update.
+func TestLanguagePackApply_UnrequestedOptionalsAbsent652(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lpOKEnvelope(t, lpLiveData("fr-FR", true)), "", nil
+	})()
+	lp := newLPTestClient(t)
+	if _, err := lp.Create(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true}); err != nil {
+		t.Fatalf("Create with unrequested absent optionals must succeed, got %v", err)
+	}
+	if _, err := lp.Update(context.Background(), LanguagePackInput{Language: "fr-FR", InstallViaCapability: true}); err != nil {
+		t.Fatalf("Update with unrequested absent optionals must succeed, got %v", err)
+	}
+}
+
+// #652: requested optionals that are live converge normally.
+func TestLanguagePackApply_RequestedOptionalsPresent652(t *testing.T) {
+	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		data := lpLiveData("fr-FR", true)
+		data["speech_installed"] = true
+		data["handwriting_installed"] = true
+		data["ocr_installed"] = true
+		return lpOKEnvelope(t, data), "", nil
+	})()
+	lp := newLPTestClient(t)
+	in := LanguagePackInput{
+		Language: "fr-FR", InstallViaCapability: true,
+		InstallSpeech: true, InstallHandwriting: true, InstallOCR: true,
+	}
+	st, err := lp.Create(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Create with requested optionals present must succeed, got %v", err)
+	}
+	if st == nil || !st.SpeechInstalled || !st.HandwritingInstalled || !st.OCRInstalled {
+		t.Errorf("expected all optional live flags mirrored, got %+v", st)
+	}
+	if _, err := lp.Update(context.Background(), in); err != nil {
+		t.Fatalf("Update with requested optionals present must succeed, got %v", err)
+	}
+}
+
 // Delete payload reporting still-installed=true must fail as remove_failed.
 func TestLanguagePackDelete_StillInstalled556(t *testing.T) {
 	defer stubLPRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
@@ -921,6 +1025,44 @@ func TestLanguagePackScripts_PostConditions556(t *testing.T) {
 	}
 	if !strings.Contains(psLanguagePackDeleteBody, narrowed) {
 		t.Error("delete DISM match must require tag AND Language*Pack token (#556 MEDIUM 3)")
+	}
+}
+
+// Script-content pins (#652): the apply post-check keeps the Basic
+// installed check first, then requires each requested optional's live
+// flag ($WantSpeech/$WantHW/$WantOCR), naming missing capabilities with
+// the delete-side Language.<Kind>~~~<tag>~0.0.1.0 convention, all before
+// the success Emit-OK $live.
+func TestLanguagePackScripts_PostConditions652(t *testing.T) {
+	for _, want := range []string{
+		"if ($WantSpeech -and -not $live['speech_installed'])",
+		"if ($WantHW -and -not $live['handwriting_installed'])",
+		"if ($WantOCR -and -not $live['ocr_installed'])",
+		"'Language.Speech~~~' + $Tag + '~0.0.1.0'",
+		"'Language.Handwriting~~~' + $Tag + '~0.0.1.0'",
+		"'Language.OCR~~~' + $Tag + '~0.0.1.0'",
+		"$missingOpt",
+	} {
+		if !strings.Contains(psLanguagePackApplyBody, want) {
+			t.Errorf("apply body is missing %q (#652)", want)
+		}
+	}
+	basicIdx := strings.Index(psLanguagePackApplyBody, "if (-not $live['installed'])")
+	speechIdx := strings.Index(psLanguagePackApplyBody, "if ($WantSpeech -and -not $live['speech_installed'])")
+	hwIdx := strings.Index(psLanguagePackApplyBody, "if ($WantHW -and -not $live['handwriting_installed'])")
+	ocrIdx := strings.Index(psLanguagePackApplyBody, "if ($WantOCR -and -not $live['ocr_installed'])")
+	emitIdx := strings.Index(psLanguagePackApplyBody, "Emit-OK $live")
+	if basicIdx < 0 || speechIdx < 0 || hwIdx < 0 || ocrIdx < 0 || emitIdx < 0 {
+		t.Fatalf("apply body is missing post-check markers (basic=%d speech=%d hw=%d ocr=%d emit=%d)", basicIdx, speechIdx, hwIdx, ocrIdx, emitIdx)
+	}
+	if basicIdx >= speechIdx || speechIdx >= hwIdx || hwIdx >= ocrIdx || ocrIdx >= emitIdx {
+		t.Errorf("Basic check must be first, then requested optionals, then Emit-OK $live (basic=%d speech=%d hw=%d ocr=%d emit=%d)", basicIdx, speechIdx, hwIdx, ocrIdx, emitIdx)
+	}
+	// The missing-optionals failure is an install_failed postcheck emit
+	// between the Basic check and the success envelope.
+	postRegion := psLanguagePackApplyBody[speechIdx:emitIdx]
+	if !strings.Contains(postRegion, "Emit-Err 'install_failed'") || !strings.Contains(postRegion, "phase = 'postcheck'") {
+		t.Error("missing-optionals failure must Emit-Err install_failed with phase=postcheck before Emit-OK $live (#652)")
 	}
 }
 
