@@ -51,6 +51,13 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_domain_membership` (#647): empty `password`/`password_wo`
+  values are now rejected at plan time, and any configured
+  `password_wo` (even empty, as defence in depth) purges the persisted
+  password from state instead of resurrecting it. Operators who
+  switched to `password_wo` should verify their state contains no
+  `join_credential.password` and rotate the credential if it lingered
+  in shared state.
 - `windows_firewall_rule` (#648): the anti-lockout guard now refuses
   updates that narrow the scope (profile, local/remote address, remote
   port, program, service, interface type) of an inbound Allow rule

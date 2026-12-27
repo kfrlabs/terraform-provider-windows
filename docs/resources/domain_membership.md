@@ -167,10 +167,10 @@ Optional:
 
 - `password` (String, Sensitive) Domain password. Sensitive on the wire but persisted in `terraform.tfstate`. Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. Action input only — rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when `unjoin_on_destroy` is `true`.
 
-The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
+The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline. An empty string is rejected at plan time.
 - `password_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only domain password (TPF v1.14+ WriteOnly). The plaintext is never persisted in `terraform.tfstate` — the framework drops it from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). Action input only — changing it no longer forces replacement; on its own it produces no plan change and has no remote effect.
 
-The value must not contain carriage return or line feed characters (rejected at plan time against the configured value): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
+The value must not contain carriage return or line feed characters (rejected at plan time against the configured value): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline. An empty string is rejected at plan time.
 
 
 <a id="nestedatt--timeouts"></a>

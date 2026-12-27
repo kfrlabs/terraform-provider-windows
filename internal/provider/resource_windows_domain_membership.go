@@ -212,15 +212,17 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 					"password": schema.StringAttribute{
 						Optional:    true,
 						Sensitive:   true,
-						Description: "Domain password. Sensitive on the wire but persisted in terraform.tfstate. Required (instead of password_wo) when unjoin_on_destroy is true, because the WriteOnly value is unavailable at destroy time. Action input only: rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when unjoin_on_destroy is true.",
+						Description: "Domain password. Sensitive on the wire but persisted in terraform.tfstate. Required (instead of password_wo) when unjoin_on_destroy is true, because the WriteOnly value is unavailable at destroy time. Action input only: rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when unjoin_on_destroy is true. Empty strings are rejected at plan time.",
 						MarkdownDescription: "Domain password. Sensitive on the wire but persisted in `terraform.tfstate`. " +
 							"Required (instead of `password_wo`) when `unjoin_on_destroy` is `true`, because the WriteOnly value is unavailable at destroy time. " +
 							"Action input only — rotating it is an in-place, state-only update with no remote change or reboot; the rotated value is persisted in state for a future unjoin when `unjoin_on_destroy` is `true`.\n\n" +
 							"The value must not contain carriage return or line feed characters " +
 							"(rejected at plan time): secrets are read with `ReadLine()`, so anything " +
 							"from the first line break on would be silently truncated. If the value " +
-							"comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.",
+							"comes from `file()`, wrap it with `trimspace()` to strip the trailing newline. " +
+							"An empty string is rejected at plan time.",
 						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
 							secretNoLineBreakValidator{},
 						},
 					},
@@ -228,7 +230,7 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 						Optional:    true,
 						Sensitive:   true,
 						WriteOnly:   true,
-						Description: "Write-only domain password (TPF v1.14+ WriteOnly). Never persisted in state. Cannot be combined with unjoin_on_destroy. Action input only: changing it no longer forces replacement; on its own it produces no plan change and has no remote effect.",
+						Description: "Write-only domain password (TPF v1.14+ WriteOnly). Never persisted in state. Cannot be combined with unjoin_on_destroy. Action input only: changing it no longer forces replacement; on its own it produces no plan change and has no remote effect. Empty strings are rejected at plan time.",
 						MarkdownDescription: "Write-only domain password (TPF v1.14+ WriteOnly). " +
 							"The plaintext is never persisted in `terraform.tfstate` — the framework drops it " +
 							"from state automatically. Cannot be combined with `unjoin_on_destroy` (the WriteOnly value is unavailable at destroy time). " +
@@ -237,8 +239,10 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 							"(rejected at plan time against the configured value): secrets are read " +
 							"with `ReadLine()`, so anything from the first line break on would be " +
 							"silently truncated. If the value comes from `file()`, wrap it with " +
-							"`trimspace()` to strip the trailing newline.",
+							"`trimspace()` to strip the trailing newline. " +
+							"An empty string is rejected at plan time.",
 						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
 							secretNoLineBreakValidator{},
 						},
 					},
@@ -942,11 +946,12 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 // lands in state: password_wo is forced to null. The persisted password
 // is resolved Config-aware (mirroring effectiveDomainPassword and the
 // windows_service Update pattern): a known plan password is stored as-is
-// (covering rotation and a password_wo -> password switch-back); a
-// configured password_wo purges any prior password so it is never
-// resurrected; otherwise the prior state value is kept (preserving the
-// unknown-password and Config-absent paths). The username always comes
-// from the plan.
+// (covering rotation and a password_wo -> password switch-back); any
+// configured (known) password_wo — even an empty string, which the
+// schema validators reject at plan time — purges any prior password so
+// it is never resurrected; otherwise the prior state value is kept
+// (preserving the unknown-password and Config-absent paths). The
+// username always comes from the plan.
 func domainMembershipCredentialForState(ctx context.Context, diags *diag.Diagnostics, planCred, priorCred, configCred types.Object) types.Object {
 	var plan, prior, config windowsDomainMembershipCredentialModel
 	if !planCred.IsNull() && !planCred.IsUnknown() {
@@ -973,9 +978,10 @@ func domainMembershipCredentialForState(ctx context.Context, diags *diag.Diagnos
 	switch {
 	case !plan.Password.IsNull() && !plan.Password.IsUnknown():
 		// Known plan password: store it (rotation / switch-back).
-	case !config.PasswordWO.IsNull() && !config.PasswordWO.IsUnknown() && config.PasswordWO.ValueString() != "":
-		// password_wo is the configured credential: purge the persisted
-		// password instead of resurrecting the prior one.
+	case !config.PasswordWO.IsNull() && !config.PasswordWO.IsUnknown():
+		// password_wo is configured (known, even if empty as defence in
+		// depth against a plan that bypassed validation): purge the
+		// persisted password instead of resurrecting the prior one.
 		plan.Password = types.StringNull()
 	default:
 		plan.Password = prior.Password

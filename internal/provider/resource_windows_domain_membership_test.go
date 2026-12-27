@@ -1001,6 +1001,85 @@ func TestDomainMembershipUpdate_PasswordWOPurgesStatePassword(t *testing.T) {
 	}
 }
 
+// TestDomainMembershipCredentialForState_PasswordWOResolution pins
+// issue #647 directly against the purge helper (dmCredentialValue
+// cannot represent a known empty password_wo): a known empty
+// configured password_wo purges the prior persisted password, an
+// unknown configured password_wo preserves it, and a known plan
+// password still wins (switch-back).
+func TestDomainMembershipCredentialForState_PasswordWOResolution(t *testing.T) {
+	credObj := func(password, passwordWO types.String) types.Object {
+		t.Helper()
+		obj, d := types.ObjectValue(domainMembershipCredentialAttrTypes, map[string]attr.Value{
+			"username":    types.StringValue("joiner"),
+			"password":    password,
+			"password_wo": passwordWO,
+		})
+		if d.HasError() {
+			t.Fatalf("build credential object: %v", d)
+		}
+		return obj
+	}
+	for _, tc := range []struct {
+		name      string
+		plan      types.Object
+		prior     types.Object
+		config    types.Object
+		wantNull  bool
+		wantValue string
+	}{
+		{
+			name:      "empty configured password_wo purges prior password",
+			plan:      credObj(types.StringNull(), types.StringNull()),
+			prior:     credObj(types.StringValue("old-pw"), types.StringNull()),
+			config:    credObj(types.StringNull(), types.StringValue("")),
+			wantNull:  true,
+			wantValue: "",
+		},
+		{
+			name:      "unknown configured password_wo preserves prior password",
+			plan:      credObj(types.StringNull(), types.StringNull()),
+			prior:     credObj(types.StringValue("old-pw"), types.StringNull()),
+			config:    credObj(types.StringNull(), types.StringUnknown()),
+			wantNull:  false,
+			wantValue: "old-pw",
+		},
+		{
+			name:      "known plan password wins over configured password_wo",
+			plan:      credObj(types.StringValue("new-pw"), types.StringNull()),
+			prior:     credObj(types.StringNull(), types.StringNull()),
+			config:    credObj(types.StringNull(), types.StringValue("")),
+			wantNull:  false,
+			wantValue: "new-pw",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags diag.Diagnostics
+			gotObj := domainMembershipCredentialForState(context.Background(), &diags, tc.plan, tc.prior, tc.config)
+			if diags.HasError() {
+				t.Fatalf("domainMembershipCredentialForState: %v", diags)
+			}
+			var got windowsDomainMembershipCredentialModel
+			if d := gotObj.As(context.Background(), &got, basetypes.ObjectAsOptions{}); d.HasError() {
+				t.Fatalf("decode credential object: %v", d)
+			}
+			if got.Username.ValueString() != "joiner" {
+				t.Errorf("state username = %q, want joiner from plan", got.Username.ValueString())
+			}
+			if tc.wantNull {
+				if !got.Password.IsNull() {
+					t.Errorf("state password = %v (%q), want null (purged)", got.Password, got.Password.ValueString())
+				}
+			} else if got.Password.IsNull() || got.Password.IsUnknown() || got.Password.ValueString() != tc.wantValue {
+				t.Errorf("state password = %v (%q), want %q", got.Password, got.Password.ValueString(), tc.wantValue)
+			}
+			if !got.PasswordWO.IsNull() {
+				t.Errorf("state password_wo must be null, got %v", got.PasswordWO)
+			}
+		})
+	}
+}
+
 // TestDomainMembershipUpdate_PasswordSwitchBackFromWO pins the reverse
 // switch: a host joined with password_wo (no persisted password) that
 // switches back to password must persist the new password to state.
@@ -1477,4 +1556,48 @@ func TestDomainMembershipJoinPasswordWo_NoLineBreak(t *testing.T) {
 	assertSecretAttrGuarded(t,
 		path.Root("join_credential").AtName("password_wo"),
 		joinCredentialValidators(t, "password_wo"))
+}
+
+// TestDomainMembershipJoinPassword_EmptyRejected pins issue #647: an
+// empty password must fail plan validation, while non-empty, null and
+// unknown values pass (framework validators skip null/unknown).
+func TestDomainMembershipJoinPassword_EmptyRejected(t *testing.T) {
+	attrPath := path.Root("join_credential").AtName("password")
+	validators := joinCredentialValidators(t, "password")
+	resp := runSecretValidators(t, attrPath, types.StringValue(""), validators)
+	if !resp.Diagnostics.HasError() {
+		t.Errorf("join_credential.password %q must be rejected", "")
+	}
+	for name, val := range map[string]types.String{
+		"non-empty": types.StringValue("S3cret!"),
+		"null":      types.StringNull(),
+		"unknown":   types.StringUnknown(),
+	} {
+		resp := runSecretValidators(t, attrPath, val, validators)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("join_credential.password %s value must be accepted: %v", name, resp.Diagnostics)
+		}
+	}
+}
+
+// TestDomainMembershipJoinPasswordWo_EmptyRejected pins issue #647: an
+// empty password_wo must fail plan validation, while non-empty, null
+// and unknown values pass.
+func TestDomainMembershipJoinPasswordWo_EmptyRejected(t *testing.T) {
+	attrPath := path.Root("join_credential").AtName("password_wo")
+	validators := joinCredentialValidators(t, "password_wo")
+	resp := runSecretValidators(t, attrPath, types.StringValue(""), validators)
+	if !resp.Diagnostics.HasError() {
+		t.Errorf("join_credential.password_wo %q must be rejected", "")
+	}
+	for name, val := range map[string]types.String{
+		"non-empty": types.StringValue("S3cret!"),
+		"null":      types.StringNull(),
+		"unknown":   types.StringUnknown(),
+	} {
+		resp := runSecretValidators(t, attrPath, val, validators)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("join_credential.password_wo %s value must be accepted: %v", name, resp.Diagnostics)
+		}
+	}
 }
