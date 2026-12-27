@@ -826,7 +826,7 @@ func (r *windowsADUserResource) Schema(
 			// Create/Read/Update/Delete each default to adUserDefaultTimeout
 			// so a stalled AD operation surfaces a timeout diagnostic
 			// instead of blocking Terraform indefinitely.
-			"timeouts": timeouts.Attributes(ctx, adUserTimeoutsOpts),
+			"timeouts": timeoutsAttribute(ctx, adUserTimeoutsOpts),
 		},
 	}
 }
@@ -925,13 +925,13 @@ func (r *windowsADUserResource) ModifyPlan(
 		if !plan.Path.IsNull() && !plan.Path.IsUnknown() &&
 			!prior.Path.IsNull() && !prior.Path.IsUnknown() &&
 			plan.Path.ValueString() != prior.Path.ValueString() &&
-			winclient.ADUserDNsEqual(plan.Path.ValueString(), prior.Path.ValueString()) {
+			winclient.ADUserDNSEqual(plan.Path.ValueString(), prior.Path.ValueString()) {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("path"), prior.Path)...)
 		}
 		if !plan.Manager.IsNull() && !plan.Manager.IsUnknown() &&
 			!prior.Manager.IsNull() && !prior.Manager.IsUnknown() &&
 			plan.Manager.ValueString() != prior.Manager.ValueString() &&
-			winclient.ADUserDNsEqual(plan.Manager.ValueString(), prior.Manager.ValueString()) {
+			winclient.ADUserDNSEqual(plan.Manager.ValueString(), prior.Manager.ValueString()) {
 			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("manager"), prior.Manager)...)
 		}
 		return
@@ -977,7 +977,7 @@ func adUserStringChanged(planned, prior types.String) bool {
 // its prior-state value as a distinguished name (F19). Null/unknown
 // values defer to exact equality (unknown counts as changed, per
 // adUserStringChanged); known values compare canonically via
-// winclient.ADUserDNsEqual, so a spelling-only difference (bare "#"
+// winclient.ADUserDNSEqual, so a spelling-only difference (bare "#"
 // vs escaped "\#", spaces after separators, attribute-name case)
 // does not count as a move and therefore does not spuriously mark
 // distinguished_name unknown.
@@ -985,7 +985,7 @@ func adUserDNPathChanged(planned, prior types.String) bool {
 	if planned.IsNull() || planned.IsUnknown() || prior.IsNull() || prior.IsUnknown() {
 		return !planned.Equal(prior)
 	}
-	return !winclient.ADUserDNsEqual(planned.ValueString(), prior.ValueString())
+	return !winclient.ADUserDNSEqual(planned.ValueString(), prior.ValueString())
 }
 
 // adUserEnabledWithoutPassword reports whether the planned account
@@ -1369,12 +1369,12 @@ func adUserNullTimeouts() timeouts.Value {
 func adUserEchoPreferredDNSpelling(m *windowsADUserModel, preferredPath, preferredManager types.String) {
 	if !preferredPath.IsNull() && !preferredPath.IsUnknown() && preferredPath.ValueString() != "" &&
 		m.Path.ValueString() != "" &&
-		winclient.ADUserDNsEqual(preferredPath.ValueString(), m.Path.ValueString()) {
+		winclient.ADUserDNSEqual(preferredPath.ValueString(), m.Path.ValueString()) {
 		m.Path = preferredPath
 	}
 	if !preferredManager.IsNull() && !preferredManager.IsUnknown() && preferredManager.ValueString() != "" &&
 		m.Manager.ValueString() != "" &&
-		winclient.ADUserDNsEqual(preferredManager.ValueString(), m.Manager.ValueString()) {
+		winclient.ADUserDNSEqual(preferredManager.ValueString(), m.Manager.ValueString()) {
 		m.Manager = preferredManager
 	}
 }

@@ -18,6 +18,21 @@
 // The password literals are dummy complexity-satisfying values that share no
 // 3+ character substring with a configured name/given_name/surname token;
 // they are never asserted on and never logged (WriteOnly, stdin only).
+//
+// Environmental skip: GitHub's windows-latest runners have no
+// ActiveDirectory module and no domain, so every fixture Create fails
+// with __AD_MODULE_MISSING__ there. testAccADUserPreCheck therefore
+// also runs a cheap, cached-once-per-process AD probe (winclient
+// ActiveDirectory Ping: module check + Get-ADDomain) and skips with a
+// clear message when the host is demonstrably not an AD host. On a
+// real LAB DC the probe passes and the tests run normally; an
+// inconclusive probe (transport/auth) never skips — the tests then
+// fail loudly as they would without the probe. The classification is
+// the pure classifyADUserProbe in
+// resource_windows_ad_user_probe_test.go (no acceptance tag, unit
+// tested in the short build). This gate is ad_user-specific on
+// purpose: it must NOT move into the shared testAccRequireEnv, or
+// non-AD acceptance tests would stop running on CI runners.
 package provider
 
 import (
@@ -26,6 +41,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +57,7 @@ func testAccADUserPreCheck(t *testing.T) {
 		t.Skip("TF_ACC not set; skipping acceptance test")
 	}
 	testAccRequireEnv(t)
+	testAccADUserRequireADHost(t)
 }
 
 // adUserAccSAM returns a unique-enough sAMAccountName for one acceptance
@@ -50,12 +67,15 @@ func adUserAccSAM(caseCode string) string {
 	return fmt.Sprintf("tf%s%06d", caseCode, time.Now().Unix()%1_000_000)
 }
 
-// accADUserClientE builds a direct winclient for out-of-band manipulation
-// (drift simulation in PreConfig) and for CheckDestroy. ResolveFromEnv is
-// intentional, mirroring accFileClient: the public-key CI leg may provide
-// WINDOWS_PRIVATE_KEY_PATH instead of WINDOWS_PASSWORD, and the AD
-// (WINDOWS_AD_*) configuration must be honoured exactly like the provider's.
-func accADUserClientE() (winclient.ADUserClient, error) {
+// accADUserRawClientE builds the raw SSH winclient for out-of-band
+// manipulation and for the AD probe. ResolveFromEnv is intentional,
+// mirroring accFileClient: the public-key CI leg may provide
+// WINDOWS_PRIVATE_KEY_PATH instead of WINDOWS_PASSWORD, the
+// WINDOWS_INSECURE_IGNORE_HOST_KEY / WINDOWS_HOST_KEY /
+// WINDOWS_KNOWN_HOSTS host-identity settings must be honoured exactly
+// like the provider's, and the WINDOWS_AD_* second-hop configuration
+// must ride along for the AD clients built on top of it.
+func accADUserRawClientE() (*winclient.Client, error) {
 	cfg := winclient.Config{Timeout: 180 * time.Second}
 	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
 		return nil, err
@@ -64,6 +84,16 @@ func accADUserClientE() (winclient.ADUserClient, error) {
 		cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
 	}
 	c, err := winclient.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// accADUserClientE builds a direct ADUser winclient for out-of-band
+// manipulation (drift simulation in PreConfig) and for CheckDestroy.
+func accADUserClientE() (winclient.ADUserClient, error) {
+	c, err := accADUserRawClientE()
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +107,87 @@ func accADUserClient(t *testing.T) winclient.ADUserClient {
 		t.Fatalf("building AD user client: %v", err)
 	}
 	return c
+}
+
+// adUserAccProbeTimeout bounds the one-shot AD probe. Ping is a
+// module check plus one Get-ADDomain — seconds on a healthy DC — so
+// two minutes is a generous ceiling, not an expected duration; it
+// only caps a hung discovery attempt.
+const adUserAccProbeTimeout = 2 * time.Minute
+
+// Cached once per test process (sync.Once), shared by the resource
+// and data-source suites in this package: every acceptance test
+// must not pay its own probe round-trip, and all must agree on the
+// verdict.
+var (
+	adUserAccProbeOnce   sync.Once
+	adUserAccProbeResult adUserProbeVerdict
+	adUserAccProbeReason string
+)
+
+// runADUserAccProbe executes the AD probe at most once per process
+// and returns the cached classification. The probe is the
+// foundation Ping the winclient already ships: under the shared AD
+// prelude (PS 5.1 one-shot, $__AdCommon -Server/-Credential splat
+// from WINDOWS_AD_*), it checks Get-Module -ListAvailable
+// ActiveDirectory and throws __AD_MODULE_MISSING__ when the RSAT
+// ActiveDirectory module is absent, and otherwise runs
+// Get-ADDomain — so one cheap call establishes BOTH prerequisites
+// (module available AND domain reachable), through exactly the
+// transport and second-hop configuration the provider's own AD
+// cmdlets use. The raw client built for the probe is closed;
+// clients built for manipulation keep the usual pooled lifetime.
+func runADUserAccProbe() (adUserProbeVerdict, string) {
+	adUserAccProbeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), adUserAccProbeTimeout)
+		defer cancel()
+
+		raw, err := accADUserRawClientE()
+		if err != nil {
+			adUserAccProbeResult = adUserProbeInconclusive
+			adUserAccProbeReason = fmt.Sprintf("building AD probe client: %v", err)
+			return
+		}
+		defer func() { _ = raw.Close() }()
+
+		info, err := winclient.NewActiveDirectoryClient(raw).Ping(ctx)
+		adUserAccProbeResult, adUserAccProbeReason = classifyADUserProbe(info, err)
+	})
+	return adUserAccProbeResult, adUserAccProbeReason
+}
+
+// testAccADUserRequireADHost gates the windows_ad_user /
+// windows_ad_user data-source suites on the target being an AD host:
+//
+//   - probe ok (LAB-AD-01 shape): proceed normally.
+//   - probe skip (no RSAT module, or no DC reachable — the GitHub
+//     windows-latest shape): skip with a clear message instead of
+//     failing every test at fixture Create with
+//     __AD_MODULE_MISSING__.
+//   - probe inconclusive (transport/auth/garbage): log and proceed.
+//     The tests then fail loudly exactly as they did before this
+//     gate existed; a probe success can never mask a genuine
+//     operation failure, because the gate only ever skips on the
+//     two demonstrably-non-AD conditions above.
+//
+// Called from testAccADUserPreCheck (resource suite, this file) and
+// testAccADUserDSPreCheck (data-source suite, same package) — after
+// the TF_ACC / env checks, so the probe never runs in the default
+// short build. Deliberately NOT folded into the shared
+// testAccRequireEnv: non-AD resources must keep running on CI
+// runners that have no domain.
+func testAccADUserRequireADHost(t *testing.T) {
+	t.Helper()
+	verdict, reason := runADUserAccProbe()
+	switch verdict {
+	case adUserProbeOK:
+		// Module present and a domain answered: run normally.
+		return
+	case adUserProbeSkip:
+		t.Skipf("requires a domain controller / domain-joined host with RSAT-AD-PowerShell (LAB AD); skipping on non-AD host: %s", reason)
+	default:
+		t.Logf("AD probe inconclusive (not skipping; the acceptance test will fail loudly if the host is unusable): %s", reason)
+	}
 }
 
 // testAccCheckADUserDestroyed asserts no managed test user survives destroy.

@@ -19,7 +19,12 @@
 // account (with a machine-specific GUID/SID/DN) is assumed. The framework
 // destroy at the end of each test removes the fixture.
 //
-// All tests skip immediately when TF_ACC is not set.
+// All tests skip immediately when TF_ACC is not set. They are also
+// gated on the cached AD probe in the twin resource suite
+// (testAccADUserRequireADHost): on a non-AD host (e.g. GitHub
+// windows-latest, no RSAT module / no domain) they skip with a
+// clear message instead of failing at fixture Create; on a LAB DC
+// the probe passes and they run normally.
 package provider
 
 import (
@@ -38,6 +43,7 @@ func testAccADUserDSPreCheck(t *testing.T) {
 		t.Skip("TF_ACC not set; skipping acceptance test")
 	}
 	testAccRequireEnv(t)
+	testAccADUserRequireADHost(t)
 }
 
 // dsADUserAccFixtureConfig renders a fixture windows_ad_user resource (a

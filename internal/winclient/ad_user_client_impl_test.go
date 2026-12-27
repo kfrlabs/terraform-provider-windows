@@ -472,11 +472,11 @@ func TestADUserParentDN(t *testing.T) {
 	}
 }
 
-// TestADUserDNsEqual pins the F19 DN equality rules: AD accepts
+// TestADUserDNSEqual pins the F19 DN equality rules: AD accepts
 // unescaped DN spellings (bare "#", spaces after separators) but
 // returns the escaped canonical form, so canonical-equal spellings
 // must compare equal while genuinely different DNs never do.
-func TestADUserDNsEqual(t *testing.T) {
+func TestADUserDNSEqual(t *testing.T) {
 	equal := [][2]string{
 		// Bare "#" (user spelling) vs escaped "\#" (AD read-back).
 		{`OU=tfacc-OU (A #B),DC=lab,DC=priv`, `OU=tfacc-OU (A \#B),DC=lab,DC=priv`},
@@ -503,8 +503,8 @@ func TestADUserDNsEqual(t *testing.T) {
 		{"", ""},
 	}
 	for _, tc := range equal {
-		if !ADUserDNsEqual(tc[0], tc[1]) {
-			t.Errorf("ADUserDNsEqual(%q, %q) = false, want true", tc[0], tc[1])
+		if !ADUserDNSEqual(tc[0], tc[1]) {
+			t.Errorf("ADUserDNSEqual(%q, %q) = false, want true", tc[0], tc[1])
 		}
 	}
 	unequal := [][2]string{
@@ -529,8 +529,8 @@ func TestADUserDNsEqual(t *testing.T) {
 		{`CN=Doe\`, `CN=Doe`},
 	}
 	for _, tc := range unequal {
-		if ADUserDNsEqual(tc[0], tc[1]) {
-			t.Errorf("ADUserDNsEqual(%q, %q) = true, want false", tc[0], tc[1])
+		if ADUserDNSEqual(tc[0], tc[1]) {
+			t.Errorf("ADUserDNSEqual(%q, %q) = true, want false", tc[0], tc[1])
 		}
 	}
 }

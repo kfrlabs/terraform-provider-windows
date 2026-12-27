@@ -579,7 +579,7 @@ func adUserParentDN(dn string) string {
 // therefore reports a spurious diff (and, at the provider layer, a
 // Terraform "inconsistent result after apply") for spellings that
 // denote the very same DN. CanonicalADUserDN reduces a DN to a
-// canonical equality form so ADUserDNsEqual can recognise those
+// canonical equality form so ADUserDNSEqual can recognise those
 // spellings as equal; the provider layer uses the same helper to
 // preserve the configured spelling in state when the read-back DN is
 // canonically equal to it (spelling-preserving echo, F19 mechanism B).
@@ -622,13 +622,13 @@ func CanonicalADUserDN(dn string) (string, bool) {
 	return strings.Join(parts, ","), true
 }
 
-// ADUserDNsEqual reports whether DNs a and b denote the same
+// ADUserDNSEqual reports whether DNs a and b denote the same
 // distinguished name under Active Directory equality: exact matches
 // always qualify; otherwise both sides are reduced with
 // CanonicalADUserDN and compared. An unparseable DN compares
 // strictly (exact only), so a malformed value never silently matches
 // a different one. Empty strings are equal only to each other.
-func ADUserDNsEqual(a, b string) bool {
+func ADUserDNSEqual(a, b string) bool {
 	if a == b {
 		return true
 	}
@@ -751,7 +751,20 @@ func decodeADUserDNValue(raw string) (string, bool) {
 			return "", false
 		}
 		if i+2 < len(tok) && isADUserHexDigit(tok[i+1]) && isADUserHexDigit(tok[i+2]) {
-			b = append(b, byte(adUserHexValue(tok[i+1])*16+adUserHexValue(tok[i+2])))
+			// Both digits passed isADUserHexDigit, so each nibble is
+			// in 0..15 by construction and hi*16+lo is in 0..255.
+			// Check the bounds explicitly before the byte conversion
+			// so the range proof is in code, not just in prose.
+			hi := adUserHexValue(tok[i+1])
+			lo := adUserHexValue(tok[i+2])
+			if hi < 0 || hi > 0x0f || lo < 0 || lo > 0x0f {
+				return "", false
+			}
+			v := hi*16 + lo
+			if v < 0 || v > 0xff {
+				return "", false
+			}
+			b = append(b, byte(v))
 			i += 3
 			continue
 		}
@@ -1110,7 +1123,7 @@ func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []strin
 		// Manager is a DN: AD returns it in escaped canonical form,
 		// so a spelling-only difference (bare "#" vs "\#") must not
 		// re-send Set-ADUser -Manager (F19).
-		if f.param == "Manager" && ADUserDNsEqual(iv, pv) {
+		if f.param == "Manager" && ADUserDNSEqual(iv, pv) {
 			continue
 		}
 		if iv != "" {
@@ -1268,7 +1281,7 @@ func (a *ADUserClientImpl) Update(ctx context.Context, id string, prior *ADUserS
 	// comparison is DN-canonical (F19): AD returns the escaped
 	// canonical form, so a spelling-only difference (bare "#" vs
 	// "\#") must not move the object.
-	if input.Path != nil && *input.Path != "" && !ADUserDNsEqual(*input.Path, prior.Path) {
+	if input.Path != nil && *input.Path != "" && !ADUserDNSEqual(*input.Path, prior.Path) {
 		if _, merr := a.runADUserEnvelope(ctx, "move", buildADUserMoveBody(guid, *input.Path), a.adUserStdin()); merr != nil {
 			return a.observedOrErr(ctx, guid, nil, merr)
 		}
