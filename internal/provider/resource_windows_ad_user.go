@@ -12,7 +12,8 @@
 //   - The password is WriteOnly only (no legacy password attribute in
 //     v1), rotated via password_wo_version; it travels on stdin only.
 //   - account_expiration_date is a canonical RFC3339 UTC string
-//     (yyyy-MM-ddTHH:mm:ssZ); removal clears via -Clear accountExpires.
+//     (yyyy-MM-ddTHH:mm:ssZ); removal sets -AccountExpirationDate $null
+//     (accountExpires itself is not deletable via -Clear).
 //   - change_password_at_logon is derived on read from pwdLastSet == 0
 //     and has no static default; see the spec header for the round-trip
 //     contract.
@@ -396,8 +397,10 @@ func (r *windowsADUserResource) Schema(
 			"orphan, if one was created, must be removed out-of-band or adopted via `terraform import`.\n\n" +
 			"~> **Clearing attributes:** setting a plain-string attribute to `\"\"` (or omitting it, which " +
 			"defaults to `\"\"`) after a non-empty value clears it in Active Directory. " +
-			"`user_principal_name`, `display_name` and `path` cannot be cleared: Active Directory always " +
-			"provides them.\n\n" +
+			"`user_principal_name`, `display_name` and `path` cannot be cleared: omitting them leaves " +
+			"the existing Active Directory value unchanged. At create, an omitted " +
+			"`user_principal_name`/`display_name` is stored empty — Active Directory does not generate " +
+			"them (generation is an ADUC GUI behaviour), so set them explicitly if needed.\n\n" +
 			"~> **change_password_at_logon:** after the user signs in and changes their password, this " +
 			"correctly reads `false`; a still-`true` config then shows a one-time diff whose apply would " +
 			"re-force the change. Remove the attribute (or set it `false`) after first logon.",
@@ -431,7 +434,7 @@ func (r *windowsADUserResource) Schema(
 			"user_principal_name": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "User principal name (-UserPrincipalName). AD generates a default UPN when omitted, hence Computed; cannot be cleared.",
+				Description: "User principal name (-UserPrincipalName). When omitted it is stored empty in Active Directory at create (AD does not generate a default UPN — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.",
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(
 						adUserUPNRegex,
@@ -480,7 +483,7 @@ func (r *windowsADUserResource) Schema(
 			"display_name": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Display name (-DisplayName). AD generates one from name/given+surname when omitted, hence Computed with no default; cannot be cleared below the generated value.",
+				Description: "Display name (-DisplayName). When omitted it is stored empty in Active Directory at create (AD does not generate one from name/given+surname — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed with no default so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -504,7 +507,7 @@ func (r *windowsADUserResource) Schema(
 			},
 			"account_expiration_date": schema.StringAttribute{
 				Optional:    true,
-				Description: "Account expiry (-AccountExpirationDate) in canonical RFC3339 UTC second-precision Z form; null means never expires. Optional-only so removal clears via -Clear accountExpires. Past dates are accepted (account already expired).",
+				Description: "Account expiry (-AccountExpirationDate) in canonical RFC3339 UTC second-precision Z form; null means never expires. Optional-only so removal returns the account to never-expires (accountExpires is not deletable via -Clear). Past dates are accepted (account already expired).",
 				Validators: []validator.String{
 					adUserAccountExpirationDateValidator{},
 				},
@@ -819,6 +822,22 @@ func (r *windowsADUserResource) Configure(
 // longer in config. The Create handler repeats the check as a
 // pre-flight guard before any remote call (defense in depth for
 // callers that bypass planning).
+//
+// On UPDATE it also handles the distinguished name: the attribute is
+// Computed with UseStateForUnknown, so an unchanged update correctly
+// plans the prior DN. A planned `path` change moves the object and a
+// planned `name` change renames it (both in place, winclient
+// Update), so the DN necessarily changes while the plan would
+// otherwise carry the prior DN as a known value — Terraform core
+// then rejects the successful post-move/rename read as an
+// inconsistent result. When the planned path or name differs from
+// prior state (unknown counts as differing — see
+// adUserStringChanged), ModifyPlan therefore marks
+// distinguished_name unknown in the plan so the applied read is
+// accepted. The sibling computed attributes need no such treatment:
+// `id` (objectGUID) and `sid` are stable across move/rename, and
+// `path` either carries the known new value that triggered the move
+// or (rename only) keeps the same parent DN the read returns.
 func (r *windowsADUserResource) ModifyPlan(
 	ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse,
 ) {
@@ -826,7 +845,19 @@ func (r *windowsADUserResource) ModifyPlan(
 		return // destroy
 	}
 	if !req.State.Raw.IsNull() {
-		return // update: the create-scoped guard does not apply
+		// Update: the create-scoped guard does not apply, but a
+		// path/name change (unknown counts as changed) invalidates
+		// the planned DN (see the doc comment above).
+		var plan, prior windowsADUserModel
+		resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+		resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if adUserStringChanged(plan.Path, prior.Path) || adUserStringChanged(plan.Name, prior.Name) {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("distinguished_name"), types.StringUnknown())...)
+		}
+		return
 	}
 
 	var plan, config windowsADUserModel
@@ -849,6 +880,20 @@ func (r *windowsADUserResource) ModifyPlan(
 				"once a password has been set.",
 		)
 	}
+}
+
+// adUserStringChanged reports whether a planned string differs from
+// its prior-state value. An unknown planned value counts as changed:
+// basetypes Equal is false for unknown != known, and an unknown
+// path/name is reachable on update when it depends on a same-apply
+// computed value from another resource — the value resolves at
+// apply, the move/rename then happens, and the read DN would differ
+// from the known planned DN (UseStateForUnknown), reproducing the
+// inconsistent-result failure. Marking DN unknown is safe because
+// DN is computed-only and not an Update input (unlike path, which is
+// an input and is therefore never marked unknown here).
+func adUserStringChanged(planned, prior types.String) bool {
+	return !planned.Equal(prior)
 }
 
 // adUserEnabledWithoutPassword reports whether the planned account

@@ -7,7 +7,7 @@ description: |-
   The Terraform resource ID is the user objectGUID (unbraced lowercase), stable across renames and moves. No attribute forces replacement: a name change renames in place, a path change moves the object in place, and every other change applies via Set-ADUser.
   ~> Password: password_wo is a WriteOnly attribute (never stored in state) sent on stdin only. Rotation is driven by password_wo_version: change only the password value without bumping the version is a silent no-op. After terraform import, set password_wo together with a fresh password_wo_version before the next apply.
   Partial failures: if creation or update fails after Active Directory already applied part of the change, the provider persists the observed state before reporting the error, so the resource is marked tainted; password_wo_version is not advanced on failure, so fixing the cause and re-applying converges. A failure before the object exists returns no state — such an orphan, if one was created, must be removed out-of-band or adopted via terraform import.
-  ~> Clearing attributes: setting a plain-string attribute to "" (or omitting it, which defaults to "") after a non-empty value clears it in Active Directory. user_principal_name, display_name and path cannot be cleared: Active Directory always provides them.
+  ~> Clearing attributes: setting a plain-string attribute to "" (or omitting it, which defaults to "") after a non-empty value clears it in Active Directory. user_principal_name, display_name and path cannot be cleared: omitting them leaves the existing Active Directory value unchanged. At create, an omitted user_principal_name/display_name is stored empty — Active Directory does not generate them (generation is an ADUC GUI behaviour), so set them explicitly if needed.
   ~> change_password_at_logon: after the user signs in and changes their password, this correctly reads false; a still-true config then shows a one-time diff whose apply would re-force the change. Remove the attribute (or set it false) after first logon.
 ---
 
@@ -21,7 +21,7 @@ The Terraform resource ID is the user **objectGUID** (unbraced lowercase), stabl
 
 **Partial failures:** if creation or update fails after Active Directory already applied part of the change, the provider persists the observed state before reporting the error, so the resource is marked tainted; `password_wo_version` is not advanced on failure, so fixing the cause and re-applying converges. A failure before the object exists returns no state — such an orphan, if one was created, must be removed out-of-band or adopted via `terraform import`.
 
-~> **Clearing attributes:** setting a plain-string attribute to `""` (or omitting it, which defaults to `""`) after a non-empty value clears it in Active Directory. `user_principal_name`, `display_name` and `path` cannot be cleared: Active Directory always provides them.
+~> **Clearing attributes:** setting a plain-string attribute to `""` (or omitting it, which defaults to `""`) after a non-empty value clears it in Active Directory. `user_principal_name`, `display_name` and `path` cannot be cleared: omitting them leaves the existing Active Directory value unchanged. At create, an omitted `user_principal_name`/`display_name` is stored empty — Active Directory does not generate them (generation is an ADUC GUI behaviour), so set them explicitly if needed.
 
 ~> **change_password_at_logon:** after the user signs in and changes their password, this correctly reads `false`; a still-`true` config then shows a one-time diff whose apply would re-force the change. Remove the attribute (or set it `false`) after first logon.
 
@@ -84,7 +84,7 @@ resource "windows_ad_user" "jdoe" {
 
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
-- `account_expiration_date` (String) Account expiry (-AccountExpirationDate) in canonical RFC3339 UTC second-precision Z form; null means never expires. Optional-only so removal clears via -Clear accountExpires. Past dates are accepted (account already expired).
+- `account_expiration_date` (String) Account expiry (-AccountExpirationDate) in canonical RFC3339 UTC second-precision Z form; null means never expires. Optional-only so removal returns the account to never-expires (accountExpires is not deletable via -Clear). Past dates are accepted (account already expired).
 - `account_not_delegated` (Boolean) Account is trusted for delegation sensitive flag, i.e. not delegated (-AccountNotDelegated), static default false.
 - `cannot_change_password` (Boolean) User may not change their own password (-CannotChangePassword), static default false.
 - `change_password_at_logon` (Boolean) Force password change at next logon (-ChangePasswordAtLogon), derived on read from pwdLastSet == 0 (PasswordLastSet null/1601 sentinel). No static default: omitted at create means do not send the parameter. Sent when known and different from prior state, and re-sent after a same-apply password rotation even when unchanged (a reset clears pwdLastSet); always applied after any password reset in the same apply. Conflicts with password_never_expires=true (config validator). Post-sign-in it correctly reads false.
@@ -93,7 +93,7 @@ resource "windows_ad_user" "jdoe" {
 - `country` (String) Country code (-Country), static default "". Clear via -Clear c.
 - `department` (String) Department (-Department), static default "". Clear via -Clear department.
 - `description` (String) Free-text description (-Description), static default "". Clear via -Clear description.
-- `display_name` (String) Display name (-DisplayName). AD generates one from name/given+surname when omitted, hence Computed with no default; cannot be cleared below the generated value.
+- `display_name` (String) Display name (-DisplayName). When omitted it is stored empty in Active Directory at create (AD does not generate one from name/given+surname — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed with no default so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.
 - `division` (String) Division (-Division), static default "". Clear via -Clear division.
 - `email_address` (String) Email address (-EmailAddress), static default "". Clear via -Clear mail.
 - `employee_id` (String) Employee ID (-EmployeeID), static default "". Clear via -Clear employeeID.
@@ -128,7 +128,7 @@ resource "windows_ad_user" "jdoe" {
 - `surname` (String) Last name (-Surname), static default "". Clear via -Clear sn.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `title` (String) Job title (-Title), static default "". Clear via -Clear title.
-- `user_principal_name` (String) User principal name (-UserPrincipalName). AD generates a default UPN when omitted, hence Computed; cannot be cleared.
+- `user_principal_name` (String) User principal name (-UserPrincipalName). When omitted it is stored empty in Active Directory at create (AD does not generate a default UPN — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.
 
 ### Read-Only
 

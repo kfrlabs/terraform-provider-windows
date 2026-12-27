@@ -21,9 +21,10 @@
 // because the finalize phase never ran.
 //
 // Update applies changes in the ADR-0015 order — password rotation,
-// move, rename, Set-ADUser scalars, a SEPARATE -Clear call, and
-// ChangePasswordAtLogon last — diffing the desired input against the
-// prior observed state in Go so only changed parameters are sent.
+// move, rename, Set-ADUser scalars, an expiration $null set and a
+// SEPARATE -Clear call, and ChangePasswordAtLogon last — diffing the
+// desired input against the prior observed state in Go so only
+// changed parameters are sent.
 package winclient
 
 import (
@@ -66,11 +67,12 @@ type ADUserClient interface {
 	Read(ctx context.Context, id string) (*ADUserState, error)
 
 	// Update applies in-place changes in the ADR-0015 order
-	// (password rotation, move, rename, Set-ADUser scalars plus a
-	// separate -Clear call, ChangePasswordAtLogon last), diffing
-	// input against prior (observed) state. password is non-empty
-	// only when a rotation is due; the provider guarantees it is
-	// present whenever password_wo_version changed.
+	// (password rotation, move, rename, Set-ADUser scalars, an
+	// expiration $null set plus a separate -Clear call,
+	// ChangePasswordAtLogon last), diffing input against prior
+	// (observed) state. password is non-empty only when a rotation
+	// is due; the provider guarantees it is present whenever
+	// password_wo_version changed.
 	Update(ctx context.Context, id string, prior *ADUserState, input ADUserInput, password string) (*ADUserState, error)
 
 	// Delete removes the user via Remove-ADUser -Confirm:$false.
@@ -780,6 +782,23 @@ Emit-OK @{ cleared = $true }
 `, psQuote(identity), psQuoteList(clears))
 }
 
+// buildADUserClearExpirationBody renders the dedicated
+// Set-ADUser -AccountExpirationDate $null call used when the
+// expiration goes value -> empty. accountExpires cannot be deleted:
+// -Clear accountExpires fails with an illegal-modify error, while
+// the explicit $null set succeeds (live-verified on LAB-AD-01). This
+// is deliberately an explicit parameter rather than a
+// $__params['AccountExpirationDate'] = $null splat entry: no builder
+// in this file sends a $null splat value, so splat-null binding for
+// this parameter is unproven, whereas the explicit form is the
+// proven syntax and mirrors buildADUserChangePasswordAtLogonBody.
+func buildADUserClearExpirationBody(identity string) string {
+	return adUserPsHelpers + fmt.Sprintf(`
+Set-ADUser @__AdCommon -Identity %s -AccountExpirationDate $null -ErrorAction Stop
+Emit-OK @{ expiration_cleared = $true }
+`, psQuote(identity))
+}
+
 // buildADUserChangePasswordAtLogonBody renders the trailing
 // ChangePasswordAtLogon Set-ADUser call (update phase 5, always
 // after any same-apply password reset and after -Clear).
@@ -801,9 +820,13 @@ Emit-OK @{ deleted = $true }
 // adUserUpdateDiff computes the Set-ADUser parameter lines and the
 // -Clear LDAP names for an update, diffing input against prior
 // observed state. Only changed values produce parameters; plain
-// strings going non-empty -> "" produce clears; account expiration
-// and logon workstations going value -> null produce clears.
-func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []string, clears []string) {
+// strings going non-empty -> "" produce clears; logon workstations
+// going value -> null produces a clear. Account expiration going
+// value -> empty is reported separately as clearExpiration (the
+// caller sends -AccountExpirationDate $null in a dedicated phase):
+// accountExpires is not a deletable LDAP attribute, so it must
+// never enter the -Clear list.
+func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []string, clears []string, clearExpiration bool) {
 	addSet := func(param, lit string) {
 		paramLines = append(paramLines, "$__params["+psQuote(param)+"] = "+lit)
 	}
@@ -834,7 +857,7 @@ func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []strin
 		if expVal != "" {
 			addSet("AccountExpirationDate", "[DateTimeOffset]::Parse("+psQuote(expVal)+").UtcDateTime")
 		} else {
-			clears = append(clears, "accountExpires")
+			clearExpiration = true
 		}
 	}
 
@@ -860,7 +883,7 @@ func adUserUpdateDiff(prior *ADUserState, input ADUserInput) (paramLines []strin
 		clears = append(clears, "userWorkStations")
 	}
 
-	return paramLines, clears
+	return paramLines, clears, clearExpiration
 }
 
 // ---------------------------------------------------------------------------
@@ -1009,13 +1032,20 @@ func (a *ADUserClientImpl) Update(ctx context.Context, id string, prior *ADUserS
 		}
 	}
 
-	// (4) Changed scalars/flags in one Set-ADUser call, then a
+	// (4) Changed scalars/flags in one Set-ADUser call, then the
+	// dedicated expiration $null set when the expiration was
+	// removed (accountExpires is not deletable via -Clear), then a
 	// SEPARATE -Clear call (a parameter and its -Clear cannot
 	// coexist in one call).
-	paramLines, clears := adUserUpdateDiff(prior, input)
+	paramLines, clears, clearExpiration := adUserUpdateDiff(prior, input)
 	if len(paramLines) > 0 {
 		if _, serr := a.runADUserEnvelope(ctx, "update", buildADUserSetBody(guid, paramLines), a.adUserStdin()); serr != nil {
 			return a.observedOrErr(ctx, guid, nil, serr)
+		}
+	}
+	if clearExpiration {
+		if _, cerr := a.runADUserEnvelope(ctx, "update_clear_expiration", buildADUserClearExpirationBody(guid), a.adUserStdin()); cerr != nil {
+			return a.observedOrErr(ctx, guid, nil, cerr)
 		}
 	}
 	if len(clears) > 0 {

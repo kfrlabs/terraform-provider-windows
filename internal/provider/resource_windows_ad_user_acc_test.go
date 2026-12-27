@@ -250,8 +250,10 @@ resource "windows_ad_user" "test" {
 					resource.TestMatchResourceAttr("windows_ad_user.test", "id", adUserAccGUIDPattern),
 					resource.TestMatchResourceAttr("windows_ad_user.test", "sid", regexp.MustCompile(`^S-1-5-`)),
 					resource.TestCheckResourceAttrSet("windows_ad_user.test", "distinguished_name"),
-					resource.TestCheckResourceAttrSet("windows_ad_user.test", "user_principal_name"),
-					resource.TestCheckResourceAttrSet("windows_ad_user.test", "display_name"),
+					// Omitted UPN/display_name are stored empty: AD does not
+					// generate them (F04 — generation is an ADUC GUI behaviour).
+					resource.TestCheckResourceAttr("windows_ad_user.test", "user_principal_name", ""),
+					resource.TestCheckResourceAttr("windows_ad_user.test", "display_name", ""),
 					resource.TestCheckResourceAttrSet("windows_ad_user.test", "path"),
 				),
 			},

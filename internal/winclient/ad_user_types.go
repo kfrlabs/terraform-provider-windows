@@ -112,7 +112,8 @@ type ADUserInput struct {
 	SamAccountName string
 
 	// UserPrincipalName is the UPN (-UserPrincipalName). Nil means
-	// not configured: AD generates a default UPN.
+	// not configured: the parameter is omitted and AD stores the
+	// UPN empty at create (AD generates no default UPN).
 	UserPrincipalName *string
 
 	// Path is the distinguished name of the container/OU holding
@@ -132,7 +133,8 @@ type ADUserInput struct {
 	OtherName string
 
 	// DisplayName is the display name (-DisplayName). Nil means
-	// not configured: AD generates one from name/given+surname.
+	// not configured: the parameter is omitted and AD stores the
+	// display name empty at create (AD generates none).
 	DisplayName *string
 
 	// Description is the free-text description (-Description).
@@ -146,7 +148,7 @@ type ADUserInput struct {
 
 	// AccountExpirationDate is the account expiry in canonical
 	// RFC3339 UTC second-precision Z form. Nil means never
-	// expires (clear on update).
+	// expires (on update, sent as -AccountExpirationDate $null).
 	AccountExpirationDate *string
 
 	// ChangePasswordAtLogon forces a password change at next

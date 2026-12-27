@@ -424,7 +424,7 @@ func TestADUserSchema_ComputedDefaultsAndUseStateForUnknown(t *testing.T) {
 			t.Errorf("%s must carry the static \"\" default (clearing contract)", n)
 		}
 	}
-	// AD-generated values: Optional+Computed, NO default, UseStateForUnknown.
+	// UPN/path/display_name: Optional+Computed, NO default, UseStateForUnknown.
 	for _, n := range []string{"user_principal_name", "path", "display_name"} {
 		a := strAttr(n)
 		if !a.Optional || !a.Computed || a.Default != nil {
@@ -1056,6 +1056,100 @@ func TestADUserModifyPlan_CreateGuard(t *testing.T) {
 	if resp.Diagnostics.HasError() {
 		t.Errorf("destroy plan must be a no-op: %v", resp.Diagnostics)
 	}
+}
+
+// TestADUserModifyPlan_UpdateMarksDNUnknownOnMoveOrRename pins F02:
+// a successful move (path change) or rename (name change) changes the
+// distinguished name, so ModifyPlan must mark it unknown in the plan
+// instead of letting UseStateForUnknown carry the prior DN as a known
+// value (which Terraform core rejects as inconsistent after apply).
+// Unchanged updates keep the prior DN, and unknown planned path/name
+// values never trigger marking (and never error).
+func TestADUserModifyPlan_UpdateMarksDNUnknownOnMoveOrRename(t *testing.T) {
+	ctx := context.Background()
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	const oldPath = "OU=People,DC=lab,DC=priv"
+	const oldDN = "CN=Jane Doe,OU=People,DC=lab,DC=priv"
+
+	stateRaw := adUserObj(t, map[string]tftypes.Value{
+		"id":                 adStrV(adUserTestGUID),
+		"path":               adStrV(oldPath),
+		"distinguished_name": adStrV(oldDN),
+	})
+
+	run := func(t *testing.T, planRaw tftypes.Value) windowsADUserModel {
+		t.Helper()
+		req, resp := adUserModifyPlanReq(t, planRaw, stateRaw, planRaw)
+		(&windowsADUserResource{}).ModifyPlan(ctx, req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diagnostics: %v", resp.Diagnostics)
+		}
+		var m windowsADUserModel
+		if diags := resp.Plan.Get(ctx, &m); diags.HasError() {
+			t.Fatalf("plan Get after ModifyPlan: %v", diags)
+		}
+		return m
+	}
+	planWith := func(overrides map[string]tftypes.Value) tftypes.Value {
+		base := map[string]tftypes.Value{
+			"id":                 adStrV(adUserTestGUID),
+			"path":               adStrV(oldPath),
+			"distinguished_name": adStrV(oldDN),
+		}
+		for k, v := range overrides {
+			base[k] = v
+		}
+		return adUserObj(t, base)
+	}
+
+	t.Run("path change marks DN unknown", func(t *testing.T) {
+		m := run(t, planWith(map[string]tftypes.Value{"path": adStrV("OU=Other,DC=lab,DC=priv")}))
+		if !m.DistinguishedName.IsUnknown() {
+			t.Errorf("distinguished_name = %v, want unknown after a planned move", m.DistinguishedName)
+		}
+		if m.Path.ValueString() != "OU=Other,DC=lab,DC=priv" {
+			t.Errorf("path = %q, want the planned new path preserved", m.Path.ValueString())
+		}
+	})
+
+	t.Run("name change marks DN unknown", func(t *testing.T) {
+		m := run(t, planWith(map[string]tftypes.Value{"name": adStrV("Jane Smith")}))
+		if !m.DistinguishedName.IsUnknown() {
+			t.Errorf("distinguished_name = %v, want unknown after a planned rename", m.DistinguishedName)
+		}
+		if m.Path.ValueString() != oldPath {
+			t.Errorf("path = %q, want the unchanged parent DN preserved", m.Path.ValueString())
+		}
+	})
+
+	t.Run("no path or name change preserves DN from state", func(t *testing.T) {
+		m := run(t, planWith(nil))
+		if m.DistinguishedName.IsUnknown() || m.DistinguishedName.IsNull() {
+			t.Fatalf("distinguished_name = %v, want the known prior value preserved", m.DistinguishedName)
+		}
+		if m.DistinguishedName.ValueString() != oldDN {
+			t.Errorf("distinguished_name = %q, want %q", m.DistinguishedName.ValueString(), oldDN)
+		}
+	})
+
+	// Unknown planned path/name is reachable on update via a
+	// same-apply cross-resource computed value: it resolves at apply
+	// and may move/rename the object, so DN must be marked unknown
+	// exactly like a known-different value (Equal is false for
+	// unknown != known).
+	t.Run("unknown planned path marks DN unknown", func(t *testing.T) {
+		m := run(t, planWith(map[string]tftypes.Value{"path": unkStr}))
+		if !m.DistinguishedName.IsUnknown() {
+			t.Errorf("distinguished_name = %v, want unknown when planned path is unknown", m.DistinguishedName)
+		}
+	})
+
+	t.Run("unknown planned name marks DN unknown", func(t *testing.T) {
+		m := run(t, planWith(map[string]tftypes.Value{"name": unkStr}))
+		if !m.DistinguishedName.IsUnknown() {
+			t.Errorf("distinguished_name = %v, want unknown when planned name is unknown", m.DistinguishedName)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

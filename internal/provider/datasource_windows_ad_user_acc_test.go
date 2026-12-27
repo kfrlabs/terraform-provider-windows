@@ -101,7 +101,8 @@ func TestAccWindowsADUserDataSource_Basic(t *testing.T) {
 						"windows_ad_user.fixture", "sid"),
 					resource.TestMatchResourceAttr("data.windows_ad_user.lookup", "sid",
 						regexp.MustCompile(`^S-1-5-`)),
-					resource.TestCheckResourceAttrSet("data.windows_ad_user.lookup", "user_principal_name"),
+					// Fixture omits UPN: stored empty, AD does not generate it (F04).
+					resource.TestCheckResourceAttr("data.windows_ad_user.lookup", "user_principal_name", ""),
 					resource.TestCheckResourceAttrSet("data.windows_ad_user.lookup", "path"),
 					resource.TestCheckNoResourceAttr("data.windows_ad_user.lookup", "account_expiration_date"),
 				),

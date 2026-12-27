@@ -642,9 +642,16 @@ func TestBuildADUserPhaseBodies(t *testing.T) {
 	if !strings.Contains(set, "if ($__params.Count -gt 0) { Set-ADUser @__AdCommon -Identity '"+adUserTestGUID+"' @__params") {
 		t.Error("set body missing guarded Set-ADUser")
 	}
-	clearBody := buildADUserClearBody(adUserTestGUID, []string{"title", "accountExpires"})
-	if !strings.Contains(clearBody, "-Clear @('title','accountExpires')") {
+	clearBody := buildADUserClearBody(adUserTestGUID, []string{"title", "givenName"})
+	if !strings.Contains(clearBody, "-Clear @('title','givenName')") {
 		t.Errorf("clear body wrong: %q", clearBody)
+	}
+	expClearBody := buildADUserClearExpirationBody(adUserTestGUID)
+	if !strings.Contains(expClearBody, "Set-ADUser @__AdCommon -Identity '"+adUserTestGUID+"' -AccountExpirationDate $null -ErrorAction Stop") {
+		t.Errorf("clear-expiration body wrong: %q", expClearBody)
+	}
+	if strings.Contains(expClearBody, "accountExpires") || strings.Contains(expClearBody, "-Clear") {
+		t.Errorf("clear-expiration body must set $null explicitly, never -Clear accountExpires: %q", expClearBody)
 	}
 	cpl := buildADUserChangePasswordAtLogonBody(adUserTestGUID, true)
 	if !strings.Contains(cpl, "-ChangePasswordAtLogon $true") {
@@ -667,9 +674,9 @@ func TestADUserUpdateDiff(t *testing.T) {
 	prior := adUserSampleState()
 
 	// Identical input: no params, no clears.
-	params, clears := adUserUpdateDiff(prior, adUserInputFromState(prior))
-	if len(params) != 0 || len(clears) != 0 {
-		t.Errorf("no-change diff = params %v clears %v, want empty", params, clears)
+	params, clears, clearExpiration := adUserUpdateDiff(prior, adUserInputFromState(prior))
+	if len(params) != 0 || len(clears) != 0 || clearExpiration {
+		t.Errorf("no-change diff = params %v clears %v clearExpiration %t, want all empty/false", params, clears, clearExpiration)
 	}
 
 	// Changed scalars/flags produce params; emptied strings produce clears.
@@ -683,7 +690,10 @@ func TestADUserUpdateDiff(t *testing.T) {
 	in.Title = "" // was "Manager" -> -Clear title
 	in.AccountExpirationDate = adUserStrPtr("2099-01-01T00:00:00Z")
 	in.LogonWorkstations = []string{"WS9", "WS10"}
-	params, clears = adUserUpdateDiff(prior, in)
+	params, clears, clearExpiration = adUserUpdateDiff(prior, in)
+	if clearExpiration {
+		t.Error("setting a new expiration must not request the $null clear phase")
+	}
 	joined := strings.Join(params, "\n")
 	for _, want := range []string{
 		"$__params['SamAccountName'] = 'jdoe2'",
@@ -704,18 +714,30 @@ func TestADUserUpdateDiff(t *testing.T) {
 	}
 
 	// Clearing expiry and logon workstations (value -> null).
+	// Expiration removal must NOT produce an accountExpires -Clear
+	// (not deletable in AD); it requests the dedicated
+	// -AccountExpirationDate $null phase instead. The sibling
+	// userWorkStations clear is unchanged.
 	prior2 := adUserSampleState()
 	prior2.AccountExpirationDate = "2099-01-01T00:00:00Z"
 	prior2.LogonWorkstations = []string{"WS01"}
 	in2 := adUserInputFromState(prior2)
 	in2.AccountExpirationDate = nil
 	in2.LogonWorkstations = nil
-	params, clears = adUserUpdateDiff(prior2, in2)
-	if len(params) != 0 {
-		t.Errorf("params = %v, want none (clears only)", params)
+	params, clears, clearExpiration = adUserUpdateDiff(prior2, in2)
+	if !clearExpiration {
+		t.Error("expiration value->empty must request the $null expiration phase")
 	}
-	if len(clears) != 2 || clears[0] != "accountExpires" || clears[1] != "userWorkStations" {
-		t.Errorf("clears = %v, want [accountExpires userWorkStations]", clears)
+	if len(params) != 0 {
+		t.Errorf("params = %v, want none (expiration phase + clears only)", params)
+	}
+	if len(clears) != 1 || clears[0] != "userWorkStations" {
+		t.Errorf("clears = %v, want [userWorkStations] with no accountExpires", clears)
+	}
+	for _, c := range clears {
+		if c == "accountExpires" {
+			t.Errorf("clears = %v, must never contain accountExpires", clears)
+		}
 	}
 
 	// LDAP display names for the remaining corrected clears:
@@ -725,7 +747,7 @@ func TestADUserUpdateDiff(t *testing.T) {
 	in4.OtherName = ""
 	in4.Organization = ""
 	in4.Office = ""
-	_, clears = adUserUpdateDiff(prior, in4)
+	_, clears, _ = adUserUpdateDiff(prior, in4)
 	for _, want := range []string{"middleName", "o", "physicalDeliveryOfficeName"} {
 		found := false
 		for _, c := range clears {
@@ -739,11 +761,11 @@ func TestADUserUpdateDiff(t *testing.T) {
 	}
 
 	// Nil UPN/DisplayName (not configured) never produces a param, even
-	// though prior holds AD-generated values.
+	// though prior holds values.
 	in3 := adUserInputFromState(prior)
 	in3.UserPrincipalName = nil
 	in3.DisplayName = nil
-	params, _ = adUserUpdateDiff(prior, in3)
+	params, _, _ = adUserUpdateDiff(prior, in3)
 	if joined := strings.Join(params, "\n"); strings.Contains(joined, "UserPrincipalName") || strings.Contains(joined, "DisplayName") {
 		t.Errorf("unconfigured UPN/DisplayName must not diff:\n%s", joined)
 	}
@@ -1144,6 +1166,47 @@ func TestADUserUpdate_HappyPathOrder(t *testing.T) {
 	}
 }
 
+// TestADUserUpdate_ClearExpirationUsesNullSet pins F03: removing the
+// expiration sends the dedicated -AccountExpirationDate $null phase
+// (never -Clear accountExpires, which AD rejects as an illegal
+// modify), while a sibling emptied string still goes through the
+// separate -Clear call unchanged.
+func TestADUserUpdate_ClearExpirationUsesNullSet(t *testing.T) {
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	prior := adUserSampleState()
+	prior.AccountExpirationDate = "2099-01-01T00:00:00Z"
+	stub := stubADUserQueue(t,
+		adUserOKResp(t, map[string]any{"expiration_cleared": true}), // $null set
+		adUserOKResp(t, map[string]any{"cleared": true}),            // sibling -Clear title
+		adUserOKResp(t, adUserPayloadData()),                        // final read (never expires)
+	)
+	in := adUserInputFromState(prior)
+	in.AccountExpirationDate = nil // value -> empty: $null set, no accountExpires clear
+	in.Title = ""                  // sibling clear, unchanged
+
+	st, err := impl.Update(context.Background(), prior.ID, prior, in, "")
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if st == nil || st.AccountExpirationDate != "" {
+		t.Fatalf("state = %+v, want never-expires", st)
+	}
+	if len(stub.calls) != 3 {
+		t.Fatalf("calls = %d, want 3 ($null set, -Clear title, final read)", len(stub.calls))
+	}
+	if !strings.Contains(stub.calls[0].script, "-AccountExpirationDate $null") {
+		t.Errorf("call 0 must be the explicit $null expiration set")
+	}
+	if !strings.Contains(stub.calls[1].script, "-Clear @('title')") {
+		t.Errorf("call 1 must be the sibling -Clear for title")
+	}
+	for i, c := range stub.calls {
+		if strings.Contains(c.script, "accountExpires") {
+			t.Errorf("call %d must never mention accountExpires", i)
+		}
+	}
+}
+
 func TestADUserUpdate_RotationResendsChangePasswordAtLogon(t *testing.T) {
 	// prior=true, planned=true, with a same-apply password rotation:
 	// the reset clears pwdLastSet, so the trailing
@@ -1246,6 +1309,45 @@ func TestADUserUpdate_MoveFailureWithFailingObservedRead(t *testing.T) {
 	}
 	if !errors.Is(err, ErrADUserPermission) {
 		t.Errorf("err = %v, want original move permission_denied", err)
+	}
+}
+
+func TestADUserUpdate_ClearExpirationFailureStopsBeforeClear(t *testing.T) {
+	// F03: the dedicated -AccountExpirationDate $null phase runs
+	// before the separate -Clear phase. When it fails, the sequence
+	// must stop there (no -Clear call), return the observed state,
+	// and surface the classified expiration-phase error.
+	impl := newADUserTestClient(t, ActiveDirectoryConfig{})
+	prior := adUserSampleState()
+	prior.AccountExpirationDate = "2099-01-01T00:00:00Z"
+	prior.LogonWorkstations = []string{"WS01"}
+	stub := stubADUserQueue(t,
+		adUserErrResp(t, "permission_denied", "access is denied"), // clear-expiration phase
+		adUserOKResp(t, adUserPayloadData()),                      // observed re-read
+	)
+	in := adUserInputFromState(prior)
+	in.AccountExpirationDate = nil // value -> empty: $null phase
+	in.LogonWorkstations = nil     // value -> empty: sibling -Clear phase must not run
+	st, err := impl.Update(context.Background(), prior.ID, prior, in, "")
+	if !errors.Is(err, ErrADUserPermission) {
+		t.Fatalf("err = %v, want permission_denied from the clear-expiration phase", err)
+	}
+	if st == nil || st.ID != adUserTestGUID {
+		t.Fatalf("state = %+v, want observed state", st)
+	}
+	if len(stub.calls) != 2 {
+		t.Fatalf("calls = %d, want 2 (clear-expiration, observed read)", len(stub.calls))
+	}
+	if !strings.Contains(stub.calls[0].script, "-AccountExpirationDate $null") {
+		t.Errorf("call 0 must be the clear-expiration phase, got: %s", stub.calls[0].script)
+	}
+	if !strings.Contains(stub.calls[1].script, "Get-ADUserData") {
+		t.Errorf("call 1 must be the observed re-read, got: %s", stub.calls[1].script)
+	}
+	for i, c := range stub.calls {
+		if strings.Contains(c.script, "-Clear @(") {
+			t.Errorf("call %d sent -Clear after the clear-expiration failure: %s", i, c.script)
+		}
 	}
 }
 
