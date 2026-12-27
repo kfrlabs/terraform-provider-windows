@@ -76,6 +76,18 @@ All notable changes to this project will be documented in this file.
   remote-address restriction is widened back), presence is judged on
   that same strict shape, and an apply that still has not converged
   fails loudly instead of persisting `firewall_enabled = true`.
+- `windows_iis_binding` (#661): https certificate detachments and site
+  auto-start failures are now hard errors. An `Update` that would detach
+  the last certificate from an https binding — a thumbprint deferred as
+  unknown at plan time (e.g. a `windows_certificate` count toggling to
+  zero) that resolves to a known null at apply, previously applied as a
+  certless https binding — is now rejected at apply with "https needs a
+  certificate" on `certificate_thumbprint` (breaking for such
+  configurations; the certless hostile-SNI shape stays legal). A `Create`
+  whose post-create site auto-start check/start fails now persists the
+  binding in state (tainted) and returns an error instead of a
+  warning-only success, so the next apply replaces the binding and
+  retries once the cause is fixed.
 - `windows_smb_share` (#653): new additive computed-only `observed_access`
   state attribute reporting the host access list as `<Name>:<Level>`
   entries in both managed and unmanaged modes (an empty set when the

@@ -749,6 +749,54 @@ func TestIISBindingCreate_HTTPSNeedsCertificate(t *testing.T) {
 	}
 }
 
+// #661: Update refuses an explicit "" detach on https before dispatch
+// (the certless hostile-SNI shape is the sole exception), while a nil
+// thumbprint keeps its Go-layer "no certificate change" legality and an
+// http "" detach still passes.
+func TestIISBindingUpdate_HTTPSNeedsCertificate(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	var called bool
+	restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		called = true
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	sni := true
+	noSNI := false
+	empty := ""
+	for _, tc := range []struct {
+		name    string
+		in      IISBindingInput
+		wantErr bool
+	}{
+		{"https empty detach non-hostile", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &sni, CertificateThumbprint: &empty}, true},
+		{"https nil thumbprint", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &sni}, false},
+		{"https empty detach hostile-SNI", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "qu`ote.example.com", RequireSNI: &sni, CertificateThumbprint: &empty}, false},
+		{"https empty detach hostile without SNI", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "qu`ote.example.com", RequireSNI: &noSNI, CertificateThumbprint: &empty}, true},
+		{"http empty detach", IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, HostHeader: "example.com", RequireSNI: &noSNI, CertificateThumbprint: &empty}, false},
+	} {
+		called = false
+		_, err := c.Update(context.Background(), tc.in)
+		if tc.wantErr {
+			if !IsIISBindingError(err, IISBindingErrorUnknown) || !strings.Contains(err.Error(), "certificate_thumbprint is required for protocol https") {
+				t.Errorf("%s: https without a thumbprint must fail the Update guard, got %v", tc.name, err)
+			}
+			if called {
+				t.Errorf("%s: the guard must refuse before any script runs", tc.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: must pass the Update guard, got %v", tc.name, err)
+		}
+		if !called {
+			t.Errorf("%s: must reach script dispatch", tc.name)
+		}
+	}
+}
+
 // #571: a site_start_failed payload parses into the returned state; absent
 // fields (plain payloads) default to false/nil.
 func TestIISBindingCreate_SiteStartFailedPayload(t *testing.T) {
@@ -849,14 +897,18 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 	// F09: detaching via explicit null ($Thumb empty while $OldThumb is
 	// set) must clear the HTTP.sys SslBinding before Remove-WebBinding —
 	// Remove-WebBinding alone leaves the entry behind and the re-added
-	// binding would silently re-inherit the old certificate.
+	// binding would silently re-inherit the old certificate. #661: the
+	// fixture is retargeted to the certless hostile-SNI shape (the only
+	// https detach the Update guard still allows past dispatch); the
+	// script-shape assertions below are unchanged.
+	bt := "back" + "`" + "tick.example.com"
 	defer stubIISBindingManagementPath(22)()
 	var gotScript string
 	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
 		gotScript = script
 		return iisBindingOK(t, map[string]any{
-			"protocol": "https", "binding_information": "*:443:example.com",
-			"ip_address": "*", "port": 443, "host_header": "example.com",
+			"protocol": "https", "binding_information": "*:443:" + bt,
+			"ip_address": "*", "port": 443, "host_header": bt,
 			"ssl_flags": 1, "require_sni": true,
 			"certificate_thumbprint": "", "certificate_store_name": "",
 		}), "", nil
@@ -866,6 +918,7 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 	c := iisBindingNewClient(t)
 	empty := ""
 	in := iisBindingCreateInput()
+	in.HostHeader = bt
 	in.CertificateThumbprint = &empty
 	if _, err := c.Update(context.Background(), in); err != nil {
 		t.Fatalf("unexpected error: %v", err)
