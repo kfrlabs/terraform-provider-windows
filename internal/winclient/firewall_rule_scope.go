@@ -44,7 +44,7 @@ func firewallNarrowedScope(prior *FirewallRuleState, input FirewallRuleInput, mp
 		firewallProfilesProvablyAdmit(input.Profile, mp.NetworkProfile))
 	add("program",
 		input.Program != "" && !strings.EqualFold(input.Program, prior.Program),
-		firewallProgramAdmitsSSHD(input.Program))
+		firewallProgramProvablyAdmits(input.Program, mp))
 	add("service",
 		input.Service != "" && !strings.EqualFold(input.Service, prior.Service),
 		firewallServiceAdmitsSSHD(input.Service))
@@ -69,6 +69,23 @@ func firewallProgramAdmitsSSHD(program string) bool {
 	}
 	leaf := program[strings.LastIndexAny(program, `\/`)+1:]
 	return strings.EqualFold(leaf, "sshd.exe")
+}
+
+// firewallProgramProvablyAdmits accepts Any or the full path of the sshd
+// serving the session; another file merely named sshd.exe proves nothing.
+func firewallProgramProvablyAdmits(program string, mp *ManagementPath) bool {
+	if strings.EqualFold(program, "Any") || program == "*" {
+		return true
+	}
+	for _, v := range [][2]string{
+		{"%SystemRoot%", mp.SystemRoot}, {"%windir%", mp.SystemRoot}, {"%ProgramFiles%", mp.ProgramFiles},
+	} {
+		if name, value := v[0], v[1]; value != "" && len(program) >= len(name) && strings.EqualFold(program[:len(name)], name) {
+			program = value + program[len(name):]
+			break
+		}
+	}
+	return mp.SSHDPath != "" && strings.EqualFold(program, mp.SSHDPath)
 }
 
 func firewallServiceAdmitsSSHD(service string) bool {

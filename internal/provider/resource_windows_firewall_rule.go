@@ -148,7 +148,8 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"this session. An update narrowing the scope of a covering `Allow` (`profile`, " +
 			"local/remote address, remote port, program, service or interface type) is refused " +
 			"unless the new value provably still admits this session; for `remote_port` only " +
-			"`Any` or a range covering `1024-65535` qualifies. " +
+			"`Any` or a range covering `1024-65535` qualifies, and for `program` only `Any` or " +
+			"the full path of the running `sshd`. " +
 			"Deleting or disabling a covering `Allow` is refused without " +
 			"enumerating other rules, even if another `Allow` also covers the SSH port. " +
 			"`unsafe_skip_management_check` bypasses the guard entirely: the change may apply " +

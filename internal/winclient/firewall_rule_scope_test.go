@@ -43,6 +43,8 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 		{name: "local_address server", edit: func(i *FirewallRuleInput) { i.LocalAddress = []string{"172.18.122.203"} }},
 		{name: "remote_port all non-privileged ports", edit: func(i *FirewallRuleInput) { i.RemotePort = []string{"1024-65535"} }},
 		{name: "program sshd", edit: func(i *FirewallRuleInput) { i.Program = `C:\Windows\System32\OpenSSH\sshd.exe` }},
+		{name: "program sshd via SystemRoot", edit: func(i *FirewallRuleInput) { i.Program = `%systemroot%\system32\OpenSSH\sshd.exe` }},
+		{name: "program sshd at another path", edit: func(i *FirewallRuleInput) { i.Program = `C:\Temp\sshd.exe` }, refused: "program"},
 		{name: "service sshd", edit: func(i *FirewallRuleInput) { i.Service = "sshd" }},
 		{
 			name:  "unchanged keyword scope",
@@ -65,6 +67,8 @@ func TestFirewallUpdate_GuardScopeNarrowing(t *testing.T) {
 			defer frStubCountingRun([]frResponse{{stdout: frOK(t, prior)}}, &runs)()
 			mp := testManagementPath()
 			mp.NetworkProfile = tc.profile
+			mp.SSHDPath = `C:\Windows\System32\OpenSSH\sshd.exe`
+			mp.SystemRoot = `C:\Windows`
 			defer frStubManagementPath(mp, nil, nil)()
 
 			input := FirewallRuleInput{
