@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -390,6 +391,115 @@ func TestFirewallProfileApply_GuardCoversAnyProtocol(t *testing.T) {
 	}
 	if !strings.Contains(gotScript, "$f.Protocol -eq 'Any'") {
 		t.Errorf("guard must treat Protocol 'Any' as covering alongside 'TCP', got:\n%s", gotScript)
+	}
+}
+
+// TestFirewallProfileGuard_ServiceAxisShipped pins the #685 service-axis
+// asymmetry on the emitted guard: the probed session service name reaches
+// both judgement calls, a Block counts for any specific service unless
+// the probed name proves exclusion, the listener is session-bound, and no
+// renamed service name is hard-coded into the script.
+func TestFirewallProfileGuard_ServiceAxisShipped(t *testing.T) {
+	var gotScript string
+	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		raw, _ := json.Marshal(testFirewallProfileState())
+		return fpOK(t, json.RawMessage(raw)), "", nil
+	})
+	defer restore()
+
+	c := fpNewClient(t)
+	block := "Block"
+	f := false
+	if _, err := c.Apply(context.Background(), "Public", FirewallProfileSettings{
+		DefaultInboundAction: &block, AllowInboundRules: &f,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"function Test-FirewallServiceAdmits",
+		// Block: unknown probe ('') counts as competing (fail closed);
+		// a known probed name admits only itself.
+		"if ($SshdService -eq '' -or $svc -eq $SshdService) { return $true }",
+		// Allow: legacy 'sshd' admission unchanged (C2) plus the
+		// probed session service name.
+		"if ($svc -eq 'sshd') { return $true }",
+		"if ($SshdService -ne '' -and $svc -eq $SshdService) { return $true }",
+		"Get-SSHServerServiceName $sshServerPort $sshClientIP $sshClientPort $sshServerIP",
+		"$sshdPath $sshdService $false",
+		"$sshdPath $sshdService $true",
+		// C4: listener binding via session ancestry, not first-listener.
+		"function Get-SSHVerifiedListener",
+		"Get-SSHProcessAncestors $PID",
+		"$bound.ContainsKey([int]$l.OwningProcess)",
+		"Get-CimInstance -ClassName Win32_Service -Filter ('ProcessId=' + $candId)",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("guard script missing %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "sshd2") {
+		t.Error("no renamed service name may be hard-coded into the guard script (#685)")
+	}
+}
+
+// TestFirewallProfileGuardServiceAxisExecutable executes the extracted
+// pure service-axis function under pwsh/powershell when one is available
+// (CI ps-parse hosts; skipped elsewhere): renamed-service Blocks count
+// as competing, probed-name exclusion is the only Block exclusion, an
+// unknown probe fails closed, and Allow admission is unchanged apart
+// from the probed name (C1/C2).
+func TestFirewallProfileGuardServiceAxisExecutable(t *testing.T) {
+	bin, err := exec.LookPath("pwsh")
+	if err != nil {
+		bin, err = exec.LookPath("powershell")
+	}
+	if err != nil {
+		t.Skip("no pwsh/powershell on PATH; executable service-axis test skipped")
+	}
+	start := strings.Index(fpGuardFragment, "function Test-FirewallServiceAdmits")
+	end := strings.Index(fpGuardFragment, "# True when one candidate rule admits this SSH session")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("cannot extract Test-FirewallServiceAdmits from guard fragment (start=%d end=%d)", start, end)
+	}
+	script := fpGuardFragment[start:end] + `
+$failures = @()
+$cases = @(
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='wuauserv'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$true; Want=$false }
+  @{ Svc='sshd'; Probe='sshd2'; ForBlock=$true; Want=$false }
+  @{ Svc='Any'; Probe=''; ForBlock=$true; Want=$true }
+  @{ Svc=''; Probe='sshd2'; ForBlock=$true; Want=$true }
+  @{ Svc=''; Probe=''; ForBlock=$false; Want=$true }
+  @{ Svc='Any'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='*'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='SSHD2'; Probe='sshd2'; ForBlock=$false; Want=$true }
+  @{ Svc='sshd2'; Probe='sshd'; ForBlock=$false; Want=$false }
+  @{ Svc='sshd2'; Probe=''; ForBlock=$false; Want=$false }
+  @{ Svc='wuauserv'; Probe='sshd'; ForBlock=$false; Want=$false }
+)
+foreach ($c in $cases) {
+  $got = Test-FirewallServiceAdmits $c.Svc $c.Probe $c.ForBlock
+  if ($got -ne $c.Want) {
+    $failures += ('svc={0} probe={1} block={2} want={3} got={4}' -f $c.Svc, $c.Probe, $c.ForBlock, $c.Want, $got)
+  }
+}
+if ($failures.Count -gt 0) { throw ($failures -join '; ') }
+Write-Output 'ok'
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("executable service-axis cases failed (%v):\n%s\nscript:\n%s", err, out, script)
+	}
+	if !strings.Contains(string(out), "ok") {
+		t.Errorf("expected ok from pwsh harness, got:\n%s", out)
 	}
 }
 
@@ -767,8 +877,8 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 		"$sshServerPort = 0",
 		"[int]::TryParse($sshTokens[3], [ref]$sshServerPort)",
 		"Test-FirewallRuleCoversSSH $r $sshServerPort",
-		"$sshClientPort $sshAlias $sshdPath $false",
-		"$sshClientPort $sshAlias $sshdPath $true",
+		"$sshClientPort $sshAlias $sshdPath $sshdService $false",
+		"$sshClientPort $sshAlias $sshdPath $sshdService $true",
 		"Test-FirewallRemotePortAdmits",
 		// A Block counts when it overlaps the future ephemeral window,
 		// not only when it contains the current source port (#649 review).
@@ -903,6 +1013,9 @@ func fpAssertGuardShipped(t *testing.T, script string) {
 		"Get-NetFirewallInterfaceTypeFilter",
 		"Get-NetFirewallPortFilter",
 		"Test-FirewallRuleCoversSSH",
+		"Test-FirewallServiceAdmits",
+		"Get-SSHServerServiceName",
+		"Get-SSHVerifiedListener",
 		"Test-FirewallAddressCovers",
 		"PersistentStore",
 		"$sshClientIP = $sshTokens[0]",

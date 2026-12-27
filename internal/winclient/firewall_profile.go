@@ -165,7 +165,10 @@ $profileName = @@NAME@@
 // truly admits this session (see Test-FirewallRuleCoversSSH below) and no
 // enabled inbound Block rule that likewise admits it. Failure to prove
 // coverage refuses fail-closed with kind would_lock_out before anything is
-// written.
+// written. The service axis (#685) is probed host-side (verified listener
+// plus session ancestry, Get-SSHServerServiceName): a competing Block
+// counts for any specific service unless the probed session service name
+// proves exclusion, and an unknown probe counts as competing.
 const fpGuardFragment = `
   # --- SSH lockout guard (shared Apply/Restore) ---
   function Compare-FirewallIPBytes([byte[]]$A, [byte[]]$B) {
@@ -308,19 +311,151 @@ const fpGuardFragment = `
     return $false
   }
 
-  # Full path of the binary serving this session: the listener on the probed
-  # port, else the sshd service image. $null when neither can be read.
-  function Get-SSHServerPath([int]$Port) {
+  # Ancestor chain (self included) of a process as pid -> Win32_Process,
+  # bounded. PIDs are host integers only, so the CIM filter interpolates no
+  # caller-controlled text.
+  function Get-SSHProcessAncestors([int]$StartId) {
+    $byId = @{}
+    $cur = $StartId
+    for ($i = 0; $i -lt 16 -and $cur -gt 0; $i++) {
+      if ($byId.ContainsKey($cur)) { break }
+      try {
+        $proc = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + $cur) -ErrorAction Stop | Select-Object -First 1
+      } catch { break }
+      if ($null -eq $proc) { break }
+      $byId[$cur] = $proc
+      $cur = [int]$proc.ParentProcessId
+    }
+    return $byId
+  }
+
+  # PIDs bound to this session: this script's own process ancestry ($PID
+  # is the PowerShell the per-connection sshd spawned, whose chain runs
+  # powershell -> session sshd -> service sshd) plus the ancestry of the
+  # owner of the established connection matching the probed endpoint
+  # (exact 4-tuple preferred; a lone remote-port match is the fallback,
+  # mirroring the management-path probe). Empty when nothing binds.
+  function Get-SSHSessionBoundIds([int]$Port, [string]$ClientIP, [int]$ClientPort, [string]$ServerIP) {
+    $bound = @{}
+    $anc = Get-SSHProcessAncestors $PID
+    if ($null -ne $anc) {
+      foreach ($id in @($anc.Keys)) { $bound[[int]$id] = $true }
+    }
+    if ($ClientPort -gt 0) {
+      try {
+        $allEst = @(Get-NetTCPConnection -State Established -LocalPort $Port -ErrorAction Stop)
+        $est = @($allEst | Where-Object { $_.RemotePort -eq $ClientPort -and $_.LocalAddress -eq $ServerIP -and $_.RemoteAddress -eq $ClientIP })
+        if ($est.Count -eq 0) {
+          $byPort = @($allEst | Where-Object { $_.RemotePort -eq $ClientPort })
+          if ($byPort.Count -eq 1) { $est = $byPort }
+        }
+        foreach ($e in $est) {
+          $eAnc = Get-SSHProcessAncestors ([int]$e.OwningProcess)
+          if ($null -ne $eAnc) {
+            foreach ($id in @($eAnc.Keys)) { $bound[[int]$id] = $true }
+          }
+        }
+      } catch { }
+    }
+    return $bound
+  }
+
+  # Listener on $Port verified to belong to this session (#685 C4): its
+  # OwningProcess lies in the session-bound ancestry above ($PID itself
+  # never owns the listener — the service sshd is an ancestor, through the
+  # per-connection sshd child). Taking the first listener unverified
+  # would silently adopt another listener's binary/service when several
+  # processes bind the port on different addresses. $null when no
+  # listener can be bound to the session.
+  function Get-SSHVerifiedListener([int]$Port, [string]$ClientIP, [int]$ClientPort, [string]$ServerIP) {
+    $listeners = @()
+    try { $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop) } catch { return $null }
+    if ($listeners.Count -eq 0) { return $null }
+    $bound = Get-SSHSessionBoundIds $Port $ClientIP $ClientPort $ServerIP
+    if ($null -eq $bound) { return $null }
+    foreach ($l in $listeners) {
+      if ($bound.ContainsKey([int]$l.OwningProcess)) { return $l }
+    }
+    return $null
+  }
+
+  # Full path of the binary serving this session: the verified listener's
+  # image, else the sshd ancestor that spawned this script (session-bound
+  # by construction), else the conventional sshd service image. $null
+  # when none can be read; callers then admit only Any-program Allows
+  # (fail closed). The conventional-name fallback is last-resort legacy
+  # only — it never overrides a session-bound result.
+  function Get-SSHServerPath([int]$Port, [string]$ClientIP, [int]$ClientPort, [string]$ServerIP) {
     try {
-      $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop | Select-Object -First 1
-      $path = [string](Get-Process -Id $listener.OwningProcess -ErrorAction Stop).Path
-      if ($path -ne '') { return $path }
+      $listener = Get-SSHVerifiedListener $Port $ClientIP $ClientPort $ServerIP
+      if ($null -ne $listener) {
+        $path = [string](Get-Process -Id $listener.OwningProcess -ErrorAction Stop).Path
+        if ($path -ne '') { return $path }
+      }
+    } catch { }
+    try {
+      $anc = Get-SSHProcessAncestors $PID
+      if ($null -ne $anc) {
+        foreach ($proc in @($anc.Values)) {
+          $exe = [string]$proc.ExecutablePath
+          if ($exe -ne '' -and ($exe -split '[\\/]')[-1] -eq 'sshd.exe') { return $exe }
+        }
+      }
     } catch { }
     try {
       $image = [string](Get-CimInstance -ClassName Win32_Service -Filter "Name='sshd'" -ErrorAction Stop).PathName
       if ($image -match '^\s*"([^"]+)"' -or $image -match '^\s*(.+?\.exe)') { return $Matches[1] }
     } catch { }
     return $null
+  }
+
+  # Name of the Windows service owning this session's sshd process
+  # (#685): the service whose ProcessId is the verified listener, else
+  # any session-bound ancestor (the service pid sits in the chain above
+  # the per-connection sshd). Service names are identifiers, so an exact
+  # (case-insensitive) hit is proof either way. '' when unprobed —
+  # callers must treat unknown fail-closed, never as exclusion.
+  function Get-SSHServerServiceName([int]$Port, [string]$ClientIP, [int]$ClientPort, [string]$ServerIP) {
+    $candidateIds = @()
+    try {
+      $listener = Get-SSHVerifiedListener $Port $ClientIP $ClientPort $ServerIP
+      if ($null -ne $listener) { $candidateIds += [int]$listener.OwningProcess }
+    } catch { }
+    try {
+      $bound = Get-SSHSessionBoundIds $Port $ClientIP $ClientPort $ServerIP
+      if ($null -ne $bound) {
+        foreach ($id in @($bound.Keys)) { $candidateIds += [int]$id }
+      }
+    } catch { }
+    foreach ($candId in $candidateIds) {
+      if ($candId -le 0) { continue }
+      try {
+        $svc = Get-CimInstance -ClassName Win32_Service -Filter ('ProcessId=' + $candId) -ErrorAction Stop | Select-Object -First 1
+        if ($null -ne $svc -and [string]$svc.Name -ne '') { return [string]$svc.Name }
+      } catch { }
+    }
+    return ''
+  }
+
+  # Service-axis admission (#685). Empty/Any/* always admits. For a
+  # competing Block, any specific service counts unless the probed
+  # session service name proves exclusion (probed name known and this
+  # service is a different name — service names are exact identifiers,
+  # unlike program path spellings); an unknown probe ('') never
+  # excludes (fail closed). For an Allow, only the legacy 'sshd' or the
+  # probed session service name admits (Allow behaviour otherwise
+  # unchanged). No further service names are hard-coded: renames of
+  # the sshd service are unbounded, hence the probe.
+  function Test-FirewallServiceAdmits([string]$Svc, [string]$SshdService, [bool]$ForBlock) {
+    $svc = ([string]$Svc).Trim()
+    if ($svc -eq '' -or $svc -eq 'Any' -or $svc -eq '*') { return $true }
+    if ($ForBlock) {
+      if ($SshdService -eq '' -or $svc -eq $SshdService) { return $true }
+      return $false
+    }
+    if ($svc -eq 'sshd') { return $true }
+    if ($SshdService -ne '' -and $svc -eq $SshdService) { return $true }
+    return $false
   }
 
   # True when one candidate rule admits this SSH session: policy store,
@@ -335,7 +470,7 @@ const fpGuardFragment = `
   # (AllowLocalFirewallRules effectively False), only rules from a non-local
   # store count. 'PersistentStore' is the local store; RSOP/GPO stores
   # count. A missing PolicyStore property fails closed (treated as local).
-  function Test-FirewallRuleCoversSSH([object]$Rule, [int]$Port, [string]$ClientIP, [string]$ServerIP, [string]$AllowLocal, [string]$SshProfile, [int]$ClientPort, [string]$Alias, [string]$SshdPath, [bool]$ForBlock) {
+  function Test-FirewallRuleCoversSSH([object]$Rule, [int]$Port, [string]$ClientIP, [string]$ServerIP, [string]$AllowLocal, [string]$SshProfile, [int]$ClientPort, [string]$Alias, [string]$SshdPath, [string]$SshdService, [bool]$ForBlock) {
     if ($AllowLocal -eq 'False') {
       $storeProp = $Rule.PSObject.Properties['PolicyStore']
       if ($null -eq $storeProp) { return $false }
@@ -383,8 +518,7 @@ const fpGuardFragment = `
     if (-not $appOk) { return $false }
     $svcOk = $false
     foreach ($sf in @($Rule | Get-NetFirewallServiceFilter -ErrorAction Stop)) {
-      $svc = [string]$sf.Service
-      if ($svc -eq '' -or $svc -eq 'Any' -or $svc -eq '*' -or $svc -eq 'sshd') { $svcOk = $true; break }
+      if (Test-FirewallServiceAdmits ([string]$sf.Service) $SshdService $ForBlock) { $svcOk = $true; break }
     }
     if (-not $svcOk) { return $false }
     $aliasOk = $false
@@ -447,10 +581,11 @@ const fpGuardFragment = `
       # session wherever the default action would block it.
       $covered = $false
       try {
-        $sshdPath = Get-SSHServerPath $sshServerPort
+        $sshdPath = Get-SSHServerPath $sshServerPort $sshClientIP $sshClientPort $sshServerIP
+        $sshdService = Get-SSHServerServiceName $sshServerPort $sshClientIP $sshClientPort $sshServerIP
         $allowRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow -ErrorAction Stop)
         foreach ($r in $allowRules) {
-          if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $false) {
+          if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $sshdService $false) {
             $covered = $true
             break
           }
@@ -458,7 +593,7 @@ const fpGuardFragment = `
         if ($covered) {
           $blockRules = @(Get-NetFirewallRule -Enabled True -Direction Inbound -Action Block -ErrorAction Stop)
           foreach ($r in $blockRules) {
-            if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $true) {
+            if (Test-FirewallRuleCoversSSH $r $sshServerPort $sshClientIP $sshServerIP $wantAllowLocal $sshProfile $sshClientPort $sshAlias $sshdPath $sshdService $true) {
               $covered = $false
               break
             }
