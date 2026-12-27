@@ -51,6 +51,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- ssh-agent re-dial (#663): a re-dial after a failed agent round-trip is
+  now bounded by the operation deadline (the earlier of the dial
+  timeout and the in-flight dial's bound) and is aborted promptly by
+  `interrupt()`, instead of blocking up to the full configured timeout
+  past a shorter resource deadline.
 - Bounded winclient downloads and handshakes (#662): the persistent REPL
   handshake now reads its two startup lines through a bounded reader capped
   at 8 KiB per line, so a remote end streaming a newline-free line forever
