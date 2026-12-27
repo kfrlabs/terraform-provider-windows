@@ -63,9 +63,10 @@ type fakeIISBindingClient struct {
 	readOut                     *winclient.IISBindingState
 	readErr                     error
 
-	updateIn  winclient.IISBindingInput
-	updateOut *winclient.IISBindingState
-	updateErr error
+	updateIn     winclient.IISBindingInput
+	updateCalled bool
+	updateOut    *winclient.IISBindingState
+	updateErr    error
 
 	deleteSite, deleteProto, deleteBI string
 	deleteErr                         error
@@ -83,6 +84,7 @@ func (f *fakeIISBindingClient) Read(_ context.Context, site, protocol, bindingIn
 
 func (f *fakeIISBindingClient) Update(_ context.Context, in winclient.IISBindingInput) (*winclient.IISBindingState, error) {
 	f.updateIn = in
+	f.updateCalled = true
 	return f.updateOut, f.updateErr
 }
 
@@ -945,9 +947,10 @@ func TestWindowsIISBindingResource_Create_HappyPath(t *testing.T) {
 	}
 }
 
-// #571: a failed auto-start (serverAutoStart) must surface as a warning on
-// Create while the binding still lands in state.
-func TestWindowsIISBindingResource_Create_SiteStartFailedWarns(t *testing.T) {
+// #571/#661: a failed auto-start (serverAutoStart) must hard-error on
+// Create while the binding is still persisted in state first (tainted),
+// so the next apply replaces it and retries the create.
+func TestWindowsIISBindingResource_Create_SiteStartFailedErrorsAndPersistsState(t *testing.T) {
 	startErr := "The site is stopped and could not be started (boom)"
 	out := okIISBindingState()
 	out.SiteStartFailed = true
@@ -959,21 +962,25 @@ func TestWindowsIISBindingResource_Create_SiteStartFailedWarns(t *testing.T) {
 	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
 	r.Create(context.Background(), req, resp)
 
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("a start failure must warn, not error, got %v", bindingDiagSummaries(resp.Diagnostics))
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("a start failure must error, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if len(resp.Diagnostics.Warnings()) != 0 {
+		t.Errorf("a start failure must not warn, got %v", bindingDiagSummaries(resp.Diagnostics))
 	}
 	found := false
-	for _, w := range resp.Diagnostics.Warnings() {
-		if w.Summary() == "Site auto-start failed" &&
-			strings.Contains(w.Detail(), "auto-start check or start failed") &&
-			strings.Contains(w.Detail(), startErr) &&
-			strings.Contains(w.Detail(), "*:443:example.com") &&
-			strings.Contains(w.Detail(), "start the site out-of-band once the cause is fixed") {
+	for _, e := range resp.Diagnostics.Errors() {
+		if e.Summary() == "Site auto-start failed" &&
+			strings.Contains(e.Detail(), "auto-start check or start failed") &&
+			strings.Contains(e.Detail(), startErr) &&
+			strings.Contains(e.Detail(), "web|https|*:443:example.com") &&
+			strings.Contains(e.Detail(), "*:443:example.com") &&
+			strings.Contains(e.Detail(), "tainted") {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("Create must warn 'Site auto-start failed' with the start error, binding identity and out-of-band advice, got %v", bindingDiagSummaries(resp.Diagnostics))
+		t.Errorf("Create must error 'Site auto-start failed' with the cause, binding identity (site|protocol|bindingInformation) and taint wording, got %v", bindingDiagSummaries(resp.Diagnostics))
 	}
 	var model windowsIISBindingModel
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
@@ -1126,6 +1133,164 @@ func TestWindowsIISBindingResource_Update_NoChangesRefreshes(t *testing.T) {
 	}
 	if fc.updateOut != nil {
 		t.Error("no-op update must not call Update")
+	}
+}
+
+// #661: Update refuses to detach the last certificate from an https
+// binding when the plan thumbprint is a known null (the config validator
+// defers unknowns; a count toggle can still resolve to null at apply).
+// The certless hostile-SNI shape stays allowed, an unknown plan
+// thumbprint never rejects (it inherits the prior certificate), and an
+// unknown plan SNI counts as not-SNI (nil built input) even when the
+// prior state had SNI on.
+func TestWindowsIISBindingResource_Update_HTTPSDetachGuard(t *testing.T) {
+	thumb := strings.Repeat("A", 40)
+	bt := "back" + "`" + "tick.example.com"
+	planWith := func(over map[string]tftypes.Value) tfsdk.Plan {
+		return tfsdk.Plan{Raw: bindingObj(over), Schema: windowsIISBindingSchemaDefinition(context.Background())}
+	}
+	newResp := func() *resource.UpdateResponse {
+		return &resource.UpdateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	}
+
+	// Known-null plan thumbprint + prior certificate: attribute error on
+	// certificate_thumbprint with the validator's exact detail, and the
+	// client is never called.
+	fc := &fakeIISBindingClient{updateOut: okIISBindingState()}
+	r := &windowsIISBindingResource{binding: fc}
+	prior := bindingState(t, nil)
+	plan := planWith(map[string]tftypes.Value{
+		"certificate_thumbprint": bindingNullStr(),
+	})
+	resp := newResp()
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("known-null detach of the last https certificate must error, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	found := false
+	for _, e := range resp.Diagnostics.Errors() {
+		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
+			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("https detach error must land on certificate_thumbprint with the validator detail, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateCalled {
+		t.Error("the guard must refuse before the client Update call")
+	}
+	if fc.updateIn.SiteName != "" {
+		t.Errorf("updateIn must stay untouched on guard refusal, got %+v", fc.updateIn)
+	}
+
+	// Hostile-SNI detach control: require_sni = true with a hostile host
+	// header is the certless exception, so the detach still dispatches.
+	hostileOut := okIISBindingState()
+	hostileOut.HostHeader = bt
+	hostileOut.BindingInformation = "*:443:" + bt
+	hostileOut.CertificateThumbprint = ""
+	hostileOut.CertificateStoreName = ""
+	fc = &fakeIISBindingClient{updateOut: hostileOut}
+	r = &windowsIISBindingResource{binding: fc}
+	prior = bindingState(t, map[string]tftypes.Value{
+		"id":          tftypes.NewValue(tftypes.String, "web|https|*:443:"+bt),
+		"host_header": tftypes.NewValue(tftypes.String, bt),
+	})
+	plan = planWith(map[string]tftypes.Value{
+		"host_header":            tftypes.NewValue(tftypes.String, bt),
+		"certificate_thumbprint": bindingNullStr(),
+	})
+	resp = newResp()
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("hostile-SNI detach must stay allowed, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.updateCalled {
+		t.Fatal("hostile-SNI detach must reach the client Update call")
+	}
+	if fc.updateIn.CertificateThumbprint == nil || *fc.updateIn.CertificateThumbprint != "" {
+		t.Errorf("hostile-SNI detach must forward the explicit empty thumbprint, got %+v", fc.updateIn.CertificateThumbprint)
+	}
+
+	// Unknown plan thumbprint: never rejected by the guard; the built
+	// input inherits the prior certificate.
+	fc = &fakeIISBindingClient{updateOut: okIISBindingState()}
+	r = &windowsIISBindingResource{binding: fc}
+	prior = bindingState(t, nil)
+	plan = planWith(map[string]tftypes.Value{
+		"certificate_thumbprint": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	})
+	resp = newResp()
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unknown plan thumbprint must not trip the guard, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.updateCalled {
+		t.Fatal("unknown plan thumbprint must reach the client Update call (or the consistent short-circuit)")
+	}
+	if fc.updateIn.CertificateThumbprint == nil || *fc.updateIn.CertificateThumbprint != thumb {
+		t.Errorf("unknown plan thumbprint must inherit the prior certificate, got %+v", fc.updateIn.CertificateThumbprint)
+	}
+
+	// Unknown plan SNI + prior SNI true + hostile host + known-null
+	// thumbprint: effective SNI comes purely from the built input (nil
+	// for an unknown plan SNI, matching winclient dispatch), so the
+	// hostile-SNI exception does not apply and the provider guard itself
+	// raises the attribute error without calling the client.
+	fc = &fakeIISBindingClient{updateOut: hostileOut}
+	r = &windowsIISBindingResource{binding: fc}
+	prior = bindingState(t, map[string]tftypes.Value{
+		"id":          tftypes.NewValue(tftypes.String, "web|https|*:443:"+bt),
+		"host_header": tftypes.NewValue(tftypes.String, bt),
+	})
+	plan = planWith(map[string]tftypes.Value{
+		"require_sni":            tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue),
+		"host_header":            tftypes.NewValue(tftypes.String, bt),
+		"certificate_thumbprint": bindingNullStr(),
+	})
+	resp = newResp()
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("unknown plan SNI must not borrow the prior SNI for the hostile exception, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	found = false
+	for _, e := range resp.Diagnostics.Errors() {
+		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
+			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("unknown-SNI detach error must land on certificate_thumbprint with the validator detail, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateCalled {
+		t.Error("the guard must refuse before the client Update call when the plan SNI is unknown")
+	}
+}
+
+// #661 companion pin: an unknown plan thumbprint against an empty prior
+// stays nil (explicit "" only means detach); against a set prior it
+// round-trips the canonical prior thumbprint.
+func TestModelToIISBindingUpdateInput_UnknownThumbprintPrior(t *testing.T) {
+	plan := windowsIISBindingModel{
+		RequireSNI:            types.BoolValue(false),
+		CertificateThumbprint: types.StringUnknown(),
+		CertificateStoreName:  types.StringValue("My"),
+	}
+	prior := windowsIISBindingModel{
+		RequireSNI:            types.BoolValue(false),
+		CertificateThumbprint: types.StringValue(""),
+		CertificateStoreName:  types.StringValue("My"),
+	}
+	in := modelToIISBindingUpdateInput(plan, prior, "https", "*", "example.com", 443)
+	if in.CertificateThumbprint != nil {
+		t.Errorf("unknown plan with empty prior must stay nil, got %q", *in.CertificateThumbprint)
+	}
+	prior.CertificateThumbprint = types.StringValue(strings.Repeat("a", 40))
+	in = modelToIISBindingUpdateInput(plan, prior, "https", "*", "example.com", 443)
+	if in.CertificateThumbprint == nil || *in.CertificateThumbprint != strings.Repeat("A", 40) {
+		t.Errorf("unknown plan with set prior must round-trip the canonical prior, got %+v", in.CertificateThumbprint)
 	}
 }
 

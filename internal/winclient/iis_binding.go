@@ -885,6 +885,38 @@ $ExcludeSelf = %s
 	)
 }
 
+// checkIISBindingHTTPSCertificate enforces the https-needs-a-certificate
+// rule (#571 for Create, #661 for Update) before any script runs. The sole
+// exception is the certless hostile-SNI shape (require_sni = true with a
+// hostile host header), whose hostname cannot carry a certificate (F20).
+// rejectNilThumbprint distinguishes the two callers' nil contracts: Create
+// rejects a nil thumbprint (there is no prior certificate to keep), while
+// Update keeps the Go-layer nil legality ("no certificate change") and only
+// rejects an explicit pointer to "" (a deliberate detach of the last
+// certificate from an https binding). Note the Update script currently
+// collapses nil and "" to the same $Thumb = "" (pre-existing behaviour,
+// tracked separately — collapsing here would change the nil contract).
+func checkIISBindingHTTPSCertificate(in IISBindingInput, rejectNilThumbprint bool) error {
+	protocol, _ := CanonicalizeIISBindingProtocol(in.Protocol)
+	if protocol != IISBindingProtocolHTTPS {
+		return nil
+	}
+	if in.CertificateThumbprint == nil {
+		if !rejectNilThumbprint {
+			return nil
+		}
+	} else if strings.TrimSpace(*in.CertificateThumbprint) != "" {
+		return nil
+	}
+	hostileSNI := in.RequireSNI != nil && *in.RequireSNI && IsIISBindingHostileHeader(in.HostHeader)
+	if hostileSNI {
+		return nil
+	}
+	return NewIISBindingError(IISBindingErrorUnknown,
+		"certificate_thumbprint is required for protocol https: https bindings require a certificate thumbprint (omit it only for http bindings; certless hostile-SNI bindings are the sole exception)",
+		nil, map[string]string{"site_name": in.SiteName})
+}
+
 // ---------------------------------------------------------------------------
 // Create
 // ---------------------------------------------------------------------------
@@ -921,24 +953,13 @@ func (b *IISBindingClient) Create(ctx context.Context, in IISBindingInput) (*IIS
 	if err := ValidateIISBindingInput(in); err != nil {
 		return nil, err
 	}
-	// #571 defence-in-depth (Create only; ValidateIISBindingInput stays
-	// shared with Update, where a nil thumbprint means "no certificate
-	// change"): https needs a certificate. The sole exception is the
-	// certless hostile-SNI shape (require_sni = true with a hostile host
-	// header), whose hostname cannot carry a certificate (F20). The
-	// provider validator enforces the same rule at plan time; this guard
-	// keeps direct client callers from creating a certless https binding.
-	if protocol, _ := CanonicalizeIISBindingProtocol(in.Protocol); protocol == IISBindingProtocolHTTPS {
-		thumb := ""
-		if in.CertificateThumbprint != nil {
-			thumb = strings.TrimSpace(*in.CertificateThumbprint)
-		}
-		hostileSNI := in.RequireSNI != nil && *in.RequireSNI && IsIISBindingHostileHeader(in.HostHeader)
-		if thumb == "" && !hostileSNI {
-			return nil, NewIISBindingError(IISBindingErrorUnknown,
-				"certificate_thumbprint is required for protocol https: https bindings require a certificate thumbprint (omit it only for http bindings; certless hostile-SNI bindings are the sole exception)",
-				nil, map[string]string{"site_name": in.SiteName})
-		}
+	// #571 defence-in-depth: https needs a certificate (see
+	// checkIISBindingHTTPSCertificate); a nil thumbprint is rejected here
+	// because Create has no prior certificate to keep. The provider
+	// validator enforces the same rule at plan time; this guard keeps
+	// direct client callers from creating a certless https binding.
+	if err := checkIISBindingHTTPSCertificate(in, true); err != nil {
+		return nil, err
 	}
 	if err := b.ensureIISBindingPortSafe(ctx, "create", in); err != nil {
 		return nil, err
@@ -1297,7 +1318,13 @@ try {
 // certificate in one script; identity fields (site, protocol, IP, port,
 // host) are ForceNew and are never changed here. A nil
 // CertificateThumbprint leaves the certificate untouched; a pointer to ""
-// removes it; a pointer to a thumbprint (re-)binds it. A detach clears the
+// removes it; a pointer to a thumbprint (re-)binds it. #661: on https an
+// explicit "" detach is refused before dispatch unless the certless
+// hostile-SNI shape applies — https needs a certificate, so detaching the
+// last one would leave a certless https binding. The nil legality above is
+// a Go-layer contract only: the script currently collapses nil and "" to
+// the same $Thumb = "" (pre-existing script behaviour, tracked separately
+// and intentionally not fixed here). A detach clears the
 // HTTP.sys SslBinding before the removal (Delete already does this
 // ordering): Remove-WebBinding alone leaves the entry behind, so the
 // re-added binding would otherwise silently re-inherit the old certificate.
@@ -1318,6 +1345,11 @@ try {
 // returned.
 func (b *IISBindingClient) Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error) {
 	if err := ValidateIISBindingInput(in); err != nil {
+		return nil, err
+	}
+	// #661: an explicit "" detach on https is refused before dispatch
+	// (nil stays legal — see the doc comment); Create passes reject=nil.
+	if err := checkIISBindingHTTPSCertificate(in, false); err != nil {
 		return nil, err
 	}
 	ip, _ := NormalizeIISBindingIPAddress(in.IPAddress)

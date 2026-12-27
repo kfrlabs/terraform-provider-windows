@@ -207,6 +207,124 @@ resource "windows_iis_binding" "https" {
 	})
 }
 
+// testAccCheckIISBindingCertificateStillBound reads one binding back
+// through winclient and asserts it still carries the given certificate
+// thumbprint (used after a rejected detach attempt — in the restore
+// step's PreConfig and as a final-state check, #661).
+func testAccCheckIISBindingCertificateStillBound(site, protocol, bindingInformation, thumb string) func(*terraform.State) error {
+	return func(_ *terraform.State) error {
+		cfg := winclient.Config{Timeout: 60 * time.Second}
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
+			return err
+		}
+		if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
+			cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
+		}
+		c, err := winclient.New(cfg)
+		if err != nil {
+			return fmt.Errorf("winclient.New: %w", err)
+		}
+		defer func() { _ = c.Close() }()
+		bindings := winclient.NewIISBindingClient(c)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		got, err := bindings.Read(ctx, site, protocol, bindingInformation)
+		if err != nil {
+			return fmt.Errorf("read binding %s|%s|%s: %w", site, protocol, bindingInformation, err)
+		}
+		if got == nil {
+			return fmt.Errorf("IIS binding %s|%s|%s no longer exists", site, protocol, bindingInformation)
+		}
+		if got.CertificateThumbprint != thumb {
+			return fmt.Errorf("IIS binding %s|%s|%s certificate_thumbprint = %q, want still bound %q", site, protocol, bindingInformation, got.CertificateThumbprint, thumb)
+		}
+		return nil
+	}
+}
+
+// TestAccWindowsIISBinding_HTTPSDetachRejected — an https binding whose
+// certificate comes from a counted windows_certificate: toggling the
+// count to zero would resolve certificate_thumbprint to null and detach
+// the last certificate, which #661 rejects ("https needs a certificate")
+// instead of applying a certless https binding. The binding must still
+// carry its certificate afterwards (verified by a direct read-back in
+// the restore step's PreConfig — after the rejected step, before the
+// restore apply — proving the thumbprint was unchanged on the host
+// through the rejection). The PFX mint carries a private key, as the
+// binding requires.
+func TestAccWindowsIISBinding_HTTPSDetachRejected(t *testing.T) {
+	testAccIISBindingPreCheck(t)
+	accEnsureIIS(t)
+
+	minted := testAccCertificateMint(t, "pfx", false)
+
+	const site = "tf-acc-bind-detach"
+	host := "tf-acc-detach.example.com"
+	config := func(certCount int) string {
+		return testAccIISBindingSiteBlock(site) + fmt.Sprintf(`
+resource "windows_certificate" "cert" {
+  count             = %d
+  pfx_base64_wo     = %q
+  pfx_password_wo   = %q
+  pfx_wo_version    = 1
+}
+
+resource "windows_iis_binding" "https" {
+  site_name              = windows_iis_site.host.name
+  protocol               = "https"
+  port                   = 18444
+  host_header            = %q
+  require_sni            = true
+  certificate_thumbprint = length(windows_certificate.cert) > 0 ? windows_certificate.cert[0].thumbprint : null
+}
+`, certCount, minted.Bundle, minted.Password, host)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(s *terraform.State) error {
+			if err := testAccCheckIISBindingDestroy(s); err != nil {
+				return err
+			}
+			return testAccCheckWindowsCertificateDestroy(s)
+		},
+		Steps: []resource.TestStep{
+			{
+				Config: config(1),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "binding_information", "*:18444:"+host),
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "certificate_thumbprint", minted.Thumbprint),
+				),
+			},
+			{
+				// Count toggle to zero: the thumbprint resolves to
+				// null and the detach of the last https certificate
+				// is rejected instead of applied.
+				Config:      config(0),
+				ExpectError: regexp.MustCompile(`https needs a certificate`),
+			},
+			{
+				// Restore the certificate. PreConfig runs before the
+				// restore apply, after the rejected step: the
+				// read-back there proves the thumbprint was unchanged
+				// on the host through the rejection (a
+				// detach-then-error regression would fail here,
+				// before the restore apply could mask it). The
+				// final-state check below re-verifies it afterwards.
+				Config: config(1),
+				PreConfig: func() {
+					if err := testAccCheckIISBindingCertificateStillBound(site, "https", "*:18444:"+host, minted.Thumbprint)(nil); err != nil {
+						t.Fatalf("binding must still carry its certificate after the rejected detach step: %v", err)
+					}
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "certificate_thumbprint", minted.Thumbprint),
+					testAccCheckIISBindingCertificateStillBound(site, "https", "*:18444:"+host, minted.Thumbprint),
+				),
+			},
+		},
+	})
+}
+
 // TestAccWindowsIISBinding_NonCanonicalSpelling — a mixed-case host header
 // is accepted at create (no "Provider produced invalid plan": a known
 // configured value can never be rewritten at plan time without prior

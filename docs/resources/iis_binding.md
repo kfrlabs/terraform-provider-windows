@@ -7,6 +7,7 @@ description: |-
   The binding identity is <site>|<protocol>|<bindingInformation> (bindingInformation is IP:port:hostheader, e.g. *:443:example.com). site_name, protocol, ip_address, port and host_header identify the listener and are immutable after creation (ForceNew); require_sni, certificate_thumbprint and certificate_store_name are updated in place (the binding is removed and re-added with the new certificate/SNI pair in one script).
   certificate_thumbprint and require_sni need protocol = "https", and protocol = "https" requires certificate_thumbprint (except a certless hostile-SNI binding: require_sni = true with a hostile host header, which cannot carry a certificate); require_sni = true additionally needs a host_header (SNI selects the certificate by server name). Certificates live in Cert:\LocalMachine\<store> and are managed by windows_certificate — they are never created implicitly, and a certificate without a private key is refused.
   Safety: creating a binding on the SSH management port is refused fail-closed (would_lock_out): binding HTTP.sys to the port the provider's own session arrived on risks cutting the management connection.
+  If auto-starting the site after creation fails, the binding is recorded in state (tainted) and creation returns an error; fix the cause and re-apply (replace) to retry.
   Requires IIS on the target host: install it with the windows_feature resource (Web-Server; add Web-Mgmt-Console / Web-Scripting-Tools for the WebAdministration module on Server Core).
   Import format: <site>|<protocol>|<bindingInformation> (e.g. web|https|*:443:example.com).
 ---
@@ -20,6 +21,8 @@ The binding identity is `<site>|<protocol>|<bindingInformation>` (`bindingInform
 `certificate_thumbprint` and `require_sni` need `protocol = "https"`, and `protocol = "https"` requires `certificate_thumbprint` (except a certless hostile-SNI binding: `require_sni = true` with a hostile host header, which cannot carry a certificate); `require_sni = true` additionally needs a `host_header` (SNI selects the certificate by server name). Certificates live in `Cert:\LocalMachine\<store>` and are managed by `windows_certificate` — they are never created implicitly, and a certificate without a private key is refused.
 
 Safety: creating a binding on the SSH management port is refused fail-closed (`would_lock_out`): binding HTTP.sys to the port the provider's own session arrived on risks cutting the management connection.
+
+If auto-starting the site after creation fails, the binding is recorded in state (tainted) and creation returns an error; fix the cause and re-apply (replace) to retry.
 
 Requires IIS on the target host: install it with the `windows_feature` resource (`Web-Server`; add `Web-Mgmt-Console` / `Web-Scripting-Tools` for the `WebAdministration` module on Server Core).
 

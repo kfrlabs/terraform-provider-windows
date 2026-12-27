@@ -141,6 +141,8 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			"Safety: creating a binding on the SSH management port is refused fail-closed (`would_lock_out`): " +
 			"binding HTTP.sys to the port the provider's own session arrived on risks cutting the management " +
 			"connection.\n\n" +
+			"If auto-starting the site after creation fails, the binding is recorded in state (tainted) and " +
+			"creation returns an error; fix the cause and re-apply (replace) to retry.\n\n" +
 			"Requires IIS on the target host: install it with the `windows_feature` resource (`Web-Server`; " +
 			"add `Web-Mgmt-Console` / `Web-Scripting-Tools` for the `WebAdministration` module on Server Core).\n\n" +
 			"Import format: `<site>|<protocol>|<bindingInformation>` (e.g. `web|https|*:443:example.com`).",
@@ -402,6 +404,11 @@ func (v iisBindingThumbprintValidator) ValidateString(_ context.Context, req val
 	}
 }
 
+// iisBindingHTTPSNeedsCertificateDetail is the shared detail text for the
+// https-needs-a-certificate errors: the config validator (#571) raises it
+// at plan time and the Update guard (#661) reuses it verbatim at apply.
+const iisBindingHTTPSNeedsCertificateDetail = "https bindings require certificate_thumbprint: set it to the thumbprint of the certificate to bind (omit it only for http bindings; the certless hostile-SNI shape — require_sni = true with a hostile host header — is the sole exception)."
+
 // iisBindingConfigValidator cross-checks the https-only matrix at plan
 // time: certificate_thumbprint and require_sni need protocol https, https
 // bindings require a certificate_thumbprint (except certless hostile-SNI
@@ -455,8 +462,9 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 	// with a hostile host header), whose hostname cannot carry a
 	// certificate at all (the F20 limitation below) — that shape stays
 	// legal. Unknown thumbprint/SNI/host values defer to the apply-side
-	// check (mirroring the unknown handling below) rather than erroring on
-	// a value that may still resolve to a certificate or to the exception.
+	// checks (the provider Update guard and the winclient Update guard,
+	// #661) rather than erroring on a value that may still resolve to a
+	// certificate or to the exception.
 	if proto == winclient.IISBindingProtocolHTTPS && !thumbSet && !thumbprint.IsUnknown() {
 		hostileSNI := !requireSNI.IsNull() && !requireSNI.IsUnknown() && requireSNI.ValueBool() &&
 			!hostHeader.IsNull() && !hostHeader.IsUnknown() &&
@@ -464,7 +472,7 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 		hostileUnknown := !requireSNI.IsNull() && !requireSNI.IsUnknown() && requireSNI.ValueBool() && hostHeader.IsUnknown()
 		if !hostileSNI && !hostileUnknown && !requireSNI.IsUnknown() {
 			resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "https needs a certificate",
-				"https bindings require certificate_thumbprint: set it to the thumbprint of the certificate to bind (omit it only for http bindings; the certless hostile-SNI shape — require_sni = true with a hostile host header — is the sole exception).")
+				iisBindingHTTPSNeedsCertificateDetail)
 		}
 	}
 	if requireSNI.IsNull() || requireSNI.IsUnknown() {
@@ -740,9 +748,12 @@ func modelToIISBindingUpdateInput(plan, prior windowsIISBindingModel, protocol, 
 	case plan.CertificateThumbprint.IsUnknown():
 		if !prior.CertificateThumbprint.IsNull() {
 			// Round-trip the canonical spelling: the host only ever
-			// holds the normalised form.
-			v := iisBindingEffectiveThumbprint(prior.CertificateThumbprint)
-			in.CertificateThumbprint = &v
+			// holds the normalised form. An empty effective prior stays
+			// nil (#661): explicit "" means detach, and an unknown plan
+			// must never manufacture a detach from an empty prior.
+			if v := iisBindingEffectiveThumbprint(prior.CertificateThumbprint); v != "" {
+				in.CertificateThumbprint = &v
+			}
 		}
 	case plan.CertificateThumbprint.IsNull():
 		if prior.CertificateThumbprint.IsNull() || strings.TrimSpace(prior.CertificateThumbprint.ValueString()) == "" {
@@ -1004,22 +1015,27 @@ func (r *windowsIISBindingResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
-	// #571: the binding was created, but the auto-start check/start of its
-	// site failed (serverAutoStart). The failure no longer silently
-	// swallows: surface it as a warning while still recording the binding
-	// in state.
+	m := iisBindingStateToModel(plan, state)
+	m.Timeouts = plan.Timeouts
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+
+	// #571/#661 taint contract (ADR-0012): the binding was created, but
+	// the auto-start check/start of its site failed (serverAutoStart;
+	// SiteStartFailed also covers a failed Get-ItemProperty probe, so the
+	// diagnostic keeps the "check or start failed" wording rather than
+	// claiming Start-Website specifically). The binding is persisted in
+	// state above FIRST and only then reported as a hard error, so
+	// Terraform records it tainted: the next apply replaces it, retrying
+	// the create (and its auto-start) once the cause is fixed. There is
+	// no tracked site_state attribute and no modify-plan retry.
 	if state.SiteStartFailed {
 		startCause := ""
 		if state.SiteStartError != nil && strings.TrimSpace(*state.SiteStartError) != "" {
 			startCause = ": " + strings.TrimSpace(*state.SiteStartError)
 		}
-		resp.Diagnostics.AddWarning("Site auto-start failed",
-			fmt.Sprintf("IIS binding %q on site %q was created, but the site auto-start check or start failed%s. The binding exists on the host; start the site out-of-band once the cause is fixed.", state.BindingInformation, plan.SiteName.ValueString(), startCause))
+		resp.Diagnostics.AddError("Site auto-start failed",
+			fmt.Sprintf("IIS binding %q on site %q was created, but the site auto-start check or start failed%s. The binding is recorded in state (tainted) and creation has failed; fix the cause and re-apply (replace) to retry.", m.ID.ValueString(), plan.SiteName.ValueString(), startCause))
 	}
-
-	m := iisBindingStateToModel(plan, state)
-	m.Timeouts = plan.Timeouts
-	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,7 +1154,33 @@ func (r *windowsIISBindingResource) Update(ctx context.Context, req resource.Upd
 		return
 	}
 
-	observed, err := r.binding.Update(ctx, modelToIISBindingUpdateInput(plan, prior, protocol, ip, host, port))
+	updateIn := modelToIISBindingUpdateInput(plan, prior, protocol, ip, host, port)
+
+	// #661 apply-side twin of the config validator's https-needs-a-certificate
+	// rule: the validator defers unknown thumbprints, and a thumbprint that
+	// resolves to a known null at apply (e.g. a certificate count toggling
+	// to zero) would otherwise detach the last certificate from an https
+	// binding. Unknown plan thumbprints never reject here (they inherit the
+	// prior certificate in modelToIISBindingUpdateInput). The certless
+	// hostile-SNI shape (effective SNI true with a hostile host header) is
+	// the sole exception. Effective SNI is read purely from the built
+	// input: a nil RequireSNI (unknown plan SNI) counts as not-SNI for the
+	// guard, matching what winclient would dispatch (nil, not the prior
+	// value), so the provider raises the attribute error itself instead of
+	// deferring to a generic winclient rejection.
+	effectiveSNI := updateIn.RequireSNI != nil && *updateIn.RequireSNI
+	hostileSNI := effectiveSNI && winclient.IsIISBindingHostileHeader(host)
+	if protocol == winclient.IISBindingProtocolHTTPS &&
+		!plan.CertificateThumbprint.IsUnknown() &&
+		iisBindingEffectiveThumbprint(plan.CertificateThumbprint) == "" &&
+		iisBindingEffectiveThumbprint(prior.CertificateThumbprint) != "" &&
+		!hostileSNI {
+		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "https needs a certificate",
+			iisBindingHTTPSNeedsCertificateDetail)
+		return
+	}
+
+	observed, err := r.binding.Update(ctx, updateIn)
 	if err != nil {
 		addIISBindingDiag(&resp.Diagnostics, "Error updating Windows IIS binding", err)
 		return
