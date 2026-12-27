@@ -1227,6 +1227,53 @@ func TestWindowsCertificateResource_Create_PFXAdditionalKeyedWarns(t *testing.T)
 	}
 }
 
+// #651: when the host could not remove an extra certificate's
+// persisted private key after a successful PFX create, Create still
+// succeeds (the leaf is stored and tracked — failing would strand
+// it) but warns, naming the thumbprints whose key material may
+// remain on the host and advising manual cleanup.
+func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
+	pemText := certFixturePEM(t)
+	info := okCertificateInfo(pemText)
+	info.HasPrivateKey = true
+	info.CleanupFailedThumbprints = []string{"DEADBEEF0123", "CAFEBABE4567"}
+	fc := &fakeCertificateClient{createOut: info}
+	r := &windowsCertificateResource{certs: fc}
+	plan := certPlan(t, map[string]tftypes.Value{
+		"certificate_pem": certNullStr(),
+		"pfx_wo_version":  tftypes.NewValue(tftypes.Number, 1),
+	})
+	config := certConfig(t, map[string]tftypes.Value{
+		"certificate_pem": certNullStr(),
+		"pfx_base64_wo":   tftypes.NewValue(tftypes.String, "YnVuZGxl"),
+		"pfx_password_wo": tftypes.NewValue(tftypes.String, "pw"),
+		"pfx_wo_version":  tftypes.NewValue(tftypes.Number, 1),
+	})
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan, Config: config}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("cleanup failure must create with a warning, not an error: %v", certDiagSummaries(resp.Diagnostics))
+	}
+	found := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning &&
+			strings.Contains(d.Detail(), "DEADBEEF0123") && strings.Contains(d.Detail(), "CAFEBABE4567") &&
+			strings.Contains(d.Detail(), "MachineKeys") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected a warning naming both cleanup-failed thumbprints and manual MachineKeys cleanup, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	// State is still written for the tracked leaf.
+	var model windowsCertificateModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.ID.IsNull() || model.ID.ValueString() == "" {
+		t.Errorf("create with warning must still persist state, got id=%v", model.ID)
+	}
+}
+
 func TestWindowsCertificateResource_Create_MissingPayload(t *testing.T) {
 	fc := &fakeCertificateClient{}
 	r := &windowsCertificateResource{certs: fc}

@@ -536,9 +536,18 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 	for _, exportable := range []bool{false, true} {
 		s := buildCertificateCreatePFX("LocalMachine", "My", "", exportable)
 		for _, want := range []string{
-			"$keyed = @($coll | Where-Object { $_.HasPrivateKey })",
-			"if ($keyed.Count -eq 0)",
-			"Emit-Err 'certificate_no_private_key'",
+			// #651 review: enumeration is per certificate; a
+			// throwing HasPrivateKey read excludes that cert and
+			// suppresses the no-keyed rejection (classified instead).
+			"foreach ($cert in $coll)",
+			"if ($cert.HasPrivateKey) { $keyed += $cert }",
+			"if ($keyed.Count -eq 0 -and $enumFailedCount -eq 0) {",
+			"} elseif ($keyed.Count -eq 0) {",
+			"$pendingKind = Classify-Certificate $enumError",
+			// #651: the rejection is captured as a pending error now,
+			// not emitted on the spot, so the cleanup phase runs
+			// before the single final emit.
+			"$pendingKind = 'certificate_no_private_key'",
 			"Use certificate_pem for keyless (public-only) material",
 			"$store.Add($leaf)",
 		} {
@@ -550,7 +559,7 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 			t.Errorf("exportable=%v: keyless fallback to $coll[0] must be gone", exportable)
 		}
 		// The guard must precede any store mutation.
-		guard := strings.Index(s, "Emit-Err 'certificate_no_private_key'")
+		guard := strings.Index(s, "$pendingKind = 'certificate_no_private_key'")
 		add := strings.Index(s, "$store.Add($leaf)")
 		if guard < 0 || add <= guard {
 			t.Errorf("exportable=%v: keyless guard must precede store.Add", exportable)
@@ -576,50 +585,367 @@ func TestCertificateCreatePFX_KeylessBundleRejected(t *testing.T) {
 // a partial-Add failure orphaned the ones already added).
 func TestCertificateCreatePFX_OnlyLeafAdded(t *testing.T) {
 	s := buildCertificateCreatePFX("LocalMachine", "My", "friendly", true)
+	// Scope every index search to the script body: the shared header
+	// defines Remove-CertificatePrivateKey, so whole-script first-Index
+	// searches hit the header and prove nothing about the body (#652).
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := s[bodyIdx:]
 	for _, want := range []string{
 		"$leaf = $keyed[0]",
 		"$store.Add($leaf)",
 		"$leaf.FriendlyName = $friendlyName",
 		"additional_keyed_thumbprints",
 		"$_.Thumbprint -eq $leaf.Thumbprint",
-		// #554 review: key cleanup for the unstored extras, guarded by
-		// public key so a key shared with a stored certificate (leaf
-		// included) is never deleted.
-		"Remove-CertificatePrivateKey $extra",
-		"$storedPubKeys -contains $extra.GetPublicKeyString()",
-		"foreach ($extra in @($keyed | Select-Object -Skip 1))",
+		// #554 review + #651: key cleanup guarded by public key so a
+		// key shared with a stored certificate (leaf included) is
+		// never deleted. The single cleanup loop iterates
+		// $candidates; the success path selects only the extras
+		// (Skip 1) while the failure path selects every keyed cert.
+		"Remove-CertificatePrivateKey $candidate",
+		"$storedPubKeys -contains $candidatePubKey",
+		"foreach ($candidate in $candidates)",
+		"$candidates = @($keyed | Select-Object -Skip 1)",
+		"$candidates = @($keyed)",
 	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("PFX create must contain %q", want)
+		if !strings.Contains(body, want) {
+			t.Errorf("PFX create body must contain %q", want)
 		}
 	}
 	for _, banned := range []string{
 		"foreach ($kc in $keyed) { $store.Add($kc) }",
 		"$thumbs -contains",
 		"foreach ($kc in $keyed) { $kc.FriendlyName = $friendlyName }",
+		"Remove-CertificatePrivateKey $extra",
 	} {
-		if strings.Contains(s, banned) {
-			t.Errorf("PFX create must not contain %q (untracked bundle members are never stored)", banned)
+		if strings.Contains(body, banned) {
+			t.Errorf("PFX create body must not contain %q (untracked bundle members are never stored)", banned)
 		}
 	}
 	// The single Add is atomic: exactly one store mutation site.
-	if n := strings.Count(s, "$store.Add("); n != 1 {
-		t.Errorf("PFX create must have exactly one $store.Add site, got %d", n)
+	if n := strings.Count(body, "$store.Add("); n != 1 {
+		t.Errorf("PFX create body must have exactly one $store.Add site, got %d", n)
 	}
 	// The extra thumbprints are reported only when the bundle has more
 	// than one keyed certificate, after the Add.
-	rep := strings.Index(s, "additional_keyed_thumbprints")
-	add := strings.Index(s, "$store.Add($leaf)")
+	rep := strings.Index(body, "additional_keyed_thumbprints")
+	add := strings.Index(body, "$store.Add($leaf)")
 	if add < 0 || rep <= add {
 		t.Errorf("additional_keyed_thumbprints reporting must follow the leaf Add (add=%d, report=%d)", add, rep)
 	}
-	// Key cleanup also follows the Add (the leaf must be in the store
-	// before its public key can protect a shared key), and precedes
-	// the emit so a cleanup throw cannot strand a tracked leaf.
-	clean := strings.Index(s, "Remove-CertificatePrivateKey $extra")
-	emit := strings.Index(s, "Emit-OK $out")
-	if add < 0 || clean <= add || emit <= clean {
-		t.Errorf("extra-key cleanup must sit between the leaf Add (%d) and Emit-OK (%d), got cleanup at %d", add, emit, clean)
+	// Success-cleanup selection (extras only) follows the Add: the
+	// leaf must be in the store before its public key can join the
+	// guard snapshot that protects a shared key.
+	succSel := strings.Index(body, "$candidates = @($keyed | Select-Object -Skip 1)")
+	// Failure-cleanup selection (all keyed certificates) sits in the
+	// pending branch feeding the same cleanup phase.
+	failSel := strings.Index(body, "$candidates = @($keyed)")
+	// Key cleanup follows both selections (same loop) and precedes
+	// the success emit so a cleanup throw cannot strand a leaf.
+	clean := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
+	emitOK := strings.Index(body, "Emit-OK $out")
+	if add < 0 || succSel <= add || failSel <= add || clean <= succSel || clean <= failSel || emitOK <= clean {
+		t.Errorf("cleanup selections and removal must sit after the leaf Add (%d) and before Emit-OK (%d): success sel=%d, failure sel=%d, cleanup=%d",
+			add, emitOK, succSel, failSel, clean)
+	}
+	// Exactly one removal call site in the body serves both paths:
+	// which certificates it runs on is decided by the selections
+	// above, never by a second, divergent loop.
+	if n := strings.Count(body, "Remove-CertificatePrivateKey $candidate"); n != 1 {
+		t.Errorf("PFX create body must have exactly one key-removal call site, got %d", n)
+	}
+}
+
+// #651: a failed PFX create must leave the host as found. The whole
+// bundle is imported with PersistKeySet up front, so failures after
+// Import (already_exists, store open, no keyed certificate, Add,
+// partial import) capture a pending error and fall through to ONE
+// guarded cleanup phase before the single final emit; cleanup
+// failures ride in the error context on failure, and in the
+// cleanup_failed_thumbprints payload field on success, instead of
+// being swallowed (the leaf is already tracked then — failing the
+// create would strand it).
+func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
+	s := buildCertificateCreatePFX("LocalMachine", "My", "friendly", true)
+	// Scope every index search to the script body: the shared header
+	// defines Remove-CertificatePrivateKey and the other helpers, so
+	// whole-script first-Index searches prove nothing about the body.
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := s[bodyIdx:]
+
+	importIdx := strings.Index(body, "$coll.Import($pfxBytes")
+	cleanupSelIdx := strings.Index(body, "$candidates = @($keyed)")
+	loopIdx := strings.Index(body, "foreach ($candidate in $candidates)")
+	removalIdx := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
+	finalEmitIdx := strings.Index(body, "Emit-Err $pendingKind $pendingMessage $pendingContext")
+	if importIdx < 0 || cleanupSelIdx < 0 || loopIdx < 0 || removalIdx < 0 || finalEmitIdx < 0 {
+		t.Fatalf("PFX create body missing landmarks: import=%d cleanupSel=%d loop=%d removal=%d finalEmit=%d",
+			importIdx, cleanupSelIdx, loopIdx, removalIdx, finalEmitIdx)
+	}
+
+	// No emit and no early exit between Import and the cleanup phase:
+	// every failure there is captured as pending instead, so cleanup
+	// always runs before the one final emit. (The decode failure
+	// before Import still emits directly — nothing was imported yet.)
+	segment := body[importIdx:cleanupSelIdx]
+	if strings.Contains(segment, "Emit-Err") {
+		t.Error("no Emit-Err may fire between Import and the cleanup phase (pending capture only)")
+	}
+	if strings.Contains(segment, "return") {
+		t.Error("no early exit may fire between Import and the cleanup phase (pending capture only)")
+	}
+
+	// Pending captures: classified Import/open/Add failures plus the
+	// enumeration/friendly-name safety net (#651 review), and the
+	// literal corrupt/already_exists/no-private-key kinds, each with
+	// its original context (preserved verbatim until the final emit).
+	if n := strings.Count(body, "$pendingKind = Classify-Certificate $_"); n != 4 {
+		t.Errorf("PFX create must capture exactly 4 classified $_ failures (import/open/add/safety-net), got %d", n)
+	}
+	for _, want := range []string{
+		"$pendingKind = 'corrupt_certificate'",
+		"$pendingKind = 'already_exists'",
+		"$pendingKind = 'certificate_no_private_key'",
+		"$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }",
+		// Guard snapshot from the open store, with a ReadOnly reopen
+		// attempt when the ReadWrite store is unavailable.
+		"$storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })",
+		"$guardStore.Open('ReadOnly')",
+		"$guardAvailable = $true",
+		// Candidate selection distinguishes the paths feeding the
+		// one guarded loop: failure = every keyed cert (leaf too),
+		// success = extras only (leaf stays tracked).
+		"$candidates = @($keyed)",
+		"$candidates = @($keyed | Select-Object -Skip 1)",
+		// Guard-unavailable candidates are skipped, never deleted.
+		"if (-not $guardAvailable) {",
+		"$cleanupSkipped += [string]$candidate.Thumbprint",
+		// The public-key guard precedes every removal.
+		"if ($storedPubKeys -contains $candidatePubKey) { continue }",
+		"$cleanupFailed += [string]$candidate.Thumbprint",
+		// Failure surfacing: comma-joined context entries, added to
+		// the preserved pending context only when non-empty.
+		"$pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',')",
+		"$pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',')",
+		// Success surfacing: failures (and skips) ride the payload.
+		"$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)",
+		// #651 review: enumeration failures seed the skipped list on
+		// every path (failure context on the pending import error,
+		// payload field on success), and never reach $keyed.
+		"$enumFailedThumbprints += $enumThumb",
+		"$cleanupSkipped = @($enumFailedThumbprints)",
+		"$pendingKind = Classify-Certificate $enumError",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PFX create body must contain %q", want)
+		}
+	}
+
+	// Ordering: Import -> store open -> leaf Add -> cleanup selections
+	// -> guarded removal loop -> single final emit.
+	openIdx := strings.Index(body, "$store.Open('ReadWrite')")
+	addIdx := strings.Index(body, "$store.Add($leaf)")
+	if importIdx >= openIdx || openIdx >= addIdx || addIdx >= cleanupSelIdx {
+		t.Errorf("import/open/add/cleanup order broken: import=%d open=%d add=%d cleanupSel=%d",
+			importIdx, openIdx, addIdx, cleanupSelIdx)
+	}
+	if cleanupSelIdx >= loopIdx || loopIdx >= removalIdx || removalIdx >= finalEmitIdx {
+		t.Errorf("cleanup must precede the final Emit-Err: cleanupSel=%d loop=%d removal=%d finalEmit=%d",
+			cleanupSelIdx, loopIdx, removalIdx, finalEmitIdx)
+	}
+	if n := strings.Count(body, "Emit-Err $pendingKind"); n != 1 {
+		t.Errorf("PFX create must emit the pending error exactly once, got %d sites", n)
+	}
+
+	// Inside the loop, before the removal call: the guard-unavailable
+	// skip and the public-key guard both gate the deletion.
+	loopSeg := body[loopIdx:removalIdx]
+	if !strings.Contains(loopSeg, "if (-not $guardAvailable)") || !strings.Contains(loopSeg, "$cleanupSkipped +=") {
+		t.Error("guard-unavailable candidates must be recorded as skipped before any removal")
+	}
+	if !strings.Contains(loopSeg, "if ($storedPubKeys -contains $candidatePubKey) { continue }") {
+		t.Error("public-key guard must precede the removal call inside the loop")
+	}
+
+	// A removal throw is collected, never swallowed by a bare catch:
+	// the catch immediately after the call records the thumbprint.
+	after := body[removalIdx:]
+	window := after
+	if len(window) > 220 {
+		window = window[:220]
+	}
+	if !strings.Contains(window, "catch") || !strings.Contains(window, "$cleanupFailed +=") {
+		t.Errorf("removal failure must be collected into $cleanupFailed right after the call, got:\n%s", window)
+	}
+
+	// #651 review: verbatim $pendingContext literals, searched
+	// sequentially from an advancing offset so each occurrence is
+	// pinned to its own site in source order (import catch, empty
+	// bundle, store open, no-keyed, enumeration-failure branch,
+	// already_exists, Add catch, enumeration/friendly-name safety
+	// net). Note the actual code carries step='import' four times
+	// (the reviewer's x2 undercounts the no-keyed and the new
+	// enumeration-failure branch); pins match the code as written.
+	importCtx := "$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }"
+	openCtx := "$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'open' }"
+	addCtx := "$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'add' }"
+	thumbCtx := "$pendingContext = @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }"
+	seq := []string{importCtx, importCtx, openCtx, importCtx, importCtx, thumbCtx, addCtx, addCtx}
+	off := 0
+	for i, lit := range seq {
+		rel := strings.Index(body[off:], lit)
+		if rel < 0 {
+			t.Errorf("pendingContext literal %d/%d %q not found in source order", i+1, len(seq), lit)
+			break
+		}
+		off += rel + len(lit)
+	}
+	if n := strings.Count(body, importCtx); n != 4 {
+		t.Errorf("step='import' pendingContext must appear 4 times (import catch, empty bundle, no-keyed, enumeration failure), got %d", n)
+	}
+	if n := strings.Count(body, openCtx); n != 1 {
+		t.Errorf("step='open' pendingContext must appear once, got %d", n)
+	}
+	if n := strings.Count(body, addCtx); n != 2 {
+		t.Errorf("step='add' pendingContext must appear twice (Add catch + enumeration/friendly-name safety net), got %d", n)
+	}
+
+	// #651 review: the store-open gate verbatim — the ReadWrite open
+	// is attempted immediately inside the no-pending gate.
+	storeOpenAdj := "if ($null -eq $pendingKind) {\n    try {\n      $store = New-Object Security.Cryptography.X509Certificates.X509Store($storeName, $storeLocation)\n      $store.Open('ReadWrite')"
+	if !strings.Contains(body, storeOpenAdj) {
+		t.Error("store open must sit verbatim inside the `if ($null -eq $pendingKind)` gate")
+	}
+
+	// #651 review: candidate-selection branch adjacency verbatim —
+	// the pending branch selects every keyed certificate, the
+	// success (else) branch only the extras.
+	branchAdj := "if ($null -ne $pendingKind) {\n    $candidates = @($keyed)\n  } else {\n    $candidates = @($keyed | Select-Object -Skip 1)\n  }"
+	if !strings.Contains(body, branchAdj) {
+		t.Error("candidate selection branches must be adjacent-verbatim (pending=@($keyed), else=Skip 1)")
+	}
+
+	// #651 review (finding 1): inside the leaf segment, the
+	// already-exists enumeration and the friendly-name setter sit
+	// inside the safety-net try, the literal already_exists capture
+	// is preserved there, and the safety net captures step='add'
+	// only when no pending error was already captured — so cleanup
+	// and Close always run afterwards.
+	leafIdx := strings.Index(body, "$leaf = $keyed[0]")
+	if leafIdx < 0 || leafIdx >= cleanupSelIdx {
+		t.Fatalf("leaf selection must precede cleanup selections: leaf=%d cleanupSel=%d", leafIdx, cleanupSelIdx)
+	}
+	leafSeg := body[leafIdx:cleanupSelIdx]
+	segOrdered := []string{
+		"try {",
+		"$existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $leaf.Thumbprint })",
+		"$pendingKind = 'already_exists'",
+		"$leaf.FriendlyName = $friendlyName",
+		"$store.Add($leaf)",
+		addCtx,
+		"if ($null -eq $pendingKind) {",
+		addCtx,
+	}
+	off = 0
+	for i, lit := range segOrdered {
+		rel := strings.Index(leafSeg[off:], lit)
+		if rel < 0 {
+			t.Errorf("leaf segment token %d/%d %q not found in order", i+1, len(segOrdered), lit)
+			break
+		}
+		off += rel + len(lit)
+	}
+
+	// #651 review (finding 2): per-certificate enumeration — a
+	// throwing cert is excluded from $keyed (never deleted), counted,
+	// and thumbprint-recorded when obtainable; the no-keyed
+	// rejection fires only when no enumeration failure occurred,
+	// before the elseif enumeration-failure classified branch.
+	for _, banned := range []string{
+		"Where-Object { $_.HasPrivateKey }",
+		"catch { $keyed = @() }",
+	} {
+		if strings.Contains(body, banned) {
+			t.Errorf("whole-collection enumeration must be gone, found %q", banned)
+		}
+	}
+	enumSegStart := strings.Index(body, "foreach ($cert in $coll)")
+	if enumSegStart < 0 || enumSegStart >= leafIdx {
+		t.Fatalf("enumeration landmarks out of order: enum=%d leaf=%d", enumSegStart, leafIdx)
+	}
+	enumSeg := body[enumSegStart:leafIdx]
+	for _, want := range []string{
+		"if ($cert.HasPrivateKey) { $keyed += $cert }",
+		"$enumFailedCount += 1",
+		"try { $enumThumb = [string]$cert.Thumbprint } catch { $enumThumb = $null }",
+		"$enumFailedThumbprints += $enumThumb",
+		"if ($keyed.Count -eq 0 -and $enumFailedCount -eq 0) {",
+		"$pendingKind = 'certificate_no_private_key'",
+		"} elseif ($keyed.Count -eq 0) {",
+		"$pendingKind = Classify-Certificate $enumError",
+	} {
+		if !strings.Contains(enumSeg, want) {
+			t.Errorf("enumeration/no-keyed segment must contain %q", want)
+		}
+	}
+	noKeyedIdx := strings.Index(enumSeg, "$pendingKind = 'certificate_no_private_key'")
+	elseifIdx := strings.Index(enumSeg, "} elseif ($keyed.Count -eq 0) {")
+	classifyEnumIdx := strings.Index(enumSeg, "$pendingKind = Classify-Certificate $enumError")
+	if noKeyedIdx < 0 || elseifIdx < 0 || classifyEnumIdx < 0 || noKeyedIdx >= elseifIdx || elseifIdx >= classifyEnumIdx {
+		t.Errorf("no-keyed must precede the enumeration-failure elseif: noKeyed=%d elseif=%d classifyEnum=%d", noKeyedIdx, elseifIdx, classifyEnumIdx)
+	}
+
+	// #651 review: a candidate pubkey read failure records
+	// cleanupFailed and continues — verbatim, inside the loop,
+	// before any removal attempt for that candidate.
+	pubSeg := "try { $candidatePubKey = $candidate.GetPublicKeyString() } catch {\n          $cleanupFailed += [string]$candidate.Thumbprint\n          continue\n        }"
+	if !strings.Contains(loopSeg, pubSeg) {
+		t.Error("candidate pubkey catch must record cleanupFailed and continue, verbatim, inside the loop before removal")
+	}
+}
+
+func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
+	_, der := certMintSelfSigned(t)
+	j := certTestJSON(der)
+	j["cleanup_failed_thumbprints"] = []string{"aabbcc", "DDEEFF"}
+	raw, _ := json.Marshal(j)
+	info, err := parseCertificateInfo(raw, "h")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(info.CleanupFailedThumbprints) != 2 {
+		t.Fatalf("CleanupFailedThumbprints = %v, want 2 entries", info.CleanupFailedThumbprints)
+	}
+	if info.CleanupFailedThumbprints[0] != "AABBCC" || info.CleanupFailedThumbprints[1] != "DDEEFF" {
+		t.Errorf("thumbprints must be normalised upper-case, got %v", info.CleanupFailedThumbprints)
+	}
+	// Absent field (every non-PFX-create payload, and PFX creates
+	// whose cleanup succeeded) parses to empty.
+	j2 := certTestJSON(der)
+	raw2, _ := json.Marshal(j2)
+	info2, err := parseCertificateInfo(raw2, "h")
+	if err != nil {
+		t.Fatalf("parse absent: %v", err)
+	}
+	if len(info2.CleanupFailedThumbprints) != 0 {
+		t.Errorf("absent cleanup_failed_thumbprints must parse empty, got %v", info2.CleanupFailedThumbprints)
+	}
+	// Bare-string collapse: a one-element array emitted as a scalar
+	// must still parse — failing here would strand the added leaf.
+	j3 := certTestJSON(der)
+	j3["cleanup_failed_thumbprints"] = "aabbcc"
+	raw3, _ := json.Marshal(j3)
+	info3, err := parseCertificateInfo(raw3, "h")
+	if err != nil {
+		t.Fatalf("parse bare string: %v", err)
+	}
+	if len(info3.CleanupFailedThumbprints) != 1 || info3.CleanupFailedThumbprints[0] != "AABBCC" {
+		t.Errorf("bare-string cleanup_failed_thumbprints must parse as one entry, got %v", info3.CleanupFailedThumbprints)
 	}
 }
 

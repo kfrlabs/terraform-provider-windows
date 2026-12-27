@@ -810,15 +810,29 @@ $friendlyName = %s
 // exportable). Their thumbprints are reported back in
 // additional_keyed_thumbprints so the provider layer can warn, and
 // their persisted private keys (Import runs with PersistKeySet) are
-// removed best-effort after the leaf Add, guarded by public key so a
-// key shared with a stored certificate is never deleted. Because
-// exactly one certificate is added, a failed Add leaves no partial
-// bundle behind. Chain
+// removed after the leaf Add, guarded by public key so a key shared
+// with a stored certificate is never deleted; a removal failure is
+// reported in the payload instead of failing the create, which would
+// strand the already-tracked leaf. Because exactly one certificate
+// is added, a failed Add leaves no partial bundle behind. Chain
 // intermediates without keys are likewise not added. A bundle with no
 // keyed certificate at all is rejected (certificate_no_private_key,
 // #562): importing it would leave a keyless PFX-sourced resource that
 // the provider's key-loss plan check then replaces on every plan;
 // public-only material belongs in certificate_pem.
+//
+// Failure cleanup (#651): because the whole bundle is imported with
+// PersistKeySet up front, a create that fails after Import
+// (already_exists, store open, no keyed certificate, Add) would
+// otherwise leave the persisted keys of the leaf and extras orphaned
+// invisibly on the host. Every failure path therefore captures a
+// pending error and falls through to one guarded cleanup phase that
+// removes those keys — never a key whose public key backs a
+// certificate currently in the target store — before the pending
+// error is emitted, so a failed create leaves the host as found.
+// Cleanup failures are surfaced without masking the original
+// outcome: in the error context on failure, and in a
+// cleanup_failed_thumbprints payload field on success.
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
 	return psCertificateHeader + fmt.Sprintf(`
 $storeLocation = %s
@@ -834,68 +848,219 @@ $friendlyName = %s
   }
   $flags = %s
   $coll = New-Object Security.Cryptography.X509Certificates.X509Certificate2Collection
+  # Pending-error capture (#651): the Import below runs with
+  # PersistKeySet semantics, so every keyed certificate in the bundle
+  # has its private key persisted on the host before we know whether
+  # the leaf can be stored. The steps below therefore capture a
+  # pending error instead of emitting one immediately; a single
+  # cleanup phase after them removes the persisted-but-unstored keys
+  # (guarded by public key, #612 semantics) and only then emits the
+  # pending error, so a failed create leaves the host as found.
+  # Cleanup failures never mask the pending error: they ride along
+  # in its context (see the cleanup phase below).
+  $pendingKind = $null
+  $pendingMessage = $null
+  $pendingContext = $null
   try {
     if ([string]::IsNullOrEmpty($pfxPassword)) { $coll.Import($pfxBytes, '', $flags) } else { $coll.Import($pfxBytes, $pfxPassword, $flags) }
   } catch {
-    Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
-    return
+    $pendingKind = Classify-Certificate $_
+    $pendingMessage = [string]$_.Exception.Message
+    $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
   }
-  if ($coll.Count -eq 0) {
-    Emit-Err 'corrupt_certificate' 'The PFX bundle contained no certificates.' @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
-    return
-  }
-  $store = New-Object Security.Cryptography.X509Certificates.X509Store($storeName, $storeLocation)
-  try { $store.Open('ReadWrite') } catch {
-    Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'open' }
-    return
-  }
-  try {
-    $keyed = @($coll | Where-Object { $_.HasPrivateKey })
-    if ($keyed.Count -eq 0) {
-      Emit-Err 'certificate_no_private_key' 'The PFX bundle contains no certificate with a private key: a PFX-backed certificate must carry its private key. Use certificate_pem for keyless (public-only) material.' @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
-      return
+  # Enumerate the keyed candidates even after a failed Import: a
+  # partial import may already have persisted some keys. Enumeration
+  # is per certificate (#651 review): a certificate whose
+  # HasPrivateKey read throws is excluded from $keyed and never
+  # deleted, but it is not silently dropped either — its thumbprint
+  # (when obtainable) is recorded and later surfaced as a skipped
+  # candidate, and the failure count suppresses the no-keyed
+  # rejection below. When even the thumbprint read throws, the
+  # failure counts only: there is no thumbprint to surface.
+  $keyed = @()
+  $enumFailedThumbprints = @()
+  $enumFailedCount = 0
+  $enumError = $null
+  foreach ($cert in $coll) {
+    try {
+      if ($cert.HasPrivateKey) { $keyed += $cert }
+    } catch {
+      $enumFailedCount += 1
+      if ($null -eq $enumError) { $enumError = $_ }
+      $enumThumb = $null
+      try { $enumThumb = [string]$cert.Thumbprint } catch { $enumThumb = $null }
+      if ($null -ne $enumThumb -and $enumThumb -ne '') { $enumFailedThumbprints += $enumThumb }
     }
+  }
+  if ($null -eq $pendingKind -and $coll.Count -eq 0) {
+    $pendingKind = 'corrupt_certificate'
+    $pendingMessage = 'The PFX bundle contained no certificates.'
+    $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
+  }
+  $store = $null
+  $storeOpen = $false
+  $leaf = $null
+  # The store is opened only after a successful Import and only when
+  # no pending error is captured, so a bad bundle (e.g. a wrong PFX
+  # password) never creates an empty custom store as a side effect.
+  if ($null -eq $pendingKind) {
+    try {
+      $store = New-Object Security.Cryptography.X509Certificates.X509Store($storeName, $storeLocation)
+      $store.Open('ReadWrite')
+      $storeOpen = $true
+    } catch {
+      $pendingKind = Classify-Certificate $_
+      $pendingMessage = [string]$_.Exception.Message
+      $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'open' }
+    }
+  }
+  if ($storeOpen) {
+    if ($keyed.Count -eq 0 -and $enumFailedCount -eq 0) {
+      $pendingKind = 'certificate_no_private_key'
+      $pendingMessage = 'The PFX bundle contains no certificate with a private key: a PFX-backed certificate must carry its private key. Use certificate_pem for keyless (public-only) material.'
+      $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
+    } elseif ($keyed.Count -eq 0) {
+      # Every keyed read threw during enumeration (#651 review): the
+      # bundle may well carry a key, so the classified enumeration
+      # failure replaces the no-keyed rejection. The failing
+      # certificates surface as skipped candidates in cleanup.
+      $pendingKind = Classify-Certificate $enumError
+      $enumMessage = ''
+      try { $enumMessage = [string]$enumError.Exception.Message } catch { $enumMessage = '' }
+      if ($enumMessage -eq '') { $enumMessage = [string]$enumError }
+      $pendingMessage = $enumMessage
+      $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'import' }
+    } else {
     # Only the leaf is tracked, so only the leaf is added (#554):
     # additional keyed certificates are reported, never stored.
     $leaf = $keyed[0]
+    try {
     $existing = @($store.Certificates | Where-Object { $_.Thumbprint -eq $leaf.Thumbprint })
     if ($existing.Count -gt 0) {
-      Emit-Err 'already_exists' ('Certificate ' + [string]$leaf.Thumbprint + ' is already present in ' + $storeLocation + '\' + $storeName + '. Import it with terraform import <name> "' + $storeLocation + '/' + $storeName + '/' + [string]$leaf.Thumbprint + '".') @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }
-      return
+      $pendingKind = 'already_exists'
+      $pendingMessage = ('Certificate ' + [string]$leaf.Thumbprint + ' is already present in ' + $storeLocation + '\' + $storeName + '. Import it with terraform import <name> "' + $storeLocation + '/' + $storeName + '/' + [string]$leaf.Thumbprint + '".')
+      $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; thumbprint = [string]$leaf.Thumbprint }
+    } else {
+      if ($friendlyName -ne '') { $leaf.FriendlyName = $friendlyName }
+      try {
+        $store.Add($leaf)
+      } catch {
+        $pendingKind = Classify-Certificate $_
+        $pendingMessage = [string]$_.Exception.Message
+        $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'add' }
+      }
     }
-    if ($friendlyName -ne '') { $leaf.FriendlyName = $friendlyName }
-    try {
-      $store.Add($leaf)
     } catch {
-      Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; step = 'add' }
-      return
+      # The already-exists enumeration or the friendly-name setter
+      # threw (#651 review): capture a pending error instead of
+      # escaping past the cleanup phase and the store Close below.
+      # An already-captured pending error (already_exists above)
+      # keeps precedence.
+      if ($null -eq $pendingKind) {
+        $pendingKind = Classify-Certificate $_
+        $pendingMessage = [string]$_.Exception.Message
+        $pendingContext = @{ store_location = $storeLocation; store_name = $storeName; step = 'add' }
+      }
     }
-    # Best-effort key cleanup (#554): the collection Import above
-    # persisted every keyed certificate's private key (PersistKeySet),
-    # including the extras that are deliberately not stored as
-    # certificates. Remove their key containers so no exportable key
-    # material is left behind — unless the same key backs a
-    # certificate already in the store (the leaf included, or an
-    # extra managed by another resource), identified by public key.
-    # Failures here never fail the create: the leaf is already added
-    # and tracked, and erroring now would strand it.
-    if ($keyed.Count -gt 1) {
+    }
+  }
+  # Single cleanup phase (#651). On failure every keyed certificate in
+  # the bundle is a candidate (the Import persisted its key but no
+  # certificate was stored); on success only the extras are
+  # candidates, as before (#554) — the leaf stays tracked. Removal is
+  # guarded by public key against the target store: a key backing any
+  # certificate currently in the store is never deleted (the
+  # just-added leaf on success, a pre-existing certificate on the
+  # already_exists path, or a same-key certificate stored elsewhere).
+  # When no guard snapshot is available nothing is deleted and the
+  # candidates are reported as skipped instead. Cleanup never throws
+  # out of this phase: failures are collected and surfaced alongside
+  # the outcome below, so neither the pending error nor a successful
+  # create is masked by a cleanup problem. Note the removal helper
+  # only throws for RSA/ECDSA failures; unsupported key types warn
+  # and come back without throwing, so they are not recorded here.
+  if ($null -ne $pendingKind) {
+    $candidates = @($keyed)
+  } else {
+    $candidates = @($keyed | Select-Object -Skip 1)
+  }
+  $cleanupFailed = @()
+  # Certificates whose keyed read threw during enumeration (#651
+  # review) start out as skipped candidates: not in $keyed, never
+  # deleted, and surfaced below (pending-error context on failure,
+  # cleanup_failed_thumbprints payload on success) alongside any
+  # candidates skipped because the guard snapshot is unavailable.
+  $cleanupSkipped = @($enumFailedThumbprints)
+  if ($candidates.Count -gt 0) {
+    $storedPubKeys = @()
+    $guardAvailable = $false
+    if ($storeOpen) {
       try {
         $storedPubKeys = @($store.Certificates | ForEach-Object { $_.GetPublicKeyString() })
-        foreach ($extra in @($keyed | Select-Object -Skip 1)) {
-          try {
-            if ($storedPubKeys -contains $extra.GetPublicKeyString()) { continue }
-            Remove-CertificatePrivateKey $extra
-          } catch { }
-        }
-      } catch { }
+        $guardAvailable = $true
+      } catch { $guardAvailable = $false }
     }
+    if (-not $guardAvailable) {
+      # The ReadWrite store is unavailable (never opened, or the
+      # snapshot above failed): retry read-only so a store-open or
+      # partial-import failure can still be cleaned up under the
+      # same guard. This block is skipped entirely when there are no
+      # candidates, so a plain bad-password bundle still opens no
+      # store at all.
+      $guardStore = $null
+      try {
+        $guardStore = New-Object Security.Cryptography.X509Certificates.X509Store($storeName, $storeLocation)
+        $guardStore.Open('ReadOnly')
+        $storedPubKeys = @($guardStore.Certificates | ForEach-Object { $_.GetPublicKeyString() })
+        $guardAvailable = $true
+      } catch { $guardAvailable = $false } finally {
+        if ($null -ne $guardStore) { try { $guardStore.Close() } catch { } }
+      }
+    }
+    foreach ($candidate in $candidates) {
+      try {
+        if (-not $guardAvailable) {
+          $cleanupSkipped += [string]$candidate.Thumbprint
+          continue
+        }
+        $candidatePubKey = $null
+        try { $candidatePubKey = $candidate.GetPublicKeyString() } catch {
+          $cleanupFailed += [string]$candidate.Thumbprint
+          continue
+        }
+        if ($storedPubKeys -contains $candidatePubKey) { continue }
+        try {
+          Remove-CertificatePrivateKey $candidate
+        } catch {
+          $cleanupFailed += [string]$candidate.Thumbprint
+        }
+      } catch {
+        try { $cleanupFailed += [string]$candidate.Thumbprint } catch { }
+      }
+    }
+  }
+  if ($storeOpen) { try { $store.Close() } catch { } }
+  if ($null -ne $pendingKind) {
+    if ($cleanupFailed.Count -gt 0) { $pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',') }
+    if ($cleanupSkipped.Count -gt 0) { $pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',') }
+    Emit-Err $pendingKind $pendingMessage $pendingContext
+  } else {
     $out = ConvertTo-CertificateJson $leaf $storeLocation $storeName
     if ($keyed.Count -gt 1) {
       $out['additional_keyed_thumbprints'] = @($keyed | Select-Object -Skip 1 | ForEach-Object { [string]$_.Thumbprint })
     }
+    # Success-path surfacing (#651): the leaf is already stored and
+    # tracked, so a failed or skipped extra-key removal must not fail
+    # the create — it would strand the leaf. Report the thumbprints
+    # in the payload instead so the provider layer can warn and the
+    # operator can clean the leftover key material manually. Skipped
+    # thumbprints ride the same field: both outcomes mean the key
+    # may still be on the host.
+    if (($cleanupFailed.Count + $cleanupSkipped.Count) -gt 0) {
+      $out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)
+    }
     Emit-OK $out
-  } finally { $store.Close() }
+  }
 }
 `, psQuote(location), psQuote(store), psQuote(friendlyName), certificateKeyFlags(location, exportable))
 }
@@ -1071,14 +1236,21 @@ type certificateJSON struct {
 	// payload (#554): thumbprints of keyed certificates beyond the
 	// imported leaf, which were deliberately not added to the store.
 	AdditionalKeyedThumbprints flexibleStringList `json:"additional_keyed_thumbprints"`
+
+	// CleanupFailedThumbprints is present only on the PFX create
+	// payload (#651) when an extra certificate's persisted private
+	// key could not be removed (or removal was skipped because the
+	// public-key guard snapshot was unavailable).
+	CleanupFailedThumbprints flexibleStringList `json:"cleanup_failed_thumbprints"`
 }
 
 // flexibleStringList unmarshals a JSON string array, a bare JSON
 // string, or null. PowerShell's ConvertTo-Json can collapse a
 // one-element array to a bare string on some hosts; the PFX create
-// payload carries additional_keyed_thumbprints (#554) and must never
-// fail to parse after the leaf was already added host-side (that
-// would strand an untracked certificate blocking retries).
+// payload carries additional_keyed_thumbprints (#554) and
+// cleanup_failed_thumbprints (#651) and must never fail to parse
+// after the leaf was already added host-side (that would strand an
+// untracked certificate blocking retries).
 type flexibleStringList []string
 
 func (f *flexibleStringList) UnmarshalJSON(data []byte) error {
@@ -1134,6 +1306,10 @@ func parseCertificateInfo(raw json.RawMessage, host string) (*CertificateInfo, e
 		j.AdditionalKeyedThumbprints[i] = normalizeCertificateThumbprint(thumb)
 	}
 	info.AdditionalKeyedThumbprints = []string(j.AdditionalKeyedThumbprints)
+	for i, thumb := range j.CleanupFailedThumbprints {
+		j.CleanupFailedThumbprints[i] = normalizeCertificateThumbprint(thumb)
+	}
+	info.CleanupFailedThumbprints = []string(j.CleanupFailedThumbprints)
 	if j.RawBase64 != "" {
 		if der, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(j.RawBase64)); derr == nil && len(der) > 0 {
 			info.NormalizedPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))

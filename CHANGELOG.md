@@ -51,6 +51,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_certificate` (#651): a failed PFX create no longer orphans
+  the private keys the bundle import persisted on the host. Every
+  failure path after the import (`already_exists`, store-open
+  failures, a bundle with no keyed certificate, `Add` failures, and
+  partial imports) now falls through to one guarded cleanup phase
+  that removes the persisted-but-unstored keys before the original
+  error is emitted unchanged — never deleting a key whose public key
+  backs a certificate currently in the target store (including the
+  pre-existing leaf on `already_exists`). Cleanup failures are
+  surfaced instead of swallowed: in the error context on failure
+  (`cleanup_failed_thumbprints` / `cleanup_skipped_thumbprints`),
+  and, when a successful create could not remove an extra
+  certificate's key, as a provider warning naming the thumbprints.
+  Note: hosts where an earlier failed PFX create already orphaned
+  key containers are unaffected by this fix — audit
+  `%ProgramData%\Microsoft\Crypto\RSA\MachineKeys` (CAPI) and the
+  CNG key stores for leftover containers and remove them manually
+  if they are not referenced by a stored certificate.
 - `windows_certificate` (#657): the private-key exportability probe is
   now policy-based and dispatched by key type: RSA and ECDSA CNG keys are
   classified by `CngExportPolicies` (the `AllowExport` vs `None`

@@ -989,6 +989,20 @@ func (r *windowsCertificateResource) Create(ctx context.Context, req resource.Cr
 		)
 	}
 
+	// #651: the leaf is stored and tracked, so an extra certificate's
+	// persisted private key that could not be removed (or whose
+	// removal was skipped) must not fail the create. Warn instead,
+	// naming the thumbprints, so the leftover key material can be
+	// cleaned up manually.
+	if len(info.CleanupFailedThumbprints) > 0 {
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("pfx_base64_wo"),
+			"PFX bundle private key cleanup failed",
+			fmt.Sprintf("The certificate was imported, but the private key(s) for %d certificate(s) in the PFX bundle (%s) could not be removed from the host key store and may still be present on the host. Remove the leftover key material manually (for example the corresponding containers under %%ProgramData%%\\Microsoft\\Crypto\\RSA\\MachineKeys for CAPI keys, or the CNG key store for CNG keys) if it is not needed.",
+				len(info.CleanupFailedThumbprints), strings.Join(info.CleanupFailedThumbprints, ", ")),
+		)
+	}
+
 	m, md := certificateStateToModel(ctx, plan, info)
 	resp.Diagnostics.Append(md...)
 	if resp.Diagnostics.HasError() {
