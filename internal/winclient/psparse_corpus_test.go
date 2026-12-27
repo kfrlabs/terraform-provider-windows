@@ -644,14 +644,14 @@ func psParseRegistry() []psParseBuilder {
 		}},
 		{Name: "fpApplyBody", Render: func(s string) (string, error) {
 			return fpPsHeader + "\n" + strings.NewReplacer(
-				"@@GUARD@@", buildFirewallProfileGuard(22, s, s, s, s),
+				"@@GUARD@@", buildFirewallProfileGuard(s, s, s, s),
 				"@@PARAMS@@", buildFirewallProfileParams(s, FirewallProfileSettings{Enabled: BoolPtr(true)}),
 			).Replace(buildFirewallProfileReplacer(s).Replace(fpApplyBody)), nil
 		}},
 		{Name: "fpRestoreBody", Render: func(s string) (string, error) {
 			snap := FirewallProfileState{Enabled: true, DefaultInboundAction: "Block", DefaultOutboundAction: "Allow", AllowInboundRules: "False", AllowLocalFirewallRules: "False"}
 			return fpPsHeader + "\n" + strings.NewReplacer(
-				"@@GUARD@@", buildFirewallProfileGuard(22, snap.DefaultInboundAction, snap.AllowInboundRules, snap.AllowLocalFirewallRules, "True"),
+				"@@GUARD@@", buildFirewallProfileGuard(snap.DefaultInboundAction, snap.AllowInboundRules, snap.AllowLocalFirewallRules, "True"),
 				"@@PARAMS@@", buildFirewallProfileRestoreParams(s, snap),
 			).Replace(buildFirewallProfileReplacer(s).Replace(fpRestoreBody)), nil
 		}},

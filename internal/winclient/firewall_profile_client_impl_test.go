@@ -761,22 +761,23 @@ func TestFirewallProfileApply_ShipsGuard(t *testing.T) {
 			t.Errorf("guard script missing %q", want)
 		}
 	}
-	// The non-22 provider port must be honoured in the coverage check.
-	c2 := NewFirewallProfileClient(mustFPClientWithPort(t, 2222))
-	var gotScript2 string
-	restore2 := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
-		gotScript2 = script
-		raw, _ := json.Marshal(testFirewallProfileState())
-		return fpOK(t, json.RawMessage(raw)), "", nil
-	})
-	defer restore2()
-	if _, err := c2.Apply(context.Background(), "Public", FirewallProfileSettings{
-		DefaultInboundAction: &block, AllowInboundRules: &f,
-	}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !strings.Contains(gotScript2, "2222") {
-		t.Errorf("guard must check coverage for the provider port (2222), got:\n%s", gotScript2)
+	// Coverage is judged on the probed endpoint, never the provider port
+	// (#649).
+	for _, want := range []string{
+		"$sshServerPort = 0",
+		"[int]::TryParse($sshTokens[3], [ref]$sshServerPort)",
+		"Test-FirewallRuleCoversSSH $r $sshServerPort",
+		"$sshClientPort $sshAlias $sshdPath $false",
+		"$sshClientPort $sshAlias $sshdPath $true",
+		"Test-FirewallRemotePortAdmits",
+		"Test-FirewallAddressExcludes",
+		"Get-SSHServerPath",
+		"Get-FirewallPrefixLength",
+		"Get-NetFirewallInterfaceFilter",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("guard script missing %q", want)
+		}
 	}
 }
 
