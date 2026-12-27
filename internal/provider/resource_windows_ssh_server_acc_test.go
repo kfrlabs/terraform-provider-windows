@@ -297,11 +297,15 @@ const accSSHServerUniqueRuleName = "Terraform.windows_ssh_server.sshd"
 // accSSHServerRunPS builds a raw winclient from the environment and runs
 // a PowerShell script, returning trimmed stdout. Used to seed/inspect
 // firewall rules out-of-band (the ssh_server client surface cannot).
-// Non-empty stderr fails the test loudly: every caller script is
-// expected to be silent on success, and pipeline binding failures
-// (e.g. piping a rule object into Set-NetFirewall*Filter, lab-verified
-// iteration 2) surface ONLY on stderr while the script still exits 0 —
-// discarding stderr is exactly how a failed seed once passed vacuously.
+// Stderr handling (CI-verified, PR #675): the persistent-session client
+// returns a CLIXML progress blob ("#< CLIXML" … "#_CLIXML") on EVERY
+// call — benign serialization noise from the session/firewall cmdlets,
+// present even on success, so a bare non-empty-stderr check fails all
+// legs vacuously. Genuine failures instead surface as (a) non-CLIXML
+// stderr text, or (b) ErrorRecord entries inside the CLIXML (serialized
+// pipeline binding/terminating errors — e.g. piping a rule object into
+// Set-NetFirewall*Filter, lab-verified iteration 2 — which still exit
+// 0). Fail loudly on either, with the full stderr in the message.
 // Read-back assertions after seeds are kept regardless (defense in depth).
 func accSSHServerRunPS(t *testing.T, script string) string {
 	t.Helper()
@@ -322,7 +326,31 @@ func accSSHServerRunPS(t *testing.T, script string) string {
 	if err != nil {
 		t.Fatalf("RunPowerShell(%q): %v", script, err)
 	}
-	if strings.TrimSpace(stderr) != "" {
+	// Strip every CLIXML span (#< CLIXML … #_CLIXML inclusive); fail on
+	// a non-empty remainder or an ErrorRecord inside any span.
+	hasErrorRecord := false
+	remainder := stderr
+	for {
+		start := strings.Index(remainder, "#< CLIXML")
+		if start < 0 {
+			break
+		}
+		if endRel := strings.Index(remainder[start:], "#_CLIXML"); endRel >= 0 {
+			end := start + endRel + len("#_CLIXML")
+			if strings.Contains(remainder[start:end], "ErrorRecord") {
+				hasErrorRecord = true
+			}
+			remainder = remainder[:start] + remainder[end:]
+		} else {
+			// Unterminated span: the rest is CLIXML content.
+			if strings.Contains(remainder[start:], "ErrorRecord") {
+				hasErrorRecord = true
+			}
+			remainder = remainder[:start]
+			break
+		}
+	}
+	if hasErrorRecord || strings.TrimSpace(remainder) != "" {
 		t.Fatalf("RunPowerShell(%q) wrote to stderr: %s", script, strings.TrimSpace(stderr))
 	}
 	return strings.TrimSpace(out)
