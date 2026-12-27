@@ -1,6 +1,6 @@
 # Acceptance maturity matrix — `windows_*` resources
 
-Date: 2026-12-25. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
+Date: 2026-12-27. Sources: merged PRs (`/terraform/acc-cycles` campaigns,
 aggressive CLI salvos LAB 201 → LAB 203, unit fixes), `test/acc/` scenarios,
 lanes in `.github/testacc-groups.json`, matrix `2612111544`
 (`iis_binding` 2 cycles + `file` 2 cycles, PRs #476 and #477 merged),
@@ -20,7 +20,9 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 0 open, branch `feat/windows-powershell_profile-2612241134`),
 `domain_membership` cycles `2612251818` (5 cycles, `STOP_WHEN_CLEAN=2`
 reached at cycles 4–5, 7 findings fixed live, 0 open, branch
-`test/acc-cycles-domain_membership-2612251818`).
+`test/acc-cycles-domain_membership-2612251818`), `ad_user` cycles
+`2612262331` (5 cycles against LAB-AD-01, 8 findings fixed live, 0 open,
+branch `feat/windows-ad_user-2612262207`).
 
 ## Scale
 
@@ -32,11 +34,11 @@ reached at cycles 4–5, 7 findings fixed live, 0 open, branch
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (41 resources)
+## Overview (42 resources)
 
-Mature: 40 · Partial: 1 · Standard CI: 0.
+Mature: 41 · Partial: 1 · Standard CI: 0.
 
-### Mature (40)
+### Mature (41)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -80,6 +82,7 @@ Mature: 40 · Partial: 1 · Standard CI: 0.
 | `update_settings` | Cycles 2612240935 (3 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative, adversarial/drift), branch `feat/windows-update_settings-2612240736`, F01–F04, 4 `regress-*` | Resource + twin datasource (same type name) delivered together. Singleton Windows Update AU registry policies (tri-state null=Not Configured/delete, false/0=explicit Disabled; no ForceNew; computed `reboot_required`; DS adds COM pending-update count/titles + last scan/install verbatim). F01 (medium) shipped DS example/docs/acc-test used invalid block-form `timeouts {}` → equals-form `timeouts = {}` + docs regen; F02 (high) Set script `New-Item -Force` on existing policy keys wiped unmanaged registry values/subkeys → guarded `Test-Path` creation (extras survive apply+destroy); F03 (medium) concurrent singleton blocks raced write+read-back → inconsistent-result → per-host `SetConfig` mutex (apply exit 0, coherent winner; loser perpetual-diff is documented single-instance misuse); F04 (high) companion-pair validator conflated unknown with absent, breaking var-derived configs at validate/plan → error only on known-null, skip unknown per-companion. All fixed + re-verified live (reruns incl. cycle-1/2 rechecks, DS COM pending 6==6 proven live). `regress-F01`/`F02`/`F03`/`F04`. 1 forbidden kill/permission scenario documented, never executed. 0 open, 0 residue (203 baseline restored after every scenario). |
 | `powershell_profile` | Cycles 2612241306 (2 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative; `STOP_WHEN_CLEAN=2` reached, cycle 3 not run), branch `feat/windows-powershell_profile-2612241134`, 0 provider bugs, 0 open | Resource + twin datasource (same type name) delivered together. Singleton profile files (8 edition×profile_type combos) snapshot/restored byte-identically, all absent at baseline. Host-side `$PROFILE` resolution proven live for all 8 combos on LAB 203 (pwsh 7.4.6 MSI + powershell 5.1; Documents not redirected, MSIX/redirected-Documents not covered); fresh sessions load markers in both editions, DS==resource path/sha256. Composition proven live: `windows_powershell_module` Pester 5.5.0 auto-loaded via machine-wide profile (plan empty, destroy removes both). 29 scenarios pass (13+16; harness `scenario_error`s fixed in-cycle, WO diagnostic-snippet NP01 expected limitation). 0 open, 0 residue. |
 | `domain_membership` | Cycles 2612251818 (5 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift, datasource/idempotence/import, lifecycle loop; `STOP_WHEN_CLEAN=2` cycles 4–5), branch `test/acc-cycles-domain_membership-2612251818`, 7 findings, 7 `regress-*` | Explicit scoped authorization (203 joins `lab.priv` + unjoins, reboots included; 204 DC read-only; OOB MGMT DNS prep to 204 restored after every scenario). Cycle-1 F01 (high) `Read` nulled resource `id` on refresh → preserve prior ID + fallback (import-then-read heal); F02 (low) joined `dns_host_name` returned short WMI name → Go-side FQDN qualification (workgroup unchanged). Cycle-2 F01–F03 (medium) Add-Computer texts unmapped (`user name or password is incorrect` → `bad_credentials`; `specified server name…cannot be resolved` → `domain_not_found`; nonexistent OU generic file-not-found → phase=join-gated `ou_not_found` fallback); F04 (low) negative/zero `timeouts` accepted → positivity validator on resource + twin DS. Cycle-3 F01 (low) Win32-87 `parameter is incorrect` → `invalid_parameter` (last-row scoped, OU precedence kept). All fixed + re-verified live each cycle. Proven live: join/unjoin lifecycles incl. `password_wo`, `server=`, `ou_path` must-fail, pending-reboot import, apply-after-import `already_joined`, DS↔resource equality + MachineGuid invariance, import normalization (lower/upper/padded), drift via OOB unjoin → plan recreate, injection inert (marker absent), interrupted-join timeout race recovered. Post-join SSH standard block proven. Baseline (WORKGROUP/DNS/hostname/sshd/AD-absent) verified after every scenario. 0 open, 0 residue. |
+| `ad_user` | Cycles 2612262331 (5 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift, datasource/idempotence/import, lifecycle/inputs final; `STOP_WHEN_CLEAN=2` never met — every cycle found a new bug), branch `feat/windows-ad_user-2612262207`, F02/F03/F04 (c1) + F10 (c2) + F19/F20 (c3) + F23 (c4) + F27 (c5) fixed live, 8 `regress-*`, 0 open | Resource + twin datasource (same type name) delivered together. AD-targeted: direct LAB-AD-01 (204) with server-pinned `active_directory`, sole-DC guardrails, `tfacc-` AD-verified cleanup, 0 residue. F02 (high) DN unknown on move/rename incl. unknown planned path/name; F03 (high) expiration clear via Set `$null`, not `-Clear accountExpires`; F04 (low) false AD-generates-UPN/display contract corrected + docs; F10 (medium) title 128 / description+UPN 1024 `UTF8LengthAtMost` + acceptable-range `invalid_input` classifier; F19 (high) unescaped DN `path`/`manager` spelling-preserving echo (canonical DN util + ModifyPlan fold); F20 (medium) nine+three DirectoryString `UTF8LengthAtMost` validators; F23 (low) twin-spelling schema/docs contract (resource + datasource); F27 (medium) `email_address` 256 (mail DirectoryString). Import by GUID/DN/SAM + adoption proven live (c4). F25 `by_guid` ghost-session hang on 204 monitored as infra, not a provider bug. All fixes re-verified live in-cycle. 0 open. |
 
 ### Partial (1) — open findings, no fix
 
