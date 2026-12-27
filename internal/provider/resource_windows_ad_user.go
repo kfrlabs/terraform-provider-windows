@@ -436,6 +436,7 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Description: "User principal name (-UserPrincipalName). When omitted it is stored empty in Active Directory at create (AD does not generate a default UPN — generation is an ADUC GUI behaviour), so set it explicitly if needed; Computed so the read value is recorded in state. Cannot be cleared: omitting it leaves the existing value unchanged.",
 				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(1024),
 					stringvalidator.RegexMatches(
 						adUserUPNRegex,
 						"must be in local@suffix form with no whitespace (e.g. \"jdoe@example.com\")",
@@ -496,6 +497,9 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Free-text description (-Description), static default \"\". Clear via -Clear description.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(1024),
+				},
 			},
 
 			// ---- Account ----
@@ -557,6 +561,9 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Job title (-Title), static default \"\". Clear via -Clear title.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(128),
+				},
 			},
 			"department": schema.StringAttribute{
 				Optional:    true,

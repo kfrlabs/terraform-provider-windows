@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -257,6 +258,89 @@ func TestMapActiveDirectoryKind(t *testing.T) {
 	for in, want := range cases {
 		if got := mapActiveDirectoryKind(in); got != want {
 			t.Errorf("mapActiveDirectoryKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestActiveDirectoryClassify_AcceptableRangeIsInvalidInput pins F10
+// (run 2612270041): AD rejects an over-rangeUpper attribute value
+// (live-verified title >128, description >1024, UPN >1024 on
+// LAB-AD-01) with "A value for the attribute was not in the
+// acceptable range of values". Before the fix no classifier row
+// matched that text, so it surfaced as Kind=unknown. The
+// "acceptable range" motif now lives in the invalid_input row,
+// which is deliberately LAST (Classify-ByPatterns is
+// first-match-wins): it cannot shadow module_missing,
+// authentication_failed, server_unreachable, already_exists,
+// permission_denied or not_found. The Go-side mirror below extracts
+// the shipped rows in order and replays first-match-wins, so both
+// the new mapping and the unchanged earlier kinds are pinned
+// against the exact script text.
+func TestActiveDirectoryClassify_AcceptableRangeIsInvalidInput(t *testing.T) {
+	type adClassifyRow struct {
+		pattern string
+		kind    string
+		re      *regexp.Regexp
+	}
+	rowRe := regexp.MustCompile(`@\('([^']*)',\s*'([^']*)'\)`)
+	var rows []adClassifyRow
+	for _, m := range rowRe.FindAllStringSubmatch(psActiveDirectoryClassify, -1) {
+		rows = append(rows, adClassifyRow{
+			pattern: m[1],
+			kind:    m[2],
+			re:      regexp.MustCompile("(?i)" + m[1]),
+		})
+	}
+	if len(rows) == 0 {
+		t.Fatal("no classifier rows extracted from psActiveDirectoryClassify")
+	}
+	// The invalid_input row must be last: that ordering is what keeps
+	// the generic "acceptable range" motif from shadowing specific kinds.
+	last := rows[len(rows)-1]
+	if last.kind != "invalid_input" {
+		t.Fatalf("last classifier row kind = %q, want invalid_input (rows: %+v)", last.kind, rows)
+	}
+	if !strings.Contains(last.pattern, "acceptable range") {
+		t.Fatalf("invalid_input pattern %q must carry the F10 'acceptable range' motif", last.pattern)
+	}
+
+	classify := func(msg string) string {
+		for _, r := range rows {
+			if r.re.MatchString(msg) {
+				return r.kind
+			}
+		}
+		return "unknown"
+	}
+
+	verbatim := "A value for the attribute was not in the acceptable range of values"
+	if got := classify(verbatim); got != "invalid_input" {
+		t.Errorf("verbatim range rejection classified as %q, want invalid_input", got)
+	}
+	// No earlier row may claim the verbatim text: before the fix it
+	// was unknown, and the new motif must only be reached by falling
+	// through every specific kind.
+	for _, r := range rows[:len(rows)-1] {
+		if r.re.MatchString(verbatim) {
+			t.Errorf("earlier row %q (%s) must not match the verbatim range rejection", r.pattern, r.kind)
+		}
+	}
+
+	// Non-regression corpus: canonical texts for the earlier kinds
+	// (and the pre-existing invalid_input motifs) keep their kinds.
+	corpus := map[string]string{
+		adModuleMissingMarker:                              "module_missing",
+		"Logon failure: unknown user name or bad password": "authentication_failed",
+		"The server is not operational":                    "server_unreachable",
+		"The specified user account already exists":        "already_exists",
+		"Access is denied":                                 "permission_denied",
+		"Cannot find an object with identity":              "not_found",
+		"The name is too long":                             "invalid_input",
+		verbatim:                                           "invalid_input",
+	}
+	for msg, want := range corpus {
+		if got := classify(msg); got != want {
+			t.Errorf("classify(%q) = %q, want %q", msg, got, want)
 		}
 	}
 }

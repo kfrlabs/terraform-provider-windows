@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -717,6 +718,86 @@ func TestADUserSchemaRegexValidators(t *testing.T) {
 	}
 	if !adUserHasError(adUserRunStringValidators(t, "name", types.StringValue(""), nil)) {
 		t.Error("empty name must fail validators (adversarial walk contract)")
+	}
+}
+
+// TestADUserSchema_LengthValidators pins the live-verified AD
+// rangeUpper bounds (LAB-AD-01, run 2612270041, F10/F08): title 128,
+// description 1024, user_principal_name 1024. Values at the bound
+// must pass, one over must fail at plan time instead of reaching AD
+// and failing apply with an untyped error. The bounds are character
+// (rune) limits, enforced with stringvalidator.UTF8LengthAtMost: the
+// byte-counting LengthAtMost would wrongly plan-reject legitimate
+// multi-byte values at/under the limit (e.g. 128-rune é/漢 titles),
+// so multi-byte boundary cases are pinned alongside the ASCII ones.
+func TestADUserSchema_LengthValidators(t *testing.T) {
+	upnAt := func(total int) string {
+		suffix := "@lab.priv"
+		return strings.Repeat("a", total-len(suffix)) + suffix
+	}
+	cases := []struct {
+		attr string
+		ok   []string
+		bad  []string
+	}{
+		{
+			attr: "title",
+			ok: []string{
+				"",
+				strings.Repeat("y", 128),
+				// 128 runes / 256 UTF-8 bytes: must pass (UTF8, not bytes).
+				strings.Repeat("é", 128),
+				// 128 CJK runes / 384 UTF-8 bytes: must pass.
+				strings.Repeat("漢", 128),
+			},
+			bad: []string{
+				strings.Repeat("y", 129),
+				strings.Repeat("é", 129),
+			},
+		},
+		{
+			attr: "description",
+			ok: []string{
+				"",
+				strings.Repeat("x", 1024),
+				// 1024 runes / 2048 UTF-8 bytes: must pass.
+				strings.Repeat("é", 1024),
+			},
+			bad: []string{
+				strings.Repeat("x", 1025),
+				strings.Repeat("é", 1025),
+			},
+		},
+		{
+			attr: "user_principal_name",
+			ok: []string{
+				upnAt(1024),
+				// 1024 runes with a multi-byte local part must pass.
+				strings.Repeat("é", 1024-len("@lab.priv")) + "@lab.priv",
+			},
+			bad: []string{upnAt(1025)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.attr, func(t *testing.T) {
+			for _, g := range tc.ok {
+				if adUserHasError(adUserRunStringValidators(t, tc.attr, types.StringValue(g), nil)) {
+					t.Errorf("%s length %d must pass validators", tc.attr, utf8.RuneCountInString(g))
+				}
+			}
+			for _, b := range tc.bad {
+				if !adUserHasError(adUserRunStringValidators(t, tc.attr, types.StringValue(b), nil)) {
+					t.Errorf("%s length %d must fail validators", tc.attr, utf8.RuneCountInString(b))
+				}
+			}
+			// Null/unknown skip validation (unset attributes).
+			if adUserHasError(adUserRunStringValidators(t, tc.attr, types.StringNull(), nil)) {
+				t.Errorf("%s null must skip validators", tc.attr)
+			}
+			if adUserHasError(adUserRunStringValidators(t, tc.attr, types.StringUnknown(), nil)) {
+				t.Errorf("%s unknown must skip validators", tc.attr)
+			}
+		})
 	}
 }
 

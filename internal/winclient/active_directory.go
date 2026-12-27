@@ -82,7 +82,11 @@ const adModuleMissingMarker = "__AD_MODULE_MISSING__"
 //     DC, not a missing object.
 //   - invalid_input last of the specific kinds: generic invalid /
 //     cannot / parameter wording must not shadow the AD-specific
-//     kinds above.
+//     kinds above. The AD "acceptable range" rangeUpper rejection
+//     ("A value for the attribute was not in the acceptable range
+//     of values", F10) lives in this row for the same reason: it
+//     is generic ADMS text and must not claim a message that an
+//     earlier, more specific row already describes.
 const psActiveDirectoryClassify = `function Classify-ActiveDirectory([string]$Msg) {
   return (Classify-ByPatterns $Msg @(
     @('__AD_MODULE_MISSING__', 'module_missing'),
@@ -91,7 +95,7 @@ const psActiveDirectoryClassify = `function Classify-ActiveDirectory([string]$Ms
     @('already exists|already in use|duplicate', 'already_exists'),
     @('access is denied|access denied|not authorized|insufficient.*(permission|rights)|permission denied|Win32 error 5\b|error 5\b', 'permission_denied'),
     @('cannot find an object|does not exist|not found|unable to find|no such object|object.*not.*(found|exist)', 'not_found'),
-    @('invalid|parameter.*(null|empty|cannot)|syntax|too long', 'invalid_input')
+    @('invalid|parameter.*(null|empty|cannot)|syntax|too long|acceptable range', 'invalid_input')
   ))
 }
 `
