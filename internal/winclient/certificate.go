@@ -331,6 +331,48 @@ function Classify-Certificate([object]$Rec) {
 # data source) ignores exportability, so probing each key is wasted work
 # (and can touch keys the caller never asked about). Read/Create/
 # SetFriendly keep the probe: the resource consumes the observed value.
+#
+# Test-CertificatePrivateKeyExportable (#657): returns $true/$false only
+# when the key type is observed, else $null (unknown). Lab-verified on
+# Windows Server 2025 under PS 5.1/.NET Framework 4.8 and pwsh 7.4/.NET 8:
+# the typed accessors return $null cross-type, CNG ExportPolicy is
+# AllowExport for exportable keys and None otherwise (RSA and ECDSA), and
+# ExportParameters($true) always throws 0x80090029 on CNG keys, so it is
+# never used here. Legacy CSP RSA keys report via CspKeyContainerInfo.
+# Any accessor throw, non-CNG ECDSA key, or unsupported type (DSA, smart
+# card, TPM) yields $null so dispatch never fails the serializer and
+# callers never persist a confident false for an unprobed key.
+function Test-CertificatePrivateKeyExportable([object]$C) {
+  $rsa = $null
+  try { $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C) } catch { $rsa = $null }
+  if ($null -ne $rsa) {
+    try {
+      if ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+        return [bool]$rsa.CspKeyContainerInfo.Exportable
+      }
+      $key = $rsa.Key
+      if ($null -ne $key -and $key -is [System.Security.Cryptography.CngKey]) {
+        $policy = $key.ExportPolicy
+        return ((($policy -band [System.Security.Cryptography.CngExportPolicies]::AllowExport) -ne 0) -or (($policy -band [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport) -ne 0))
+      }
+    } catch { return $null }
+    return $null
+  }
+  $ecdsa = $null
+  try { $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($C) } catch { $ecdsa = $null }
+  if ($null -ne $ecdsa) {
+    try {
+      $key = $ecdsa.Key
+      if ($null -ne $key -and $key -is [System.Security.Cryptography.CngKey]) {
+        $policy = $key.ExportPolicy
+        return ((($policy -band [System.Security.Cryptography.CngExportPolicies]::AllowExport) -ne 0) -or (($policy -band [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport) -ne 0))
+      }
+    } catch { return $null }
+    return $null
+  }
+  return $null
+}
+
 function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name, [switch]$SkipExportProbe) {
   $dns = @()
   try {
@@ -355,8 +397,9 @@ function ConvertTo-CertificateJson([object]$C, [string]$Loc, [string]$Name, [swi
   try { $na = $C.NotAfter.ToUniversalTime().ToString('o') } catch { }
   $friendly = ''
   try { if ($null -ne $C.FriendlyName) { $friendly = [string]$C.FriendlyName } } catch { }
-  # exportability probe (#562): classification is RSA-verified; ECDSA CNG ExportParameters behavior is lab-pending.
-  $exp = $null; if (-not $SkipExportProbe -and $C.HasPrivateKey) { try { $null = $C.PrivateKey.ExportParameters($true); $exp = $true } catch { $exp = $false } }
+  # Exportability probe (#657): typed/CNG-policy/CSP classification via
+  # Test-CertificatePrivateKeyExportable; $null stays unknown.
+  $exp = $null; if (-not $SkipExportProbe -and $C.HasPrivateKey) { try { $exp = Test-CertificatePrivateKeyExportable $C } catch { $exp = $null } }
   return [ordered]@{
     store_location    = $Loc
     store_name        = $Name

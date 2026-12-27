@@ -51,6 +51,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_certificate` (#657): the private-key exportability probe is
+  now policy-based and dispatched by key type: RSA and ECDSA CNG keys are
+  classified by `CngExportPolicies` (the `AllowExport` vs `None`
+  distinction verified on Windows PowerShell 5.1 and PowerShell 7;
+  either allow bit counts as exportable), and legacy CSP RSA keys by
+  `CspKeyContainerInfo.Exportable`. Keys that cannot be opened or
+  classified, and probe failures, now report unknown and keep the
+  planned value instead of a confident `false`. This replaces
+  the previous `ExportParameters($true)` probe on the legacy
+  `$C.PrivateKey`, which was RSA/CSP-only and always threw on CNG keys,
+  so every CNG (RSA and ECDSA) certificate with a private key read
+  back as non-exportable, forcing a replacement whenever
+  `exportable = true` was planned. Import likewise no longer
+  persists a confident `false` for a keyed certificate whose
+  exportability the host does not report.
 - `windows_local_user` (#659): `account_expires = ""` is now rejected
   at plan time instead of failing apply with an inconsistent result
   (planned `""` vs actual `null`); omit the attribute for no expiry.

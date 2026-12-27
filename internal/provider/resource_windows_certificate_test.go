@@ -1476,21 +1476,28 @@ func TestWindowsCertificateResource_ImportState_PFX(t *testing.T) {
 	}
 }
 
-// #562: import records the exportability observed on the host (true for an
-// adopted exportable key) and falls back to false when unreported.
+// #562/#657: import records the exportability observed on the host
+// (true/false verbatim). A keyed certificate with an unreported
+// observation (nil: key cannot be opened or classified, probe error)
+// must stay null — never a persisted false; a keyless certificate
+// (probe cannot run, nil guaranteed) records false.
 func TestWindowsCertificateResource_ImportState_ExportableObserved(t *testing.T) {
 	pemText := certFixturePEM(t)
 	for _, tc := range []struct {
-		name     string
-		observed *bool
-		want     bool
+		name          string
+		hasPrivateKey bool
+		observed      *bool
+		want          bool
+		wantNull      bool
 	}{
-		{"observed true", winclient.BoolPtr(true), true},
-		{"observed nil falls back to false", nil, false},
+		{"observed true", true, winclient.BoolPtr(true), true, false},
+		{"observed false", true, winclient.BoolPtr(false), false, false},
+		{"keyed, observed nil stays null, not false", true, nil, false, true},
+		{"keyless, observed nil records false", false, nil, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := okCertificateInfo(pemText)
-			info.HasPrivateKey = true
+			info.HasPrivateKey = tc.hasPrivateKey
 			info.NormalizedPEM = ""
 			info.Exportable = tc.observed
 			fc := &fakeCertificateClient{readOut: info}
@@ -1504,7 +1511,11 @@ func TestWindowsCertificateResource_ImportState_ExportableObserved(t *testing.T)
 			}
 			var model windowsCertificateModel
 			resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
-			if model.Exportable.ValueBool() != tc.want {
+			if tc.wantNull {
+				if !model.Exportable.IsNull() {
+					t.Errorf("Exportable = %v, want null (unknown, not false)", model.Exportable)
+				}
+			} else if model.Exportable.IsNull() || model.Exportable.ValueBool() != tc.want {
 				t.Errorf("Exportable = %v, want %v", model.Exportable.ValueBool(), tc.want)
 			}
 		})
