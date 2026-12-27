@@ -782,6 +782,9 @@ func addLocalGroupMemberDiag(diags *diag.Diagnostics, summary string, err error)
 		if lge.Cause != nil {
 			detail += "\n\nCause: " + lge.Cause.Error()
 		}
+		if lge.Kind != "" {
+			detail += fmt.Sprintf("\n\nKind: %s", lge.Kind)
+		}
 		diags.AddError(summary, detail)
 		return
 	}
