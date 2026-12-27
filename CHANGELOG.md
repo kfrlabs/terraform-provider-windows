@@ -75,6 +75,31 @@ All notable changes to this project will be documented in this file.
   validation but rejected by Windows at apply) are now rejected
   at plan time instead, while all other existing configurations
   still validate and host values round-trip unchanged.
+- `windows_feature` (#652): install now verifies that the requested
+  sub-features and management tools actually converged, instead of
+  trusting the parent feature alone — an installed parent can still
+  carry not-installed sub-features (e.g. `Web-Server` installed with
+  `Web-Ftp-Server` only available). With `include_sub_features`, every
+  recursive sub-feature must be `Installed` after install; with only
+  `include_management_tools`, the post-check covers only the direct
+  (depth-1) sub-feature children whose names match
+  `*Mgmt*`/`*Management*` — deeper `*Mgmt*` descendants (e.g.
+  `Web-Mgmt-Compat`/`Web-Mgmt-Service` under `Web-Mgmt-Tools`) are
+  not checked, because `-IncludeManagementTools` installs only the
+  manifest-applicable direct management tools (lab-verified:
+  `-IncludeManagementTools -WhatIf` reports no pending work while
+  those descendants remain `Available`). Any other
+  state fails as `install_failed` (post-check) naming the missing
+  features, except `InstallPending` when the install result reports a
+  pending restart (`RestartNeeded` or a
+  `SuccessRestartRequired`-family exit code), because only then will
+  the pending reboot finish that feature's install. In mgmt-only
+  mode, descendants of the direct management children and management
+  tools not reachable via the parent's `SubFeatures` tree (e.g.
+  separate RSAT-style features) are not covered by the post-check — a
+  documented limitation; they are still installed via
+  `-IncludeManagementTools`. With neither flag set, only the parent
+  is checked, as before.
 - Restore snapshots (#658): `windows_eventlog`, `windows_timezone`,
   `windows_ntp`, `windows_firewall_profile`, `windows_power_plan` and
   `windows_pagefile` with `restore_on_destroy = true` but no captured

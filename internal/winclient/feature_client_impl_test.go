@@ -527,6 +527,109 @@ func TestFeatureInstall_NotConverged556(t *testing.T) {
 	}
 }
 
+// #652 Go-side post-condition (defence in depth behind the script
+// post-check): a parent-Installed, Success=true payload carrying a
+// non-empty missing_subfeatures list must fail as install_failed/
+// phase=postcheck naming the missing features when sub-features or
+// management tools were requested, and must succeed when neither flag
+// was requested (payload ignored) or the list is empty. Scope is
+// decided script-side only (include_sub_features: full recursive
+// tree; include_management_tools alone: depth-1 *Mgmt*/*Management*
+// children, so depth-2 Web-Mgmt-Compat/Web-Mgmt-Service descendants
+// never reach this list in mgmt-only mode); Go consumes the script's
+// missing_subfeatures list as-is and recomputes no depth logic.
+func TestFeatureInstall_MissingSubfeatures652(t *testing.T) {
+	withMissing := func(missing any) map[string]any {
+		d := fakeInstallData("Web-Server", "Installed", false, "Success")
+		d["missing_subfeatures"] = missing
+		return d
+	}
+	cases := []struct {
+		name    string
+		data    map[string]any
+		input   FeatureInput
+		wantErr bool
+		wantCtx string // expected missing_subfeatures context when wantErr
+	}{
+		{
+			name:    "missing with IncludeSubFeatures fails naming both",
+			data:    withMissing([]string{"Web-Ftp-Server", "Web-Mgmt-Compat"}),
+			input:   FeatureInput{Name: "Web-Server", IncludeSubFeatures: true},
+			wantErr: true,
+			wantCtx: "Web-Ftp-Server,Web-Mgmt-Compat",
+		},
+		{
+			name:    "missing with IncludeManagementTools only fails",
+			data:    withMissing([]string{"Web-Mgmt-Console"}),
+			input:   FeatureInput{Name: "Web-Server", IncludeManagementTools: true},
+			wantErr: true,
+			wantCtx: "Web-Mgmt-Console",
+		},
+		{
+			name:    "missing as bare string (PS single-element collapse) fails",
+			data:    withMissing("Web-Ftp-Server"),
+			input:   FeatureInput{Name: "Web-Server", IncludeSubFeatures: true},
+			wantErr: true,
+			wantCtx: "Web-Ftp-Server",
+		},
+		{
+			name:    "missing ignored when neither flag requested",
+			data:    withMissing([]string{"Web-Ftp-Server"}),
+			input:   FeatureInput{Name: "Web-Server"},
+			wantErr: false,
+		},
+		{
+			name:    "empty missing succeeds with IncludeSubFeatures",
+			data:    withMissing([]string{}),
+			input:   FeatureInput{Name: "Web-Server", IncludeSubFeatures: true},
+			wantErr: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				return featOK(t, tc.data), "", nil
+			})
+			defer restore()
+			f := NewFeatureClient(newFeatTestClient(t))
+			info, result, err := f.Install(context.Background(), tc.input)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("expected success, got %v", err)
+				}
+				if info == nil || !info.Installed || result == nil || !result.Success {
+					t.Errorf("expected installed success, got info=%+v result=%+v", info, result)
+				}
+				return
+			}
+			if !IsFeatureError(err, FeatureErrorInstallFailed) {
+				t.Fatalf("expected install_failed, got info=%+v result=%+v err=%v", info, result, err)
+			}
+			if info != nil || result != nil {
+				t.Errorf("failed install must not claim success state, got info=%+v result=%+v", info, result)
+			}
+			var fe *FeatureError
+			if !errors.As(err, &fe) {
+				t.Fatalf("expected *FeatureError, got %T", err)
+			}
+			if fe.Context["phase"] != "postcheck" {
+				t.Errorf("context phase = %q, want postcheck (context %v)", fe.Context["phase"], fe.Context)
+			}
+			if fe.Context["missing_subfeatures"] != tc.wantCtx {
+				t.Errorf("context missing_subfeatures = %q, want %q (context %v)", fe.Context["missing_subfeatures"], tc.wantCtx, fe.Context)
+			}
+			for _, missing := range strings.Split(tc.wantCtx, ",") {
+				if !strings.Contains(fe.Message, missing) {
+					t.Errorf("message must name missing feature %q, got %q", missing, fe.Message)
+				}
+			}
+			if !strings.Contains(fe.Message, "did not converge") {
+				t.Errorf("message must not claim success, got %q", fe.Message)
+			}
+		})
+	}
+}
+
 func TestFeatureInstall_BadPayload(t *testing.T) {
 	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		return `{"ok":true,"data":42}` + "\n", "", nil
@@ -789,6 +892,113 @@ func TestFeatureInstallFreeDiskGuardPendingWorkGate(t *testing.T) {
 	if removedIdx < 0 || removedIdx >= needsIdx || needsIdx >= guardGateIdx || guardGateIdx >= toolIdx {
 		t.Errorf("ordering must be Removed guard (%d) < $needsWork predicate (%d) < disk guard (%d) < Install-WindowsFeature (%d)",
 			removedIdx, needsIdx, guardGateIdx, toolIdx)
+	}
+}
+
+// The #652 script post-check in Run-Install must re-resolve the
+// recursive SubFeatures tree after Install-WindowsFeature (worklist
+// over names with a seen-set, each name resolved via an
+// assignment-captured Get-WindowsFeature -Name -ErrorAction Stop and
+// its nested SubFeatures enqueued, mirroring the #662 predicate),
+// accept InstallPending only when the install result reports a
+// pending restart, and Emit-Err install_failed/phase=postcheck naming
+// the missing features before any Emit-OK. With include_sub_features
+// every tree node is in scope; with include_management_tools alone
+// only DIRECT (depth-1) *Mgmt*/*Management* children are — recursive
+// *Mgmt* descendants such as Web-Mgmt-Compat/Web-Mgmt-Service are
+// excluded (LAB 203: -IncludeManagementTools -WhatIf on an installed
+// Web-Server reports NoChangeNeeded while Compat/Service stay
+// Available, so a recursive mgmt check would fail forever); with
+// neither flag the whole check stays inside the ($IncludeSub -or
+// $IncludeMgmt) guard.
+func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
+	var captured string
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		return featOK(t, fakeInstallData("Web-Server", "Installed", false, "Success")), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	if _, _, err := f.Install(context.Background(), FeatureInput{
+		Name: "Web-Server", IncludeSubFeatures: true, IncludeManagementTools: true,
+	}); err != nil {
+		t.Fatalf("Install err: %v", err)
+	}
+	for _, want := range []string{
+		"$missing = @()",
+		"if ($IncludeSub -or $IncludeMgmt) {",
+		"$restartPending = ($restartNeeded -or ($exitCode -like '*RestartRequired*'))",
+		"$postNames = @($f.SubFeatures)",
+		"$postDepths = @()",
+		"foreach ($seedName in $postNames) { $postDepths += 1 }",
+		"$postSeen = @{}",
+		"$postName = [string]$postNames[0]",
+		"$postDepth = [int]$postDepths[0]",
+		"$postNames = @($postNames | Select-Object -Skip 1)",
+		"$postDepths = @($postDepths | Select-Object -Skip 1)",
+		"if ($postSeen.Contains($postName)) { continue }",
+		"$postSeen[$postName] = $true",
+		"$sf = Get-WindowsFeature -Name $postName -ErrorAction Stop",
+		"if ($sf.SubFeatures) {",
+		"$postNames += @($sf.SubFeatures)",
+		"foreach ($childName in @($sf.SubFeatures)) { $postDepths += ($postDepth + 1) }",
+		"$inScope = $IncludeSub -or ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))",
+		"$sfState = [string]$sf.InstallState",
+		"$converged = ($sfState -eq 'Installed') -or ($sfState -eq 'InstallPending' -and $restartPending)",
+		"if (-not $converged) { $missing += $postName }",
+		"Emit-Err 'install_failed'",
+		"phase = 'postcheck'",
+		"missing_subfeatures = $missingJoined",
+		"missing_subfeatures = @($missing)",
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("install script missing #652 post-check fragment %q", want)
+		}
+	}
+	// Regression pin: the mgmt-only scope must stay depth-1 bound. The
+	// old recursive predicate (any-depth *Mgmt*/*Management*) would
+	// name Web-Mgmt-Compat/Web-Mgmt-Service forever (LAB 203 WhatIf
+	// evidence above) and must not return.
+	if strings.Contains(captured, "$inScope = $IncludeSub -or ($postName -like '*Mgmt*')") {
+		t.Error("mgmt-only scope must require depth 1 ($postDepth -eq 1), not any-depth *Mgmt*/*Management*")
+	}
+	installIdx := strings.Index(captured, "Install-WindowsFeature @params")
+	resolveIdx := strings.Index(captured, "$sf = Get-WindowsFeature -Name $postName -ErrorAction Stop")
+	missingIdx := strings.Index(captured, "Emit-Err 'install_failed'")
+	emitIdx := strings.LastIndex(captured, "Emit-OK")
+	if installIdx < 0 || resolveIdx < 0 || missingIdx < 0 || emitIdx < 0 ||
+		installIdx >= resolveIdx || resolveIdx >= missingIdx || missingIdx >= emitIdx {
+		t.Errorf("ordering must be Install-WindowsFeature (%d) < worklist resolution (%d) < missing Emit-Err (%d) < Emit-OK (%d)",
+			installIdx, resolveIdx, missingIdx, emitIdx)
+	}
+	// The missing branch returns before the deferred-reboot schedule:
+	// a post-check failure did not converge, so no reboot is scheduled.
+	shutdownIdx := strings.Index(captured, "shutdown.exe")
+	if shutdownIdx < 0 || missingIdx < 0 || missingIdx >= shutdownIdx {
+		t.Errorf("missing Emit-Err (%d) must precede the deferred reboot schedule (%d)", missingIdx, shutdownIdx)
+	}
+	// Neither-flag invocation: the flags reach the script as $false and
+	// the missing Emit-Err stays inside the ($IncludeSub -or
+	// $IncludeMgmt) guard, so no missing-check error can fire.
+	var capturedNeither string
+	restoreNeither := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		capturedNeither = script
+		return featOK(t, fakeInstallData("Web-Server", "Installed", false, "Success")), "", nil
+	})
+	if _, _, err := f.Install(context.Background(), FeatureInput{Name: "Web-Server"}); err != nil {
+		t.Fatalf("Install (neither flag) err: %v", err)
+	}
+	restoreNeither()
+	if !strings.Contains(capturedNeither, "-IncludeSub:$false") || !strings.Contains(capturedNeither, "-IncludeMgmt:$false") {
+		t.Errorf("neither-flag script must forward $false for both flags: %s", capturedNeither)
+	}
+	guardIdx := strings.Index(capturedNeither, "if ($IncludeSub -or $IncludeMgmt) {")
+	neitherMissingIdx := strings.Index(capturedNeither, "Emit-Err 'install_failed'")
+	guardCloseRel := strings.Index(capturedNeither[neitherMissingIdx:], "\n  }\n")
+	if guardIdx < 0 || neitherMissingIdx < 0 || guardCloseRel < 0 ||
+		neitherMissingIdx < guardIdx || neitherMissingIdx > guardIdx+strings.Index(capturedNeither[guardIdx:], "\n  }\n") {
+		t.Errorf("missing Emit-Err (%d) must stay inside the flags guard (guard=%d)", neitherMissingIdx, guardIdx)
 	}
 }
 
