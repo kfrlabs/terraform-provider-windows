@@ -122,10 +122,13 @@ const sshServerRestartLogPath = `%SystemRoot%\Temp\terraform-windows_ssh_server-
 const sshServerRestartErrLogPath = `%SystemRoot%\Temp\terraform-windows_ssh_server-sshd-restart.err`
 
 // sshServerDeleteData mirrors the delete envelope payload
-// (@{deleted=true; detached_action=...}).
+// (@{deleted=true; detached_action=...; legacy_firewall_removed=...}).
 type sshServerDeleteData struct {
 	Deleted        bool   `json:"deleted"`
 	DetachedAction string `json:"detached_action"`
+	// LegacyFirewallRemoved carries the issue-#654 sweep descriptors
+	// captured before removal (empty when the sweep gate was off).
+	LegacyFirewallRemoved []sshServerLegacyFirewallRuleRemovedJSON `json:"legacy_firewall_removed"`
 }
 
 // sshServerBannerProbeResult is one successful capture-only probe: the

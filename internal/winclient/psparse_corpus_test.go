@@ -500,6 +500,7 @@ func psParseRegistry() []psParseBuilder {
 				"@@STARTUP@@", psQuote(s),
 				"@@STATE@@", psQuote(s),
 				"@@FW@@", "$true",
+				"@@FWSWEEP@@", "$true",
 				"@@KEYS@@", "@{"+psQuote(s)+" = "+psQuote(s)+"}",
 				"@@KEX@@", "$null",
 				"@@CIPHERS@@", "$null",
@@ -526,7 +527,10 @@ func psParseRegistry() []psParseBuilder {
 			return psSSHServerHeader + "\n" + repl.Replace(psSSHServerApplyBody), nil
 		}},
 		{Name: "psSSHServerDeleteBody", Unseeded: true, Render: func(string) (string, error) {
-			return psSSHServerHeader + "\n" + psSSHServerDeleteBody, nil
+			return psSSHServerHeader + "\n" + strings.Replace(psSSHServerDeleteBody, "@@FWSWEEP@@", "$false", 1), nil
+		}},
+		{Name: "buildDeleteScript", Unseeded: true, Render: func(string) (string, error) {
+			return buildDeleteScript(false), nil
 		}},
 		{Name: "psRegistryValueSetBody", Render: func(s string) (string, error) {
 			repl := strings.NewReplacer(

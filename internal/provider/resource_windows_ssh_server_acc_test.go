@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -278,6 +279,450 @@ func TestAccWindowsSSHServer_DeleteLeavesSshdRunning(t *testing.T) {
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("windows_ssh_server.acc", "strict_modes", "false"),
 				),
+			},
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Issue #654 — legacy firewall migration acceptance legs
+// ---------------------------------------------------------------------------
+
+// accSSHServerDisplayName is the shared legacy/managed DisplayName.
+const accSSHServerDisplayName = "Terraform windows_ssh_server sshd"
+
+// accSSHServerUniqueRuleName is the #558 deterministic managed rule name.
+const accSSHServerUniqueRuleName = "Terraform.windows_ssh_server.sshd"
+
+// accSSHServerRunPS builds a raw winclient from the environment and runs
+// a PowerShell script, returning trimmed stdout. Used to seed/inspect
+// firewall rules out-of-band (the ssh_server client surface cannot).
+// Non-empty stderr fails the test loudly: every caller script is
+// expected to be silent on success, and pipeline binding failures
+// (e.g. piping a rule object into Set-NetFirewall*Filter, lab-verified
+// iteration 2) surface ONLY on stderr while the script still exits 0 —
+// discarding stderr is exactly how a failed seed once passed vacuously.
+// Read-back assertions after seeds are kept regardless (defense in depth).
+func accSSHServerRunPS(t *testing.T, script string) string {
+	t.Helper()
+	cfg := winclient.Config{Timeout: 60 * time.Second}
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
+		t.Fatalf("winclient.ResolveFromEnv: %v", err)
+	}
+	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
+		cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
+	}
+	c, err := winclient.New(cfg)
+	if err != nil {
+		t.Fatalf("winclient.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, stderr, err := c.RunPowerShell(ctx, script)
+	if err != nil {
+		t.Fatalf("RunPowerShell(%q): %v", script, err)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("RunPowerShell(%q) wrote to stderr: %s", script, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(out)
+}
+
+// accSSHServerRuleNames returns the Names of every rule carrying the
+// managed DisplayName.
+func accSSHServerRuleNames(t *testing.T) []string {
+	t.Helper()
+	out := accSSHServerRunPS(t, fmt.Sprintf(
+		"@((Get-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })) -join \"`n\"",
+		accSSHServerDisplayName))
+	if out == "" {
+		return nil
+	}
+	return strings.Split(out, "\n")
+}
+
+func accSSHServerRuleNamesContain(t *testing.T, names []string, want string) bool {
+	t.Helper()
+	for _, n := range names {
+		if n == want {
+			return true
+		}
+	}
+	return false
+}
+
+// accSSHServerSeedRule creates a same-DisplayName rule out-of-band and
+// returns its (host-generated GUID) Name by diffing against before.
+func accSSHServerSeedRule(t *testing.T, createScript string, before []string) string {
+	t.Helper()
+	accSSHServerRunPS(t, createScript)
+	for _, n := range accSSHServerRuleNames(t) {
+		found := false
+		for _, b := range before {
+			if n == b {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return n
+		}
+	}
+	t.Fatalf("seeded rule not found after %q", createScript)
+	return ""
+}
+
+// accSSHServerCleanupDisplayNameRules removes every rule carrying the
+// managed DisplayName (unique rule included). It is IDEMPOTENT and safe
+// on an empty host: Get with SilentlyContinue yields nothing when no
+// rule matches, so a second call (CheckDestroy on the success path,
+// then t.Cleanup, or vice versa) is a no-op. Legs register it via
+// t.Cleanup as well as CheckDestroy so seeded host rules are removed
+// even when an assertion fails mid-test.
+func accSSHServerCleanupDisplayNameRules(t *testing.T) {
+	t.Helper()
+	accSSHServerRunPS(t, fmt.Sprintf(
+		"Get-NetFirewallRule -DisplayName '%s' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction Stop",
+		accSSHServerDisplayName))
+}
+
+// sshServerAccConfigFW renders the connection-safe config plus an
+// explicit firewall_enabled so the #654 firewall block runs.
+func sshServerAccConfigFW(firewallEnabled bool) string {
+	return fmt.Sprintf(`
+resource "windows_ssh_server" "acc" {
+  password_authentication = true
+  pubkey_authentication   = true
+  strict_modes            = true
+  service_state           = "running"
+  firewall_enabled        = %t
+}
+`, firewallEnabled)
+}
+
+// TestAccWindowsSSHServer_LegacyMigrationForeignRuleSurvives — issue
+// #654 leg (a): a foreign scoped same-DisplayName rule (RemoteAddress
+// 192.0.2.0/24, Profile Private) deviates from the tightened legacy
+// fingerprint. Its survival on the step-1 firewall_enabled=true apply
+// (marker still absent — the sweep really runs there) proves the
+// fingerprint exclusion. The later false apply and destroy survivals
+// are marker-GATED survivals only (the step-1 apply consumed the
+// marker, so no sweep runs there at all); they prove gate-off and
+// by-Name unique-rule removal, not fingerprint exclusion. The unique
+// managed rule is created/removed by -Name as usual throughout.
+func TestAccWindowsSSHServer_LegacyMigrationForeignRuleSurvives(t *testing.T) {
+	testAccSSHServerPreCheck(t)
+	orig := accSSHServerEnsureMutable(t)
+	t.Cleanup(func() { accSSHServerCleanupDisplayNameRules(t) })
+
+	var seededName string
+	checkSeeded := func(wantPresent bool) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			present := accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), seededName)
+			if present != wantPresent {
+				return fmt.Errorf("foreign seeded rule %q present=%v, want %v", seededName, present, wantPresent)
+			}
+			return nil
+		}
+	}
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			if err := checkSeeded(true)(nil); err != nil {
+				return err
+			}
+			accSSHServerCleanupDisplayNameRules(t)
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					before := accSSHServerRuleNames(t)
+					seededName = accSSHServerSeedRule(t, fmt.Sprintf(
+						"New-NetFirewallRule -DisplayName '%s' -Direction Inbound -Protocol TCP -LocalPort %d -RemoteAddress 192.0.2.0/24 -Profile Private -Action Allow -ErrorAction Stop | Out-Null",
+						accSSHServerDisplayName, orig.Port), before)
+				},
+				Config: sshServerAccConfigFW(true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+					checkSeeded(true),
+					func(*terraform.State) error {
+						if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), accSSHServerUniqueRuleName) {
+							return fmt.Errorf("unique managed rule %q not created alongside the foreign rule", accSSHServerUniqueRuleName)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: sshServerAccConfigFW(false),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "false"),
+					checkSeeded(true),
+					func(*terraform.State) error {
+						if accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), accSSHServerUniqueRuleName) {
+							return fmt.Errorf("unique managed rule %q still present after firewall_enabled=false", accSSHServerUniqueRuleName)
+						}
+						return nil
+					},
+				),
+			},
+		},
+	})
+}
+
+// TestAccWindowsSSHServer_LegacyMigrationSweepsOnce — issue #654 leg
+// (b): a true pre-#581 legacy GUID duplicate (created exactly as the
+// pre-#581 code did — New-NetFirewallRule without -Name) is swept by
+// the first firewall apply; an identical rule reseeded afterwards
+// survives later REAL Updates because the one-time marker is consumed.
+// The firewall_enabled toggles in steps 2–3 are load-bearing: replaying
+// the identical config would be a refresh-only no-op plan (Update never
+// runs), which would prove nothing about the marker gate.
+func TestAccWindowsSSHServer_LegacyMigrationSweepsOnce(t *testing.T) {
+	testAccSSHServerPreCheck(t)
+	orig := accSSHServerEnsureMutable(t)
+	t.Cleanup(func() { accSSHServerCleanupDisplayNameRules(t) })
+
+	seedLegacy := func() string {
+		before := accSSHServerRuleNames(t)
+		return accSSHServerSeedRule(t, fmt.Sprintf(
+			"New-NetFirewallRule -DisplayName '%s' -Direction Inbound -Protocol TCP -LocalPort %d -Action Allow -ErrorAction Stop | Out-Null",
+			accSSHServerDisplayName, orig.Port), before)
+	}
+	present := func(name string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), name) {
+				return fmt.Errorf("expected legacy rule %q to survive, names=%v", name, accSSHServerRuleNames(t))
+			}
+			return nil
+		}
+	}
+	absent := func(name string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), name) {
+				return fmt.Errorf("expected legacy rule %q to be swept, names=%v", name, accSSHServerRuleNames(t))
+			}
+			return nil
+		}
+	}
+	uniquePresent := func() resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), accSSHServerUniqueRuleName) {
+				return fmt.Errorf("expected unique managed rule %q to be present, names=%v", accSSHServerUniqueRuleName, accSSHServerRuleNames(t))
+			}
+			return nil
+		}
+	}
+	uniqueAbsent := func() resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			if accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), accSSHServerUniqueRuleName) {
+				return fmt.Errorf("expected unique managed rule %q to be absent, names=%v", accSSHServerUniqueRuleName, accSSHServerRuleNames(t))
+			}
+			return nil
+		}
+	}
+
+	var firstSeeded, secondSeeded string
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			// The reseeded legacy rule must survive destroy too (Delete
+			// gate: marker consumed) and the unique rule must be gone;
+			// clean the host up afterwards.
+			if err := present(secondSeeded)(nil); err != nil {
+				return err
+			}
+			if err := uniqueAbsent()(nil); err != nil {
+				return err
+			}
+			accSSHServerCleanupDisplayNameRules(t)
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				// Step 1: first FW apply sweeps the legacy duplicate
+				// (marker unset), sets the marker, creates the unique rule.
+				PreConfig: func() { firstSeeded = seedLegacy() },
+				Config:    sshServerAccConfigFW(true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+					absent(firstSeeded),
+					uniquePresent(),
+				),
+			},
+			{
+				// Step 2: reseed an identical legacy duplicate (new GUID
+				// Name), then toggle firewall_enabled=false so a real
+				// Update runs the FW=false path. The reseeded rule must
+				// SURVIVE (marker consumed); the unique rule is removed.
+				PreConfig: func() { secondSeeded = seedLegacy() },
+				Config:    sshServerAccConfigFW(false),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "false"),
+					present(secondSeeded),
+					uniqueAbsent(),
+				),
+			},
+			{
+				// Step 3: toggle back to true so a real Update runs the
+				// FW=true path. The reseeded rule must STILL survive
+				// (marker consumed); the unique rule is recreated.
+				Config: sshServerAccConfigFW(true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+					present(secondSeeded),
+					uniquePresent(),
+				),
+			},
+			{
+				// Step 4: steady state — empty plan even with the
+				// reseeded legacy duplicate present (presence is judged
+				// on the unique rule only).
+				Config:   sshServerAccConfigFW(true),
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsSSHServer_UniqueRuleDriftRepairedInPlace — issue #654
+// leg (c): out-of-band drift of the UNIQUE rule (Profile=Private, then
+// RemoteAddress=192.0.2.0/24) is detected by the strict presence read
+// (firewall_enabled=false), repaired in place by one apply to the full
+// desired shape, and the following plan is empty. The Action=Block leg
+// is unit-pin only (#654 Q8): a Block drift on the unique SSH rule in
+// PreConfig would sever the provider's own fresh SSH dial, so it
+// cannot be exercised live.
+func TestAccWindowsSSHServer_UniqueRuleDriftRepairedInPlace(t *testing.T) {
+	testAccSSHServerPreCheck(t)
+	accSSHServerEnsureMutable(t)
+	t.Cleanup(func() { accSSHServerCleanupDisplayNameRules(t) })
+
+	cfg := sshServerAccConfigFW(true)
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+				),
+			},
+			{
+				PreConfig: func() {
+					accSSHServerRunPS(t, fmt.Sprintf(
+						"Set-NetFirewallRule -Name '%s' -Profile Private -ErrorAction Stop | Out-Null",
+						accSSHServerUniqueRuleName))
+					// Read-back assert (mandatory): a silently failed seed
+					// must not pass vacuously into the repair step.
+					out := accSSHServerRunPS(t, fmt.Sprintf(
+						"[string](Get-NetFirewallRule -Name '%s' -ErrorAction Stop).Profile",
+						accSSHServerUniqueRuleName))
+					if out != "Private" {
+						t.Fatalf("Profile drift seed failed: read-back Profile = %q, want Private", out)
+					}
+				},
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+					func(*terraform.State) error {
+						out := accSSHServerRunPS(t, fmt.Sprintf(
+							"[string](Get-NetFirewallRule -Name '%s' -ErrorAction Stop).Profile",
+							accSSHServerUniqueRuleName))
+						if out != "Any" {
+							return fmt.Errorf("unique rule Profile = %q after repair, want Any", out)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				PreConfig: func() {
+					// Getter-pipe form (lab-verified iteration 2): piping
+					// the rule object into Set-NetFirewallAddressFilter
+					// does not bind and fails silently.
+					accSSHServerRunPS(t, fmt.Sprintf(
+						"Get-NetFirewallRule -Name '%s' -ErrorAction Stop | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -RemoteAddress 192.0.2.0/24 -ErrorAction Stop | Out-Null",
+						accSSHServerUniqueRuleName))
+					// Read-back assert (mandatory): seed must have landed.
+					out := accSSHServerRunPS(t, fmt.Sprintf(
+						"[string]((Get-NetFirewallRule -Name '%s' -ErrorAction Stop | Get-NetFirewallAddressFilter -ErrorAction Stop).RemoteAddress)",
+						accSSHServerUniqueRuleName))
+					// Windows reads the CIDR back in dotted-netmask form
+					// (192.0.2.0/255.255.255.0, lab-verified), so match the
+					// address+prefix separator, not the "/24" suffix.
+					if !strings.Contains(out, "192.0.2.0/") {
+						t.Fatalf("RemoteAddress drift seed failed: read-back RemoteAddress = %q, want 192.0.2.0/24 (read back in dotted-netmask form)", out)
+					}
+				},
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ssh_server.acc", "firewall_enabled", "true"),
+					func(*terraform.State) error {
+						out := accSSHServerRunPS(t, fmt.Sprintf(
+							"[string]((Get-NetFirewallRule -Name '%s' -ErrorAction Stop | Get-NetFirewallAddressFilter -ErrorAction Stop).RemoteAddress)",
+							accSSHServerUniqueRuleName))
+						if out != "Any" {
+							return fmt.Errorf("unique rule RemoteAddress = %q after repair, want Any", out)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+// TestAccWindowsSSHServer_LegacyMigrationDestroySweep — issue #654 leg
+// (d): the destroy-time sweep (Q9). The config OMITS firewall_enabled
+// entirely (sshServerAccConfig), so at create the Optional+Computed
+// value is unknown → the winclient input carries FirewallEnabled=nil →
+// the firewall block never runs and the one-time migration marker is
+// never set. A true pre-#581 legacy duplicate seeded before the apply
+// therefore survives the apply untouched, and only the destroy —
+// Delete gate = marker absent AND opt-out not false — sweeps it.
+func TestAccWindowsSSHServer_LegacyMigrationDestroySweep(t *testing.T) {
+	testAccSSHServerPreCheck(t)
+	orig := accSSHServerEnsureMutable(t)
+	t.Cleanup(func() { accSSHServerCleanupDisplayNameRules(t) })
+
+	var seededName string
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy: func(*terraform.State) error {
+			names := accSSHServerRuleNames(t)
+			if accSSHServerRuleNamesContain(t, names, seededName) {
+				return fmt.Errorf("legacy rule %q survived destroy; the marker-absent Delete sweep must remove it (names=%v)", seededName, names)
+			}
+			if accSSHServerRuleNamesContain(t, names, accSSHServerUniqueRuleName) {
+				return fmt.Errorf("unique managed rule %q survived destroy (names=%v)", accSSHServerUniqueRuleName, names)
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				PreConfig: func() {
+					before := accSSHServerRuleNames(t)
+					seededName = accSSHServerSeedRule(t, fmt.Sprintf(
+						"New-NetFirewallRule -DisplayName '%s' -Direction Inbound -Protocol TCP -LocalPort %d -Action Allow -ErrorAction Stop | Out-Null",
+						accSSHServerDisplayName, orig.Port), before)
+				},
+				Config: sshServerAccConfig(true),
+				Check: func(*terraform.State) error {
+					// No firewall block ran on apply: the seeded legacy
+					// duplicate must still be there (sweep is destroy-only
+					// here because the marker was never consumed).
+					if !accSSHServerRuleNamesContain(t, accSSHServerRuleNames(t), seededName) {
+						return fmt.Errorf("seeded legacy rule %q missing after FW-less apply; marker-absent fixture broken (names=%v)", seededName, accSSHServerRuleNames(t))
+					}
+					return nil
+				},
 			},
 		},
 	})

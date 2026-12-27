@@ -391,6 +391,17 @@ type SSHServerInput struct {
 	// sshd port is managed. Nil leaves it untouched.
 	FirewallEnabled *bool
 
+	// LegacyFirewallSweep gates the one-time tightened legacy firewall
+	// migration sweep (issue #654): when true, an apply whose firewall
+	// block runs (FirewallEnabled non-nil) removes every rule matching
+	// the exact pre-#581 creation fingerprint (braced-GUID Name, Any/Any,
+	// single TCP LocalPort == effective port, ...) — on both the true
+	// path (after the unique rule is ensured) and the false path (after
+	// the unique rule is removed). Nil means no sweep (safe default for
+	// direct callers); the provider computes the gate from its private
+	// migration marker and the migrate_legacy_firewall_rule opt-out.
+	LegacyFirewallSweep *bool
+
 	// AuthorizedKeys maps a Windows username to newline-separated
 	// authorized public keys. Nil leaves all key files untouched.
 	AuthorizedKeys map[string]string
@@ -517,6 +528,25 @@ type SSHServerInput struct {
 // ---------------------------------------------------------------------------
 // SSHServerState — observed state returned by Read/Create/Update
 // ---------------------------------------------------------------------------
+
+// SSHServerLegacyFirewallRuleRemoved describes one legacy firewall rule
+// removed by the one-time tightened migration sweep (issue #654). The
+// descriptor is captured before removal (for the provider's apply-time
+// warning): the rule Name (braced GUID), its Profile string and its
+// LocalAddress/RemoteAddress scope strings.
+type SSHServerLegacyFirewallRuleRemoved struct {
+	// Name is the removed rule's Name (braced GUID, as captured).
+	Name string
+
+	// Profile is the removed rule's Profile string (e.g. "Any").
+	Profile string
+
+	// LocalAddress is the removed rule's LocalAddress scope string.
+	LocalAddress string
+
+	// RemoteAddress is the removed rule's RemoteAddress scope string.
+	RemoteAddress string
+}
 
 // SSHServerState is the observed state of the OpenSSH Server on the remote
 // host, as returned by SSHServerClient.Read (and by Create/Update after
@@ -689,6 +719,15 @@ type SSHServerState struct {
 	// authorized_keys). Empty (non-nil) when none; unmanaged
 	// users/files are never listed.
 	AuthorizedKeysPaths map[string]string
+
+	// --- issue #654 legacy firewall migration (apply-scoped) ---
+
+	// LegacyFirewallRemoved lists the legacy rules removed by the
+	// migration sweep during THIS Create/Update call (empty on Read and
+	// on applies that did not sweep). Apply-scoped evidence for the
+	// provider's per-rule warning; re-attached after detached-action
+	// verification so restart-applies keep their warnings.
+	LegacyFirewallRemoved []SSHServerLegacyFirewallRuleRemoved
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +773,9 @@ type SSHServerClient interface {
 
 	// Delete removes managed authorized_keys entries and the managed
 	// firewall rule, restores Port 22 + pubkey defaults, and leaves sshd
-	// running. It never uninstalls OpenSSH.
-	Delete(ctx context.Context) error
+	// running. It never uninstalls OpenSSH. When sweepLegacy is true it
+	// also removes the tightened-fingerprint legacy duplicates (issue
+	// #654) after the unique rule, returning a descriptor per removed
+	// rule (captured before removal) for the provider's warning.
+	Delete(ctx context.Context, sweepLegacy bool) ([]SSHServerLegacyFirewallRuleRemoved, error)
 }

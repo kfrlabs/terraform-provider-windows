@@ -84,6 +84,10 @@ type fakeSSHServerClient struct {
 	updateOut *winclient.SSHServerState
 	updateErr error
 	deleteErr error
+	// deleteRemoved is returned by Delete for the issue-#654 sweep
+	// descriptors; deleteSweep captures the gate argument.
+	deleteRemoved []winclient.SSHServerLegacyFirewallRuleRemoved
+	deleteSweep   bool
 
 	createIn    winclient.SSHServerInput
 	updateIn    winclient.SSHServerInput
@@ -110,9 +114,10 @@ func (f *fakeSSHServerClient) Update(_ context.Context, in winclient.SSHServerIn
 	return f.updateOut, f.updateErr
 }
 
-func (f *fakeSSHServerClient) Delete(_ context.Context) error {
+func (f *fakeSSHServerClient) Delete(_ context.Context, sweepLegacy bool) ([]winclient.SSHServerLegacyFirewallRuleRemoved, error) {
 	f.deleteCalls++
-	return f.deleteErr
+	f.deleteSweep = sweepLegacy
+	return f.deleteRemoved, f.deleteErr
 }
 
 func okSSHServerState() *winclient.SSHServerState {
@@ -146,18 +151,19 @@ func sshServerTestSchema(ctx context.Context) schema.Schema {
 
 func sshServerObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                      tftypes.String,
-		"port":                    tftypes.Number,
-		"password_authentication": tftypes.Bool,
-		"pubkey_authentication":   tftypes.Bool,
-		"permit_empty_passwords":  tftypes.Bool,
-		"strict_modes":            tftypes.Bool,
-		"service_startup":         tftypes.String,
-		"service_state":           tftypes.String,
-		"firewall_enabled":        tftypes.Bool,
-		"authorized_keys":         tftypes.Map{ElementType: tftypes.String},
-		"host_key_fingerprints":   tftypes.List{ElementType: tftypes.String},
-		"config_hash":             tftypes.String,
+		"id":                           tftypes.String,
+		"port":                         tftypes.Number,
+		"password_authentication":      tftypes.Bool,
+		"pubkey_authentication":        tftypes.Bool,
+		"permit_empty_passwords":       tftypes.Bool,
+		"strict_modes":                 tftypes.Bool,
+		"service_startup":              tftypes.String,
+		"service_state":                tftypes.String,
+		"firewall_enabled":             tftypes.Bool,
+		"migrate_legacy_firewall_rule": tftypes.Bool,
+		"authorized_keys":              tftypes.Map{ElementType: tftypes.String},
+		"host_key_fingerprints":        tftypes.List{ElementType: tftypes.String},
+		"config_hash":                  tftypes.String,
 		// Enhanced surface (issue #520): null by default in every
 		// helper-built plan/state; dedicated cases override as needed.
 		"kex_algorithms":                tftypes.List{ElementType: tftypes.String},
@@ -227,6 +233,7 @@ func sshServerObjBase() map[string]tftypes.Value {
 		"service_startup":               tftypes.NewValue(tftypes.String, nil),
 		"service_state":                 tftypes.NewValue(tftypes.String, nil),
 		"firewall_enabled":              tftypes.NewValue(tftypes.Bool, nil),
+		"migrate_legacy_firewall_rule":  tftypes.NewValue(tftypes.Bool, nil),
 		"authorized_keys":               tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 		"host_key_fingerprints":         tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
 		"config_hash":                   tftypes.NewValue(tftypes.String, nil),
@@ -2327,6 +2334,332 @@ func TestWindowsSSHServerResource_DeleteNoClient(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #654 — one-time tightened legacy firewall migration gate
+// ---------------------------------------------------------------------------
+
+// sshServerAllocPrivate initializes the Private pointer field of a
+// request/response struct via reflection (the framework's ProviderData
+// type is internal; reflect.New on the field type mirrors the
+// fwserver-initialized zero value SetKey accepts).
+func sshServerAllocPrivate(t *testing.T, holder any) {
+	t.Helper()
+	v := reflect.ValueOf(holder).Elem().FieldByName("Private")
+	if !v.IsValid() || v.Type().Kind() != reflect.Pointer || !v.CanSet() {
+		t.Fatalf("holder %T has no settable Private pointer field", holder)
+	}
+	v.Set(reflect.New(v.Type().Elem()))
+}
+
+func sshServerLegacyMarkerPresent(t *testing.T, getKey func(context.Context, string) ([]byte, diag.Diagnostics)) bool {
+	t.Helper()
+	return sshServerLegacyFirewallMarkerPresent(context.Background(), getKey)
+}
+
+func sshServerLegacyWarnings(diags diag.Diagnostics) []diag.Diagnostic {
+	var out []diag.Diagnostic
+	for _, d := range diags {
+		if d.Severity() == diag.SeverityWarning && strings.Contains(d.Summary(), "Legacy SSH firewall rule removed") {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func sshServerLegacyRemovedState() *winclient.SSHServerState {
+	st := okSSHServerState()
+	st.LegacyFirewallRemoved = []winclient.SSHServerLegacyFirewallRuleRemoved{{
+		Name: "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}", Profile: "Any",
+		LocalAddress: "Any", RemoteAddress: "Any",
+	}}
+	return st
+}
+
+// TestWindowsSSHServerResource_LegacyFirewallCreate pins the create-side
+// gate: FW=true + no opt-out sweeps once, warns per removed rule and
+// sets the marker; opt-out false never sweeps and never sets the
+// marker; FW unset leaves the gate untouched (nil); a client error
+// sets no marker (retry next apply).
+func TestWindowsSSHServerResource_LegacyFirewallCreate(t *testing.T) {
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+
+	t.Run("fw true sweeps warns and marks", func(t *testing.T) {
+		fc := &fakeSSHServerClient{createOut: sshServerLegacyRemovedState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"firewall_enabled": boolVal(true),
+		})}
+		resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Create(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.createIn.LegacyFirewallSweep == nil || !*fc.createIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit true (marker absent, no opt-out)", fc.createIn.LegacyFirewallSweep)
+		}
+		warns := sshServerLegacyWarnings(resp.Diagnostics)
+		if len(warns) != 1 {
+			t.Fatalf("want exactly one migration warning, got %d (%v)", len(warns), fpDiagSummaries(resp.Diagnostics))
+		}
+		if !strings.Contains(warns[0].Detail(), "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}") || !strings.Contains(warns[0].Detail(), "RemoteAddress=Any") {
+			t.Errorf("warning must name the rule + scope, got %q", warns[0].Detail())
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("successful FW apply must set the one-time migration marker")
+		}
+		var m windowsSSHServerModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+		if !m.MigrateLegacyFirewallRule.IsNull() {
+			t.Errorf("null opt-out must project null, got %v", m.MigrateLegacyFirewallRule)
+		}
+	})
+
+	t.Run("opt-out false never sweeps never marks", func(t *testing.T) {
+		fc := &fakeSSHServerClient{createOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"firewall_enabled":             boolVal(true),
+			"migrate_legacy_firewall_rule": boolVal(false),
+		})}
+		resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Create(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.createIn.LegacyFirewallSweep == nil || *fc.createIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit false (opted out)", fc.createIn.LegacyFirewallSweep)
+		}
+		if sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("opt-out false must NEVER set the marker")
+		}
+		var m windowsSSHServerModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+		if m.MigrateLegacyFirewallRule.IsNull() || !m.MigrateLegacyFirewallRule.IsUnknown() && m.MigrateLegacyFirewallRule.ValueBool() {
+			t.Errorf("false opt-out must project false, got %v", m.MigrateLegacyFirewallRule)
+		}
+	})
+
+	t.Run("fw unset leaves gate untouched", func(t *testing.T) {
+		fc := &fakeSSHServerClient{createOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.CreateRequest{Plan: sshServerPlan(t, nil)}
+		resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Create(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Create diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.createIn.LegacyFirewallSweep != nil {
+			t.Errorf("LegacyFirewallSweep = %+v, want nil when firewall_enabled is unset", fc.createIn.LegacyFirewallSweep)
+		}
+		if sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("no FW block ran: marker must not be set")
+		}
+	})
+
+	t.Run("client error sets no marker", func(t *testing.T) {
+		fc := &fakeSSHServerClient{createErr: winclient.NewSSHServerError(winclient.SSHServerErrorUnknown, "boom", nil, nil)}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
+			"firewall_enabled": boolVal(true),
+		})}
+		resp := &resource.CreateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Create(context.Background(), req, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("expected error diagnostic when Create fails")
+		}
+		if sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("failed apply must not set the marker (sweep retries next apply)")
+		}
+	})
+}
+
+// TestWindowsSSHServerResource_LegacyFirewallUpdate pins the update-side
+// gate: preset marker -> sweep false (one-time semantics); no marker +
+// FW set -> sweep true, warning, marker set; FW unset -> gate nil and
+// a preset marker is preserved.
+func TestWindowsSSHServerResource_LegacyFirewallUpdate(t *testing.T) {
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+
+	t.Run("preset marker disables sweep", func(t *testing.T) {
+		fc := &fakeSSHServerClient{updateOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.UpdateRequest{
+			Plan:  sshServerPlan(t, map[string]tftypes.Value{"firewall_enabled": boolVal(true)}),
+			State: sshServerState(t, nil),
+		}
+		sshServerAllocPrivate(t, &req)
+		if diags := req.Private.SetKey(context.Background(), sshServerLegacyFirewallPrivateKey, []byte("true")); diags.HasError() {
+			t.Fatalf("seed marker: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.updateIn.LegacyFirewallSweep == nil || *fc.updateIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit false (marker preset)", fc.updateIn.LegacyFirewallSweep)
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("preset marker must survive the update")
+		}
+	})
+
+	t.Run("no marker sweeps warns and marks", func(t *testing.T) {
+		fc := &fakeSSHServerClient{updateOut: sshServerLegacyRemovedState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.UpdateRequest{
+			Plan:  sshServerPlan(t, map[string]tftypes.Value{"firewall_enabled": boolVal(false)}),
+			State: sshServerState(t, nil),
+		}
+		resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.updateIn.LegacyFirewallSweep == nil || !*fc.updateIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit true (false-path sweep also gated once)", fc.updateIn.LegacyFirewallSweep)
+		}
+		if len(sshServerLegacyWarnings(resp.Diagnostics)) != 1 {
+			t.Errorf("want exactly one migration warning, got %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("successful FW apply must set the marker")
+		}
+	})
+
+	t.Run("fw unset preserves preset marker", func(t *testing.T) {
+		fc := &fakeSSHServerClient{updateOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.UpdateRequest{Plan: sshServerPlan(t, nil), State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, &req)
+		if diags := req.Private.SetKey(context.Background(), sshServerLegacyFirewallPrivateKey, []byte("true")); diags.HasError() {
+			t.Fatalf("seed marker: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.updateIn.LegacyFirewallSweep != nil {
+			t.Errorf("LegacyFirewallSweep = %+v, want nil when firewall_enabled is unset", fc.updateIn.LegacyFirewallSweep)
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("preset marker must be preserved when no FW block ran")
+		}
+	})
+}
+
+// TestWindowsSSHServerResource_LegacyFirewallDelete pins the destroy
+// gate (Q9): sweep iff marker absent AND opt-out not false, read from
+// request private state + prior state before any pre-clear; warnings
+// per removed rule.
+func TestWindowsSSHServerResource_LegacyFirewallDelete(t *testing.T) {
+	removed := []winclient.SSHServerLegacyFirewallRuleRemoved{{
+		Name: "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}", Profile: "Any",
+		LocalAddress: "Any", RemoteAddress: "Any",
+	}}
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+
+	run := func(t *testing.T, fc *fakeSSHServerClient, state map[string]tftypes.Value, presetMarker bool) *resource.DeleteResponse {
+		t.Helper()
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.DeleteRequest{State: sshServerState(t, state)}
+		if presetMarker {
+			sshServerAllocPrivate(t, &req)
+			if diags := req.Private.SetKey(context.Background(), sshServerLegacyFirewallPrivateKey, []byte("true")); diags.HasError() {
+				t.Fatalf("seed marker: %v", diags)
+			}
+		}
+		resp := &resource.DeleteResponse{State: sshServerState(t, nil)}
+		r.Delete(context.Background(), req, resp)
+		return resp
+	}
+
+	t.Run("no marker sweeps and warns", func(t *testing.T) {
+		fc := &fakeSSHServerClient{deleteRemoved: removed}
+		resp := run(t, fc, nil, false)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if !fc.deleteSweep {
+			t.Error("Delete sweep gate must be true (marker absent, no opt-out)")
+		}
+		if len(sshServerLegacyWarnings(resp.Diagnostics)) != 1 {
+			t.Errorf("want exactly one migration warning, got %v", fpDiagSummaries(resp.Diagnostics))
+		}
+	})
+
+	t.Run("preset marker disables sweep", func(t *testing.T) {
+		fc := &fakeSSHServerClient{}
+		resp := run(t, fc, nil, true)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.deleteSweep {
+			t.Error("Delete sweep gate must be false (marker preset)")
+		}
+	})
+
+	t.Run("opt-out false disables sweep", func(t *testing.T) {
+		fc := &fakeSSHServerClient{}
+		resp := run(t, fc, map[string]tftypes.Value{"migrate_legacy_firewall_rule": boolVal(false)}, false)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.deleteSweep {
+			t.Error("Delete sweep gate must be false (opted out)")
+		}
+	})
+}
+
+// TestWindowsSSHServerSchema_LegacyFirewallOptOut pins the schema shape
+// of migrate_legacy_firewall_rule: Optional Bool only (no Computed, no
+// plan modifier — null stays null and projects from the hint).
+func TestWindowsSSHServerSchema_LegacyFirewallOptOut(t *testing.T) {
+	s := sshServerTestSchema(context.Background())
+	a, ok := s.Attributes["migrate_legacy_firewall_rule"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("migrate_legacy_firewall_rule: expected schema.BoolAttribute, got %T", s.Attributes["migrate_legacy_firewall_rule"])
+	}
+	if !a.Optional || a.Computed || a.Required {
+		t.Errorf("must be Optional only, got Optional=%v Computed=%v Required=%v", a.Optional, a.Computed, a.Required)
+	}
+	if len(a.PlanModifiers) != 0 {
+		t.Errorf("must carry no plan modifiers (null=migrate semantics), got %v", a.PlanModifiers)
+	}
+	if !strings.Contains(a.Description, "opt") || !strings.Contains(a.Description, "#654") {
+		t.Errorf("description must document the one-time migration + opt-out, got %q", a.Description)
+	}
+}
+
+// TestWindowsSSHServerResource_LegacyFirewallOptOutProjection pins the
+// hint projection: Read preserves false from prior state, and null
+// stays null (rotation-token pattern).
+func TestWindowsSSHServerResource_LegacyFirewallOptOutProjection(t *testing.T) {
+	fc := &fakeSSHServerClient{readOut: okSSHServerState()}
+	r := &windowsSSHServerResource{ssh: fc}
+	req := resource.ReadRequest{State: sshServerState(t, map[string]tftypes.Value{
+		"migrate_legacy_firewall_rule": tftypes.NewValue(tftypes.Bool, false),
+	})}
+	resp := &resource.ReadResponse{State: sshServerState(t, nil)}
+	r.Read(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if m.MigrateLegacyFirewallRule.IsNull() || m.MigrateLegacyFirewallRule.ValueBool() {
+		t.Errorf("false opt-out must survive Read, got %v", m.MigrateLegacyFirewallRule)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // ImportState
 // ---------------------------------------------------------------------------
 
@@ -2619,9 +2952,9 @@ func (f *deadlineSSHServerClient) Update(ctx context.Context, in winclient.SSHSe
 	return f.fakeSSHServerClient.Update(ctx, in)
 }
 
-func (f *deadlineSSHServerClient) Delete(ctx context.Context) error {
+func (f *deadlineSSHServerClient) Delete(ctx context.Context, sweepLegacy bool) ([]winclient.SSHServerLegacyFirewallRuleRemoved, error) {
 	f.deadlines["delete"], f.has["delete"] = ctx.Deadline()
-	return f.fakeSSHServerClient.Delete(ctx)
+	return f.fakeSSHServerClient.Delete(ctx, sweepLegacy)
 }
 
 func TestWindowsSSHServerResource_TimeoutsDefaultAndCustom(t *testing.T) {

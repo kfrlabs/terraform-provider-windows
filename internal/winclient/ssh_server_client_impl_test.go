@@ -545,7 +545,7 @@ func TestSSHServerDelete_HappyPath(t *testing.T) {
 	})
 	defer restore()
 	s := sshServerClient(t)
-	if err := s.Delete(context.Background()); err != nil {
+	if _, err := s.Delete(context.Background(), false); err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
 	if !strings.Contains(gotScript, "sshd_config") {
@@ -562,7 +562,7 @@ func TestSSHServerDelete_RemoteError(t *testing.T) {
 	})
 	defer restore()
 	s := sshServerClient(t)
-	err := s.Delete(context.Background())
+	_, err := s.Delete(context.Background(), false)
 	if !IsSSHServerError(err, SSHServerErrorNotFound) {
 		t.Errorf("expected not_found, got %v", err)
 	}
@@ -1012,33 +1012,63 @@ func TestSSHServerHeader_FirewallChecksPort(t *testing.T) {
 	if !strings.Contains(header, "Get-NetFirewallPortFilter") {
 		t.Error("Get-FirewallPresent must resolve ports via Get-NetFirewallPortFilter")
 	}
-	if !strings.Contains(header, "[string]$lp") || !strings.Contains(header, "[string]$Port") {
-		t.Error("Get-FirewallPresent must compare each LocalPort against the effective port")
-	}
-	// #558: presence is judged on the unique rule addressed by -Name
-	// only, requiring Enabled + Allow + Inbound + TCP + matching port;
-	// lookup errors other than not-found must throw, never collapse to
-	// a blanket $false, and no -DisplayName lookup may remain in the
-	// presence path.
+	// #558/#654: presence is judged on the unique rule addressed by
+	// -Name only, requiring the FULL strict convergence shape (Enabled
+	// included) via the shared Test-FwRuleShape predicate — identical
+	// set to the apply repair, so no plan loop. Lookup errors other
+	// than not-found must throw, never collapse to a blanket $false,
+	// and no -DisplayName lookup may remain in the presence path.
 	seg := sshServerSegment(t, header, "function Get-FirewallPresent", "\nfunction Get-HostKeyFingerprints")
 	for _, frag := range []string{
 		"Get-FwRuleByName $FwRuleName",
-		"$rule.Enabled -eq $true",
-		"[string]$rule.Enabled -eq 'True'",
-		"[string]$rule.Action -ne 'Allow'",
-		"[string]$rule.Direction -ne 'Inbound'",
-		"Get-NetFirewallPortFilter -ErrorAction Stop",
-		"[string]$f.Protocol -ne 'TCP'",
 		"if ($null -eq $rule) { return $false }",
+		"return (Test-FwRuleShape $rule $Port $true)",
 	} {
 		if !strings.Contains(seg, frag) {
-			t.Errorf("Get-FirewallPresent must contain %q (#558 strict presence by -Name)", frag)
+			t.Errorf("Get-FirewallPresent must contain %q (#558 strict presence by -Name, #654 full shape)", frag)
 		}
 	}
 	for _, frag := range []string{"Get-NetFirewallRule -DisplayName", "catch { return $false }", "SilentlyContinue"} {
 		if strings.Contains(seg, frag) {
 			t.Errorf("Get-FirewallPresent must not contain %q (#558: no DisplayName lookup, no swallowed errors)", frag)
 		}
+	}
+	// The shared strict shape (issue #654): int-enum comparisons
+	// (locale-safe, windows_firewall_rule precedent), Profile exactly
+	// Any, exactly-one port filter with LocalPort exactly [$Port],
+	// RemotePort Any, and all four remaining filter getters -ErrorAction
+	// Stop with ''/'*' normalised to Any.
+	shape := sshServerSegment(t, header, "function Test-FwRuleShape", "\nfunction Test-FwLegacyManagedShape")
+	for _, frag := range []string{
+		"$Rule.Enabled -eq $true",
+		"[string]$Rule.Enabled -eq 'True'",
+		"[int]$Rule.Direction -ne 1",
+		"[int]$Rule.Action -ne 2",
+		"[int]$Rule.EdgeTraversalPolicy -ne 0",
+		"[string]$Rule.Profile -ne 'Any'",
+		"Get-NetFirewallPortFilter -ErrorAction Stop",
+		"$pfs.Count -ne 1",
+		"[string]$pf.Protocol -ne 'TCP'",
+		"$lps.Count -ne 1 -or [string]$lps[0] -ne [string]$Port",
+		"$remotePort -ne 'Any'",
+		"Get-NetFirewallAddressFilter -ErrorAction Stop",
+		"$localAddr -ne 'Any'",
+		"$remoteAddr -ne 'Any'",
+		"Get-NetFirewallApplicationFilter -ErrorAction Stop",
+		"$prog -ne 'Any'",
+		"Get-NetFirewallServiceFilter -ErrorAction Stop",
+		"$svc -ne 'Any'",
+		"Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop",
+		"[int]$itfs[0].InterfaceType -ne 0",
+		"if ($prog -eq '' -or $prog -eq '*') { $prog = 'Any' }",
+		"if ($svc -eq '' -or $svc -eq '*') { $svc = 'Any' }",
+	} {
+		if !strings.Contains(shape, frag) {
+			t.Errorf("Test-FwRuleShape must contain %q (#654 strict convergence set)", frag)
+		}
+	}
+	if strings.Contains(shape, "SilentlyContinue") {
+		t.Error("Test-FwRuleShape must not swallow filter errors with SilentlyContinue (#654: fail loud)")
 	}
 }
 
@@ -1116,29 +1146,36 @@ func TestSSHServerFirewall_NotFoundHelper(t *testing.T) {
 
 func TestSSHServerFirewall_LegacyShapeAndEnumeration(t *testing.T) {
 	header := psSSHServerHeader
+	// Issue #654 tightened fingerprint: braced-GUID Name regex (the
+	// captured pre-#581 Name shape, case-insensitive -match), empty
+	// Group/Description, then the shared strict shape WITHOUT Enabled.
 	shape := sshServerSegment(t, header, "function Test-FwLegacyManagedShape", "\nfunction Get-FwLegacyManagedRules")
 	for _, frag := range []string{
-		"[string]$Rule.Direction -ne 'Inbound'",
-		"[string]$Rule.Action -ne 'Allow'",
-		"Get-NetFirewallPortFilter -ErrorAction Stop",
-		"[string]$f.Protocol -ne 'TCP'",
-		"[string]$lp -eq [string]$Port",
+		`[string]$Rule.Name -notmatch '^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$'`,
+		"[string]$Rule.Group -ne ''",
+		"[string]$Rule.Description -ne ''",
+		"return (Test-FwRuleShape $Rule $Port $false)",
 	} {
 		if !strings.Contains(shape, frag) {
-			t.Errorf("Test-FwLegacyManagedShape must contain %q (#558 managed shape)", frag)
+			t.Errorf("Test-FwLegacyManagedShape must contain %q (#654 tightened fingerprint)", frag)
 		}
 	}
 	if strings.Contains(shape, "$Rule.Enabled") {
-		t.Error("Test-FwLegacyManagedShape must not filter on Enabled: disabled duplicates are migrated away too (#558)")
+		t.Error("Test-FwLegacyManagedShape must not filter on $Rule.Enabled: disabled legacy duplicates are still sweepable (#654 deliberately excludes Enabled from the fingerprint)")
 	}
+	// Enumeration returns DESCRIPTORS (Name/Profile/address scope
+	// strings captured before removal for the apply-time warning), not
+	// rule objects; the unique rule stays excluded by Name.
 	enum := sshServerSegment(t, header, "function Get-FwLegacyManagedRules", "\nfunction Get-FirewallPresent")
 	for _, frag := range []string{
 		"Get-NetFirewallRule -DisplayName $FwName -ErrorAction Stop",
 		"[string]$r.Name -eq $FwRuleName",
 		"Test-FwLegacyManagedShape $r $Port",
+		"$addrFilter = @($r | Get-NetFirewallAddressFilter -ErrorAction Stop)[0]",
+		"$out += @{ name = [string]$r.Name; profile = [string]$r.Profile; local_address = (@($addrFilter.LocalAddress) -join ','); remote_address = (@($addrFilter.RemoteAddress) -join ',') }",
 	} {
 		if !strings.Contains(enum, frag) {
-			t.Errorf("Get-FwLegacyManagedRules must contain %q (#558)", frag)
+			t.Errorf("Get-FwLegacyManagedRules must contain %q (#654 descriptor capture)", frag)
 		}
 	}
 }
@@ -1147,9 +1184,25 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 	body := psSSHServerApplyBody
 	for _, frag := range []string{
 		"New-NetFirewallRule -Name $FwRuleName -DisplayName $FwName -Direction Inbound -Protocol TCP -LocalPort $eff.Port -Action Allow -ErrorAction Stop",
-		"Set-NetFirewallRule -Name $FwRuleName -LocalPort $eff.Port -Enabled True -ErrorAction Stop",
-		"Get-FwRuleByName $FwRuleName",
+		// Issue #654 repair IN PLACE: main Set converges every functional
+		// field (DisplayName via -NewDisplayName), then the five filter
+		// resets on the re-fetched rule — never remove+recreate.
+		"Set-NetFirewallRule -Name $FwRuleName -NewDisplayName $FwName -Direction Inbound -Action Allow -Profile Any -Enabled True -EdgeTraversalPolicy Block -LocalPort $eff.Port -ErrorAction Stop",
+		"$repairedFw = Get-FwRuleByName $FwRuleName",
+		// Filter resets pipe the FILTER object (rule | Get-*Filter |
+		// Set-*Filter): piping the rule object itself does not bind
+		// (lab-verified Server 2025, iteration 2).
+		"$repairedFw | Get-NetFirewallPortFilter | Set-NetFirewallPortFilter -Protocol TCP -LocalPort $eff.Port -RemotePort Any -ErrorAction Stop",
+		"$repairedFw | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter -LocalAddress Any -RemoteAddress Any -ErrorAction Stop",
+		"$repairedFw | Get-NetFirewallApplicationFilter | Set-NetFirewallApplicationFilter -Program Any -ErrorAction Stop",
+		"$repairedFw | Get-NetFirewallServiceFilter | Set-NetFirewallServiceFilter -Service Any -ErrorAction Stop",
+		"$repairedFw | Get-NetFirewallInterfaceTypeFilter | Set-NetFirewallInterfaceTypeFilter -InterfaceType Any -ErrorAction Stop",
+		// Both sweeps gated by the provider-computed $SweepLegacy.
+		"$SweepLegacy = @@FWSWEEP@@",
+		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
+		// Descriptor captured BEFORE removal (apply warning evidence).
+		"$legacyFwRemoved += $legacyFw",
 		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
 		"Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop",
 		// Absence re-verified after every removal; still-present throws
@@ -1157,18 +1210,28 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 		"if ($null -ne (Get-FwRuleByName $FwRuleName)) { throw ('firewall rule still present after removal: ' + $FwRuleName) }",
 		"if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }",
 		"$fw = Get-FirewallPresent $FwRuleName $eff2.Port",
+		// Fail-loud convergence + envelope descriptors.
+		"if ($DesiredFW -and -not $fw) { throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName) }",
+		"$data['legacy_firewall_removed'] = @($legacyFwRemoved)",
 	} {
 		if !strings.Contains(body, frag) {
-			t.Errorf("apply body must contain %q (#558)", frag)
+			t.Errorf("apply body must contain %q (#558/#654)", frag)
 		}
 	}
 	// No bulk DisplayName targeting anywhere in the apply body: the only
 	// -DisplayName use is stamping the unique rule at creation time.
+	// Also no rule-object piping into Set-*Filter (does not bind —
+	// lab-verified iteration 2).
 	for _, frag := range []string{
 		"Get-NetFirewallRule -DisplayName",
 		"Set-NetFirewallRule -DisplayName",
 		"Remove-NetFirewallRule -DisplayName",
 		"Get-NetFirewallRule -Name $FwName",
+		"$repairedFw | Set-NetFirewallPortFilter",
+		"$repairedFw | Set-NetFirewallAddressFilter",
+		"$repairedFw | Set-NetFirewallApplicationFilter",
+		"$repairedFw | Set-NetFirewallServiceFilter",
+		"$repairedFw | Set-NetFirewallInterfaceTypeFilter",
 	} {
 		if strings.Contains(body, frag) {
 			t.Errorf("apply body must not contain %q: only the unique rule is modified/removed (#558)", frag)
@@ -1179,13 +1242,26 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 	if strings.Contains(fwRegion, "SilentlyContinue") {
 		t.Error("apply firewall region must not swallow any error (#558)")
 	}
-	// Create-before-legacy-remove: the unique rule is ensured (create or
-	// set) before legacy enumeration, and legacy removal (by .Name,
-	// verified) follows enumeration — every DesiredFW=true apply, so a
-	// failed legacy removal reconverges on the next apply.
+	// Repair-in-place only: the DesiredFW=true branch never removes the
+	// unique rule (remove+recreate would briefly close the SSH port and
+	// lose rule identity); drift converges via Set + filter resets.
+	trueSeg := sshServerSegment(t, body, "if ($DesiredFW) {", "} else {")
+	if strings.Contains(trueSeg, "Remove-NetFirewallRule -Name $FwRuleName") {
+		t.Error("DesiredFW=true branch must repair the unique rule in place, never remove it (#654)")
+	}
+	// Order in the true branch: main Set (widening) first, then the five
+	// filter resets, then the gated sweep (descriptor capture BEFORE
+	// removal), all after the unique rule exists (no SSH gap).
 	sshServerAssertOrder(t, body,
-		"Set-NetFirewallRule -Name $FwRuleName",
+		"Set-NetFirewallRule -Name $FwRuleName -NewDisplayName $FwName",
+		"$repairedFw | Get-NetFirewallPortFilter | Set-NetFirewallPortFilter",
+		"$repairedFw | Get-NetFirewallAddressFilter | Set-NetFirewallAddressFilter",
+		"$repairedFw | Get-NetFirewallApplicationFilter | Set-NetFirewallApplicationFilter",
+		"$repairedFw | Get-NetFirewallServiceFilter | Set-NetFirewallServiceFilter",
+		"$repairedFw | Get-NetFirewallInterfaceTypeFilter | Set-NetFirewallInterfaceTypeFilter",
+		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
+		"$legacyFwRemoved += $legacyFw",
 		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
 		"if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw",
 	)
@@ -1193,38 +1269,36 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 		"New-NetFirewallRule -Name $FwRuleName",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
 	)
-	// DesiredFW=false legacy cleanup (review MEDIUM): a pre-#558 host
-	// whose first post-upgrade apply disables the firewall must also
-	// lose its legacy GUID rule — otherwise the port stays open
+	// Fail-loud read-back throw: AFTER the strict presence read-back and
+	// BEFORE the detached dispatch (R2 region), so no state is persisted
+	// over a non-converged rule and the 5s fuse is never burned by it.
+	sshServerAssertOrder(t, body,
+		"$fw = Get-FirewallPresent $FwRuleName $eff2.Port",
+		"if ($DesiredFW -and -not $fw) { throw ('firewall rule did not converge",
+		"Invoke-DetachedSshdRestart -Stop:$pendingStop",
+	)
+	// DesiredFW=false legacy sweep (#654): a pre-#581 host whose first
+	// post-upgrade apply disables the firewall must also lose its
+	// fingerprint-matching GUID rule — otherwise the port stays open
 	// indefinitely while firewall_enabled (judged by -Name only)
-	// already reads false. Unique removal first, then the same
-	// enumerate-by-DisplayName / remove-by-.Name / verify-absence
-	// sequence as the true-apply migration and the Delete twin.
-	falseSeg := sshServerSegment(t, body, "# #558 false-path legacy cleanup", "if ($null -ne $DesiredStartup)")
-	for _, frag := range []string{
-		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
-		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
-		"if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }",
-	} {
-		if !strings.Contains(falseSeg, frag) {
-			t.Errorf("DesiredFW=false branch must contain %q after the unique removal (#558 false-path legacy cleanup)", frag)
-		}
-	}
-	if strings.Contains(falseSeg, "SilentlyContinue") {
-		t.Error("DesiredFW=false legacy cleanup must not swallow errors (#558)")
-	}
+	// already reads false. Unique removal first, then the gated sweep.
 	sshServerAssertOrder(t, body,
 		"Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop",
-		"# #558 false-path legacy cleanup",
+		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
+		"$legacyFwRemoved += $legacyFw",
 		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
 	)
-	// Both branches enumerate + remove legacy rules exactly once each.
+	// Both branches enumerate + remove legacy rules exactly once each,
+	// both behind the sweep gate.
 	if got := strings.Count(body, "Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port"); got != 2 {
 		t.Errorf("apply body must enumerate legacy rules in BOTH DesiredFW branches, got %d enumerations (#558)", got)
 	}
 	if got := strings.Count(body, "Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop"); got != 2 {
 		t.Errorf("apply body must remove legacy rules by .Name in BOTH DesiredFW branches, got %d (#558)", got)
+	}
+	if got := strings.Count(body, "if ($SweepLegacy) {"); got != 2 {
+		t.Errorf("apply body must gate BOTH legacy sweeps on $SweepLegacy, got %d gates (#654)", got)
 	}
 }
 
@@ -1235,12 +1309,19 @@ func TestSSHServerDelete_FirewallUniqueNameAndLegacyCleanup(t *testing.T) {
 		"if ($null -ne $curEff) { $legacyFwPort = $curEff.Port }",
 		"Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop",
 		"if ($null -ne (Get-FwRuleByName $FwRuleName)) { throw ('firewall rule still present after removal: ' + $FwRuleName) }",
+		// Issue #654: the destroy sweep is gated by the provider-computed
+		// $SweepLegacy placeholder (false unless marker absent AND not
+		// opted out) and captures descriptors before removal.
+		"$SweepLegacy = @@FWSWEEP@@",
+		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $legacyFwPort",
+		"$legacyFwRemoved += $legacyFw",
 		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
 		"if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }",
+		"legacy_firewall_removed = @($legacyFwRemoved)",
 	} {
 		if !strings.Contains(body, frag) {
-			t.Errorf("delete body must contain %q (#558)", frag)
+			t.Errorf("delete body must contain %q (#558/#654)", frag)
 		}
 	}
 	for _, frag := range []string{
@@ -1258,9 +1339,160 @@ func TestSSHServerDelete_FirewallUniqueNameAndLegacyCleanup(t *testing.T) {
 	// firewall removal before the detached-restart invocation).
 	sshServerAssertOrder(t, body,
 		"Remove-NetFirewallRule -Name $FwRuleName -ErrorAction Stop",
+		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $legacyFwPort",
+		"$legacyFwRemoved += $legacyFw",
 		"Remove-NetFirewallRule -Name $legacyFw.Name -ErrorAction Stop",
 	)
+	if got := strings.Count(body, "if ($SweepLegacy) {"); got != 1 {
+		t.Errorf("delete body must gate its legacy sweep exactly once, got %d gates (#654)", got)
+	}
+}
+
+// TestSSHServer_FWSweepPlaceholderRendering pins the issue-#654 sweep
+// gate rendering: nil LegacyFirewallSweep (direct callers) and explicit
+// false render $false; only an explicit true renders $true — in both
+// the apply script builder and the delete script builder. No
+// placeholder may survive rendering.
+func TestSSHServer_FWSweepPlaceholderRendering(t *testing.T) {
+	tr, fa := true, false
+	for _, tc := range []struct {
+		name  string
+		input SSHServerInput
+		want  string
+	}{
+		{"nil sweep renders false", SSHServerInput{}, "$SweepLegacy = $false"},
+		{"explicit false renders false", SSHServerInput{LegacyFirewallSweep: &fa}, "$SweepLegacy = $false"},
+		{"explicit true renders true", SSHServerInput{LegacyFirewallSweep: &tr}, "$SweepLegacy = $true"},
+	} {
+		script := buildApplyScript(tc.input)
+		if !strings.Contains(script, tc.want) {
+			t.Errorf("%s: apply script must contain %q", tc.name, tc.want)
+		}
+		if strings.Contains(script, "@@FWSWEEP@@") {
+			t.Errorf("%s: apply script must not retain the @@FWSWEEP@@ placeholder", tc.name)
+		}
+	}
+	for _, tc := range []struct {
+		sweep bool
+		want  string
+	}{{false, "$SweepLegacy = $false"}, {true, "$SweepLegacy = $true"}} {
+		script := buildDeleteScript(tc.sweep)
+		if !strings.Contains(script, tc.want) {
+			t.Errorf("delete script (sweep=%v) must contain %q", tc.sweep, tc.want)
+		}
+		if strings.Contains(script, "@@FWSWEEP@@") {
+			t.Errorf("delete script (sweep=%v) must not retain the @@FWSWEEP@@ placeholder", tc.sweep)
+		}
+	}
+}
+
+// TestSSHServer_LegacyFirewallRemovedPayload pins the envelope plumbing:
+// legacy_firewall_removed descriptors land on the returned state
+// (Create, no detached action) and on Delete's return value; an absent
+// payload (Read shape) normalizes to an empty list.
+func TestSSHServer_LegacyFirewallRemovedPayload(t *testing.T) {
+	removed := []map[string]any{{
+		"name":           "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}",
+		"profile":        "Any",
+		"local_address":  "Any",
+		"remote_address": "Any",
+	}}
+	restore := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerOK(t, sshServerPayload(map[string]any{
+			"legacy_firewall_removed": removed,
+		})), "", nil
+	})
+	s := sshServerClient(t)
+	st, err := s.Create(context.Background(), SSHServerInput{})
+	restore()
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(st.LegacyFirewallRemoved) != 1 {
+		t.Fatalf("LegacyFirewallRemoved = %+v, want exactly the payload descriptor", st.LegacyFirewallRemoved)
+	}
+	got := st.LegacyFirewallRemoved[0]
+	want := SSHServerLegacyFirewallRuleRemoved{
+		Name: "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}", Profile: "Any",
+		LocalAddress: "Any", RemoteAddress: "Any",
+	}
+	if got != want {
+		t.Errorf("LegacyFirewallRemoved[0] = %+v, want %+v", got, want)
+	}
+
+	// Absent payload (Read shape) -> empty, non-nil.
+	restore2 := stubSSHServerRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return sshServerOK(t, sshServerPayload(nil)), "", nil
+	})
+	st2, err := s.Read(context.Background())
+	restore2()
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if st2.LegacyFirewallRemoved == nil || len(st2.LegacyFirewallRemoved) != 0 {
+		t.Errorf("Read LegacyFirewallRemoved = %+v, want empty non-nil", st2.LegacyFirewallRemoved)
+	}
+
+	// Delete returns the descriptors (and renders the sweep gate).
+	var gotScript string
+	restore3 := stubSSHServerRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		gotScript = script
+		return sshServerOK(t, map[string]any{
+			"deleted":                 true,
+			"legacy_firewall_removed": removed,
+		}), "", nil
+	})
+	removedOut, err := s.Delete(context.Background(), true)
+	restore3()
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if !strings.Contains(gotScript, "$SweepLegacy = $true") {
+		t.Error("Delete(true) script must render $SweepLegacy = $true")
+	}
+	if len(removedOut) != 1 || removedOut[0] != want {
+		t.Errorf("Delete removed = %+v, want [%+v]", removedOut, want)
+	}
+}
+
+// TestSSHServer_LegacyFirewallRemovedSurvivesDetachedRestart pins the
+// issue-#654 re-attach: a restart apply returns the T1 post-restart
+// read-back state (which never carries envelope descriptors), so the
+// apply envelope's legacy_firewall_removed must be re-attached by
+// Create/Update or restart-applies would lose their warnings.
+func TestSSHServer_LegacyFirewallRemovedSurvivesDetachedRestart(t *testing.T) {
+	s, _, _, _ := sshServerVerifyImpl(t)
+	restore := stubSSHServerRun(func(context.Context, *Client, string) (string, string, error) {
+		return sshServerOK(t, sshServerPayload(map[string]any{
+			"port":            int64(22),
+			"detached_action": "restart",
+			"restarted":       true,
+			"legacy_firewall_removed": []map[string]any{{
+				"name":           "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}",
+				"profile":        "Any",
+				"local_address":  "Any",
+				"remote_address": "Any",
+			}},
+		})), "", nil
+	})
+	defer restore()
+	s.verifyRead = func(context.Context) (*SSHServerState, error) {
+		return &SSHServerState{
+			ID: SSHServerSingletonID, Port: 22, ServiceState: "running",
+			HostKeyFingerprints: []string{"SHA256:postrestart"},
+		}, nil
+	}
+	st, err := s.Create(context.Background(), SSHServerInput{})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(st.HostKeyFingerprints) != 1 || st.HostKeyFingerprints[0] != "SHA256:postrestart" {
+		t.Fatalf("expected the T1 post-restart state, got %+v", st)
+	}
+	if len(st.LegacyFirewallRemoved) != 1 || st.LegacyFirewallRemoved[0].Name != "{78666a9a-a19e-4e70-9f7d-d967cb0d7f27}" {
+		t.Errorf("detached restart must re-attach envelope descriptors, got %+v", st.LegacyFirewallRemoved)
+	}
 }
 
 func TestSSHServerCreate_FirewallScriptUsesUniqueName(t *testing.T) {
@@ -1342,7 +1574,7 @@ func TestSSHServerReadDelete_FirewallScriptUsesUniqueName(t *testing.T) {
 		})
 		defer restore()
 		s := sshServerClient(t)
-		if err := s.Delete(context.Background()); err != nil {
+		if _, err := s.Delete(context.Background(), false); err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
 		assertIdentityLiterals(t, "delete", gotScript)
@@ -2025,7 +2257,7 @@ func TestSSHServerDetachedRestart_ScheduledImmediatelyBeforeEmitOK(t *testing.T)
 		}
 		fwRemoval := sshServerLineIndex(body, "Remove-NetFirewallRule -Name $FwRuleName")
 		startSvc := sshServerLineIndex(body, "$cur = Get-Service -Name sshd")
-		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true; detached_action = $detachedAction }")
+		emit := sshServerLineIndex(body, "Emit-OK @{ deleted = $true; detached_action = $detachedAction; legacy_firewall_removed = @($legacyFwRemoved) }")
 		if fwRemoval < 0 || startSvc < 0 || emit < 0 {
 			t.Fatalf("delete body markers missing (fwRemoval=%d startSvc=%d emit=%d)", fwRemoval, startSvc, emit)
 		}
@@ -3425,7 +3657,7 @@ func TestSSHServerSshdValidateTimeout_MapsInvalidConfig(t *testing.T) {
 	ops := map[string]func() error{
 		"create": func() error { _, err := s.Create(ctx, SSHServerInput{}); return err },
 		"update": func() error { _, err := s.Update(ctx, SSHServerInput{}); return err },
-		"delete": func() error { return s.Delete(ctx) },
+		"delete": func() error { _, err := s.Delete(ctx, false); return err },
 	}
 	for name, op := range ops {
 		err := op()
