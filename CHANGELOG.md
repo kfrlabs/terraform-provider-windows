@@ -64,6 +64,12 @@ All notable changes to this project will be documented in this file.
   Competing Block rules count unless their scope provably excludes it.
   Dotted-netmask addresses (`10.0.0.0/255.255.255.0`) are now
   recognised. Some profile changes that applied before are now refused.
+- `windows_local_group_member` (#650): the resource and data source
+  now refuse every operation on a domain controller with
+  `unsupported_on_domain_controller`, where they previously changed
+  domain group membership. Breaking for configurations that relied on
+  this: remove the state with `terraform state rm` after checking the
+  membership in Active Directory.
 - `windows_environment_variable` (#574): `value` is now Sensitive on
   the resource and the data source (redacted in plan/apply output)
   and a write-only variant exists: `value_wo` + `value_wo_version`,

@@ -6,6 +6,7 @@ description: |-
   Reads the membership state of a specific (group, member) pair by name without managing the membership lifecycle.
   Both group_name and member_name are required. The resolved SIDs and principal source are returned as computed attributes.
   Returns an error when the group or member is not found.
+  ~> Domain controllers: Not supported on domain controllers: reads fail with unsupported_on_domain_controller when DomainRole >= 4.
 ---
 
 # windows_local_group_member (Data Source)
@@ -15,6 +16,8 @@ Reads the membership state of a specific (group, member) pair by name without ma
 Both `group_name` and `member_name` are required. The resolved SIDs and principal source are returned as computed attributes.
 
 Returns an error when the group or member is not found.
+
+~> **Domain controllers:** Not supported on domain controllers: reads fail with `unsupported_on_domain_controller` when `DomainRole >= 4`.
 
 ## Example Usage
 

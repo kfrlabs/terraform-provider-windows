@@ -8,6 +8,7 @@ description: |-
   The composite resource ID is "<group_sid>/<member_sid>" (e.g. S-1-5-32-544/S-1-5-21-123456789-1001). Both SIDs are stable across renames (ADR-LGM-1).
   ~> BUILTIN groups are fully supported as the primary use case (Administrators S-1-5-32-544, Remote Desktop Users S-1-5-32-555, etc., EC-9).
   ~> Non-authoritative: do not use this resource concurrently with a future authoritative membership resource on the same group (EC-12).
+  ~> Domain controllers: Not supported on domain controllers: operations fail with unsupported_on_domain_controller when DomainRole >= 4, because membership changes there apply to the whole domain. Run against a member server or workstation instead. State already recorded against a domain controller must be removed with terraform state rm after checking the membership in Active Directory.
 ---
 
 # windows_local_group_member (Resource)
@@ -21,6 +22,8 @@ The **composite resource ID** is `"<group_sid>/<member_sid>"` (e.g. `S-1-5-32-54
 ~> **BUILTIN groups are fully supported** as the primary use case (Administrators `S-1-5-32-544`, Remote Desktop Users `S-1-5-32-555`, etc., EC-9).
 
 ~> **Non-authoritative:** do **not** use this resource concurrently with a future authoritative membership resource on the same group (EC-12).
+
+~> **Domain controllers:** Not supported on domain controllers: operations fail with `unsupported_on_domain_controller` when `DomainRole >= 4`, because membership changes there apply to the whole domain. Run against a member server or workstation instead. State already recorded against a domain controller must be removed with `terraform state rm` after checking the membership in Active Directory.
 
 ## Example Usage
 

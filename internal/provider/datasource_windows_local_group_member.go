@@ -69,7 +69,9 @@ func (d *windowsLocalGroupMemberDataSource) Schema(ctx context.Context, _ dataso
 			"without managing the membership lifecycle.\n\n" +
 			"Both `group_name` and `member_name` are required. The resolved SIDs and " +
 			"principal source are returned as computed attributes.\n\n" +
-			"Returns an error when the group or member is not found.",
+			"Returns an error when the group or member is not found.\n\n" +
+			"~> **Domain controllers:** Not supported on domain controllers: reads fail with " +
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

@@ -70,6 +70,8 @@ func mapLGMKind(k string) LocalGroupMemberErrorKind {
 		return LocalGroupMemberErrorPermission
 	case "enumeration_failed":
 		return LocalGroupMemberErrorEnumerationFailed
+	case "unsupported_on_domain_controller":
+		return LocalGroupMemberErrorUnsupportedOnDC
 	default:
 		return LocalGroupMemberErrorUnknown
 	}
@@ -103,7 +105,8 @@ func normalizePrincipalSource(s string) string {
 // runLGMEnvelope — execute a script and parse the JSON envelope
 // ---------------------------------------------------------------------------
 
-// runLGMEnvelope executes script (prefixed with lgPsHeader) on the remote host
+// runLGMEnvelope executes script (prefixed with lgPsHeader and the domain
+// controller guard, #650) on the remote host
 // and returns the parsed psResponse envelope through the shared runEnvelope
 // helper (#198). op is the operation name and key is a diagnostic identifier
 // used in error context.
@@ -116,7 +119,7 @@ func (mc *LocalGroupMemberClient) runLGMEnvelope(ctx context.Context, op, key, s
 		func(ctx context.Context, full, stdin string) (string, string, error) {
 			return runPowerShell(ctx, mc.c, full)
 		},
-		op, lgPsHeader+"\n"+script, "", baseContext)
+		op, lgPsHeader+"\n"+localAccountDCGuard("windows_local_group_member")+script, "", baseContext)
 	if eerr == nil {
 		return resp, nil
 	}

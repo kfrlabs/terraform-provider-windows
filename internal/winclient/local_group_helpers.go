@@ -47,7 +47,7 @@ func ResolveGroup(ctx context.Context, c *Client, groupOrSID string) (*GroupStat
 		param = "-Name " + q
 	}
 
-	script := lgPsHeader + "\n" + fmt.Sprintf(`
+	script := lgPsHeader + "\n" + localAccountDCGuard("windows_local_group_member") + fmt.Sprintf(`
 try {
     $group = Get-LocalGroup %s -ErrorAction Stop
     Emit-OK $group

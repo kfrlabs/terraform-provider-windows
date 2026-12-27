@@ -72,6 +72,11 @@ const (
 	// Callers MUST surface it as an error and keep prior state.
 	LocalGroupMemberErrorEnumerationFailed = "enumeration_failed"
 
+	// LocalGroupMemberErrorUnsupportedOnDC is returned by every operation on
+	// a domain controller (DomainRole >= 4), where the LocalAccounts cmdlets
+	// address the domain database (#650).
+	LocalGroupMemberErrorUnsupportedOnDC = "unsupported_on_domain_controller"
+
 	// LocalGroupMemberErrorUnknown is the catch-all for unrecognised
 	// PowerShell errors or SSH transport failures.
 	LocalGroupMemberErrorUnknown = "unknown"
@@ -130,6 +135,9 @@ var ErrLocalGroupMemberPermission = &LocalGroupMemberError{Resource: "windows_lo
 
 // ErrLocalGroupMemberEnumerationFailed is a sentinel for total member-enumeration failure (#561).
 var ErrLocalGroupMemberEnumerationFailed = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorEnumerationFailed}
+
+// ErrLocalGroupMemberUnsupportedOnDC is a sentinel for any operation on a domain controller.
+var ErrLocalGroupMemberUnsupportedOnDC = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnsupportedOnDC}
 
 // ErrLocalGroupMemberUnknown is a sentinel for unmapped errors.
 var ErrLocalGroupMemberUnknown = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnknown}
