@@ -660,6 +660,9 @@ func (r *windowsADUserResource) Schema(
 				Computed:    true,
 				Default:     stringdefault.StaticString(""),
 				Description: "Email address (-EmailAddress), static default \"\". Clear via -Clear mail.",
+				Validators: []validator.String{
+					stringvalidator.UTF8LengthAtMost(256),
+				},
 			},
 			"office_phone": schema.StringAttribute{
 				Optional:    true,

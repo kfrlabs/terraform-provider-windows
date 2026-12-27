@@ -857,6 +857,44 @@ func TestADUserSchema_LengthValidatorsF20(t *testing.T) {
 	}
 }
 
+// TestADUserSchema_EmailAddressLengthValidatorF27 pins the F27
+// mail rangeUpper=256 bound live-probed on LAB-AD-01 (run
+// 2612270400): 256-rune values (ASCII and multi-byte é,
+// proving rune counting via UTF8LengthAtMost) must pass, 257
+// must fail at plan time instead of reaching AD. "" passes
+// (clear semantics); null/unknown skip. Per F26 (expected
+// limitation): AD mail is DirectoryString and accepts
+// non-ASCII/format-edge values verbatim, so NO ASCII/regex/
+// format validator may be added — café@lab.priv must still
+// pass validators.
+func TestADUserSchema_EmailAddressLengthValidatorF27(t *testing.T) {
+	const limit = 256
+	ok := []string{
+		strings.Repeat("a", limit),
+		strings.Repeat("é", limit), // limit runes / 2x bytes: must pass (UTF8, not bytes).
+		"",
+		"café@lab.priv",            // F26: non-ASCII AD-legal, no format/ASCII validator.
+		"has space and [brackets]", // F26 accepted set (verbatim in AD).
+		"missing-at-sign",          // F26 accepted set (verbatim in AD).
+	}
+	for _, g := range ok {
+		if adUserHasError(adUserRunStringValidators(t, "email_address", types.StringValue(g), nil)) {
+			t.Errorf("email_address %d-rune value %q must pass validators", utf8.RuneCountInString(g), g)
+		}
+	}
+	for _, b := range []string{strings.Repeat("a", limit+1), strings.Repeat("é", limit+1)} {
+		if !adUserHasError(adUserRunStringValidators(t, "email_address", types.StringValue(b), nil)) {
+			t.Errorf("email_address %d-rune value must fail validators (limit %d)", utf8.RuneCountInString(b), limit)
+		}
+	}
+	if adUserHasError(adUserRunStringValidators(t, "email_address", types.StringNull(), nil)) {
+		t.Error("email_address null must skip validators")
+	}
+	if adUserHasError(adUserRunStringValidators(t, "email_address", types.StringUnknown(), nil)) {
+		t.Error("email_address unknown must skip validators")
+	}
+}
+
 func TestADUserConfigValidator_ChangePasswordConflictsWithNeverExpires(t *testing.T) {
 	r := &windowsADUserResource{}
 	validators := r.ConfigValidators(context.Background())
