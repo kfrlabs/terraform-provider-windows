@@ -742,11 +742,18 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		// Failure surfacing: comma-joined context entries, added to
 		// the preserved pending context only when non-empty.
 		"$pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',')",
+		"$pendingContext['cleanup_failed_reasons'] = ($cleanupFailedReasons -join ' | ')",
 		"$pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',')",
 		"$pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',')",
 		// Success surfacing: failures (and skips) ride the payload.
 		"$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)",
 		"$out['cleanup_unsupported_keys'] = @($cleanupUnsupported)",
+		// Removal-failure reasons (F07): captured from the thrown
+		// helper message at the removal call site and surfaced as
+		// their own additive field so the bare thumbprint entries
+		// above stay parseable/normalisable.
+		"$cleanupFailedReasons += ([string]$candidate.Thumbprint + ': ' + $removeReason)",
+		"$out['cleanup_failed_reasons'] = @($cleanupFailedReasons)",
 		// #651 review: enumeration failures seed the skipped list on
 		// every path (failure context on the pending import error,
 		// payload field on success), and never reach $keyed.
@@ -1153,6 +1160,7 @@ func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
 	_, der := certMintSelfSigned(t)
 	j := certTestJSON(der)
 	j["cleanup_failed_thumbprints"] = []string{"aabbcc", "DDEEFF"}
+	j["cleanup_failed_reasons"] = []string{"aabbcc: step=managed-skipped;match=", "DDEEFF: unable to delete"}
 	raw, _ := json.Marshal(j)
 	info, err := parseCertificateInfo(raw, "h")
 	if err != nil {
@@ -1163,6 +1171,11 @@ func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
 	}
 	if info.CleanupFailedThumbprints[0] != "AABBCC" || info.CleanupFailedThumbprints[1] != "DDEEFF" {
 		t.Errorf("thumbprints must be normalised upper-case, got %v", info.CleanupFailedThumbprints)
+	}
+	// Reasons ride verbatim (no thumbprint normalisation corrupts
+	// the reason text or the leading thumbprint spelling).
+	if len(info.CleanupFailedReasons) != 2 || info.CleanupFailedReasons[0] != "aabbcc: step=managed-skipped;match=" || info.CleanupFailedReasons[1] != "DDEEFF: unable to delete" {
+		t.Errorf("CleanupFailedReasons must parse verbatim, got %v", info.CleanupFailedReasons)
 	}
 	// Absent field (every non-PFX-create payload, and PFX creates
 	// whose cleanup succeeded) parses to empty.
@@ -1856,6 +1869,12 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		"Microsoft Software Key Storage Provider",
 		"Microsoft Platform Crypto Provider",
 		"CryptAcquireContext",
+		// F06 (lab run 2612280734): dwFlags must be signed int — the
+		// enum-open call passes CRYPT_VERIFYCONTEXT|CRYPT_MACHINE_KEYSET
+		// (bits 0xF0000020) as a negative PS Int32, which throws a
+		// MethodException against a uint parameter before any
+		// marshaling. Reverting to uint must fail this pin.
+		"uint dwProvType, int dwFlags",
 		"CryptGetProvParam",
 		"NCryptEnumKeys",
 		"NCryptExportKey",
@@ -1882,6 +1901,7 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		}
 	}
 	for _, banned := range []string{
+		"uint dwProvType, uint dwFlags",
 		"[uint32]($st -band",
 		"[uint32]0x8009002B",
 		"$st -band 0xFFFFFFFF",
@@ -2223,7 +2243,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	if ownAssignIdx >= 0 {
 		ownNullGuardIdx = strings.LastIndex(helper[:ownAssignIdx], "if ($null -ne $ownPk) {")
 	}
-	freshGateLineIdx := strings.Index(helper, "if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
+	freshGateLineIdx := strings.Index(helper, "if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
 	if ownInitIdx < 0 || ownAssignIdx <= ownInitIdx || ownNullGuardIdx <= ownInitIdx || ownAssignIdx <= ownNullGuardIdx ||
 		freshGateLineIdx <= ownAssignIdx || ownBranchIdx <= ownAssignIdx {
 		t.Errorf("direct RSA-CSP type test must initialise and set $ownIsRsaCsp inside the non-null guard before the fresh gate and own-CSP branch: init=%d guard=%d assign=%d freshGate=%d ownBranch=%d",
@@ -2281,7 +2301,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		// object) — a direct type test is authoritative for RSA.
 		"$ownPk -as [Security.Cryptography.RSACryptoServiceProvider]",
 		"$fresh.PersistKeyInCsp = $false",
-		"$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))",
+		"$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))",
 		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
 		"'step=confirm-exception;ex='",
 		"';confirmEx='",
@@ -2591,7 +2611,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	// Strong-provider CspParameters with the per-location flag, and
 	// the unguarded PersistKeyInCsp/Clear/Dispose deletion.
 	for _, want := range []string{
-		"if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {",
+		"if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {",
 		"$freshModB64 = [Convert]::ToBase64String($rsaPubEarly.ExportParameters($false).Modulus)",
 		"[Environment]::GetFolderPath('CommonApplicationData')",
 		"[Environment]::GetFolderPath('ApplicationData')",
@@ -2656,7 +2676,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	// keyset is only enumerated when the directory exists, and only a
 	// non-empty candidate modulus exactly equal to the cert modulus
 	// increments the match counter and deletes.
-	freshGateIdx := strings.Index(helper, "if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
+	freshGateIdx := strings.Index(helper, "if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
 	modGuardIdx := strings.Index(helper, "if ($freshModB64 -ne '') {")
 	freshDirIdx := strings.Index(helper, "$freshKeysetDir = [Environment]::GetFolderPath('CommonApplicationData')")
 	freshExistsIdx := strings.Index(helper, "[System.IO.Directory]::Exists($freshKeysetDir)")
@@ -2695,21 +2715,39 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	if strings.Contains(helper, "$cp.KeyContainerName = $freshContainerName") {
 		t.Error("fresh probe must never open a container by the raw cert ContainerName (blind open can create an empty container)")
 	}
-	// Fresh deletion discipline: between dropping persistence and
-	// recording the matched deletion there is no catch — a failed
-	// Clear()/Dispose() propagates (attempted-and-failed), exactly
-	// like the own-object CSP route.
+	// Fresh deletion discipline (lab run 2612280734, F07): between
+	// dropping persistence and releasing the fresh object, a failed
+	// Clear()/Dispose() is now CAPTURED (recorded in the escalation
+	// reason) instead of propagating, so the verified-escalation
+	// chain can run; the proof gate below still fails closed when
+	// nothing removes the container. Chain order is pinned across
+	// the matched-container block: Clear() -> guarded certutil
+	// -delkey by matched name -> File.Delete on the matched path.
 	seg := helper[freshPersistIdx:]
 	doneRel := strings.Index(seg, "$fresh = $null")
 	if doneRel < 0 {
 		t.Fatal("fresh-CSP route must release the fresh object after Clear/Dispose")
 	}
 	seg = seg[:doneRel]
-	if strings.Contains(seg, "catch") {
-		t.Errorf("fresh-CSP deletion segment must contain no catch (failures must propagate), got:\n%s", seg)
+	if !strings.Contains(seg, "catch") {
+		t.Errorf("fresh-CSP Clear failure must be captured for the escalation chain, got:\n%s", seg)
 	}
 	if c, d := strings.Index(seg, "$fresh.Clear()"), strings.Index(seg, "$fresh.Dispose()"); c < 0 || d <= c {
 		t.Errorf("fresh-CSP route must Clear then Dispose: clear=%d dispose=%d segment:\n%s", c, d, seg)
+	}
+	certutilIdx := strings.Index(helper, "'-delkey', '-csp'")
+	fileDeleteIdx := strings.Index(helper, "[System.IO.File]::Delete($matchedPath)")
+	if certutilIdx <= freshClearIdx || fileDeleteIdx <= certutilIdx {
+		t.Errorf("escalation chain must run fresh Clear -> certutil -delkey -> File.Delete: clear=%d certutil=%d fileDelete=%d", freshClearIdx, certutilIdx, fileDeleteIdx)
+	}
+	for _, want := range []string{
+		"Get-Command certutil.exe -ErrorAction SilentlyContinue",
+		"[System.IO.File]::Exists($matchedPath)",
+		"$freshStillPresent",
+	} {
+		if !strings.Contains(helper, want) {
+			t.Errorf("fresh escalation verification token %q missing", want)
+		}
 	}
 
 	// Managed-proof claim discipline: the ONLY fresh-block 'deleted'
@@ -2855,7 +2893,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		t.Errorf("the confirm-failed sentinel must be extended with the captured exception before the alternate routes: sentinel=%d append=%d alt=%d", sentinelIdx, appendIdx, altIdx)
 	}
 	firstProofRetIdx := strings.Index(helper, "if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }")
-	cspScopedIdx := strings.Index(helper, "$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))")
+	cspScopedIdx := strings.Index(helper, "$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))")
 	managedRetIdx := strings.Index(helper, "if ((($null -ne $managed) -and ($managed.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absent))) { return 'deleted' }")
 	reProofRetIdx := strings.Index(helper, "if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }")
 	managedReRetIdx := strings.Index(helper, "if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }")
@@ -2877,32 +2915,35 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	if n := strings.Count(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation"); n != 3 {
 		t.Errorf("deletion helper must call the managed proof at exactly three sites (fresh route, first gate proof, re-proof), got %d", n)
 	}
-	// Exactly-once discipline for the $ownIsRsaCsp wiring sites
-	// (coder fix on top of eabbae4): the direct type-test result is
-	// consumed at exactly six textual sites in the helper —
-	// initialiser, direct `-as` assignment, fresh-route gate,
-	// fresh ContainerName source, own-CSP fallback branch, and
-	// $cspScoped. A dropped consumer (e.g. $ownIsRsaCsp removed from
-	// $cspScoped, leaving the first-index pins above to find a
-	// later duplicate or fail on -1 vs. the real regression: the
-	// variable set but never used at that site) or a duplicated
-	// gate/assignment changes the count and must fail here as well
-	// as at the exact-line pins. Script-contract guard only.
-	if n := strings.Count(helper, "$ownIsRsaCsp"); n != 6 {
-		t.Errorf("$ownIsRsaCsp must be consumed at exactly six wiring sites (init, direct assignment, fresh gate, ContainerName source, own-CSP fallback, $cspScoped), got %d", n)
+	// Exactly-once discipline for the $ownIsRsaCsp wiring sites:
+	// the direct type-test result is consumed at exactly five
+	// textual sites in the helper — initialiser, direct `-as`
+	// assignment, fresh ContainerName source, own-CSP fallback
+	// branch, and $cspScoped. The fresh-route gate no longer
+	// consumes it (lab run 2612280734, F07: entry is RSA-modulus
+	// eligibility because the own-object probe was proven false
+	// in-session for a stored legacy-CSP cert). A dropped consumer
+	// (e.g. $ownIsRsaCsp removed from $cspScoped, leaving the
+	// first-index pins above to find a later duplicate or fail on
+	// -1 vs. the real regression: the variable set but never used
+	// at that site) or a duplicated assignment changes the count
+	// and must fail here as well as at the exact-line pins.
+	// Script-contract guard only.
+	if n := strings.Count(helper, "$ownIsRsaCsp"); n != 5 {
+		t.Errorf("$ownIsRsaCsp must be consumed at exactly five wiring sites (init, direct assignment, ContainerName source, own-CSP fallback, $cspScoped), got %d", n)
 	}
 	for _, once := range []string{
-		"if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {",
+		"if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {",
 		"if ((($ownIsCsp -or $ownIsRsaCsp)) -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }",
 		"if (($ownIsCsp -or $ownIsRsaCsp)) {",
-		"$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))",
+		"$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))",
 	} {
 		if n := strings.Count(helper, once); n != 1 {
 			t.Errorf("$ownIsRsaCsp wiring site %q must appear exactly once in the deletion helper, got %d", once, n)
 		}
 	}
 	if cspScopedIdx < 0 {
-		t.Fatalf("managed-proof scope assignment %q not found in the deletion helper", "$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))")
+		t.Fatalf("managed-proof scope assignment %q not found in the deletion helper", "$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))")
 	}
 	cspChain := []string{
 		"if ($cspScoped) {",
@@ -2911,7 +2952,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		"if ($cspScoped) {",
 		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
 		"if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }",
-		"if ($cspScoped) { $remediationHint =",
+		"if ($cspScoped) {",
 	}
 	chainOff := cspScopedIdx
 	chainPrev := cspScopedIdx
@@ -3098,7 +3139,7 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 	gateChain := []string{
 		"$absent = Confirm-CertificateKeyAbsent $C $StoreLocation",
 		"if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }",
-		"$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))",
+		"$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))",
 		"if ($cspScoped) {",
 		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
 		gateExactLine,
