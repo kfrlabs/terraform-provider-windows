@@ -1539,7 +1539,10 @@ function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
   # NCRYPT_MACHINE_KEY_FLAG: without it NCryptEnumKeys/NCryptOpenKey
   # address CurrentUser keys even for a LocalMachine certificate. The
   # flag belongs on those two calls, never on
-  # NCryptOpenStorageProvider.
+  # NCryptOpenStorageProvider. NCryptEnumKeys pszScope must be NULL:
+  # PowerShell marshals $null to an empty string for a string
+  # parameter, which the KSP rejects with NTE_INVALID_PARAMETER
+  # (0x80090027, CI-verified), so pass [NullString]::Value.
   $ncryptKeyFlags = 0
   if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET; $ncryptKeyFlags = 0x20 }
   foreach ($provEntry in $capiProviders) {
@@ -1661,7 +1664,7 @@ function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
       try {
         while ($true) {
           $ppName = [IntPtr]::Zero
-          $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)
+          $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, [NullString]::Value, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)
           if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }
           if ($st -ne 0) {
             $hr = ('0x{0:X8}' -f $st)

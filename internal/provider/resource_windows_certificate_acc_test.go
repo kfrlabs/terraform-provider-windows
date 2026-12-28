@@ -723,7 +723,7 @@ foreach ($tfaccKsp in $tfaccKsps) {
       try {
         while ($true) {
           $tfaccPpName = [IntPtr]::Zero
-          $tfaccSt = [WinCertAccProbeNative]::NCryptEnumKeys($tfaccHProv, $null, [ref]$tfaccPpName, [ref]$tfaccEnumState, $tfaccScope.Flags)
+          $tfaccSt = [WinCertAccProbeNative]::NCryptEnumKeys($tfaccHProv, [NullString]::Value, [ref]$tfaccPpName, [ref]$tfaccEnumState, $tfaccScope.Flags)
           if ($tfaccSt -eq $tfaccNoMoreItems) { break }
           if ($tfaccSt -ne 0) {
             if (-not $tfaccKsp.Required) {
