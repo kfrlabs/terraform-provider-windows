@@ -584,8 +584,8 @@ func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
 //     as UNREADABLE.
 //   - CNG (LM-CNG/CU-CNG): NCrypt enumeration, NOT the keyset
 //     files. The Software KSP (required) and the Platform KSP
-//     (optional: an open failure — no TPM — is the one tolerated
-//     absence) are enumerated in machine scope
+//     (optional: an open or enumeration failure — no usable
+//     TPM — is tolerated) are enumerated in machine scope
 //     (NCRYPT_MACHINE_KEY_FLAG 0x20 on NCryptEnumKeys and
 //     NCryptOpenKey, never on NCryptOpenStorageProvider) and in
 //     user scope (flag 0). Each enumerated key is opened and its
@@ -598,8 +598,8 @@ func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
 //     entry and masking each other. A key that cannot be opened
 //     or whose RSAPUBLICBLOB cannot be exported or parsed —
 //     including every non-RSA key — is emitted as UNREADABLE,
-//     never skipped. An enumeration error (other than the
-//     tolerated Platform open failure) throws, failing the whole
+//     never skipped. A Software-KSP enumeration error throws,
+//     failing the whole
 //     snapshot: a partial enumeration is never diffed. Replacing
 //     the old name-only CNG file listing with enumeration means a
 //     CNG keyset file that NCrypt cannot enumerate at all (an
@@ -726,6 +726,14 @@ foreach ($tfaccKsp in $tfaccKsps) {
           $tfaccSt = [WinCertAccProbeNative]::NCryptEnumKeys($tfaccHProv, $null, [ref]$tfaccPpName, [ref]$tfaccEnumState, $tfaccScope.Flags)
           if ($tfaccSt -eq $tfaccNoMoreItems) { break }
           if ($tfaccSt -ne 0) {
+            if (-not $tfaccKsp.Required) {
+              # Optional Platform KSP: it can open on hosts where
+              # enumeration is unsupported (no usable TPM), so an
+              # enumeration failure skips this scope like an open
+              # failure. Imported PFX keys land in the Software
+              # KSP, which stays required and fail-closed below.
+              break
+            }
             throw ('container probe: NCryptEnumKeys failed for ' + $tfaccKsp.Name + ' scope ' + $tfaccScope.Key + ' (status ' + ('0x{0:X8}' -f $tfaccSt) + ')')
           }
           try {
@@ -786,7 +794,7 @@ func testAccCertificateContainerSnapshot(t *testing.T, c *winclient.Client) map[
 	defer cancel()
 	stdout, stderr, err := c.RunPowerShell(ctx, testAccCertificateContainerSnapshotScript)
 	if err != nil {
-		accProbeAnnotation("container probe snapshot indeterminate: %v", err)
+		accProbeAnnotation("container probe snapshot indeterminate: %v (stderr: %.500s)", err, stderr)
 		t.Fatalf("container probe snapshot indeterminate (RunPowerShell failed, refusing to waive the container assertion): %v (stderr: %s)", err, stderr)
 	}
 	snap := make(map[string]accCertContainerFile)
