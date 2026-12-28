@@ -243,6 +243,16 @@ type CertificateInfo struct {
 	// succeeded.
 	CleanupFailedThumbprints []string
 
+	// CleanupFailedReasons lists "THUMBPRINT: reason" entries for
+	// the subset of CleanupFailedThumbprints whose removal threw,
+	// carrying the deletion helper's sanitized failure reason
+	// verbatim (#686: the create caller previously discarded the
+	// reason, leaving only a bare thumbprint). Entries are NOT
+	// thumbprint-normalised. Create-only, like
+	// CleanupFailedThumbprints; on a FAILED create the same text
+	// rides the error context (cleanup_failed_reasons) instead.
+	CleanupFailedReasons []string
+
 	// CleanupUnsupportedKeys lists "THUMBPRINT=keytype" entries for
 	// the subset of CleanupFailedThumbprints whose key type has no
 	// deletion API on the host (#686, e.g. DSA or Ed25519 keys the
