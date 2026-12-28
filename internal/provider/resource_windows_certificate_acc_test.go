@@ -637,10 +637,20 @@ func testAccCertificateContainerSnapshot(t *testing.T, c *winclient.Client) map[
 // New legacy-CSP files whose modulus cannot be read, and any new
 // CNG-keyset file (whose modulus this probe cannot read), are
 // reported as unmapped: the caller must fail on them, never assume
-// they are absent or unrelated. New RSA files with neither modulus
-// are returned separately (logged by the caller): the failed create
-// imports only leaf and extra, so such a file is unrelated host
-// activity inside the probe window, not provider leakage evidence.
+// they are absent or unrelated. New RSA files whose modulus was
+// positively read and matches NEITHER leaf nor extra ("otherFiles")
+// are returned separately and deliberately only logged by the
+// caller — a documented exclusion, not an unconditional assertion:
+// the failed create imports only leaf and extra keys, so a
+// positively-other modulus cannot be leakage from this bundle, and
+// on a shared lab host an unrelated concurrent process can create
+// such a container inside the probe window. Failing on otherFiles
+// would false-fail the #686 assertion for host activity the
+// provider under test did not cause. The unconditional part of the
+// probe is scoped accordingly: extra containers, leaf-duplicate
+// containers and unmapped/indeterminate files are always asserted
+// (absent-or-reported, or fail); otherFiles are the sole logged
+// exclusion.
 func testAccClassifyNewContainers(before, after map[string]accCertContainerFile, leafModulusB64, extraModulusB64 string) (extraFiles, leafFiles, unmapped, otherFiles []string) {
 	keys := make([]string, 0, len(after))
 	for k := range after {
@@ -708,16 +718,22 @@ type testAccCertificateCleanupProbe struct {
 }
 
 // testAccCheckWindowsCertificatePFXMultiCleanup asserts the #651/#686
-// already_exists outcome observable from Go, unconditionally: the
+// already_exists outcome observable from Go: the
 // pre-existing leaf is still stored WITH its private key (the
 // cross-store keyed guard must never delete a key backing a stored
 // certificate), the extra bundle certificate is absent from every
-// probed store, and the cumulative key-container delta across both
-// failed creates (direct winclient Create + Terraform step) contains
-// no extra container and no leaf duplicate container that the direct
-// Create's cleanup context did not report by thumbprint. A probe
-// that cannot determine a new file's owner fails here instead of
-// waiving the assertion. Limitation, stated honestly: resource.Test's
+// probed store (a missing probed store, store_not_found, counts as
+// absent for the extra probes only), and the cumulative
+// key-container delta across both failed creates (direct winclient
+// Create + Terraform step) contains no extra container and no leaf
+// duplicate container that the direct Create's cleanup context did
+// not report by thumbprint. That container assertion is
+// unconditional for extra / leaf-duplicate / unmapped-indeterminate
+// files; new RSA files with a positively-read modulus matching
+// neither leaf nor extra are the documented logged exclusion (see
+// testAccClassifyNewContainers). A probe that cannot determine a
+// new file's owner fails here instead of waiving the assertion.
+// Limitation, stated honestly: resource.Test's
 // ExpectError cannot capture the Terraform step's diagnostic detail,
 // so reporting evidence for the Terraform leg comes from the direct
 // leg over the identical bundle and code path; the TF-leg reporting
@@ -747,6 +763,18 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 		} {
 			extra, err := certs.Read(ctx, store.location, store.name, minted.ExtraThumbprint)
 			if err != nil {
+				// A missing store (store_not_found) cannot contain
+				// the extra certificate, so for these extra-absence
+				// probes only it counts as absent: hosts lacking
+				// e.g. the LocalMachine/CA or CurrentUser/My store
+				// path must not false-fail CheckDestroy. Every other
+				// error still fails, and the leaf read above (from
+				// LocalMachine/My) keeps its strict any-error-fails
+				// contract.
+				if winclient.IsCertificateError(err, winclient.CertificateErrorStoreNotFound) {
+					t.Logf("extra probe %s/%s: store_not_found counts as absent for %s: %v", store.location, store.name, minted.ExtraThumbprint, err)
+					continue
+				}
 				return fmt.Errorf("read extra certificate %s in %s/%s: %w", minted.ExtraThumbprint, store.location, store.name, err)
 			}
 			if extra != nil {
@@ -758,11 +786,16 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 		// appeared since the pre-create baseline across BOTH failed
 		// creates must be absent, or present AND reported by
 		// thumbprint in the direct Create's cleanup context. This
-		// is unconditional: an indeterminate probe (unmapped new
-		// file) returns an error, never a waiver.
+		// is unconditional for extra and leaf-duplicate containers
+		// and for indeterminate (unmapped) files, which return an
+		// error here, never a waiver. The sole exclusion is
+		// otherFiles — new RSA containers whose read modulus
+		// positively matches neither leaf nor extra: logged below,
+		// not failed (documented rationale in
+		// testAccClassifyNewContainers).
 		after := testAccCertificateContainerSnapshot(t, c)
 		extraFiles, leafFiles, unmapped, otherFiles := testAccClassifyNewContainers(probe.before, after, minted.LeafModulusB64, minted.ExtraModulusB64)
-		t.Logf("container probe cumulative: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus=%v reportedExtra=%v reportedLeaf=%v",
+		t.Logf("container probe cumulative: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus-excluded(logged-only)=%v reportedExtra=%v reportedLeaf=%v",
 			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
 		if len(unmapped) > 0 {
 			return fmt.Errorf("container probe indeterminate after failed creates: cannot map new container file(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
@@ -781,8 +814,13 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 // multi-keyed PFX bundle whose leaf thumbprint already exists in the
 // store fails with already_exists. The failed create must leave the
 // host as found: the persisted keys from the bundle Import are
-// cleaned up under the cross-store keyed guard. Asserted from Go,
-// ALL unconditionally (#686 C3): the Terraform step fails with
+// cleaned up under the cross-store keyed guard. Asserted from Go
+// (#686 C3), unconditionally for the extra container, the leaf
+// duplicate container and any indeterminate (unmapped) new file —
+// the sole logged exclusion is new RSA containers whose read
+// modulus positively matches neither leaf nor extra (otherFiles:
+// unrelated host activity; the failed create imports only leaf and
+// extra — see testAccClassifyNewContainers): the Terraform step fails with
 // already_exists; a direct winclient Create of the same bundle
 // reports its cleanup outcome in the typed error context; a host
 // container probe (PowerShell via winclient, before/after snapshot
@@ -795,7 +833,11 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 // delta). What this test does NOT claim: a new CNG-keyset container
 // file cannot be modulus-mapped by this probe, so one appearing
 // fails the test as indeterminate rather than passing as absent;
-// and the Terraform step's own diagnostic reporting is not captured
+// new RSA containers with a positively-read other modulus are
+// logged as otherFiles and do not fail the test (the documented
+// exclusion above — they cannot be this bundle's leaf/extra keys,
+// and unrelated activity on a shared lab host must not false-fail
+// the #686 assertion); and the Terraform step's own diagnostic reporting is not captured
 // (ExpectError cannot see it), so TF-leg reporting evidence comes
 // from the direct leg over the identical bundle/code path — the
 // recorded lab trace remains the TF-leg host proof (Step 4).
@@ -822,9 +864,12 @@ func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 	// through winclient so the typed error context is observable,
 	// then prove the container outcome against that reporting —
 	// extra and leaf-duplicate containers must each be absent or
-	// reported by thumbprint. No reporting entry is ever taken on
-	// faith without the container probe, and no present container
-	// is ever waived without reporting.
+	// reported by thumbprint. No reporting entry for those mapped
+	// containers is ever taken on faith without the container
+	// probe, and no present extra/leaf-duplicate/unmapped container
+	// is ever waived without reporting; new RSA containers with a
+	// positively-read other modulus (otherFiles) are the documented
+	// logged exclusion (they cannot be this bundle's keys).
 	func() {
 		c, certs := accCertificateClient(t)
 		defer func() { _ = c.Close() }()
@@ -867,7 +912,7 @@ func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 
 		after := testAccCertificateContainerSnapshot(t, c)
 		extraFiles, leafFiles, unmapped, otherFiles := testAccClassifyNewContainers(probe.before, after, minted.LeafModulusB64, minted.ExtraModulusB64)
-		t.Logf("container probe after direct Create: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus=%v reportedExtra=%v reportedLeaf=%v",
+		t.Logf("container probe after direct Create: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus-excluded(logged-only)=%v reportedExtra=%v reportedLeaf=%v",
 			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
 		if len(unmapped) > 0 {
 			t.Fatalf("container probe indeterminate after direct Create: cannot map new container file(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
