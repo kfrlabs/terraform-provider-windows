@@ -63,6 +63,19 @@ var (
 	ErrFeatureUnknown               = &FeatureError{Resource: "windows_feature", Kind: FeatureErrorUnknown}
 )
 
+// FeatureSubfeatureState is the observed install state of one recursive
+// sub-feature of a Windows feature (#687). The provider projects these as
+// the computed-only `observed_subfeatures` list (`<name>=<install_state>`
+// entries, sorted by name) so out-of-band sub-feature removal is visible
+// to the next plan instead of being silently trusted.
+type FeatureSubfeatureState struct {
+	// Name is the technical short name of the sub-feature.
+	Name string
+	// InstallState is the raw host spelling (Installed, Available,
+	// Removed, InstallPending, ...).
+	InstallState string
+}
+
 // FeatureInfo is the observed state of a Windows feature on a host.
 type FeatureInfo struct {
 	// Name is the technical short name (e.g. Web-Server).
@@ -77,6 +90,25 @@ type FeatureInfo struct {
 	InstallState string
 	// RestartPending is true when the OS exposes a pending reboot flag.
 	RestartPending bool
+	// SubFeatures is the observed recursive SubFeatures tree (names
+	// resolved via Get-WindowsFeature, seen-set deduped), sorted by name
+	// case-insensitively by the client (#687). Empty when the feature
+	// has no sub-features; nil on legacy/stubbed payloads.
+	SubFeatures []FeatureSubfeatureState
+	// ManagementTools is the verified management-tools identity set for
+	// this feature (#687): the Windows-resolved
+	// -IncludeManagementTools set captured pre-install, intersected with
+	// the reachable SubFeatures tree (falling back to the depth-1
+	// *Mgmt*/*Management* pattern scope for the host-side post-check
+	// only when the probe is empty or unreliable; that fallback scope
+	// is emitted as nil here, never persisted as an identity set).
+	// Non-nil (possibly empty) on identity-scope Install results where
+	// the script authoritatively computed the set; nil on Read results
+	// (no install-time identity probe runs) and on fallback-scope
+	// Install results, so the provider preserves (Update) or empties
+	// (Create) instead of overwriting a persisted identity set with a
+	// pattern set.
+	ManagementTools []string
 }
 
 // InstallResult is the side-channel returned by Install/Uninstall.

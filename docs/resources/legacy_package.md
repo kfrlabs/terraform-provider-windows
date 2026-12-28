@@ -6,6 +6,7 @@ description: |-
   Installs, updates and uninstalls Windows software distributed as legacy installers (.exe wrappers like InstallShield/NSIS/Inno Setup and Windows Installer .msi packages).
   Complements windows_winget_package for software not available via winget or shipped as a local/internal binary. Detection is performed against the standard Uninstall registry hives (HKLM:\SOFTWARE\...\Uninstall\* and Wow6432Node).
   Partial failures: if creation fails after the installer already ran and the package is detected in the Uninstall registry, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after part of the in-place change applied, the provider saves the observed registry state before reporting the error. Fix the cause and run terraform apply again to reconcile.
+  Uninstall convergence (still_installed, #652): uninstall waits and re-reads the Uninstall registry hives; when the package is still detected after the uninstaller exits the apply fails with the typed error kind still_installed instead of recording removal as applied (the entry is left in state so a retry can converge it). Fix the cause on the host (or uninstall out-of-band, then re-apply) to reconcile.
   A nil state on error does not guarantee nothing was installed: a failure that returns no state leaves an orphaned package that must be uninstalled out-of-band or re-adopted with terraform import.
 ---
 
@@ -16,6 +17,8 @@ Installs, updates and uninstalls Windows software distributed as legacy installe
 Complements `windows_winget_package` for software not available via winget or shipped as a local/internal binary. Detection is performed against the standard Uninstall registry hives (`HKLM:\SOFTWARE\...\Uninstall\*` and `Wow6432Node`).
 
 **Partial failures:** if creation fails after the installer already ran and the package is detected in the Uninstall registry, the provider persists the observed state before reporting the error, so the resource is marked tainted. If update fails after part of the in-place change applied, the provider saves the observed registry state before reporting the error. Fix the cause and run `terraform apply` again to reconcile.
+
+**Uninstall convergence (`still_installed`, #652):** uninstall waits and re-reads the Uninstall registry hives; when the package is still detected after the uninstaller exits the apply fails with the typed error kind `still_installed` instead of recording removal as applied (the entry is left in state so a retry can converge it). Fix the cause on the host (or uninstall out-of-band, then re-apply) to reconcile.
 
 A nil state on error does not guarantee nothing was installed: a failure that returns no state leaves an orphaned package that must be uninstalled out-of-band or re-adopted with `terraform import`.
 

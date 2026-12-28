@@ -4,12 +4,15 @@ page_title: "windows_feature Data Source - windows"
 subcategory: ""
 description: |-
   Reads the observed state of a Windows Server role or feature without managing its lifecycle. Backed by Get-WindowsFeature (ServerManager module).
+  Read also walks the recursive SubFeatures tree and reports it as observed_subfeatures (<name>=<install_state> entries sorted by name, #687), mirroring the resource's drift-observation attribute. The resource's persisted verified management_tools identity set is install-time state and is not exposed here.
   Returns an error when the named feature does not exist on the target host.
 ---
 
 # windows_feature (Data Source)
 
 Reads the observed state of a Windows Server role or feature without managing its lifecycle. Backed by `Get-WindowsFeature` (ServerManager module).
+
+`Read` also walks the recursive `SubFeatures` tree and reports it as `observed_subfeatures` (`<name>=<install_state>` entries sorted by name, #687), mirroring the resource's drift-observation attribute. The resource's persisted verified `management_tools` identity set is install-time state and is not exposed here.
 
 Returns an error when the named feature does not exist on the target host.
 
@@ -63,6 +66,7 @@ output "iis_install_state" {
 - `id` (String) Data source identifier; equal to the feature short name.
 - `install_state` (String) Current install state: Installed, Available, or Removed.
 - `installed` (Boolean) True when InstallState=Installed.
+- `observed_subfeatures` (List of String) Observed recursive sub-feature states as `<name>=<install_state>` entries sorted by name (case-insensitive), from walking the SubFeatures tree (#687). Empty when the feature has no sub-features. Mirrors the resource attribute of the same name.
 - `restart_pending` (Boolean) True if the OS reports a pending reboot flag related to this feature.
 
 <a id="nestedatt--timeouts"></a>
