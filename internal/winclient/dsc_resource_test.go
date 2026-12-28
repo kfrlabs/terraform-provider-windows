@@ -436,17 +436,32 @@ func TestCoerceDSCProperties_EmbeddedOneLevel(t *testing.T) {
 	if !ok || embedded["Key"] != "k" {
 		t.Errorf("embedded content lost: %v", out)
 	}
-	// Two nesting levels fail.
+	// Two nesting levels fail. Plain path (issue #689 F02): the
+	// structural guidance reaches the caller verbatim, naming the
+	// nested KEY only — the value under it is never echoed.
 	_, err = CoerceDSCProperties(schema,
-		map[string]any{"Filter": map[string]any{"Sub": map[string]any{"K": "v"}}},
+		map[string]any{"Filter": map[string]any{"Sub": map[string]any{"K": "plain-marker-value"}}},
 		nil, nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("two-level embedded = %v, want invalid_value", err)
 	}
-	// A non-map for an embedded type fails.
-	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "k=v"}, nil, nil, nil)
+	if err != nil && !strings.Contains(err.Error(), `supports one nesting level: nested object "Sub" must hold only scalar or array values`) {
+		t.Errorf("two-level embedded error = %q, want the one-nesting-level guidance", err.Error())
+	}
+	if err != nil && strings.Contains(err.Error(), "plain-marker-value") {
+		t.Errorf("two-level embedded error echoes the plain value: %q", err.Error())
+	}
+	// A non-map for an embedded type fails, with the fixed type word
+	// only (never the offending scalar) on the plain path too.
+	_, err = CoerceDSCProperties(schema, map[string]any{"Filter": "plain-scalar-marker"}, nil, nil, nil)
 	if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 		t.Errorf("scalar embedded = %v, want invalid_value", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "takes an embedded instance (object with scalar values): got string") {
+		t.Errorf("scalar embedded error = %q, want the embedded-instance guidance", err.Error())
+	}
+	if err != nil && strings.Contains(err.Error(), "plain-scalar-marker") {
+		t.Errorf("scalar embedded error echoes the plain value: %q", err.Error())
 	}
 }
 
@@ -1845,33 +1860,44 @@ func TestCoerceDSCPropertiesWO_ExactlyOneSource(t *testing.T) {
 
 // TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho (issue #689, C1) proves a
 // value-validation failure on a write-only value never echoes the secret:
-// scalar int/int-list failures keep the generic replacement, while
-// embedded STRUCTURAL failures on properties_wo_object keep their
-// value-free guidance (issue #689 F02 — property/key names and fixed type
-// words only, marker VALUES still absent from message and context).
+// scalar int/int-list range failures and scalar string ValueMap failures
+// keep the generic replacement, while embedded STRUCTURAL failures on
+// properties_wo_object keep their value-free guidance (issue #689 F02 —
+// property/key names and fixed type words only, marker VALUES — including
+// the offending array element itself — still absent from message and
+// context).
 func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 	schema := testDSCWOSchema689()
 	base := dsc689PlainProps()
+	// valueMapSchema is the shared 689 schema plus a ValueMap allow-list
+	// on ApiKey, for the scalar-string ValueMap case below.
+	valueMapSchema := testDSCWOSchema689()
+	for i := range valueMapSchema.Properties {
+		if valueMapSchema.Properties[i].Name == "ApiKey" {
+			valueMapSchema.Properties[i].Values = []string{"alpha", "beta"}
+		}
+	}
 	cases := []struct {
 		name    string
+		schema  *DSCResourceSchema // nil selects the shared 689 schema
 		props   map[string]any
 		wo      DSCWOValues
 		wantMsg string
-		leak    string
+		leaks   []string
 	}{
 		{
 			name:    "int out of range for uint16",
 			props:   dsc689CloneProps(base, "PinCode"),
 			wo:      DSCWOValues{Ints: map[string]int64{"PinCode": 98765}},
 			wantMsg: "supplied through properties_wo_int failed validation",
-			leak:    "98765",
+			leaks:   []string{"98765"},
 		},
 		{
 			name:    "int list element out of range",
 			props:   dsc689CloneProps(base, "SecretPorts"),
 			wo:      DSCWOValues{IntLists: map[string][]int64{"SecretPorts": {1111, 98765}}},
 			wantMsg: "supplied through properties_wo_int_list failed validation",
-			leak:    "98765",
+			leaks:   []string{"98765"},
 		},
 		{
 			name:  "embedded object nested too deep",
@@ -1880,7 +1906,7 @@ func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 			// F02: the value-free structural guidance (remedy + nested
 			// key name) is preserved; the marker VALUE is not.
 			wantMsg: `supports one nesting level: nested object "Inner" must hold only scalar or array values`,
-			leak:    "synthetic-marker-deep",
+			leaks:   []string{"synthetic-marker-deep"},
 		},
 		{
 			name:  "embedded array with non-map element",
@@ -1889,28 +1915,58 @@ func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 			// F02: embedded shape errors are likewise value-free and
 			// preserved (fixed type word "string", never the element).
 			wantMsg: "takes an array of embedded instances (objects with scalar values): got string",
-			leak:    "synthetic-marker-arr",
+			// Both a neighbouring element's value and the offending
+			// element itself must be absent (type word only).
+			leaks: []string{"synthetic-marker-arr", "not-an-object"},
+		},
+		{
+			name:  "embedded array element nested too deep",
+			props: base,
+			wo:    DSCWOValues{Objects: map[string]any{"VaultEntries": []any{map[string]any{"Inner": map[string]any{"Token": "synthetic-marker-arr-deep"}}}}},
+			// F02 via the array-of-embedded loop: same value-free
+			// structural guidance as the scalar embedded case.
+			wantMsg: `supports one nesting level: nested object "Inner" must hold only scalar or array values`,
+			leaks:   []string{"synthetic-marker-arr-deep"},
+		},
+		{
+			name:   "string value-map violation",
+			schema: valueMapSchema,
+			props:  base,
+			wo:     DSCWOValues{Strings: map[string]string{"ApiKey": "synthetic-marker-valuemap"}},
+			// Scalar channels are never marked value-free: the
+			// ValueMap branch would echo the value, so the generic
+			// replacement must survive (no ValueMap list, no value).
+			wantMsg: "supplied through properties_wo failed validation",
+			leaks:   []string{"synthetic-marker-valuemap"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := CoerceDSCPropertiesWO(schema, tc.props, dsc689Creds(), tc.wo)
+			cs := schema
+			if tc.schema != nil {
+				cs = tc.schema
+			}
+			_, err := CoerceDSCPropertiesWO(cs, tc.props, dsc689Creds(), tc.wo)
 			if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
 				t.Fatalf("coerce = %v, want invalid_value", err)
 			}
 			if !strings.Contains(err.Error(), tc.wantMsg) {
 				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantMsg)
 			}
-			if strings.Contains(err.Error(), tc.leak) {
-				t.Errorf("error echoes the write-only value: %q", err.Error())
+			for _, leak := range tc.leaks {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("error echoes the write-only value %q: %q", leak, err.Error())
+				}
 			}
 			// The preserved structural context (property path) must be
 			// value-free too, not just the message.
 			var de *DSCResourceError
 			if errors.As(err, &de) {
 				for k, v := range de.Context {
-					if strings.Contains(k, tc.leak) || strings.Contains(v, tc.leak) {
-						t.Errorf("error context echoes the write-only value: %s = %s", k, v)
+					for _, leak := range tc.leaks {
+						if strings.Contains(k, leak) || strings.Contains(v, leak) {
+							t.Errorf("error context echoes the write-only value %q: %s = %s", leak, k, v)
+						}
 					}
 				}
 			}
