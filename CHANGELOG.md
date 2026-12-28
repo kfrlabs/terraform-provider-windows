@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_file` (#617): `source_url` userinfo is now rejected at plan
+  time (credentials belong in `source_url_headers`), and download errors
+  are redacted to scheme+host+path in both `download_on` modes — including
+  wrapped `*url.Error` and third-URL (`Location`-parse) scrubbing.
+  Configured `source_url_headers` are stripped monotonically on
+  cross-hostname or https->http downgrade redirects in both modes (a
+  redirect that only changes the port on the same hostname keeps them);
+  target-side downloads now follow redirects manually per-request.
+  Sibling `windows_legacy_package` likewise rejects `source_url`
+  userinfo and redacts its download error context.
 - `windows_net_ip_address` (#616): Create/Update now refuse a new or
   widened address whose connected prefix would cover the SSH client IP
   and win route selection over the current management route
