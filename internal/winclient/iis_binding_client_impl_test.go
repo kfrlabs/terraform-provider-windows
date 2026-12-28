@@ -957,6 +957,269 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 	}
 }
 
+// #690: the certificate tri-state is threaded into the Update script as
+// $ThumbMode beside $Thumb. nil -> keep (no SslBinding mutation: the
+// detach-clear gate requires 'detach', the cert/SSL checks and the bind
+// block require 'bind', and the XML read-back fallback projects
+// $OldThumb/$OldStore), pointer to "" -> detach (the detach-clear gate is
+// armable), pointer to a thumbprint -> bind (cert-check, SSL-check and
+// bind gates). These are script-text pins captured through the fake
+// runner: they prove the dispatch contract, never host behaviour — the
+// HTTP.sys entry surviving a keep-mode update needs the lab trace (C1).
+func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	thumbA := strings.Repeat("A", 40)
+	thumbB := strings.Repeat("B", 40)
+	noSNI := false
+	empty := ""
+	bt := "back" + "`" + "tick.example.com"
+
+	// captureUpdate dispatches one Update through the fake runner and
+	// returns the script plus the parsed state. The payload thumbprint
+	// simulates the host read-back: keep mode must surface the observed
+	// bound thumbprint (thumbB), never a blanked one.
+	captureUpdate := func(in IISBindingInput, payloadThumb string) (string, *IISBindingState, error) {
+		payload := testIISBindingState()
+		payload["certificate_thumbprint"] = payloadThumb
+		var gotScript string
+		restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+			gotScript = script
+			return iisBindingOK(t, payload), "", nil
+		})
+		defer restore()
+		st, err := c.Update(context.Background(), in)
+		return gotScript, st, err
+	}
+
+	httpsInput := func(thumb *string) IISBindingInput {
+		in := iisBindingCreateInput()
+		in.CertificateThumbprint = thumb
+		return in
+	}
+	httpInput := func(thumb *string) IISBindingInput {
+		return IISBindingInput{
+			SiteName: "web", Protocol: "http", IPAddress: "*",
+			Port: 80, HostHeader: "example.com", RequireSNI: &noSNI,
+			CertificateThumbprint: thumb,
+		}
+	}
+	// The only https detach the Go guard lets dispatch is the certless
+	// hostile-SNI shape (#661), so the armable-detach pin uses it.
+	hostileDetach := httpsInput(&empty)
+	hostileDetach.HostHeader = bt
+
+	const detachGate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'detach' -and $OldThumb -ne '') {"
+	const keepFallback = "elseif ($ThumbMode -eq 'keep') { $vThumbOut = $OldThumb; $vStoreOut = $OldStore }"
+	const bindFallback = "if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }"
+
+	for _, tc := range []struct {
+		name           string
+		in             IISBindingInput
+		protocol       string
+		wantMode       string
+		wantThumb      string // script $Thumb literal ("" when empty)
+		payloadThumb   string
+		wantStateThumb string
+	}{
+		{name: "https nil keeps", in: httpsInput(nil), protocol: "https", wantMode: "keep", wantThumb: "", payloadThumb: thumbB, wantStateThumb: thumbB},
+		{name: "https hostile-SNI empty detaches", in: hostileDetach, protocol: "https", wantMode: "detach", wantThumb: "", payloadThumb: "", wantStateThumb: ""},
+		{name: "https thumbprint binds", in: httpsInput(&thumbA), protocol: "https", wantMode: "bind", wantThumb: thumbA, payloadThumb: thumbA, wantStateThumb: thumbA},
+		{name: "http nil keeps", in: httpInput(nil), protocol: "http", wantMode: "keep", wantThumb: "", payloadThumb: thumbB, wantStateThumb: thumbB},
+		{name: "http empty detaches", in: httpInput(&empty), protocol: "http", wantMode: "detach", wantThumb: "", payloadThumb: "", wantStateThumb: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, st, err := captureUpdate(tc.in, tc.payloadThumb)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if st == nil || st.CertificateThumbprint != tc.wantStateThumb {
+				t.Errorf("returned thumbprint = %+v, want observed %q", st, tc.wantStateThumb)
+			}
+			for _, want := range []string{
+				"$Protocol = '" + tc.protocol + "'",
+				"$ThumbMode = '" + tc.wantMode + "'",
+				"$Thumb = '" + tc.wantThumb + "'",
+				// Shared gates: detach-clear requires detach mode, the
+				// XML fallback projects OldThumb only in keep mode and
+				// $Thumb only in bind mode. With $ThumbMode = 'keep'
+				// the detach-clear block below is unreachable at
+				// runtime — the HTTP.sys entry is left intact.
+				detachGate,
+				keepFallback,
+				bindFallback,
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("update script (%s) missing %q", tc.name, want)
+				}
+			}
+			// The detach-clear job must sit inside the detach gate and
+			// before Remove-WebBinding for every mode (only the mode
+			// assignment decides whether it runs).
+			gateIdx := strings.Index(script, detachGate)
+			jobIdx := strings.Index(script, "$djTarget.RemoveSslCertificate()")
+			removeIdx := strings.Index(script, "Remove-WebBinding -Name 'web'")
+			if !(gateIdx >= 0 && jobIdx > gateIdx && removeIdx > jobIdx) {
+				t.Errorf("detach-clear must be gated before Remove-WebBinding (gate=%d job=%d remove=%d)", gateIdx, jobIdx, removeIdx)
+			}
+			// Cert-check, SSL-check, bind block and the fallback all
+			// gate on bind mode; keep/detach assignments leave them inert.
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 4 {
+				t.Errorf("bind gates = %d, want at least 4 (cert-check, ssl-check, bind block, fallback)", n)
+			}
+			if tc.wantMode == "bind" {
+				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
+				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
+				if !(bindIdx >= 0 && freshIdx > bindIdx) {
+					t.Errorf("bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
+				}
+			}
+			for _, other := range []string{"keep", "detach", "bind"} {
+				if other != tc.wantMode && strings.Contains(script, "$ThumbMode = '"+other+"'") {
+					t.Errorf("update script must emit exactly one mode ($ThumbMode = %q), found %q too", tc.wantMode, other)
+				}
+			}
+		})
+	}
+
+	// Bind on http is illegal input at the client layer (thumbprints
+	// need https): validation refuses before any script is built, so
+	// the http+bind script shape is pinned at the bindingScriptVars
+	// level in TestBindingScriptVars_ThumbModeTriState instead.
+	t.Run("http thumbprint refused before dispatch", func(t *testing.T) {
+		script, _, err := captureUpdate(httpInput(&thumbA), thumbA)
+		if !IsIISBindingError(err, IISBindingErrorUnknown) || !strings.Contains(err.Error(), "certificate_thumbprint needs protocol https") {
+			t.Fatalf("http bind must fail validation, got %v", err)
+		}
+		if script != "" {
+			t.Error("http bind refusal must happen before any script runs")
+		}
+	})
+}
+
+// #690 script-vars level: bindingScriptVars derives $ThumbMode from the
+// thumbprint pointer for both nil contracts. Update passes keep (nil
+// means "no certificate change"), Create passes detach (a fresh binding
+// has nothing to keep); pointer to "" or whitespace is always detach and
+// a thumbprint is always bind, on http and https inputs alike.
+func TestBindingScriptVars_ThumbModeTriState(t *testing.T) {
+	thumb := strings.Repeat("a", 40) // lower-case: $Thumb must normalise
+	empty := ""
+	spaces := "   "
+	thumbPtr := &thumb
+	for _, proto := range []string{"http", "https"} {
+		port := int64(80)
+		if proto == "https" {
+			port = 443
+		}
+		for _, nilMode := range []string{iisBindingThumbModeKeep, iisBindingThumbModeDetach} {
+			for _, tc := range []struct {
+				name     string
+				thumb    *string
+				wantMode string
+				wantLit  string
+			}{
+				{"nil uses caller contract", nil, nilMode, ""},
+				{"explicit empty detaches", &empty, iisBindingThumbModeDetach, ""},
+				{"whitespace-only detaches", &spaces, iisBindingThumbModeDetach, ""},
+				{"thumbprint binds normalised", thumbPtr, iisBindingThumbModeBind, strings.Repeat("A", 40)},
+			} {
+				in := IISBindingInput{
+					SiteName: "web", Protocol: proto, IPAddress: "*", Port: port,
+					HostHeader: "example.com", CertificateThumbprint: tc.thumb,
+					CertificateStoreName: "My",
+				}
+				out := bindingScriptVars(in, true, nilMode)
+				if !strings.Contains(out, "$ThumbMode = '"+tc.wantMode+"'") {
+					t.Errorf("%s nilMode=%s %s: missing $ThumbMode = %q in:\n%s", proto, nilMode, tc.name, tc.wantMode, out)
+				}
+				if !strings.Contains(out, "$Thumb = '"+tc.wantLit+"'") {
+					t.Errorf("%s nilMode=%s %s: missing $Thumb = %q in:\n%s", proto, nilMode, tc.name, tc.wantLit, out)
+				}
+			}
+		}
+	}
+	// The two production contracts, spelled out: Create nil -> detach
+	// (binds nothing), Update nil -> keep.
+	createIn := IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80}
+	if out := bindingScriptVars(createIn, false, iisBindingThumbModeDetach); !strings.Contains(out, "$ThumbMode = 'detach'") {
+		t.Errorf("Create nil thumbprint must emit detach mode, got:\n%s", out)
+	}
+	if out := bindingScriptVars(createIn, true, iisBindingThumbModeKeep); !strings.Contains(out, "$ThumbMode = 'keep'") {
+		t.Errorf("Update nil thumbprint must emit keep mode, got:\n%s", out)
+	}
+}
+
+// #690 Create path: nil thumbprint emits detach mode (a fresh binding
+// has no certificate to keep, and the bind block gates on 'bind', so
+// nothing is bound); a thumbprint emits bind. Plain https with a
+// nil/empty thumbprint never reaches the script at all — the Go guard
+// refuses it first (pinned by TestIISBindingCreate_HTTPSNeedsCertificate,
+// #571/#661).
+func TestIISBindingCreate_ThumbMode(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	thumbA := strings.Repeat("A", 40)
+	empty := ""
+	noSNI := false
+	sni := true
+	bt := "back" + "`" + "tick.example.com"
+
+	captureCreate := func(in IISBindingInput) (string, error) {
+		var gotScript string
+		restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+			gotScript = script
+			return iisBindingOK(t, testIISBindingState()), "", nil
+		})
+		defer restore()
+		_, err := c.Create(context.Background(), in)
+		return gotScript, err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		in        IISBindingInput
+		wantMode  string
+		wantThumb string
+	}{
+		{"http nil emits detach and binds nothing", IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, HostHeader: "example.com", RequireSNI: &noSNI}, iisBindingThumbModeDetach, ""},
+		{"http explicit empty emits detach", IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, HostHeader: "example.com", RequireSNI: &noSNI, CertificateThumbprint: &empty}, iisBindingThumbModeDetach, ""},
+		{"https hostile-SNI nil emits detach", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: bt, RequireSNI: &sni}, iisBindingThumbModeDetach, ""},
+		{"https thumbprint emits bind", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &sni, CertificateThumbprint: &thumbA, CertificateStoreName: "My"}, iisBindingThumbModeBind, thumbA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, err := captureCreate(tc.in)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(script, "$ThumbMode = '"+tc.wantMode+"'") {
+				t.Errorf("create script missing $ThumbMode = %q", tc.wantMode)
+			}
+			if !strings.Contains(script, "$Thumb = '"+tc.wantThumb+"'") {
+				t.Errorf("create script missing $Thumb = %q", tc.wantThumb)
+			}
+			for _, other := range []string{iisBindingThumbModeKeep, iisBindingThumbModeDetach, iisBindingThumbModeBind} {
+				if other != tc.wantMode && strings.Contains(script, "$ThumbMode = '"+other+"'") {
+					t.Errorf("create script must emit exactly one mode (%q), found %q too", tc.wantMode, other)
+				}
+			}
+			// Cert-check, SSL-check, the bind block and the XML
+			// read-back fallback all gate on bind mode — a detach-mode
+			// create therefore binds nothing.
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 4 {
+				t.Errorf("create bind gates = %d, want at least 4 (cert-check, ssl-check, bind block, fallback)", n)
+			}
+			if tc.wantMode == iisBindingThumbModeBind {
+				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
+				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
+				if !(bindIdx >= 0 && freshIdx > bindIdx) {
+					t.Errorf("create bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
+				}
+			}
+		})
+	}
+}
+
 func TestIISBindingUpdate_HostileHeaderFallback(t *testing.T) {
 	// F12 (with the F11 trigger set and F08 lock retry): the Update path
 	// must carry the same applicationHost.config remove fallback as
