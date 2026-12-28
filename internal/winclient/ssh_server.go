@@ -2901,6 +2901,14 @@ const psSSHServerApplyBody = `
           $repairedFw | Get-NetFirewallInterfaceFilter | Set-NetFirewallInterfaceFilter -InterfaceAlias Any -ErrorAction Stop | Out-Null
           $repairedFw | Get-NetFirewallSecurityFilter | Set-NetFirewallSecurityFilter -Authentication NotRequired -Encryption NotRequired -OverrideBlockRules $false -LocalUser Any -RemoteUser Any -RemoteMachine Any -ErrorAction Stop | Out-Null
         }
+        # Fail-loud convergence BEFORE the legacy sweep (review F2,
+        # issue #688): if a filter reset above was silently ineffective
+        # (or a freshly created rule deviates from the strict shape),
+        # throw now — before any legacy rule is removed — so the sweep
+        # stays armed and its removal descriptors/warnings are not lost
+        # in Emit-Err on a retry. The read-back verify after the
+        # service handling below remains as the final check.
+        if (-not (Get-FirewallPresent $FwRuleName $eff.Port)) { throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName) }
         if ($SweepLegacy) {
           # One-time tightened legacy migration (#654): ONLY after the
           # unique rule exists in converged shape (create-before-remove

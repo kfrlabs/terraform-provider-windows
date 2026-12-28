@@ -356,8 +356,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 				PlanModifiers: []planmodifier.Bool{
 					boolplanmodifier.UseStateForUnknown(),
 				},
-				Description:         "Whether the inbound firewall rule for the sshd port is managed.",
-				MarkdownDescription: "Whether the inbound firewall rule for the sshd port is managed.",
+				Description:         "Whether the inbound firewall rule for the sshd port is managed. false also means the managed rule exists but is interface-alias or security scoped: presence requires the strict unscoped shape (Any interface alias; NotRequired authentication/encryption with Any local/remote user and remote-machine principals), so a rule scoped to a specific interface or to specific users/computers reads false. The resulting diff and repair materialise when firewall_enabled=true is declared; when undeclared (Optional+Computed), the planned value comes from the refreshed state.",
+				MarkdownDescription: "Whether the inbound firewall rule for the sshd port is managed. `false` also means the managed rule exists but is interface-alias or security scoped: presence requires the strict unscoped shape (`Any` interface alias; `NotRequired` authentication/encryption with `Any` local/remote user and remote-machine principals), so a rule scoped to a specific interface or to specific users/computers reads `false`. The resulting diff and repair materialise when `firewall_enabled=true` is declared; when undeclared (Optional+Computed), the planned value comes from the refreshed state.",
 			},
 			"migrate_legacy_firewall_rule": schema.BoolAttribute{
 				Optional:            true,
