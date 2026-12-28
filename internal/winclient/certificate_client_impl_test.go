@@ -2513,6 +2513,51 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		t.Errorf("fresh-CSP route ordering wrong: modulus=%d freshPersist=%d freshClear=%d freshRoute=%d ownBranch=%d ownClear=%d typedCngDelete=%d",
 			modulusIdx, freshPersistIdx, freshClearIdx, freshRouteIdx, ownBranchIdx, ownClearIdx, typedCngDeleteIdx)
 	}
+	// Gate and match discipline: the outer CSP-discriminator/RSA/
+	// store-location gate guards the modulus capture, an unreadable
+	// cert modulus skips keyset resolution entirely (fallthrough), the
+	// keyset is only enumerated when the directory exists, and only a
+	// non-empty candidate modulus exactly equal to the cert modulus
+	// increments the match counter and deletes.
+	freshGateIdx := strings.Index(helper, "if ((($ownIsCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
+	modGuardIdx := strings.Index(helper, "if ($freshModB64 -ne '') {")
+	freshDirIdx := strings.Index(helper, "$freshKeysetDir = [Environment]::GetFolderPath('CommonApplicationData')")
+	freshExistsIdx := strings.Index(helper, "[System.IO.Directory]::Exists($freshKeysetDir)")
+	freshEnumIdx := strings.Index(helper, "[System.IO.Directory]::GetFiles($freshKeysetDir)")
+	matchGateIdx := strings.Index(helper, "if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {")
+	matchedIncrIdx := strings.Index(helper, "$freshMatched = $freshMatched + 1")
+	if freshGateIdx < 0 || modulusIdx <= freshGateIdx || modGuardIdx <= modulusIdx || freshDirIdx <= modGuardIdx ||
+		freshExistsIdx <= freshDirIdx || freshEnumIdx <= freshExistsIdx || matchGateIdx <= freshEnumIdx ||
+		matchedIncrIdx <= matchGateIdx || freshPersistIdx <= matchedIncrIdx {
+		t.Errorf("fresh gate/modulus/match ordering wrong: gate=%d modulus=%d modGuard=%d dir=%d exists=%d enum=%d match=%d matched=%d persist=%d",
+			freshGateIdx, modulusIdx, modGuardIdx, freshDirIdx, freshExistsIdx, freshEnumIdx, matchGateIdx, matchedIncrIdx, freshPersistIdx)
+	}
+	if n := strings.Count(helper, "if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {"); n != 1 {
+		t.Errorf("fresh deletion must have exactly one modulus-match gate (non-empty and equal), got %d", n)
+	}
+	// No blind ContainerName open: the cert's own ContainerName may
+	// join the candidate list only when non-empty, not already
+	// enumerated, AND backed by an existing keyset file (File.Exists
+	// one-liner) — a blind RSACryptoServiceProvider open of a derived
+	// name could create a new empty container. The fresh open itself
+	// consumes only enumerated candidate names.
+	containerSrcIdx := strings.Index(helper, "if ($ownIsCsp -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }")
+	containerGateIdx := strings.Index(helper, "if ((-not [string]::IsNullOrEmpty($freshContainerName)) -and ($freshNames -notcontains $freshContainerName)) {")
+	containerAppend := "if ([System.IO.File]::Exists([System.IO.Path]::Combine($freshKeysetDir, $freshContainerName))) { $freshNames += $freshContainerName }"
+	containerAppendIdx := strings.Index(helper, containerAppend)
+	freshLoopIdx := strings.Index(helper, "foreach ($candidateName in $freshNames) {")
+	candidateAssignIdx := strings.Index(helper, "$cp.KeyContainerName = $candidateName")
+	if containerSrcIdx < 0 || containerGateIdx <= containerSrcIdx || containerAppendIdx <= containerGateIdx ||
+		freshLoopIdx <= containerAppendIdx || candidateAssignIdx <= freshLoopIdx {
+		t.Errorf("ContainerName must enter the fresh candidates only via the File.Exists-gated append before the enumerated-name loop: src=%d gate=%d append=%d loop=%d assign=%d",
+			containerSrcIdx, containerGateIdx, containerAppendIdx, freshLoopIdx, candidateAssignIdx)
+	}
+	if n := strings.Count(helper, containerAppend); n != 1 {
+		t.Errorf("fresh ContainerName append must have exactly one File.Exists-gated site, got %d", n)
+	}
+	if strings.Contains(helper, "$cp.KeyContainerName = $freshContainerName") {
+		t.Error("fresh probe must never open a container by the raw cert ContainerName (blind open can create an empty container)")
+	}
 	// Fresh deletion discipline: between dropping persistence and
 	// recording the matched deletion there is no catch — a failed
 	// Clear()/Dispose() propagates (attempted-and-failed), exactly
@@ -2543,6 +2588,23 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	freshBlock := helper[matchedIdx:ownBranchIdx]
 	if n := strings.Count(freshBlock, "return 'deleted'"); n != 1 {
 		t.Errorf("fresh-CSP block must contain exactly one 'deleted' return (the managed-proof return), got %d", n)
+	}
+	// Fallthrough on no-match and on matched-but-unproven: the fresh
+	// managed proof runs only inside the outer CSP gate above, and
+	// when it does not prove absence the block records the proof
+	// reason and falls through to the own-object/typed routes — it
+	// must never throw or claim deletion there (the proof gate
+	// arbitrates).
+	if freshGateIdx < 0 || proofCallIdx <= freshGateIdx {
+		t.Errorf("fresh managed proof must sit inside the outer CSP gate: gate=%d proofCall=%d", freshGateIdx, proofCallIdx)
+	}
+	if strings.Contains(freshBlock, "throw") {
+		t.Errorf("fresh matched-but-unproven must fall through to the own/typed routes, never throw here, segment:\n%s", freshBlock)
+	}
+	freshAbsentGateIdx := strings.Index(freshBlock, "if (($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) {")
+	freshReasonIdx := strings.Index(freshBlock, "$freshProofReason = [string]$freshProof.Reason")
+	if freshAbsentGateIdx < 0 || freshReasonIdx <= freshAbsentGateIdx {
+		t.Errorf("fresh block must keep the unproven proof reason after the absent-return gate: absentGate=%d reason=%d", freshAbsentGateIdx, freshReasonIdx)
 	}
 	// Both the fresh route and the managed proof resolve the keyset
 	// directory from GetFolderPath.
@@ -2581,12 +2643,50 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	// own definition and the next function must stay PInvoke-free.
 	{
 		mStart := strings.Index(s, "function Test-CertificateRSAKeyAbsentManaged")
-		mEnd := strings.Index(s[mStart:], "function Remove-CertificatePrivateKey")
-		if mEnd < 0 {
+		if mStart < 0 {
 			t.Fatal("managed proof helper must precede the deletion helper")
 		}
-		if body := s[mStart : mStart+mEnd]; strings.Contains(body, "WinCertKeyAbsentNative") || strings.Contains(body, "Add-Type") {
-			t.Error("managed proof must be pure .NET enumeration without the PInvoke surface")
+		// Body only (up to the function's own closing brace), not the
+		// trailing comment block that discusses the PInvoke surface.
+		mEnd := strings.Index(s[mStart:], "\n}\n")
+		if mEnd < 0 {
+			t.Fatal("managed proof helper body must terminate before the deletion helper")
+		}
+		body := s[mStart : mStart+mEnd]
+		for _, banned := range []string{
+			"WinCertKeyAbsentNative",
+			"Add-Type",
+			"[DllImport",
+			"CryptAcquireContext",
+			"Confirm-CertificateKeyAbsent",
+			"Remove-CertificatePrivateKey",
+			"$env:",
+			"CngKey",
+			"NCrypt",
+			"Microsoft Software Key Storage Provider",
+		} {
+			if strings.Contains(body, banned) {
+				t.Errorf("managed proof must stay pure CSP .NET enumeration (no PInvoke, env vars, or CNG surface), found %q", banned)
+			}
+		}
+		// Exactly one Absent=true site (the final enumeration return,
+		// after the managed-match return) and exactly one
+		// KeyContainerName assignment (from the enumerated file name
+		// only) — a second absence claim or a second open source
+		// would silently widen the proof beyond existing CSP files.
+		if n := strings.Count(body, "Absent = $true"); n != 1 {
+			t.Errorf("managed proof must claim absence at exactly one site (final enumeration), got %d", n)
+		}
+		if n := strings.Count(body, "KeyContainerName"); n != 1 {
+			t.Errorf("managed proof must open containers by enumerated file name at exactly one site, got %d", n)
+		}
+		mExistsIdx := strings.Index(body, "[System.IO.Directory]::Exists($managedDir)")
+		mEnumIdx := strings.Index(body, "[System.IO.Directory]::GetFiles($managedDir)")
+		mMatchIdx := strings.Index(body, "step=managed-match")
+		mTrueIdx := strings.Index(body, "Absent = $true")
+		if mExistsIdx < 0 || mEnumIdx <= mExistsIdx || mTrueIdx <= mMatchIdx {
+			t.Errorf("managed proof must enumerate only an existing keyset dir and claim absence only after the match check: exists=%d enum=%d match=%d absentTrue=%d",
+				mExistsIdx, mEnumIdx, mMatchIdx, mTrueIdx)
 		}
 	}
 
@@ -2624,6 +2724,69 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		reProofRetIdx <= managedRetIdx || managedReRetIdx <= reProofRetIdx {
 		t.Errorf("managed proof must be tried after each PInvoke proof, scoped to performed CSP deletions: first=%d scoped=%d managed=%d reproof=%d managedRe=%d",
 			firstProofRetIdx, cspScopedIdx, managedRetIdx, reProofRetIdx, managedReRetIdx)
+	}
+	// Managed substitution cannot apply to CNG/unsupported keys: both
+	// gate managed calls (and the certutil remediation hint) must sit
+	// inside `if ($cspScoped) {` guards chained after the scope
+	// assignment — the exact-scope token above would still be present
+	// (unused) if the guards were dropped to unguarded calls. The
+	// helper makes exactly three managed-proof calls in total: the
+	// fresh-CSP one (matched>=1 gated) plus the two gate ones.
+	if n := strings.Count(helper, "if ($cspScoped) {"); n != 3 {
+		t.Errorf("managed proof must be guarded by if ($cspScoped) at exactly three sites (first proof, re-proof, remediation), got %d", n)
+	}
+	if n := strings.Count(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation"); n != 3 {
+		t.Errorf("deletion helper must call the managed proof at exactly three sites (fresh route, first gate proof, re-proof), got %d", n)
+	}
+	cspChain := []string{
+		"if ($cspScoped) {",
+		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
+		"if (($null -ne $managed) -and ($managed.Absent -eq $true)) { return 'deleted' }",
+		"if ($cspScoped) {",
+		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
+		"if (($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) { return 'deleted' }",
+		"if ($cspScoped) { $remediationHint =",
+	}
+	chainOff := cspScopedIdx
+	chainPrev := cspScopedIdx
+	for i, tok := range cspChain {
+		rel := strings.Index(helper[chainOff:], tok)
+		if rel < 0 {
+			t.Fatalf("cspScoped guard chain step %d (%q) not found after offset %d", i, tok, chainOff)
+		}
+		idx := chainOff + rel
+		if idx <= chainPrev {
+			t.Errorf("cspScoped guard chain out of order at step %d: %d must follow %d", i, idx, chainPrev)
+		}
+		chainPrev = idx
+		chainOff = idx + len(tok)
+	}
+	// confirmEx at exactly three sites with per-site variable
+	// binding: each captured Confirm exception (gate first, gate
+	// re-proof, destroy caller) is appended to its own reason string
+	// — a dead append behind an always-empty variable, or the
+	// re-proof appending the first capture, must fail. The re-proof
+	// append precedes the still-present throw; the destroy append
+	// precedes the delete_key Emit-Err.
+	if n := strings.Count(s, "step=confirm-exception;ex="); n != 3 {
+		t.Errorf("captured Confirm exceptions must exist at exactly three sites (gate first proof, gate re-proof, destroy caller), got %d", n)
+	}
+	for _, stmt := range []string{
+		"if ($confirmEx -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmEx) }",
+		"if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }",
+		"if ($confirmEx -ne '') { $proof = ($proof + ';confirmEx=' + $confirmEx) }",
+	} {
+		if n := strings.Count(s, stmt); n != 1 {
+			t.Errorf("confirmEx append statement %q must appear exactly once, got %d", stmt, n)
+		}
+	}
+	reAppendIdx := strings.Index(helper, "if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }")
+	stillPresentIdx := strings.Index(helper, "throw ('unable to delete the RSA private key: key container still present after deletion")
+	destroyAppendIdx := strings.Index(s, "if ($confirmEx -ne '') { $proof = ($proof + ';confirmEx=' + $confirmEx) }")
+	destroyEmitIdx := strings.Index(s, "Emit-Err (Classify-Certificate $keyErr)")
+	if reAppendIdx < 0 || stillPresentIdx <= reAppendIdx || destroyAppendIdx < 0 || destroyEmitIdx <= destroyAppendIdx {
+		t.Errorf("confirmEx appends must precede their throw/emit: reAppend=%d throw=%d destroyAppend=%d destroyEmit=%d",
+			reAppendIdx, stillPresentIdx, destroyAppendIdx, destroyEmitIdx)
 	}
 	// Brace balance guards the PS syntax offline on both scripts
 	// that carry the deletion helper.
