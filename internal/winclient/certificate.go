@@ -435,14 +435,17 @@ function Get-CertificateKeyTypeName([object]$C) {
 # or unique name, provider, type or scope yields ''. CSP identity is
 # provider+type+scope+container name from CspKeyContainerInfo; CNG identity
 # is KSP provider+scope+UniqueName from a persisted CngKey (own object
-# first, then the typed RSA/ECDSA accessor). Components are lower-cased and
-# URI-escaped so the '|' separators are unambiguous and the identity can be
+# first, then the typed RSA/ECDSA accessor). Components keep their
+# original case (container/unique names are reopened verbatim by the
+# targeted proof; PowerShell -contains identity comparison is
+# case-insensitive) and are URI-escaped so the '|' separators are
+# unambiguous and the identity can be
 # parsed back by Test-CertificateKeyContainerAbsent. A CNG key explicitly
 # reported non-persisted/ephemeral has no container identity: the typed RSA
 # accessor can materialise such a handle for a legacy-CSP key (F01), and
 # trusting its name would fabricate a distinct container.
 function ConvertTo-CertificateIdentityPart([string]$Value) {
-  return [Uri]::EscapeDataString($Value.Trim().ToLowerInvariant())
+  return [Uri]::EscapeDataString($Value.Trim())
 }
 function Get-CngKeyContainerIdentity([object]$Key) {
   if ($null -eq $Key -or -not ($Key -is [Security.Cryptography.CngKey])) { return '' }

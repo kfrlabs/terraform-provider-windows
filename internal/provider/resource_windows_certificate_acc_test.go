@@ -37,6 +37,19 @@ import (
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
 
+// accProbeAnnotation emits a GitHub Actions error annotation (when
+// running in CI) carrying the probe failure detail: the lane script
+// surfaces only failing test names as annotations, so without this
+// the container-probe diagnosis is buried in the job log.
+func accProbeAnnotation(format string, args ...any) {
+	if os.Getenv("GITHUB_ACTIONS") == "" {
+		return
+	}
+	msg := fmt.Sprintf(format, args...)
+	msg = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(msg)
+	fmt.Printf("::error title=686 container probe::%s\n", msg)
+}
+
 func testAccCertificatePreCheck(t *testing.T) {
 	t.Helper()
 	if os.Getenv("TF_ACC") == "" {
@@ -773,6 +786,7 @@ func testAccCertificateContainerSnapshot(t *testing.T, c *winclient.Client) map[
 	defer cancel()
 	stdout, stderr, err := c.RunPowerShell(ctx, testAccCertificateContainerSnapshotScript)
 	if err != nil {
+		accProbeAnnotation("container probe snapshot indeterminate: %v", err)
 		t.Fatalf("container probe snapshot indeterminate (RunPowerShell failed, refusing to waive the container assertion): %v (stderr: %s)", err, stderr)
 	}
 	snap := make(map[string]accCertContainerFile)
@@ -1066,12 +1080,15 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 		t.Logf("container probe cumulative: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus-excluded(logged-only)=%v reportedExtra=%v reportedLeaf=%v",
 			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
 		if len(unmapped) > 0 {
+			accProbeAnnotation("cumulative unmapped=%v extra=%v leaf=%v reportedExtra=%v reportedLeaf=%v", unmapped, extraFiles, leafFiles, probe.reportedExtra, probe.reportedLeaf)
 			return fmt.Errorf("container probe indeterminate after failed creates: cannot map new container(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
 		}
 		if len(extraFiles) > 0 && !probe.reportedExtra {
+			accProbeAnnotation("cumulative extra present-unreported=%v leaf=%v unmapped=%v", extraFiles, leafFiles, unmapped)
 			return fmt.Errorf("extra key container(s) %v present after failed creates and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", extraFiles, minted.ExtraThumbprint)
 		}
 		if len(leafFiles) > 0 && !probe.reportedLeaf {
+			accProbeAnnotation("cumulative leaf present-unreported=%v extra=%v unmapped=%v", leafFiles, extraFiles, unmapped)
 			return fmt.Errorf("leaf duplicate key container(s) %v present after failed creates and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", leafFiles, minted.Thumbprint)
 		}
 		return nil
@@ -1175,15 +1192,16 @@ func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 		}
 		probe.reportedExtra = testAccCleanupContextReportsThumb(ce.Context, minted.ExtraThumbprint)
 		probe.reportedLeaf = testAccCleanupContextReportsThumb(ce.Context, minted.Thumbprint)
-		// The guard-protected pre-existing leaf belongs in
-		// cleanup_skipped (its duplicate container is preserved
-		// by the pubkey guard, F02), never in failed/unsupported:
-		// naming it there would mean cleanup tried to delete a
-		// key backing a stored certificate.
-		for _, k := range []string{"cleanup_failed_thumbprints", "cleanup_unsupported_keys"} {
-			if testAccCleanupContextKeyReportsThumb(ce.Context, k, minted.Thumbprint) {
-				t.Errorf("cleanup reporting %s must not name the preserved pre-existing leaf %s (guard-protected duplicates belong in cleanup_skipped)", k, minted.Thumbprint)
-			}
+		// The leaf thumbprint may legitimately appear in
+		// cleanup_skipped (duplicate container guard-protected) or
+		// cleanup_failed (distinct duplicate container whose
+		// deletion could not be proven — present-and-reported is
+		// the #686 contract, and CheckDestroy proves the stored
+		// leaf kept its key). It must never appear in
+		// cleanup_unsupported_keys: the leaf is RSA, so an
+		// unsupported outcome would mean cleanup misrouted it.
+		if testAccCleanupContextKeyReportsThumb(ce.Context, "cleanup_unsupported_keys", minted.Thumbprint) {
+			t.Errorf("cleanup reporting cleanup_unsupported_keys must not name the RSA leaf %s", minted.Thumbprint)
 		}
 
 		after := testAccCertificateContainerSnapshot(t, c)
@@ -1191,12 +1209,15 @@ func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 		t.Logf("container probe after direct Create: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus-excluded(logged-only)=%v reportedExtra=%v reportedLeaf=%v",
 			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
 		if len(unmapped) > 0 {
+			accProbeAnnotation("direct unmapped=%v extra=%v leaf=%v reportedExtra=%v reportedLeaf=%v context=%v", unmapped, extraFiles, leafFiles, probe.reportedExtra, probe.reportedLeaf, ce.Context)
 			t.Fatalf("container probe indeterminate after direct Create: cannot map new container(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
 		}
 		if len(extraFiles) > 0 && !probe.reportedExtra {
+			accProbeAnnotation("direct extra present-unreported=%v leaf=%v context=%v", extraFiles, leafFiles, ce.Context)
 			t.Errorf("extra key container(s) %v present after direct Create and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", extraFiles, minted.ExtraThumbprint)
 		}
 		if len(leafFiles) > 0 && !probe.reportedLeaf {
+			accProbeAnnotation("direct leaf present-unreported=%v extra=%v context=%v", leafFiles, extraFiles, ce.Context)
 			t.Errorf("leaf duplicate key container(s) %v present after direct Create and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", leafFiles, minted.Thumbprint)
 		}
 	}()
