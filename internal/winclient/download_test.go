@@ -80,11 +80,39 @@ func TestPsInvokeDownloadHeaders(t *testing.T) {
 		t.Errorf("default User-Agent wiring missing:\n%s", withHeaders)
 	}
 	withoutHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "", "$false", "$out", 1048576)
-	if strings.Contains(withoutHeaders, "$__wcHeaders") {
-		t.Errorf("headers must be omitted when empty:\n%s", withoutHeaders)
+	// #617: $__wcHeaders is now ALWAYS emitted, as a $null reset when the
+	// caller supplies no headers: the persistent REPL would otherwise leak
+	// the previous call's hashtable into this download. The reset must
+	// precede any caller assignment and no DefaultRequestHeaders may be used.
+	if !strings.Contains(withoutHeaders, "$__wcHeaders = $null") {
+		t.Errorf("empty headersExpr must emit the $__wcHeaders = $null reset:\n%s", withoutHeaders)
+	}
+	if strings.Contains(withoutHeaders, "$__wcHeaders = @{") {
+		t.Errorf("empty headersExpr must not assign a hashtable literal:\n%s", withoutHeaders)
+	}
+	if strings.Contains(withoutHeaders, "DefaultRequestHeaders") {
+		t.Errorf("headers must never be replayed via DefaultRequestHeaders:\n%s", withoutHeaders)
 	}
 	if !strings.Contains(withoutHeaders, "TryAddWithoutValidation('User-Agent', 'PowerShell')") {
 		t.Errorf("default User-Agent must be sent even without caller headers:\n%s", withoutHeaders)
+	}
+	// The $null reset must come before the caller hashtable assignment so
+	// a stale REPL hashtable cannot survive into this call.
+	if nullIdx, assignIdx := strings.Index(withHeaders, "$__wcHeaders = $null"), strings.Index(withHeaders, "$__wcHeaders = @{A = 'b'}"); nullIdx < 0 || assignIdx < 0 || nullIdx > assignIdx {
+		t.Errorf("withHeaders: $null reset (%d) must precede assignment (%d):\n%s", nullIdx, assignIdx, withHeaders)
+	}
+	// headersExpr == $__wcHeaders (windows_file stdin hashtable): NO
+	// null-reset may be emitted, it would wipe the just-materialised
+	// hashtable the self-assignment then tries to keep (#617).
+	stdinHeaders := psInvokeDownload("'https://example.invalid/x.msi'", "$__wcHeaders", "$false", "$out", 1048576)
+	if strings.Contains(stdinHeaders, "$__wcHeaders = $null") {
+		t.Errorf("$__wcHeaders expr must not emit a null reset (would wipe stdin hashtable):\n%s", stdinHeaders)
+	}
+	if !strings.Contains(stdinHeaders, "$__wcHeaders = $__wcHeaders") {
+		t.Errorf("$__wcHeaders expr must keep the self-assignment:\n%s", stdinHeaders)
+	}
+	if strings.Contains(stdinHeaders, "DefaultRequestHeaders") {
+		t.Errorf("stdin headers must never go through DefaultRequestHeaders:\n%s", stdinHeaders)
 	}
 }
 
@@ -376,5 +404,137 @@ func TestDownloadFreeSpaceGuardKinds(t *testing.T) {
 		if !errors.Is(tc.err, tc.sent) {
 			t.Errorf("%s: errors.Is(%v, sentinel) must be true", tc.name, tc.err)
 		}
+	}
+}
+
+// #617 C2 (winclient half): RedactSourceURL strips userinfo, query and
+// fragment, keeps scheme/host (incl. port, bracketed IPv6) and escaped
+// path, and never echoes an unparseable input.
+func TestRedactSourceURL617(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"userinfo+query+fragment+port", "https://user:s3cret617@downloads.example:8443/pub/file.bin?sig=zzz617#frag", "https://downloads.example:8443/pub/file.bin"},
+		{"token-only userinfo", "https://token617@host.example/x", "https://host.example/x"},
+		{"ordinary https unchanged", "https://host.example/a/b.txt", "https://host.example/a/b.txt"},
+		{"ordinary http unchanged", "http://host.example/a/b.bin", "http://host.example/a/b.bin"},
+		{"signed query without userinfo", "https://cdn.example/f?sig=zzz617&exp=1", "https://cdn.example/f"},
+		{"fragment stripped", "https://host.example/f#frag617", "https://host.example/f"},
+		{"host only no path", "https://user:s3cret617@host.example", "https://host.example"},
+		{"escaped path preserved", "https://user:s3cret617@host.example/a%20b/c%2Fd?sig=zzz617", "https://host.example/a%20b/c%2Fd"},
+		{"ipv6 with port", "https://user:s3cret617@[2001:db8::1]:8443/f?sig=zzz617", "https://[2001:db8::1]:8443/f"},
+		{"ipv6 loopback no port", "http://user:s3cret617@[::1]/f", "http://[::1]/f"},
+		{"empty", "", "[invalid source_url]"},
+		{"invalid escape in path", "https://user:s3cret617@host.example/%zz?token=token617", "[invalid source_url]"},
+		{"unterminated ipv6", "http://[::1", "[invalid source_url]"},
+		{"relative path only", "/only/path?sig=zzz617", "[invalid source_url]"},
+		{"scheme but no host", "https:///path?sig=zzz617", "[invalid source_url]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactSourceURL(tc.raw)
+			if got != tc.want {
+				t.Errorf("RedactSourceURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			for _, secret := range []string{"s3cret617", "zzz617", "token617", "sig=", "frag617"} {
+				if strings.Contains(got, secret) {
+					t.Errorf("RedactSourceURL(%q) = %q leaks %q", tc.raw, got, secret)
+				}
+			}
+		})
+	}
+}
+
+// #617 C4 script pins (regression guards ONLY — these substrings prove the
+// generated PowerShell text, never Windows-host behaviour; the behavioural
+// proof for target mode is the LAB campaign listed in proof_gaps):
+// manual redirects, per-request headers, no DefaultRequestHeaders replay,
+// hostname-change / https->http strip condition, max-redirection throw.
+func TestPsInvokeDownload617ManualRedirectPins(t *testing.T) {
+	out := psInvokeDownload("'https://example.invalid/x.msi'", "@{A = 'b'}", "$false", "$out", 1048576)
+	for _, want := range []string{
+		"$__wcHandler.AllowAutoRedirect = $false",
+		"$__wcHandler.MaxAutomaticRedirections = 5",
+		"$__wcReq = New-Object System.Net.Http.HttpRequestMessage",
+		"$__wcReq.Headers.TryAddWithoutValidation([string]$__wcKey, [string]$__wcHeaders[$__wcKey])",
+		"if (-not $__wcStripHeaders -and $null -ne $__wcHeaders)",
+		"$__wcStripHeaders = $true",
+		"$__wcNextUrl.Host -ne $__wcCurrentUrl.Host -or ($__wcCurrentUrl.Scheme -eq 'https' -and $__wcNextUrl.Scheme -eq 'http')",
+		"if ($__wcCode -in 301,302,303,307,308)",
+		"throw 'download exceeded maximum redirections (5)'",
+		"$__wcClient.SendAsync($__wcReq",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("fragment missing %q:\n%s", want, out)
+		}
+	}
+	for _, notWant := range []string{
+		"DefaultRequestHeaders.TryAdd",
+		"$__wcClient.DefaultRequestHeaders",
+		"AllowAutoRedirect = $true",
+		"GetAsync",
+	} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("fragment must not contain %q:\n%s", notWant, out)
+		}
+	}
+}
+
+// #617: both rendered call sites (windows_file target mode and
+// windows_legacy_package) must carry the manual-redirect fragment, and
+// their Emit-Err url context must be the redacted rendering only. Script
+// pins only — lab proof is tracked separately (C4 proof_gap).
+func TestDownloadCallSites617RedactedContextAndManualRedirects(t *testing.T) {
+	secretURL := "https://user:s3cret617@dl.example:8443/pub/f.bin?sig=zzz617#frag"
+	fileScript, _, err := buildFileSetScript(FileInput{
+		Path:             `C:\f.bin`,
+		DownloadOnTarget: true,
+		SourceURL:        secretURL,
+		SourceURLSHA256:  "sha256:deadbeef",
+	})
+	if err != nil {
+		t.Fatalf("buildFileSetScript: %v", err)
+	}
+	lpScript := lpCreateScript()
+
+	for name, rendered := range map[string]string{"windows_file": fileScript, "windows_legacy_package": lpScript} {
+		for _, want := range []string{
+			"$__wcHandler.AllowAutoRedirect = $false",
+			"$__wcReq.Headers.TryAddWithoutValidation",
+			"$__wcNextUrl.Host -ne $__wcCurrentUrl.Host",
+			"throw 'download exceeded maximum redirections (5)'",
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("%s: rendered script missing %q", name, want)
+			}
+		}
+		if strings.Contains(rendered, "DefaultRequestHeaders.TryAdd") {
+			t.Errorf("%s: rendered script must not replay headers via DefaultRequestHeaders", name)
+		}
+	}
+
+	// windows_file Emit-Err context: redacted URL literal only. (The raw
+	// URL necessarily still appears in the download expression itself, so
+	// this pin targets the Emit-Err snippet, not the whole script.)
+	wantCtx := "Emit-Err 'download_failed' $_.Exception.Message @{ url = 'https://dl.example:8443/pub/f.bin' }"
+	if !strings.Contains(fileScript, wantCtx) {
+		t.Errorf("windows_file Emit-Err context must be the redacted URL %q:\n%s", wantCtx, fileScript)
+	}
+	// windows_legacy_package: context uses $__lpRedacted built from
+	// Authority (no userinfo) + AbsolutePath (no query/fragment).
+	for _, want := range []string{
+		"$__lpU.Authority",
+		"$__lpU.AbsolutePath",
+		"@{ url = $__lpRedacted }",
+		"'[invalid source_url]'",
+	} {
+		if !strings.Contains(lpScript, want) {
+			t.Errorf("windows_legacy_package: missing redacted-context pin %q", want)
+		}
+	}
+	if strings.Contains(lpScript, "@{ url = ([string]$cfg.source_url) }") {
+		t.Error("windows_legacy_package: Emit-Err context must not interpolate the raw source_url")
 	}
 }
