@@ -1,0 +1,20 @@
+issue: 687
+resource: windows_winget_package
+tier: B
+tested_commit: a3aec0ee8487fe2c8867f71033050548994d1623
+branch: fix/issue-687-2612281041
+run_id: "2612281131"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: "Windows Server 2025 Standard build 26100.33438, PowerShell 5.1.26100.33438"
+  terraform_version: "1.16.5"
+scenarios: []
+criteria:
+  - id: C3
+    text: "Docs for winget/legacy/language_pack/feature mention new error kinds and any remaining limitation; docs-drift clean."
+    tier: C
+    verdict: proven_unit
+    proof: "C3-only sibling evidence directed by acc/evidence-verifier (work/fix-687/evidence.yaml in run work/fix-687/acc/feature/2612281131): audit_report.yaml attempt 3 go generate x2 (Terraform 1.13.5) drift_clean=true; docs/resources/winget_package.md mentions uninstall_not_converged (#652 error kind). No lab scenario for this resource (docs-text-only change in #687; behaviour unchanged). Issue-level closes_allowed remains false (primary windows_feature evidence file; C1/C2 not_proven)."
+closes_allowed: false
+leftovers: []
