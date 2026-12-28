@@ -273,7 +273,10 @@ const psFileAcquireStdinHeaders = `      try {
 //
 // Headers are NOT a placeholder here: they arrive as JSON on stdin (see
 // psFileAcquireStdinHeaders) and are passed to the shared fragment as the
-// $__wcHeaders variable. Only the URL (non-secret) is interpolated.
+// $__wcHeaders variable. The URL is interpolated for the download itself;
+// the error context uses a separate redacted rendering (scheme, host and
+// path only — see RedactSourceURL) so userinfo/query/fragment can never
+// reach the Emit-Err envelope (#617).
 //
 // The download itself is psInvokeDownload (see download.go): a single
 // TLS-safe implementation shared with windows_legacy_package, honouring
@@ -289,10 +292,13 @@ const psFileAcquireDownload = `      try {
 
 // psFileAcquireDownloadBody renders psFileAcquireDownload for one download:
 // TLS handling comes from the shared helper, headers/skip expressions from
-// the caller.
-func psFileAcquireDownloadBody(urlExpr, headersExpr, skipTLSExpr string) string {
+// the caller. urlExpr is the (original) URL expression the download
+// fetches; redactedURLExpr is interpolated ONLY into the Emit-Err context
+// and must be a redacted rendering (see RedactSourceURL) so credentials in
+// userinfo or signed query strings never reach an error (#617).
+func psFileAcquireDownloadBody(urlExpr, redactedURLExpr, headersExpr, skipTLSExpr string) string {
 	return strings.NewReplacer(
-		"@@URL@@", urlExpr,
+		"@@URL@@", redactedURLExpr,
 		"@@DOWNLOAD@@", psInvokeDownload(urlExpr, headersExpr, skipTLSExpr, "$tmp", targetDownloadMaxBytes),
 	).Replace(psFileAcquireDownload)
 }
@@ -483,8 +489,9 @@ func buildFileSetScript(input FileInput) (script, stdin string, err error) {
 				Message: `download_on = "target" requires source_url_sha256: without a pinned checksum the provider cannot verify what the host downloaded`}
 		}
 		// source_url_headers is Sensitive: it travels as JSON on stdin,
-		// never as an embedded hashtable literal. The URL itself is not
-		// secret and stays in the script body.
+		// never as an embedded hashtable literal. The URL stays in the
+		// script body for the download itself, but the error context
+		// interpolates only its redacted form (#617).
 		headersJSON, merr := json.Marshal(input.SourceURLHeaders)
 		if merr != nil {
 			return "", "", &FileError{Resource: "windows_file", Kind: FileErrorInvalidInput,
@@ -492,6 +499,7 @@ func buildFileSetScript(input FileInput) (script, stdin string, err error) {
 		}
 		acquire = psFileAcquireStdinHeaders + "\n" + psFileAcquireDownloadBody(
 			psQuote(input.SourceURL),
+			psQuote(RedactSourceURL(input.SourceURL)),
 			"$__wcHeaders",
 			"$"+psBool(input.SourceURLInsecureSkipVerify),
 		)

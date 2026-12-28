@@ -120,14 +120,17 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.RegexMatches(regexp.MustCompile(`(?i)^https?://`), "must be an http:// or https:// URL"),
+					sourceURLNoUserinfoValidator{detail: "source_url must not contain userinfo (credentials in URL); put credentials in source_url_headers instead (for example an Authorization header), so secrets stay Sensitive and out of state, plans and logs."},
 				},
 				Description: "HTTP(S) URL of the content to deploy. An http:// URL requires source_url_sha256: " +
 					"without integrity verification anyone on the network path can substitute the payload before it is written to the host. " +
-					"Even over HTTPS, always pin source_url_sha256 so a compromised mirror or account cannot ship a trojaned payload unnoticed.",
+					"Even over HTTPS, always pin source_url_sha256 so a compromised mirror or account cannot ship a trojaned payload unnoticed. " +
+					"Credentials in the URL (userinfo) are rejected — use source_url_headers instead; errors only ever show the redacted URL (scheme, host and path), and configured headers are not forwarded on redirects to a different hostname or an https -> http downgrade.",
 				MarkdownDescription: "HTTP(S) URL of the content to deploy.\n\n" +
 					"**Threat model:** an `http://` URL **requires** `source_url_sha256`: without integrity verification " +
 					"anyone on the network path can substitute the payload before it is written to the host. " +
-					"Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed.",
+					"Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed. " +
+					"Credentials in the URL (userinfo) are rejected — use `source_url_headers` instead; errors only ever show the redacted URL (scheme, host and path), and configured headers are not forwarded on redirects to a different hostname or an https -> http downgrade.",
 			},
 			"source_url_sha256": schema.StringAttribute{
 				Optional: true,

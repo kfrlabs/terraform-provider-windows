@@ -13,9 +13,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -135,11 +137,41 @@ func readLocalSource(path string) ([]byte, error) {
 // timeouts the apply path puts on ctx) and retries transient failures —
 // transport errors and HTTP 5xx — up to fileDownloadAttempts total tries.
 // Permanent failures (invalid URL, HTTP 4xx, oversized body) fail fast.
+//
+// Every error leaving this function carries only the redacted URL
+// (winclient.RedactSourceURL: scheme, host and path — never userinfo, query
+// or fragment), including errors derived from *url.Error (#617). On a
+// redirect to a different hostname, or an https -> http downgrade, the
+// configured source_url_headers are stripped from the redirected request;
+// same-hostname redirects keep them.
 func downloadSource(ctx context.Context, url string, headers map[string]string, insecureSkipVerify bool) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, fileDownloadTimeout)
 	defer cancel()
 
-	client := &http.Client{Timeout: fileDownloadTimeout}
+	redacted := winclient.RedactSourceURL(url)
+
+	client := &http.Client{
+		Timeout: fileDownloadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				// Message deliberately contains no URL from the
+				// redirect chain (Go wraps this error in a
+				// *url.Error, which downloadSource sanitises).
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) == 0 {
+				return nil
+			}
+			prev := via[len(via)-1]
+			if !strings.EqualFold(req.URL.Hostname(), prev.URL.Hostname()) ||
+				(strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) {
+				for k := range headers {
+					req.Header.Del(k)
+				}
+			}
+			return nil
+		},
+	}
 	if insecureSkipVerify {
 		// Clone the default transport so proxy settings (HTTP_PROXY,
 		// HTTPS_PROXY, NO_PROXY) and other defaults survive the opt-out.
@@ -148,7 +180,7 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 		// data-exfiltration surprise.
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok || base == nil {
-			return nil, fmt.Errorf("invalid source_url %q: cannot configure insecure transport", url)
+			return nil, fmt.Errorf("invalid source_url %q: cannot configure insecure transport", redacted)
 		}
 		cloned := base.Clone()
 		cloned.TLSClientConfig = &tls.Config{
@@ -163,7 +195,10 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 	for attempt := 1; attempt <= fileDownloadAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 		if err != nil {
-			return nil, fmt.Errorf("invalid source_url %q: %w", url, err)
+			// Never wrap the parse error: its message embeds the raw
+			// URL (possibly with userinfo/query). Report a generic
+			// reason against the redacted URL instead (#617).
+			return nil, fmt.Errorf("invalid source_url %q: invalid URL", redacted)
 		}
 		req.Header.Set("User-Agent", fileUserAgent)
 		for k, v := range headers {
@@ -172,9 +207,9 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 
 		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = fmt.Errorf("downloading %q failed: %w", url, err)
+			lastErr = fmt.Errorf("downloading %q failed: %w", redacted, sanitizeDownloadError(err, url, redacted))
 		} else {
-			body, retryable, readErr := readDownloadBody(resp, url)
+			body, retryable, readErr := readDownloadBody(resp, redacted)
 			_ = resp.Body.Close()
 			if readErr == nil {
 				return body, nil
@@ -196,12 +231,51 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 	return nil, lastErr
 }
 
+// sanitizeDownloadError rebuilds a *url.Error returned by client.Do so
+// neither its URL field nor its message can leak the raw source_url
+// (#617): the URL is replaced by redacted, and the wrapped error's message
+// is scrubbed of both the raw URL and the URL Go recorded (the latter
+// differs after redirects and keeps the username/query even though Go
+// strips the password). The wrapped error is kept verbatim when its
+// message contains neither string, preserving errors.Is behaviour for
+// context cancellation and similar; a scrubbed message replaces it.
+// Non-URL errors pass through unless they embed the raw URL.
+func sanitizeDownloadError(err error, rawURL, redacted string) error {
+	scrub := func(msg string) string {
+		if rawURL != "" {
+			msg = strings.ReplaceAll(msg, rawURL, redacted)
+		}
+		return msg
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		inner := uerr.Err
+		if inner != nil {
+			msg := inner.Error()
+			scrubbed := scrub(msg)
+			if uerr.URL != "" && uerr.URL != rawURL {
+				scrubbed = strings.ReplaceAll(scrubbed, uerr.URL, redacted)
+			}
+			if scrubbed != msg {
+				inner = errors.New(scrubbed)
+			}
+		}
+		return &url.Error{Op: uerr.Op, URL: redacted, Err: inner}
+	}
+	if rawURL != "" && strings.Contains(err.Error(), rawURL) {
+		return errors.New(scrub(err.Error()))
+	}
+	return err
+}
+
 // readDownloadBody consumes a download response. The retryable flag reports
 // whether the caller should try again: HTTP 5xx only. Every other failure —
 // 4xx, an unreadable body, or a body past the size cap — is permanent.
-func readDownloadBody(resp *http.Response, url string) (body []byte, retryable bool, err error) {
+// redactedURL must already be redacted (winclient.RedactSourceURL): it is
+// embedded verbatim in every error this helper returns (#617).
+func readDownloadBody(resp *http.Response, redactedURL string) (body []byte, retryable bool, err error) {
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		err = fmt.Errorf("downloading %q returned HTTP %d", url, resp.StatusCode)
+		err = fmt.Errorf("downloading %q returned HTTP %d", redactedURL, resp.StatusCode)
 		return nil, resp.StatusCode >= 500, err
 	}
 
@@ -209,11 +283,11 @@ func readDownloadBody(resp *http.Response, url string) (body []byte, retryable b
 	// without buffering the whole thing.
 	body, err = io.ReadAll(io.LimitReader(resp.Body, winclient.FileMaxContentBytes+1))
 	if err != nil {
-		return nil, false, fmt.Errorf("reading body of %q failed: %w", url, err)
+		return nil, false, fmt.Errorf("reading body of %q failed: %w", redactedURL, err)
 	}
 	if int64(len(body)) > winclient.FileMaxContentBytes {
 		return nil, false, fmt.Errorf("%q returned more than the %d byte limit of windows_file; consider download_on = \"target\"",
-			url, winclient.FileMaxContentBytes)
+			redactedURL, winclient.FileMaxContentBytes)
 	}
 	return body, false, nil
 }
