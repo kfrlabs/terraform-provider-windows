@@ -1010,7 +1010,7 @@ func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
 	hostileDetach.HostHeader = bt
 
 	const detachGate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'detach' -and $OldThumb -ne '') {"
-	const keepFallback = "elseif ($ThumbMode -eq 'keep') { $vThumbOut = $OldThumb; $vStoreOut = $OldStore }"
+	const keepFallback = "elseif ($ThumbMode -eq 'keep') {\n        $vThumbOut = $OldThumb; $vStoreOut = $OldStore"
 	const bindFallback = "if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }"
 
 	for _, tc := range []struct {
@@ -1062,14 +1062,22 @@ func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
 			if gateIdx < 0 || jobIdx <= gateIdx || removeIdx <= jobIdx {
 				t.Errorf("detach-clear must be gated before Remove-WebBinding (gate=%d job=%d remove=%d)", gateIdx, jobIdx, removeIdx)
 			}
-			// Cert-check, SSL-check, bind block and the fallback all
-			// gate on bind mode; keep/detach assignments leave them inert.
-			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 4 {
-				t.Errorf("bind gates = %d, want at least 4 (cert-check, ssl-check, bind block, fallback)", n)
+			// Cert-check, SSL-check and the bind block gate on the
+			// effective bind (#690 review loop 1: $EffBind covers bind
+			// mode and the keep-mode SNI migration; the fragments and
+			// the bind block use $EffThumb/$EffStore), while the XML
+			// fallback still gates on $ThumbMode 'bind'. Keep/detach
+			// assignments leave the effective-bind gates inert ($EffBind
+			// seeds from $ThumbMode in bindingScriptVars).
+			if n := strings.Count(script, "if ($EffBind) {"); n < 3 {
+				t.Errorf("effective-bind gates = %d, want at least 3 (cert-check, ssl-check, bind block)", n)
+			}
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 1 {
+				t.Errorf("bind-mode fallback gate = %d, want at least 1", n)
 			}
 			if tc.wantMode == "bind" {
-				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
-				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
+				bindIdx := strings.Index(script, "if ($EffBind) {")
+				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($EffThumb, $EffStore)")
 				if bindIdx < 0 || freshIdx <= bindIdx {
 					t.Errorf("bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
 				}
@@ -1203,11 +1211,16 @@ func TestIISBindingCreate_ThumbMode(t *testing.T) {
 					t.Errorf("create script must emit exactly one mode (%q), found %q too", tc.wantMode, other)
 				}
 			}
-			// Cert-check, SSL-check, the bind block and the XML
-			// read-back fallback all gate on bind mode — a detach-mode
-			// create therefore binds nothing.
-			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 4 {
-				t.Errorf("create bind gates = %d, want at least 4 (cert-check, ssl-check, bind block, fallback)", n)
+			// Cert-check and SSL-check gate on the effective bind
+			// ($EffBind, seeded from $ThumbMode in bindingScriptVars;
+			// #690 review loop 1), the bind block and the XML read-back
+			// fallback on $ThumbMode 'bind' — a detach-mode create
+			// therefore binds nothing either way.
+			if n := strings.Count(script, "if ($EffBind) {"); n < 2 {
+				t.Errorf("create effective-bind gates = %d, want at least 2 (cert-check, ssl-check)", n)
+			}
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 2 {
+				t.Errorf("create bind gates = %d, want at least 2 (bind block, fallback)", n)
 			}
 			if tc.wantMode == iisBindingThumbModeBind {
 				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
@@ -1636,7 +1649,7 @@ func TestIISBindingUpdate_HostilePathAvoidsThrowingGetters(t *testing.T) {
 		"Get-BindingData $Name $Protocol $BindingInfo",
 		"$freshHostile",
 		"$boundOk",
-		"$sThumb -ne $Thumb",
+		"$sThumb -ne $EffThumb",
 		"$sniWantedUpdate",
 		"$sHost -eq $WantedHost",
 		"$detachErr",

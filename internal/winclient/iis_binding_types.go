@@ -574,6 +574,15 @@ type WindowsIISBindingClient interface {
 	// Update applies only the in-place fields (RequireSNI plus the
 	// certificate pair) to the named binding and returns the read-back
 	// state. A missing site or binding yields site_not_found/not_found.
+	// Certificate tri-state contract (#690): in.CertificateThumbprint nil
+	// means keep on Update (no certificate change: the bound SslBinding is
+	// left intact, except that an SNI-bit flip re-binds the observed old
+	// pair under the new sslcert key and verifies it fail-loud) and
+	// detach-equivalent on Create (a fresh binding binds nothing); a
+	// pointer to "" (or whitespace only) means explicit detach, which
+	// clears the HTTP.sys entry before the re-add and is refused on https
+	// (#661, except the certless hostile-SNI shape); a pointer to a
+	// thumbprint means bind ((re-)bind the configured pair).
 	Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Delete removes the certificate binding (when https) and then the

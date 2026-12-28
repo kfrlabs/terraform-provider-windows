@@ -16,7 +16,11 @@
 // never re-written; the certificate tri-state is threaded to the script as
 // $ThumbMode alongside $Thumb (#690): keep (nil thumbprint) leaves the
 // HTTP.sys SslBinding intact so the re-added binding re-inherits the bound
-// certificate, a genuine detach (pointer to "") clears it first so the
+// certificate — pure-skip only while the SNI bit is unchanged; an SNI flip
+// changes the sslcert key (ipport <-> hostnameport), so keep then re-binds
+// the observed old pair under the new key through the bind machinery and
+// verifies it fail-loud at read-back (#690 review loop 1) — a genuine
+// detach (pointer to "") clears it first so the
 // re-added binding cannot re-inherit it, and bind (re-)binds the configured
 // thumbprint; same applicationHost.config
 // removal fallback as Delete). Delete removes the SSL certificate first
@@ -281,17 +285,18 @@ try { Write-Heartbeat 'get' } catch {}
 `
 
 // iisBindingSSLCheckFragment emits the HTTP.sys SSL ownership pre-checks
-// for an https binding that will carry a certificate ($ThumbMode 'bind').
-// Keep and detach modes carry no new certificate, so they skip the clash
-// checks entirely (#690).
+// for an https binding that will carry a certificate ($EffBind: bind mode,
+// or keep mode with an SNI-bit flip re-binding the observed old pair under
+// the new sslcert key, #690 review loop 1). Pure-skip keep and detach
+// modes carry no new certificate, so they skip the clash checks entirely.
 // The check runs over the $allBound enumeration plus a direct
 // IIS:\SslBindings lookup (IPAddress/Port/Thumbprint only — the stable
 // properties) so a stale sslcert with no live binding still conflicts
 // instead of failing later inside AddSslCertificate. $BindingInfo,
-// $WantedIP, $WantedHost and $Thumb are script variables set by the caller;
-// $ExcludeSelf skips the caller's own binding on the Update path.
+// $WantedIP, $WantedHost and $EffThumb are script variables set by the
+// caller; $ExcludeSelf skips the caller's own binding on the Update path.
 const iisBindingSSLCheckFragment = `
-if ($ThumbMode -eq 'bind') {
+if ($EffBind) {
   $sniWanted = (($SslFlags -band 1) -ne 0)
   foreach ($e in $allBound) {
     if ([string]$e.protocol -ne 'https') { continue }
@@ -300,13 +305,13 @@ if ($ThumbMode -eq 'bind') {
     if ($ExcludeSelf -and [string]$e.site -eq $Name -and [string]$e.protocol -eq $Protocol -and [string]$e.ip -eq $WantedIP -and [int]$e.port -eq $Port -and [string]$e.host_header -eq $WantedHost) { continue }
     $eSni = (([int]$e.ssl_flags -band 1) -ne 0)
     if ($sniWanted -and $eSni) {
-      if ([string]$e.host_header -eq $WantedHost -and [string]$e.cert_hash -ne '' -and [string]$e.cert_hash -ne $Thumb) {
+      if ([string]$e.host_header -eq $WantedHost -and [string]$e.cert_hash -ne '' -and [string]$e.cert_hash -ne $EffThumb) {
         Emit-Err 'ssl_binding_conflict' ('Another SNI binding for host ''' + $WantedHost + ''' on ' + $WantedIP + ':' + $Port + ' already uses a different certificate. Use the same certificate or a different host/port.') @{ site_name = $Name; binding_information = $BindingInfo }
         return
       }
       continue
     }
-    if ([string]$e.cert_hash -ne '' -and [string]$e.cert_hash -ne $Thumb) {
+    if ([string]$e.cert_hash -ne '' -and [string]$e.cert_hash -ne $EffThumb) {
       Emit-Err 'ssl_binding_conflict' ('The SSL binding for ' + $WantedIP + ':' + $Port + ' already carries a different certificate (used by site ''' + [string]$e.site + '''). Use the same certificate or a different IP/port.') @{ site_name = $Name; binding_information = $BindingInfo; conflicting_site = [string]$e.site }
       return
     }
@@ -320,7 +325,7 @@ if ($ThumbMode -eq 'bind') {
     if (-not $ipMatch) { continue }
     $sThumb = ''
     try { $sThumb = [string]$s.Thumbprint } catch {}
-    if ($sThumb -ne '' -and $sThumb -ne $Thumb) {
+    if ($sThumb -ne '' -and $sThumb -ne $EffThumb) {
       Emit-Err 'ssl_binding_conflict' ('The SSL binding for ' + $WantedIP + ':' + $Port + ' already carries a different certificate. Use the same certificate or a different IP/port.') @{ site_name = $Name; binding_information = $BindingInfo }
       return
     }
@@ -328,22 +333,25 @@ if ($ThumbMode -eq 'bind') {
 }
 `
 
-// iisBindingCertCheckFragment verifies the configured certificate exists
+// iisBindingCertCheckFragment verifies the effective certificate exists
 // in Cert:\LocalMachine\<store> and carries a private key. Certificates
 // are managed by windows_certificate and are never created implicitly.
-// The check runs only in bind mode ($ThumbMode 'bind'): keep mode verifies
-// nothing (no certificate change) and detach mode removes rather than
-// binds (#690).
+// The check runs only on an effective bind ($EffBind: bind mode, or keep
+// mode with an SNI-bit flip verifying the observed old pair before it is
+// re-bound under the new sslcert key, #690 review loop 1): pure-skip keep
+// verifies nothing (no certificate change) and detach mode removes rather
+// than binds (#690). Comparisons and messages use $EffThumb/$EffStore so
+// the migration path checks the old pair, not the empty keep $Thumb.
 const iisBindingCertCheckFragment = `
-if ($ThumbMode -eq 'bind') {
-  $certPath = ('Cert:\LocalMachine\' + $Store)
-  $cert = Get-ChildItem $certPath -ErrorAction Stop | Where-Object { $_.Thumbprint -eq $Thumb }
+if ($EffBind) {
+  $certPath = ('Cert:\LocalMachine\' + $EffStore)
+  $cert = Get-ChildItem $certPath -ErrorAction Stop | Where-Object { $_.Thumbprint -eq $EffThumb }
   if (-not $cert) {
-    Emit-Err 'certificate_not_found' ('Certificate ' + $Thumb + ' was not found in ' + $certPath + ' (manage it with the windows_certificate resource; it is never created implicitly).') @{ site_name = $Name; thumbprint = $Thumb; store = $Store }
+    Emit-Err 'certificate_not_found' ('Certificate ' + $EffThumb + ' was not found in ' + $certPath + ' (manage it with the windows_certificate resource; it is never created implicitly).') @{ site_name = $Name; thumbprint = $EffThumb; store = $EffStore }
     return
   }
   if (-not $cert.HasPrivateKey) {
-    Emit-Err 'certificate_no_private_key' ('Certificate ' + $Thumb + ' in ' + $certPath + ' has no private key: HTTP.sys cannot serve TLS without one.') @{ site_name = $Name; thumbprint = $Thumb; store = $Store }
+    Emit-Err 'certificate_no_private_key' ('Certificate ' + $EffThumb + ' in ' + $certPath + ' has no private key: HTTP.sys cannot serve TLS without one.') @{ site_name = $Name; thumbprint = $EffThumb; store = $EffStore }
     return
   }
 }
@@ -877,7 +885,12 @@ func iisBindingThumbMode(in IISBindingInput, nilMode string) string {
 // explicit nil contract (#690): Update passes keep (nil means "no
 // certificate change"), while Create passes detach (a fresh binding has
 // no certificate to keep, and detach on Create binds nothing — the same
-// script outcome as before the tri-state was threaded).
+// script outcome as before the tri-state was threaded). The template also
+// seeds the effective-bind variables the shared fragments gate on:
+// $EffThumb/$EffStore default to $Thumb/$Store, $EffBind is true exactly
+// in bind mode, and $KeepMigrate starts false — the Update script flips
+// all three when a keep-mode SNI flip must re-bind the observed old pair
+// under the new sslcert key (#690 review loop 1).
 func bindingScriptVars(in IISBindingInput, excludeSelf bool, nilThumbMode string) string {
 	thumb := ""
 	if in.CertificateThumbprint != nil {
@@ -910,6 +923,10 @@ $SslFlags = %d
 $Thumb = %s
 $ThumbMode = %s
 $Store = %s
+$EffThumb = $Thumb
+$EffStore = $Store
+$EffBind = ($ThumbMode -eq 'bind')
+$KeepMigrate = $false
 $ExcludeSelf = %s
 `,
 		psQuote(in.SiteName),
@@ -1367,12 +1384,25 @@ try {
 // CertificateThumbprint leaves the certificate untouched; a pointer to ""
 // removes it; a pointer to a thumbprint (re-)binds it. The tri-state is
 // threaded into the script as $ThumbMode alongside $Thumb (#690): keep
-// (nil) skips every SslBinding mutation — no detach-clear, no bind — so
-// the remove plus re-add leaves the HTTP.sys entry intact and the
-// re-added binding re-inherits the bound certificate, and the read-back
-// reports the observed old thumbprint/store; detach (pointer to "",
-// including whitespace-only) clears the SslBinding before the removal
-// exactly as before; bind (re-)binds the configured thumbprint. #661: on
+// (nil) skips the detach-clear and stays pure-skip while the SNI bit is
+// unchanged — the remove plus re-add leaves the HTTP.sys entry intact and
+// the re-added binding re-inherits the bound certificate, and the
+// read-back reports the observed old thumbprint/store. An SNI flip
+// changes the sslcert key (ipport <-> hostnameport), so pure-skip would
+// strand the entry under the old key while the re-added binding sits
+// certless under the new one: keep with a non-empty observed old
+// thumbprint whose SNI bit flips therefore re-binds the old pair under
+// the new key through the bind machinery ($EffBind/$EffThumb/$EffStore:
+// cert check, SSL ownership check, bind block and its B1 hostile gate),
+// and the final read-back fails loud (unknown, naming update-readback)
+// when https keep had a bound certificate yet verifies empty — it never
+// succeeds certless (#690 review loop 1). On the hostile read-back path
+// a scan-defaulted empty old thumbprint is never projected as observed
+// on https: the bound pair is verified through a netsh http show sslcert
+// scrape (Create-style, endpoint-aware) or the update fails loud.
+// Detach (pointer to "", including whitespace-only) clears the
+// SslBinding before the removal exactly as before; bind (re-)binds the
+// configured thumbprint. #661: on
 // https an explicit "" detach is refused before dispatch unless the
 // certless hostile-SNI shape applies — https needs a certificate, so
 // detaching the last one would leave a certless https binding. A detach clears the
@@ -1428,6 +1458,18 @@ $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
+$OldSni = (([int]$OldFlags -band 1) -ne 0)
+$NewSni = (([int]$SslFlags -band 1) -ne 0)
+# #690 review loop 1 (Finding 1): keep is pure-skip only while the SNI bit
+# is unchanged. A flip changes the HTTP.sys sslcert key (ipport to
+# hostnameport or back), so the untouched entry would stay under the old
+# key and the re-added binding would sit certless under the new key.
+# Re-bind the observed old pair under the NEW key through the bind
+# machinery: flipping $EffThumb/$EffStore/$EffBind here (before the
+# cert-check and SSL-check fragments run) parameterises those fragments
+# and the bind block below on the old pair, B1 hostile gate included.
+$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))
+if ($KeepMigrate) { $EffThumb = $OldThumb; $EffStore = $OldStore; $EffBind = $true }
 # F20/F12 phase tag (update): the two catches below share one step shape
 # across detach-clear, remove and re-add. The tag names the throwing phase
 # in the step string without changing any trigger, classification or retry:
@@ -1437,13 +1479,15 @@ $updatePhase = 'pre'
 `
 	// NOTE: the certificate tri-state is threaded script-side as $ThumbMode
 	// alongside $Thumb (#690): nil dispatches as keep (empty $Thumb, no
-	// SslBinding mutation, read-back reports $OldThumb/$OldStore), a
-	// pointer to "" (or whitespace) as detach (empty $Thumb, detach-clear
-	// runs), and a thumbprint as bind (non-empty $Thumb, bind block runs).
-	// An empty $Thumb alone therefore no longer decides anything on this
-	// path — $ThumbMode does. The Go layer still decides whether the
-	// certificate pair participates by comparing plan against prior state
-	// and only calling Update when it does.
+	// detach-clear, read-back reports $OldThumb/$OldStore; an SNI-bit flip
+	// with a bound old pair additionally flips $EffBind so the old pair is
+	// re-bound under the new key — see $KeepMigrate above), a pointer to ""
+	// (or whitespace) as detach (empty $Thumb, detach-clear runs), and a
+	// thumbprint as bind (non-empty $Thumb, bind block runs). An empty
+	// $Thumb alone therefore no longer decides anything on this path —
+	// $ThumbMode (and, for the migration, $KeepMigrate) does. The Go layer
+	// still decides whether the certificate pair participates by comparing
+	// plan against prior state and only calling Update when it does.
 	script += iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + fmt.Sprintf(`
 $wantedBI = Get-BindingParts $BindingInfo
 $escSite = Escape-BindingWildcard $Name
@@ -1454,8 +1498,10 @@ try {
   # alone leaves the entry behind, so a genuine detach ($ThumbMode
   # 'detach') would let the re-added binding silently re-inherit the old
   # certificate. Keep mode ($ThumbMode 'keep', #690) skips this clear
-  # entirely: the entry stays intact and the re-added binding re-inherits
-  # the still-bound certificate on purpose. Best-effort on
+  # entirely in every keep shape: the entry stays intact (an SNI-flip
+  # migration re-binds the old pair under the new key after the re-add
+  # instead of clearing here), and without a flip the re-added binding
+  # re-inherits the still-bound certificate on purpose. Best-effort on
   # the resolvable path: never fails the update itself. On a hostile
   # enumeration (the binding object cannot be resolved, so the clear above
   # never ran) the entry is removed directly via IIS:\SslBindings instead;
@@ -1674,7 +1720,10 @@ try {
       }
     }
     $updatePhase = 'bind'
-    if ($ThumbMode -eq 'bind') {
+    # $EffBind covers bind mode and the keep-mode SNI migration (#690
+    # review loop 1): both bind $EffThumb/$EffStore under the NEW flags
+    # key through this one block, B1 hostile gate included.
+    if ($EffBind) {
       # Tolerant fresh resolution: the enumeration itself throws Value-range
       # on hostile siblings (F12/F13 family). One bounded retry after a short
       # settle keeps a transient enumeration from failing an otherwise good
@@ -1712,7 +1761,7 @@ try {
         }
       }
       if ($fresh) {
-        $fresh.AddSslCertificate($Thumb, $Store)
+        $fresh.AddSslCertificate($EffThumb, $EffStore)
       } elseif ($freshHostile) {
         # B1: gate the skip on non-SNI, or on an SNI hostname match when the
         # SslBindings entry exposes one; otherwise fail loud (see above).
@@ -1727,8 +1776,7 @@ try {
           if (-not $ipMatch) { continue }
           $sThumb = ''
           try { $sThumb = [string]$s.Thumbprint } catch { continue }
-          if ($sThumb -eq '' -or $sThumb -ne $Thumb) { continue }
-          if (-not $sniWantedUpdate) { $boundOk = $true; break }
+          if ($sThumb -eq '' -or $sThumb -ne $EffThumb) { continue }
           $sHost = ''
           try {
             $sPropNames = @($s.PSObject.Properties | ForEach-Object { $_.Name })
@@ -1736,6 +1784,13 @@ try {
               if ($sPropNames -contains $sHn) { $sHv = [string]$s.$sHn; if ($sHv -ne '') { $sHost = $sHv; break } }
             }
           } catch {}
+          # Key-aware gate (#690 review loop 1): a hostnameport entry (host
+          # exposed) must not prove the non-SNI ipport key — that is exactly
+          # the SNI-to-non-SNI keep migration, where only the old hostname
+          # entry exists. An ipport entry exposes no host, so $sHost -eq ''
+          # keeps the previous non-SNI verdict; SNI still requires the
+          # hostname match below.
+          if (-not $sniWantedUpdate) { if ($sHost -eq '') { $boundOk = $true; break } else { continue } }
           if ($sHost -ne '' -and $sHost -eq $WantedHost) { $boundOk = $true; break }
         }
         if (-not $boundOk) { throw ('the re-added binding cannot be resolved through WebAdministration for this host header (hostile-header limitation; Value does not fall within the expected range) and no matching HTTP.sys SSL binding was found for ' + $WantedIP + ':' + $Port) }
@@ -1789,10 +1844,65 @@ try {
       $vThumbOut = ''
       $vStoreOut = ''
       # #690: bind reports the just-bound pair, keep reports the observed
-      # old pair (the SslBinding entry was left intact and re-inherited),
-      # detach reports ''.
+      # old pair (the SslBinding entry was left intact and re-inherited, or
+      # re-bound under the new key by the migration), detach reports ''.
       if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }
-      elseif ($ThumbMode -eq 'keep') { $vThumbOut = $OldThumb; $vStoreOut = $OldStore }
+      elseif ($ThumbMode -eq 'keep') {
+        $vThumbOut = $OldThumb; $vStoreOut = $OldStore
+        # #690 review loop 1 (Finding 3): on hostile https bindings the
+        # scan certificate getter throws and defaults to '', so an empty
+        # $OldThumb here may be a scan-defaulted lie while a certificate
+        # is still bound. Never project that '' as observed: verify the
+        # bound pair through a Create-style netsh http show sslcert scrape
+        # (endpoint-aware for the NEW key, labels locale-dependent but the
+        # endpoint value and the 40-hex thumbprint are not), or fail loud
+        # when the scrape is unavailable. A nonempty scrape with no
+        # endpoint block proves '' through the scrape itself (the certless
+        # hostile-SNI shape). Scoped to https keep on this fallback path:
+        # a nonempty $OldThumb came from a successful scan getter, and
+        # the live read-back above stays authoritative when it succeeded.
+        if ($Protocol -eq 'https' -and $OldThumb -eq '') {
+          $keepSniOut = (([int]$vFlags -band 1) -ne 0)
+          $keepSslIp = $WantedIP
+          if ($keepSslIp -eq '' -or $keepSslIp -eq '*') { $keepSslIp = '0.0.0.0' }
+          elseif ($keepSslIp.Contains(':')) { $keepSslIp = '[' + $keepSslIp + ']' }
+          $keepEp = ''
+          if ($keepSniOut) { $keepEp = ($WantedHost + ':' + $Port) } else { $keepEp = ($keepSslIp + ':' + $Port) }
+          $keepEpRe = [regex]::Escape($keepEp)
+          $keepShowText = ''
+          try { $keepShowText = (netsh http show sslcert | Out-String) } catch {}
+          if ([string]::IsNullOrWhiteSpace([string]$keepShowText)) {
+            Emit-Err 'unknown' ('the keep-mode update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not verify the bound certificate: the live WebAdministration read-back is unavailable for this host header (hostile-header limitation) and the netsh http show sslcert scrape returned no output, so the certificate state is unproven (phase update-readback, keep hostile verification); inspect the HTTP.sys sslcert entry before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
+            return
+          }
+          $keepFoundThumb = ''
+          foreach ($keepBlock in ([string]$keepShowText -split '\r?\n\s*\r?\n')) {
+            if ($keepBlock -notmatch ('(?m):\s*' + $keepEpRe + '\s*$')) { continue }
+            $keepCompact = ([string]$keepBlock -replace '\s', '')
+            $keepThumbMatch = [regex]::Match($keepCompact, '[0-9A-Fa-f]{40}')
+            if ($keepThumbMatch.Success) { $keepFoundThumb = $keepThumbMatch.Value.ToUpper(); break }
+          }
+          if ($keepFoundThumb -ne '') {
+            $vThumbOut = $keepFoundThumb
+            # Store: adopt the SslBindings store spelling when the entry
+            # exposes one for this thumbprint; otherwise keep $OldStore
+            # (the scan default) rather than guessing beyond it.
+            try {
+              foreach ($ks in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
+                if ($null -eq $ks) { continue }
+                $ksThumb = ''
+                try { $ksThumb = ([string]$ks.Thumbprint -replace '\s','') } catch { continue }
+                if ($ksThumb -eq '' -or $ksThumb -ne $keepFoundThumb) { continue }
+                $ksPropNames = @($ks.PSObject.Properties | ForEach-Object { $_.Name })
+                foreach ($ksHn in @('CertificateStoreName','StoreName','CertStoreName','Store')) {
+                  if ($ksPropNames -contains $ksHn) { $ksStoreV = [string]$ks.$ksHn; if ($ksStoreV -ne '') { $vStoreOut = $ksStoreV; break } }
+                }
+                break
+              }
+            } catch {}
+          }
+        }
+      }
       $readBack = [ordered]@{
         protocol = $Protocol
         binding_information = $BindingInfo
@@ -1804,6 +1914,18 @@ try {
         certificate_thumbprint = $vThumbOut
         certificate_store_name = $vStoreOut
       }
+    }
+    # #690 review loop 1 (Finding 1): fail loud instead of succeeding
+    # certless. On https keep with a previously bound certificate (or a
+    # keep-migration rebind), an empty final verified thumbprint means the
+    # re-added binding sits under a key with no entry (SNI flip) or the
+    # entry vanished under it: Emit-Err unknown naming the update-readback
+    # phase. Bind mode keeps its hostile fallback behaviour above
+    # untouched (its projection is the just-bound pair, and a failed bind
+    # already threw into the restore path).
+    if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate) -and [string]$readBack['certificate_thumbprint'] -eq '') {
+      Emit-Err 'unknown' ('the keep-mode update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified no certificate thumbprint although a certificate was bound before the update (phase update-readback, keep verification): the re-added binding may be serving TLS without its certificate under the new SNI key; inspect the HTTP.sys sslcert entry before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
+      return
     }
     Emit-OK ($readBack)
   } catch {
@@ -1861,7 +1983,49 @@ try {
           }
           if ($OldThumb -ne '') {
             $rsRestored = Get-WebBinding -Name $escSite -ErrorAction Stop | Where-Object { Test-BindingIdentity $_ $Protocol $wantedBI }
-            if ($rsRestored) { $rsRestored.AddSslCertificate($OldThumb, $OldStore) } else { throw 'the restored binding was not found for certificate re-bind' }
+            if ($rsRestored) {
+              try {
+                $rsRestored.AddSslCertificate($OldThumb, $OldStore)
+              } catch {
+                # #690 review loop 1 (Finding 4): AddSslCertificate throws
+                # when the entry was never cleared (keep mode never clears;
+                # a failed migration rebind leaves the old-key entry), so
+                # the throw alone does not prove the restore failed — the
+                # restored old binding may already carry its certificate.
+                # Tolerate only a verified already-bound entry under the
+                # OLD key (SslBindings ip/port/thumb plus the key shape:
+                # hostname match for an SNI old entry, no exposed host for
+                # an ipport old entry, B1 semantics); anything unproven
+                # rethrows into $restoreFailed so a genuinely failed
+                # restore still discloses loud below.
+                $rsAddVerified = $false
+                $rsOldSni = (([int]$OldFlags -band 1) -ne 0)
+                try {
+                  foreach ($rsS in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
+                    if ($null -eq $rsS) { continue }
+                    try { $rsSPort = [int]$rsS.Port } catch { continue }
+                    if ($rsSPort -ne $Port) { continue }
+                    $rsSIP = [string]$rsS.IPAddress
+                    $rsIpMatch = ($rsSIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($rsSIP -eq '*' -or $rsSIP -eq '0.0.0.0'))
+                    if (-not $rsIpMatch) { continue }
+                    $rsSThumb = ''
+                    try { $rsSThumb = ([string]$rsS.Thumbprint -replace '\s','') } catch { continue }
+                    if ($rsSThumb -eq '' -or $rsSThumb -ne $OldThumb) { continue }
+                    $rsSHost = ''
+                    try {
+                      $rsPropNames = @($rsS.PSObject.Properties | ForEach-Object { $_.Name })
+                      foreach ($rsHn in @('Host','Hostname','HostName','hostname')) {
+                        if ($rsPropNames -contains $rsHn) { $rsHv = [string]$rsS.$rsHn; if ($rsHv -ne '') { $rsSHost = $rsHv; break } }
+                      }
+                    } catch {}
+                    if ($rsOldSni) {
+                      if ($rsSHost -ne '' -and $rsSHost -eq $WantedHost) { $rsAddVerified = $true; break }
+                    } elseif ($rsSHost -eq '') { $rsAddVerified = $true; break }
+                  }
+                } catch {}
+                if (-not $rsAddVerified) { throw }
+              }
+            } else { throw 'the restored binding was not found for certificate re-bind' }
           }
         }
       } catch {
