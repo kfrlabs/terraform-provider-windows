@@ -414,8 +414,10 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   if ($needsWork -and -not (Assert-WCFreeDiskSpace)) { return }
   # Management-tools identity probe (#687 C1), captured PRE-install:
   # Install-WindowsFeature -IncludeManagementTools -WhatIf reports the
-  # Windows-resolved set the real install would apply (result Feature
-  # names, minus the parent itself). Verifying exactly that resolved
+  # Windows-resolved set the real install would apply (result
+  # FeatureResult names, minus the parent itself; verified on LAB 203:
+  # FeatureOperationResult carries FeatureResult[], and the legacy
+  # .Feature property is absent/empty under -WhatIf). Verifying exactly that resolved
   # set — intersected below with the reachable SubFeatures tree —
   # replaces the old name-pattern scope, which could never cover
   # management tools whose names do not match *Mgmt*/*Management* and
@@ -425,18 +427,24 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   # Feature list, empty/NoChangeNeeded on an already-converged install)
   # leaves $mgmtProbeNames empty and the post-check falls back to the
   # depth-1 pattern scope only (see fallback below) — an install must
-  # never fail solely because this probe is empty or unreliable. Lab
-  # verification of -WhatIf payload shape is pending orchestrator
-  # acceptance (#687 tier B); the capture tolerates feature objects
-  # (Name property), bare strings, and a missing Feature property.
+  # never fail solely because this probe is empty or unreliable. The
+  # -WhatIf payload shape is lab-verified (#687 tier B); the capture
+  # tolerates feature objects (Name property), bare strings, and falls
+  # back to the legacy Feature property when FeatureResult is absent.
   $mgmtProbeNames = @()
   if ($IncludeMgmt) {
     try {
       $probeParams = @{ Name = $Name; ErrorAction = 'Stop'; IncludeManagementTools = $true; WhatIf = $true }
       if (-not [string]::IsNullOrEmpty($Source)) { $probeParams['Source'] = $Source }
       $probe = Install-WindowsFeature @probeParams
-      if ($probe -and $probe.PSObject.Properties['Feature'] -and $probe.Feature) {
-        foreach ($pf in @($probe.Feature)) {
+      $probeItems = @()
+      if ($probe -and $probe.PSObject.Properties['FeatureResult'] -and $probe.FeatureResult) {
+        $probeItems = @($probe.FeatureResult)
+      } elseif ($probe -and $probe.PSObject.Properties['Feature'] -and $probe.Feature) {
+        $probeItems = @($probe.Feature)
+      }
+      if ($probeItems.Count -gt 0) {
+        foreach ($pf in $probeItems) {
           $pn = ''
           if ($pf -is [string]) { $pn = [string]$pf }
           elseif ($pf.PSObject.Properties['Name']) { $pn = [string]$pf.Name }
