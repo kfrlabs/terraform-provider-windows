@@ -508,8 +508,9 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
 # itself likewise returns not-absent, never an assumed absence.
 # Scoped to the legacy-CSP
 # keyset only: it proves nothing about CNG keys, so callers may use it
-# as a 'deleted' proof only for certificates whose own key object is a
-# legacy CSP key (see the proof gate in Remove-CertificatePrivateKey).
+# as a 'deleted' proof only after a modulus-matched Strong container
+# was engaged or a CSP deletion was performed (see the proof gate in
+# Remove-CertificatePrivateKey).
 function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocation) {
   $seen = 0
   $skipped = 0
@@ -621,11 +622,15 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # the provider's persistent PowerShell session: its Clear()/Dispose()
 # completes without deleting the container file, unlike the same calls
 # in a fresh process or on an explicitly acquired fresh
-# RSACryptoServiceProvider. Legacy-CSP RSA keys therefore delete FIRST
-# through a fresh RSACryptoServiceProvider opened by container name
-# (existing keyset file basenames, matched by public modulus), dropping
-# persistence and Clear()/Dispose() unguarded so a failure throws
-# instead of being swallowed into a false 'deleted' (#686 review).
+# RSACryptoServiceProvider. RSA keys therefore delete FIRST through a
+# fresh RSACryptoServiceProvider opened by container name (existing
+# keyset file basenames, matched by public modulus; entry is
+# RSA-modulus eligibility, not an own-object type probe — lab run
+# 2612280734, F07), dropping persistence and Clear()/Dispose(); a
+# modulus-matched container that survives that in-session is
+# escalated through guarded certutil -delkey and then deletion of
+# the matched existing keyset file, each step recorded, before any
+# 'deleted' claim is arbitrated by the proof gate below.
 # Only when no existing container matches the modulus does deletion
 # fall through to the pre-existing routes: a legacy CSP own object
 # (any key type exposing PersistKeyInCsp) deletes via that object,
@@ -646,8 +651,9 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # session and the exception used to be discarded behind a constant
 # sentinel reason (round 2, F05): the gate now captures the exception
 # (type and message) into the proof reason — the sentinel is never the
-# only evidence — and, for legacy-CSP keys whose deletion was actually
-# performed (fresh-CSP route or a routed CSP deletion), the managed
+# only evidence — and, when a modulus-matched Strong container was
+# engaged by the fresh route or a CSP deletion was actually performed,
+# the managed
 # enumeration proof Test-CertificateRSAKeyAbsentManaged may satisfy
 # 'deleted' only when it proves absence AND Confirm-CertificateKeyAbsent
 # did not positively match (Test-KeyAbsentPositiveMatch: its
@@ -718,12 +724,18 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   $routeUsed = ''
   $rsaSeen = $false
   $ecdsaSeen = $false
-  # F05 fresh-CSP-by-modulus route (round 2): for an RSA key whose own
-  # object is a legacy CSP key (or whose typed accessor yields a CSP
-  # object), the cert-associated instance is proven to delete nothing
-  # in this persistent session, so deletion runs FIRST through a
-  # fresh RSACryptoServiceProvider opened by name — never through the
-  # associated instance. Identity is the certificate's public modulus
+  # F05 fresh-CSP-by-modulus route (round 2): the cert-associated
+  # instance is proven to delete nothing in this persistent session,
+  # so deletion runs FIRST through a fresh
+  # RSACryptoServiceProvider opened by name — never through the
+  # associated instance. Entry is RSA-modulus eligibility (an RSA
+  # public-key probe hit plus a store location), NOT an own-object
+  # type discriminator: at 8510267 the own-object type test and the
+  # PSObject probe both reported non-CSP for a stored legacy-CSP cert
+  # inside this session (proven by proof-reason elimination, lab run
+  # 2612280734 F07) even though the same cert's key IS a legacy CSP
+  # object in a fresh process, so entry must not hinge on probing
+  # the cert-associated object. Identity is the certificate's public modulus
   # matched against the containers that already exist as files in the
   # store keyset directory (LocalMachine:
   # [Environment]::GetFolderPath('CommonApplicationData') +
@@ -736,8 +748,14 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   # lab map probe — and a blind open of a derived name could CREATE a
   # new empty container, so only existing files are ever opened). A
   # modulus-matched fresh object drops persistence and
-  # Clear()/Dispose() run unguarded (a failure propagates, exactly
-  # like the own-object CSP route below). The route claims 'deleted'
+  # Clear()/Dispose() run; the matched container is then re-checked
+  # in-session (existing file plus reopened modulus) because fresh
+  # Clear() efficacy in this persistent session is unproven, and a
+  # container that survives is escalated in order: guarded certutil
+  # -delkey by the modulus-matched container name, then deletion of
+  # the modulus-matched existing keyset file. Every escalation step
+  # is recorded in the proof reason and never throws raw here. The
+  # route claims 'deleted'
   # only when at least one container matched AND absence is then
   # proven by Confirm-CertificateKeyAbsent itself, or by the managed
   # re-enumeration when Confirm did not positively match (its
@@ -753,6 +771,8 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   $typedIsCspEarly = $false
   $freshMatched = 0
   $freshProofReason = ''
+  $freshEscalationReason = ''
+  $freshEscalationParts = @()
   $rsaPubEarly = $null
   try { $rsaPubEarly = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($C) } catch { $rsaPubEarly = $null }
   if ($null -ne $rsaPubEarly) {
@@ -763,7 +783,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       $typedIsCspEarly = ($null -ne ($rsaEarly -as [Security.Cryptography.RSACryptoServiceProvider]))
     }
   }
-  if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {
+  if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {
     $freshModB64 = ''
     try { $freshModB64 = [Convert]::ToBase64String($rsaPubEarly.ExportParameters($false).Modulus) } catch { $freshModB64 = '' }
     if ($freshModB64 -ne '') {
@@ -808,14 +828,106 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         }
         if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {
           $freshMatched = $freshMatched + 1
-          $fresh.PersistKeyInCsp = $false
-          $fresh.Clear()
-          $fresh.Dispose()
+          $matchedPath = [System.IO.Path]::Combine($freshKeysetDir, [System.IO.Path]::GetFileName([string]$candidateName))
+          $freshClearEx = ''
+          try {
+            $fresh.PersistKeyInCsp = $false
+            $fresh.Clear()
+            $fresh.Dispose()
+          } catch {
+            $freshClearExType = 'unknown'
+            try { $freshClearExType = [string]$_.Exception.GetType().FullName } catch { }
+            $freshClearEx = ('step=fresh-clear-exception;ex=' + $freshClearExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+            if ($null -ne $fresh) { try { $fresh.Dispose() } catch { } }
+          }
           $fresh = $null
+          if ($freshClearEx -ne '') { $freshEscalationParts += ('clearEx=' + $freshClearEx + ';name=' + [string]$candidateName) }
+          # In-session re-check (lab run 2612280734, F07): fresh
+          # Clear() is proven in fresh processes but unproven in this
+          # persistent session, where it completed without removing
+          # the file. The matched container counts as still present
+          # only when the file enumerated this call still exists AND
+          # a reopen of that existing file still carries the modulus
+          # (an unreadable reopen of the file proven modulus-matched
+          # this call also counts as still present). A missing file
+          # is never reopened: a blind open could create it.
+          $freshStillPresent = $false
+          try {
+            if ([System.IO.File]::Exists($matchedPath)) {
+              $freshStillPresent = $true
+              $reopen = $null
+              try {
+                $reCp = New-Object Security.Cryptography.CspParameters(1, 'Microsoft Strong Cryptographic Provider')
+                $reCp.KeyContainerName = $candidateName
+                $reCp.Flags = $freshFlags
+                $reopen = New-Object Security.Cryptography.RSACryptoServiceProvider($reCp)
+                $reMod = ''
+                try { $reMod = [Convert]::ToBase64String($reopen.ExportParameters($false).Modulus) } catch { $reMod = '' }
+                if (($reMod -ne '') -and ($reMod -ne $freshModB64)) { $freshStillPresent = $false }
+              } catch { $freshStillPresent = $true } finally {
+                if ($null -ne $reopen) { try { $reopen.Dispose() } catch { } }
+              }
+            }
+          } catch { $freshStillPresent = $true }
+          if ($freshStillPresent) {
+            # Escalation (a): guarded certutil removal by the
+            # modulus-matched container name. Safe because the name
+            # was proven modulus-matched this call, and the -csp
+            # argument is the fixed Strong provider opened above,
+            # never caller input. certutil -delkey defaults to the
+            # machine keyset; -user selects the user keyset (the
+            # Microsoft certutil reference lists -user and -csp
+            # among the -delkey options). A missing tool, a launch
+            # failure or a non-zero result code is recorded and never
+            # thrown raw here: escalation (b) and the proof gate
+            # below still arbitrate.
+            try {
+              $certutilCmd = Get-Command certutil.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($null -eq $certutilCmd) {
+                $freshEscalationParts += ('certutilMissing;name=' + [string]$candidateName)
+              } else {
+                $certutilArgs = @('-delkey', '-csp', 'Microsoft Strong Cryptographic Provider', [string]$candidateName)
+                if ($StoreLocation -ne 'LocalMachine') { $certutilArgs = @('-user', '-delkey', '-csp', 'Microsoft Strong Cryptographic Provider', [string]$candidateName) }
+                $certutilPath = [string]$certutilCmd.Source
+                if ($certutilPath -eq '') { $certutilPath = [string]$certutilCmd.Path }
+                $null = & $certutilPath $certutilArgs 2>$null
+                $freshEscalationParts += ('certutilExit=' + [string]$LASTEXITCODE + ';name=' + [string]$candidateName)
+              }
+            } catch {
+              $certutilEx = ''
+              try { $certutilEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $certutilEx = 'unreadable' }
+              $freshEscalationParts += ('certutilEx=' + $certutilEx + ';name=' + [string]$candidateName)
+            }
+            # Escalation (b), last resort: delete the
+            # modulus-matched EXISTING keyset file only. Safe
+            # because identity is the modulus match proven this
+            # call and the path was enumerated from the keyset
+            # directory this call (re-checked immediately before
+            # deletion) — never a filename alone and never a blind
+            # derived path. The session account owns MachineKeys
+            # through the administrators group on the lab host
+            # (runner Remove-Item proof), so this NTFS delete does
+            # not depend on CSP handle semantics in this session.
+            if ([System.IO.File]::Exists($matchedPath)) {
+              try {
+                [System.IO.File]::Delete($matchedPath)
+                if ([System.IO.File]::Exists($matchedPath)) {
+                  $freshEscalationParts += ('fileDelete=stillPresent;name=' + [string]$candidateName)
+                } else {
+                  $freshEscalationParts += ('fileDelete=removed;name=' + [string]$candidateName)
+                }
+              } catch {
+                $fileDeleteEx = ''
+                try { $fileDeleteEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $fileDeleteEx = 'unreadable' }
+                $freshEscalationParts += ('fileDeleteEx=' + $fileDeleteEx + ';name=' + [string]$candidateName)
+              }
+            }
+          }
         } elseif ($null -ne $fresh) {
           try { $fresh.Dispose() } catch { }
         }
       }
+      if ($freshEscalationParts.Count -gt 0) { $freshEscalationReason = ('freshEscalation=' + ($freshEscalationParts -join ' ')) }
       if ($freshMatched -ge 1) {
         # Confirm runs first here too (review, #686 retry round 1):
         # the fresh route must not claim deletion on the managed
@@ -840,6 +952,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         }
         if (($null -ne $freshProof) -and ($null -ne $freshProof.Reason)) { $freshProofReason = [string]$freshProof.Reason }
         if ($freshConfirmEx -ne '') { $freshProofReason = ($freshProofReason + ';confirmEx=' + $freshConfirmEx) }
+        if ($freshEscalationReason -ne '') { $freshProofReason = ($freshProofReason + ';' + $freshEscalationReason) }
       }
     }
   }
@@ -980,9 +1093,13 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     # must never be overridden by the narrower managed enumeration:
     # deletion then falls through to the alternate routes below and
     # the gate fails closed if the key is still present. Scoped to
-    # legacy-CSP keys only — the managed proof enumerates no CNG
-    # keyset and proves nothing for CNG-backed keys.
-    $cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))
+    # deletions that engaged a modulus-matched Strong container
+    # (the fresh route matched at least one, or a CSP-gated route
+    # actually deleted) — the managed proof enumerates no CNG
+    # keyset and proves nothing for pure-CNG deletions. Own-object
+    # type probing no longer scopes it: that probe was proven
+    # false in-session for a stored legacy-CSP cert (F07).
+    $cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))
     $managed = $null
     $managedEx = ''
     if ($cspScoped) {
@@ -1073,8 +1190,21 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     }
     if (($null -ne $absentAfterAlt) -and ($null -ne $absentAfterAlt.Reason)) { $proofReason = [string]$absentAfterAlt.Reason }
     if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }
+    if (($freshEscalationReason -ne '') -and (-not $proofReason.Contains($freshEscalationReason))) { $proofReason = ($proofReason + ';' + $freshEscalationReason) }
     $remediationHint = ''
-    if ($cspScoped) { $remediationHint = ' Manual remediation: delete the modulus-matched container named in proof match= with certutil -delkey -csp "Microsoft Strong Cryptographic Provider" <container name>, then retry.' }
+    # Branch the hint on the final proof step: a managed-skipped
+    # or otherwise matchless proof names no container in match=,
+    # so the match=-based certutil wording is only emitted when a
+    # non-empty match was actually extracted from the final proof.
+    if ($cspScoped) {
+      if ($proofReason -match '^step=managed-skipped;') {
+        $remediationHint = ' Manual remediation: inspect and remove the unreadable container(s) in the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), then retry.'
+      } elseif ($proofReason -match ';match=([^;]+)') {
+        $remediationHint = ' Manual remediation: delete the modulus-matched container named in proof match= with certutil -delkey -csp "Microsoft Strong Cryptographic Provider" <container name>, then retry.'
+      } else {
+        $remediationHint = ' Manual remediation: inspect the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), identify the modulus-matched container and delete it with certutil -delkey by container name, then retry.'
+      }
+    }
     throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')' + $remediationHint)
   }
   if ($deleted) { return 'deleted' }
@@ -1158,7 +1288,7 @@ public class WinCertKeyAbsentKeyName {
 }
 public static class WinCertKeyAbsentNative {
   [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-  public static extern bool CryptAcquireContext(out IntPtr phProv, string pszContainer, string pszProvider, uint dwProvType, uint dwFlags);
+  public static extern bool CryptAcquireContext(out IntPtr phProv, string pszContainer, string pszProvider, uint dwProvType, int dwFlags);
   [DllImport("advapi32.dll", SetLastError = true)]
   public static extern bool CryptGetProvParam(IntPtr hProv, uint dwParam, byte[] pbData, ref uint dwDataLen, uint dwFlags);
   [DllImport("advapi32.dll", SetLastError = true)]
@@ -1208,6 +1338,15 @@ public static class WinCertKeyAbsentNative {
   # to type "System.UInt32"' and killed every in-session Confirm call
   # (lab rerun2 at eabbae4), so the PInvoke proof could never report
   # absence. Signed decimals: 0x8009002B, 0x80090016, 0x80090003.
+  # The same signed/unsigned trap applies to the CryptAcquireContext
+  # dwFlags parameter: CRYPT_VERIFYCONTEXT (0xF0000000) is a negative
+  # PS Int32 and converting it to a uint parameter throws the same
+  # MethodException (lab run 2612280734, F06), so dwFlags is declared
+  # int (identical DWORD bits, 0xF0000020 with CRYPT_MACHINE_KEYSET,
+  # matching the int dwFlags precedent on the NCrypt declarations).
+  # All other uint PInvoke parameters in this block receive small
+  # positive values only (provider type, key specs, zero flags,
+  # length locals filled with name/blob sizes) and stay uint.
   $NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)
   $NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)
   $NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)
@@ -1672,6 +1811,7 @@ $friendlyName = %s
     $candidates = @($keyed | Select-Object -Skip 1)
   }
   $cleanupFailed = @()
+  $cleanupFailedReasons = @()
   $cleanupUnsupported = @()
   $deletedPubKeys = @()
   # Certificates whose keyed read threw during enumeration (#651
@@ -1718,6 +1858,13 @@ $friendlyName = %s
         $removeOutcome = $null
         try { $removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation } catch {
           $cleanupFailed += [string]$candidate.Thumbprint
+          # Surface the helper's reason instead of discarding it
+          # (lab run 2612280734, F07): the thumbprint entries stay
+          # bare (Go normalises them as thumbprints), so the reason
+          # rides its own additive field/context key below.
+          $removeReason = ''
+          try { $removeReason = ([string]$_.Exception.Message -replace '[\r\n]+', ' ') } catch { $removeReason = '' }
+          if ($removeReason -ne '') { $cleanupFailedReasons += ([string]$candidate.Thumbprint + ': ' + $removeReason) }
         }
         if ($null -ne $removeOutcome -and ([string]$removeOutcome).StartsWith('unsupported:')) {
           $cleanupFailed += [string]$candidate.Thumbprint
@@ -1726,6 +1873,7 @@ $friendlyName = %s
           $deletedPubKeys += $candidatePubKey
         } elseif ($null -ne $removeOutcome) {
           $cleanupFailed += [string]$candidate.Thumbprint
+          $cleanupFailedReasons += ([string]$candidate.Thumbprint + ': unexpected removal outcome ' + [string]$removeOutcome)
         }
       } catch {
         try { $cleanupFailed += [string]$candidate.Thumbprint } catch { }
@@ -1733,11 +1881,13 @@ $friendlyName = %s
     }
   }
   $cleanupFailed = @($cleanupFailed | Select-Object -Unique)
+  $cleanupFailedReasons = @($cleanupFailedReasons | Select-Object -Unique)
   $cleanupSkipped = @($cleanupSkipped | Select-Object -Unique)
   $cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)
   if ($storeOpen) { try { $store.Close() } catch { } }
   if ($null -ne $pendingKind) {
     if ($cleanupFailed.Count -gt 0) { $pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',') }
+    if ($cleanupFailedReasons.Count -gt 0) { $pendingContext['cleanup_failed_reasons'] = ($cleanupFailedReasons -join ' | ') }
     if ($cleanupUnsupported.Count -gt 0) { $pendingContext['cleanup_unsupported_keys'] = ($cleanupUnsupported -join ',') }
     if ($cleanupSkipped.Count -gt 0) { $pendingContext['cleanup_skipped_thumbprints'] = ($cleanupSkipped -join ',') }
     Emit-Err $pendingKind $pendingMessage $pendingContext
@@ -1762,6 +1912,14 @@ $friendlyName = %s
     # type instead of a bare thumbprint list.
     if ($cleanupUnsupported.Count -gt 0) {
       $out['cleanup_unsupported_keys'] = @($cleanupUnsupported)
+    }
+    # Removal-failure reasons (#686, lab run 2612280734 F07):
+    # "THUMBPRINT: reason" entries so the provider warning can name
+    # why each recorded cleanup failed instead of a bare thumbprint.
+    # Additive payload field only; the thumbprint entries above stay
+    # bare because Go normalises them as thumbprints.
+    if ($cleanupFailedReasons.Count -gt 0) {
+      $out['cleanup_failed_reasons'] = @($cleanupFailedReasons)
     }
     Emit-OK $out
   }
@@ -1980,6 +2138,14 @@ type certificateJSON struct {
 	// 2612272307, F02).
 	CleanupFailedThumbprints flexibleStringList `json:"cleanup_failed_thumbprints"`
 
+	// CleanupFailedReasons is present only on the PFX create
+	// payload (#686) when a removal threw: "THUMBPRINT: reason"
+	// entries carrying the deletion helper's failure reason. Unlike
+	// CleanupFailedThumbprints these are copied verbatim; only the
+	// thumbprint entries are normalised (appending reason text to
+	// them would corrupt the normalisation and the warning list).
+	CleanupFailedReasons flexibleStringList `json:"cleanup_failed_reasons"`
+
 	// CleanupUnsupportedKeys is present only on the PFX create
 	// payload (#686) when cleanup failed because a key type has no
 	// deletion API: "THUMBPRINT=keytype" entries (a subset of
@@ -2063,6 +2229,9 @@ func parseCertificateInfo(raw json.RawMessage, host string) (*CertificateInfo, e
 		}
 	}
 	info.CleanupUnsupportedKeys = []string(j.CleanupUnsupportedKeys)
+	// CleanupFailedReasons entries are "THUMBPRINT: reason": copied
+	// verbatim (no thumbprint normalisation — see the field note).
+	info.CleanupFailedReasons = []string(j.CleanupFailedReasons)
 	if j.RawBase64 != "" {
 		if der, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(j.RawBase64)); derr == nil && len(der) > 0 {
 			info.NormalizedPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
