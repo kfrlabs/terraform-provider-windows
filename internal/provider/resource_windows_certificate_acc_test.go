@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,17 @@ type testAccCertificateMinted struct {
 	// single-certificate mints).
 	ExtraThumbprint string
 	ExtraSubject    string
+	// LeafModulusB64 and ExtraModulusB64 are the base64 RSA public
+	// moduli captured at mint time (multi-certificate PFX mints
+	// only). The #686 container probe maps newly appeared keyset
+	// container files to leaf/extra by modulus, so the mint must
+	// supply target moduli without re-importing the bundle (a
+	// persisting re-import would itself create the containers the
+	// probe counts). Empty or the TFACC_MODULUS_UNREADABLE sentinel
+	// means the probe is indeterminate and the test must fail, not
+	// waive the container assertion.
+	LeafModulusB64  string
+	ExtraModulusB64 string
 }
 
 // testAccCertificateMint mints a throwaway self-signed certificate on the
@@ -271,6 +283,12 @@ $b64 = [Convert]::ToBase64String($bytes)
 [Console]::Out.WriteLine($extra.Thumbprint)
 [Console]::Out.WriteLine([string]$extra.Subject)
 [Console]::Out.WriteLine($b64)
+$leafMod = 'TFACC_MODULUS_UNREADABLE'
+try { $leafMod = [Convert]::ToBase64String([Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($leaf).ExportParameters($false).Modulus) } catch { }
+$extraMod = 'TFACC_MODULUS_UNREADABLE'
+try { $extraMod = [Convert]::ToBase64String([Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($extra).ExportParameters($false).Modulus) } catch { }
+[Console]::Out.WriteLine($leafMod)
+[Console]::Out.WriteLine($extraMod)
 Remove-Item ('Cert:\LocalMachine\My\' + $extra.Thumbprint) -Force
 `, leafDNS, extraDNS, password)
 	stdout, stderr, err := c.RunPowerShell(ctx, script)
@@ -283,12 +301,13 @@ Remove-Item ('Cert:\LocalMachine\My\' + $extra.Thumbprint) -Force
 			lines = append(lines, s)
 		}
 	}
-	if len(lines) < 5 {
-		t.Fatalf("mint output has %d lines, want leaf/extra thumbprint+subject/base64: %q", len(lines), stdout)
+	if len(lines) < 7 {
+		t.Fatalf("mint output has %d lines, want leaf/extra thumbprint+subject/base64/moduli: %q", len(lines), stdout)
 	}
-	leafThumb, leafSubject := lines[len(lines)-5], lines[len(lines)-4]
-	extraThumb, extraSubject := lines[len(lines)-3], lines[len(lines)-2]
-	b64 := lines[len(lines)-1]
+	leafThumb, leafSubject := lines[len(lines)-7], lines[len(lines)-6]
+	extraThumb, extraSubject := lines[len(lines)-5], lines[len(lines)-4]
+	b64 := lines[len(lines)-3]
+	leafModulus, extraModulus := lines[len(lines)-2], lines[len(lines)-1]
 
 	t.Cleanup(func() {
 		// Fresh client: the minting client above is closed on return.
@@ -314,6 +333,8 @@ foreach ($thumb in @('%s', '%s')) {
 		DNSName:         leafDNS,
 		ExtraThumbprint: extraThumb,
 		ExtraSubject:    extraSubject,
+		LeafModulusB64:  leafModulus,
+		ExtraModulusB64: extraModulus,
 	}
 }
 
@@ -529,23 +550,179 @@ func TestAccWindowsCertificate_PFXECDSA(t *testing.T) {
 	})
 }
 
+// --- #686 key-container probe (host PowerShell via winclient) ---
+//
+// testAccCertificateContainerSnapshot enumerates every container file
+// in the four standard keyset directories (LocalMachine/CurrentUser x
+// legacy-CSP RSA / CNG) on the target host. Legacy-CSP RSA files are
+// fresh-opened by existing-file basename with a managed
+// RSACryptoServiceProvider and their public modulus recorded — the
+// same pure-managed primitive the provider's fresh-CSP route and
+// managed absence proof use, proven on the lab host; only existing
+// files are ever opened, so the probe creates no containers. CNG
+// keyset files are listed by name only: this probe cannot read a CNG
+// modulus without NCrypt enumeration, so any NEW CNG file is treated
+// as indeterminate (see testAccClassifyNewContainers) and fails the
+// test instead of being assumed absent or unrelated.
+//
+// The probe is a before/after snapshot diff: files already present
+// at baseline (including the mint's own containers) are never
+// counted; only files that appear after a failed create are mapped
+// to leaf/extra by modulus. Any enumeration or parse failure is
+// fatal (indeterminate), never a skip or a waiver.
+
+type accCertContainerFile struct {
+	Dir        string
+	Name       string
+	ModulusB64 string
+}
+
+const testAccCertificateContainerSnapshotScript = `
+$ErrorActionPreference = 'Stop'
+$tfaccDirs = @(
+  @{ Key = 'LM-RSA'; Path = ([Environment]::GetFolderPath('CommonApplicationData') + '\Microsoft\Crypto\RSA\MachineKeys'); Rsa = $true; Machine = $true },
+  @{ Key = 'LM-CNG'; Path = ([Environment]::GetFolderPath('CommonApplicationData') + '\Microsoft\Crypto\Keys'); Rsa = $false; Machine = $true },
+  @{ Key = 'CU-RSA'; Path = ([Environment]::GetFolderPath('ApplicationData') + '\Microsoft\Crypto\RSA'); Rsa = $true; Machine = $false },
+  @{ Key = 'CU-CNG'; Path = ([Environment]::GetFolderPath('ApplicationData') + '\Microsoft\Crypto\Keys'); Rsa = $false; Machine = $false }
+)
+foreach ($tfaccDir in $tfaccDirs) {
+  if (-not [System.IO.Directory]::Exists($tfaccDir.Path)) { continue }
+  $tfaccFiles = [System.IO.Directory]::GetFiles($tfaccDir.Path)
+  foreach ($tfaccFile in $tfaccFiles) {
+    $tfaccName = [System.IO.Path]::GetFileName($tfaccFile)
+    $tfaccMod = ''
+    if ($tfaccDir.Rsa) {
+      try {
+        $tfaccFlags = [Security.Cryptography.CspProviderFlags]::UseUserKeyStore
+        if ($tfaccDir.Machine) { $tfaccFlags = [Security.Cryptography.CspProviderFlags]::UseMachineKeyStore }
+        $tfaccCp = New-Object Security.Cryptography.CspParameters(1, 'Microsoft Strong Cryptographic Provider')
+        $tfaccCp.KeyContainerName = $tfaccName
+        $tfaccCp.Flags = $tfaccFlags
+        $tfaccFresh = New-Object Security.Cryptography.RSACryptoServiceProvider($tfaccCp)
+        $tfaccMod = [Convert]::ToBase64String($tfaccFresh.ExportParameters($false).Modulus)
+        $tfaccFresh.Dispose()
+      } catch { $tfaccMod = 'UNREADABLE' }
+    }
+    [Console]::Out.WriteLine($tfaccDir.Key + '|' + $tfaccName + '|' + $tfaccMod)
+  }
+}
+`
+
+func testAccCertificateContainerSnapshot(t *testing.T, c *winclient.Client) map[string]accCertContainerFile {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	stdout, stderr, err := c.RunPowerShell(ctx, testAccCertificateContainerSnapshotScript)
+	if err != nil {
+		t.Fatalf("container probe snapshot indeterminate (RunPowerShell failed, refusing to waive the container assertion): %v (stderr: %s)", err, stderr)
+	}
+	snap := make(map[string]accCertContainerFile)
+	for _, l := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(l)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) != 3 {
+			t.Fatalf("container probe snapshot indeterminate (unparseable line %q, refusing to waive the container assertion)", line)
+		}
+		f := accCertContainerFile{Dir: parts[0], Name: parts[1], ModulusB64: parts[2]}
+		snap[f.Dir+"/"+f.Name] = f
+	}
+	return snap
+}
+
+// testAccClassifyNewContainers maps files that appeared between the
+// before and after snapshots to leaf/extra by public modulus.
+// New legacy-CSP files whose modulus cannot be read, and any new
+// CNG-keyset file (whose modulus this probe cannot read), are
+// reported as unmapped: the caller must fail on them, never assume
+// they are absent or unrelated. New RSA files with neither modulus
+// are returned separately (logged by the caller): the failed create
+// imports only leaf and extra, so such a file is unrelated host
+// activity inside the probe window, not provider leakage evidence.
+func testAccClassifyNewContainers(before, after map[string]accCertContainerFile, leafModulusB64, extraModulusB64 string) (extraFiles, leafFiles, unmapped, otherFiles []string) {
+	keys := make([]string, 0, len(after))
+	for k := range after {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if _, existed := before[k]; existed {
+			continue
+		}
+		f := after[k]
+		switch f.Dir {
+		case "LM-RSA", "CU-RSA":
+			switch f.ModulusB64 {
+			case "", "UNREADABLE":
+				unmapped = append(unmapped, k+" (unreadable modulus)")
+			case extraModulusB64:
+				extraFiles = append(extraFiles, k)
+			case leafModulusB64:
+				leafFiles = append(leafFiles, k)
+			default:
+				otherFiles = append(otherFiles, k)
+			}
+		default:
+			unmapped = append(unmapped, k+" (CNG keyset file: modulus not readable by this probe)")
+		}
+	}
+	return extraFiles, leafFiles, unmapped, otherFiles
+}
+
+// testAccCleanupContextKeyReportsThumb reports whether one cleanup
+// context entry names the thumbprint. Entries are comma-separated;
+// cleanup_unsupported_keys entries carry a "=TYPE" suffix.
+func testAccCleanupContextKeyReportsThumb(ctx map[string]string, key, thumb string) bool {
+	v, ok := ctx[key]
+	if !ok {
+		return false
+	}
+	for _, entry := range strings.Split(v, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == thumb || strings.HasPrefix(entry, thumb+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func testAccCleanupContextReportsThumb(ctx map[string]string, thumb string) bool {
+	for _, key := range []string{"cleanup_failed_thumbprints", "cleanup_unsupported_keys", "cleanup_skipped_thumbprints"} {
+		if testAccCleanupContextKeyReportsThumb(ctx, key, thumb) {
+			return true
+		}
+	}
+	return false
+}
+
+// testAccCertificateCleanupProbe carries the pre-create snapshot and
+// the direct-Create cleanup reporting into CheckDestroy, where the
+// cumulative container delta across both failed creates (direct +
+// Terraform step) is asserted.
+type testAccCertificateCleanupProbe struct {
+	before        map[string]accCertContainerFile
+	reportedExtra bool
+	reportedLeaf  bool
+}
+
 // testAccCheckWindowsCertificatePFXMultiCleanup asserts the #651/#686
-// already_exists outcome observable from Go: the pre-existing leaf is
-// still stored WITH its private key (the cross-store keyed guard must
-// never delete a key backing a stored certificate), and the extra
-// bundle certificate was not stored by the failed create. The failed
-// create's cleanup reporting (cleanup_failed_thumbprints /
-// cleanup_unsupported_keys / cleanup_skipped_thumbprints in the error
-// context) is asserted in
-// TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup via a direct
-// winclient Create, whose *CertificateError context resource.Test's
-// ExpectError cannot capture. Direct key-container absence is not
-// claimed by this Go test: no exported Go probe exists (winclient's
-// Confirm-CertificateKeyAbsent is an unexported, RSA-only PowerShell
-// helper inside the delete script, and key container names are
-// opaque), so container absence on the host remains lab-scenario
-// proof (PowerShell probe on LAB 203), not Go acceptance proof.
-func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccCertificateMinted) func(*terraform.State) error {
+// already_exists outcome observable from Go, unconditionally: the
+// pre-existing leaf is still stored WITH its private key (the
+// cross-store keyed guard must never delete a key backing a stored
+// certificate), the extra bundle certificate is absent from every
+// probed store, and the cumulative key-container delta across both
+// failed creates (direct winclient Create + Terraform step) contains
+// no extra container and no leaf duplicate container that the direct
+// Create's cleanup context did not report by thumbprint. A probe
+// that cannot determine a new file's owner fails here instead of
+// waiving the assertion. Limitation, stated honestly: resource.Test's
+// ExpectError cannot capture the Terraform step's diagnostic detail,
+// so reporting evidence for the Terraform leg comes from the direct
+// leg over the identical bundle and code path; the TF-leg reporting
+// trace on a real host remains lab-scenario proof (Step 4).
+func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccCertificateMinted, probe *testAccCertificateCleanupProbe) func(*terraform.State) error {
 	t.Helper()
 	return func(s *terraform.State) error {
 		c, certs := accCertificateClient(t)
@@ -563,12 +740,38 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 		if !leaf.HasPrivateKey {
 			return fmt.Errorf("pre-existing leaf %s lost its private key after failed create: guarded cleanup must not delete a key backing a stored certificate", minted.Thumbprint)
 		}
-		extra, err := certs.Read(ctx, "LocalMachine", "My", minted.ExtraThumbprint)
-		if err != nil {
-			return fmt.Errorf("read extra certificate %s: %w", minted.ExtraThumbprint, err)
+		for _, store := range []struct{ location, name string }{
+			{"LocalMachine", "My"},
+			{"LocalMachine", "CA"},
+			{"CurrentUser", "My"},
+		} {
+			extra, err := certs.Read(ctx, store.location, store.name, minted.ExtraThumbprint)
+			if err != nil {
+				return fmt.Errorf("read extra certificate %s in %s/%s: %w", minted.ExtraThumbprint, store.location, store.name, err)
+			}
+			if extra != nil {
+				return fmt.Errorf("extra certificate %s unexpectedly present in %s/%s after the failed create", minted.ExtraThumbprint, store.location, store.name)
+			}
 		}
-		if extra != nil {
-			return fmt.Errorf("extra certificate %s unexpectedly present in the store after the failed create", minted.ExtraThumbprint)
+
+		// Cumulative container assertion (#686 C3): files that
+		// appeared since the pre-create baseline across BOTH failed
+		// creates must be absent, or present AND reported by
+		// thumbprint in the direct Create's cleanup context. This
+		// is unconditional: an indeterminate probe (unmapped new
+		// file) returns an error, never a waiver.
+		after := testAccCertificateContainerSnapshot(t, c)
+		extraFiles, leafFiles, unmapped, otherFiles := testAccClassifyNewContainers(probe.before, after, minted.LeafModulusB64, minted.ExtraModulusB64)
+		t.Logf("container probe cumulative: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus=%v reportedExtra=%v reportedLeaf=%v",
+			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
+		if len(unmapped) > 0 {
+			return fmt.Errorf("container probe indeterminate after failed creates: cannot map new container file(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
+		}
+		if len(extraFiles) > 0 && !probe.reportedExtra {
+			return fmt.Errorf("extra key container(s) %v present after failed creates and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", extraFiles, minted.ExtraThumbprint)
+		}
+		if len(leafFiles) > 0 && !probe.reportedLeaf {
+			return fmt.Errorf("leaf duplicate key container(s) %v present after failed creates and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", leafFiles, minted.Thumbprint)
 		}
 		return nil
 	}
@@ -578,25 +781,50 @@ func testAccCheckWindowsCertificatePFXMultiCleanup(t *testing.T, minted testAccC
 // multi-keyed PFX bundle whose leaf thumbprint already exists in the
 // store fails with already_exists. The failed create must leave the
 // host as found: the persisted keys from the bundle Import are
-// cleaned up under the cross-store keyed guard. Asserted from Go:
-// the Terraform step fails with already_exists; a direct winclient
-// Create of the same bundle reports the cleanup outcome in its error
-// context (any cleanup_* entry must name the extra certificate,
-// never the preserved leaf; no entries means the script reported
-// clean cleanup — the script's own reporting, not independent
-// container-absence proof); and after the failed creates the leaf
-// is still stored with its private key while the extra certificate
-// is absent from the store (CheckDestroy func). Direct key-container
-// absence is deliberately left to the lab scenario: no exported Go
-// probe exists, so this test must not be cited as container-absence
-// proof.
+// cleaned up under the cross-store keyed guard. Asserted from Go,
+// ALL unconditionally (#686 C3): the Terraform step fails with
+// already_exists; a direct winclient Create of the same bundle
+// reports its cleanup outcome in the typed error context; a host
+// container probe (PowerShell via winclient, before/after snapshot
+// diff mapped by public modulus) proves the extra container is
+// ABSENT or present-and-reported by thumbprint, and likewise for
+// the guard-protected leaf duplicate container; and after the
+// failed creates the leaf is still stored with its private key
+// while the extra certificate is absent from the probed stores
+// (CheckDestroy func, which re-asserts the cumulative container
+// delta). What this test does NOT claim: a new CNG-keyset container
+// file cannot be modulus-mapped by this probe, so one appearing
+// fails the test as indeterminate rather than passing as absent;
+// and the Terraform step's own diagnostic reporting is not captured
+// (ExpectError cannot see it), so TF-leg reporting evidence comes
+// from the direct leg over the identical bundle/code path — the
+// recorded lab trace remains the TF-leg host proof (Step 4).
 func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 	testAccCertificatePreCheck(t)
 	minted := testAccCertificateMintPFXMulti(t)
 
-	// Reporting assertion (#686 C3, Go-achievable half): drive the
-	// same failed create directly through winclient so the typed
-	// error context is observable in Go.
+	if minted.LeafModulusB64 == "" || minted.LeafModulusB64 == "TFACC_MODULUS_UNREADABLE" ||
+		minted.ExtraModulusB64 == "" || minted.ExtraModulusB64 == "TFACC_MODULUS_UNREADABLE" {
+		t.Fatalf("mint did not capture leaf/extra RSA moduli (leaf=%q extra=%q): container probe indeterminate, refusing to waive the container assertion",
+			minted.LeafModulusB64, minted.ExtraModulusB64)
+	}
+
+	// Baseline snapshot before any failed create: mint containers
+	// are part of the baseline and never counted as leakage.
+	probe := &testAccCertificateCleanupProbe{}
+	func() {
+		c, _ := accCertificateClient(t)
+		defer func() { _ = c.Close() }()
+		probe.before = testAccCertificateContainerSnapshot(t, c)
+	}()
+
+	// Direct-leg assertion (#686 C3): drive the same failed create
+	// through winclient so the typed error context is observable,
+	// then prove the container outcome against that reporting —
+	// extra and leaf-duplicate containers must each be absent or
+	// reported by thumbprint. No reporting entry is ever taken on
+	// faith without the container probe, and no present container
+	// is ever waived without reporting.
 	func() {
 		c, certs := accCertificateClient(t)
 		defer func() { _ = c.Close() }()
@@ -620,23 +848,41 @@ func TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup(t *testing.T) {
 			t.Fatalf("direct Create: kind = %q, want %q (context: %v)", ce.Kind, winclient.CertificateErrorAlreadyExists, ce.Context)
 		}
 		for _, k := range []string{"cleanup_failed_thumbprints", "cleanup_unsupported_keys", "cleanup_skipped_thumbprints"} {
-			v, reported := ce.Context[k]
-			if !reported {
-				continue
+			if v, reported := ce.Context[k]; reported {
+				t.Logf("direct Create already_exists context %s=%q", k, v)
 			}
-			t.Logf("direct Create already_exists context %s=%q", k, v)
-			if !strings.Contains(v, minted.ExtraThumbprint) {
-				t.Errorf("cleanup reporting %s=%q must name the extra certificate %s", k, v, minted.ExtraThumbprint)
+		}
+		probe.reportedExtra = testAccCleanupContextReportsThumb(ce.Context, minted.ExtraThumbprint)
+		probe.reportedLeaf = testAccCleanupContextReportsThumb(ce.Context, minted.Thumbprint)
+		// The guard-protected pre-existing leaf belongs in
+		// cleanup_skipped (its duplicate container is preserved
+		// by the pubkey guard, F02), never in failed/unsupported:
+		// naming it there would mean cleanup tried to delete a
+		// key backing a stored certificate.
+		for _, k := range []string{"cleanup_failed_thumbprints", "cleanup_unsupported_keys"} {
+			if testAccCleanupContextKeyReportsThumb(ce.Context, k, minted.Thumbprint) {
+				t.Errorf("cleanup reporting %s must not name the preserved pre-existing leaf %s (guard-protected duplicates belong in cleanup_skipped)", k, minted.Thumbprint)
 			}
-			if strings.Contains(v, minted.Thumbprint) {
-				t.Errorf("cleanup reporting %s=%q must not name the preserved pre-existing leaf %s", k, v, minted.Thumbprint)
-			}
+		}
+
+		after := testAccCertificateContainerSnapshot(t, c)
+		extraFiles, leafFiles, unmapped, otherFiles := testAccClassifyNewContainers(probe.before, after, minted.LeafModulusB64, minted.ExtraModulusB64)
+		t.Logf("container probe after direct Create: new extra=%v new leaf duplicate=%v unmapped=%v other-modulus=%v reportedExtra=%v reportedLeaf=%v",
+			extraFiles, leafFiles, unmapped, otherFiles, probe.reportedExtra, probe.reportedLeaf)
+		if len(unmapped) > 0 {
+			t.Fatalf("container probe indeterminate after direct Create: cannot map new container file(s) %v to leaf/extra by modulus (refusing to waive the container-absence assertion)", unmapped)
+		}
+		if len(extraFiles) > 0 && !probe.reportedExtra {
+			t.Errorf("extra key container(s) %v present after direct Create and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", extraFiles, minted.ExtraThumbprint)
+		}
+		if len(leafFiles) > 0 && !probe.reportedLeaf {
+			t.Errorf("leaf duplicate key container(s) %v present after direct Create and not reported by thumbprint %s in any cleanup_* context entry (present and unreported)", leafFiles, minted.Thumbprint)
 		}
 	}()
 
 	resource.Test(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		CheckDestroy:             testAccCheckWindowsCertificatePFXMultiCleanup(t, minted),
+		CheckDestroy:             testAccCheckWindowsCertificatePFXMultiCleanup(t, minted, probe),
 		Steps: []resource.TestStep{
 			{
 				Config:      testAccCertificatePFXFixture(minted.Bundle, minted.Password, ""),
