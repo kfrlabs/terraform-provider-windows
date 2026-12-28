@@ -1167,7 +1167,7 @@ try {
 			return script, err
 		}},
 		{Name: "representative/download_fragment", Render: func(s string) (string, error) {
-			script := psFileHeader + "\n" + psFileAcquireDownloadBody(psQuote(s), "$__wcHeaders", "$false") + "\nEmit-OK @{ url = " + psQuote(s) + " }\n"
+			script := psFileHeader + "\n" + psFileAcquireDownloadBody(psQuote(s), psQuote(RedactSourceURL(s)), "$__wcHeaders", "$false") + "\nEmit-OK @{ url = " + psQuote(s) + " }\n"
 			return script, nil
 		}},
 		{Name: "representative/lp_download", Unseeded: true, Render: func(string) (string, error) {

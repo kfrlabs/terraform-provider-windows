@@ -318,6 +318,14 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 						lpSourceURLRe,
 						"must be an http:// or https:// URL",
 					),
+					// Same userinfo defect as windows_file (#617): the
+					// URL is stored in state and echoed into the
+					// download error context, so credentials in it
+					// would leak. Legacy package has no headers
+					// attribute to redirect credentials to, hence
+					// the removal guidance (no source_url_headers
+					// exists here).
+					sourceURLNoUserinfoValidator{detail: "source_url must not contain userinfo (credentials in URL); credentials in the URL are stored in state and appear in plans and error messages. Remove the userinfo from the URL."},
 				},
 			},
 

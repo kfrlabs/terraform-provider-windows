@@ -125,7 +125,7 @@ variable "license" { sensitive = true }
 - `source` (String) Path to a local file on the machine running Terraform. It is read and hashed at plan time, so editing the local file produces a diff.
 - `source_url` (String) HTTP(S) URL of the content to deploy.
 
-**Threat model:** an `http://` URL **requires** `source_url_sha256`: without integrity verification anyone on the network path can substitute the payload before it is written to the host. Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed.
+**Threat model:** an `http://` URL **requires** `source_url_sha256`: without integrity verification anyone on the network path can substitute the payload before it is written to the host. Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed. Credentials in the URL (userinfo) are rejected — use `source_url_headers` instead; errors only ever show the redacted URL (scheme, host and path). Configured headers are forwarded only while the hostname is unchanged and the scheme has not downgraded from https to http (in both `download_on` modes): a redirect that only changes the port on the same hostname keeps them, and once stripped in a redirect chain they stay stripped for that chain.
 - `source_url_headers` (Map of String, Sensitive) Additional HTTP headers (private repository tokens, etc.).
 - `source_url_insecure_skip_verify` (Boolean) Skip TLS certificate verification for `source_url`. Raises a warning diagnostic.
 - `source_url_sha256` (String) Expected SHA-256 of the downloaded payload.

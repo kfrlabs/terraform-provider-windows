@@ -1,0 +1,41 @@
+issue: 617
+resource: windows_file
+tier: A
+tested_commit: d87621b0dec392b58b25f6f89a038e563656aed7
+branch: fix/issue-617-2612282211
+run_id: "2612282230"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: "Windows Server 2025, PowerShell 5.1.26100.33438"
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-same-host-keep-target, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 02-cross-host-strip-target, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 03-cross-host-noheaders-target, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 04-legacy-package-redirect, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 05-malformed-location-noleak, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 06-legacy-package-samehost-redirect, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+criteria:
+  - id: C1
+    text: "Unit: source_url with userinfo fails validation with message pointing at source_url_headers; ordinary URLs still validate"
+    tier: C
+    verdict: proven_unit
+    proof: "TestSourceURLNoUserinfoValidator617_WindowsFileRejectsUserinfo and TestSourceURLNoUserinfoValidator617_WindowsFileAcceptsOrdinaryURLs (plus TestSourceURLNoUserinfoValidator617_LegacyPackageRejectsUserinfo / TestSourceURLNoUserinfoValidator617_LegacyPackageAcceptsOrdinaryURLs) in internal/provider/source_url_userinfo_validator_test.go, passing in test_report.yaml (status pass, 5069 passed / 0 failed)"
+  - id: C2
+    text: "Unit: download errors for invalid URL, transport failure, HTTP 4xx/5xx and oversized body contain redacted URL and never userinfo or query string, including underlying *url.Error (httptest + crafted URL)"
+    tier: C
+    verdict: proven_unit
+    proof: "TestRedactSourceURL617 in internal/winclient/download_test.go and TestDownloadSource617_InvalidURLRedacted, TestDownloadSource617_TransportFailureRedacted, TestDownloadSource617_HTTP404Redacted, TestDownloadSource617_HTTP500Redacted, TestDownloadSource617_OversizedBodyRedacted, TestSanitizeDownloadError617, TestDownloadSource617_MalformedLocationRedacted and TestSanitizeDownloadError617_ThirdURLTokenRedacted in internal/provider/file_download_617_test.go, passing in test_report.yaml"
+  - id: C3
+    text: "Unit (httptest, two servers): provider-side cross-host redirect arrives without configured custom headers; same-host redirect keeps them; https-to-http downgrade strips or refuses per chosen policy"
+    tier: C
+    verdict: proven_unit
+    proof: "TestDownloadSource617_CrossHostnameRedirectStripsHeaders, TestDownloadSource617_SameHostRedirectKeepsHeaders and TestDownloadSource617_HTTPSDowngradeStripsHeaders in internal/provider/file_download_617_test.go (two-server httptest recording received headers), passing in test_report.yaml"
+  - id: C4
+    text: "Lab/target-mode: download_on=target against a redirecting endpoint shows the same header-stripping behaviour; legacy_package installer download that redirects (same-host and cross-host, no headers) still succeeds"
+    tier: A
+    verdict: proven_lab
+    proof: "run_report.yaml (attempt 4 merged, summary pass=6 fail=0 scenario_error=0, all verified_on_202=true on LAB 202): 01-same-host-keep-target (windows_file download_on=target, same-host 302, X-Api-Key replayed on /final hop, server-side JSONL), 02-cross-host-strip-target (windows_file target-mode cross-host 302, X-Api-Key present on first hop and stripped at origin B /final, JSONL absent-header assertion with control), 03-cross-host-noheaders-target (windows_file cross-host follow with no configured headers reaches origin B), 04-legacy-package-redirect (windows_legacy_package cross-host 302, no headers, installer download via 18171/setup-start.exe -> 18172/setup.exe, install and uninstall verified on 202), 06-legacy-package-samehost-redirect (windows_legacy_package same-host relative 302, no headers, /setup-same.exe -> /setup.exe both on 18171 with X-Api-Key absent on both hops, apply/plan exit 0, marker+registry+copied exe verified on 202, destroy clean), and 05-malformed-location-noleak (target-mode malformed credential-bearing Location, apply log contains neither sentinel). Provider binary built from tested_commit d87621b0dec392b58b25f6f89a038e563656aed7 for all attempts (S6 regenerated only the lab harness setup.exe, sha c3164a951a7b9524a94f8d10f108136656a0bf4411545a6acd14cf6d0ef47495, substituted for S6 only; S4 sha 402db47f... retained)."
+closes_allowed: true
+leftovers: []

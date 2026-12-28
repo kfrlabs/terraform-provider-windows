@@ -567,9 +567,14 @@ func lpCreateScript() string {
 		targetDownloadMaxBytes,
 	)
 	indented := "    " + strings.ReplaceAll(fragment, "\n", "\n    ")
-	download := "  try {\n" + indented + "\n" +
+	// Redacted URL for the error context only (#617): Authority excludes
+	// userinfo, AbsolutePath excludes query/fragment. Computed before the
+	// try so the catch can use it even when the download itself failed
+	// while parsing the URL.
+	redacted := "  try { $__lpU = [System.Uri][string]$cfg.source_url; $__lpRedacted = $__lpU.Scheme + '://' + $__lpU.Authority + $__lpU.AbsolutePath } catch { $__lpRedacted = '[invalid source_url]' }\n"
+	download := redacted + "  try {\n" + indented + "\n" +
 		"  } catch {\n" +
-		`    Emit-Err 'download_failed' ("download error: " + $_.Exception.Message) @{ url = [string]$cfg.source_url }` + "\n" +
+		`    Emit-Err 'download_failed' ("download error: " + $_.Exception.Message) @{ url = $__lpRedacted }` + "\n" +
 		"    if ($downloaded) { Remove-LpDownload $installerPath }\n" +
 		"    return\n" +
 		"  }"
