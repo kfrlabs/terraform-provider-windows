@@ -1885,10 +1885,52 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		"[uint32]($st -band",
 		"[uint32]0x8009002B",
 		"$st -band 0xFFFFFFFF",
+		// Broader cast ban: any direct [uint32] cast of the signed
+		// NCrypt status $st reintroduces the lab rerun2 conversion
+		// throw outside the exact parenthesised shape above. The
+		// legitimate [uint32] casts in this helper are length locals
+		// ([uint32]4096, [uint32]0), never $st.
+		"[uint32]$st",
 	} {
 		if strings.Contains(s, banned) {
 			t.Errorf("remove script must not contain %q (casting a signed NCrypt HRESULT to UInt32 throws)", banned)
 		}
+	}
+	// The hex wants above (0x8009002B/0x80090016) are satisfied by the
+	// explanatory comment alone, so they are NOT the load-bearing pin:
+	// each NTE constant must be defined by its exact signed-decimal
+	// BitConverter reinterpretation, exactly once, before every use,
+	// and the NCrypt no-more-items comparison must convert $st via
+	// BitConverter and compare against $NTE_NO_MORE_ITEMS (a swapped
+	// RHS constant would otherwise pass the substring pins above).
+	for _, want := range []string{
+		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)",
+		"$NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)",
+		"$NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)",
+		"if (($le -eq $NTE_NO_MORE_ITEMS) -or ($le -eq $ERROR_NO_MORE_ITEMS)) { break }",
+		"if ($le -eq $NTE_BAD_KEYSET) { $capiSkipped++; continue }",
+		"if ($le -eq $NTE_BAD_KEY) { continue }",
+		"if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("remove script must contain %q", want)
+		}
+	}
+	for _, def := range []string{
+		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)",
+		"$NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)",
+		"$NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)",
+	} {
+		if n := strings.Count(s, def); n != 1 {
+			t.Errorf("NTE constant definition %q must appear exactly once, got %d", def, n)
+		}
+	}
+	nteDefIdx := strings.Index(s, "$NTE_BAD_KEY = [BitConverter]::ToUInt32")
+	capiFirstUseIdx := strings.Index(s, "$le -eq $NTE_NO_MORE_ITEMS")
+	ncryptCmpIdx := strings.Index(s, "if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }")
+	if nteDefIdx < 0 || capiFirstUseIdx <= nteDefIdx || ncryptCmpIdx <= capiFirstUseIdx {
+		t.Errorf("NTE constants must be defined before the CAPI uses and the NCrypt comparison: defs=%d capiUse=%d ncryptCmp=%d",
+			nteDefIdx, capiFirstUseIdx, ncryptCmpIdx)
 	}
 	// F14 guard intact: after a failed proof the original key error is
 	// still classified (key_delete_failed), never swallowed.
@@ -2163,6 +2205,37 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		}
 	}
 
+	// Direct type-test wiring (coder fix on top of eabbae4): the
+	// PSObject PersistKeyInCsp probe alone never matched the pure
+	// .NET RSACryptoServiceProvider own object on LAB 203 (rerun2:
+	// fresh gate and $cspScoped managed proof never engaged), so
+	// $ownIsRsaCsp must be SET by the direct `-as` type test inside
+	// the non-null own-object guard, after capture/initialisation
+	// and before every consumer (fresh gate, own-CSP fallback,
+	// $cspScoped). The "$ownPk -as [...]" substring pin in the want
+	// list below would pass a bare unassigned type expression, so
+	// pin the exact assignment line, its exactly-once count, the
+	// initialiser, and the guard/consumer ordering.
+	ownInitIdx := strings.Index(helper, "$ownIsRsaCsp = $false")
+	ownAssignLine := "if ($null -ne ($ownPk -as [Security.Cryptography.RSACryptoServiceProvider])) { $ownIsRsaCsp = $true }"
+	ownAssignIdx := strings.Index(helper, ownAssignLine)
+	ownNullGuardIdx := -1
+	if ownAssignIdx >= 0 {
+		ownNullGuardIdx = strings.LastIndex(helper[:ownAssignIdx], "if ($null -ne $ownPk) {")
+	}
+	freshGateLineIdx := strings.Index(helper, "if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {")
+	if ownInitIdx < 0 || ownAssignIdx <= ownInitIdx || ownNullGuardIdx <= ownInitIdx || ownAssignIdx <= ownNullGuardIdx ||
+		freshGateLineIdx <= ownAssignIdx || ownBranchIdx <= ownAssignIdx {
+		t.Errorf("direct RSA-CSP type test must initialise and set $ownIsRsaCsp inside the non-null guard before the fresh gate and own-CSP branch: init=%d guard=%d assign=%d freshGate=%d ownBranch=%d",
+			ownInitIdx, ownNullGuardIdx, ownAssignIdx, freshGateLineIdx, ownBranchIdx)
+	}
+	if n := strings.Count(helper, ownAssignLine); n != 1 {
+		t.Errorf("direct RSA-CSP type-test assignment must appear exactly once, got %d", n)
+	}
+	if n := strings.Count(helper, "$ownIsRsaCsp = $false"); n != 1 {
+		t.Errorf("$ownIsRsaCsp initialiser must appear exactly once, got %d", n)
+	}
+
 	// Legacy-CSP own-object route: unguarded Clear/Dispose between
 	// dropping persistence and recording the deletion.
 	persistIdx := strings.Index(helper, "$ownPk.PersistKeyInCsp = $false")
@@ -2341,6 +2414,41 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	}
 	if seg := helper[chainIdx[8]:chainIdx[10]]; !strings.Contains(seg, "catch { }") {
 		t.Errorf("alternate typed-route attempt must be best-effort (empty catch) before the re-proof, segment:\n%s", seg)
+	}
+	// Alternate own-route discrimination (coder fix on top of
+	// eabbae4): the same pure-.NET RSA CSP own object the PSObject
+	// probe misses must still reach the alternate Clear/Dispose via
+	// the direct `-as` type test. The chain above pins only that
+	// "$altPk.Clear()" exists somewhere after the route gate — a
+	// probe-only alt condition would pass it while never clearing a
+	// pure .NET RSACryptoServiceProvider. Pin the exact assignment,
+	// the probe-or-type-test gate, and their order before the
+	// unguarded alternate deletion and the typed alternate route.
+	altPropIdx := strings.Index(helper, "$altPersistProp = $altPk.PSObject.Properties['PersistKeyInCsp']")
+	altAssignLine := "$altIsRsaCsp = ($null -ne ($altPk -as [Security.Cryptography.RSACryptoServiceProvider]))"
+	altAssignIdx := strings.Index(helper, altAssignLine)
+	altGateLine := "if (($null -ne $altPersistProp) -or $altIsRsaCsp) {"
+	altGateIdx := strings.Index(helper, altGateLine)
+	altPersistSetIdx := strings.Index(helper, "$altPk.PersistKeyInCsp = $false")
+	altClearIdx2 := strings.Index(helper, "$altPk.Clear()")
+	altDisposeIdx := strings.Index(helper, "$altPk.Dispose()")
+	if altPropIdx < 0 || altAssignIdx <= altPropIdx || altGateIdx <= altAssignIdx ||
+		altPersistSetIdx <= altGateIdx || altClearIdx2 <= altPersistSetIdx || altDisposeIdx <= altClearIdx2 ||
+		chainIdx[10] <= altDisposeIdx {
+		t.Errorf("alternate own-CSP deletion must be gated on the PersistKeyInCsp probe OR the direct RSA-CSP type test: probe=%d assign=%d gate=%d persist=%d clear=%d dispose=%d typedGate=%d",
+			altPropIdx, altAssignIdx, altGateIdx, altPersistSetIdx, altClearIdx2, altDisposeIdx, chainIdx[10])
+	}
+	if altGateIdx > chainIdx[6] {
+		// The alt discrimination must live inside the alternate
+		// own-route attempt (after its routeUsed gate), not anywhere
+		// earlier in the helper.
+	} else {
+		t.Errorf("alternate RSA-CSP discrimination must sit inside the alternate own-route attempt: gate=%d altRouteGate=%d", altGateIdx, chainIdx[6])
+	}
+	for _, once := range []string{altAssignLine, altGateLine, "$altPk.Clear()"} {
+		if n := strings.Count(helper, once); n != 1 {
+			t.Errorf("alternate own-CSP wiring %q must appear exactly once in the helper, got %d", once, n)
+		}
 	}
 
 	// Both callers pass the store location the proof enumerates;
@@ -2758,6 +2866,33 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	}
 	if n := strings.Count(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation"); n != 3 {
 		t.Errorf("deletion helper must call the managed proof at exactly three sites (fresh route, first gate proof, re-proof), got %d", n)
+	}
+	// Exactly-once discipline for the $ownIsRsaCsp wiring sites
+	// (coder fix on top of eabbae4): the direct type-test result is
+	// consumed at exactly six textual sites in the helper —
+	// initialiser, direct `-as` assignment, fresh-route gate,
+	// fresh ContainerName source, own-CSP fallback branch, and
+	// $cspScoped. A dropped consumer (e.g. $ownIsRsaCsp removed from
+	// $cspScoped, leaving the first-index pins above to find a
+	// later duplicate or fail on -1 vs. the real regression: the
+	// variable set but never used at that site) or a duplicated
+	// gate/assignment changes the count and must fail here as well
+	// as at the exact-line pins. Script-contract guard only.
+	if n := strings.Count(helper, "$ownIsRsaCsp"); n != 6 {
+		t.Errorf("$ownIsRsaCsp must be consumed at exactly six wiring sites (init, direct assignment, fresh gate, ContainerName source, own-CSP fallback, $cspScoped), got %d", n)
+	}
+	for _, once := range []string{
+		"if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {",
+		"if ((($ownIsCsp -or $ownIsRsaCsp)) -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }",
+		"if (($ownIsCsp -or $ownIsRsaCsp)) {",
+		"$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))",
+	} {
+		if n := strings.Count(helper, once); n != 1 {
+			t.Errorf("$ownIsRsaCsp wiring site %q must appear exactly once in the deletion helper, got %d", once, n)
+		}
+	}
+	if cspScopedIdx < 0 {
+		t.Fatalf("managed-proof scope assignment %q not found in the deletion helper", "$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))")
 	}
 	cspChain := []string{
 		"if ($cspScoped) {",
