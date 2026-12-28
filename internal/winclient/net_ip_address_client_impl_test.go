@@ -1192,6 +1192,24 @@ func TestCheckNetIPAddressConnectedRouteHijack_Issue616Matrix(t *testing.T) {
 	invalidClientMP := ni616BaseMP()
 	invalidClientMP.ClientIP = netip.Addr{} // rendered "invalid IP"
 
+	// Attempt-2 hardening fixtures (client 10.0.0.5): a 4-in-6 current
+	// prefix and a same-family current prefix that does not contain the
+	// client IP must both fail closed as management_path_unknown before
+	// any Bits comparison. Preconditions are asserted explicitly so the
+	// cases below cannot pass vacuously via the unparsable-prefix branch.
+	fourInSixMP := ni616MPWithRoute("::ffff:a00:0/120", "10.0.0.1", 4)
+	fourInSixMP.ClientIP = netip.MustParseAddr("10.0.0.5")
+	if p, err := netip.ParsePrefix("::ffff:a00:0/120"); err != nil || !p.Addr().Is4In6() ||
+		p.Masked().Addr().Unmap() != netip.MustParseAddr("10.0.0.0") {
+		t.Fatalf("precondition: ::ffff:a00:0/120 must parse as the 4-in-6 prefix of 10.0.0.0, got %v (err %v)", p, err)
+	}
+	notContainingMP := ni616MPWithRoute("10.9.0.0/16", "10.9.0.1", 4)
+	notContainingMP.ClientIP = netip.MustParseAddr("10.0.0.5")
+	if p, err := netip.ParsePrefix("10.9.0.0/16"); err != nil || p.Addr().Is4In6() ||
+		p.Contains(notContainingMP.ClientIP) {
+		t.Fatalf("precondition: 10.9.0.0/16 must parse same-family and not contain 10.0.0.5, got %v (err %v)", p, err)
+	}
+
 	cases := []struct {
 		name          string
 		op            string
@@ -1343,6 +1361,76 @@ func TestCheckNetIPAddressConnectedRouteHijack_Issue616Matrix(t *testing.T) {
 			op:   "create", alias: "Ethernet 9",
 			ip: "2001:db8::10", prefix: 64, ifIdx: 9,
 			mp: ni616BaseMP(),
+		},
+		{
+			// (m, attempt 2) 4-in-6 current prefix (::ffff:a00:0/120
+			// == 10.0.0.0/120) with a covering IPv4 /24 candidate:
+			// fail closed as management_path_unknown. Without the
+			// hardening, candidate Bits (24) < current Bits (120)
+			// would have allowed this via a meaningless cross-family
+			// Bits comparison.
+			name: "m_4in6_current_prefix_covering_v4_unknown",
+			op:   "create", alias: "Ethernet 9",
+			ip: "10.0.0.1", prefix: 24, ifIdx: 9,
+			mp:         fourInSixMP,
+			wantKind:   NetIPAddressErrorMgmtUnknown,
+			wantClient: "10.0.0.5", wantCandidate: "10.0.0.0/24",
+		},
+		{
+			// (n, attempt 2) Valid same-family current prefix
+			// (10.9.0.0/16) that does NOT contain the client IP
+			// (10.0.0.5) with a covering candidate: probe-inconsistent,
+			// fail closed as management_path_unknown before any Bits
+			// comparison.
+			name: "n_current_prefix_not_containing_client_unknown",
+			op:   "create", alias: "Ethernet 9",
+			ip: "10.0.0.1", prefix: 24, ifIdx: 9,
+			mp:         notContainingMP,
+			wantKind:   NetIPAddressErrorMgmtUnknown,
+			wantClient: "10.0.0.5", wantCandidate: "10.0.0.0/24",
+		},
+		{
+			// (o, attempt 2) A real IPv6 refusal: covering candidate
+			// more specific than the current IPv6 default route on a
+			// different interface.
+			name: "o_ipv6_more_specific_than_default_different_iface",
+			op:   "create", alias: "Ethernet 9",
+			ip: "2001:db8:10::10", prefix: 64, ifIdx: 9,
+			mp:         ni616V6MPWithRoute("::/0", "fe80::1", 2),
+			wantKind:   NetIPAddressErrorMgmtAtRisk,
+			wantClient: "2001:db8:10::83", wantCandidate: "2001:db8:10::/64",
+		},
+		{
+			// (p, attempt 2) IPv6 equal specificity on a different
+			// interface (candidate is on-link, current is routed).
+			name: "p_ipv6_equal_specificity_different_iface",
+			op:   "create", alias: "Ethernet 9",
+			ip: "2001:db8:10::10", prefix: 64, ifIdx: 9,
+			mp:         ni616V6MPWithRoute("2001:db8:10::/64", "fe80::1", 2),
+			wantKind:   NetIPAddressErrorMgmtAtRisk,
+			wantClient: "2001:db8:10::83", wantCandidate: "2001:db8:10::/64",
+		},
+		{
+			// (q, attempt 2) /32 candidate exactly equal to the
+			// client IP, more specific than the fixture current
+			// default route: refused.
+			name: "q_ipv4_slash32_exactly_client_more_specific",
+			op:   "create", alias: "Ethernet 9",
+			ip: "172.31.248.83", prefix: 32, ifIdx: 9,
+			mp:         ni616BaseMP(),
+			wantKind:   NetIPAddressErrorMgmtAtRisk,
+			wantClient: "172.31.248.83", wantCandidate: "172.31.248.83/32",
+		},
+		{
+			// (r, attempt 2) /128 candidate exactly equal to the
+			// IPv6 client IP, more specific than the current IPv6
+			// default route: refused.
+			name: "r_ipv6_slash128_exactly_client_more_specific",
+			op:   "create", alias: "Ethernet 9",
+			ip: "2001:db8:10::83", prefix: 128, ifIdx: 9,
+			mp:         ni616V6MPWithRoute("::/0", "fe80::1", 2),
+			wantKind:   NetIPAddressErrorMgmtAtRisk,
+			wantClient: "2001:db8:10::83", wantCandidate: "2001:db8:10::83/128",
 		},
 	}
 
@@ -1536,5 +1624,92 @@ func TestNetIPAddressCreate_HijackUnsafeSkipReachesMutation_Issue616(t *testing.
 	}
 	if !strings.Contains(strings.Join(scripts, "\n"), "New-NetIPAddress -InterfaceIndex $ifIndex") {
 		t.Error("unsafe_skip hijack-shaped create must reach the mutating New-NetIPAddress script")
+	}
+}
+
+// TestNetIPAddressCreate_SkipAsSourceHijackRefusesBeforeMutation_Issue616
+// (attempt 2, case 6): SkipAsSource=true does NOT exempt a covering
+// candidate from the hijack guard — the pure guard takes no SkipAsSource
+// input, and Create must still refuse before any mutating script runs.
+func TestNetIPAddressCreate_SkipAsSourceHijackRefusesBeforeMutation_Issue616(t *testing.T) {
+	mp := ni616BaseMP()
+	var scripts []string
+	restore := niStubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		scripts = append(scripts, script)
+		switch {
+		case strings.Contains(script, "New-NetIPAddress -InterfaceIndex $ifIndex"):
+			// Would succeed if the guard were missing: the refusal
+			// assertions below are therefore not vacuous.
+			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+		case strings.Contains(script, "-Dhcp Disabled"):
+			return niOK(t, map[string]any{"dhcp_disabled": true}), "", nil
+		case strings.Contains(script, "interface_index = $ifIndex"):
+			return niResolveOK(t), "", nil
+		default:
+			return niOK(t, testNetAddressJSON()), "", nil
+		}
+	})
+	defer restore()
+	defer niStubManagementPath(mp, nil)()
+
+	c := niNewClient(t)
+	info, dhcpDisabled, err := c.Create(context.Background(), NetIPAddressInput{
+		InterfaceAlias: "Ethernet 2", IPAddress: "172.31.248.1", PrefixLength: 24,
+		SkipAsSource: true,
+	})
+	ni616AssertKind(t, err, NetIPAddressErrorMgmtAtRisk)
+	ni616AssertMsgContains(t, err, "172.31.248.83", "172.31.248.0/24")
+	if info != nil {
+		t.Errorf("SkipAsSource hijack refusal must return nil info, got %+v", info)
+	}
+	if dhcpDisabled {
+		t.Error("SkipAsSource hijack refusal must not report DHCP disabled")
+	}
+	ni616AssertNoMutatingScript(t, scripts)
+	// Only the read-only resolve probe may reach the transport.
+	if len(scripts) != 1 {
+		t.Fatalf("expected exactly 1 script (interface resolve) before refusal, got %d", len(scripts))
+	}
+	if !strings.Contains(scripts[0], "interface_index = $ifIndex") {
+		t.Errorf("the single pre-refusal script must be the resolve probe:\n%s", scripts[0])
+	}
+}
+
+// TestNetIPAddressUpdate_HijackUnsafeSkipReachesMutation_Issue616
+// (attempt 2, case 7): unsafe_skip_management_check=true bypasses the
+// hijack guard on Update end-to-end, mirroring the attempt-1 Create
+// unsafe_skip control — the hijack-shaped candidate reaches the
+// mutating Set-NetIPAddress script and the fake transport succeeds.
+func TestNetIPAddressUpdate_HijackUnsafeSkipReachesMutation_Issue616(t *testing.T) {
+	mp := ni616BaseMP()
+	var scripts []string
+	restore := niStubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
+		scripts = append(scripts, script)
+		switch {
+		case strings.Contains(script, "Set-NetIPAddress -InterfaceIndex $ifIndex"):
+			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+		case strings.Contains(script, "interface_index = $ifIndex"):
+			return niResolveOK(t), "", nil
+		default:
+			// Update pre-flight read.
+			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+		}
+	})
+	defer restore()
+	defer niStubManagementPath(mp, nil)()
+
+	c := niNewClient(t)
+	info, dhcpDisabled, err := c.Update(context.Background(), "Ethernet 2", "172.31.248.1", 24, false, false, true)
+	if err != nil {
+		t.Fatalf("unsafe_skip must bypass the hijack refusal on update, got %v", err)
+	}
+	if dhcpDisabled {
+		t.Error("dhcpDisabled must be false when disable_dhcp is not set")
+	}
+	if info == nil || info.IPAddress != "172.31.248.1" || info.PrefixLength != 24 {
+		t.Fatalf("unexpected info: %+v", info)
+	}
+	if !strings.Contains(strings.Join(scripts, "\n"), "Set-NetIPAddress -InterfaceIndex $ifIndex") {
+		t.Error("unsafe_skip hijack-shaped update must reach the mutating Set-NetIPAddress script")
 	}
 }
