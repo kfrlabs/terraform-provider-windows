@@ -125,12 +125,16 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "HTTP(S) URL of the content to deploy. An http:// URL requires source_url_sha256: " +
 					"without integrity verification anyone on the network path can substitute the payload before it is written to the host. " +
 					"Even over HTTPS, always pin source_url_sha256 so a compromised mirror or account cannot ship a trojaned payload unnoticed. " +
-					"Credentials in the URL (userinfo) are rejected — use source_url_headers instead; errors only ever show the redacted URL (scheme, host and path), and configured headers are not forwarded on redirects to a different hostname or an https -> http downgrade.",
+					"Credentials in the URL (userinfo) are rejected — use source_url_headers instead; errors only ever show the redacted URL (scheme, host and path). " +
+					"Configured headers are forwarded only while the hostname is unchanged and the scheme has not downgraded from https to http (in both download_on modes): " +
+					"a redirect that only changes the port on the same hostname keeps them, and once stripped in a redirect chain they stay stripped for that chain.",
 				MarkdownDescription: "HTTP(S) URL of the content to deploy.\n\n" +
 					"**Threat model:** an `http://` URL **requires** `source_url_sha256`: without integrity verification " +
 					"anyone on the network path can substitute the payload before it is written to the host. " +
 					"Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed. " +
-					"Credentials in the URL (userinfo) are rejected — use `source_url_headers` instead; errors only ever show the redacted URL (scheme, host and path), and configured headers are not forwarded on redirects to a different hostname or an https -> http downgrade.",
+					"Credentials in the URL (userinfo) are rejected — use `source_url_headers` instead; errors only ever show the redacted URL (scheme, host and path). " +
+					"Configured headers are forwarded only while the hostname is unchanged and the scheme has not downgraded from https to http (in both `download_on` modes): " +
+					"a redirect that only changes the port on the same hostname keeps them, and once stripped in a redirect chain they stay stripped for that chain.",
 			},
 			"source_url_sha256": schema.StringAttribute{
 				Optional: true,

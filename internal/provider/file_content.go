@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -56,6 +57,12 @@ const fileDownloadAttempts = 3
 // fileDownloadRetryBackoff is the pause between provider-side download
 // attempts.
 const fileDownloadRetryBackoff = time.Second
+
+// sourceURLTokenRegex matches URL-like tokens embedded in error messages
+// (for example a redirect Location quoted by Go's redirect parser), so
+// sanitizeDownloadError can redact tokens that are neither the raw
+// source_url nor the URL recorded on the outer *url.Error.
+var sourceURLTokenRegex = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 
 // fileUserAgent identifies provider-side source_url downloads. The provider
 // version is not threaded through Configure (resources only receive the
@@ -140,16 +147,31 @@ func readLocalSource(path string) ([]byte, error) {
 //
 // Every error leaving this function carries only the redacted URL
 // (winclient.RedactSourceURL: scheme, host and path — never userinfo, query
-// or fragment), including errors derived from *url.Error (#617). On a
-// redirect to a different hostname, or an https -> http downgrade, the
-// configured source_url_headers are stripped from the redirected request;
-// same-hostname redirects keep them.
+// or fragment), including errors derived from *url.Error (#617). The
+// configured source_url_headers are forwarded only while the hostname is
+// unchanged and the scheme has not downgraded from https to http: a redirect
+// that only changes the port on the same hostname keeps them, but once they
+// are stripped in a redirect chain they stay stripped for that chain, even
+// if a later hop returns to the original hostname or scheme. Stripping is
+// monotonic because Go's net/http re-copies the initial request's headers
+// into every redirect request, so comparing only with the previous hop
+// would resurrect stripped headers on a later same-host hop.
 func downloadSource(ctx context.Context, url string, headers map[string]string, insecureSkipVerify bool) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, fileDownloadTimeout)
 	defer cancel()
 
 	redacted := winclient.RedactSourceURL(url)
 
+	// stripped tracks, per redirect chain, whether the configured headers
+	// must be withheld. It is reset when len(via) == 1 — the first redirect
+	// of a new chain — because this client (and closure) is reused across
+	// downloadSource retries, so a leftover true from a previous chain must
+	// not strip a fresh chain's hops. Once stripped in a chain it stays
+	// stripped for that chain, including a later hop that returns to the
+	// original hostname or scheme: Go's makeHeadersCopier re-copies the
+	// initial request's headers at every hop, so comparing only with the
+	// previous hop would resurrect them on hop 3+.
+	stripped := false
 	client := &http.Client{
 		Timeout: fileDownloadTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -162,9 +184,17 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 			if len(via) == 0 {
 				return nil
 			}
+			if len(via) == 1 {
+				stripped = false
+			}
 			prev := via[len(via)-1]
-			if !strings.EqualFold(req.URL.Hostname(), prev.URL.Hostname()) ||
-				(strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) {
+			origin := via[0]
+			stripped = stripped ||
+				!strings.EqualFold(req.URL.Hostname(), prev.URL.Hostname()) ||
+				(strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")) ||
+				!strings.EqualFold(req.URL.Hostname(), origin.URL.Hostname()) ||
+				(strings.EqualFold(origin.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http"))
+			if stripped {
 				for k := range headers {
 					req.Header.Del(k)
 				}
@@ -236,34 +266,50 @@ func downloadSource(ctx context.Context, url string, headers map[string]string, 
 // (#617): the URL is replaced by redacted, and the wrapped error's message
 // is scrubbed of both the raw URL and the URL Go recorded (the latter
 // differs after redirects and keeps the username/query even though Go
-// strips the password). The wrapped error is kept verbatim when its
-// message contains neither string, preserving errors.Is behaviour for
-// context cancellation and similar; a scrubbed message replaces it.
-// Non-URL errors pass through unless they embed the raw URL.
+// strips the password). After those exact replacements, every remaining
+// URL-like token is redacted via winclient.RedactSourceURL: inner errors
+// can embed a third URL that is neither string — for example Go's
+// "failed to parse Location" message quoting the redirect target with
+// userinfo and query intact. The wrapped error is kept verbatim when
+// scrubbing leaves its message unchanged, preserving errors.Is behaviour
+// for context cancellation and similar; a scrubbed message replaces it.
+// Non-URL errors get the same scrub when they contain a URL.
 func sanitizeDownloadError(err error, rawURL, redacted string) error {
-	scrub := func(msg string) string {
+	if err == nil {
+		return nil
+	}
+	// scrub applies the exact replacements first (rawURL, then any extra
+	// exact strings such as the URL Go recorded on a *url.Error), then
+	// redacts every remaining URL-like token so differently-shaped URLs
+	// embedded in inner errors cannot leak userinfo, query or fragment.
+	scrub := func(msg string, exacts ...string) string {
 		if rawURL != "" {
 			msg = strings.ReplaceAll(msg, rawURL, redacted)
 		}
-		return msg
+		for _, exact := range exacts {
+			if exact != "" && exact != rawURL {
+				msg = strings.ReplaceAll(msg, exact, redacted)
+			}
+		}
+		return sourceURLTokenRegex.ReplaceAllStringFunc(msg, func(token string) string {
+			return winclient.RedactSourceURL(token)
+		})
 	}
 	var uerr *url.Error
 	if errors.As(err, &uerr) {
 		inner := uerr.Err
 		if inner != nil {
 			msg := inner.Error()
-			scrubbed := scrub(msg)
-			if uerr.URL != "" && uerr.URL != rawURL {
-				scrubbed = strings.ReplaceAll(scrubbed, uerr.URL, redacted)
-			}
-			if scrubbed != msg {
+			if scrubbed := scrub(msg, uerr.URL); scrubbed != msg {
 				inner = errors.New(scrubbed)
 			}
 		}
 		return &url.Error{Op: uerr.Op, URL: redacted, Err: inner}
 	}
-	if rawURL != "" && strings.Contains(err.Error(), rawURL) {
-		return errors.New(scrub(err.Error()))
+	if msg := err.Error(); strings.Contains(msg, "://") {
+		if scrubbed := scrub(msg); scrubbed != msg {
+			return errors.New(scrubbed)
+		}
 	}
 	return err
 }
