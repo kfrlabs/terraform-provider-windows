@@ -1612,6 +1612,11 @@ func TestFeatureInstall687_ProbeFallbackScriptPins(t *testing.T) {
 		"$mgmtProbeNames = @()",
 		"$probeParams = @{ Name = $Name; ErrorAction = 'Stop'; IncludeManagementTools = $true; WhatIf = $true }",
 		"$probe = Install-WindowsFeature @probeParams",
+		// Lab-verified on LAB 203 (#687 follow-up): the -WhatIf result
+		// carries FeatureResult[] (Name per item); .Feature is empty
+		// under -WhatIf, so FeatureResult is read first.
+		"$probe.PSObject.Properties['FeatureResult']",
+		"$probeItems = @($probe.FeatureResult)",
 		"$probe.PSObject.Properties['Feature']",
 		"if ($pf -is [string]) { $pn = [string]$pf }",
 		"elseif ($pf.PSObject.Properties['Name']) { $pn = [string]$pf.Name }",
