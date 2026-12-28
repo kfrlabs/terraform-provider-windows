@@ -1266,7 +1266,11 @@ func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
 			strings.Contains(d.Detail(), "DEADBEEF0123") && strings.Contains(d.Detail(), "CAFEBABE4567") &&
 			strings.Contains(d.Detail(), "MachineKeys") &&
 			strings.Contains(d.Detail(), "DSA") && strings.Contains(d.Detail(), "Ed25519") &&
-			strings.Contains(d.Detail(), "step=managed-match") {
+			// F07 attempt 2: the full verbatim "THUMB: reason" entry
+			// under its label, not merely proof-reason text — a
+			// warning that dropped the thumbprint prefix or the
+			// CleanupFailedReasons field entirely must fail here.
+			strings.Contains(d.Detail(), "Cleanup failure reason(s): DEADBEEF0123: step=managed-match;match=abc123") {
 			found = true
 		}
 	}
@@ -1327,6 +1331,11 @@ func TestWindowsCertificateResource_Create_AlreadyExistsReportsCleanup686(t *tes
 			"cleanup_failed_thumbprints":  extra,
 			"cleanup_unsupported_keys":    extra + "=DSA",
 			"cleanup_skipped_thumbprints": skipped,
+			// F07 attempt 2: on the failure path the sanitized
+			// removal reasons ride the error context and must
+			// reach the diagnostic verbatim (addCertificateDiag
+			// renders ce.Context generically).
+			"cleanup_failed_reasons": extra + ": unable to delete the RSA private key (proof: step=managed-match;match=abc123)",
 		})}
 	r := &windowsCertificateResource{certs: fc}
 	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
@@ -1340,6 +1349,7 @@ func TestWindowsCertificateResource_Create_AlreadyExistsReportsCleanup686(t *tes
 		"cleanup_failed_thumbprints=" + extra,
 		"cleanup_unsupported_keys=" + extra + "=DSA",
 		"cleanup_skipped_thumbprints=" + skipped,
+		"cleanup_failed_reasons=" + extra + ": unable to delete the RSA private key (proof: step=managed-match;match=abc123)",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("diagnostic must contain %q, got:\n%s", want, joined)
