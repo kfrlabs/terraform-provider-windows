@@ -646,7 +646,17 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   $ownPk = $null
   try { $ownPk = $C.PrivateKey } catch { $ownPk = $null }
   $ownIsCsp = $false
+  $ownIsRsaCsp = $false
   if ($null -ne $ownPk) {
+    # Direct type test for the RSA legacy-CSP shape: the PSObject
+    # property probe below alone never matched the pure .NET
+    # RSACryptoServiceProvider instance on the lab host (rerun2 at
+    # eabbae4: the fresh-CSP gate never fired and the CSP-scoped
+    # managed proof/remediation hint never engaged, leaving the
+    # LM-RSA containers in place), so the type test is authoritative
+    # for RSA; the probe stays for non-RSA CSP own objects exposing
+    # PersistKeyInCsp (DSA/ECDsaCryptoServiceProvider class).
+    if ($null -ne ($ownPk -as [Security.Cryptography.RSACryptoServiceProvider])) { $ownIsRsaCsp = $true }
     $persistProp = $null
     try { $persistProp = $ownPk.PSObject.Properties['PersistKeyInCsp'] } catch { $persistProp = $null }
     if ($null -ne $persistProp) { $ownIsCsp = $true }
@@ -695,7 +705,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       $typedIsCspEarly = ($null -ne ($rsaEarly -as [Security.Cryptography.RSACryptoServiceProvider]))
     }
   }
-  if ((($ownIsCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {
+  if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {
     $freshModB64 = ''
     try { $freshModB64 = [Convert]::ToBase64String($rsaPubEarly.ExportParameters($false).Modulus) } catch { $freshModB64 = '' }
     if ($freshModB64 -ne '') {
@@ -717,7 +727,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       } catch { $freshNames = @() }
       $freshContainerName = ''
       try {
-        if ($ownIsCsp -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }
+        if ((($ownIsCsp -or $ownIsRsaCsp)) -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }
       } catch { $freshContainerName = '' }
       if ((-not [string]::IsNullOrEmpty($freshContainerName)) -and ($freshNames -notcontains $freshContainerName)) {
         try {
@@ -760,7 +770,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       }
     }
   }
-  if ($ownIsCsp) {
+  if (($ownIsCsp -or $ownIsRsaCsp)) {
     # Legacy CSP via the cert's own object (F01): drop persistence,
     # then clear/dispose unguarded — a failure propagates so callers
     # record it instead of a false 'deleted' (#686 review).
@@ -892,7 +902,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     # so an in-session PInvoke failure cannot veto a managed-proof
     # deletion. Scoped to legacy-CSP keys only — the managed proof
     # enumerates no CNG keyset and proves nothing for CNG-backed keys.
-    $cspScoped = (($ownIsCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))
+    $cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))
     $managed = $null
     $managedEx = ''
     if ($cspScoped) {
@@ -924,7 +934,8 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       if (($routeUsed -ne 'own-csp') -and ($null -ne $altPk)) {
         $altPersistProp = $null
         try { $altPersistProp = $altPk.PSObject.Properties['PersistKeyInCsp'] } catch { $altPersistProp = $null }
-        if ($null -ne $altPersistProp) {
+        $altIsRsaCsp = ($null -ne ($altPk -as [Security.Cryptography.RSACryptoServiceProvider]))
+        if (($null -ne $altPersistProp) -or $altIsRsaCsp) {
           $altPk.PersistKeyInCsp = $false
           $altPk.Clear()
           $altPk.Dispose()
@@ -1108,9 +1119,16 @@ public static class WinCertKeyAbsentNative {
   $AT_KEYEXCHANGE = 1
   $AT_SIGNATURE = 2
   $PUBLICKEYBLOB = 6
-  $NTE_NO_MORE_ITEMS = [uint32]0x8009002B
-  $NTE_BAD_KEYSET = 0x80090016
-  $NTE_BAD_KEY = 0x80090003
+  # NCrypt status codes are signed HRESULTs (int) while the CAPI
+  # GetLastError comparisons below use unsigned values: reinterpret
+  # the signed codes bit-wise instead of casting. Casting a negative
+  # HRESULT to [uint32] throws 'Cannot convert value "-2146893781"
+  # to type "System.UInt32"' and killed every in-session Confirm call
+  # (lab rerun2 at eabbae4), so the PInvoke proof could never report
+  # absence. Signed decimals: 0x8009002B, 0x80090016, 0x80090003.
+  $NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)
+  $NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)
+  $NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)
   $ERROR_NO_MORE_ITEMS = 259
   $capiProviders = @(
     'Microsoft Base Cryptographic Provider v1.0',
@@ -1222,7 +1240,7 @@ public static class WinCertKeyAbsentNative {
         while ($true) {
           $ppName = [IntPtr]::Zero
           $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, 0)
-          if ([uint32]($st -band 0xFFFFFFFF) -eq $NTE_NO_MORE_ITEMS) { break }
+          if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }
           if ($st -ne 0) {
             $hr = ('0x{0:X8}' -f $st)
             return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-enum' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
