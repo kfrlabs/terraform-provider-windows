@@ -361,8 +361,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 			},
 			"migrate_legacy_firewall_rule": schema.BoolAttribute{
 				Optional:            true,
-				Description:         "One-time tightened migration of pre-#581 legacy SSH firewall rules (issue #654). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, Any profile, Any/Any addresses, single TCP local port equal to the sshd port) and warns once per removed rule; the sweep then never runs again for this resource instance. false opts out entirely: the sweep never runs (including on destroy) and no migration marker is recorded. Foreign same-display-name rules deviating from the fingerprint in any functional field are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set false before upgrading if that matters.",
-				MarkdownDescription: "One-time tightened migration of pre-#581 legacy SSH firewall rules (issue #654). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, `Any` profile, `Any`/`Any` addresses, single TCP local port equal to the sshd port) and warns once per removed rule; the sweep then never runs again for this resource instance. `false` opts out entirely: the sweep never runs (including on destroy) and no migration marker is recorded. Foreign same-display-name rules deviating from the fingerprint in any functional field are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set `false` before upgrading if that matters.",
+				Description:         "One-time tightened migration of pre-#581 legacy SSH firewall rules (issues #654, #688). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, Any profile, Any/Any addresses, single TCP local port equal to the effective sshd port, Any interface alias, and an unscoped security filter: authentication/encryption NotRequired and Any local/remote user and remote-machine principals) and warns once per removed rule; the sweep then never runs again for this resource instance. false opts out entirely: the sweep never runs (including on destroy) and the opt-out decision is recorded, so removing false later does not re-arm the sweep for this resource instance (recreate the resource to run the migration later). The fingerprint is bound to the effective port at sweep time: a legacy rule left on a previous sshd port never matches and is never swept (remove it manually). Foreign same-display-name rules deviating from the fingerprint in any functional field — including a non-Any interface alias or a user/computer-scoped security filter — are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set false before upgrading if that matters.",
+				MarkdownDescription: "One-time tightened migration of pre-#581 legacy SSH firewall rules (issues #654, #688). Null (default) migrates: the first apply whose firewall block runs sweeps rules matching the exact pre-#581 creation fingerprint (braced-GUID name, `Any` profile, `Any`/`Any` addresses, single TCP local port equal to the effective sshd port, `Any` interface alias, and an unscoped security filter: authentication/encryption `NotRequired` and `Any` local/remote user and remote-machine principals) and warns once per removed rule; the sweep then never runs again for this resource instance. `false` opts out entirely: the sweep never runs (including on destroy) and the opt-out decision is recorded, so removing `false` later does not re-arm the sweep for this resource instance (recreate the resource to run the migration later). The fingerprint is bound to the effective port at sweep time: a legacy rule left on a previous sshd port never matches and is never swept (remove it manually). Foreign same-display-name rules deviating from the fingerprint in any functional field — including a non-`Any` interface alias or a user/computer-scoped security filter — are never touched. Note: a foreign rule byte-identical to the legacy fingerprint is indistinguishable from a legacy one — set `false` before upgrading if that matters.",
 			},
 			"authorized_keys": schema.MapAttribute{
 				Optional: true,
@@ -1187,11 +1187,15 @@ func sshServerShouldRotateHostKeys(planToken, priorToken types.String, isCreate 
 
 // sshServerLegacyFirewallPrivateKey is the private-state key holding the
 // one-time migration marker ("true" JSON). It is set ONLY after a
-// successful apply whose firewall block ran (input.FirewallEnabled
-// non-nil) when the opt-out is not false, so the tightened sweep runs
-// exactly once per resource instance (fresh create/import start
-// unmarked and sweep on their first firewall apply). On client error no
-// marker is set and the next apply retries the sweep.
+// successful apply when the sweep decision is due (see
+// sshServerLegacyFirewallMarkerDue): either the firewall block ran
+// without the opt-out (the sweep just ran) or the user opted out
+// (issue #688 sticky opt-out: retiring the opt-out later must not
+// re-arm the destructive sweep for this instance). The tightened sweep
+// therefore runs at most once per resource instance (fresh
+// create/import start unmarked and sweep on their first firewall
+// apply). On client error no marker is set and the next apply retries
+// the sweep.
 const sshServerLegacyFirewallPrivateKey = "legacy_firewall_migration_done"
 
 // sshServerLegacyFirewallOptedOut reports the migrate_legacy_firewall_rule
@@ -1216,6 +1220,19 @@ func sshServerLegacyFirewallMarkerPresent(ctx context.Context, getKey func(conte
 // the marker is absent AND the opt-out is not false.
 func sshServerLegacyFirewallSweepGate(markerPresent bool, optOut types.Bool) bool {
 	return !markerPresent && !sshServerLegacyFirewallOptedOut(optOut)
+}
+
+// sshServerLegacyFirewallMarkerDue reports whether a successful apply
+// records the one-time decision marker: the sweep ran (the firewall
+// block executed and the opt-out is not false) or the user opted out.
+// The opt-out arm makes the opt-out sticky (issue #688): once an apply
+// has run with migrate_legacy_firewall_rule=false, removing false in a
+// later configuration does not re-arm the sweep for this instance.
+func sshServerLegacyFirewallMarkerDue(firewallBlockRan bool, optOut types.Bool) bool {
+	if sshServerLegacyFirewallOptedOut(optOut) {
+		return true
+	}
+	return firewallBlockRan
 }
 
 // sshServerSetLegacyFirewallMarker persists the one-time migration
@@ -1698,11 +1715,12 @@ func (r *windowsSSHServerResource) Create(ctx context.Context, req resource.Crea
 	}
 
 	// Issue #654: warn per removed legacy rule (apply-time only), then
-	// set the one-time marker — only on this successful path where the
-	// firewall block ran and the opt-out is not false. A client error
+	// record the one-time decision marker — only on this successful
+	// path when the sweep ran (firewall block executed, not opted out)
+	// or the user opted out (issue #688 sticky opt-out). A client error
 	// above returns before this point, so the sweep retries next apply.
 	sshServerAddLegacyFirewallWarnings(&resp.Diagnostics, st.LegacyFirewallRemoved)
-	if input.FirewallEnabled != nil && !sshServerLegacyFirewallOptedOut(plan.MigrateLegacyFirewallRule) && resp.Private != nil {
+	if sshServerLegacyFirewallMarkerDue(input.FirewallEnabled != nil, plan.MigrateLegacyFirewallRule) && resp.Private != nil {
 		resp.Diagnostics.Append(sshServerSetLegacyFirewallMarker(ctx, resp.Private.SetKey)...)
 	}
 
@@ -1842,13 +1860,14 @@ func (r *windowsSSHServerResource) Update(ctx context.Context, req resource.Upda
 	}
 
 	// Issue #654: warn per removed legacy rule (apply-time only), then
-	// set the one-time marker after a successful apply whose firewall
-	// block ran (opt-out not false); on client error the sweep retries
-	// next apply. Updates without a firewall block preserve any
-	// already-present marker instead.
+	// record the one-time decision marker after a successful apply
+	// when the sweep ran (firewall block executed, opt-out not false)
+	// or the user opted out (issue #688 sticky opt-out); on client
+	// error the sweep retries next apply. Other successful updates
+	// preserve any already-present marker instead.
 	sshServerAddLegacyFirewallWarnings(&resp.Diagnostics, st.LegacyFirewallRemoved)
 	if resp.Private != nil {
-		if input.FirewallEnabled != nil && !sshServerLegacyFirewallOptedOut(plan.MigrateLegacyFirewallRule) {
+		if sshServerLegacyFirewallMarkerDue(input.FirewallEnabled != nil, plan.MigrateLegacyFirewallRule) {
 			resp.Diagnostics.Append(sshServerSetLegacyFirewallMarker(ctx, resp.Private.SetKey)...)
 		} else {
 			sshServerPreserveLegacyFirewallMarker(ctx, req.Private.GetKey, resp.Private.SetKey)

@@ -1534,7 +1534,11 @@ function Test-FwRuleShape($Rule, [int]$Port, [bool]$RequireEnabled) {
   # Enabled (only when $RequireEnabled) + Direction Inbound + Action
   # Allow + Profile exactly Any + EdgeTraversalPolicy Block + exactly
   # one port filter (TCP, LocalPort exactly [$Port], RemotePort Any) +
-  # address/program/service/interfaceType filters all Any. Enum fields
+  # address/program/service/interfaceType filters all Any + exactly one
+  # interface-alias filter pinned to [Any] + exactly one security
+  # filter pinned to the unscoped plain-creation defaults (issue #688:
+  # authentication/encryption NotRequired, OverrideBlockRules False,
+  # LocalUser/RemoteUser/RemoteMachine principals all Any). Enum fields
   # are compared by int value (locale-safe, windows_firewall_rule.go
   # precedent: Direction Inbound=1, Action Allow=2, EdgeTraversalPolicy
   # Block=0, InterfaceType Any=0); ''/'*' normalise to 'Any' for the
@@ -1583,6 +1587,41 @@ function Test-FwRuleShape($Rule, [int]$Port, [bool]$RequireEnabled) {
   $itfs = @($Rule | Get-NetFirewallInterfaceTypeFilter -ErrorAction Stop)
   if ($itfs.Count -ne 1) { return $false }
   if ([int]$itfs[0].InterfaceType -ne 0) { return $false }
+  # Interface-alias filter (issue #688): exactly one filter whose
+  # InterfaceAlias is exactly [Any] (''/'*' normalise to 'Any'). A rule
+  # scoped to a specific interface (e.g. Ethernet 2) deviates: for the
+  # managed unique rule that is drift the apply repair widens back;
+  # for a legacy-sweep candidate it is foreign and never swept.
+  $iffs = @($Rule | Get-NetFirewallInterfaceFilter -ErrorAction Stop)
+  if ($iffs.Count -ne 1) { return $false }
+  $aliases = @($iffs[0].InterfaceAlias)
+  if ($aliases.Count -ne 1) { return $false }
+  $alias = [string]$aliases[0]
+  if ($alias -eq '' -or $alias -eq '*') { $alias = 'Any' }
+  if ($alias -ne 'Any') { return $false }
+  # Security filter (issue #688): exactly one filter at the unscoped
+  # plain-creation defaults — Authentication and Encryption
+  # NotRequired (CIM uint16 0; the CDXML object surfaces
+  # the enum name, accept both representations), OverrideBlockRules
+  # False, and LocalUser/RemoteUser/RemoteMachine principals all Any
+  # (''/'*' normalise to 'Any'; a non-empty SDDL principal list is a
+  # user/computer scope deviation). Same drift/foreign split as above.
+  $secfs = @($Rule | Get-NetFirewallSecurityFilter -ErrorAction Stop)
+  if ($secfs.Count -ne 1) { return $false }
+  $sec = $secfs[0]
+  $auth = [string]$sec.Authentication
+  if ($auth -ne 'NotRequired' -and $auth -ne '0') { return $false }
+  $enc = [string]$sec.Encryption
+  if ($enc -ne 'NotRequired' -and $enc -ne '0') { return $false }
+  $obr = $sec.OverrideBlockRules
+  if ($obr -eq $true -or [string]$obr -eq 'True' -or [string]$obr -eq '1') { return $false }
+  foreach ($principal in @($sec.LocalUser, $sec.RemoteUser, $sec.RemoteMachine)) {
+    foreach ($p in @($principal)) {
+      $pv = [string]$p
+      if ($pv -eq '' -or $pv -eq '*') { $pv = 'Any' }
+      if ($pv -ne 'Any') { return $false }
+    }
+  }
   return $true
 }
 
@@ -1593,7 +1632,13 @@ function Test-FwLegacyManagedShape($Rule, [int]$Port) {
   # legacy duplicates are still sweepable, deliberately. Every other
   # functional field must match byte-for-byte: a rule anyone scoped,
   # profiled, programmed or port-widened after creation is foreign and
-  # is never touched by the migration sweep.
+  # is never touched by the migration sweep. That includes the
+  # interface-alias and security filters added to the shared shape by
+  # issue #688: a same-DisplayName rule scoped to one interface (e.g.
+  # Ethernet 2) or to specific users/computers survives the sweep. The
+  # port term is the EFFECTIVE sshd port at sweep time: a legacy rule
+  # left on a previous port deliberately never matches and is never
+  # swept (decided in #688; remove such a rule manually).
   if ([string]$Rule.Name -notmatch '^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$') { return $false }
   if ([string]$Rule.Group -ne '') { return $false }
   if ([string]$Rule.Description -ne '') { return $false }
@@ -1631,7 +1676,9 @@ function Get-FirewallPresent([string]$FwRuleName, [int]$Port) {
   # only, and requires the FULL strict convergence shape (Enabled +
   # Inbound + Allow + Profile Any + EdgeTraversalPolicy Block + the
   # single-port TCP filter + Any/Any addresses + Any program/service/
-  # interfaceType) — identical to the set the apply repair converges, so
+  # interfaceType/interfaceAlias + the unscoped security filter
+  # (NotRequired authentication/encryption, Any principals; #688)) —
+  # identical to the set the apply repair converges, so
   # a repaired rule reads present and the next plan is empty (no loop).
   # A same-DisplayName duplicate (legacy or foreign) can no longer make
   # this true while the managed rule is absent or drifted. Not-found
@@ -2827,7 +2874,7 @@ const psSSHServerApplyBody = `
           # every functional field of the existing unique rule to the
           # desired managed shape (issue #654). Main Set first
           # (widening: DisplayName, direction, action, profile, enabled,
-          # edge traversal, local port), then the five filter resets on
+          # edge traversal, local port), then the seven filter resets on
           # the re-fetched rule. Creation defaults (Any/Any) are the
           # desired shape: out-of-band narrowing of the unique rule is
           # widened back here. Group/Description are left untouched.
@@ -2845,6 +2892,14 @@ const psSSHServerApplyBody = `
           $repairedFw | Get-NetFirewallApplicationFilter | Set-NetFirewallApplicationFilter -Program Any -ErrorAction Stop | Out-Null
           $repairedFw | Get-NetFirewallServiceFilter | Set-NetFirewallServiceFilter -Service Any -ErrorAction Stop | Out-Null
           $repairedFw | Get-NetFirewallInterfaceTypeFilter | Set-NetFirewallInterfaceTypeFilter -InterfaceType Any -ErrorAction Stop | Out-Null
+          # Interface-alias + security resets (issue #688): widen an
+          # out-of-band alias scope (e.g. Ethernet 2 only) or
+          # user/computer security scope back to the unscoped creation
+          # defaults, in the same repair-in-place pass. The read-back
+          # convergence throw below is the backstop if a reset is
+          # silently ineffective, exactly as for the filters above.
+          $repairedFw | Get-NetFirewallInterfaceFilter | Set-NetFirewallInterfaceFilter -InterfaceAlias Any -ErrorAction Stop | Out-Null
+          $repairedFw | Get-NetFirewallSecurityFilter | Set-NetFirewallSecurityFilter -Authentication NotRequired -Encryption NotRequired -OverrideBlockRules $false -LocalUser Any -RemoteUser Any -RemoteMachine Any -ErrorAction Stop | Out-Null
         }
         if ($SweepLegacy) {
           # One-time tightened legacy migration (#654): ONLY after the
@@ -2853,8 +2908,10 @@ const psSSHServerApplyBody = `
           # rule individually by its .Name, capturing its descriptor
           # BEFORE removal for the apply warning, and verify it is
           # gone. Foreign same-DisplayName rules (any fingerprint
-          # deviation, e.g. a scoped RemoteAddress or a Private profile)
-          # are untouched. A still-present legacy rule throws into the
+          # deviation, e.g. a scoped RemoteAddress, a Private profile,
+          # a non-Any interface alias or a user/computer-scoped
+          # security filter — issue #688) are untouched. A
+          # still-present legacy rule throws into the
           # outer catch (Emit-Err).
           $legacyFwRules = @(Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port)
           foreach ($legacyFw in $legacyFwRules) {
