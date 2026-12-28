@@ -1200,6 +1200,20 @@ func TestParseCertificateInfo_CleanupFailedThumbprints(t *testing.T) {
 	if len(info3.CleanupFailedThumbprints) != 1 || info3.CleanupFailedThumbprints[0] != "AABBCC" {
 		t.Errorf("bare-string cleanup_failed_thumbprints must parse as one entry, got %v", info3.CleanupFailedThumbprints)
 	}
+	// Same ConvertTo-Json collapse for the reasons field: a
+	// single-element payload arrives as a bare string and must
+	// still land verbatim as one CertificateInfo entry (dropping
+	// it would silently lose the F07 reason on the success path).
+	j4 := certTestJSON(der)
+	j4["cleanup_failed_reasons"] = "aabbcc: unable to delete the RSA private key"
+	raw4, _ := json.Marshal(j4)
+	info4, err := parseCertificateInfo(raw4, "h")
+	if err != nil {
+		t.Fatalf("parse bare-string reasons: %v", err)
+	}
+	if len(info4.CleanupFailedReasons) != 1 || info4.CleanupFailedReasons[0] != "aabbcc: unable to delete the RSA private key" {
+		t.Errorf("bare-string cleanup_failed_reasons must parse verbatim as one entry, got %v", info4.CleanupFailedReasons)
+	}
 }
 
 // #686: cleanup_unsupported_keys carries "THUMBPRINT=keytype" entries
@@ -2019,6 +2033,16 @@ func TestCertificateCreatePFX_CleanupReportingThreading686(t *testing.T) {
 	j := certTestJSON(der)
 	j["cleanup_failed_thumbprints"] = []string{strings.ToLower(extra)}
 	j["cleanup_unsupported_keys"] = []string{strings.ToLower(extra) + "=DSA"}
+	// Attempt 2 (F07): removal-failure reasons ride their own payload
+	// field as verbatim "THUMB: reason" entries — the lower-case
+	// thumbprint prefix must NOT be normalised (only the bare
+	// thumbprint entries are), or the reason text would corrupt
+	// thumbprint normalisation downstream.
+	wantReasons := []string{
+		strings.ToLower(extra) + ": unable to delete the RSA private key: key container still present after deletion (proof: step=managed-match;match=abc123)",
+		leaf + ": unexpected removal outcome weird",
+	}
+	j["cleanup_failed_reasons"] = wantReasons
 	var calls []certStubCall
 	restore := certStubRun([]frResponse{{stdout: certOK(t, j)}}, &calls)
 	info, err := impl.Create(context.Background(), CertificateInput{
@@ -2034,6 +2058,18 @@ func TestCertificateCreatePFX_CleanupReportingThreading686(t *testing.T) {
 	if len(info.CleanupUnsupportedKeys) != 1 || info.CleanupUnsupportedKeys[0] != extra+"=DSA" {
 		t.Errorf("CleanupUnsupportedKeys = %v, want [%s=DSA]", info.CleanupUnsupportedKeys, extra)
 	}
+	// Reasons must thread verbatim onto CertificateInfo: a dropped
+	// or thumbprint-normalised reason loses the F07 proof text the
+	// provider warning is supposed to name, while the bare
+	// thumbprint list above stays normalised (asserted just above).
+	if len(info.CleanupFailedReasons) != len(wantReasons) {
+		t.Fatalf("CleanupFailedReasons = %v, want %v", info.CleanupFailedReasons, wantReasons)
+	}
+	for i := range wantReasons {
+		if info.CleanupFailedReasons[i] != wantReasons[i] {
+			t.Errorf("CleanupFailedReasons[%d] = %q, want %q (verbatim, no normalisation)", i, info.CleanupFailedReasons[i], wantReasons[i])
+		}
+	}
 
 	// Failure path: already_exists carries the cleanup reporting in
 	// the typed error context, verbatim.
@@ -2046,6 +2082,7 @@ func TestCertificateCreatePFX_CleanupReportingThreading686(t *testing.T) {
 			"cleanup_failed_thumbprints":  extra,
 			"cleanup_unsupported_keys":    extra + "=DSA",
 			"cleanup_skipped_thumbprints": skipped,
+			"cleanup_failed_reasons":      extra + ": unable to delete the RSA private key (proof: step=managed-skipped;match=)",
 		},
 	})
 	restore = certStubRun([]frResponse{{stdout: string(failEnv) + "\n"}}, &calls)
@@ -2067,6 +2104,10 @@ func TestCertificateCreatePFX_CleanupReportingThreading686(t *testing.T) {
 		"cleanup_failed_thumbprints":  extra,
 		"cleanup_unsupported_keys":    extra + "=DSA",
 		"cleanup_skipped_thumbprints": skipped,
+		// F07 attempt 2: the sanitized removal reason rides the
+		// failure context verbatim (the provider renders ce.Context
+		// generically, so a dropped key here loses it on the TF leg).
+		"cleanup_failed_reasons": extra + ": unable to delete the RSA private key (proof: step=managed-skipped;match=)",
 	} {
 		if got := ce.Context[k]; got != want {
 			t.Errorf("error context %s = %q, want %q (all context: %v)", k, got, want, ce.Context)
@@ -2979,6 +3020,11 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		t.Errorf("captured Confirm exceptions must exist at exactly four sites (fresh route, gate first proof, gate re-proof, destroy caller), got %d", n)
 	}
 	for _, stmt := range []string{
+		// Attempt-2 deferred reviewer low (closed): the fresh-route
+		// append is bound per-site like the other three — a dead
+		// $freshConfirmEx variable or a swapped variable here must
+		// fail, not merely keep the "';confirmEx='" count at four.
+		"if ($freshConfirmEx -ne '') { $freshProofReason = ($freshProofReason + ';confirmEx=' + $freshConfirmEx) }",
 		"if ($confirmEx -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmEx) }",
 		"if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }",
 		"if ($confirmEx -ne '') { $proof = ($proof + ';confirmEx=' + $confirmEx) }",
@@ -3220,6 +3266,340 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 	} {
 		if !strings.Contains(pfx, want) {
 			t.Errorf("PFX create script must contain %q (create cleanup uses the same discriminator-gated helper)", want)
+		}
+	}
+}
+
+// Lab run 2612280734 attempt 2 (F06/F07 coder fix audit): pins the
+// exact script contract the coder changed on top of the retry-1
+// discriminator fix, as regression guards only (host deletion/proof
+// behaviour still needs the Step 4 lab rerun):
+//
+//   - F06: CryptAcquireContext dwFlags is signed int (full
+//     declaration line, banned uint form) while the audited
+//     small-positive uint parameters stay uint — the audit comment
+//     tokens alone would pass with a reverted declaration.
+//   - F07 fresh gate widened to RSA-modulus eligibility
+//     ($isRsaEarly + non-empty StoreLocation), no longer consuming
+//     $ownIsRsaCsp (exactly five wiring sites remain).
+//   - F07 $cspScoped rescope: freshMatched>=1 OR (CSP gate AND
+//     $deleted), exactly once.
+//   - F07 escalation chain in the fresh matched block, in order:
+//     captured fresh Clear -> in-session re-verification
+//     (existing file + reopened modulus) -> guarded certutil
+//     -delkey (Get-Command guard, machine default / CU -user arg
+//     array, exit recorded) -> File.Delete on the
+//     modulus-matched $matchedPath only -> proof re-verification
+//     (Confirm, then discriminator-gated managed), with
+//     clearEx/certutilExit/fileDelete recorded into
+//     $freshEscalationReason and threaded into $freshProofReason
+//     and the proof-gate reason. File.Delete must appear exactly
+//     once, bound to $matchedPath (itself bound from the
+//     enumerated candidate name + keyset dir) — never a bare name.
+//   - F07 remediation hint branch: managed-skipped proofs get the
+//     unreadable-container hint (no match=, no certutil name),
+//     populated match= proofs keep the certutil -delkey hint, and
+//     the generic keyset-directory fallback exists.
+//   - F07 create caller (PFX script): the thrown Remove reason is
+//     captured sanitized into "THUMB: reason" entries while the
+//     thumbprint lists stay bare, then surfaced on the failure
+//     context (cleanup_failed_reasons) and the success payload.
+//
+// Behavioural Go threading of CleanupFailedReasons (fake runner
+// success payload + failure envelope -> CertificateInfo / typed
+// error context, and provider warning/failure diagnostics) is
+// covered in TestCertificateCreatePFX_CleanupReportingThreading686,
+// TestParseCertificateInfo_CleanupFailedThumbprints and the
+// provider tests; this test pins only the PowerShell text contract.
+func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons2612280734(t *testing.T) {
+	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+	helperStart := strings.Index(s, "function Remove-CertificatePrivateKey")
+	helperEnd := strings.Index(s, "function Format-KeyAbsentReason")
+	if helperStart < 0 || helperEnd <= helperStart {
+		t.Fatalf("remove script must define the deletion helper before the key-absent proof: helper=%d proof=%d", helperStart, helperEnd)
+	}
+	helper := s[helperStart:helperEnd]
+
+	// mustSeq finds tokens strictly in order from an advancing
+	// offset, so each token is pinned to its own site in source
+	// order (a token surviving only in a comment at the wrong
+	// site, or a duplicated earlier/later site, must fail).
+	mustSeq := func(label, haystack string, tokens []string) {
+		off := 0
+		prev := -1
+		for i, tok := range tokens {
+			rel := strings.Index(haystack[off:], tok)
+			if rel < 0 {
+				t.Fatalf("%s chain step %d (%q) not found after offset %d", label, i, tok, off)
+			}
+			idx := off + rel
+			if idx <= prev {
+				t.Fatalf("%s chain out of order at step %d: %d must follow %d", label, i, idx, prev)
+			}
+			prev = idx
+			off = idx + len(tok)
+		}
+	}
+
+	// --- F06: dwFlags signed int, kept-uint audit -----------------
+	// The exact full declaration line is the load-bearing pin:
+	// reverting int->uint (mutation bite-check a) must fail here
+	// even though the explanatory comment still mentions int.
+	dwFlagsDecl := `public static extern bool CryptAcquireContext(out IntPtr phProv, string pszContainer, string pszProvider, uint dwProvType, int dwFlags);`
+	if n := strings.Count(s, dwFlagsDecl); n != 1 {
+		t.Errorf("CryptAcquireContext declaration %q must appear exactly once with int dwFlags, got %d", dwFlagsDecl, n)
+	}
+	if strings.Contains(s, "uint dwProvType, uint dwFlags") {
+		t.Error("CryptAcquireContext dwFlags must not revert to uint (negative CRYPT_VERIFYCONTEXT Int32 throws against uint)")
+	}
+	// Kept-uint parameters receive small positive values only and
+	// must stay uint (a blanket uint->int sweep, or reverting one
+	// of these to int, changes the marshaling contract silently).
+	for _, want := range []string{
+		`public static extern bool CryptGetProvParam(IntPtr hProv, uint dwParam, byte[] pbData, ref uint dwDataLen, uint dwFlags);`,
+		`public static extern bool CryptReleaseContext(IntPtr hProv, uint dwFlags);`,
+		`public static extern int NCryptOpenStorageProvider(out IntPtr phProvider, string pszProviderName, uint dwFlags);`,
+		`public static extern int NCryptOpenKey(IntPtr hProvider, out IntPtr phKey, string pszKeyName, uint dwLegacyKeySpec, uint dwFlags);`,
+		// int precedent the fix matches:
+		`public static extern int NCryptEnumKeys(IntPtr hProvider, string pszScope, out IntPtr ppKeyName, ref IntPtr ppEnumState, int dwFlags);`,
+	} {
+		if n := strings.Count(s, want); n != 1 {
+			t.Errorf("PInvoke declaration %q must appear exactly once, got %d", want, n)
+		}
+	}
+	// Audit comment: secondary evidence only (never sufficient
+	// alone — the exact declaration above is the pin).
+	for _, want := range []string{
+		"# The same signed/unsigned trap applies to the CryptAcquireContext",
+		"# MethodException (lab run 2612280734, F06), so dwFlags is declared",
+		"# int (identical DWORD bits, 0xF0000020 with CRYPT_MACHINE_KEYSET,",
+		"# All other uint PInvoke parameters in this block receive small",
+		"# positive values only (provider type, key specs, zero flags,",
+		"# length locals filled with name/blob sizes) and stay uint.",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("dwFlags audit comment must contain %q", want)
+		}
+	}
+
+	// --- F07: fresh gate is RSA-modulus eligibility ---------------
+	freshGateLine := `if ($isRsaEarly -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {`
+	if n := strings.Count(helper, freshGateLine); n != 1 {
+		t.Errorf("fresh gate %q must appear exactly once, got %d", freshGateLine, n)
+	}
+	if n := strings.Count(helper, "$isRsaEarly = $true"); n != 1 {
+		t.Errorf("$isRsaEarly must be set exactly once (RSA public-key probe hit), got %d", n)
+	}
+	for _, banned := range []string{
+		"$ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and (-not [string]::IsNullOrWhiteSpace",
+		"if ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and (-not",
+	} {
+		if strings.Contains(helper, banned) {
+			t.Errorf("fresh gate must not hinge on the own-object CSP probe (proven false in-session, F07): %q", banned)
+		}
+	}
+	// The widened gate no longer consumes $ownIsRsaCsp: exactly the
+	// five pre-existing wiring sites remain (init, assignment,
+	// ContainerName source, own-CSP fallback, $cspScoped).
+	if n := strings.Count(helper, "$ownIsRsaCsp"); n != 5 {
+		t.Errorf("$ownIsRsaCsp must have exactly five wiring sites after the gate widening, got %d", n)
+	}
+
+	// --- F07: $cspScoped rescope ----------------------------------
+	cspScopedLine := `$cspScoped = (($freshMatched -ge 1) -or ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted))`
+	if n := strings.Count(helper, cspScopedLine); n != 1 {
+		t.Errorf("$cspScoped formula %q must appear exactly once, got %d", cspScopedLine, n)
+	}
+	// Mutation bite-check (c): dropping $freshMatched must fail —
+	// the pre-rescope formula (CSP gate AND $deleted only) is banned.
+	if strings.Contains(helper, `$cspScoped = ((($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly)) -and $deleted)`) {
+		t.Error("$cspScoped must not revert to the CSP-gate-only formula without $freshMatched (managed proof would never engage for a fresh-matched container)")
+	}
+
+	// --- F07: escalation chain Clear -> re-verify -> certutil ->
+	// File.Delete -> proof re-verification -------------------------
+	managedSkippedHint := `$remediationHint = ' Manual remediation: inspect and remove the unreadable container(s) in the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), then retry.'`
+	populatedMatchHint := `$remediationHint = ' Manual remediation: delete the modulus-matched container named in proof match= with certutil -delkey -csp "Microsoft Strong Cryptographic Provider" <container name>, then retry.'`
+	genericHint := `$remediationHint = ' Manual remediation: inspect the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), identify the modulus-matched container and delete it with certutil -delkey by container name, then retry.'`
+	throwLine := `throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')' + $remediationHint)`
+	mustSeq("fresh escalation", helper, []string{
+		`if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {`,
+		`$matchedPath = [System.IO.Path]::Combine($freshKeysetDir, [System.IO.Path]::GetFileName([string]$candidateName))`,
+		`$freshClearEx = ''`,
+		`$fresh.PersistKeyInCsp = $false`,
+		`$fresh.Clear()`,
+		`$fresh.Dispose()`,
+		`$freshClearEx = ('step=fresh-clear-exception;ex=' + $freshClearExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))`,
+		`if ($freshClearEx -ne '') { $freshEscalationParts += ('clearEx=' + $freshClearEx + ';name=' + [string]$candidateName) }`,
+		`$freshStillPresent = $false`,
+		`if ([System.IO.File]::Exists($matchedPath)) {`,
+		`$freshStillPresent = $true`,
+		`$reCp.KeyContainerName = $candidateName`,
+		`if (($reMod -ne '') -and ($reMod -ne $freshModB64)) { $freshStillPresent = $false }`,
+		`if ($freshStillPresent) {`,
+		`$certutilCmd = Get-Command certutil.exe -ErrorAction SilentlyContinue | Select-Object -First 1`,
+		`if ($null -eq $certutilCmd) {`,
+		`$freshEscalationParts += ('certutilMissing;name=' + [string]$candidateName)`,
+		`$certutilArgs = @('-delkey', '-csp', 'Microsoft Strong Cryptographic Provider', [string]$candidateName)`,
+		`if ($StoreLocation -ne 'LocalMachine') { $certutilArgs = @('-user', '-delkey', '-csp', 'Microsoft Strong Cryptographic Provider', [string]$candidateName) }`,
+		`$certutilPath = [string]$certutilCmd.Source`,
+		`if ($certutilPath -eq '') { $certutilPath = [string]$certutilCmd.Path }`,
+		`$null = & $certutilPath $certutilArgs 2>$null`,
+		`$freshEscalationParts += ('certutilExit=' + [string]$LASTEXITCODE + ';name=' + [string]$candidateName)`,
+		`$freshEscalationParts += ('certutilEx=' + $certutilEx + ';name=' + [string]$candidateName)`,
+		`if ([System.IO.File]::Exists($matchedPath)) {`,
+		`[System.IO.File]::Delete($matchedPath)`,
+		`$freshEscalationParts += ('fileDelete=stillPresent;name=' + [string]$candidateName)`,
+		`$freshEscalationParts += ('fileDelete=removed;name=' + [string]$candidateName)`,
+		`$freshEscalationParts += ('fileDeleteEx=' + $fileDeleteEx + ';name=' + [string]$candidateName)`,
+		`if ($freshEscalationParts.Count -gt 0) { $freshEscalationReason = ('freshEscalation=' + ($freshEscalationParts -join ' ')) }`,
+		`if ($freshMatched -ge 1) {`,
+		`$freshConfirm = Confirm-CertificateKeyAbsent $C $StoreLocation`,
+		`Test-CertificateRSAKeyAbsentManaged $C $StoreLocation`,
+		`Test-KeyAbsentPositiveMatch $freshConfirm`,
+		// Deferred reviewer low, re-bound here as part of the
+		// escalation-reason threading order (also bound in the
+		// per-site confirmEx list of the FreshCSP test):
+		`if ($freshConfirmEx -ne '') { $freshProofReason = ($freshProofReason + ';confirmEx=' + $freshConfirmEx) }`,
+		`if ($freshEscalationReason -ne '') { $freshProofReason = ($freshProofReason + ';' + $freshEscalationReason) }`,
+		`if (($freshEscalationReason -ne '') -and (-not $proofReason.Contains($freshEscalationReason))) { $proofReason = ($proofReason + ';' + $freshEscalationReason) }`,
+		throwLine,
+	})
+	// File.Delete discipline: exactly one site, bound to the
+	// modulus-matched $matchedPath variable only — never a bare
+	// candidate name, the raw ContainerName, or a derived combine.
+	if n := strings.Count(helper, "[System.IO.File]::Delete("); n != 1 {
+		t.Errorf("helper must contain exactly one File.Delete call (the escalation on $matchedPath), got %d", n)
+	}
+	if n := strings.Count(helper, "[System.IO.File]::Delete($matchedPath)"); n != 1 {
+		t.Errorf("File.Delete must target $matchedPath exactly once, got %d", n)
+	}
+	for _, banned := range []string{
+		"[System.IO.File]::Delete($candidateName)",
+		"[System.IO.File]::Delete($freshContainerName)",
+		"[System.IO.File]::Delete([System.IO.Path]::Combine",
+	} {
+		if strings.Contains(helper, banned) {
+			t.Errorf("File.Delete must only run on the modulus-matched $matchedPath variable, banned form %q", banned)
+		}
+	}
+	// All three $matchedPath existence guards: the re-verification
+	// open, the immediate pre-delete re-check, and the post-delete
+	// still-present check that records fileDelete=stillPresent.
+	if n := strings.Count(helper, "if ([System.IO.File]::Exists($matchedPath)) {"); n != 3 {
+		t.Errorf("$matchedPath must be existence-guarded at exactly three sites (re-verify, pre-delete, post-delete check), got %d", n)
+	}
+	// certutil guard discipline: exactly the machine-default arg
+	// array plus the CurrentUser -user variant, invoked as an arg
+	// array through the Get-Command-resolved path — never string
+	// evaluation (Invoke-Expression) or a bare certutil token.
+	if n := strings.Count(helper, "$certutilArgs = @("); n != 2 {
+		t.Errorf("certutil arg array must be built at exactly two sites (machine default, CU -user), got %d", n)
+	}
+	if n := strings.Count(helper, "& $certutilPath $certutilArgs"); n != 1 {
+		t.Errorf("certutil must be invoked via the arg-array call exactly once, got %d", n)
+	}
+	if strings.Contains(helper, "Invoke-Expression") {
+		t.Error("certutil invocation must be an arg-array call, never Invoke-Expression")
+	}
+	if n := strings.Count(helper, "if ($freshStillPresent) {"); n != 1 {
+		t.Errorf("both escalations must sit inside the single still-present gate, got %d sites", n)
+	}
+
+	// --- F07 hint branch: managed-skipped vs populated vs generic -
+	for _, once := range []string{managedSkippedHint, populatedMatchHint, genericHint, throwLine} {
+		if n := strings.Count(helper, once); n != 1 {
+			t.Errorf("hint/throw line %q must appear exactly once in the deletion helper, got %d", once, n)
+		}
+	}
+	// The managed-skipped hint must not reference a match= container
+	// name (the managed-skipped proof carries match= empty) nor a
+	// certutil invocation by name — it directs the operator to the
+	// keyset directory for the unreadable containers instead.
+	if strings.Contains(managedSkippedHint, "match=") {
+		t.Errorf("managed-skipped hint must not reference match= container name: %q", managedSkippedHint)
+	}
+	if strings.Contains(managedSkippedHint, "certutil") {
+		t.Errorf("managed-skipped hint must not name certutil (no container name is known): %q", managedSkippedHint)
+	}
+	if !strings.Contains(managedSkippedHint, "unreadable container(s)") {
+		t.Errorf("managed-skipped hint must name the unreadable containers: %q", managedSkippedHint)
+	}
+	// The populated-match hint retains the certutil -delkey wording
+	// naming the Strong provider and the <container name> operand.
+	for _, want := range []string{"named in proof match=", "certutil -delkey -csp", "Microsoft Strong Cryptographic Provider", "<container name>"} {
+		if !strings.Contains(populatedMatchHint, want) {
+			t.Errorf("populated-match hint must contain %q: %q", want, populatedMatchHint)
+		}
+	}
+	// Generic fallback: identify by modulus in the keyset directory,
+	// delete with certutil -delkey by container name.
+	for _, want := range []string{"identify the modulus-matched container", "certutil -delkey by container name", "MachineKeys"} {
+		if !strings.Contains(genericHint, want) {
+			t.Errorf("generic hint must contain %q: %q", want, genericHint)
+		}
+	}
+	if strings.Contains(genericHint, "named in proof") {
+		t.Errorf("generic hint must not claim a proof match= name: %q", genericHint)
+	}
+	// Branch order: $cspScoped hint guard -> managed-skipped branch
+	// first (before the match= branch, so a managed-skipped proof
+	// whose reason ends in empty match= never takes the match=
+	// wording) -> elseif populated match= -> else generic -> throw.
+	mustSeq("remediation hint", helper, []string{
+		`$remediationHint = ''`,
+		`if ($proofReason -match '^step=managed-skipped;') {`,
+		managedSkippedHint,
+		`} elseif ($proofReason -match ';match=([^;]+)') {`,
+		populatedMatchHint,
+		`} else {`,
+		genericHint,
+		throwLine,
+	})
+
+	// --- F07 create caller: sanitized reasons, bare thumbprints --
+	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	bodyIdx := strings.Index(pfx, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("PFX create script missing body")
+	}
+	body := pfx[bodyIdx:]
+	mustSeq("cleanup reasons caller", body, []string{
+		`try { $removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation } catch {`,
+		`$cleanupFailed += [string]$candidate.Thumbprint`,
+		`$removeReason = ''`,
+		`try { $removeReason = ([string]$_.Exception.Message -replace '[\r\n]+', ' ') } catch { $removeReason = '' }`,
+		`if ($removeReason -ne '') { $cleanupFailedReasons += ([string]$candidate.Thumbprint + ': ' + $removeReason) }`,
+		`$cleanupFailedReasons += ([string]$candidate.Thumbprint + ': unexpected removal outcome ' + [string]$removeOutcome)`,
+		`$cleanupFailedReasons = @($cleanupFailedReasons | Select-Object -Unique)`,
+		`if ($cleanupFailed.Count -gt 0) { $pendingContext['cleanup_failed_thumbprints'] = ($cleanupFailed -join ',') }`,
+		`if ($cleanupFailedReasons.Count -gt 0) { $pendingContext['cleanup_failed_reasons'] = ($cleanupFailedReasons -join ' | ') }`,
+		`Emit-Err $pendingKind $pendingMessage $pendingContext`,
+		`$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)`,
+		`if ($cleanupFailedReasons.Count -gt 0) {`,
+		`$out['cleanup_failed_reasons'] = @($cleanupFailedReasons)`,
+		`Emit-OK $out`,
+	})
+	if n := strings.Count(body, "$cleanupFailedReasons +="); n != 2 {
+		t.Errorf("cleanup reasons must be appended at exactly two sites (thrown reason, unexpected outcome), got %d", n)
+	}
+	// The bare thumbprint lists must never absorb reason text: the
+	// exact $cleanupFailed assignments above are the pin, and no
+	// reasons variable may be merged into $cleanupFailed.
+	if strings.Contains(body, "$cleanupFailed += $cleanupFailedReasons") || strings.Contains(body, "$cleanupFailed = $cleanupFailedReasons") {
+		t.Error("reason entries must never merge into the bare cleanup_failed thumbprint list")
+	}
+	// The PFX (create-cleanup) script carries the same escalation
+	// helper: the guarded certutil invocation, the $matchedPath
+	// File.Delete and the managed-skipped hint must ride along.
+	for _, want := range []string{
+		`$null = & $certutilPath $certutilArgs 2>$null`,
+		`[System.IO.File]::Delete($matchedPath)`,
+		managedSkippedHint,
+		dwFlagsDecl,
+	} {
+		if !strings.Contains(pfx, want) {
+			t.Errorf("PFX create script must contain %q (create cleanup uses the same escalating helper)", want)
 		}
 	}
 }
