@@ -51,6 +51,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_smb_share` (#613): a managed share is no longer exposed with
+  `New-SmbShare`'s default `Everyone:Read` grant during creation.
+  Desired trustees are resolved before the share exists (an
+  unresolvable principal fails with `principal_not_found` and leaves
+  nothing behind), the share is born with the desired ACL passed to
+  `New-SmbShare` itself, and a failed post-create sync removes the
+  just-created share instead of leaving an exposed, untracked share
+  that blocks retries with `already_exists`. The effectively-empty
+  managed case (every set empty or omitted) is created with a
+  restrictive `Everyone` deny placeholder and ends with that lone deny
+  ACE — Windows cannot carry a zero-ACE ACL (revoking the last ACE
+  leaves `Everyone:Deny`, lab-verified), so the provider maps the
+  floor entry to an empty `no_access` state while `observed_access`
+  still shows `Everyone:No`. Unmanaged mode is unchanged (documented
+  `Everyone:Read` default with its plan warning).
 - `windows_certificate` (#612): destroy no longer deletes a private key
   that another certificate still uses. With `delete_private_key = true`
   (default), the remove path now scans every enumerable store in both

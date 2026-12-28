@@ -494,9 +494,69 @@ func TestSmbShareCreate_HappyPath(t *testing.T) {
 	if !strings.Contains(gotScript, "Grant-SmbShareAccess") || !strings.Contains(gotScript, "Revoke-SmbShareAccess") {
 		t.Errorf("sync script must use Grant/Block/Revoke-SmbShareAccess -Force")
 	}
-	// Create converges with New-SmbShare; only the delete path removes.
-	if !strings.Contains(gotScript, "New-SmbShare") || strings.Contains(gotScript, "Remove-SmbShare") {
-		t.Errorf("create script must create (not remove) the share")
+	// Create converges with New-SmbShare. Since #613 the only
+	// Remove-SmbShare in a create script is the post-create-sync rollback
+	// (remove the just-created share when the sync fails) — exactly one.
+	if !strings.Contains(gotScript, "New-SmbShare @newShareParams") {
+		t.Errorf("create script must create via the splatted New-SmbShare params")
+	}
+	if n := strings.Count(gotScript, "Remove-SmbShare -Name $Name -Force"); n != 1 {
+		t.Errorf("create script must contain exactly the #613 sync-rollback removal, found %d", n)
+	}
+}
+
+// #613: a managed create must never pass through New-SmbShare's default
+// Everyone:Read ACL. Desired trustees are resolved (with the duplicate
+// check) BEFORE New-SmbShare runs, the desired sets are splatted into
+// New-SmbShare itself (empty sets omitted; all-empty managed gets the
+// restrictive -NoAccess Everyone placeholder), and a post-create sync
+// failure removes the just-created share before surfacing the error.
+// Unmanaged mode keeps the bare default (no splat access keys execute).
+func TestSmbShareCreate_ManagedBornWithDesiredACL(t *testing.T) {
+	render := func(manage bool) string {
+		body := buildSmbShareScript(psSmbShareCreateBody, "Finance", `D:\Shares\Finance`, SmbShareSettings{
+			Description:           "Finance share",
+			FolderEnumerationMode: SmbShareFolderEnumerationAccessBased,
+			CachingMode:           SmbShareCachingNone,
+			FullAccess:            []string{"S-1-5-32-544"},
+			ReadAccess:            []string{"S-1-5-32-545"},
+			ManageAccess:          manage,
+		})
+		return psSmbShareHeader + "\n" + body
+	}
+	s := render(true)
+	resolveIdx := strings.Index(s, "$sid = Resolve-SmbShareSID $p")
+	createIdx := strings.Index(s, "New-SmbShare @newShareParams")
+	if resolveIdx < 0 || createIdx < 0 || resolveIdx > createIdx {
+		t.Fatalf("desired trustees must be resolved before New-SmbShare (resolve=%d create=%d)", resolveIdx, createIdx)
+	}
+	for _, want := range []string{
+		"if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }",
+		"$newShareParams['FullAccess'] = $fullList",
+		"$newShareParams['ChangeAccess'] = $changeList",
+		"$newShareParams['ReadAccess'] = $readList",
+		"$newShareParams['NoAccess'] = $noList",
+		"$newShareParams['NoAccess'] = @((Resolve-SmbShareDisplayName 'S-1-1-0' 'Everyone'))",
+		"if ($true) {",
+		"Remove-SmbShare -Name $Name -Force -ErrorAction Stop",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("managed create script must contain %q", want)
+		}
+	}
+	// The rollback removal must sit AFTER the post-create sync call:
+	// it fires only when that sync throws.
+	syncIdx := strings.Index(s, "Sync-SmbShareAccess -Name $Name -Full")
+	rollbackIdx := strings.Index(s, "Remove-SmbShare -Name $Name -Force")
+	if syncIdx < 0 || rollbackIdx < 0 || rollbackIdx <= syncIdx {
+		t.Fatalf("sync rollback (idx %d) must follow the sync call (idx %d)", rollbackIdx, syncIdx)
+	}
+	u := render(false)
+	if !strings.Contains(u, "if ($false) {") {
+		t.Error("unmanaged create must keep every managed ACL block inert (if ($false))")
+	}
+	if !strings.Contains(u, "New-SmbShare @newShareParams") {
+		t.Error("unmanaged create must still create via New-SmbShare (default ACL)")
 	}
 }
 
