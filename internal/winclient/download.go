@@ -183,7 +183,7 @@ func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, 
 	// Manual redirect loop (#617): a fresh HttpRequestMessage per hop so
 	// configured headers are only replayed while the origin (hostname)
 	// is unchanged and the scheme did not downgrade https -> http.
-	sb.WriteString("  $__wcCurrentUrl = [System.Uri](" + urlExpr + ")\n")
+	sb.WriteString("  try { $__wcCurrentUrl = [System.Uri](" + urlExpr + ") } catch { throw 'invalid source_url' }\n")
 	sb.WriteString("  for ($__wcRedirects = 0; $true; $__wcRedirects++) {\n")
 	sb.WriteString("    $__wcReq = New-Object System.Net.Http.HttpRequestMessage -ArgumentList @([System.Net.Http.HttpMethod]::Get, $__wcCurrentUrl)\n")
 	sb.WriteString("    if (-not $__wcStripHeaders -and $null -ne $__wcHeaders) {\n")
