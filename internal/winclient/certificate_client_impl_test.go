@@ -3675,7 +3675,7 @@ func TestCertificateIdentityGuardAndTargetedProof686(t *testing.T) {
 		"@{ Name = 'Microsoft Strong Cryptographic Provider'; Type = $PROV_RSA_FULL }",
 		"@{ Name = 'Microsoft Enhanced RSA and AES Cryptographic Provider'; Type = $PROV_RSA_AES }",
 		"if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET; $ncryptKeyFlags = 0x20 }",
-		"NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)",
+		"NCryptEnumKeys($hKsp, [NullString]::Value, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)",
 		"NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, $ncryptKeyFlags)",
 		"function New-KeyAbsentResult([string]$State, [string]$Reason)",
 		"return (New-KeyAbsentResult 'present' (Format-KeyAbsentReason 'capi-match'",
