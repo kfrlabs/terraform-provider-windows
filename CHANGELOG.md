@@ -56,19 +56,30 @@ All notable changes to this project will be documented in this file.
   (`keep` / `detach` / `bind`) alongside `$Thumb`, instead of
   collapsing a nil thumbprint and an explicit empty thumbprint into
   the same empty `$Thumb`. Behaviour change: an Update dispatched
-  with no thumbprint (nil) now keeps any certificate bound on the
-  host — it skips the HTTP.sys SslBinding detach-clear and bind
-  phases and reports the observed bound thumbprint/store — where
-  previously it could silently detach the certificate by accident
-  (e.g. an SNI flip on a binding whose certificate was attached
-  out-of-band). An explicit empty thumbprint still detaches where
-  that is legal (the certless hostile-SNI https shape), and
-  detaching the last certificate from a plain https binding is
-  still refused before dispatch (#661). No configuration or state
-  migration is required: at the Terraform layer an omitted
+  with no thumbprint (nil, keep mode) now leaves any certificate
+  bound on the host in place — it skips the HTTP.sys SslBinding
+  detach-clear and reports the observed bound thumbprint/store —
+  where previously it could silently detach the certificate by
+  accident. Keep is pure-skip only while the SNI bit is unchanged:
+  an SNI flip changes the HTTP.sys sslcert key (`ipport` <->
+  `hostnameport`), so keep then re-binds the observed old
+  certificate under the new key and fails loud at read-back if an
+  https binding that had a certificate verifies certless, instead
+  of succeeding without one. On the hostile-header https read-back
+  path a scan-defaulted empty thumbprint is never reported as
+  observed: the bound pair is verified through a
+  `netsh http show sslcert` scrape or the update fails loud. An
+  explicit empty thumbprint still detaches where that is legal
+  (the certless hostile-SNI https shape), and detaching the last
+  certificate from a plain https binding is still refused before
+  dispatch (#661). No configuration or state migration is
+  required: at the Terraform layer an omitted
   `certificate_thumbprint` with a thumbprint in prior state still
   reconciles as an explicit detach (and is refused on plain https),
-  so existing configurations are unaffected.
+  so existing configurations are unaffected. Known limit: `http`
+  bindings do not observe HTTP.sys-only certificates, so an
+  out-of-band certificate present only in HTTP.sys on an `http`
+  binding may not surface as drift in plan.
 - `windows_dsc_resource` (#689): the write-only secret channel is now
   generalised by value shape. New `properties_wo_int`,
   `properties_wo_int_list`, `properties_wo_bool`, `properties_wo_bool_list`

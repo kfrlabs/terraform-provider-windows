@@ -226,8 +226,9 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 
 			"certificate_thumbprint": schema.StringAttribute{
-				Optional:    true,
-				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces).",
+				Optional: true,
+				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces). " +
+					"On an in-place update that dispatches no new thumbprint (keep mode: a null or unknown plan thumbprint with no thumbprint in prior state to reconcile), the bound certificate is left unchanged, except that an SNI flip (`require_sni` change) re-binds the same certificate under the new HTTP.sys key and fails loud if that cannot be verified. Removing `certificate_thumbprint` from config while prior state holds a thumbprint still reconciles as an explicit detach, and an explicit `\"\"` detaches where legal; both are refused on `https` except the certless hostile-SNI shape. Known limit: `http` bindings do not observe HTTP.sys-only certificates, so an out-of-band certificate on an `http` binding may not surface as drift.",
 				Validators: []validator.String{
 					iisBindingThumbprintValidator{},
 				},
