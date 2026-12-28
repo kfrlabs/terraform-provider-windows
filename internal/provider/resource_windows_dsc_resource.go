@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/dynamicvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -82,6 +83,11 @@ type windowsDSCResourceModel struct {
 	CredentialPropertiesWOVer types.Int64    `tfsdk:"credential_properties_wo_version"`
 	PropertiesWO              types.Map      `tfsdk:"properties_wo"`
 	PropertiesWOList          types.Map      `tfsdk:"properties_wo_list"`
+	PropertiesWOInt           types.Map      `tfsdk:"properties_wo_int"`
+	PropertiesWOIntList       types.Map      `tfsdk:"properties_wo_int_list"`
+	PropertiesWOBool          types.Map      `tfsdk:"properties_wo_bool"`
+	PropertiesWOBoolList      types.Map      `tfsdk:"properties_wo_bool_list"`
+	PropertiesWOObject        types.Dynamic  `tfsdk:"properties_wo_object"`
 	PropertiesWOVersion       types.Int64    `tfsdk:"properties_wo_version"`
 	DestroyProperties         types.Dynamic  `tfsdk:"destroy_properties"`
 	InDesiredState            types.Bool     `tfsdk:"in_desired_state"`
@@ -132,6 +138,14 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 			"environment variables shows a perpetual `in_desired_state = false -> true` diff with a no-op " +
 			"`Set` on every apply. Prefer `windows_environment_variable` for plain variables; it reads " +
 			"machine state directly and converges.\n\n" +
+			"Secret values are supplied write-only by value shape (issue #689): `properties_wo` " +
+			"(string), `properties_wo_list` (string[]), `properties_wo_int` / `properties_wo_int_list` " +
+			"(integers), `properties_wo_bool` / `properties_wo_bool_list` (bools) and " +
+			"`properties_wo_object` (embedded instances), all guarded by the shared " +
+			"`properties_wo_version` counter and never persisted in state or plan. Secret-sounding " +
+			"names in plain `properties` warn at plan (any nesting depth, any type) and are dropped " +
+			"from `current_state_json` for every schema type. There is no write-only channel at " +
+			"destroy time: secret-sounding keys in `destroy_properties` are refused at plan.\n\n" +
 			"Import is not supported: a generic gateway cannot reconstruct the original property " +
 			"authorship from live state. Write configuration matching the live state and let the first " +
 			"apply adopt it (no-op when already in the desired state).\n\n" +
@@ -189,8 +203,11 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 					"case-insensitive and validated against the live `Get-DscResource` schema on every " +
 					"operation; values are coerced pure-Go (string/int/bool/list/one-level objects, " +
 					"ValueMap-enforced). PSCredential properties must NOT appear here: pass them through " +
-					"`credential_properties_wo` instead. String-typed secret properties should pass " +
-					"through `properties_wo` (string[]-typed secrets through `properties_wo_list`) instead so their values never persist in state or plan.",
+					"`credential_properties_wo` instead. Secret properties should pass through the " +
+					"write-only channel matching their type (`properties_wo`, `properties_wo_list`, " +
+					"`properties_wo_int`, `properties_wo_int_list`, `properties_wo_bool`, " +
+					"`properties_wo_bool_list`, `properties_wo_object`) instead so their values never " +
+					"persist in state or plan.",
 			},
 			"credential_properties_wo": schema.MapNestedAttribute{
 				Optional:  true,
@@ -257,11 +274,11 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 					"no plan diff (WriteOnly values are undetectable state-side), while bumping the " +
 					"version re-applies `Set` with the configured values. Only exact string-typed " +
 					"properties are accepted here: PSCredential properties belong in " +
-					"`credential_properties_wo` and string[]-typed secret properties use " +
-					"`properties_wo_list`. Secret properties of any other type (bool, integer, " +
-					"embedded instances) have no write-only channel — a documented limitation: " +
-					"they must stay in `properties`, where the plan warning flags secret-sounding " +
-					"names. At destroy time no write-only value is " +
+					"`credential_properties_wo`; string[]-typed secret properties use " +
+					"`properties_wo_list`, integer secrets use `properties_wo_int` / " +
+					"`properties_wo_int_list`, bool secrets use `properties_wo_bool` / " +
+					"`properties_wo_bool_list`, and embedded-instance secrets use " +
+					"`properties_wo_object`. At destroy time no write-only value is " +
 					"available (see `destroy_properties`). Do not use a write-only property as the " +
 					"resource's sole identity (Key) property: write-only values never feed the ID " +
 					"hash, so two instances differing only there would collide.",
@@ -285,10 +302,10 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 					"`properties_wo`: a changed value alone produces no plan diff (WriteOnly values are " +
 					"undetectable state-side), while bumping the version re-applies `Set` with the " +
 					"configured values. Only exact string[]-typed properties are accepted here: " +
-					"PSCredential properties belong in `credential_properties_wo` and exact string-typed " +
-					"secret properties use `properties_wo`. Secret properties of any other type (bool, " +
-					"integer, embedded instances) have no write-only channel — a documented limitation: " +
-					"they must stay in `properties`, where the plan warning flags secret-sounding names. " +
+					"PSCredential properties belong in `credential_properties_wo`, exact string-typed " +
+					"secret properties use `properties_wo`, integer and bool secrets use the typed " +
+					"`properties_wo_int` / `properties_wo_bool` channels (and their list forms), and " +
+					"embedded-instance secrets use `properties_wo_object`. " +
 					"At destroy time no write-only value is available (see `destroy_properties`). Do not " +
 					"use a write-only property as the resource's sole identity (Key) property: write-only " +
 					"values never feed the ID hash, so two instances differing only there would collide.",
@@ -300,12 +317,119 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 					mapvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
 				},
 			},
+			"properties_wo_int": schema.MapAttribute{
+				ElementType: types.Int64Type,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				MarkdownDescription: "Write-only values for integer-typed DSC properties (secrets) keyed by " +
+					"DSC property name (issue #689). Values travel to the host on stdin and are never stored " +
+					"in state or plan, and Get output under these names is redacted from " +
+					"`current_state_json`. Rotation shares the `properties_wo_version` counter with the " +
+					"other `properties_wo*` channels. Only integer scalar properties are accepted here: " +
+					"integer[]-typed secrets use `properties_wo_int_list`, string secrets use " +
+					"`properties_wo`, and PSCredential properties belong in `credential_properties_wo`. " +
+					"At destroy time no write-only value is available (see `destroy_properties`). Do not " +
+					"use a write-only property as the resource's sole identity (Key) property: write-only " +
+					"values never feed the ID hash, so two instances differing only there would collide.",
+				Description: "Write-only secret values for integer-typed DSC properties, keyed by property name. " +
+					"Never stored in state or plan; rotation requires bumping properties_wo_version.",
+				Validators: []validator.Map{
+					mapvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
+				},
+			},
+			"properties_wo_int_list": schema.MapAttribute{
+				ElementType: types.ListType{ElemType: types.Int64Type},
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				MarkdownDescription: "Write-only values for integer[]-typed DSC properties (secrets) keyed by " +
+					"DSC property name; each value is a list of integers (issue #689). Values travel to the " +
+					"host on stdin and are never stored in state or plan, and Get output under these names " +
+					"is redacted from `current_state_json`. Rotation shares the `properties_wo_version` " +
+					"counter with the other `properties_wo*` channels. Only integer[]-typed properties " +
+					"are accepted here: exact integer secrets use `properties_wo_int`. At destroy time no " +
+					"write-only value is available (see `destroy_properties`). Do not use a write-only " +
+					"property as the resource's sole identity (Key) property: write-only values never " +
+					"feed the ID hash, so two instances differing only there would collide.",
+				Description: "Write-only secret values for integer[]-typed DSC properties, keyed by property name. " +
+					"Never stored in state or plan; rotation requires bumping properties_wo_version.",
+				Validators: []validator.Map{
+					mapvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
+				},
+			},
+			"properties_wo_bool": schema.MapAttribute{
+				ElementType: types.BoolType,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				MarkdownDescription: "Write-only values for bool-typed DSC properties (secrets) keyed by DSC " +
+					"property name (issue #689). Values travel to the host on stdin and are never stored " +
+					"in state or plan, and Get output under these names is redacted from " +
+					"`current_state_json`. Rotation shares the `properties_wo_version` counter with the " +
+					"other `properties_wo*` channels. Only bool-typed properties are accepted here: " +
+					"bool[]-typed secrets use `properties_wo_bool_list`. At destroy time no write-only " +
+					"value is available (see `destroy_properties`). Do not use a write-only property as " +
+					"the resource's sole identity (Key) property: write-only values never feed the ID " +
+					"hash, so two instances differing only there would collide.",
+				Description: "Write-only secret values for bool-typed DSC properties, keyed by property name. " +
+					"Never stored in state or plan; rotation requires bumping properties_wo_version.",
+				Validators: []validator.Map{
+					mapvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
+				},
+			},
+			"properties_wo_bool_list": schema.MapAttribute{
+				ElementType: types.ListType{ElemType: types.BoolType},
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				MarkdownDescription: "Write-only values for bool[]-typed DSC properties (secrets) keyed by DSC " +
+					"property name; each value is a list of bools (issue #689). Values travel to the host " +
+					"on stdin and are never stored in state or plan, and Get output under these names is " +
+					"redacted from `current_state_json`. Rotation shares the `properties_wo_version` " +
+					"counter with the other `properties_wo*` channels. Only bool[]-typed properties are " +
+					"accepted here: exact bool secrets use `properties_wo_bool`. At destroy time no " +
+					"value is available (see `destroy_properties`). Do not use a write-only property as " +
+					"the resource's sole identity (Key) property: write-only values never feed the ID " +
+					"hash, so two instances differing only there would collide.",
+				Description: "Write-only secret values for bool[]-typed DSC properties, keyed by property name. " +
+					"Never stored in state or plan; rotation requires bumping properties_wo_version.",
+				Validators: []validator.Map{
+					mapvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
+				},
+			},
+			"properties_wo_object": schema.DynamicAttribute{
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				MarkdownDescription: "Write-only values for embedded-instance DSC properties (secrets) keyed by " +
+					"DSC property name (issue #689): an object mapping each property name to an embedded " +
+					"instance (an object with scalar or scalar-array values), or — for embedded-array " +
+					"properties — to a list of such objects. Values are coerced and validated pure-Go " +
+					"against the live schema, travel to the host on stdin and are never stored in state " +
+					"or plan, and Get output under these names (including nested secret-sounding keys) " +
+					"is redacted from `current_state_json`. Rotation shares the `properties_wo_version` " +
+					"counter with the other `properties_wo*` channels. Only embedded-instance schema " +
+					"types are accepted here: scalar and scalar-array secrets use the typed " +
+					"`properties_wo*` channels and PSCredential properties belong in " +
+					"`credential_properties_wo`. At destroy time no write-only value is available (see " +
+					"`destroy_properties`). Do not use a write-only property as the resource's sole " +
+					"identity (Key) property: write-only values never feed the ID hash, so two instances " +
+					"differing only there would collide.",
+				Description: "Write-only secret values for embedded-instance DSC properties, keyed by property name. " +
+					"Never stored in state or plan; rotation requires bumping properties_wo_version.",
+				Validators: []validator.Dynamic{
+					dynamicvalidator.AlsoRequires(path.MatchRoot("properties_wo_version")),
+				},
+			},
 			"properties_wo_version": schema.Int64Attribute{
 				Optional: true,
-				MarkdownDescription: "Version counter for `properties_wo` and `properties_wo_list` rotation. " +
-					"Conventionally starts at 1. Changing only a write-only map without changing " +
+				MarkdownDescription: "Version counter for every `properties_wo*` channel (`properties_wo`, " +
+					"`properties_wo_list`, `properties_wo_int`, `properties_wo_int_list`, " +
+					"`properties_wo_bool`, `properties_wo_bool_list`, `properties_wo_object`) rotation. " +
+					"Conventionally starts at 1. Changing only a write-only value without changing " +
 					"this version leaves converge decisions that need no new secret untouched.",
-				Description: "Version counter for properties_wo and properties_wo_list rotation. " +
+				Description: "Version counter for all properties_wo* channels rotation. " +
 					"Conventionally starts at 1.",
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
@@ -316,7 +440,13 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 				MarkdownDescription: "Absent-state properties applied with `Set` on destroy " +
 					"(full replacement, for example `{ Ensure = \"Absent\", Name = \"FOO\" }`). " +
 					"When unset, destroy is state-only and makes no remote call. Credential-typed " +
-					"values cannot be supplied at destroy time (see `credential_properties_wo`).",
+					"values cannot be supplied at destroy time (see `credential_properties_wo`). " +
+					"Secret-sounding keys are REFUSED at plan (issue #689): there is no write-only " +
+					"channel at destroy time and `destroy_properties` persists in state, so a " +
+					"secret-sounding key at any nesting depth or of any type fails validation " +
+					"instead of being stored in plaintext. Remove the secret-sounding property from " +
+					"the destroy configuration, or clean up the instance out-of-band and remove it " +
+					"from state with `terraform state rm`.",
 			},
 			"in_desired_state": schema.BoolAttribute{
 				Computed: true,
@@ -331,9 +461,9 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 			"current_state_json": schema.StringAttribute{
 				Computed: true,
 				Description: "Redacted `Invoke-DscResource -Method Get` output as canonical JSON " +
-					"(credential, write-only `properties_wo` / `properties_wo_list`, and secret-sounding " +
-					"string- and string[]-typed property values dropped — the name-based heuristic does " +
-					"not cover innocuous property names, which rely on recorded write-only names — " +
+					"(credential, write-only `properties_wo*`, and secret-sounding property values of " +
+					"every type at every nesting depth dropped — the name-based heuristic does not " +
+					"cover innocuous property names, which rely on recorded write-only names — " +
 					"nulls omitted, schema-declared properties only). " +
 					"Informational only: never produces drift.",
 				PlanModifiers: []planmodifier.String{
@@ -366,17 +496,24 @@ func (r *windowsDSCResourceResource) ConfigValidators(_ context.Context) []resou
 	return []resource.ConfigValidator{dscSecretNameConfigValidator{}}
 }
 
-// dscSecretNameConfigValidator warns when plain `properties` or
-// `destroy_properties` keys sound like secrets (the shared
-// winclient.DSCSecretLikeName matcher, issues #567/#660). The check
-// is name-only — no DSC schema is known at plan time — so false positives
-// (for example a boolean PasswordNeverExpires) are possible and the
-// warning says so; it never blocks the plan. Unknown or null dynamic
-// values skip the check for that attribute.
+// dscSecretNameConfigValidator flags secret-sounding keys in plain
+// `properties` and `destroy_properties` at any nesting depth and of any
+// value type (the shared winclient.DSCSecretLikeName matcher, issues
+// #567/#660/#689). The check is name-only — no DSC schema is known at
+// plan time — so false positives (for example a boolean
+// PasswordNeverExpires) are possible and the diagnostics say so.
+// `properties` findings WARN (a write-only channel exists for every
+// shape since #689, and innocuous names must stay usable);
+// `destroy_properties` findings are ERRORS — refused at plan — because
+// there is no write-only channel at destroy time and the values would
+// persist in plaintext state. Unknown or null dynamic values skip the
+// check for that attribute; values unknown at plan but resolved by
+// apply are re-checked in Create/Update (properties warning) and
+// Create/Update/Delete (destroy refusal).
 type dscSecretNameConfigValidator struct{}
 
 func (v dscSecretNameConfigValidator) Description(_ context.Context) string {
-	return "Warns when windows_dsc_resource properties or destroy_properties contain secret-sounding property names that should use the write-only channels."
+	return "Warns on secret-sounding keys in windows_dsc_resource properties at any depth, and refuses secret-sounding keys in destroy_properties at plan (no write-only channel exists at destroy time)."
 }
 
 func (v dscSecretNameConfigValidator) MarkdownDescription(ctx context.Context) string {
@@ -389,18 +526,18 @@ func (v dscSecretNameConfigValidator) ValidateResource(ctx context.Context, req 
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if names := dscSuspiciousPropertyNames(ctx, cfg.Properties); len(names) > 0 {
+	if paths := dscSecretPathsFromDynamic(cfg.Properties); len(paths) > 0 {
 		resp.Diagnostics.AddAttributeWarning(
 			path.Root("properties"),
 			"Secret-sounding DSC property names in properties",
-			"Properties "+strings.Join(names, ", ")+" look like they may hold secrets. Values in `properties` persist in state and plan: for string-typed secret properties, move the value to `properties_wo` (with `properties_wo_version`) so it is never stored; string[]-typed secret properties belong in `properties_wo_list` (same shared version); PSCredential properties belong in `credential_properties_wo`. If a named property is not sensitive, this warning can be ignored.",
+			"Properties "+strings.Join(paths, ", ")+" look like they may hold secrets. Values in `properties` persist in state and plan: move each secret to the write-only channel matching its type — `properties_wo` (string), `properties_wo_list` (string[]), `properties_wo_int` / `properties_wo_int_list` (integers), `properties_wo_bool` / `properties_wo_bool_list` (bools), `properties_wo_object` (embedded instances), all sharing `properties_wo_version`; PSCredential properties belong in `credential_properties_wo`. If a named property is not sensitive, this warning can be ignored.",
 		)
 	}
-	if names := dscSuspiciousPropertyNames(ctx, cfg.DestroyProperties); len(names) > 0 {
-		resp.Diagnostics.AddAttributeWarning(
+	if paths := dscSecretPathsFromDynamic(cfg.DestroyProperties); len(paths) > 0 {
+		resp.Diagnostics.AddAttributeError(
 			path.Root("destroy_properties"),
-			"Secret-sounding DSC property names in destroy_properties",
-			"Destroy properties "+strings.Join(names, ", ")+" look like they may hold secrets. Values in `destroy_properties` persist in state, plan and history, and there is no write-only channel at destroy time: `credential_properties_wo`, `properties_wo` and `properties_wo_list` values are all unavailable during destroy. Remove the secret requirement from the destroy configuration, or clean up the instance out-of-band and remove it from state with `terraform state rm`. A destroy configuration that requires a mandatory credential already fails closed at destroy time. If a named property is not sensitive, this warning can be ignored.",
+			"Secret-sounding DSC property names in destroy_properties are refused",
+			"Destroy properties "+strings.Join(paths, ", ")+" look like they may hold secrets. There is no write-only channel at destroy time: `credential_properties_wo` and every `properties_wo*` value are unavailable during destroy, and `destroy_properties` persists in state, plan and history. Refusing at plan instead of persisting the secret in plaintext (issue #689). Remove the secret-sounding properties from the destroy configuration (an absent-state destroy usually needs only key properties such as Ensure), or clean up the instance out-of-band and remove it from state with `terraform state rm`. If a named property is not sensitive, remove it from `destroy_properties` anyway or use the out-of-band cleanup path — the refusal is name-based and cannot be bypassed.",
 		)
 	}
 }
@@ -432,6 +569,147 @@ func dscSuspiciousPropertyNames(ctx context.Context, dv types.Dynamic) []string 
 	}
 	sort.Strings(names)
 	return names
+}
+
+// dscSecretPathsFromDynamic returns the sorted dotted paths of every
+// secret-sounding key in a dynamic DSC properties value, at any depth
+// and inside objects nested in lists/sets/tuples/maps (issue #689). The
+// scan is name-only (no schema at plan time) and skips unknown/null
+// subtrees, so a value unknown at plan never produces a finding here —
+// the apply-time guards in Create/Update/Delete re-check resolved
+// values. Only key paths are returned, never values.
+func dscSecretPathsFromDynamic(dv types.Dynamic) []string {
+	if dv.IsNull() || dv.IsUnknown() {
+		return nil
+	}
+	uv := dv.UnderlyingValue()
+	if uv == nil {
+		return nil
+	}
+	found := make(map[string]bool)
+	dscSecretPathsWalkValue(uv, "", found)
+	if len(found) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(found))
+	for path := range found {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// dscSecretPathsWalkValue is the recursive worker for
+// dscSecretPathsFromDynamic over framework attribute values.
+func dscSecretPathsWalkValue(v attr.Value, prefix string, found map[string]bool) {
+	if v == nil || v.IsNull() || v.IsUnknown() {
+		return
+	}
+	switch node := v.(type) {
+	case types.Object:
+		for name, elem := range node.Attributes() {
+			if elem.IsNull() {
+				continue // unset: coercion drops nulls, nothing persists
+			}
+			path := joinDSCSecretPath(prefix, name)
+			if winclient.DSCSecretLikeName(name) {
+				found[path] = true
+			}
+			dscSecretPathsWalkValue(elem, path, found)
+		}
+	case types.Map:
+		for name, elem := range node.Elements() {
+			if elem.IsNull() {
+				continue // unset: coercion drops nulls, nothing persists
+			}
+			path := joinDSCSecretPath(prefix, name)
+			if winclient.DSCSecretLikeName(name) {
+				found[path] = true
+			}
+			dscSecretPathsWalkValue(elem, path, found)
+		}
+	case types.List:
+		for _, elem := range node.Elements() {
+			dscSecretPathsWalkValue(elem, prefix, found)
+		}
+	case types.Set:
+		for _, elem := range node.Elements() {
+			dscSecretPathsWalkValue(elem, prefix, found)
+		}
+	case types.Tuple:
+		for _, elem := range node.Elements() {
+			dscSecretPathsWalkValue(elem, prefix, found)
+		}
+	}
+}
+
+// joinDSCSecretPath joins a secret-key path prefix and key name.
+func joinDSCSecretPath(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
+}
+
+// dscDynamicHasUnknown reports whether a dynamic value (or anything
+// nested inside it) is unknown. Create/Update use it to re-warn about
+// secret-sounding plain properties that were unknown when the plan-time
+// validator ran (issue #689 residual path).
+func dscDynamicHasUnknown(dv types.Dynamic) bool {
+	if dv.IsUnknown() {
+		return true
+	}
+	if dv.IsNull() {
+		return false
+	}
+	uv := dv.UnderlyingValue()
+	if uv == nil {
+		return false
+	}
+	return dscValueHasUnknown(uv)
+}
+
+// dscValueHasUnknown is the recursive worker for dscDynamicHasUnknown.
+func dscValueHasUnknown(v attr.Value) bool {
+	if v == nil || v.IsNull() {
+		return false
+	}
+	if v.IsUnknown() {
+		return true
+	}
+	switch node := v.(type) {
+	case types.Object:
+		for _, elem := range node.Attributes() {
+			if dscValueHasUnknown(elem) {
+				return true
+			}
+		}
+	case types.Map:
+		for _, elem := range node.Elements() {
+			if dscValueHasUnknown(elem) {
+				return true
+			}
+		}
+	case types.List:
+		for _, elem := range node.Elements() {
+			if dscValueHasUnknown(elem) {
+				return true
+			}
+		}
+	case types.Set:
+		for _, elem := range node.Elements() {
+			if dscValueHasUnknown(elem) {
+				return true
+			}
+		}
+	case types.Tuple:
+		for _, elem := range node.Elements() {
+			if dscValueHasUnknown(elem) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Configure extracts the shared winclient.Client from provider config.
@@ -599,7 +877,7 @@ func (r *windowsDSCResourceResource) Read(ctx context.Context, req resource.Read
 					state.ModuleName.ValueString()+"\") needs a mandatory PSCredential or write-only "+
 					"secret that is WriteOnly and therefore unavailable at refresh time. The prior observed "+
 					"state is kept and the next apply re-converges with the configured "+
-					"credential_properties_wo / properties_wo / properties_wo_list values.",
+					"write-only values (credential_properties_wo / properties_wo*).",
 			)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 			return
@@ -667,8 +945,9 @@ func (r *windowsDSCResourceResource) Update(ctx context.Context, req resource.Up
 	// so the removal apply itself exact-name-redacts a just-removed
 	// write-only property in the echoed current_state_json (the ID hash
 	// is unaffected: it only excludes names present in the write-only
-	// maps), and unioned into private state below so refresh keeps
-	// redacting it.
+	// maps). Private state is pruned to the current names after a
+	// successful converge (issue #689, C4), so a removed name stops
+	// being exact-name-redacted from the next refresh on.
 	var priorNames []string
 	if req.Private != nil {
 		priorNames = dscWOPropNamesFromPrivate(ctx, req.Private.GetKey)
@@ -677,7 +956,10 @@ func (r *windowsDSCResourceResource) Update(ctx context.Context, req resource.Up
 
 	// Record the write-only property NAMES (never values) before any host
 	// call: a private-state failure aborts fail-loud with no host change
-	// (eventlog snapshot-capture posture, issue #567 review).
+	// (eventlog snapshot-capture posture, issue #567 review). The pre-store
+	// is the prior/current UNION so a failed apply (prior state retained)
+	// still redacts on later refreshes; the post-success store below
+	// prunes it to the current names only.
 	if resp.Private != nil {
 		names := dscWOPropNamesUnion(priorNames, dscAllWOPropNames(input))
 		resp.Diagnostics.Append(dscStoreWOPropNames(ctx, resp.Private.SetKey, names)...)
@@ -696,6 +978,19 @@ func (r *windowsDSCResourceResource) Update(ctx context.Context, req resource.Up
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
+	}
+
+	// Prune private WO names to those still present in config (issue
+	// #689, C4): the removal apply above already forwarded the prior
+	// names for this run's redaction, and the heuristic covers
+	// secret-sounding names on refresh, so names no longer supplied
+	// write-only must not stay recorded forever (permanent
+	// over-redaction). A store failure aborts before the state write.
+	if resp.Private != nil {
+		resp.Diagnostics.Append(dscStoreWOPropNames(ctx, resp.Private.SetKey, dscAllWOPropNames(input))...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	}
 	if result.RebootRequired {
 		resp.Diagnostics.AddAttributeWarning(
@@ -737,6 +1032,21 @@ func (r *windowsDSCResourceResource) Delete(ctx context.Context, req resource.De
 	props, diags := dscDynamicToGo(ctx, state.DestroyProperties, path.Root("destroy_properties"))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Destroy-secret refusal (issue #689): plan-time validation refuses
+	// secret-sounding destroy keys, but state written before that refusal
+	// (or unknown-at-plan values resolved later) must also fail closed
+	// here — before any host call — instead of persisting or sending the
+	// plaintext. The winclient Delete enforces the same rule for direct
+	// callers.
+	if paths := dscSecretPathsFromDynamic(state.DestroyProperties); len(paths) > 0 {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("destroy_properties"),
+			"Secret-sounding DSC property names in destroy_properties are refused",
+			"Destroy properties "+strings.Join(paths, ", ")+" look like they may hold secrets. There is no write-only channel at destroy time, and `destroy_properties` persists in state, plan and history. Refusing the destroy instead of sending a plaintext secret to the host (issue #689). Remove the secret-sounding properties from the destroy configuration and re-apply, or clean up the instance out-of-band and remove it from state with `terraform state rm`.",
+		)
 		return
 	}
 
@@ -836,6 +1146,36 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 		return winclient.DSCEnsureInput{}, diags
 	}
 
+	woInts, d := dscIntsFromConfig(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return winclient.DSCEnsureInput{}, diags
+	}
+
+	woIntLists, d := dscIntListsFromConfig(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return winclient.DSCEnsureInput{}, diags
+	}
+
+	woBools, d := dscBoolsFromConfig(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return winclient.DSCEnsureInput{}, diags
+	}
+
+	woBoolLists, d := dscBoolListsFromConfig(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return winclient.DSCEnsureInput{}, diags
+	}
+
+	woObjects, d := dscObjectsFromConfig(ctx, config)
+	diags.Append(d...)
+	if diags.HasError() {
+		return winclient.DSCEnsureInput{}, diags
+	}
+
 	versionSet := !plan.CredentialPropertiesWOVer.IsNull() && !plan.CredentialPropertiesWOVer.IsUnknown()
 	if len(creds) > 0 && !versionSet {
 		// The mapvalidator AlsoRequires guard normally catches this at
@@ -859,40 +1199,81 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 		return winclient.DSCEnsureInput{}, diags
 	}
 
-	// One shared version counter guards both write-only channels
-	// (issue #660): either map requires properties_wo_version, and the
-	// version requires at least one entry across the two maps.
+	// One shared version counter guards every write-only channel
+	// (issues #660/#689): any channel requires properties_wo_version, and
+	// the version requires at least one entry across all channels.
+	woCount := len(woStrings) + len(woLists) + len(woInts) + len(woIntLists) + len(woBools) + len(woBoolLists) + len(woObjects)
 	woVersionSet := !plan.PropertiesWOVersion.IsNull() && !plan.PropertiesWOVersion.IsUnknown()
-	if len(woStrings)+len(woLists) > 0 && !woVersionSet {
+	if woCount > 0 && !woVersionSet {
 		// Defence-in-depth mirror of the credential guard above (the
-		// mapvalidator AlsoRequires guards normally catch this at plan
-		// time).
+		// AlsoRequires validators normally catch this at plan time).
 		diags.AddAttributeError(
 			path.Root("properties_wo_version"),
-			"properties_wo requires properties_wo_version",
-			"properties_wo / properties_wo_list is set but properties_wo_version is not. "+
-				"Set the version counter (conventionally 1) alongside the write-only map.",
+			"properties_wo* requires properties_wo_version",
+			"A properties_wo* write-only channel is set but properties_wo_version is not. "+
+				"Set the version counter (conventionally 1) alongside the write-only values.",
 		)
 		return winclient.DSCEnsureInput{}, diags
 	}
-	if woVersionSet && len(woStrings)+len(woLists) == 0 {
+	if woVersionSet && woCount == 0 {
 		diags.AddAttributeError(
 			path.Root("properties_wo_version"),
 			"properties_wo_version is set but no write-only value supplied",
-			"properties_wo_version is set but properties_wo / properties_wo_list carries no entry. "+
-				"Provide the write-only map entry or remove the version (fail-closed: no blank secret is sent).",
+			"properties_wo_version is set but no properties_wo* channel carries an entry. "+
+				"Provide a write-only value or remove the version (fail-closed: no blank secret is sent).",
 		)
 		return winclient.DSCEnsureInput{}, diags
 	}
 
+	// Destroy-secret refusal at apply time (issue #689): secret-sounding
+	// destroy_properties keys are refused at plan by the config validator;
+	// a value unknown at plan and resolved by apply must not bypass the
+	// refusal. This runs before any host call and before state is written,
+	// so the plaintext never persists through this apply either.
+	if !plan.DestroyProperties.IsNull() && !plan.DestroyProperties.IsUnknown() {
+		destroyProps, d := dscDynamicToGo(ctx, plan.DestroyProperties, path.Root("destroy_properties"))
+		diags.Append(d...)
+		if diags.HasError() {
+			return winclient.DSCEnsureInput{}, diags
+		}
+		if paths := winclient.DSCSecretPathsInValue(destroyProps); len(paths) > 0 {
+			diags.AddAttributeError(
+				path.Root("destroy_properties"),
+				"Secret-sounding DSC property names in destroy_properties are refused",
+				"Destroy properties "+strings.Join(paths, ", ")+" look like they may hold secrets. There is no write-only channel at destroy time, and `destroy_properties` persists in state, plan and history. Refusing instead of persisting the secret in plaintext (issue #689). Remove the secret-sounding properties from the destroy configuration, or clean up the instance out-of-band and remove it from state with `terraform state rm`.",
+			)
+			return winclient.DSCEnsureInput{}, diags
+		}
+	}
+
+	// Unknown-at-plan plain warning (issue #689 residual path): when the
+	// configured properties contained unknown values, the plan-time
+	// validator skipped the secret-name check; warn now that the resolved
+	// values are known. Known-at-plan values already warned during plan
+	// validation and are not warned twice.
+	if dscDynamicHasUnknown(config.Properties) {
+		if paths := winclient.DSCSecretPathsInValue(props); len(paths) > 0 {
+			diags.AddAttributeWarning(
+				path.Root("properties"),
+				"Secret-sounding DSC property names in properties",
+				"Properties "+strings.Join(paths, ", ")+" look like they may hold secrets and were unknown at plan time, so the plan-time warning could not run. Values in `properties` persist in state and plan: move each secret to the write-only channel matching its type (`properties_wo*`, all sharing `properties_wo_version`). If a named property is not sensitive, this warning can be ignored.",
+			)
+		}
+	}
+
 	return winclient.DSCEnsureInput{
-		ModuleName:       plan.ModuleName.ValueString(),
-		ModuleVersion:    plan.ModuleVersion.ValueString(),
-		ResourceName:     plan.ResourceName.ValueString(),
-		Properties:       props,
-		Credentials:      creds,
-		PropertiesWO:     woStrings,
-		PropertiesWOList: woLists,
+		ModuleName:           plan.ModuleName.ValueString(),
+		ModuleVersion:        plan.ModuleVersion.ValueString(),
+		ResourceName:         plan.ResourceName.ValueString(),
+		Properties:           props,
+		Credentials:          creds,
+		PropertiesWO:         woStrings,
+		PropertiesWOList:     woLists,
+		PropertiesWOInt:      woInts,
+		PropertiesWOIntList:  woIntLists,
+		PropertiesWOBool:     woBools,
+		PropertiesWOBoolList: woBoolLists,
+		PropertiesWOObject:   woObjects,
 	}, diags
 }
 
@@ -991,6 +1372,155 @@ func dscListsFromConfig(ctx context.Context, config windowsDSCResourceModel) (ma
 	return out, diags
 }
 
+// dscIntsFromConfig reads the WriteOnly properties_wo_int map from
+// config (issue #689). Unknown values never count as configured.
+func dscIntsFromConfig(ctx context.Context, config windowsDSCResourceModel) (map[string]int64, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string]int64{}
+	if config.PropertiesWOInt.IsNull() || config.PropertiesWOInt.IsUnknown() {
+		return out, diags
+	}
+	var raw map[string]int64
+	diags.Append(config.PropertiesWOInt.ElementsAs(ctx, &raw, false)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	for name, v := range raw {
+		out[name] = v
+	}
+	return out, diags
+}
+
+// dscIntListsFromConfig reads the WriteOnly properties_wo_int_list map
+// from config (issue #689). Mirrors dscListsFromConfig: a whole unknown
+// or null list is skipped silently, but a known list containing an
+// unknown or null element fails loud (elements are never echoed).
+func dscIntListsFromConfig(ctx context.Context, config windowsDSCResourceModel) (map[string][]int64, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string][]int64{}
+	if config.PropertiesWOIntList.IsNull() || config.PropertiesWOIntList.IsUnknown() {
+		return out, diags
+	}
+	var raw map[string]types.List
+	diags.Append(config.PropertiesWOIntList.ElementsAs(ctx, &raw, true)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	for name, lv := range raw {
+		if lv.IsNull() || lv.IsUnknown() {
+			continue
+		}
+		var elems []types.Int64
+		diags.Append(lv.ElementsAs(ctx, &elems, true)...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		ints := make([]int64, len(elems))
+		for i, e := range elems {
+			if e.IsUnknown() || e.IsNull() {
+				diags.AddAttributeError(
+					path.Root("properties_wo_int_list"),
+					"Unknown or null element in properties_wo_int_list",
+					fmt.Sprintf("properties_wo_int_list[%q] contains an unknown or null element. "+
+						"Elements must be known, non-null integers at apply time: silently skipping the "+
+						"entry would converge without the configured secret while reporting "+
+						"in_desired_state=true, so this fails loud instead.", name),
+				)
+				return nil, diags
+			}
+			ints[i] = e.ValueInt64()
+		}
+		out[name] = ints
+	}
+	return out, diags
+}
+
+// dscBoolsFromConfig reads the WriteOnly properties_wo_bool map from
+// config (issue #689). Unknown values never count as configured.
+func dscBoolsFromConfig(ctx context.Context, config windowsDSCResourceModel) (map[string]bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string]bool{}
+	if config.PropertiesWOBool.IsNull() || config.PropertiesWOBool.IsUnknown() {
+		return out, diags
+	}
+	var raw map[string]bool
+	diags.Append(config.PropertiesWOBool.ElementsAs(ctx, &raw, false)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	for name, v := range raw {
+		out[name] = v
+	}
+	return out, diags
+}
+
+// dscBoolListsFromConfig reads the WriteOnly properties_wo_bool_list map
+// from config (issue #689). Mirrors dscListsFromConfig: a whole unknown
+// or null list is skipped silently, but a known list containing an
+// unknown or null element fails loud (elements are never echoed).
+func dscBoolListsFromConfig(ctx context.Context, config windowsDSCResourceModel) (map[string][]bool, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string][]bool{}
+	if config.PropertiesWOBoolList.IsNull() || config.PropertiesWOBoolList.IsUnknown() {
+		return out, diags
+	}
+	var raw map[string]types.List
+	diags.Append(config.PropertiesWOBoolList.ElementsAs(ctx, &raw, true)...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	for name, lv := range raw {
+		if lv.IsNull() || lv.IsUnknown() {
+			continue
+		}
+		var elems []types.Bool
+		diags.Append(lv.ElementsAs(ctx, &elems, true)...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		bools := make([]bool, len(elems))
+		for i, e := range elems {
+			if e.IsUnknown() || e.IsNull() {
+				diags.AddAttributeError(
+					path.Root("properties_wo_bool_list"),
+					"Unknown or null element in properties_wo_bool_list",
+					fmt.Sprintf("properties_wo_bool_list[%q] contains an unknown or null element. "+
+						"Elements must be known, non-null bools at apply time: silently skipping the "+
+						"entry would converge without the configured secret while reporting "+
+						"in_desired_state=true, so this fails loud instead.", name),
+				)
+				return nil, diags
+			}
+			bools[i] = e.ValueBool()
+		}
+		out[name] = bools
+	}
+	return out, diags
+}
+
+// dscObjectsFromConfig reads the WriteOnly properties_wo_object dynamic
+// object from config (issue #689), reusing the plain-properties dynamic
+// conversion: a whole unknown or null value counts as not configured,
+// but unknown values nested inside a known object fail loud through
+// dscDynamicToGo (silently dropping an embedded secret would converge
+// without it while reporting in_desired_state=true).
+func dscObjectsFromConfig(ctx context.Context, config windowsDSCResourceModel) (map[string]any, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	out := map[string]any{}
+	if config.PropertiesWOObject.IsNull() || config.PropertiesWOObject.IsUnknown() {
+		return out, diags
+	}
+	objects, d := dscDynamicToGo(ctx, config.PropertiesWOObject, path.Root("properties_wo_object"))
+	diags.Append(d...)
+	if diags.HasError() {
+		return nil, diags
+	}
+	for name, v := range objects {
+		out[name] = v
+	}
+	return out, diags
+}
+
 // dscWOPrivateKey is the provider private-state key holding the JSON
 // array of properties_wo property NAMES (issue #567). Refresh (Read) runs
 // without the WriteOnly values and without config, so the names are the
@@ -1068,22 +1598,80 @@ func dscWOListKeys(m map[string][]string) []string {
 	return names
 }
 
+// dscWOIntKeys returns the property names of a properties_wo_int value
+// map (values discarded, issue #689).
+func dscWOIntKeys(m map[string]int64) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	return names
+}
+
+// dscWOIntListKeys returns the property names of a properties_wo_int_list
+// value map (values discarded, issue #689).
+func dscWOIntListKeys(m map[string][]int64) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	return names
+}
+
+// dscWOBoolKeys returns the property names of a properties_wo_bool value
+// map (values discarded, issue #689).
+func dscWOBoolKeys(m map[string]bool) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	return names
+}
+
+// dscWOBoolListKeys returns the property names of a properties_wo_bool_list
+// value map (values discarded, issue #689).
+func dscWOBoolListKeys(m map[string][]bool) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	return names
+}
+
+// dscWOObjectKeys returns the property names of a properties_wo_object
+// value map (values discarded, issue #689).
+func dscWOObjectKeys(m map[string]any) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	return names
+}
+
 // dscAllWOPropNames returns the union of the write-only property names
-// carried by input (scalar properties_wo plus properties_wo_list, issue
-// #660) — the names recorded in provider private state at apply time so
-// refresh redaction also covers list secrets. Values are discarded.
+// carried by input (every properties_wo* channel, issues #567/#660/#689)
+// — the names recorded in provider private state at apply time so
+// refresh redaction also covers list/int/bool/embedded secrets. Values
+// are discarded.
 func dscAllWOPropNames(input winclient.DSCEnsureInput) []string {
 	names := dscWOKeys(input.PropertiesWO)
 	names = append(names, dscWOListKeys(input.PropertiesWOList)...)
+	names = append(names, dscWOIntKeys(input.PropertiesWOInt)...)
+	names = append(names, dscWOIntListKeys(input.PropertiesWOIntList)...)
+	names = append(names, dscWOBoolKeys(input.PropertiesWOBool)...)
+	names = append(names, dscWOBoolListKeys(input.PropertiesWOBoolList)...)
+	names = append(names, dscWOObjectKeys(input.PropertiesWOObject)...)
 	return names
 }
 
 // dscWOPropNamesUnion merges write-only property names recorded at a
 // previous apply (prior) with the names from the current apply (current),
-// de-duplicated case-insensitively. Update stores this union so a
-// write-only property removed from config keeps its exact-name redaction
-// on refresh instead of leaking its echoed value into
-// current_state_json (issue #660 review). Names only — never values.
+// de-duplicated case-insensitively. Update uses it ONLY for the
+// failure-safe pre-store before the host call (a failed apply keeps the
+// prior state, whose refresh still needs the prior names); on success
+// Update overwrites private state with the current names only, pruning
+// names no longer present so redaction does not become permanent
+// (issue #689, criterion C4). Names only — never values.
 func dscWOPropNamesUnion(prior, current []string) []string {
 	seen := make(map[string]bool, len(prior)+len(current))
 	names := make([]string, 0, len(prior)+len(current))
@@ -1119,6 +1707,11 @@ func dscModelFromResult(prior windowsDSCResourceModel, result *winclient.DSCEnsu
 		CredentialPropertiesWOVer: prior.CredentialPropertiesWOVer,
 		PropertiesWO:              types.MapNull(types.StringType),
 		PropertiesWOList:          types.MapNull(types.ListType{ElemType: types.StringType}),
+		PropertiesWOInt:           types.MapNull(types.Int64Type),
+		PropertiesWOIntList:       types.MapNull(types.ListType{ElemType: types.Int64Type}),
+		PropertiesWOBool:          types.MapNull(types.BoolType),
+		PropertiesWOBoolList:      types.MapNull(types.ListType{ElemType: types.BoolType}),
+		PropertiesWOObject:        types.DynamicNull(),
 		PropertiesWOVersion:       prior.PropertiesWOVersion,
 		DestroyProperties:         prior.DestroyProperties,
 		InDesiredState:            types.BoolValue(result.InDesiredState),

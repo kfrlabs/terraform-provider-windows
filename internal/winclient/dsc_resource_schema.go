@@ -197,39 +197,252 @@ func dscIntMin(pt string) int64 {
 	}
 }
 
+// DSCWOValues carries every write-only secret channel keyed by DSC
+// property name (issue #689): exactly one channel may supply a given
+// property. The provider builds it from DSCEnsureInput (see
+// dscWOValuesFromInput); tests may build it directly.
+type DSCWOValues struct {
+	// Strings is the properties_wo channel (exact string properties).
+	Strings map[string]string
+	// StringLists is the properties_wo_list channel (exact string[]
+	// properties).
+	StringLists map[string][]string
+	// Ints is the properties_wo_int channel (integer scalar properties).
+	Ints map[string]int64
+	// IntLists is the properties_wo_int_list channel (integer[]
+	// properties).
+	IntLists map[string][]int64
+	// Bools is the properties_wo_bool channel (bool properties).
+	Bools map[string]bool
+	// BoolLists is the properties_wo_bool_list channel (bool[]
+	// properties).
+	BoolLists map[string][]bool
+	// Objects is the properties_wo_object channel (embedded-instance
+	// properties, or lists of embedded instances for embedded-array
+	// schema types).
+	Objects map[string]any
+}
+
+// dscWOChannel is one typed write-only channel: the Terraform attribute
+// name (for diagnostics), the normalised values keyed by property name,
+// the exact schema-type acceptance test, and the type-mismatch guidance
+// sentence. Generalising by value shape (issue #689) keeps every channel
+// behind this one structure so duplicate-source, unknown-property and
+// credential-target guards cannot drift between channels.
+type dscWOChannel struct {
+	attr    string
+	values  map[string]any
+	accepts func(pt string) bool
+	hint    string
+	// failMsg, when set, is the fmt template (%q property, %s channel
+	// attribute) used to replace any coercion error for a value from
+	// this channel so secret values never echo. Empty selects the
+	// default template.
+	failMsg string
+}
+
+// dscIsEmbeddedType reports whether the normalised schema type denotes
+// an embedded instance (or an array of them): anything that is not a
+// known scalar, scalar-array or PSCredential type.
+func dscIsEmbeddedType(pt string) bool {
+	base := pt
+	if dscIsArrayType(pt) {
+		base = dscArrayBase(pt)
+	}
+	switch base {
+	case "", "string", "bool", "boolean", "pscredential":
+		return false
+	}
+	return !dscIsIntegerType(base)
+}
+
+// dscWOAttrForType returns the write-only channel attribute that can
+// supply a secret value for the normalised schema type pt (issue #689),
+// or "" when no channel matches (PSCredential properties are supplied
+// through credential_properties_wo and never reach this table).
+func dscWOAttrForType(pt string) string {
+	switch {
+	case pt == "string":
+		return "properties_wo"
+	case pt == "string[]":
+		return "properties_wo_list"
+	case dscIsIntegerType(pt):
+		return "properties_wo_int"
+	case dscIsArrayType(pt) && dscIsIntegerType(dscArrayBase(pt)):
+		return "properties_wo_int_list"
+	case pt == "bool" || pt == "boolean":
+		return "properties_wo_bool"
+	case dscIsArrayType(pt) && (dscArrayBase(pt) == "bool" || dscArrayBase(pt) == "boolean"):
+		return "properties_wo_bool_list"
+	case dscIsEmbeddedType(pt):
+		return "properties_wo_object"
+	default:
+		return ""
+	}
+}
+
+// dscWOChannelsFromValues expands DSCWOValues into the ordered channel
+// list shared by coercion. Channel order is part of the diagnostics
+// contract: the scalar string channel precedes the string-list channel
+// so the cross-channel duplicate message keeps its pinned wording.
+func dscWOChannelsFromValues(wo DSCWOValues) []dscWOChannel {
+	var channels []dscWOChannel
+	if len(wo.Strings) > 0 {
+		values := make(map[string]any, len(wo.Strings))
+		for name, v := range wo.Strings {
+			values[name] = v
+		}
+		channels = append(channels, dscWOChannel{
+			attr:    "properties_wo",
+			values:  values,
+			accepts: func(pt string) bool { return pt == "string" },
+			hint:    "only exact string properties accept properties_wo values. string[] properties accept properties_wo_list values instead; other non-string secret properties use the typed properties_wo_int / properties_wo_bool / properties_wo_object channels (the provider warns about secret-sounding plain property names).",
+		})
+	}
+	if len(wo.StringLists) > 0 {
+		values := make(map[string]any, len(wo.StringLists))
+		for name, elems := range wo.StringLists {
+			anyElems := make([]any, len(elems))
+			for j, e := range elems {
+				anyElems[j] = e
+			}
+			values[name] = anyElems
+		}
+		channels = append(channels, dscWOChannel{
+			attr:    "properties_wo_list",
+			values:  values,
+			accepts: func(pt string) bool { return pt == "string[]" },
+			hint:    "only exact string[] properties accept properties_wo_list values. Exact string properties accept properties_wo values instead; other secret properties use the typed properties_wo_int_list / properties_wo_bool_list / properties_wo_object channels (the provider warns about secret-sounding plain property names).",
+			// Pinned wording (issue #660): list elements must never
+			// reach an error message.
+			failMsg: "DSC property %q takes an array of strings: one or more properties_wo_list elements failed validation.",
+		})
+	}
+	if len(wo.Ints) > 0 {
+		values := make(map[string]any, len(wo.Ints))
+		for name, v := range wo.Ints {
+			values[name] = v
+		}
+		channels = append(channels, dscWOChannel{
+			attr:    "properties_wo_int",
+			values:  values,
+			accepts: dscIsIntegerType,
+			hint:    "only integer-typed properties accept properties_wo_int values. Integer-array properties accept properties_wo_int_list values instead; other secret properties use the typed properties_wo* channels (the provider warns about secret-sounding plain property names).",
+		})
+	}
+	if len(wo.IntLists) > 0 {
+		values := make(map[string]any, len(wo.IntLists))
+		for name, elems := range wo.IntLists {
+			anyElems := make([]any, len(elems))
+			for j, e := range elems {
+				anyElems[j] = e
+			}
+			values[name] = anyElems
+		}
+		channels = append(channels, dscWOChannel{
+			attr:   "properties_wo_int_list",
+			values: values,
+			accepts: func(pt string) bool {
+				return dscIsArrayType(pt) && dscIsIntegerType(dscArrayBase(pt))
+			},
+			hint: "only integer[]-typed properties accept properties_wo_int_list values. Exact integer properties accept properties_wo_int values instead; other secret properties use the typed properties_wo* channels (the provider warns about secret-sounding plain property names).",
+		})
+	}
+	if len(wo.Bools) > 0 {
+		values := make(map[string]any, len(wo.Bools))
+		for name, v := range wo.Bools {
+			values[name] = v
+		}
+		channels = append(channels, dscWOChannel{
+			attr:    "properties_wo_bool",
+			values:  values,
+			accepts: func(pt string) bool { return pt == "bool" || pt == "boolean" },
+			hint:    "only bool-typed properties accept properties_wo_bool values. Bool-array properties accept properties_wo_bool_list values instead; other secret properties use the typed properties_wo* channels (the provider warns about secret-sounding plain property names).",
+		})
+	}
+	if len(wo.BoolLists) > 0 {
+		values := make(map[string]any, len(wo.BoolLists))
+		for name, elems := range wo.BoolLists {
+			anyElems := make([]any, len(elems))
+			for j, e := range elems {
+				anyElems[j] = e
+			}
+			values[name] = anyElems
+		}
+		channels = append(channels, dscWOChannel{
+			attr:   "properties_wo_bool_list",
+			values: values,
+			accepts: func(pt string) bool {
+				base := dscArrayBase(pt)
+				return dscIsArrayType(pt) && (base == "bool" || base == "boolean")
+			},
+			hint: "only bool[]-typed properties accept properties_wo_bool_list values. Exact bool properties accept properties_wo_bool values instead; other secret properties use the typed properties_wo* channels (the provider warns about secret-sounding plain property names).",
+		})
+	}
+	if len(wo.Objects) > 0 {
+		channels = append(channels, dscWOChannel{
+			attr:    "properties_wo_object",
+			values:  wo.Objects,
+			accepts: dscIsEmbeddedType,
+			hint:    "only embedded-instance properties accept properties_wo_object values. Scalar and scalar-array secret properties use the typed properties_wo / properties_wo_list / properties_wo_int / properties_wo_int_list / properties_wo_bool / properties_wo_bool_list channels instead.",
+		})
+	}
+	return channels
+}
+
 // CoerceDSCProperties validates props against schema and returns the coerced
-// property document sent to the host. Output keys use the schema canonical
-// casing; null-valued inputs are dropped (treated as unset).
+// property document sent to the host. It is the original two-channel entry
+// point (string + string[] write-only secrets); CoerceDSCPropertiesWO is
+// the full-shape entry point (issue #689). See CoerceDSCPropertiesWO for
+// the complete rule set.
+func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, woStrings map[string]string, woLists map[string][]string) (map[string]any, error) {
+	return CoerceDSCPropertiesWO(schema, props, creds, DSCWOValues{Strings: woStrings, StringLists: woLists})
+}
+
+// CoerceDSCPropertiesWO validates props against schema and returns the
+// coerced property document sent to the host. Output keys use the schema
+// canonical casing; null-valued inputs are dropped (treated as unset).
 //
 // Rules:
 //   - Unknown property names are invalid_property.
 //   - PSCredential-typed properties must arrive through creds (the
 //     credential_properties_wo map keyed by property name), never inline:
 //     an inline value is invalid_property with guidance.
-//   - String-typed secret properties may arrive through woStrings (the
-//     properties_wo map keyed by property name, issue #567): the value is
-//     merged into the coerced document (and so travels on the stdin
-//     properties line like every other property value, never in a script
-//     body). Only the exact normalised "string" type is accepted: a
-//     PSCredential target, a string[]/non-string target, an unknown name,
-//     or a name also present in props (ambiguous source) is
-//     invalid_property with guidance.
-//   - String[]-typed secret properties may arrive through woLists (the
-//     properties_wo_list map keyed by property name, issue #660) under the
-//     same rules: only the exact normalised "string[]" type is accepted,
-//     never a PSCredential, never a name also present in props or in
-//     woStrings (exactly one source per property). List elements are
-//     never echoed in error messages.
+//   - Secret properties may arrive through exactly one write-only channel
+//     keyed by property name, matched to the exact schema type by value
+//     shape (issue #689): strings through properties_wo (exact "string"),
+//     string lists through properties_wo_list (exact "string[]"),
+//     integers through properties_wo_int (integer scalars), integer
+//     lists through properties_wo_int_list (integer arrays), booleans
+//     through properties_wo_bool ("bool"/"boolean"), boolean lists
+//     through properties_wo_bool_list (bool arrays), and embedded
+//     instances (including arrays of embedded instances) through
+//     properties_wo_object. The value is merged into the coerced document
+//     (and so travels on the stdin properties line like every other
+//     property value, never in a script body). A PSCredential target, a
+//     type-mismatched target, an unknown name, a name also present in
+//     props, or a name present in two write-only channels is
+//     invalid_property with guidance. Coercion failures for write-only
+//     values are replaced with a generic invalid_value naming only the
+//     property and channel: write-only values never echo in errors.
 //   - Mandatory schema properties (IsMandatory) with no value — neither in
-//     props nor, for credentials, in creds (or, for strings, in woStrings,
-//     or, for string[], in woLists) — are missing_property.
+//     props nor, for credentials, in creds, nor through the write-only
+//     channel matching their type — are missing_property, with guidance
+//     naming that channel.
 //   - Values are coerced by normalised schema type (string, bool, integer
 //     with range checks, string[]/integer[]/bool[] arrays, embedded
-//     instances as one-level maps). Mismatches are invalid_value.
+//     instances as one-level maps, arrays of embedded instances as lists
+//     of one-level maps). Mismatches are invalid_value.
 //   - Non-empty ValueMap lists constrain the value (case-insensitive) and
 //     canonicalise string values to the schema entry; violations are
 //     invalid_value.
-func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, woStrings map[string]string, woLists map[string][]string) (map[string]any, error) {
+func CoerceDSCPropertiesWO(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, wo DSCWOValues) (map[string]any, error) {
+	return coerceDSCPropertiesCore(schema, props, creds, dscWOChannelsFromValues(wo))
+}
+
+// coerceDSCPropertiesCore is the shared coercion core behind
+// CoerceDSCProperties and CoerceDSCPropertiesWO.
+func coerceDSCPropertiesCore(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, channels []dscWOChannel) (map[string]any, error) {
 	ctx := map[string]string{"module": schema.ModuleName, "resource": schema.ResourceName}
 
 	// Index the supplied properties case-insensitively.
@@ -240,14 +453,6 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 	loweredCreds := make(map[string]string, len(creds))
 	for name := range creds {
 		loweredCreds[strings.ToLower(name)] = name
-	}
-	loweredWO := make(map[string]string, len(woStrings))
-	for name := range woStrings {
-		loweredWO[strings.ToLower(name)] = name
-	}
-	loweredWOLists := make(map[string]string, len(woLists))
-	for name := range woLists {
-		loweredWOLists[strings.ToLower(name)] = name
 	}
 
 	// Unknown properties fail before anything else, so a typo can never
@@ -300,123 +505,92 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 			)
 		}
 	}
-	// A property supplied through both write-only channels has no single
-	// source (issue #660): reject before the per-channel type checks so
-	// the diagnostic names the actual conflict.
-	for name := range woStrings {
-		if _, dup := loweredWOLists[strings.ToLower(name)]; dup {
-			sp := schema.Property(name)
-			canonical := name
-			if sp != nil {
-				canonical = sp.Name
+
+	// Write-only channels (issue #689): each name must exist, target the
+	// exact schema type its channel accepts (never a PSCredential), and
+	// have exactly one source — not plain properties and not another
+	// write-only channel. Error messages name properties, types and
+	// channels only — write-only values are never echoed.
+	type woEntry struct {
+		ch    dscWOChannel
+		value any
+	}
+	woByLower := make(map[string]woEntry)
+	woChannelByLower := make(map[string]string)
+	// Cross-channel duplicate pre-check (pinned diagnostic wording):
+	// a property supplied through two write-only channels is rejected
+	// before any per-channel type check, so the diagnostic names the
+	// actual conflict even when one channel also mismatches the type.
+	for _, ch := range channels {
+		names := make([]string, 0, len(ch.values))
+		for name := range ch.values {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			lower := strings.ToLower(name)
+			if first, dup := woChannelByLower[lower]; dup {
+				sp := schema.Property(name)
+				canonical := name
+				if sp != nil {
+					canonical = sp.Name
+				}
+				return nil, NewDSCResourceError(
+					DSCResourceErrorInvalidProperty,
+					fmt.Sprintf("DSC property %q is supplied in both %s and %s: supply it through exactly one write-only channel.",
+						canonical, first, ch.attr),
+					nil,
+					extendDSCContext(ctx, map[string]string{"property": canonical}),
+				)
 			}
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("DSC property %q is supplied in both properties_wo and properties_wo_list: supply it through exactly one write-only channel.",
-					canonical),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": canonical}),
-			)
+			woChannelByLower[lower] = ch.attr
 		}
 	}
-
-	// Write-only string secrets (issue #567): each name must exist, target
-	// an exact "string" schema property (not a PSCredential, not an array,
-	// not any other type), and must not also be supplied through plain
-	// properties (ambiguous source).
-	woNames := make([]string, 0, len(woStrings))
-	for name := range woStrings {
-		woNames = append(woNames, name)
-	}
-	sort.Strings(woNames)
-	for _, name := range woNames {
-		sp := schema.Property(name)
-		if sp == nil {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo[%q] names no property of DSC resource %q (module %q).",
-					name, schema.ResourceName, schema.ModuleName),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": name}),
-			)
+	for _, ch := range channels {
+		names := make([]string, 0, len(ch.values))
+		for name := range ch.values {
+			names = append(names, name)
 		}
-		if sp.IsCredential() {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo[%q] targets DSC property %q, which is a PSCredential: pass it through credential_properties_wo[%q] instead.",
-					name, sp.Name, sp.Name),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
-		}
-		if sp.PropertyType != "string" {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo[%q] targets DSC property %q of type %q: only exact string properties accept properties_wo values. string[] properties accept properties_wo_list values instead; other non-string secret properties must be passed through properties (the provider warns about secret-sounding plain property names).",
-					name, sp.Name, sp.PropertyType),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
-		}
-		if _, dup := lowered[strings.ToLower(sp.Name)]; dup {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("DSC property %q is supplied in both properties and properties_wo: remove it from properties so the secret has a single source.",
-					sp.Name),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
-		}
-	}
-
-	// Write-only list secrets (issue #660): each name must exist, target
-	// an exact "string[]" schema property (not a PSCredential, not a
-	// scalar string, not any other type), and must not also be supplied
-	// through plain properties or the scalar properties_wo channel
-	// (exactly one source per property). Error messages name properties
-	// and types only — list elements are never echoed.
-	woListNames := make([]string, 0, len(woLists))
-	for name := range woLists {
-		woListNames = append(woListNames, name)
-	}
-	sort.Strings(woListNames)
-	for _, name := range woListNames {
-		sp := schema.Property(name)
-		if sp == nil {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo_list[%q] names no property of DSC resource %q (module %q).",
-					name, schema.ResourceName, schema.ModuleName),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": name}),
-			)
-		}
-		if sp.IsCredential() {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo_list[%q] targets DSC property %q, which is a PSCredential: pass it through credential_properties_wo[%q] instead.",
-					name, sp.Name, sp.Name),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
-		}
-		if sp.PropertyType != "string[]" {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("properties_wo_list[%q] targets DSC property %q of type %q: only exact string[] properties accept properties_wo_list values. Exact string properties accept properties_wo values instead; other secret properties must be passed through properties (the provider warns about secret-sounding plain property names).",
-					name, sp.Name, sp.PropertyType),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
-		}
-		if _, dup := lowered[strings.ToLower(sp.Name)]; dup {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidProperty,
-				fmt.Sprintf("DSC property %q is supplied in both properties and properties_wo_list: remove it from properties so the secret has a single source.",
-					sp.Name),
-				nil,
-				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
-			)
+		sort.Strings(names)
+		for _, name := range names {
+			sp := schema.Property(name)
+			if sp == nil {
+				return nil, NewDSCResourceError(
+					DSCResourceErrorInvalidProperty,
+					fmt.Sprintf("%s[%q] names no property of DSC resource %q (module %q).",
+						ch.attr, name, schema.ResourceName, schema.ModuleName),
+					nil,
+					extendDSCContext(ctx, map[string]string{"property": name}),
+				)
+			}
+			if sp.IsCredential() {
+				return nil, NewDSCResourceError(
+					DSCResourceErrorInvalidProperty,
+					fmt.Sprintf("%s[%q] targets DSC property %q, which is a PSCredential: pass it through credential_properties_wo[%q] instead.",
+						ch.attr, name, sp.Name, sp.Name),
+					nil,
+					extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+				)
+			}
+			if !ch.accepts(sp.PropertyType) {
+				return nil, NewDSCResourceError(
+					DSCResourceErrorInvalidProperty,
+					fmt.Sprintf("%s[%q] targets DSC property %q of type %q: %s",
+						ch.attr, name, sp.Name, sp.PropertyType, ch.hint),
+					nil,
+					extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+				)
+			}
+			if _, dup := lowered[strings.ToLower(sp.Name)]; dup {
+				return nil, NewDSCResourceError(
+					DSCResourceErrorInvalidProperty,
+					fmt.Sprintf("DSC property %q is supplied in both properties and %s: remove it from properties so the secret has a single source.",
+						sp.Name, ch.attr),
+					nil,
+					extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+				)
+			}
+			woByLower[strings.ToLower(sp.Name)] = woEntry{ch: ch, value: ch.values[name]}
 		}
 	}
 
@@ -438,32 +612,21 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 		}
 		rawName, ok := lowered[strings.ToLower(sp.Name)]
 		if !ok {
-			// A write-only string secret satisfies the property (and any
-			// mandatory requirement) without appearing in plain properties.
-			if woName, wok := loweredWO[strings.ToLower(sp.Name)]; wok {
-				coerced, err := coerceDSCValue(sp, woStrings[woName], ctx)
-				if err != nil {
-					return nil, err
-				}
-				out[sp.Name] = coerced
-				continue
-			}
-			// A write-only list secret likewise satisfies the property
-			// (issue #660). Coercion errors are replaced with a generic
+			// A write-only secret satisfies the property (and any
+			// mandatory requirement) without appearing in plain
+			// properties. Coercion errors are replaced with a generic
 			// message: the shared ValueMap branch echoes the offending
-			// scalar, and list elements must never reach an error.
-			if woName, wok := loweredWOLists[strings.ToLower(sp.Name)]; wok {
-				elements := woLists[woName]
-				anyElements := make([]any, len(elements))
-				for j, e := range elements {
-					anyElements[j] = e
-				}
-				coerced, err := coerceDSCValue(sp, anyElements, ctx)
+			// scalar, and write-only values must never reach an error.
+			if entry, wok := woByLower[strings.ToLower(sp.Name)]; wok {
+				coerced, err := coerceDSCValue(sp, entry.value, ctx)
 				if err != nil {
+					msg := fmt.Sprintf("DSC property %q supplied through %s failed validation.", sp.Name, entry.ch.attr)
+					if entry.ch.failMsg != "" {
+						msg = fmt.Sprintf(entry.ch.failMsg, sp.Name, entry.ch.attr)
+					}
 					return nil, NewDSCResourceError(
 						DSCResourceErrorInvalidValue,
-						fmt.Sprintf("DSC property %q takes an array of strings: one or more properties_wo_list elements failed validation.",
-							sp.Name),
+						msg,
 						nil,
 						extendDSCContext(ctx, map[string]string{"property": sp.Name}),
 					)
@@ -472,17 +635,14 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 				continue
 			}
 			if sp.Mandatory {
-				// Per-type guidance (issue #660 review): string and
-				// string[] secrets have write-only channels; other
-				// types keep the plain-properties guidance. The
+				// Per-type guidance (issues #660/#689): every secret
+				// shape has a write-only channel; the guidance names
+				// the channel matching the schema type. The
 				// property_type context key lets the provider branch
 				// its destroy diagnostic without parsing the message.
 				guidance := fmt.Sprintf("set properties[%q].", sp.Name)
-				switch sp.PropertyType {
-				case "string":
-					guidance = fmt.Sprintf("set properties[%q], or properties_wo[%q] with properties_wo_version for secret values.", sp.Name, sp.Name)
-				case "string[]":
-					guidance = fmt.Sprintf("set properties[%q], or properties_wo_list[%q] with properties_wo_version for secret values.", sp.Name, sp.Name)
+				if attr := dscWOAttrForType(sp.PropertyType); attr != "" {
+					guidance = fmt.Sprintf("set properties[%q], or %s[%q] with properties_wo_version for secret values.", sp.Name, attr, sp.Name)
 				}
 				return nil, NewDSCResourceError(
 					DSCResourceErrorMissingProperty,
@@ -530,6 +690,30 @@ func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, e
 			)
 		}
 		base := dscArrayBase(pt)
+		if dscIsEmbeddedType(base) {
+			// Array of embedded instances (issue #689): each element is
+			// a one-level map validated exactly like a scalar embedded
+			// instance.
+			coerced := make([]any, 0, len(items))
+			for _, item := range items {
+				m, ok := item.(map[string]any)
+				if !ok {
+					return nil, NewDSCResourceError(
+						DSCResourceErrorInvalidValue,
+						fmt.Sprintf("DSC property %q takes an array of embedded instances (objects with scalar values): got %s.",
+							sp.Name, dscTypeName(item)),
+						nil,
+						extendDSCContext(ctx, map[string]string{"property": sp.Name}),
+					)
+				}
+				c, err := coerceDSCEmbeddedMap(m, sp, ctx)
+				if err != nil {
+					return nil, err
+				}
+				coerced = append(coerced, c)
+			}
+			return coerced, nil
+		}
 		elem := &DSCPropertySchema{Name: sp.Name, PropertyType: base, Values: sp.Values}
 		coerced := make([]any, 0, len(items))
 		for _, item := range items {
@@ -557,6 +741,15 @@ func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, e
 			extendDSCContext(ctx, map[string]string{"property": sp.Name}),
 		)
 	}
+	return coerceDSCEmbeddedMap(m, sp, ctx)
+}
+
+// coerceDSCEmbeddedMap validates and copies one embedded-instance map:
+// values must be scalars or arrays of scalars (one nesting level);
+// null-valued entries are dropped. Nested non-empty maps and arrays of
+// maps are rejected with the property path in the diagnostic (key names
+// only, never values).
+func coerceDSCEmbeddedMap(m map[string]any, sp *DSCPropertySchema, ctx map[string]string) (map[string]any, error) {
 	nested := make(map[string]any, len(m))
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -916,6 +1109,54 @@ func DSCSecretLikeName(name string) bool {
 	return false
 }
 
+// DSCSecretPathsInValue returns the sorted, de-duplicated dotted paths
+// of every secret-sounding key (DSCSecretLikeName) found at any depth of
+// a decoded DSC properties document: top-level property names, keys
+// inside embedded-instance maps, and keys inside maps nested in arrays
+// (issue #689). Keys with nil values are skipped (coercion drops them).
+// Only key paths are returned — never values — so callers may surface
+// the result in diagnostics. The destroy path refuses any document with
+// non-empty paths (there is no write-only destroy channel); the
+// provider's plan validators warn (properties) or refuse
+// (destroy_properties) from the same scan.
+func DSCSecretPathsInValue(v any) []string {
+	found := make(map[string]bool)
+	dscSecretPathsWalk(v, "", found)
+	if len(found) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(found))
+	for path := range found {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+// dscSecretPathsWalk is the recursive worker for DSCSecretPathsInValue.
+func dscSecretPathsWalk(v any, prefix string, found map[string]bool) {
+	switch node := v.(type) {
+	case map[string]any:
+		for k, nv := range node {
+			if nv == nil {
+				continue
+			}
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			if DSCSecretLikeName(k) {
+				found[path] = true
+			}
+			dscSecretPathsWalk(nv, path, found)
+		}
+	case []any:
+		for _, e := range node {
+			dscSecretPathsWalk(e, prefix, found)
+		}
+	}
+}
+
 // redactDSCValue recursively redacts a Get-output value: credential-like
 // maps are dropped (reported as not kept), map entries whose key is in
 // dropNames (lower-cased write-only string secret names, issue #567) or
@@ -963,18 +1204,21 @@ func redactDSCValue(v any, dropNames map[string]bool) (any, bool) {
 // RedactDSCState returns a copy of the Invoke-DscResource -Method Get output
 // safe to persist. Three drop rules (issue #567): (1) PSCredential-typed
 // values (including nested credential-like maps) are dropped; (2)
-// write-only string secret values named in woNames (case-insensitive exact
+// write-only secret values of any shape named in woNames (case-insensitive exact
 // key match, top level and inside nested embedded maps alike) are dropped;
-// (3) heuristic, always on: any string-typed property whose name is
-// secret-sounding (DSCSecretLikeName) is
-// dropped even when not named in woNames — this covers plain-configured
-// string secrets, the windows_dsc_resource data source (which carries no
+// (3) heuristic, always on: any property whose name is secret-sounding
+// (DSCSecretLikeName) is dropped even when not named in woNames — this
+// covers plain-configured secrets of every type, the
+// windows_dsc_resource data source (which carries no
 // write-only names), and refreshes before any post-#567 apply recorded
-// names. The heuristic is type-gated (exact "string" and "string[]" only:
-// a boolean PasswordNeverExpires or an integer TokenExpiryHours is
-// retained); nested embedded entries carry no schema type, so there the
-// name-only heuristic applies. Null-valued keys are omitted. Keys keep the schema
-// canonical casing when known, otherwise the host casing.
+// names. The heuristic is NOT type-gated (issue #689): it drops secret-sounding
+// properties of every schema type (string, string[], bool, integer,
+// integer[]/bool[], embedded instances and arrays thereof), so a plain
+// integer or embedded secret can never persist through Get output;
+// nested embedded entries carry no schema type, so there the name-only
+// heuristic likewise applies at every depth. Null-valued keys are
+// omitted. Keys keep the schema canonical casing when known, otherwise
+// the host casing.
 func RedactDSCState(schema *DSCResourceSchema, state map[string]any, woNames []string) map[string]any {
 	dropNames := make(map[string]bool, len(woNames))
 	for _, n := range woNames {
@@ -1003,11 +1247,13 @@ func RedactDSCState(schema *DSCResourceSchema, state map[string]any, woNames []s
 			// value the host echoes back in Get output.
 			continue
 		}
-		if (sp.PropertyType == "string" || sp.PropertyType == "string[]") && DSCSecretLikeName(sp.Name) {
-			// Always-on heuristic (issues #567/#660): string- and
-			// string[]-typed secret-sounding properties are dropped even
-			// without a recorded write-only name (data source path,
-			// plain-configured secrets, pre-first-apply refreshes).
+		if DSCSecretLikeName(sp.Name) {
+			// Always-on heuristic (issues #567/#660/#689): secret-sounding
+			// properties of EVERY schema type are dropped even without a
+			// recorded write-only name (data source path, plain-configured
+			// secrets of any shape, pre-first-apply refreshes). The type
+			// gate that kept bool/integer/embedded secret-sounding values
+			// in state was removed by issue #689.
 			continue
 		}
 		name := sp.Name

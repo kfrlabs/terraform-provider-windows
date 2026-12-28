@@ -781,12 +781,14 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 	if _, ok := redacted["ApiKey"]; ok {
 		t.Errorf("suspicious string prop retained: %v", redacted)
 	}
-	// Type gate (exact "string" only): bool/int secret-sounding names stay.
-	if redacted["PasswordNeverExpires"] != true {
-		t.Errorf("bool PasswordNeverExpires dropped (type gate): %v", redacted)
+	// All-types heuristic (issue #689): bool/int secret-sounding names
+	// are dropped too — the former exact-string/string[] type gate that
+	// retained them was removed.
+	if _, ok := redacted["PasswordNeverExpires"]; ok {
+		t.Errorf("bool PasswordNeverExpires retained (all-types heuristic): %v", redacted)
 	}
-	if _, ok := redacted["TokenExpiryHours"]; !ok {
-		t.Errorf("int TokenExpiryHours dropped (type gate): %v", redacted)
+	if _, ok := redacted["TokenExpiryHours"]; ok {
+		t.Errorf("int TokenExpiryHours retained (all-types heuristic): %v", redacted)
 	}
 	if redacted["Name"] != "X" || redacted["Value"] != "plain" {
 		t.Errorf("non-suspicious values lost: %v", redacted)
@@ -812,11 +814,11 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 	}
 }
 
-// TestRedactDSCState_WidenedHeuristic covers issue #660: the heuristic
-// now also drops secret-sounding string[] properties and the widened
-// name substrings (privatekey, connectionstring, ...), while the type
-// gate still retains bool/int properties and exact-name woNames drops
-// stay type-independent.
+// TestRedactDSCState_WidenedHeuristic covers issue #660 as widened by
+// #689: the heuristic drops secret-sounding string[] properties and the
+// widened name substrings (privatekey, connectionstring, ...), and since
+// #689 drops secret-sounding properties of EVERY type (bool/int
+// included); exact-name woNames drops stay type-independent.
 func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 	schema := &DSCResourceSchema{
 		ModuleName: "M", ResourceName: "R",
@@ -850,12 +852,12 @@ func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 			t.Errorf("widened-heuristic property %q retained: %v", dropped, redacted)
 		}
 	}
-	// Type gate unchanged: bool/int secret-sounding properties stay.
-	if redacted["PasswordNeverExpires"] != true {
-		t.Errorf("bool PasswordNeverExpires dropped (type gate): %v", redacted)
-	}
-	if _, ok := redacted["TokenExpiryHours"]; !ok {
-		t.Errorf("int TokenExpiryHours dropped (type gate): %v", redacted)
+	// All-types heuristic (issue #689): bool/int secret-sounding
+	// properties are dropped as well.
+	for _, dropped := range []string{"PasswordNeverExpires", "TokenExpiryHours"} {
+		if _, ok := redacted[dropped]; ok {
+			t.Errorf("all-types-heuristic property %q retained: %v", dropped, redacted)
+		}
 	}
 	if redacted["Hostname"] != "host1" || redacted["Name"] != "X" {
 		t.Errorf("benign values lost: %v", redacted)
