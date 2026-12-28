@@ -57,14 +57,22 @@ All notable changes to this project will be documented in this file.
   (`deleted` / `unsupported:<key type>` / failure): a generic
   CNG/CSP-backed deletion path is attempted for key types without a
   typed RSA/ECDSA accessor. Deletion routes by the certificate's own
-  key object first — a legacy-CSP RSA key deletes through its
-  `RSACryptoServiceProvider` object, because the typed `RSACng`
-  accessor's `Delete()` can report success without removing the CSP
-  container — typed CNG deletion runs only for persisted keys, and an
-  RSA `deleted` is proof-gated to verified-absent (no container
-  carrying the certificate's modulus may remain in the keyset; the
-  alternate route is attempted, then the failure is recorded) on
-  both the create-cleanup and destroy paths. Keys with no deletion API are
+  key object first — a legacy-CSP RSA key deletes through a freshly
+  opened `RSACryptoServiceProvider` matched by public modulus
+  against the containers already present in the store keyset,
+  because neither the typed `RSACng` accessor's `Delete()` nor the
+  certificate-associated CSP object's `Clear()` removes the CSP
+  container in the provider's persistent PowerShell session (both
+  can report success while the container file remains) — falling
+  through to the own-object and persisted typed-CNG routes when no
+  CSP container matches; typed CNG deletion runs only for persisted
+  keys, and an RSA `deleted` is proof-gated to verified-absent (no
+  container carrying the certificate's modulus may remain in the
+  keyset, proven by PInvoke enumeration or, for legacy-CSP keys,
+  managed enumeration when the PInvoke proof is unavailable in the
+  session, with the captured proof exception recorded on failure;
+  the alternate route is attempted first) on both the
+  create-cleanup and destroy paths. Keys with no deletion API are
   threaded into `cleanup_failed_thumbprints` plus
   `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
   provider warning naming thumbprint and key type on a successful

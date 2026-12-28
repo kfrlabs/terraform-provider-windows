@@ -478,6 +478,90 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
   return ,$keyed
 }
 
+# Test-CertificateRSAKeyAbsentManaged is the pure-managed absence proof
+# for legacy-CSP RSA keys (lab run 2612272307 round 2, F05): it resolves
+# the store keyset directory ([Environment]::GetFolderPath(
+# 'CommonApplicationData') + '\Microsoft\Crypto\RSA\MachineKeys' for
+# LocalMachine, [Environment]::GetFolderPath('ApplicationData') +
+# '\Microsoft\Crypto\RSA' for CurrentUser — never a hard-coded profile
+# path and never environment variables), fresh-opens every EXISTING
+# container file in it with a new RSACryptoServiceProvider backed by
+# CspParameters(1, 'Microsoft Strong Cryptographic Provider') +
+# KeyContainerName=<file basename> (+ UseMachineKeyStore /
+# UseUserKeyStore per location), and reports Absent only when no opened
+# container's public modulus equals the certificate's modulus. This is
+# the same enumeration Confirm-CertificateKeyAbsent performs over the
+# PInvoke surface minus the PInvoke: on the lab host the PInvoke proof
+# throws on every call inside the provider's persistent PowerShell
+# session, while fresh managed opens by existing-file basename are
+# proven to read the modulus correctly. Unopenable containers are
+# counted as skipped, mirroring Confirm-CertificateKeyAbsent's
+# capiSkipped tolerance (a bad-keyset container carries no readable
+# modulus through any standard RSA provider); any doubt about the
+# certificate's own modulus or the directory listing itself returns
+# Absent = $false, never an assumed absence. Scoped to the legacy-CSP
+# keyset only: it proves nothing about CNG keys, so callers may use it
+# as a 'deleted' proof only for certificates whose own key object is a
+# legacy CSP key (see the proof gate in Remove-CertificatePrivateKey).
+function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocation) {
+  $seen = 0
+  $skipped = 0
+  $rsaPub = $null
+  try { $rsaPub = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert) } catch { $rsaPub = $null }
+  if ($null -eq $rsaPub) {
+    return @{ Absent = $false; Reason = 'step=managed-non-rsa;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
+  }
+  $modB64 = ''
+  try { $modB64 = [Convert]::ToBase64String($rsaPub.ExportParameters($false).Modulus) } catch { $modB64 = '' }
+  if ($modB64 -eq '') {
+    return @{ Absent = $false; Reason = 'step=managed-pubkey;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
+  }
+  $managedDir = ''
+  $managedFlags = [Security.Cryptography.CspProviderFlags]::UseUserKeyStore
+  if ($StoreLocation -eq 'LocalMachine') {
+    $managedDir = [Environment]::GetFolderPath('CommonApplicationData') + '\Microsoft\Crypto\RSA\MachineKeys'
+    $managedFlags = [Security.Cryptography.CspProviderFlags]::UseMachineKeyStore
+  } else {
+    $managedDir = [Environment]::GetFolderPath('ApplicationData') + '\Microsoft\Crypto\RSA'
+  }
+  $managedNames = @()
+  try {
+    if ([System.IO.Directory]::Exists($managedDir)) {
+      foreach ($managedFile in [System.IO.Directory]::GetFiles($managedDir)) {
+        $managedNames += [System.IO.Path]::GetFileName($managedFile)
+      }
+    }
+  } catch {
+    $managedEnumEx = ''
+    try { $managedEnumEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $managedEnumEx = 'unreadable' }
+    return @{ Absent = $false; Reason = ('step=managed-enum;hresult=0xFFFFFFFF;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=;ex=' + $managedEnumEx) }
+  }
+  foreach ($managedName in $managedNames) {
+    $managedFresh = $null
+    try {
+      $managedCp = New-Object Security.Cryptography.CspParameters(1, 'Microsoft Strong Cryptographic Provider')
+      $managedCp.KeyContainerName = $managedName
+      $managedCp.Flags = $managedFlags
+      $managedFresh = New-Object Security.Cryptography.RSACryptoServiceProvider($managedCp)
+      $managedMod = ''
+      try { $managedMod = [Convert]::ToBase64String($managedFresh.ExportParameters($false).Modulus) } catch { $managedMod = '' }
+      if ($managedMod -eq '') {
+        $skipped = $skipped + 1
+      } else {
+        $seen = $seen + 1
+        if ($managedMod -eq $modB64) {
+          return @{ Absent = $false; Reason = ('step=managed-match;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' + $managedName) }
+        }
+      }
+    } catch {
+      $skipped = $skipped + 1
+    } finally {
+      if ($null -ne $managedFresh) { try { $managedFresh.Dispose() } catch { } }
+    }
+  }
+  return @{ Absent = $true; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
+}
+
 # Remove-CertificatePrivateKey returns a structured outcome (#686):
 # 'deleted' when the key container was removed (for RSA keys, verified
 # absent — see the proof gate below), 'unsupported:<key type>' when no
@@ -495,33 +579,55 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
 # GetRSAPrivateKey returns an RSACng wrapping a non-persisted handle —
 # its Key.Delete() succeeds without touching the CSP container, so the
 # old typed-accessor-first order reported 'deleted' while orphaning
-# the container on both the create-cleanup and destroy paths. A legacy
-# CSP own object (any key type exposing PersistKeyInCsp) therefore
-# deletes first, via that object: dropping persistence and
-# Clear()/Dispose() run unguarded, so a failure throws instead of
-# being swallowed into a false 'deleted' (#686 review). The typed RSA
-# accessor is used only when it returns a CSP object or a persisted
-# CNG key (IsPersisted — or the IsEphemeral inverse — where the host
-# exposes either discriminator); when the discriminator is unavailable
-# or reports a non-persisted key, deletion falls through to the cert's
-# own key object rather than trusting the typed handle.
+# the container on both the create-cleanup and destroy paths. Round 2
+# (F05) proved the cert-ASSOCIATED CSP object itself is also a no-op in
+# the provider's persistent PowerShell session: its Clear()/Dispose()
+# completes without deleting the container file, unlike the same calls
+# in a fresh process or on an explicitly acquired fresh
+# RSACryptoServiceProvider. Legacy-CSP RSA keys therefore delete FIRST
+# through a fresh RSACryptoServiceProvider opened by container name
+# (existing keyset file basenames, matched by public modulus), dropping
+# persistence and Clear()/Dispose() unguarded so a failure throws
+# instead of being swallowed into a false 'deleted' (#686 review).
+# Only when no existing container matches the modulus does deletion
+# fall through to the pre-existing routes: a legacy CSP own object
+# (any key type exposing PersistKeyInCsp) deletes via that object,
+# still unguarded, and the typed RSA accessor is used only when it
+# returns a CSP object or a persisted CNG key (IsPersisted — or the
+# IsEphemeral inverse — where the host exposes either discriminator);
+# when the discriminator is unavailable or reports a non-persisted key,
+# deletion falls through to the cert's own key object rather than
+# trusting the typed handle.
 #
-# Proof gate (RSA only): 'deleted' is returned only after
-# Confirm-CertificateKeyAbsent proves no container still carries the
-# certificate's RSA modulus in the store keyset (that helper is
-# RSA-only by design — non-RSA keys are never proven absent — so the
-# gate is scoped by the same GetRSAPublicKey probe it uses). When the
-# proof fails the alternate route is attempted best-effort (a fresh
-# own-object deletion, or the typed persisted-CNG deletion, whichever
-# the primary route did not use) and re-proven; only a proven absence
-# returns 'deleted', otherwise the helper throws so callers record a
+# Proof gate (RSA only): 'deleted' is returned only after an absence
+# proof shows no container still carries the certificate's RSA modulus
+# in the store keyset (the helpers are RSA-only by design — non-RSA
+# keys are never proven absent — so the gate is scoped by the same
+# GetRSAPublicKey probe they use). The primary proof is
+# Confirm-CertificateKeyAbsent, but on the lab host that PInvoke
+# enumeration throws on every call inside the provider's persistent
+# session and the exception used to be discarded behind a constant
+# sentinel reason (round 2, F05): the gate now captures the exception
+# (type and message) into the proof reason — the sentinel is never the
+# only evidence — and, for legacy-CSP keys whose deletion was actually
+# performed (fresh-CSP route or a routed CSP deletion), the managed
+# enumeration proof Test-CertificateRSAKeyAbsentManaged may satisfy
+# 'deleted' when it proves absence, so an in-session PInvoke failure
+# cannot veto a managed-proof deletion; absence is still proven by
+# enumeration, never assumed, and the managed proof never substitutes
+# for CNG keys it cannot enumerate. When every proof fails the
+# alternate route is attempted best-effort (a fresh own-object
+# deletion, or the typed persisted-CNG deletion, whichever the primary
+# route did not use) and re-proven; only a proven absence returns
+# 'deleted', otherwise the helper throws so callers record a
 # cleanup/key-deletion failure instead of trusting a silent no-op
 # Delete(). The gate lives here so both callers benefit: the PFX
 # create cleanup and the remove script (whose own
 # Confirm-CertificateKeyAbsent check on a throw then runs as a second
 # barrier with the original throw semantics preserved). Callers must
 # include psCertificateKeyAbsent in the script; when confirmation is
-# unavailable the gate fails closed (throw), never a false 'deleted'.
+# unavailable and no managed proof applies the gate fails closed
+# (throw), never a false 'deleted'.
 #
 # ECDSA mirrors the own-object-first routing and the IsPersisted gate
 # on the typed accessor (a CSP-backed ECDsaCryptoServiceProvider-class
@@ -549,6 +655,111 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   $routeUsed = ''
   $rsaSeen = $false
   $ecdsaSeen = $false
+  # F05 fresh-CSP-by-modulus route (round 2): for an RSA key whose own
+  # object is a legacy CSP key (or whose typed accessor yields a CSP
+  # object), the cert-associated instance is proven to delete nothing
+  # in this persistent session, so deletion runs FIRST through a
+  # fresh RSACryptoServiceProvider opened by name — never through the
+  # associated instance. Identity is the certificate's public modulus
+  # matched against the containers that already exist as files in the
+  # store keyset directory (LocalMachine:
+  # [Environment]::GetFolderPath('CommonApplicationData') +
+  # '\Microsoft\Crypto\RSA\MachineKeys'; CurrentUser:
+  # [Environment]::GetFolderPath('ApplicationData') +
+  # '\Microsoft\Crypto\RSA'): the file basenames proven on the lab
+  # host to equal the KeyContainerName, plus the cert's own
+  # CspKeyContainerInfo.ContainerName when non-empty AND naming an
+  # existing file (ContainerName alone is unreliable — empty in the
+  # lab map probe — and a blind open of a derived name could CREATE a
+  # new empty container, so only existing files are ever opened). A
+  # modulus-matched fresh object drops persistence and
+  # Clear()/Dispose() run unguarded (a failure propagates, exactly
+  # like the own-object CSP route below). The route claims 'deleted'
+  # only when at least one container matched AND the managed
+  # re-enumeration then finds no modulus match remaining; no match at
+  # all (CNG-native RSA, or a container under a different provider)
+  # falls through to the existing routes below without claiming
+  # anything, and a matched-but-still-present outcome likewise falls
+  # through to be arbitrated by the proof gate.
+  $isRsaEarly = $false
+  $typedIsCspEarly = $false
+  $freshMatched = 0
+  $freshProofReason = ''
+  $rsaPubEarly = $null
+  try { $rsaPubEarly = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($C) } catch { $rsaPubEarly = $null }
+  if ($null -ne $rsaPubEarly) {
+    $isRsaEarly = $true
+    $rsaEarly = $null
+    try { $rsaEarly = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C) } catch { $rsaEarly = $null }
+    if ($null -ne $rsaEarly) {
+      $typedIsCspEarly = ($null -ne ($rsaEarly -as [Security.Cryptography.RSACryptoServiceProvider]))
+    }
+  }
+  if ((($ownIsCsp -or $typedIsCspEarly) -and $isRsaEarly) -and (-not [string]::IsNullOrWhiteSpace([string]$StoreLocation))) {
+    $freshModB64 = ''
+    try { $freshModB64 = [Convert]::ToBase64String($rsaPubEarly.ExportParameters($false).Modulus) } catch { $freshModB64 = '' }
+    if ($freshModB64 -ne '') {
+      $freshKeysetDir = ''
+      $freshFlags = [Security.Cryptography.CspProviderFlags]::UseUserKeyStore
+      if ($StoreLocation -eq 'LocalMachine') {
+        $freshKeysetDir = [Environment]::GetFolderPath('CommonApplicationData') + '\Microsoft\Crypto\RSA\MachineKeys'
+        $freshFlags = [Security.Cryptography.CspProviderFlags]::UseMachineKeyStore
+      } else {
+        $freshKeysetDir = [Environment]::GetFolderPath('ApplicationData') + '\Microsoft\Crypto\RSA'
+      }
+      $freshNames = @()
+      try {
+        if ([System.IO.Directory]::Exists($freshKeysetDir)) {
+          foreach ($freshFile in [System.IO.Directory]::GetFiles($freshKeysetDir)) {
+            $freshNames += [System.IO.Path]::GetFileName($freshFile)
+          }
+        }
+      } catch { $freshNames = @() }
+      $freshContainerName = ''
+      try {
+        if ($ownIsCsp -and ($null -ne $ownPk)) { $freshContainerName = [string]$ownPk.CspKeyContainerInfo.ContainerName }
+      } catch { $freshContainerName = '' }
+      if ((-not [string]::IsNullOrEmpty($freshContainerName)) -and ($freshNames -notcontains $freshContainerName)) {
+        try {
+          if ([System.IO.File]::Exists([System.IO.Path]::Combine($freshKeysetDir, $freshContainerName))) { $freshNames += $freshContainerName }
+        } catch { }
+      }
+      foreach ($candidateName in $freshNames) {
+        $fresh = $null
+        $freshMod = ''
+        try {
+          $cp = New-Object Security.Cryptography.CspParameters(1, 'Microsoft Strong Cryptographic Provider')
+          $cp.KeyContainerName = $candidateName
+          $cp.Flags = $freshFlags
+          $fresh = New-Object Security.Cryptography.RSACryptoServiceProvider($cp)
+          try { $freshMod = [Convert]::ToBase64String($fresh.ExportParameters($false).Modulus) } catch { $freshMod = '' }
+        } catch {
+          if ($null -ne $fresh) { try { $fresh.Dispose() } catch { } }
+          $fresh = $null
+          $freshMod = ''
+        }
+        if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {
+          $freshMatched = $freshMatched + 1
+          $fresh.PersistKeyInCsp = $false
+          $fresh.Clear()
+          $fresh.Dispose()
+          $fresh = $null
+        } elseif ($null -ne $fresh) {
+          try { $fresh.Dispose() } catch { }
+        }
+      }
+      if ($freshMatched -ge 1) {
+        $freshProof = $null
+        try { $freshProof = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch { $freshProof = $null }
+        if (($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) {
+          $deleted = $true
+          $routeUsed = 'fresh-csp'
+          return 'deleted'
+        }
+        if (($null -ne $freshProof) -and ($null -ne $freshProof.Reason)) { $freshProofReason = [string]$freshProof.Reason }
+      }
+    }
+  }
   if ($ownIsCsp) {
     # Legacy CSP via the cert's own object (F01): drop persistence,
     # then clear/dispose unguarded — a failure propagates so callers
@@ -656,7 +867,10 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   # container cannot be proven absent (F01). Scoped by the same
   # GetRSAPublicKey probe Confirm-CertificateKeyAbsent uses, so
   # non-RSA keys (which it can never prove absent) keep the routed
-  # deletion/throw semantics above.
+  # deletion/throw semantics above. For legacy-CSP keys the managed
+  # enumeration proof (Test-CertificateRSAKeyAbsentManaged) may
+  # substitute when the PInvoke proof is unavailable in this session
+  # (F05) — see the detailed gate comment above.
   $isRsa = $false
   try { $isRsa = ($null -ne [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($C)) } catch { $isRsa = $false }
   if ($isRsa -and ($deleted -or $rsaSeen)) {
@@ -664,10 +878,40 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent (the key may remain in the host key store)'
     }
     $absent = $null
-    try { $absent = Confirm-CertificateKeyAbsent $C $StoreLocation } catch { $absent = $null }
+    $confirmEx = ''
+    try { $absent = Confirm-CertificateKeyAbsent $C $StoreLocation } catch {
+      $confirmExType = 'unknown'
+      try { $confirmExType = [string]$_.Exception.GetType().FullName } catch { }
+      $confirmEx = ('step=confirm-exception;ex=' + $confirmExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+    }
     if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }
+    # Managed-enumeration proof (F05): when the PInvoke proof threw or
+    # reported present, a legacy-CSP key whose deletion was actually
+    # performed (routed CSP deletion or the fresh-CSP route) may still
+    # be proven absent by pure-managed enumeration of the CSP keyset,
+    # so an in-session PInvoke failure cannot veto a managed-proof
+    # deletion. Scoped to legacy-CSP keys only — the managed proof
+    # enumerates no CNG keyset and proves nothing for CNG-backed keys.
+    $cspScoped = (($ownIsCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))
+    $managed = $null
+    $managedEx = ''
+    if ($cspScoped) {
+      try { $managed = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch {
+        $managedExType = 'unknown'
+        try { $managedExType = [string]$_.Exception.GetType().FullName } catch { }
+        $managedEx = ('step=managed-exception;ex=' + $managedExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+      }
+      if (($null -ne $managed) -and ($managed.Absent -eq $true)) { return 'deleted' }
+    }
+    # The sentinel is only the fallback when Confirm returned nothing
+    # and threw nothing: a captured exception is always appended, so
+    # the bare sentinel is never the only evidence (F05).
     $proofReason = 'step=confirm-failed;hresult=0xFFFFFFFF;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match='
     if (($null -ne $absent) -and ($null -ne $absent.Reason)) { $proofReason = [string]$absent.Reason }
+    if (($null -ne $managed) -and ($null -ne $managed.Reason)) { $proofReason = [string]$managed.Reason }
+    if ($freshProofReason -ne '') { $proofReason = $freshProofReason }
+    if ($confirmEx -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmEx) }
+    if ($managedEx -ne '') { $proofReason = ($proofReason + ';managedEx=' + $managedEx) }
     # The primary route left a container behind (or absence is
     # unprovable): attempt the alternate route best-effort — a fresh
     # own-object deletion when the primary was not the own-CSP route,
@@ -712,10 +956,33 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       }
     } catch { }
     $absentAfterAlt = $null
-    try { $absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation } catch { $absentAfterAlt = $null }
+    $confirmExAfterAlt = ''
+    try { $absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation } catch {
+      $confirmExAfterAltType = 'unknown'
+      try { $confirmExAfterAltType = [string]$_.Exception.GetType().FullName } catch { }
+      $confirmExAfterAlt = ('step=confirm-exception;ex=' + $confirmExAfterAltType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+    }
     if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }
+    # Managed re-proof (F05), scoped exactly like the first managed
+    # check: the alternate routes may have deleted the CSP container
+    # even when the PInvoke re-proof is unavailable in this session.
+    if ($cspScoped) {
+      $managedAfterAlt = $null
+      $managedExAfterAlt = ''
+      try { $managedAfterAlt = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch {
+        $managedExAfterAltType = 'unknown'
+        try { $managedExAfterAltType = [string]$_.Exception.GetType().FullName } catch { }
+        $managedExAfterAlt = ('step=managed-exception;ex=' + $managedExAfterAltType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+      }
+      if (($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) { return 'deleted' }
+      if (($null -ne $managedAfterAlt) -and ($null -ne $managedAfterAlt.Reason)) { $proofReason = [string]$managedAfterAlt.Reason }
+      if ($managedExAfterAlt -ne '') { $proofReason = ($proofReason + ';managedEx=' + $managedExAfterAlt) }
+    }
     if (($null -ne $absentAfterAlt) -and ($null -ne $absentAfterAlt.Reason)) { $proofReason = [string]$absentAfterAlt.Reason }
-    throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')')
+    if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }
+    $remediationHint = ''
+    if ($cspScoped) { $remediationHint = ' Manual remediation: delete the modulus-matched container named in proof match= with certutil -delkey -csp "Microsoft Strong Cryptographic Provider" <container name>, then retry.' }
+    throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')' + $remediationHint)
   }
   if ($deleted) { return 'deleted' }
   if ($ecdsaSeen) { throw 'unable to delete the ECDSA private key (unsupported provider)' }
@@ -1137,9 +1404,12 @@ $friendlyName = %s
 func buildCertificateCreatePFX(location, store, friendlyName string, exportable bool) string {
 	// psCertificateKeyAbsent rides along because
 	// Remove-CertificatePrivateKey proof-gates RSA 'deleted' outcomes
-	// through Confirm-CertificateKeyAbsent (lab run 2612272307, F01);
-	// without it the gate fails closed and every RSA cleanup would
-	// record a false failure.
+	// through Confirm-CertificateKeyAbsent, with the managed
+	// enumeration proof (defined in the header, lab run 2612272307
+	// round 2, F05) as the legacy-CSP fallback when the PInvoke proof
+	// is unavailable in the persistent session; without the PInvoke
+	// helper the gate still fails closed for every key the managed
+	// proof cannot scope.
 	return psCertificateHeader + psCertificateKeyAbsent + fmt.Sprintf(`
 $storeLocation = %s
 $storeName = %s
@@ -1533,12 +1803,18 @@ $deleteKey = %s
       try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation } catch {
         $keyErr = $_
         $absent = $null
-        try { $absent = Confirm-CertificateKeyAbsent $cert[0] $storeLocation } catch { $absent = $null }
+        $confirmEx = ''
+        try { $absent = Confirm-CertificateKeyAbsent $cert[0] $storeLocation } catch {
+          $confirmExType = 'unknown'
+          try { $confirmExType = [string]$_.Exception.GetType().FullName } catch { }
+          $confirmEx = ('step=confirm-exception;ex=' + $confirmExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+        }
         if (($null -ne $absent) -and ($absent.Absent -eq $true)) {
           Write-Warning ('The private key for certificate ' + $thumbprint + ' is already absent from every key store (proof: ' + [string]$absent.Reason + '). Continuing with certificate removal.')
         } else {
           $proof = 'step=confirm-failed;hresult=0xFFFFFFFF;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match='
           if (($null -ne $absent) -and ($null -ne $absent.Reason)) { $proof = [string]$absent.Reason }
+          if ($confirmEx -ne '') { $proof = ($proof + ';confirmEx=' + $confirmEx) }
           Emit-Err (Classify-Certificate $keyErr) ([string]$keyErr.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'delete_key'; key_absent_reason = $proof }
           return
         }
