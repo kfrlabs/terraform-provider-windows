@@ -1007,6 +1007,9 @@ func (r *windowsCertificateResource) Create(ctx context.Context, req resource.Cr
 		if len(info.CleanupUnsupportedKeys) > 0 {
 			detail += fmt.Sprintf(" Unsupported private key type(s) could not be removed: %s (thumbprint=key type); those keys remain on the host and may still be exportable unless removed manually.", strings.Join(info.CleanupUnsupportedKeys, ", "))
 		}
+		if len(info.CleanupFailedReasons) > 0 {
+			detail += fmt.Sprintf(" Cleanup failure reason(s): %s", strings.Join(info.CleanupFailedReasons, " | "))
+		}
 		resp.Diagnostics.AddAttributeWarning(
 			path.Root("pfx_base64_wo"),
 			"PFX bundle private key cleanup failed",
