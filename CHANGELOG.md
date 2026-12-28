@@ -51,6 +51,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_certificate` (#612): destroy no longer deletes a private key
+  that another certificate still uses. With `delete_private_key = true`
+  (default), the remove path now scans every enumerable store in both
+  locations for a keyed certificate sharing the target's persisted key
+  container (same public key and container identity, or an unobservable
+  identity — the #686 create-side semantics, restricted to CNG
+  identities for the distinct-container exemption because legacy-CSP
+  deletion is modulus-global; a same-key certificate backed by a
+  distinct CNG container does not block deletion). When a
+  survivor exists the store entry is still removed, the shared key
+  container is kept, and destroy warns naming the surviving
+  certificate(s) so the second certificate is not silently left
+  keyless. A scan failure fails destroy before anything is deleted.
+  Previously the key container was deleted unconditionally whenever the
+  target certificate had a private key.
 - Provider `active_directory` block (#611): the ADR-0015 empty-string
   opt-out is now reachable for `server` and `username`. Their
   `LengthAtLeast(1)` schema validators rejected `""` at plan time, so an

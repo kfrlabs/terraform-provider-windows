@@ -139,9 +139,10 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 			"no-op. Changing any identity attribute replaces the certificate: use a `lifecycle` " +
 			"`create_before_destroy` block when the new certificate must be usable before the old one is removed.\n\n" +
 			"Only `friendly_name` is updated in place. `delete_private_key` (default `true`) controls whether " +
-			"destroy also deletes the private key from the key store, regardless of whether certificates in " +
-			"other stores share the same key (destroy has no cross-store sharing guard); unsupported key types " +
-			"may remain on the host (reported on destroy) and must be removed manually.\n\n" +
+			"destroy also deletes the private key from the key store; when another keyed certificate still " +
+			"uses the same persisted key container, the key is kept and destroy warns naming the survivor " +
+			"(#612); unsupported key types may remain on the host (reported on destroy) and must be " +
+			"removed manually.\n\n" +
 			"Import format: `<store_location>/<store_name>/<thumbprint>` (e.g. `LocalMachine/My/A1B2...`). " +
 			"A PFX-backed certificate is recognised by its private key and imports with `pfx_wo_version = 1`: " +
 			"add the bundle and password back in configuration before the next apply.",
@@ -263,7 +264,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(true),
-				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted regardless of whether certificates in other stores share the same key: destroy has no cross-store sharing guard, so set `false` when another store still needs the key. Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually. When deletion of a supported key type fails, destroy fails and the certificate is left in place so the destroy can be retried.",
+				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted unless another keyed certificate in any enumerable store (either location) still uses the same persisted key container (#612): then the key is kept, the certificate entry is still removed, and destroy warns naming the surviving certificate(s). A same-key certificate backed by a distinct CNG key container does not block deletion (legacy-CSP containers are modulus-global on deletion, so a same-key CSP-backed certificate always blocks it). Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually. When deletion of a supported key type fails, or the shared-key scan itself fails, destroy fails and the certificate is left in place so the destroy can be retried.",
 			},
 
 			"thumbprint": schema.StringAttribute{
@@ -1210,6 +1211,19 @@ func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.De
 			"Private key not removed on destroy",
 			fmt.Sprintf("The certificate %s was removed, but its private key of unsupported type %s could not be removed from the host key store and may remain on the host (and may still be exportable). Remove the leftover key manually if it is not needed.",
 				keyThumbprint, result.UnsupportedKeyType),
+		)
+	}
+	// #612: another keyed certificate still uses the same persisted key
+	// container, so destroy deliberately kept the shared key instead of
+	// silently breaking the survivor. Warn (never fail the destroy)
+	// naming the surviving certificate(s) so the kept key is not
+	// mistaken for a clean deletion.
+	if result != nil && strings.TrimSpace(result.SharedKeySurvivors) != "" {
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("delete_private_key"),
+			"Private key kept on destroy: still in use",
+			fmt.Sprintf("The certificate %s was removed, but its private key was NOT deleted because another certificate still uses the same key pair (%s). The shared key container was kept so the surviving certificate(s) retain their private key. Remove the key manually once no certificate uses it.",
+				thumbprint, result.SharedKeySurvivors),
 		)
 	}
 }

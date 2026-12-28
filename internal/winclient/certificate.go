@@ -592,6 +592,71 @@ function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$
   return @{ PublicKeys = $keyed; Identities = $identities; UnknownIdentityPublicKeys = $unknownIdentityPublicKeys }
 }
 
+# Get-CertificateSharedKeySurvivors (#612) enumerates every enumerable
+# store in both locations (Cert: provider discovery, so custom stores are
+# included, and the target store is always included) and returns
+# "THUMBPRINT|Location|Store" strings for OTHER keyed certificates whose
+# private key is the same persisted container as the target's: same
+# public key and same container identity, or either identity
+# unobservable (the #686 create-side guard semantics). The destroy path
+# uses it to skip private-key deletion instead of silently breaking a
+# surviving certificate that shares the key pair. A same-public-key
+# certificate with a known DISTINCT container identity does not protect
+# the target only when BOTH identities are CNG (cng|...): CNG deletion
+# routes delete the target's own key object, but the legacy-CSP fresh
+# route inside Remove-CertificatePrivateKey is modulus-global within
+# the keyset (it Clear()s / certutil -delkey's every container file
+# whose modulus matches), so a distinct-name CSP container holding the
+# same key would be deleted too — any CSP identity on either side
+# therefore protects. Any
+# discovery, store-open or public-key read failure throws, so the caller
+# fails closed BEFORE deleting anything rather than guessing; a
+# HasPrivateKey read failure counts as keyed (fail-closed protection).
+function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetThumbprint, [string]$TargetLocation, [string]$TargetName) {
+  $targetPubKey = [string]$TargetCert.GetPublicKeyString()
+  $targetIdentity = ''
+  try { $targetIdentity = [string](Get-CertificateKeyContainerIdentity $TargetCert $TargetLocation) } catch { $targetIdentity = '' }
+  $survivors = @()
+  foreach ($loc in @('LocalMachine', 'CurrentUser')) {
+    $names = @()
+    try {
+      foreach ($item in @(Get-ChildItem -Path ('Cert:\' + $loc) -ErrorAction Stop)) {
+        $n = $null
+        try { $n = [string]$item.PSChildName } catch { $n = $null }
+        if ([string]::IsNullOrEmpty($n)) { try { $n = [string]$item.Name } catch { $n = $null } }
+        if (-not [string]::IsNullOrEmpty($n) -and $names -notcontains $n) { $names += $n }
+      }
+    } catch {
+      throw ('Unable to enumerate certificate stores under Cert:\' + $loc + ': ' + [string]$_.Exception.Message)
+    }
+    if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }
+    foreach ($name in $names) {
+      $st = New-Object Security.Cryptography.X509Certificates.X509Store($name, $loc)
+      try {
+        $st.Open('ReadOnly')
+        foreach ($c in $st.Certificates) {
+          $thumb = [string]$c.Thumbprint
+          # Skip only the target ENTRY itself: the same certificate copied
+          # into another store (same thumbprint, same container) is a
+          # survivor whose key must be kept (#612), not the entry being
+          # destroyed.
+          if ($loc -eq $TargetLocation -and $name -eq $TargetName -and $thumb -eq $TargetThumbprint) { continue }
+          $hasKey = $false
+          try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }
+          if (-not $hasKey) { continue }
+          $pk = [string]$c.GetPublicKeyString()
+          if ($pk -ne $targetPubKey) { continue }
+          $otherIdentity = ''
+          try { $otherIdentity = [string](Get-CertificateKeyContainerIdentity $c $loc) } catch { $otherIdentity = '' }
+          if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and $targetIdentity.StartsWith('cng|') -and $otherIdentity.StartsWith('cng|')) { continue }
+          $survivors += ($thumb + '|' + $loc + '|' + $name)
+        }
+      } finally { try { $st.Close() } catch { } }
+    }
+  }
+  return $survivors
+}
+
 # Test-CertificateRSAKeyAbsentManaged is the pure-managed absence proof
 # for legacy-CSP RSA keys (lab run 2612272307 round 2, F05): it resolves
 # the store keyset directory ([Environment]::GetFolderPath(
@@ -2369,6 +2434,19 @@ $friendlyName = %s
 // discarded host-side and the leftover key would look like a clean
 // deletion. The Go Delete maps the payload field onto
 // CertificateDeleteResult.UnsupportedKeyType and the provider warns.
+//
+// Shared-key guard (#612): before any key deletion, other keyed
+// certificates sharing the target's persisted key container are scanned
+// across every enumerable store in both locations
+// (Get-CertificateSharedKeySurvivors, #686 identity semantics). A found
+// survivor skips key deletion entirely — the store entry is still
+// removed and the survivors ride the Emit-OK payload as
+// shared_key="<thumbprint>=THUMB|Location|Store,..." for the same
+// warning channel (a same-key certificate with a known distinct CNG
+// container does not block deletion; CSP identities always protect —
+// see Get-CertificateSharedKeySurvivors). A scan failure fails closed with
+// step=shared_key_scan before anything is deleted, so a destroy can
+// never guess that a possibly-shared key is unshared.
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
 	deleteToken := "$false"
 	if deleteKey {
@@ -2392,7 +2470,25 @@ $deleteKey = %s
       return
     }
     $unsupportedKey = $null
+    $sharedKey = $null
+    $skipKeyDelete = $false
     if ($deleteKey -and $cert[0].HasPrivateKey) {
+      # Shared-key guard (#612): another keyed certificate sharing this
+      # persisted key container must keep its key — skip deletion, still
+      # remove the store entry below, and surface the survivors in the
+      # Emit-OK payload (warnings alone are silenced/discarded).
+      $survivors = $null
+      try { $survivors = @(Get-CertificateSharedKeySurvivors $cert[0] $thumbprint $storeLocation $storeName) } catch {
+        Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'shared_key_scan' }
+        return
+      }
+      if ($survivors.Count -gt 0) {
+        $skipKeyDelete = $true
+        $sharedKey = ($thumbprint + '=' + ($survivors -join ','))
+        Write-Warning ('The private key for certificate ' + $thumbprint + ' is still used by certificate(s) ' + ($survivors -join ', ') + '; delete_private_key was skipped for the shared key so the surviving certificate(s) keep their private key. The key container is kept and must be removed manually once no certificate uses it.')
+      }
+    }
+    if ($deleteKey -and $cert[0].HasPrivateKey -and -not $skipKeyDelete) {
       $keyOutcome = $null
       try { $keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation } catch {
         $keyErr = $_
@@ -2434,6 +2530,7 @@ $deleteKey = %s
     }
     $deleteOut = [ordered]@{ removed = $true }
     if ($null -ne $unsupportedKey) { $deleteOut['unsupported_key'] = $unsupportedKey }
+    if ($null -ne $sharedKey) { $deleteOut['shared_key'] = $sharedKey }
     Emit-OK $deleteOut
   } finally { $store.Close() }
 }
@@ -2792,13 +2889,17 @@ func (n *CertificateClientImpl) UpdateFriendlyName(ctx context.Context, storeLoc
 // ---------------------------------------------------------------------------
 
 // certificateDeleteJSON mirrors the remove script's Emit-OK payload:
-// removed is true when the store entry was removed, and
-// unsupported_key ("<thumbprint>=<key type>", #686) is present only when
-// the private key could not be removed because its type has no deletion
-// API on the host. A missing certificate emits a null payload instead.
+// removed is true when the store entry was removed, unsupported_key
+// ("<thumbprint>=<key type>", #686) is present only when the private key
+// could not be removed because its type has no deletion API on the
+// host, and shared_key ("<thumbprint>=THUMB|Location|Store,...", #612)
+// is present only when key deletion was skipped because another keyed
+// certificate still uses the same persisted key container. A missing
+// certificate emits a null payload instead.
 type certificateDeleteJSON struct {
 	Removed        bool   `json:"removed"`
 	UnsupportedKey string `json:"unsupported_key"`
+	SharedKey      string `json:"shared_key"`
 }
 
 // parseCertificateDeleteResult projects a remove-script Emit-OK payload
@@ -2819,16 +2920,29 @@ func parseCertificateDeleteResult(raw json.RawMessage, thumb string) *Certificat
 		return result
 	}
 	entry := strings.TrimSpace(j.UnsupportedKey)
-	if entry == "" {
-		return result
-	}
-	if eq := strings.Index(entry, "="); eq > 0 {
-		if parsed := normalizeCertificateThumbprint(entry[:eq]); parsed != "" {
-			result.Thumbprint = parsed
+	if entry != "" {
+		if eq := strings.Index(entry, "="); eq > 0 {
+			if parsed := normalizeCertificateThumbprint(entry[:eq]); parsed != "" {
+				result.Thumbprint = parsed
+			}
+			result.UnsupportedKeyType = strings.TrimSpace(entry[eq+1:])
+		} else {
+			result.UnsupportedKeyType = entry
 		}
-		result.UnsupportedKeyType = strings.TrimSpace(entry[eq+1:])
-	} else {
-		result.UnsupportedKeyType = entry
+	}
+	// shared_key (#612): "<thumbprint>=<survivors>" — the thumbprint side
+	// is normalised like unsupported_key's, the survivor list (comma
+	// separated THUMBPRINT|Location|Store entries) passes through
+	// verbatim for the provider warning.
+	if shared := strings.TrimSpace(j.SharedKey); shared != "" {
+		if eq := strings.Index(shared, "="); eq > 0 {
+			if parsed := normalizeCertificateThumbprint(shared[:eq]); parsed != "" {
+				result.Thumbprint = parsed
+			}
+			result.SharedKeySurvivors = strings.TrimSpace(shared[eq+1:])
+		} else {
+			result.SharedKeySurvivors = shared
+		}
 	}
 	return result
 }

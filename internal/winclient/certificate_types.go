@@ -287,6 +287,17 @@ type CertificateDeleteResult struct {
 	// when key deletion was not requested, or when the certificate was
 	// already gone.
 	UnsupportedKeyType string
+
+	// SharedKeySurvivors is non-empty when destroy was asked to remove
+	// the private key but another keyed certificate still uses the same
+	// persisted key container (#612): the certificate entry was removed,
+	// the shared key container was deliberately kept, and the caller
+	// must warn naming the surviving certificate(s) as comma-separated
+	// "THUMBPRINT|StoreLocation|StoreName" entries so the kept key is
+	// not mistaken for a clean deletion. Empty when the key was deleted,
+	// when the certificate carried no key, when key deletion was not
+	// requested, or when the certificate was already gone.
+	SharedKeySurvivors string
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +344,10 @@ type CertificateClient interface {
 	// always an error with a nil result. When the key type has no
 	// deletion API on the host, the certificate is still removed and
 	// the result's UnsupportedKeyType names the type (#686): the caller
-	// warns instead of reporting a clean destroy.
+	// warns instead of reporting a clean destroy. When another keyed
+	// certificate still uses the same persisted key container, the key
+	// deletion is skipped (#612), the certificate is still removed, and
+	// the result's SharedKeySurvivors names the survivor(s): the caller
+	// warns that the shared key was kept.
 	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) (*CertificateDeleteResult, error)
 }
