@@ -117,6 +117,11 @@ func (f *fakeSSHServerClient) Update(_ context.Context, in winclient.SSHServerIn
 func (f *fakeSSHServerClient) Delete(_ context.Context, sweepLegacy bool) ([]winclient.SSHServerLegacyFirewallRuleRemoved, error) {
 	f.deleteCalls++
 	f.deleteSweep = sweepLegacy
+	// Faithful to the real client: with the sweep gate off the delete
+	// script never enumerates legacy rules, so no descriptors return.
+	if !sweepLegacy {
+		return nil, f.deleteErr
+	}
 	return f.deleteRemoved, f.deleteErr
 }
 
@@ -2376,9 +2381,11 @@ func sshServerLegacyRemovedState() *winclient.SSHServerState {
 
 // TestWindowsSSHServerResource_LegacyFirewallCreate pins the create-side
 // gate: FW=true + no opt-out sweeps once, warns per removed rule and
-// sets the marker; opt-out false never sweeps and never sets the
-// marker; FW unset leaves the gate untouched (nil); a client error
-// sets no marker (retry next apply).
+// sets the marker; opt-out false never sweeps but DOES set the marker
+// (issue #688 sticky opt-out: retiring false later must not re-arm the
+// sweep for this instance); FW unset leaves the gate untouched (nil)
+// when there is no opt-out; a client error sets no marker (retry next
+// apply).
 func TestWindowsSSHServerResource_LegacyFirewallCreate(t *testing.T) {
 	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
 
@@ -2414,7 +2421,7 @@ func TestWindowsSSHServerResource_LegacyFirewallCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-out false never sweeps never marks", func(t *testing.T) {
+	t.Run("opt-out false never sweeps but marks sticky", func(t *testing.T) {
 		fc := &fakeSSHServerClient{createOut: okSSHServerState()}
 		r := &windowsSSHServerResource{ssh: fc}
 		req := resource.CreateRequest{Plan: sshServerPlan(t, map[string]tftypes.Value{
@@ -2430,8 +2437,11 @@ func TestWindowsSSHServerResource_LegacyFirewallCreate(t *testing.T) {
 		if fc.createIn.LegacyFirewallSweep == nil || *fc.createIn.LegacyFirewallSweep {
 			t.Errorf("LegacyFirewallSweep = %+v, want explicit false (opted out)", fc.createIn.LegacyFirewallSweep)
 		}
-		if sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
-			t.Error("opt-out false must NEVER set the marker")
+		// Issue #688 sticky opt-out: the marker IS recorded on opt-out,
+		// so removing false in a later configuration does not re-arm
+		// the sweep for this resource instance (C3).
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("opt-out false must set the sticky marker (#688: retiring false must not re-arm the sweep)")
 		}
 		var m windowsSSHServerModel
 		resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
@@ -2505,6 +2515,64 @@ func TestWindowsSSHServerResource_LegacyFirewallUpdate(t *testing.T) {
 		}
 		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
 			t.Error("preset marker must survive the update")
+		}
+	})
+
+	// Issue #688 (C3): an opt-out recorded by an earlier apply leaves
+	// the sticky marker behind; retiring migrate_legacy_firewall_rule
+	// (plan null again) must NOT re-arm the sweep on later updates.
+	t.Run("retiring opt-out with sticky marker does not re-arm sweep", func(t *testing.T) {
+		fc := &fakeSSHServerClient{updateOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.UpdateRequest{
+			// migrate_legacy_firewall_rule omitted from the plan map
+			// -> null (the opt-out was retired after an earlier
+			// opt-out apply recorded the sticky marker).
+			Plan:  sshServerPlan(t, map[string]tftypes.Value{"firewall_enabled": boolVal(true)}),
+			State: sshServerState(t, nil),
+		}
+		sshServerAllocPrivate(t, &req)
+		if diags := req.Private.SetKey(context.Background(), sshServerLegacyFirewallPrivateKey, []byte("true")); diags.HasError() {
+			t.Fatalf("seed sticky marker: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.updateIn.LegacyFirewallSweep == nil || *fc.updateIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit false (sticky marker blocks re-arm after opt-out retired, #688 C3)", fc.updateIn.LegacyFirewallSweep)
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("sticky marker must survive the update")
+		}
+	})
+
+	// Issue #688 (C3): an Update carrying the opt-out sets the sticky
+	// marker on success (the decision is recorded even though the
+	// sweep did not run), so a later retirement cannot re-arm it.
+	t.Run("opt-out false update marks sticky", func(t *testing.T) {
+		fc := &fakeSSHServerClient{updateOut: okSSHServerState()}
+		r := &windowsSSHServerResource{ssh: fc}
+		req := resource.UpdateRequest{
+			Plan: sshServerPlan(t, map[string]tftypes.Value{
+				"firewall_enabled":             boolVal(true),
+				"migrate_legacy_firewall_rule": boolVal(false),
+			}),
+			State: sshServerState(t, nil),
+		}
+		resp := &resource.UpdateResponse{State: sshServerState(t, nil)}
+		sshServerAllocPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.updateIn.LegacyFirewallSweep == nil || *fc.updateIn.LegacyFirewallSweep {
+			t.Errorf("LegacyFirewallSweep = %+v, want explicit false (opted out)", fc.updateIn.LegacyFirewallSweep)
+		}
+		if !sshServerLegacyMarkerPresent(t, resp.Private.GetKey) {
+			t.Error("successful opt-out update must set the sticky marker (#688 C3)")
 		}
 	})
 
@@ -2616,6 +2684,24 @@ func TestWindowsSSHServerResource_LegacyFirewallDelete(t *testing.T) {
 			t.Error("Delete sweep gate must be false (opted out)")
 		}
 	})
+
+	// Issue #688 (C3): the sticky marker recorded by an earlier opt-out
+	// apply blocks the destroy sweep even after the opt-out is retired
+	// (here replaced by an explicit true) — retiring false never
+	// re-arms the sweep for this instance, including on destroy.
+	t.Run("retired opt-out with sticky marker does not re-arm destroy sweep", func(t *testing.T) {
+		fc := &fakeSSHServerClient{deleteRemoved: removed}
+		resp := run(t, fc, map[string]tftypes.Value{"migrate_legacy_firewall_rule": boolVal(true)}, true)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+		}
+		if fc.deleteSweep {
+			t.Error("Delete sweep gate must be false (sticky marker from earlier opt-out blocks re-arm, #688 C3)")
+		}
+		if len(sshServerLegacyWarnings(resp.Diagnostics)) != 0 {
+			t.Errorf("no migration warning may fire when the sweep is blocked, got %v", fpDiagSummaries(resp.Diagnostics))
+		}
+	})
 }
 
 // TestWindowsSSHServerSchema_LegacyFirewallOptOut pins the schema shape
@@ -2635,6 +2721,61 @@ func TestWindowsSSHServerSchema_LegacyFirewallOptOut(t *testing.T) {
 	}
 	if !strings.Contains(a.Description, "opt") || !strings.Contains(a.Description, "#654") {
 		t.Errorf("description must document the one-time migration + opt-out, got %q", a.Description)
+	}
+	// Issue #688 (C1/C3) documentation pins: interface-alias + security
+	// filters are part of the fingerprint, foreign scoped rules are
+	// never touched, the opt-out is sticky, and a legacy rule on a
+	// previous port is never swept.
+	for _, frag := range []string{
+		"#688",
+		"Any interface alias",
+		"unscoped security filter",
+		"non-Any interface alias",
+		"user/computer-scoped security filter",
+		"never touched",
+		"removing false later does not re-arm the sweep",
+		"legacy rule left on a previous sshd port never matches and is never swept",
+	} {
+		if !strings.Contains(a.Description, frag) {
+			t.Errorf("description must document %q (#688 C1/C3), got %q", frag, a.Description)
+		}
+	}
+}
+
+// TestWindowsSSHServerSchema_FirewallEnabledDescription pins review
+// follow-up F5 (#688): the resource firewall_enabled description must
+// state that false also covers an interface-alias/security-scoped
+// managed rule (presence requires the strict unscoped shape) and that
+// the diff/repair materialise only when firewall_enabled=true is
+// declared (undeclared Optional+Computed planned value comes from the
+// refreshed state).
+func TestWindowsSSHServerSchema_FirewallEnabledDescription(t *testing.T) {
+	s := sshServerTestSchema(context.Background())
+	a, ok := s.Attributes["firewall_enabled"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("firewall_enabled: expected schema.BoolAttribute, got %T", s.Attributes["firewall_enabled"])
+	}
+	for _, frag := range []string{
+		"false also means the managed rule exists but is interface-alias or security scoped",
+		"presence requires the strict unscoped shape (Any interface alias; NotRequired authentication/encryption with Any local/remote user and remote-machine principals)",
+		"a rule scoped to a specific interface or to specific users/computers reads false",
+		"resulting diff and repair materialise when firewall_enabled=true is declared",
+		"when undeclared (Optional+Computed), the planned value comes from the refreshed state",
+	} {
+		if !strings.Contains(a.Description, frag) {
+			t.Errorf("firewall_enabled Description must document %q (#688 F5), got %q", frag, a.Description)
+		}
+	}
+	for _, frag := range []string{
+		"`false` also means the managed rule exists but is interface-alias or security scoped",
+		"presence requires the strict unscoped shape (`Any` interface alias; `NotRequired` authentication/encryption with `Any` local/remote user and remote-machine principals)",
+		"a rule scoped to a specific interface or to specific users/computers reads `false`",
+		"repair materialise when `firewall_enabled=true` is declared",
+		"when undeclared (Optional+Computed), the planned value comes from the refreshed state",
+	} {
+		if !strings.Contains(a.MarkdownDescription, frag) {
+			t.Errorf("firewall_enabled MarkdownDescription must document %q (#688 F5), got %q", frag, a.MarkdownDescription)
+		}
 	}
 }
 
@@ -2656,6 +2797,87 @@ func TestWindowsSSHServerResource_LegacyFirewallOptOutProjection(t *testing.T) {
 	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
 	if m.MigrateLegacyFirewallRule.IsNull() || m.MigrateLegacyFirewallRule.ValueBool() {
 		t.Errorf("false opt-out must survive Read, got %v", m.MigrateLegacyFirewallRule)
+	}
+}
+
+// TestWindowsSSHServerLegacyFirewallGateSticky688 pins the issue-#688
+// sticky-opt-out gate helpers directly (C3): the marker is due after a
+// successful apply when the sweep ran OR the user opted out — including
+// an opt-out apply whose firewall block did not run — and the sweep
+// gate stays closed once the marker is present regardless of the
+// current migrate_legacy_firewall_rule value (null/true after retiring
+// a false opt-out must not re-arm the sweep).
+func TestWindowsSSHServerLegacyFirewallGateSticky688(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fwRan      bool
+		optOut     types.Bool
+		wantMarker bool
+	}{
+		{"fw ran, null opt-out -> marker (sweep ran)", true, types.BoolNull(), true},
+		{"fw ran, true opt-out -> marker (sweep ran)", true, types.BoolValue(true), true},
+		{"fw ran, false opt-out -> marker (sticky)", true, types.BoolValue(false), true},
+		{"fw not run, false opt-out -> marker (sticky decision recorded)", false, types.BoolValue(false), true},
+		{"fw not run, null opt-out -> no marker", false, types.BoolNull(), false},
+		{"fw not run, true opt-out -> no marker", false, types.BoolValue(true), false},
+		{"fw ran, unknown opt-out -> marker", true, types.BoolUnknown(), true},
+		{"fw not run, unknown opt-out -> no marker", false, types.BoolUnknown(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sshServerLegacyFirewallMarkerDue(tc.fwRan, tc.optOut); got != tc.wantMarker {
+				t.Errorf("MarkerDue(%v, %v) = %v, want %v", tc.fwRan, tc.optOut, got, tc.wantMarker)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		marker bool
+		optOut types.Bool
+		want   bool
+	}{
+		{"marker present, null (retired opt-out) -> no sweep", true, types.BoolNull(), false},
+		{"marker present, true (retired opt-out) -> no sweep", true, types.BoolValue(true), false},
+		{"marker present, false -> no sweep", true, types.BoolValue(false), false},
+		{"no marker, null -> sweep", false, types.BoolNull(), true},
+		{"no marker, true -> sweep", false, types.BoolValue(true), true},
+		{"no marker, false (opted out) -> no sweep", false, types.BoolValue(false), false},
+		{"no marker, unknown -> sweep", false, types.BoolUnknown(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sshServerLegacyFirewallSweepGate(tc.marker, tc.optOut); got != tc.want {
+				t.Errorf("SweepGate(marker=%v, %v) = %v, want %v", tc.marker, tc.optOut, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWindowsSSHServerResource_ReadFirewallDrift688 pins the provider
+// half of issue #688 C2: when the client reports firewall_enabled=false
+// (the winclient shape check failed on an out-of-band interface-alias
+// or security-filter edit), Read projects false into refreshed state,
+// producing a diff against a prior/planned true. The host-side shape
+// failure itself is pinned in the winclient script tests; the lab
+// trace proves it on a real host.
+func TestWindowsSSHServerResource_ReadFirewallDrift688(t *testing.T) {
+	live := okSSHServerState()
+	live.FirewallEnabled = false
+	fc := &fakeSSHServerClient{readOut: live}
+	r := &windowsSSHServerResource{ssh: fc}
+	req := resource.ReadRequest{State: sshServerState(t, map[string]tftypes.Value{
+		"firewall_enabled": tftypes.NewValue(tftypes.Bool, true),
+	})}
+	resp := &resource.ReadResponse{State: sshServerState(t, nil)}
+	r.Read(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	var m windowsSSHServerModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &m)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("State.Get: %v", resp.Diagnostics)
+	}
+	if m.FirewallEnabled.IsNull() || m.FirewallEnabled.IsUnknown() || m.FirewallEnabled.ValueBool() {
+		t.Errorf("firewall_enabled after drifted Read = %v, want known false (diff vs prior true, #688 C2)", m.FirewallEnabled)
 	}
 }
 

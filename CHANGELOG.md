@@ -51,6 +51,37 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_ssh_server` (#688): the legacy firewall sweep fingerprint and
+  the unique managed rule's Read/converge shape now also include the
+  interface-alias filter (`Get-NetFirewallInterfaceFilter`, pinned to
+  `Any`) and the security filter (`Get-NetFirewallSecurityFilter`, pinned
+  to the unscoped plain-creation defaults: `NotRequired`
+  authentication/encryption, `OverrideBlockRules` false, and `Any`
+  local/remote user and remote-machine principals). A same-display-name
+  rule scoped to a specific interface or to specific users/computers is
+  now foreign for the one-time sweep and is never removed by it
+  (previously it could be swept if every other fingerprint field
+  matched). Symmetrically, an out-of-band alias/security scoping of the
+  managed unique rule now reads as drift (`firewall_enabled` false on
+  refresh, so the next plan shows a diff) and is widened back to
+  `Any`/unscoped on the next apply, alongside the existing filter
+  repairs. Sweep re-arm semantics are now sticky: setting
+  `migrate_legacy_firewall_rule = false` records the decision, so
+  removing `false` later does not re-arm the sweep for that resource
+  instance (recreate the resource to run the migration later). The
+  fingerprint stays bound to the effective sshd port at sweep time, so a
+  legacy rule left on a previous port is never swept — remove it
+  manually. Compatibility: the tightened sweep removes fewer rules
+  (safer), and hosts with an alias/security-scoped managed rule may see
+  a new (repairing) diff on the next plan — that is intended. The
+  diff and repair materialise when `firewall_enabled = true` is
+  declared; when it is undeclared (Optional+Computed), the planned
+  value comes from the refreshed state, so declare `true` to force
+  the repair. The apply also verifies the managed rule converged to
+  the strict shape before the legacy sweep runs: a repair whose
+  filter resets do not take fails loudly and removes no legacy rule,
+  so the one-time sweep stays armed for the retry. No
+  configuration or state migration is required.
 - `windows_feature` (#687): management tools in the install post-check are
   now verified by the Windows-resolved identity set (captured pre-install
   via `Install-WindowsFeature -IncludeManagementTools -WhatIf`,

@@ -392,14 +392,20 @@ type SSHServerInput struct {
 	FirewallEnabled *bool
 
 	// LegacyFirewallSweep gates the one-time tightened legacy firewall
-	// migration sweep (issue #654): when true, an apply whose firewall
-	// block runs (FirewallEnabled non-nil) removes every rule matching
-	// the exact pre-#581 creation fingerprint (braced-GUID Name, Any/Any,
-	// single TCP LocalPort == effective port, ...) — on both the true
-	// path (after the unique rule is ensured) and the false path (after
-	// the unique rule is removed). Nil means no sweep (safe default for
-	// direct callers); the provider computes the gate from its private
-	// migration marker and the migrate_legacy_firewall_rule opt-out.
+	// migration sweep (issues #654, #688): when true, an apply whose
+	// firewall block runs (FirewallEnabled non-nil) removes every rule
+	// matching the exact pre-#581 creation fingerprint (braced-GUID
+	// Name, Any/Any, single TCP LocalPort == effective port at sweep
+	// time — a legacy rule on a previous port deliberately never
+	// matches — Any interface alias, and the unscoped security filter:
+	// NotRequired authentication/encryption, Any local/remote user and
+	// remote-machine principals) — on both the true path (after the
+	// unique rule is ensured) and the false path (after the unique
+	// rule is removed). Any non-Any interface-alias or security scope
+	// makes a same-DisplayName rule foreign: it is never swept. Nil
+	// means no sweep (safe default for direct callers); the provider
+	// computes the gate from its private migration marker and the
+	// migrate_legacy_firewall_rule opt-out.
 	LegacyFirewallSweep *bool
 
 	// AuthorizedKeys maps a Windows username to newline-separated
