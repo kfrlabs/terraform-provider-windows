@@ -503,8 +503,8 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   #     already-converged installs converging without an install ever
   #     failing solely because the probe is empty/unreliable.
   # RSAT-separate tools (capabilities/features outside this SubFeatures
-  # tree, not installed by -IncludeManagementTools on the parent) are
-  # outside the intersected identity set and NOT covered here — a
+  # tree, even when -IncludeManagementTools installs them for the
+  # parent) are outside the intersected identity set and NOT covered here — a
   # documented limitation surfaced as a plan-time warning in the
   # provider (#687 C1); -IncludeManagementTools still installs what
   # Windows resolves for the parent. Converged means
