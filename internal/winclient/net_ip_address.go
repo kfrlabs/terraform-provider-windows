@@ -312,6 +312,10 @@ func sameNetIPAddressOnLinkHop(a, b string) bool {
 //     a covering candidate against an undeterminable current route
 //     cannot be proven safe. (Taxonomy: underdetermined current route =
 //     unknown; a covering candidate that would win = at-risk, below.)
+//   - Current route prefix is 4-in-6, or does not contain ClientIP
+//     (probe-inconsistent: the best route to the client must cover it):
+//     refuse management_path_unknown — a Bits comparison across
+//     families is meaningless, so safety cannot be proven.
 //   - Candidate less specific than the current route: allow — longest
 //     prefix never selects it over the current route.
 //   - Identical re-apply (same masked prefix, same interface index, and
@@ -370,6 +374,12 @@ func checkNetIPAddressConnectedRouteHijack(op, alias, host string, ip netip.Addr
 				op, ip, alias, ifIdx, candidate, mp.ClientIP, mp.RouteDestinationPrefix, host),
 			nil, baseContext())
 	}
+	if curPrefix.Addr().Is4In6() || !curPrefix.Contains(mp.ClientIP.Unmap()) {
+		return NewNetIPAddressError(NetIPAddressErrorMgmtUnknown,
+			fmt.Sprintf("cannot determine the current management route for this SSH session, refusing %s of %s on interface %q (index %d) fail-closed: its connected prefix %s covers the management client IP %s but the current route destination prefix %q is probe-inconsistent (a 4-in-6 prefix, or a prefix that does not contain the management client IP), so comparing prefix lengths against it cannot determine whether it would hijack the SSH return path. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+				op, ip, alias, ifIdx, candidate, mp.ClientIP, mp.RouteDestinationPrefix, host),
+			nil, baseContext())
+	}
 	if candidate.Bits() < curPrefix.Bits() {
 		return nil
 	}
@@ -413,10 +423,13 @@ func checkNetIPAddressManagementTouches(op, alias, host string, ip netip.Addr, m
 // error. Set unsafeSkip to bypass via unsafe_skip_management_check.
 //
 // Delete deliberately uses only this exact-address check, not the
-// connected-route hijack check: removing an address installs no route, so
-// it cannot hijack the return path (traffic falls back to the next-best
-// route), and refusing deletion of a secondary address whose subnet merely
-// covers the client would strand it. Create and Update run the hijack
+// connected-route hijack check. That exact-ServerIP check still
+// protects the management address itself. Deleting the sole owner of
+// a connected route that Find-NetRoute selected could nevertheless
+// drop this SSH session mid-delete; that is recoverable — ServerIP is
+// untouched and reconnect works, and deleting a gone address is a
+// no-op success. A route-owner delete guard mirroring net_route is a
+// follow-up outside #616 scope. Create and Update run the hijack
 // check against the same single probe after this exact check.
 func (n *NetIPAddressClientImpl) ensureNetIPAddressManagementSafe(ctx context.Context, op, alias string, ip netip.Addr, unsafeSkip bool) error {
 	mp, err := n.resolveNetIPAddressManagementPath(ctx, op, alias, ip, unsafeSkip)
