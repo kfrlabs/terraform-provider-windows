@@ -51,6 +51,31 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_dsc_resource` (#689): the write-only secret channel is now
+  generalised by value shape. New `properties_wo_int`,
+  `properties_wo_int_list`, `properties_wo_bool`, `properties_wo_bool_list`
+  and `properties_wo_object` attributes (all `Sensitive` + WriteOnly, all
+  sharing the `properties_wo_version` rotation counter) sit alongside the
+  existing `properties_wo` / `properties_wo_list` channels, so integer,
+  boolean and embedded-instance secrets — including arrays of embedded
+  instances — no longer have to stay in plaintext `properties`. The
+  secret-sounding-name heuristic now scans nested keys at any depth and
+  of any type: plain `properties` warns at plan (re-checked at apply when
+  values were unknown at plan), and `current_state_json` drops
+  secret-sounding values of every schema type, including on the
+  `windows_dsc_resource` data source. Private-state write-only property
+  names are pruned to the current configuration after a successful apply,
+  so redaction no longer becomes permanent. Migration note:
+  secret-sounding keys in `destroy_properties` are now refused at
+  plan, apply and delete (previously warning-only) because there is no
+  write-only channel at destroy time and the values would persist in
+  plaintext state; remove the secret-sounding properties from the
+  destroy configuration (an absent-state destroy usually needs only key
+  properties such as `Ensure`), or clean up the instance out-of-band and
+  remove it from state with `terraform state rm`. Moving a property
+  from `properties` to a `properties_wo*` channel purges its plaintext
+  value from state on the next apply. No other configuration change is
+  required.
 - `windows_ssh_server` (#688): the legacy firewall sweep fingerprint and
   the unique managed rule's Read/converge shape now also include the
   interface-alias filter (`Get-NetFirewallInterfaceFilter`, pinned to
