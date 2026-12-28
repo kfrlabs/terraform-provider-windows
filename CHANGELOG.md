@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_disk` / `windows_partition` / `windows_volume` (#610): the pagefile/crash-dump
+  placement guard (`Test-DiskProtected`) now fails closed as documented.
+  Drive letters are read from the `Get-Partition` object itself
+  (`DriveLetter` / `AccessPaths`) instead of a per-partition `Get-Volume`
+  call whose empty catch swallowed real storage failures as "partition
+  has no drive letter", which could let a mutation proceed against a disk
+  hosting the active pagefile or crash-dump target. Letter-less
+  partitions (EFI/MSR/RAW) contribute no letter; any genuine probe
+  failure propagates to the guard's fail-closed path. No configuration
+  change is required.
 - `windows_dsc_resource` (#689): the write-only secret channel is now
   generalised by value shape. New `properties_wo_int`,
   `properties_wo_int_list`, `properties_wo_bool`, `properties_wo_bool_list`

@@ -1,0 +1,35 @@
+issue: 610
+resource: windows_disk
+tier: A
+tested_commit: 2486061bc7432bf2f3921725f2f8d135a1721c0d
+branch: fix/issue-610-2612281933
+run_id: "2612281932"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025 Standard, PowerShell 5.1
+  terraform_version: not_run (read-only PowerShell probes; no provider binary, no disk mutation)
+  lab202_note: "LAB 202 (172.18.122.202) checked read-only first: ICMP reachable, TCP/22 closed from OpenChamber and from LAB 201, 3389/5985/445 open; no OpenSSH Server, not usable equivalently; evidence gathered on LAB 203 sequentially behind session ses_d41e56a36ffeMnpWjTvbcNyo0Q (idle at probe time)"
+  baseline_203: "post-reboot 2026-12-28 (rebooted by Franck): CBS RebootPending=no, WU RebootRequired=no"
+scenarios:
+  - {id: probe-get-partition-letters-readonly, criterion: C2, status: pass, verified_on_203: true}
+  - {id: probe-letter-logic-execution-ps51, criterion: C2, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: "Unit/script test: rendered psDiskFunctions fragment contains no empty catch around volume/drive-letter resolution; a simulated Get-Volume failure (other than no-volume) yields a non-empty Test-DiskProtected reason mentioning that placement could not be determined."
+    tier: A
+    verdict: proven_unit
+    proof: "TestDiskScripts_ProtectedGuardReadsPartitionLetters in internal/winclient/disk_client_impl_test.go (no Get-Volume invocation, no empty catch, letters from DriveLetter/AccessPaths roots, NUL exclusion, outer fail-closed catch preserved); Get-Volume failure mode removed by construction"
+  - id: C2
+    text: "Unit/script test: a partition with no volume (EFI/MSR-style fixture) is still skipped without making the disk protected, and a normal data disk with a lettered volume and no pagefile/crash-dump still returns '' (safe)."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 203 read-only probes (no mutation): real Get-Partition enumeration (EFI/MSR/recovery letterless -> NUL letter, GUID/empty paths, no letter collected, no throw; C:/E: lettered partitions collected) and PS 5.1 execution of the exact corrected letter logic against fake partitions (folder-mount-only -> no letters; GUID-only -> none; root E -> E; lowercase f -> F; secondary root G -> G); unit invariants in TestDiskScripts_ProtectedGuardReadsPartitionLetters and TestPartitionScripts_GuardFailClosed"
+  - id: C3
+    text: "Lab: on a host with the pagefile on a non-system disk, windows_disk/windows_partition mutations against that disk are refused with protected_storage both in the normal case and when the volume lookup is forced to fail; mutations against an unrelated data disk still succeed."
+    tier: A
+    verdict: not_proven
+    proof: "disk/partition writes are risk:forbidden on the lab per acc-lab.md without explicit user authorization in the invocation (not given); mutation-refusal not attempted. Missing: authorized lab run with pagefile on a non-system disk"
+closes_allowed: false
+leftovers: []
+notes: "Pre-existing residual blind spots unchanged by this fix (non-blocking, documented): pagefile addressed by volume GUID path or folder-mount path is not letter-matched; pending (registry-configured, not yet active) pagefile is out of the documented 'active pagefile' scope."

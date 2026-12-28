@@ -128,15 +128,26 @@ function Test-PartitionProtected([object]$P) {
   if ($mb -eq 0x27) { return 'the partition is a recovery partition (MBR type 0x27)' }
   $t = ([string]$P.Type)
   if ($t -match 'Recovery|Reserved|System|EFI|MSR') { return ('the partition is a protected ' + $t + ' partition') }
-  $dl = ([string]$P.DriveLetter).Trim().ToUpperInvariant()
-  if ($dl -eq '') {
+  $letters = @()
+  $dl = ([string]$P.DriveLetter).Trim()
+  if ($dl.Length -eq 1 -and $dl -ne ([string][char]0) -and [char]::IsLetter($dl[0])) {
+    $letters += $dl.ToUpperInvariant()
+  }
+  foreach ($ap in @($P.AccessPaths)) {
+    $a = [string]$ap
+    if ($a.Length -ge 2 -and $a.Length -le 3 -and $a[1] -eq ':' -and [char]::IsLetter($a[0])) {
+      $letters += $a.Substring(0, 1).ToUpperInvariant()
+    }
+  }
+  if ($letters.Count -eq 0) {
     return ''
   }
   try {
     foreach ($pf in @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction Stop)) {
       $n = [string]$pf.Name
       if ($n.Length -ge 2 -and $n[1] -eq ':') {
-        if ($n.Substring(0, 1).ToUpperInvariant() -eq $dl) { return ('the partition hosts the active pagefile on drive ' + $dl + ':') }
+        $pd = $n.Substring(0, 1).ToUpperInvariant()
+        if ($letters -contains $pd) { return ('the partition hosts the active pagefile on drive ' + $pd + ':') }
       }
     }
   } catch {
