@@ -1138,7 +1138,12 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	// Guard snapshot precedes the removal loop; the keyed guard and the
 	// same-key dedupe both precede the removal call.
 	snap := strings.Index(body, "Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys")
-	loop := strings.Index(body, "foreach ($candidate in $candidates)")
+	loop := -1
+	if snap >= 0 {
+		if rel := strings.Index(body[snap:], "foreach ($candidate in $candidates)"); rel >= 0 {
+			loop = snap + rel
+		}
+	}
 	removal := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
 	if snap < 0 || loop <= snap || removal <= loop {
 		t.Errorf("guard snapshot must precede the cleanup loop and removal: snap=%d loop=%d removal=%d", snap, loop, removal)
