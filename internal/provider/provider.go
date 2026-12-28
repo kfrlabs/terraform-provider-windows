@@ -92,30 +92,34 @@ func (p *windowsProvider) Schema(_ context.Context, _ provider.SchemaRequest, re
 					"the SSH session identity against default DC discovery, which " +
 					"only works when the SSH target is itself a domain controller. " +
 					"May also be set via WINDOWS_AD_SERVER, WINDOWS_AD_USERNAME and " +
-					"WINDOWS_AD_PASSWORD; explicit block values win.",
+					"WINDOWS_AD_PASSWORD; explicit block values win. Setting an " +
+					"attribute to an empty string (\"\" — #611) is the opt-out: it " +
+					"blocks that attribute's environment fallback, so an aliased " +
+					"provider can drop the inherited DC pin and/or credential " +
+					"without inheriting partial mixes from the environment.",
 				Attributes: map[string]schema.Attribute{
 					"server": schema.StringAttribute{
 						Description: "Domain controller host name pinned with -Server on every " +
 							"AD cmdlet, so all operations of one resource reach the same " +
-							"DC. May also be set via WINDOWS_AD_SERVER.",
+							"DC. May also be set via WINDOWS_AD_SERVER. An explicit " +
+							"empty string (\"\") blocks the environment fallback and " +
+							"leaves the DC unpinned (no -Server splat).",
 						Optional: true,
-						Validators: []validator.String{
-							stringvalidator.LengthAtLeast(1),
-						},
 					},
 					"username": schema.StringAttribute{
 						Description: "Service account user name for the -Credential PSCredential " +
 							"(e.g. 'EXAMPLE\\\\svc-terraform'). Must be set together with password. " +
-							"May also be set via WINDOWS_AD_USERNAME.",
+							"May also be set via WINDOWS_AD_USERNAME. An explicit empty " +
+							"string (\"\") blocks the environment fallback; pair it with " +
+							"password = \"\" to run without a second-hop credential.",
 						Optional: true,
-						Validators: []validator.String{
-							stringvalidator.LengthAtLeast(1),
-						},
 					},
 					"password": schema.StringAttribute{
 						Description: "Service account password. Sent to the host on stdin only — " +
 							"never in a script, command line, log or state. Must be set together " +
-							"with username. Prefer a sensitive variable or WINDOWS_AD_PASSWORD.",
+							"with username. Prefer a sensitive variable or WINDOWS_AD_PASSWORD. " +
+							"An explicit empty string (\"\") blocks the environment fallback; " +
+							"pair it with username = \"\" to run without a second-hop credential.",
 						Optional:  true,
 						Sensitive: true,
 					},
