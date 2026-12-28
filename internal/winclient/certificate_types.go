@@ -232,14 +232,61 @@ type CertificateInfo struct {
 	// CleanupFailedThumbprints lists thumbprints whose persisted
 	// private keys could not be removed from the host key store after
 	// a successful PFX create (#651): the extras' keys (and, when the
-	// public-key guard snapshot was unavailable, extras whose removal
-	// was skipped entirely) may still be present on the host.
+	// identity guard snapshot was unavailable or a stored keyed
+	// certificate shares the candidate's key container — or its
+	// public key when either identity is unknown — candidates whose
+	// removal was skipped entirely) may
+	// still be present on the host.
 	// Create-only signal: the leaf is already stored and tracked, so
 	// the create must not fail — the provider layer warns instead so
 	// the operator can clean the leftover key material up manually.
 	// Empty on PEM creates, on every Read, and whenever cleanup
 	// succeeded.
 	CleanupFailedThumbprints []string
+
+	// CleanupFailedReasons lists "THUMBPRINT: reason" entries for
+	// the subset of CleanupFailedThumbprints whose removal threw,
+	// carrying the deletion helper's sanitized failure reason
+	// verbatim (#686: the create caller previously discarded the
+	// reason, leaving only a bare thumbprint). Entries are NOT
+	// thumbprint-normalised. Create-only, like
+	// CleanupFailedThumbprints; on a FAILED create the same text
+	// rides the error context (cleanup_failed_reasons) instead.
+	CleanupFailedReasons []string
+
+	// CleanupUnsupportedKeys lists "THUMBPRINT=keytype" entries for
+	// the subset of CleanupFailedThumbprints whose key type has no
+	// deletion API on the host (#686, e.g. DSA or Ed25519 keys the
+	// typed RSA/ECDSA and generic CNG/CSP paths cannot remove). The
+	// key type is the host-reported public-key algorithm name (or
+	// OID). Create-only, like CleanupFailedThumbprints; the provider
+	// layer names both parts in its warning. On a FAILED create the
+	// same information rides the error context
+	// (cleanup_failed_thumbprints / cleanup_unsupported_keys) instead.
+	CleanupUnsupportedKeys []string
+}
+
+// ---------------------------------------------------------------------------
+// CertificateDeleteResult — outcome of Delete beyond success/failure
+// ---------------------------------------------------------------------------
+
+// CertificateDeleteResult reports what Delete did on the host, beyond the
+// bare success/error outcome (#686 destroy reporting).
+type CertificateDeleteResult struct {
+	// Thumbprint is the canonical thumbprint of the certificate whose
+	// removal was requested (uppercase hex).
+	Thumbprint string
+
+	// UnsupportedKeyType is non-empty when Delete was asked to remove
+	// the private key but the key type has no deletion API on the host
+	// (e.g. DSA or Ed25519-class keys): the certificate entry was still
+	// removed, but the key may remain in the host key store and may
+	// still be exportable, so the caller must warn (naming thumbprint
+	// and key type) instead of looking like a clean deletion. Empty
+	// when the key was deleted, when the certificate carried no key,
+	// when key deletion was not requested, or when the certificate was
+	// already gone.
+	UnsupportedKeyType string
 }
 
 // ---------------------------------------------------------------------------
@@ -276,11 +323,16 @@ type CertificateClient interface {
 	// and reads the result back.
 	UpdateFriendlyName(ctx context.Context, storeLocation, storeName, thumbprint, friendlyName string) (*CertificateInfo, error)
 
-	// Delete removes the certificate from the store. When deletePrivateKey
-	// is true the private key is deleted from the key store before the
+	// Delete removes the certificate from the store and reports the
+	// outcome in a CertificateDeleteResult. When deletePrivateKey is
+	// true the private key is deleted from the key store before the
 	// certificate entry is removed, so a key-deletion failure leaves the
 	// certificate behind instead of orphaning the key. A missing
-	// certificate or store is a successful no-op (nil); a private-key
-	// deletion failure (key_delete_failed) is always an error.
-	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) error
+	// certificate or store is a successful no-op (non-nil empty result,
+	// nil error); a private-key deletion failure (key_delete_failed) is
+	// always an error with a nil result. When the key type has no
+	// deletion API on the host, the certificate is still removed and
+	// the result's UnsupportedKeyType names the type (#686): the caller
+	// warns instead of reporting a clean destroy.
+	Delete(ctx context.Context, storeLocation, storeName, thumbprint string, deletePrivateKey bool) (*CertificateDeleteResult, error)
 }

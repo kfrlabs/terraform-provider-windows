@@ -76,6 +76,83 @@ All notable changes to this project will be documented in this file.
   from `properties` to a `properties_wo*` channel purges its plaintext
   value from state on the next apply. No other configuration change is
   required.
+- `windows_certificate` (#686): PFX private-key cleanup no longer
+  silently orphans unsupported key types or keys shared across
+  stores. Private-key removal now returns a structured outcome
+  (`deleted` / `unsupported:<key type>` / failure): a generic
+  CNG/CSP-backed deletion path is attempted for key types without a
+  typed RSA/ECDSA accessor. An RSA key deletes first through a
+  freshly opened `RSACryptoServiceProvider` matched by public
+  modulus against the containers already present in the store
+  keyset (entry is RSA-modulus eligibility, not the certificate's
+  own key-object type, which is unreliable in the provider's
+  persistent PowerShell session), because neither the typed
+  `RSACng` accessor's `Delete()` nor a certificate-associated CSP
+  object's `Clear()` reliably removes the CSP container in that
+  session (both can report success while the container file
+  remains); a modulus-matched container that survives the fresh
+  `Clear()` in-session is escalated through guarded
+  `certutil -delkey` by container name, each step recorded in the
+  proof reason (the keyset file is never deleted directly) —
+  falling through to the own-object and persisted typed-CNG routes
+  when no CSP container matches; typed CNG deletion runs only for
+  persisted keys, and an RSA `deleted` is proof-gated to
+  verified-absent: the precise key container captured before
+  deletion (CSP provider/type/scope/name or CNG provider/scope/
+  unique name) is verified absent by targeted open, so an
+  unreadable third-party container cannot fail a proven deletion
+  and a distinct duplicate container is proven gone even while a
+  stored certificate carrying the same key remains. When the
+  container identity is unknown or the targeted proof cannot
+  conclude, the gate falls back to the global proofs — the PInvoke
+  enumeration (now tri-state present/absent/indeterminate, with
+  correct CAPI provider types and the NCrypt machine-key flag) or,
+  when a modulus-matched Strong container was engaged or a CSP
+  deletion was performed, managed enumeration when the PInvoke
+  proof is unavailable or match-free (never on a positive match,
+  and only when every container could be read) — with the captured
+  proof exception recorded on failure and the alternate route
+  attempted first, on both the create-cleanup and destroy paths.
+  A failure now distinguishes a proven-present container from an
+  absence that could not be proven. Create-cleanup failures also
+  surface the deletion helper's reason
+  (`cleanup_failed_reasons`) alongside the thumbprints. Keys with no deletion API are
+  threaded into `cleanup_failed_thumbprints` plus
+  `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
+  provider warning naming thumbprint and key type on a successful
+  create, and in the error diagnostic context on a failed create
+  (`already_exists`, `Add` failures). A generic CSP key whose
+  `Clear()`/`Dispose()` fails is now recorded as a cleanup failure
+  instead of a deletion. Destroy likewise warns naming thumbprint
+  and key type for an unsupported key instead of looking like a clean
+  deletion: the outcome rides the remove script's `Emit-OK` payload
+  (`unsupported_key`) through the winclient `Delete` result to a
+  provider warning diagnostic (destroy itself has no cross-store
+  sharing guard — see the `delete_private_key` attribute docs). The
+  sharing guard now enumerates every
+  enumerable store in both locations (custom stores via `Cert:`
+  discovery, the target store always included; a `Cert:` discovery
+  failure fails closed — skip + report — instead of narrowing the
+  snapshot to a subset of store names), a
+  genuinely keyless stored certificate never protects a candidate
+  so the `already_exists` keyless-leaf path removes its
+  just-imported container. The guard now compares key-container
+  identity, not just the public key: a distinct duplicate container
+  carrying the same key as a stored certificate is deleted, the
+  stored certificate's own container is protected, and when either
+  identity is unknown the guard falls back to the public key and
+  fails closed. Same-container duplicates are deleted once without
+  a false cleanup failure. Candidates skipped because a stored
+  keyed certificate shares their container (or their public key
+  when an identity is unknown) are recorded
+  (`cleanup_skipped_thumbprints` on a failed create, merged into
+  `cleanup_failed_thumbprints` on success) instead of silently
+  skipped, so protected material is never invisible. Known limit: keys
+  persisted by a bundle import that throws before the collection
+  materialises cannot be enumerated through the managed API on
+  PS 5.1/.NET Framework and may remain on the host — audit the
+  key stores manually (see the `windows_certificate` resource
+  docs). No configuration change is required.
 - `windows_ssh_server` (#688): the legacy firewall sweep fingerprint and
   the unique managed rule's Read/converge shape now also include the
   interface-alias filter (`Get-NetFirewallInterfaceFilter`, pinned to

@@ -57,7 +57,7 @@ func (f *fakeCertificateClientDS) UpdateFriendlyName(_ context.Context, _, _, _,
 	panic("UpdateFriendlyName not used in data source")
 }
 
-func (f *fakeCertificateClientDS) Delete(_ context.Context, _, _, _ string, _ bool) error {
+func (f *fakeCertificateClientDS) Delete(_ context.Context, _, _, _ string, _ bool) (*winclient.CertificateDeleteResult, error) {
 	panic("Delete not used in data source")
 }
 

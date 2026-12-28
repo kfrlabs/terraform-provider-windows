@@ -84,6 +84,7 @@ type fakeCertificateClient struct {
 	deleteStore    string
 	deleteThumb    string
 	deleteKey      bool
+	deleteOut      *winclient.CertificateDeleteResult
 	deleteErr      error
 }
 
@@ -107,9 +108,9 @@ func (f *fakeCertificateClient) UpdateFriendlyName(_ context.Context, location, 
 	return f.updateOut, f.updateErr
 }
 
-func (f *fakeCertificateClient) Delete(_ context.Context, location, store, thumbprint string, deletePrivateKey bool) error {
+func (f *fakeCertificateClient) Delete(_ context.Context, location, store, thumbprint string, deletePrivateKey bool) (*winclient.CertificateDeleteResult, error) {
 	f.deleteLocation, f.deleteStore, f.deleteThumb, f.deleteKey = location, store, thumbprint, deletePrivateKey
-	return f.deleteErr
+	return f.deleteOut, f.deleteErr
 }
 
 // certFixturePEM mints a throwaway self-signed certificate for tests (no
@@ -1237,6 +1238,10 @@ func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
 	info := okCertificateInfo(pemText)
 	info.HasPrivateKey = true
 	info.CleanupFailedThumbprints = []string{"DEADBEEF0123", "CAFEBABE4567"}
+	// #686: unsupported key types ride alongside, naming thumbprint
+	// and key type in the warning.
+	info.CleanupUnsupportedKeys = []string{"DEADBEEF0123=DSA", "CAFEBABE4567=Ed25519"}
+	info.CleanupFailedReasons = []string{"DEADBEEF0123: step=managed-match;match=abc123"}
 	fc := &fakeCertificateClient{createOut: info}
 	r := &windowsCertificateResource{certs: fc}
 	plan := certPlan(t, map[string]tftypes.Value{
@@ -1259,12 +1264,18 @@ func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
 	for _, d := range resp.Diagnostics {
 		if d.Severity() == diag.SeverityWarning &&
 			strings.Contains(d.Detail(), "DEADBEEF0123") && strings.Contains(d.Detail(), "CAFEBABE4567") &&
-			strings.Contains(d.Detail(), "MachineKeys") {
+			strings.Contains(d.Detail(), "MachineKeys") &&
+			strings.Contains(d.Detail(), "DSA") && strings.Contains(d.Detail(), "Ed25519") &&
+			// F07 attempt 2: the full verbatim "THUMB: reason" entry
+			// under its label, not merely proof-reason text — a
+			// warning that dropped the thumbprint prefix or the
+			// CleanupFailedReasons field entirely must fail here.
+			strings.Contains(d.Detail(), "Cleanup failure reason(s): DEADBEEF0123: step=managed-match;match=abc123") {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("expected a warning naming both cleanup-failed thumbprints and manual MachineKeys cleanup, got %v", certDiagSummaries(resp.Diagnostics))
+		t.Errorf("expected a warning naming both cleanup-failed thumbprints, manual MachineKeys cleanup and the unsupported key types (DSA, Ed25519), got %v", certDiagSummaries(resp.Diagnostics))
 	}
 	// State is still written for the tracked leaf.
 	var model windowsCertificateModel
@@ -1301,6 +1312,48 @@ func TestWindowsCertificateResource_Create_AlreadyExists(t *testing.T) {
 	}
 	if joined := strings.Join(certDiagSummaries(resp.Diagnostics), "\n"); !strings.Contains(joined, "already_exists") {
 		t.Errorf("diagnostic must name already_exists, got:\n%s", joined)
+	}
+}
+
+// #686 (C1, failure path): on a FAILED create there is no success
+// payload to warn from, so the unsupported-key reporting rides the
+// already_exists error context (cleanup_failed_thumbprints /
+// cleanup_unsupported_keys) and must surface verbatim in the error
+// diagnostic detail — naming thumbprint and key type — instead of
+// being dropped. (The success path warns in
+// TestWindowsCertificateResource_Create_PFXCleanupFailedWarns.)
+func TestWindowsCertificateResource_Create_AlreadyExistsReportsCleanup686(t *testing.T) {
+	const extra = "111122223333444455556666777788889999AAAA"
+	const skipped = "22223333444455556666777788889999AAAABBBB"
+	fc := &fakeCertificateClient{createErr: winclient.NewCertificateError(
+		winclient.CertificateErrorAlreadyExists, "present; terraform import", nil,
+		map[string]string{
+			"cleanup_failed_thumbprints":  extra,
+			"cleanup_unsupported_keys":    extra + "=DSA",
+			"cleanup_skipped_thumbprints": skipped,
+			// F07 attempt 2: on the failure path the sanitized
+			// removal reasons ride the error context and must
+			// reach the diagnostic verbatim (addCertificateDiag
+			// renders ce.Context generically).
+			"cleanup_failed_reasons": extra + ": unable to delete the RSA private key (proof: step=managed-match;match=abc123)",
+		})}
+	r := &windowsCertificateResource{certs: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: certPlan(t, nil), Config: certConfig(t, nil)}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected an already_exists diagnostic")
+	}
+	joined := strings.Join(certDiagSummaries(resp.Diagnostics), "\n")
+	for _, want := range []string{
+		"already_exists",
+		"cleanup_failed_thumbprints=" + extra,
+		"cleanup_unsupported_keys=" + extra + "=DSA",
+		"cleanup_skipped_thumbprints=" + skipped,
+		"cleanup_failed_reasons=" + extra + ": unable to delete the RSA private key (proof: step=managed-match;match=abc123)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, joined)
+		}
 	}
 }
 
@@ -1461,6 +1514,51 @@ func TestWindowsCertificateResource_Delete_PermissionDenied(t *testing.T) {
 	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error diagnostic for delete failure")
+	}
+}
+
+// #686 (B1): an unsupported key type on destroy must warn (never fail)
+// naming the thumbprint and key type, so a leftover key is not mistaken
+// for a clean deletion. The winclient Delete result threads the outcome
+// host-side (Emit-OK payload); this pins the provider half.
+func TestWindowsCertificateResource_Delete_UnsupportedKeyWarning(t *testing.T) {
+	const thumb = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+	fc := &fakeCertificateClient{deleteOut: &winclient.CertificateDeleteResult{
+		Thumbprint: thumb, UnsupportedKeyType: "DSA",
+	}}
+	r := &windowsCertificateResource{certs: fc}
+	state := certState(t, map[string]tftypes.Value{
+		"id":                 tftypes.NewValue(tftypes.String, "LocalMachine/My/"+thumb),
+		"delete_private_key": tftypes.NewValue(tftypes.Bool, true),
+	})
+	resp := &resource.DeleteResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unsupported key type must warn, not fail the destroy: %v", certDiagSummaries(resp.Diagnostics))
+	}
+	var warnings []string
+	foundPath := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning {
+			warnings = append(warnings, d.Summary()+": "+d.Detail())
+			if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("delete_private_key")) {
+				foundPath = true
+			}
+		}
+	}
+	if len(warnings) == 0 {
+		t.Fatalf("expected a warning diagnostic, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	if !foundPath {
+		t.Errorf("warning must be attached to the delete_private_key attribute, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, thumb) || !strings.Contains(joined, "DSA") {
+		t.Errorf("warning must name thumbprint and key type, got %q", joined)
+	}
+	if !fc.deleteKey {
+		t.Error("delete_private_key=true must reach the client")
 	}
 }
 
