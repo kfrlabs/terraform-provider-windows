@@ -308,16 +308,26 @@ func mustDSCMap(t *testing.T, m map[string]string) attr.Value {
 func dscTestPlan(configCreds map[string]dscCredentialModel, versionSet bool) (windowsDSCResourceModel, windowsDSCResourceModel) {
 	props := dscTestObjectForPlan(map[string]attr.Value{"Name": types.StringValue("X")})
 	plan := windowsDSCResourceModel{
-		ModuleName:          types.StringValue("M"),
-		ResourceName:        types.StringValue("R"),
-		Properties:          props,
-		PropertiesWO:        types.MapNull(types.StringType),
-		PropertiesWOList:    types.MapNull(types.ListType{ElemType: types.StringType}),
-		PropertiesWOVersion: types.Int64Null(),
+		ModuleName:           types.StringValue("M"),
+		ResourceName:         types.StringValue("R"),
+		Properties:           props,
+		PropertiesWO:         types.MapNull(types.StringType),
+		PropertiesWOList:     types.MapNull(types.ListType{ElemType: types.StringType}),
+		PropertiesWOInt:      types.MapNull(types.Int64Type),
+		PropertiesWOIntList:  types.MapNull(types.ListType{ElemType: types.Int64Type}),
+		PropertiesWOBool:     types.MapNull(types.BoolType),
+		PropertiesWOBoolList: types.MapNull(types.ListType{ElemType: types.BoolType}),
+		PropertiesWOObject:   types.DynamicNull(),
+		PropertiesWOVersion:  types.Int64Null(),
 	}
 	config := windowsDSCResourceModel{
-		PropertiesWO:     types.MapNull(types.StringType),
-		PropertiesWOList: types.MapNull(types.ListType{ElemType: types.StringType}),
+		PropertiesWO:         types.MapNull(types.StringType),
+		PropertiesWOList:     types.MapNull(types.ListType{ElemType: types.StringType}),
+		PropertiesWOInt:      types.MapNull(types.Int64Type),
+		PropertiesWOIntList:  types.MapNull(types.ListType{ElemType: types.Int64Type}),
+		PropertiesWOBool:     types.MapNull(types.BoolType),
+		PropertiesWOBoolList: types.MapNull(types.ListType{ElemType: types.BoolType}),
+		PropertiesWOObject:   types.DynamicNull(),
 	}
 	if configCreds != nil {
 		vals := make(map[string]attr.Value, len(configCreds))
@@ -731,6 +741,11 @@ func dscBaseModels(t *testing.T) (windowsDSCResourceModel, windowsDSCResourceMod
 		CredentialPropertiesWOVer: types.Int64Null(),
 		PropertiesWO:              types.MapNull(types.StringType),
 		PropertiesWOList:          types.MapNull(types.ListType{ElemType: types.StringType}),
+		PropertiesWOInt:           types.MapNull(types.Int64Type),
+		PropertiesWOIntList:       types.MapNull(types.ListType{ElemType: types.Int64Type}),
+		PropertiesWOBool:          types.MapNull(types.BoolType),
+		PropertiesWOBoolList:      types.MapNull(types.ListType{ElemType: types.BoolType}),
+		PropertiesWOObject:        types.DynamicNull(),
 		PropertiesWOVersion:       types.Int64Null(),
 		InDesiredState:            types.BoolValue(true),
 		CurrentStateJSON:          types.StringValue(`{"Name":"X"}`),
@@ -991,18 +1006,25 @@ func TestDSCSecretNameConfigValidator(t *testing.T) {
 		}
 	})
 
-	t.Run("suspicious destroy name warns on destroy_properties", func(t *testing.T) {
+	t.Run("suspicious destroy name is refused at plan", func(t *testing.T) {
 		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
 			"Ensure": types.StringValue("Absent"),
 			"Token":  types.StringValue("plain-value"),
 		})
 		diags := run(t, m)
-		if diags.HasError() {
-			t.Fatalf("must warn, not error: %v", diags)
+		// Issue #689: destroy secrets are refused (error), not warned —
+		// there is no write-only destroy channel and the values persist.
+		if !diags.HasError() {
+			t.Fatalf("destroy secret name must error (refused at plan), got: %v", diags)
 		}
-		paths := dscWarningPaths(diags)
-		if len(paths) != 1 || paths[0] != "destroy_properties" {
-			t.Errorf("warning paths = %v, want [destroy_properties]", paths)
+		var errPaths []string
+		for _, e := range diags.Errors() {
+			if ap, ok := e.(interface{ Path() path.Path }); ok {
+				errPaths = append(errPaths, ap.Path().String())
+			}
+		}
+		if len(errPaths) != 1 || errPaths[0] != "destroy_properties" {
+			t.Errorf("error paths = %v, want [destroy_properties]", errPaths)
 		}
 	})
 
@@ -1066,26 +1088,26 @@ func TestDSCSecretNameConfigValidator(t *testing.T) {
 		}
 	})
 
-	t.Run("destroy warning spells out the write-only limitation", func(t *testing.T) {
+	t.Run("destroy refusal spells out the write-only limitation", func(t *testing.T) {
 		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
 			"Ensure":     types.StringValue("Absent"),
 			"PrivateKey": types.StringValue("plain-value"),
 		})
 		diags := run(t, m)
-		if len(diags.Warnings()) != 1 {
-			t.Fatalf("destroy secret name must warn once: %v", diags)
+		if len(diags.Errors()) != 1 || len(diags.Warnings()) != 0 {
+			t.Fatalf("destroy secret name must be one plan error and no warning: %v", diags)
 		}
-		detail := diags.Warnings()[0].Detail()
+		detail := diags.Errors()[0].Detail()
 		for _, want := range []string{
-			"persist in state, plan and history",
+			"persists in state, plan and history",
 			"no write-only channel at destroy time",
-			"Remove the secret requirement from the destroy configuration",
+			"Refusing at plan",
+			"Remove the secret-sounding properties from the destroy configuration",
 			"clean up the instance out-of-band",
 			"terraform state rm",
-			"fails closed",
 		} {
 			if !strings.Contains(detail, want) {
-				t.Errorf("destroy warning lacks %q: %q", want, detail)
+				t.Errorf("destroy refusal lacks %q: %q", want, detail)
 			}
 		}
 	})
@@ -1100,12 +1122,11 @@ func TestDSCSecretNameConfigValidator(t *testing.T) {
 	})
 }
 
-func TestDSCSuspiciousPropertyNames_UnknownAndNullSkip(t *testing.T) {
-	ctx := context.Background()
-	if got := dscSuspiciousPropertyNames(ctx, types.DynamicUnknown()); len(got) != 0 {
+func TestDSCSecretPathsFromDynamic_UnknownAndNullSkip(t *testing.T) {
+	if got := dscSecretPathsFromDynamic(types.DynamicUnknown()); len(got) != 0 {
 		t.Errorf("unknown = %v, want none", got)
 	}
-	if got := dscSuspiciousPropertyNames(ctx, types.DynamicNull()); len(got) != 0 {
+	if got := dscSecretPathsFromDynamic(types.DynamicNull()); len(got) != 0 {
 		t.Errorf("null = %v, want none", got)
 	}
 	dv := dscTestObject(t,
@@ -1115,9 +1136,9 @@ func TestDSCSuspiciousPropertyNames_UnknownAndNullSkip(t *testing.T) {
 			"Name":         types.StringValue("X"),
 			"UserPassword": types.StringValue("v"),
 		})
-	got := dscSuspiciousPropertyNames(ctx, dv)
+	got := dscSecretPathsFromDynamic(dv)
 	if len(got) != 2 || got[0] != "ApiKey" || got[1] != "UserPassword" {
-		t.Errorf("suspicious = %v, want [ApiKey UserPassword]", got)
+		t.Errorf("secret paths = %v, want [ApiKey UserPassword]", got)
 	}
 }
 
@@ -1395,11 +1416,12 @@ func TestDSCWOPropNamesUnion(t *testing.T) {
 	}
 }
 
-// TestDSCResourceUpdate_RetainsPriorWOPropNames exercises the production
-// Update path: names recorded in private state at the previous apply are
-// unioned with the current apply's write-only names before storing, so a
-// removed write-only property stays exact-name-redacted on refresh.
-func TestDSCResourceUpdate_RetainsPriorWOPropNames(t *testing.T) {
+// TestDSCResourceUpdate_PrunesPriorWOPropNames exercises the production
+// Update path (issue #689, C4): names recorded at the previous apply are
+// forwarded to Ensure for the removal apply's redaction, but private
+// state is pruned to the current names on success so redaction does not
+// become permanent.
+func TestDSCResourceUpdate_PrunesPriorWOPropNames(t *testing.T) {
 	ctx := context.Background()
 	sch := windowsDSCResourceSchemaDefinition(ctx)
 
@@ -1448,21 +1470,17 @@ func TestDSCResourceUpdate_RetainsPriorWOPropNames(t *testing.T) {
 		return dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey), fake.ensureIn.SecretPropertyNames
 	}
 
-	t.Run("removed write-only property name retained", func(t *testing.T) {
+	t.Run("removed write-only property name pruned after apply", func(t *testing.T) {
 		got, secretNames := run(t, false)
-		found := false
 		for _, n := range got {
 			if n == "OldSecret" {
-				found = true
+				t.Errorf("stored names = %v, want OldSecret pruned after removal (issue #689 C4)", got)
 			}
-		}
-		if !found {
-			t.Errorf("stored names = %v, want OldSecret retained after removal", got)
 		}
 		// The removal apply itself must forward the prior names so the
 		// echoed current_state_json is exact-name-redacted (issue #660
 		// review, MEDIUM).
-		found = false
+		found := false
 		for _, n := range secretNames {
 			if n == "OldSecret" {
 				found = true
@@ -1473,14 +1491,14 @@ func TestDSCResourceUpdate_RetainsPriorWOPropNames(t *testing.T) {
 		}
 	})
 
-	t.Run("prior and current list names both retained", func(t *testing.T) {
+	t.Run("prior name pruned, current list name kept", func(t *testing.T) {
 		got, secretNames := run(t, true)
 		seen := map[string]bool{}
 		for _, n := range got {
 			seen[n] = true
 		}
-		if !seen["OldSecret"] || !seen["Secrets"] {
-			t.Errorf("stored names = %v, want union of OldSecret and Secrets", got)
+		if seen["OldSecret"] || !seen["Secrets"] {
+			t.Errorf("stored names = %v, want Secrets only (OldSecret pruned, issue #689 C4)", got)
 		}
 		found := false
 		for _, n := range secretNames {
@@ -1590,4 +1608,953 @@ func TestDSCResourceDelete_MissingPropertyBranching(t *testing.T) {
 			t.Errorf("detail = %q, must not carry credential guidance", detail)
 		}
 	})
+}
+
+// -----------------------------------------------------------------------------
+// Issue #689: write-only channels by shape — provider-level guards
+// -----------------------------------------------------------------------------
+
+// dscTestWOIntMap689 builds a properties_wo_int config map value.
+func dscTestWOIntMap689(t *testing.T, m map[string]int64) types.Map {
+	t.Helper()
+	vals := make(map[string]attr.Value, len(m))
+	for k, v := range m {
+		vals[k] = types.Int64Value(v)
+	}
+	mv, d := types.MapValue(types.Int64Type, vals)
+	if d.HasError() {
+		t.Fatalf("MapValue(wo_int): %v", d)
+	}
+	return mv
+}
+
+// dscTestWOIntListMap689 builds a properties_wo_int_list config map value.
+func dscTestWOIntListMap689(t *testing.T, m map[string][]int64) types.Map {
+	t.Helper()
+	vals := make(map[string]attr.Value, len(m))
+	for k, elems := range m {
+		iv := make([]attr.Value, len(elems))
+		for i, e := range elems {
+			iv[i] = types.Int64Value(e)
+		}
+		lv, d := types.ListValue(types.Int64Type, iv)
+		if d.HasError() {
+			t.Fatalf("ListValue(wo_int_list): %v", d)
+		}
+		vals[k] = lv
+	}
+	mv, d := types.MapValue(types.ListType{ElemType: types.Int64Type}, vals)
+	if d.HasError() {
+		t.Fatalf("MapValue(wo_int_list): %v", d)
+	}
+	return mv
+}
+
+// dscTestWOBoolMap689 builds a properties_wo_bool config map value.
+func dscTestWOBoolMap689(t *testing.T, m map[string]bool) types.Map {
+	t.Helper()
+	vals := make(map[string]attr.Value, len(m))
+	for k, v := range m {
+		vals[k] = types.BoolValue(v)
+	}
+	mv, d := types.MapValue(types.BoolType, vals)
+	if d.HasError() {
+		t.Fatalf("MapValue(wo_bool): %v", d)
+	}
+	return mv
+}
+
+// dscTestWOBoolListMap689 builds a properties_wo_bool_list config map value.
+func dscTestWOBoolListMap689(t *testing.T, m map[string][]bool) types.Map {
+	t.Helper()
+	vals := make(map[string]attr.Value, len(m))
+	for k, elems := range m {
+		bv := make([]attr.Value, len(elems))
+		for i, e := range elems {
+			bv[i] = types.BoolValue(e)
+		}
+		lv, d := types.ListValue(types.BoolType, bv)
+		if d.HasError() {
+			t.Fatalf("ListValue(wo_bool_list): %v", d)
+		}
+		vals[k] = lv
+	}
+	mv, d := types.MapValue(types.ListType{ElemType: types.BoolType}, vals)
+	if d.HasError() {
+		t.Fatalf("MapValue(wo_bool_list): %v", d)
+	}
+	return mv
+}
+
+// dscDynObject689 builds a nested types.Object value from attr values
+// (inner objects for embedded-instance dynamic shapes).
+func dscDynObject689(t *testing.T, vals map[string]attr.Value) attr.Value {
+	t.Helper()
+	attrs := make(map[string]attr.Type, len(vals))
+	for k, v := range vals {
+		attrs[k] = v.Type(context.Background())
+	}
+	obj, d := types.ObjectValue(attrs, vals)
+	if d.HasError() {
+		t.Fatalf("ObjectValue: %v", d)
+	}
+	return obj
+}
+
+// TestDSCNewWOChannelsVersionGuards (issue #689, C1) proves the shared
+// properties_wo_version guard over every new channel: each map requires the
+// version, the version requires at least one entry across all channels,
+// zero values (int 0 / bool false) still count as configured entries, and
+// known int/bool lists with unknown or null elements fail loud without
+// echoing an element.
+func TestDSCNewWOChannelsVersionGuards(t *testing.T) {
+	ctx := context.Background()
+
+	objectDynamic := func() types.Dynamic {
+		return dscTestObjectForPlan(map[string]attr.Value{
+			"Vault": dscDynObject689(t, map[string]attr.Value{
+				"PrivateKey": types.StringValue("synthetic-marker-vault"),
+				"Retries":    types.NumberValue(big.NewFloat(3)),
+			}),
+		})
+	}
+
+	t.Run("int channel forwards with version, zero counts as configured", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOInt = dscTestWOIntMap689(t, map[string]int64{"PinCode": 0, "TokenExpiryHours": 987654321})
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("wo_int+version: %v", diags)
+		}
+		if input.PropertiesWOInt["TokenExpiryHours"] != 987654321 {
+			t.Errorf("write-only int not forwarded from config: %v", input.PropertiesWOInt)
+		}
+		if v, ok := input.PropertiesWOInt["PinCode"]; !ok || v != 0 {
+			t.Errorf("zero int must count as a configured entry: %v", input.PropertiesWOInt)
+		}
+	})
+
+	t.Run("int channel without version fails closed", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOInt = dscTestWOIntMap689(t, map[string]int64{"PinCode": 4242})
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+			t.Error("properties_wo_int without version must fail")
+		}
+	})
+
+	t.Run("int list channel forwards with version", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOIntList = dscTestWOIntListMap689(t, map[string][]int64{"SecretPorts": {1111, 2222}})
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("wo_int_list+version: %v", diags)
+		}
+		got := input.PropertiesWOIntList["SecretPorts"]
+		if len(got) != 2 || got[0] != 1111 || got[1] != 2222 {
+			t.Errorf("write-only int list not forwarded from config: %v", input.PropertiesWOIntList)
+		}
+	})
+
+	t.Run("bool channel forwards with version, false counts as configured", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOBool = dscTestWOBoolMap689(t, map[string]bool{"TokenEnabled": false})
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("wo_bool+version: %v", diags)
+		}
+		if v, ok := input.PropertiesWOBool["TokenEnabled"]; !ok || v {
+			t.Errorf("false bool must count as a configured entry: %v", input.PropertiesWOBool)
+		}
+	})
+
+	t.Run("bool list channel without version fails closed", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOBoolList = dscTestWOBoolListMap689(t, map[string][]bool{"AuthFlags": {true}})
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+			t.Error("properties_wo_bool_list without version must fail")
+		}
+	})
+
+	t.Run("object channel forwards the embedded instance with version", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOObject = objectDynamic()
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("wo_object+version: %v", diags)
+		}
+		vault, ok := input.PropertiesWOObject["Vault"].(map[string]any)
+		if !ok || vault["PrivateKey"] != "synthetic-marker-vault" || vault["Retries"] != int64(3) {
+			t.Errorf("write-only embedded instance not forwarded from config: %v", input.PropertiesWOObject)
+		}
+	})
+
+	t.Run("object channel without version fails closed", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOObject = objectDynamic()
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+			t.Error("properties_wo_object without version must fail")
+		}
+	})
+
+	t.Run("all channels together with the shared version pass", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		config.PropertiesWOInt = dscTestWOIntMap689(t, map[string]int64{"PinCode": 4242})
+		config.PropertiesWOIntList = dscTestWOIntListMap689(t, map[string][]int64{"SecretPorts": {1111}})
+		config.PropertiesWOBool = dscTestWOBoolMap689(t, map[string]bool{"TokenEnabled": true})
+		config.PropertiesWOBoolList = dscTestWOBoolListMap689(t, map[string][]bool{"AuthFlags": {true, false}})
+		config.PropertiesWOObject = objectDynamic()
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		input, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("all channels+version: %v", diags)
+		}
+		if len(input.PropertiesWOInt)+len(input.PropertiesWOIntList)+len(input.PropertiesWOBool)+
+			len(input.PropertiesWOBoolList)+len(input.PropertiesWOObject) != 5 {
+			t.Errorf("not every channel forwarded: %+v", input)
+		}
+	})
+
+	t.Run("version alone still fails closed", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); !diags.HasError() {
+			t.Error("version without any write-only entry must fail")
+		}
+	})
+
+	t.Run("known int list with unknown element fails loud without echo", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		lv, d := types.ListValue(types.Int64Type, []attr.Value{types.Int64Value(987654321), types.Int64Unknown()})
+		if d.HasError() {
+			t.Fatalf("ListValue: %v", d)
+		}
+		mv, d := types.MapValue(types.ListType{ElemType: types.Int64Type},
+			map[string]attr.Value{"SecretPorts": lv})
+		if d.HasError() {
+			t.Fatalf("MapValue: %v", d)
+		}
+		config.PropertiesWOIntList = mv
+		plan.PropertiesWOVersion = types.Int64Value(1)
+		_, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if !diags.HasError() {
+			t.Fatal("unknown element in properties_wo_int_list must fail loud")
+		}
+		found := false
+		for _, e := range diags.Errors() {
+			if ap, ok := e.(interface{ Path() path.Path }); ok && ap.Path().Equal(path.Root("properties_wo_int_list")) {
+				found = true
+			}
+			if strings.Contains(e.Detail(), "987654321") {
+				t.Errorf("diagnostic echoes a list element value: %q", e.Detail())
+			}
+		}
+		if !found {
+			t.Errorf("error must anchor at properties_wo_int_list: %v", diags.Errors())
+		}
+	})
+
+	t.Run("known bool list with null element fails loud", func(t *testing.T) {
+		config := windowsDSCResourceModel{
+			PropertiesWOBoolList: types.MapNull(types.ListType{ElemType: types.BoolType}),
+		}
+		lv, d := types.ListValue(types.BoolType, []attr.Value{types.BoolValue(true), types.BoolNull()})
+		if d.HasError() {
+			t.Fatalf("ListValue: %v", d)
+		}
+		mv, d := types.MapValue(types.ListType{ElemType: types.BoolType},
+			map[string]attr.Value{"AuthFlags": lv})
+		if d.HasError() {
+			t.Fatalf("MapValue: %v", d)
+		}
+		config.PropertiesWOBoolList = mv
+		if _, diags := dscBoolListsFromConfig(ctx, config); !diags.HasError() {
+			t.Error("null element in properties_wo_bool_list must fail loud")
+		}
+	})
+}
+
+// TestDSCSchema_NewWOChannelsFlags (issue #689, C1) pins the schema shape of
+// every new write-only attribute: present, Optional, Sensitive and
+// WriteOnly, typed by value shape, each AlsoRequires-gated on the shared
+// properties_wo_version.
+func TestDSCSchema_NewWOChannelsFlags(t *testing.T) {
+	ctx := context.Background()
+	s := windowsDSCResourceSchemaDefinition(ctx)
+	mapCases := []struct {
+		name     string
+		attr     string
+		wantElem attr.Type
+	}{
+		{"int", "properties_wo_int", types.Int64Type},
+		{"int list", "properties_wo_int_list", types.ListType{ElemType: types.Int64Type}},
+		{"bool", "properties_wo_bool", types.BoolType},
+		{"bool list", "properties_wo_bool_list", types.ListType{ElemType: types.BoolType}},
+	}
+	for _, tc := range mapCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, ok := s.Attributes[tc.attr]
+			if !ok {
+				t.Fatalf("schema missing %q", tc.attr)
+			}
+			a, ok := raw.(schema.MapAttribute)
+			if !ok {
+				t.Fatalf("%s is %T, want schema.MapAttribute", tc.attr, raw)
+			}
+			if !a.Optional || !a.Sensitive || !a.WriteOnly {
+				t.Errorf("%s Optional=%v Sensitive=%v WriteOnly=%v, want true/true/true",
+					tc.attr, a.Optional, a.Sensitive, a.WriteOnly)
+			}
+			if !a.ElementType.Equal(tc.wantElem) {
+				t.Errorf("%s ElementType = %v, want %v", tc.attr, a.ElementType, tc.wantElem)
+			}
+			found := false
+			for _, v := range a.Validators {
+				if strings.Contains(v.Description(ctx), "properties_wo_version") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s must AlsoRequires properties_wo_version", tc.attr)
+			}
+		})
+	}
+
+	t.Run("object", func(t *testing.T) {
+		raw, ok := s.Attributes["properties_wo_object"]
+		if !ok {
+			t.Fatal("schema missing properties_wo_object")
+		}
+		a, ok := raw.(schema.DynamicAttribute)
+		if !ok {
+			t.Fatalf("properties_wo_object is %T, want schema.DynamicAttribute", raw)
+		}
+		if !a.Optional || !a.Sensitive || !a.WriteOnly {
+			t.Errorf("properties_wo_object Optional=%v Sensitive=%v WriteOnly=%v, want true/true/true",
+				a.Optional, a.Sensitive, a.WriteOnly)
+		}
+		if len(a.Validators) == 0 {
+			t.Error("properties_wo_object must carry an AlsoRequires properties_wo_version validator")
+		}
+	})
+}
+
+// TestDSCSecretNameConfigValidator_Nested689 (issue #689, C2a/C2b) proves
+// the plan validator walks nested objects at any depth and arrays of
+// embedded instances for `properties` (warning with dotted paths only) and
+// for `destroy_properties` (plan refusal), across all value types.
+func TestDSCSecretNameConfigValidator_Nested689(t *testing.T) {
+	ctx := context.Background()
+	v := dscSecretNameConfigValidator{}
+	run := func(t *testing.T, m windowsDSCResourceModel) diag.Diagnostics {
+		t.Helper()
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(ctx, resource.ValidateConfigRequest{Config: dscTestConfig(t, m)}, resp)
+		return resp.Diagnostics
+	}
+	embeddedList := func(elems ...attr.Value) attr.Value {
+		t.Helper()
+		lv, d := types.ListValue(elems[0].Type(ctx), elems)
+		if d.HasError() {
+			t.Fatalf("ListValue: %v", d)
+		}
+		return lv
+	}
+
+	t.Run("nested embedded secret warns with dotted path and no value", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name": types.StringValue("X"),
+			"Embedded": dscDynObject689(t, map[string]attr.Value{
+				"PrivateKey": types.StringValue("synthetic-marker-nested"),
+				"Endpoint":   types.StringValue("https://example.invalid"),
+			}),
+		}, nil)
+		diags := run(t, m)
+		if diags.HasError() {
+			t.Fatalf("nested properties secret must warn, not error: %v", diags)
+		}
+		if len(diags.Warnings()) != 1 {
+			t.Fatalf("want one properties warning: %v", diags)
+		}
+		detail := diags.Warnings()[0].Detail()
+		if !strings.Contains(detail, "Embedded.PrivateKey") {
+			t.Errorf("warning lacks the dotted path: %q", detail)
+		}
+		if strings.Contains(detail, "synthetic-marker-nested") {
+			t.Errorf("warning echoes the secret value: %q", detail)
+		}
+	})
+
+	t.Run("depth three secret warns", func(t *testing.T) {
+		inner := dscDynObject689(t, map[string]attr.Value{"Token": types.StringValue("synthetic-marker-deep")})
+		mid := dscDynObject689(t, map[string]attr.Value{"Mid": inner})
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name": types.StringValue("X"),
+			"A":    mid,
+		}, nil)
+		diags := run(t, m)
+		if len(diags.Warnings()) != 1 || !strings.Contains(diags.Warnings()[0].Detail(), "A.Mid.Token") {
+			t.Fatalf("depth-3 warning = %v, want A.Mid.Token", diags)
+		}
+		if strings.Contains(diags.Warnings()[0].Detail(), "synthetic-marker-deep") {
+			t.Errorf("warning echoes the secret value: %q", diags.Warnings()[0].Detail())
+		}
+	})
+
+	t.Run("array of embedded instances warns", func(t *testing.T) {
+		entry := dscDynObject689(t, map[string]attr.Value{
+			"ApiKey": types.StringValue("synthetic-marker-entry"),
+			"Name":   types.StringValue("ok"),
+		})
+		benign := dscDynObject689(t, map[string]attr.Value{
+			"ApiKey": types.StringNull(),
+			"Name":   types.StringValue("ok"),
+		})
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name":    types.StringValue("X"),
+			"Entries": embeddedList(entry, benign),
+		}, nil)
+		diags := run(t, m)
+		if len(diags.Warnings()) != 1 || !strings.Contains(diags.Warnings()[0].Detail(), "Entries.ApiKey") {
+			t.Fatalf("array-embedded warning = %v, want Entries.ApiKey", diags)
+		}
+		if strings.Contains(diags.Warnings()[0].Detail(), "synthetic-marker-entry") {
+			t.Errorf("warning echoes the secret value: %q", diags.Warnings()[0].Detail())
+		}
+	})
+
+	t.Run("non-string secret-sounding properties warn", func(t *testing.T) {
+		tokenPorts, d := types.ListValue(types.NumberType, []attr.Value{
+			types.NumberValue(big.NewFloat(1111)),
+		})
+		if d.HasError() {
+			t.Fatalf("ListValue: %v", d)
+		}
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name":                 types.StringValue("X"),
+			"TokenExpiryHours":     types.NumberValue(big.NewFloat(24)),
+			"PasswordNeverExpires": types.BoolValue(true),
+			"TokenPorts":           tokenPorts,
+		}, nil)
+		diags := run(t, m)
+		if diags.HasError() || len(diags.Warnings()) != 1 {
+			t.Fatalf("want one warning, got: %v", diags)
+		}
+		detail := diags.Warnings()[0].Detail()
+		for _, name := range []string{"TokenExpiryHours", "PasswordNeverExpires", "TokenPorts"} {
+			if !strings.Contains(detail, name) {
+				t.Errorf("warning lacks %q: %q", name, detail)
+			}
+		}
+	})
+
+	t.Run("secret-sounding embedded container name warns regardless of type", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name": types.StringValue("X"),
+			"CredentialData": dscDynObject689(t, map[string]attr.Value{
+				"Endpoint": types.StringValue("https://example.invalid"),
+			}),
+		}, nil)
+		diags := run(t, m)
+		if len(diags.Warnings()) != 1 || !strings.Contains(diags.Warnings()[0].Detail(), "CredentialData") {
+			t.Fatalf("want CredentialData warning, got: %v", diags)
+		}
+	})
+
+	t.Run("benign nested shapes do not warn", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{
+			"Name": types.StringValue("X"),
+			"Embedded": dscDynObject689(t, map[string]attr.Value{
+				"Key":      types.StringValue("k"),
+				"Endpoint": types.StringValue("https://example.invalid"),
+				"Retries":  types.NumberValue(big.NewFloat(3)),
+			}),
+		}, map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Name":   types.StringValue("X"),
+		})
+		if diags := run(t, m); len(diags.Warnings()) != 0 || diags.HasError() {
+			t.Errorf("benign nested shapes must not warn or error: %v", diags)
+		}
+	})
+
+	t.Run("nested destroy secret is refused at plan", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Embedded": dscDynObject689(t, map[string]attr.Value{
+				"PrivateKey": types.StringValue("synthetic-marker-destroy"),
+			}),
+		})
+		diags := run(t, m)
+		if !diags.HasError() {
+			t.Fatalf("nested destroy secret must be refused at plan, got: %v", diags)
+		}
+		detail := diags.Errors()[0].Detail()
+		if !strings.Contains(detail, "Embedded.PrivateKey") {
+			t.Errorf("refusal lacks the dotted path: %q", detail)
+		}
+		if strings.Contains(detail, "synthetic-marker-destroy") {
+			t.Errorf("refusal echoes the secret value: %q", detail)
+		}
+	})
+
+	t.Run("non-string destroy secrets are refused at plan", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
+			"Ensure":               types.StringValue("Absent"),
+			"TokenExpiryHours":     types.NumberValue(big.NewFloat(987654321)),
+			"PasswordNeverExpires": types.BoolValue(true),
+		})
+		diags := run(t, m)
+		if !diags.HasError() {
+			t.Fatalf("non-string destroy secrets must be refused at plan, got: %v", diags)
+		}
+		detail := diags.Errors()[0].Detail()
+		for _, name := range []string{"TokenExpiryHours", "PasswordNeverExpires"} {
+			if !strings.Contains(detail, name) {
+				t.Errorf("refusal lacks %q: %q", name, detail)
+			}
+		}
+		if strings.Contains(detail, "987654321") {
+			t.Errorf("refusal echoes the destroy value: %q", detail)
+		}
+	})
+
+	t.Run("benign destroy properties pass validation", func(t *testing.T) {
+		m := dscValidatorModel(t, map[string]attr.Value{"Name": types.StringValue("X")}, map[string]attr.Value{
+			"Ensure":  types.StringValue("Absent"),
+			"Name":    types.StringValue("X"),
+			"Retries": types.NumberValue(big.NewFloat(3)),
+		})
+		if diags := run(t, m); diags.HasError() || len(diags.Warnings()) != 0 {
+			t.Errorf("benign destroy properties must pass clean: %v", diags)
+		}
+	})
+}
+
+// TestDSCEnsureInputFromPlan_DestroyRefusalAndUnknown689 (issue #689,
+// C2b + unknown-at-plan residual warning) proves the apply-time guards:
+// a destroy document that was unknown at plan (so the validator skipped
+// it) and resolved by apply is refused before any host call; a plain
+// property unknown at plan re-warns by dotted path; known-at-plan values
+// are not double-warned.
+func TestDSCEnsureInputFromPlan_DestroyRefusalAndUnknown689(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resolved destroy secret refused at apply", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		plan.DestroyProperties = dscTestObjectForPlan(map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Token":  types.StringValue("synthetic-marker-apply"),
+		})
+		_, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if !diags.HasError() {
+			t.Fatal("destroy secret resolved by apply must be refused")
+		}
+		found := false
+		for _, e := range diags.Errors() {
+			if ap, ok := e.(interface{ Path() path.Path }); ok && ap.Path().Equal(path.Root("destroy_properties")) {
+				found = true
+			}
+			if strings.Contains(e.Detail(), "synthetic-marker-apply") {
+				t.Errorf("refusal echoes the destroy value: %q", e.Detail())
+			}
+			if !strings.Contains(e.Detail(), "Token") {
+				t.Errorf("refusal lacks the property path: %q", e.Detail())
+			}
+		}
+		if !found {
+			t.Errorf("refusal must anchor at destroy_properties: %v", diags.Errors())
+		}
+	})
+
+	t.Run("benign destroy properties pass the apply guard", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		plan.DestroyProperties = dscTestObjectForPlan(map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+		})
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); diags.HasError() {
+			t.Errorf("benign destroy properties must pass: %v", diags)
+		}
+	})
+
+	t.Run("unknown-at-plan plain secret re-warns at apply", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		plan.Properties = dscTestObjectForPlan(map[string]attr.Value{
+			"Name":   types.StringValue("X"),
+			"ApiKey": types.StringValue("synthetic-marker-plain"),
+		})
+		attrs := map[string]attr.Type{"Name": types.StringType, "ApiKey": types.StringType}
+		obj, d := types.ObjectValue(attrs, map[string]attr.Value{
+			"Name":   types.StringValue("X"),
+			"ApiKey": types.StringUnknown(),
+		})
+		if d.HasError() {
+			t.Fatalf("ObjectValue: %v", d)
+		}
+		config.Properties = types.DynamicValue(obj)
+		_, diags := dscEnsureInputFromPlan(ctx, plan, config)
+		if diags.HasError() {
+			t.Fatalf("unknown-at-plan secret must warn, not error: %v", diags)
+		}
+		if len(diags.Warnings()) != 1 {
+			t.Fatalf("want one apply-time warning: %v", diags)
+		}
+		detail := diags.Warnings()[0].Detail()
+		if !strings.Contains(detail, "ApiKey") || !strings.Contains(detail, "unknown at plan") {
+			t.Errorf("apply warning lacks path/unknown-at-plan note: %q", detail)
+		}
+		if strings.Contains(detail, "synthetic-marker-plain") {
+			t.Errorf("apply warning echoes the secret value: %q", detail)
+		}
+	})
+
+	t.Run("known-at-plan secret is not double-warned at apply", func(t *testing.T) {
+		plan, config := dscTestPlan(nil, false)
+		plan.Properties = dscTestObjectForPlan(map[string]attr.Value{
+			"Name":   types.StringValue("X"),
+			"ApiKey": types.StringValue("synthetic-marker-plain"),
+		})
+		config.Properties = plan.Properties
+		if _, diags := dscEnsureInputFromPlan(ctx, plan, config); len(diags.Warnings()) != 0 {
+			t.Errorf("known-at-plan values must not re-warn at apply: %v", diags)
+		}
+	})
+}
+
+// TestDSCResourceDelete_RefusesSecretDestroyProps (issue #689, C2b) proves
+// the Delete handler re-checks destroy_properties read from state (state
+// written before the plan refusal existed): secret-sounding keys at any
+// depth or type fail closed before the winclient Delete is called, while
+// a benign destroy document reaches the client.
+func TestDSCResourceDelete_RefusesSecretDestroyProps(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	run := func(t *testing.T, destroy map[string]attr.Value) (*fakeDSCResourceClient, diag.Diagnostics) {
+		t.Helper()
+		fake := &fakeDSCResourceClient{}
+		r := &windowsDSCResourceResource{dsc: fake}
+		model, _ := dscBaseModels(t)
+		model.DestroyProperties = dscTestObjectForPlan(destroy)
+		state := tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, model, false)}
+		resp := &resource.DeleteResponse{}
+		r.Delete(ctx, resource.DeleteRequest{State: state}, resp)
+		return fake, resp.Diagnostics
+	}
+
+	t.Run("top-level destroy secret refused before any client call", func(t *testing.T) {
+		fake, diags := run(t, map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Token":  types.StringValue("synthetic-marker-delete"),
+		})
+		if !diags.HasError() {
+			t.Fatal("destroy secret in state must be refused at Delete")
+		}
+		detail := diags.Errors()[0].Detail()
+		if !strings.Contains(detail, "Token") || strings.Contains(detail, "synthetic-marker-delete") {
+			t.Errorf("refusal = %q, want path Token and no value", detail)
+		}
+		if fake.deleteCalls != 0 {
+			t.Errorf("refused Delete called the client %d times, want 0", fake.deleteCalls)
+		}
+	})
+
+	t.Run("nested destroy secret refused", func(t *testing.T) {
+		fake, diags := run(t, map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Embedded": dscDynObject689(t, map[string]attr.Value{
+				"PrivateKey": types.StringValue("synthetic-marker-delete"),
+			}),
+		})
+		if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "Embedded.PrivateKey") {
+			t.Fatalf("nested destroy refusal = %v, want Embedded.PrivateKey path", diags)
+		}
+		if strings.Contains(diags.Errors()[0].Detail(), "synthetic-marker-delete") {
+			t.Errorf("refusal echoes the value: %q", diags.Errors()[0].Detail())
+		}
+		if fake.deleteCalls != 0 {
+			t.Errorf("refused Delete called the client %d times, want 0", fake.deleteCalls)
+		}
+	})
+
+	t.Run("non-string destroy secret refused", func(t *testing.T) {
+		fake, diags := run(t, map[string]attr.Value{
+			"Ensure":           types.StringValue("Absent"),
+			"TokenExpiryHours": types.NumberValue(big.NewFloat(987654321)),
+		})
+		if !diags.HasError() || !strings.Contains(diags.Errors()[0].Detail(), "TokenExpiryHours") {
+			t.Fatalf("non-string destroy refusal = %v, want TokenExpiryHours path", diags)
+		}
+		if strings.Contains(diags.Errors()[0].Detail(), "987654321") {
+			t.Errorf("refusal echoes the value: %q", diags.Errors()[0].Detail())
+		}
+		if fake.deleteCalls != 0 {
+			t.Errorf("refused Delete called the client %d times, want 0", fake.deleteCalls)
+		}
+	})
+
+	t.Run("benign destroy document reaches the client", func(t *testing.T) {
+		fake, diags := run(t, map[string]attr.Value{
+			"Ensure": types.StringValue("Absent"),
+			"Name":   types.StringValue("X"),
+		})
+		if diags.HasError() {
+			t.Fatalf("benign Delete must succeed: %v", diags)
+		}
+		if fake.deleteCalls != 1 {
+			t.Errorf("benign Delete called the client %d times, want 1", fake.deleteCalls)
+		}
+		if fake.deleteIn.DestroyProperties["Ensure"] != "Absent" {
+			t.Errorf("client Delete input = %v, want the destroy document forwarded", fake.deleteIn.DestroyProperties)
+		}
+	})
+}
+
+// TestDSCResourceUpdate_PruneRetainedOnFailure689 (issue #689, C4) proves
+// the failure side of pruning: when the converge fails, private state
+// keeps the prior+current name union stored before the host call, so
+// refresh redaction does not lose a still-present secret; and an
+// unknown-element write-only list fails loud before any host call.
+func TestDSCResourceUpdate_PruneRetainedOnFailure689(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	runFailing := func(t *testing.T, withWO bool) ([]string, *fakeDSCResourceClient, diag.Diagnostics) {
+		t.Helper()
+		fake := &fakeDSCResourceClient{
+			ensureErr: winclient.NewDSCResourceError(
+				winclient.DSCResourceErrorUnknown, "synthetic converge failure", nil, nil),
+		}
+		r := &windowsDSCResourceResource{dsc: fake}
+		stateModel, planModel := dscBaseModels(t)
+		configModel := planModel
+		if withWO {
+			configModel.PropertiesWOList = func() types.Map {
+				lv, d := types.ListValue(types.StringType, []attr.Value{types.StringValue("synthetic-marker-one")})
+				if d.HasError() {
+					t.Fatalf("ListValue: %v", d)
+				}
+				mv, d := types.MapValue(types.ListType{ElemType: types.StringType},
+					map[string]attr.Value{"Secrets": lv})
+				if d.HasError() {
+					t.Fatalf("MapValue: %v", d)
+				}
+				return mv
+			}()
+			planModel.PropertiesWOVersion = types.Int64Value(1)
+			configModel.PropertiesWOVersion = types.Int64Value(1)
+		}
+		req := resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, planModel, true)},
+			State:  tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, stateModel, false)},
+			Config: dscTestConfig(t, configModel),
+		}
+		allocEventLogPrivate(t, &req)
+		if diags := dscStoreWOPropNames(ctx, req.Private.SetKey, []string{"OldSecret"}); diags.HasError() {
+			t.Fatalf("store prior names: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: sch}}
+		allocEventLogPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		return dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey), fake, resp.Diagnostics
+	}
+
+	t.Run("prior name retained on converge failure", func(t *testing.T) {
+		stored, fake, diags := runFailing(t, false)
+		if !diags.HasError() {
+			t.Fatal("failing converge must surface an error")
+		}
+		if fake.ensureCalls != 1 {
+			t.Errorf("Ensure called %d times, want 1", fake.ensureCalls)
+		}
+		found := false
+		for _, n := range stored {
+			if n == "OldSecret" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("stored names = %v, want OldSecret retained on failure (issue #689 C4)", stored)
+		}
+	})
+
+	t.Run("prior and current names retained on converge failure", func(t *testing.T) {
+		stored, _, diags := runFailing(t, true)
+		if !diags.HasError() {
+			t.Fatal("failing converge must surface an error")
+		}
+		seen := map[string]bool{}
+		for _, n := range stored {
+			seen[n] = true
+		}
+		if !seen["OldSecret"] || !seen["Secrets"] {
+			t.Errorf("stored names = %v, want OldSecret+Secrets retained on failure (issue #689 C4)", stored)
+		}
+	})
+
+	t.Run("unknown element fails loud before any host call", func(t *testing.T) {
+		fake := &fakeDSCResourceClient{ensureOut: &winclient.DSCEnsureResult{
+			ID: "M|R|abc", InDesiredState: true,
+			CurrentState: map[string]any{"Name": "X"}, ResolvedModuleVersion: "1.1",
+		}}
+		r := &windowsDSCResourceResource{dsc: fake}
+		stateModel, planModel := dscBaseModels(t)
+		configModel := planModel
+		lv, d := types.ListValue(types.Int64Type, []attr.Value{types.Int64Value(1111), types.Int64Unknown()})
+		if d.HasError() {
+			t.Fatalf("ListValue: %v", d)
+		}
+		mv, d := types.MapValue(types.ListType{ElemType: types.Int64Type},
+			map[string]attr.Value{"SecretPorts": lv})
+		if d.HasError() {
+			t.Fatalf("MapValue: %v", d)
+		}
+		configModel.PropertiesWOIntList = mv
+		planModel.PropertiesWOVersion = types.Int64Value(1)
+		req := resource.UpdateRequest{
+			Plan:   tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, planModel, true)},
+			State:  tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, stateModel, false)},
+			Config: dscTestConfig(t, configModel),
+		}
+		allocEventLogPrivate(t, &req)
+		dscStoreWOPropNames(ctx, req.Private.SetKey, []string{"OldSecret"})
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: sch}}
+		allocEventLogPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Fatal("unknown int-list element must fail loud")
+		}
+		if fake.ensureCalls != 0 {
+			t.Errorf("Ensure called %d times, want 0 (fail before host call)", fake.ensureCalls)
+		}
+	})
+}
+
+// TestDSCMovePlainToWO_PurgedFromState689 (issue #689, C5) proves the
+// migration path end to end at the provider boundary: prior state holding
+// a plaintext secret in `properties` is overwritten by a plan whose
+// `properties` no longer carries it (the value now arrives through
+// properties_wo), the resulting state model contains the secret neither
+// in properties nor in current_state_json, every write-only map stays
+// null, and the property NAME (never the value) is recorded for refresh
+// redaction. The winclient Get-echo redaction half is proven by
+// TestDSCEnsure_WOTypedChannelsTravelOnStdinAndRedacted.
+func TestDSCMovePlainToWO_PurgedFromState689(t *testing.T) {
+	ctx := context.Background()
+	sch := windowsDSCResourceSchemaDefinition(ctx)
+
+	fake := &fakeDSCResourceClient{ensureOut: &winclient.DSCEnsureResult{
+		ID:                    "M|R|abc",
+		InDesiredState:        true,
+		CurrentState:          map[string]any{"Name": "X"},
+		ResolvedModuleVersion: "1.1",
+	}}
+	r := &windowsDSCResourceResource{dsc: fake}
+
+	stateModel, planModel := dscBaseModels(t)
+	stateModel.Properties = dscTestObjectForPlan(map[string]attr.Value{
+		"Name":   types.StringValue("X"),
+		"ApiKey": types.StringValue("synthetic-plain-marker"),
+	})
+	planModel.Properties = dscTestObjectForPlan(map[string]attr.Value{
+		"Name": types.StringValue("X"),
+	})
+	planModel.PropertiesWOVersion = types.Int64Value(1)
+	configModel := planModel
+	configModel.PropertiesWO = dscTestWOStringMap689(t, map[string]string{"ApiKey": "synthetic-wo-marker"})
+
+	req := resource.UpdateRequest{
+		Plan:   tfsdk.Plan{Schema: sch, Raw: dscPlanStateRaw(t, sch, planModel, true)},
+		State:  tfsdk.State{Schema: sch, Raw: dscPlanStateRaw(t, sch, stateModel, false)},
+		Config: dscTestConfig(t, configModel),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: sch}}
+	allocEventLogPrivate(t, resp)
+	r.Update(ctx, req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update: %v", resp.Diagnostics)
+	}
+	if fake.ensureIn.PropertiesWO["ApiKey"] != "synthetic-wo-marker" {
+		t.Errorf("write-only value not forwarded from config: %v", fake.ensureIn.PropertiesWO)
+	}
+
+	var final windowsDSCResourceModel
+	if d := resp.State.Get(ctx, &final); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	props, d := dscDynamicToGo(ctx, final.Properties, path.Root("properties"))
+	if d.HasError() {
+		t.Fatalf("final properties decode: %v", d)
+	}
+	if _, ok := props["ApiKey"]; ok {
+		t.Errorf("moved plaintext secret survived in state properties: %v", props)
+	}
+	if strings.Contains(final.CurrentStateJSON.ValueString(), "synthetic-plain-marker") ||
+		strings.Contains(final.CurrentStateJSON.ValueString(), "synthetic-wo-marker") {
+		t.Errorf("current_state_json leaks a moved secret: %s", final.CurrentStateJSON.ValueString())
+	}
+	for name, isNull := range map[string]bool{
+		"properties_wo":        final.PropertiesWO.IsNull(),
+		"properties_wo_int":    final.PropertiesWOInt.IsNull(),
+		"properties_wo_object": final.PropertiesWOObject.IsNull(),
+		"properties_wo_bool":   final.PropertiesWOBool.IsNull(),
+	} {
+		if !isNull {
+			t.Errorf("%s must stay null in state (issue #689 C5)", name)
+		}
+	}
+	recorded := dscWOPropNamesFromPrivate(ctx, resp.Private.GetKey)
+	found := false
+	for _, n := range recorded {
+		if n == "ApiKey" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("private names = %v, want ApiKey recorded for refresh redaction", recorded)
+	}
+}
+
+// dscTestWOStringMap689 builds a properties_wo config map value.
+func dscTestWOStringMap689(t *testing.T, m map[string]string) types.Map {
+	t.Helper()
+	vals := make(map[string]attr.Value, len(m))
+	for k, v := range m {
+		vals[k] = types.StringValue(v)
+	}
+	mv, d := types.MapValue(types.StringType, vals)
+	if d.HasError() {
+		t.Fatalf("MapValue(wo): %v", d)
+	}
+	return mv
+}
+
+// TestDSCAllWOPropNames_AllChannels689 (issue #689, C1/C4 support) pins the
+// private-state name union over every channel so refresh redaction and
+// pruning cover int/bool/embedded names too.
+func TestDSCAllWOPropNames_AllChannels689(t *testing.T) {
+	input := winclient.DSCEnsureInput{
+		PropertiesWO:         map[string]string{"ApiKey": "v"},
+		PropertiesWOList:     map[string][]string{"Secrets": {"a"}},
+		PropertiesWOInt:      map[string]int64{"PinCode": 1},
+		PropertiesWOIntList:  map[string][]int64{"SecretPorts": {1}},
+		PropertiesWOBool:     map[string]bool{"TokenEnabled": true},
+		PropertiesWOBoolList: map[string][]bool{"AuthFlags": {true}},
+		PropertiesWOObject:   map[string]any{"Vault": map[string]any{"K": "v"}},
+	}
+	got := map[string]bool{}
+	for _, n := range dscAllWOPropNames(input) {
+		got[n] = true
+	}
+	for _, want := range []string{"ApiKey", "Secrets", "PinCode", "SecretPorts", "TokenEnabled", "AuthFlags", "Vault"} {
+		if !got[want] {
+			t.Errorf("dscAllWOPropNames missing %q: %v", want, dscAllWOPropNames(input))
+		}
+	}
+	if len(got) != 7 {
+		t.Errorf("dscAllWOPropNames = %v, want exactly the 7 channel names", got)
+	}
 }

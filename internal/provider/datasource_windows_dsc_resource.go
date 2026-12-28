@@ -114,7 +114,11 @@ func (d *windowsDSCResourceDataSource) Schema(ctx context.Context, _ datasource.
 					"`{ Ensure = \"Present\", Name = \"FOO\" }`). Property names are " +
 					"case-insensitive and validated against the live `Get-DscResource` schema; values are " +
 					"coerced pure-Go. PSCredential properties are not supported here (no credential inputs " +
-					"on this data source). Null/empty means schema defaults; mandatory schema properties " +
+					"on this data source). This data source has no write-only channel: secret-sounding " +
+					"values supplied here persist in state and plan, so avoid them: " +
+					"`current_state_json` redacts secret-sounding Get values of every type at every " +
+					"nesting depth, which does not cover values you supply as input. Null/empty means " +
+					"schema defaults; mandatory schema properties " +
 					"still required.",
 			},
 			"in_desired_state": datasourceschema.BoolAttribute{
@@ -124,9 +128,9 @@ func (d *windowsDSCResourceDataSource) Schema(ctx context.Context, _ datasource.
 			"current_state_json": datasourceschema.StringAttribute{
 				Computed: true,
 				Description: "Redacted Invoke-DscResource -Method Get output as canonical JSON " +
-					"(credential-like values dropped, secret-sounding string-typed property values " +
-					"dropped by name heuristic — innocuous property names are not covered — nulls " +
-					"omitted, schema-declared properties only). Informational only.",
+					"(credential-like values dropped, secret-sounding property values of every type " +
+					"at every nesting depth dropped by name heuristic — innocuous property names are " +
+					"not covered — nulls omitted, schema-declared properties only). Informational only.",
 			},
 			"resolved_module_version": datasourceschema.StringAttribute{
 				Computed:    true,

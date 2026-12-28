@@ -1,0 +1,54 @@
+issue: 689
+resource: windows_dsc_resource
+tier: A
+tested_commit: fbcc714465c15c5ce80f50af71965360d1e7bf39
+branch: fix/issue-689-2612281500
+run_id: '2612281555'
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-lifecycle-guard, criterion: guard-lifecycle, status: pass, verified_on_203: true}
+  - {id: 02-idempotence-guard, criterion: guard-idempotence, status: pass, verified_on_203: true}
+  - {id: 03-drift-reconverge, criterion: guard-drift, status: pass, verified_on_203: true}
+  - {id: 04-c1-int-scalar-wo, criterion: C1, status: pass, verified_on_203: false}
+  - {id: 05-c1-int-list-wo, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 06-c1-bool-scalar-wo-user, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 07-c1-bool-list-gating, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 08-c1-embedded-gating, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 09-c1-embedded-object-host, criterion: C1, status: pass, verified_on_203: false}
+  - {id: 10-c2a-nested-plain-warn, criterion: C2a, status: pass, verified_on_203: true}
+  - {id: 11-c2b-destroy-secret-refusal, criterion: C2b, status: pass, verified_on_203: true}
+  - {id: 12-c5-plain-to-wo-purge, criterion: C5, status: pass, verified_on_203: true}
+  - {id: 13-c4-wo-name-prune, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 14-datasource-guard, criterion: guard-datasource, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: "int[]/bool[]/integer/embedded secret properties can be supplied write-only and do not appear in state file or plan output (test greps the state file), or are refused at plan with guidance."
+    tier: A
+    verdict: proven_lab
+    proof: "Per criterion as written (WO-supplied+absent OR refused-with-guidance): 05-c1-int-list-wo pass/verified_on_203=true (int[] via properties_wo_int_list, apply 0, empty plan, markers absent planned_values/state/logs, variables-section presence asserted separately as encoded TF_VAR serialization); 06-c1-bool-scalar-wo-user pass/verified_on_203=true (rerun06 superseding the attempt2 F06 scenario_error: bool scalar via properties_wo_bool converged in both split steps, host-verified on 203 via CIM booleans, WO names absent from current_state_json/planned properties with plain Description control present, password absent planned_values/state/logs); 04-c1-int-scalar-wo pass, verified_on_203=false (no verify_ps by design): integer scalar via properties_wo_int accepted at coercion and host-reached (host 'not ready after' error, no properties_wo_int guidance diagnostic), marker absent planned_values/state/apply log — WO-supplied+absent branch, not converged (WaitFor* carrier limit documented in scenarios.yaml harness_limitations); 07-c1-bool-list-gating pass/verified_on_203=true: properties_wo_bool_list exact-shape gating refused a bool-scalar target with guidance naming Force/bool/the bool[] channel before any host call and no key created on 203 — refused-with-guidance branch (no bool[] carrier exists on 203); 09-c1-embedded-object-host pass, verified_on_203=false (no verify_ps by design): one-level embedded via properties_wo_object accepted by the provider and reached the host splat (host binding error naming a splat key, no properties_wo_object rejection), marker absent planned_values/state/logs — WO-supplied+absent branch, no converge (no embedded carrier on 203 accepts arbitrary keys); 08-c1-embedded-gating pass/verified_on_203=true: PSCredential via properties_wo_object refused with credential_properties_wo guidance and depth>1 embedded refused with 'one nesting level' guidance (AdditionalParameters/Outer/invalid_value; versioned regress-F05 corresponds to this step on fbcc714), marker absent logs/state and marker file never created on 203. Correct-shape acceptance/redaction unit tests in test_report.yaml (TestCoerceDSCPropertiesWO_NewChannelsAccepted, TestDSCEnsure_WOTypedChannelsTravelOnStdinAndRedacted et al.) corroborate but are not the basis of this Tier-A verdict."
+  - id: C2
+    text: "Nested secret-sounding keys warn; destroy-time secret works without plaintext persistence or is refused at plan."
+    tier: A
+    verdict: proven_lab
+    proof: "10-c2a-nested-plain-warn pass/verified_on_203=true: plan exit 0 warns with dotted paths Embedded.PrivateKey, Embedded.TokenCount, Embedded.Inner.ApiKey, Embedded.Items.Password (nested, deeper, inside array elements; string and integer types), no marker value in the warning text, no key created on 203; 11-c2b-destroy-secret-refusal pass/verified_on_203=true: benign destroy_properties applies and destroys as control, secret-sounding destroy_properties (Password, Embedded.PrivateKey, Embedded.Inner.ApiKey) refused at plan exit 1 with 'destroy_properties are refused' (paths only, marker absent from plan log) and the host value survived the refusal untouched on 203 — both subparts C2a and C2b as written in criteria.yaml."
+  - id: C3
+    text: "Lab trace recorded; docs describe the supported secret shapes and boundary."
+    tier: A
+    verdict: proven_lab
+    proof: "Lab trace: run 2612281555 (LAB 201 Terraform 1.16.5 -> LAB 203) recorded in run_report.yaml at tested_commit fbcc714465c15c5ce80f50af71965360d1e7bf39 (attempt1 on e4b9108 and attempt2-full preserved alongside; final report = attempt2 13 scenarios + superseded rerun06 pass for 06; cleanup MODE pass, leftovers []), plus this evidence file. Docs in the diff (docs commit e4b9108, present at the tested commit): docs/resources/dsc_resource.md summary (lines 10 and 25) and per-attribute descriptions (lines 144-150) describe the supported secret shapes by value shape (properties_wo string, properties_wo_list string[], properties_wo_int/properties_wo_int_list integers, properties_wo_bool/properties_wo_bool_list bools, properties_wo_object embedded instances), stdin transport, never persisted in state/plan, shared properties_wo_version rotation, nested/all-type plain-property warnings with current_state_json redaction, and the boundary that there is no write-only channel at destroy time so secret-sounding destroy_properties keys are refused at plan (see also destroy_properties line 141 and the CHANGELOG #689 entry)."
+  - id: C4
+    text: "Private-state write-only property names are pruned when no longer present, so redaction does not become permanent (from Summary/Proposal: private-state names never pruned -> permanent over-redaction)."
+    tier: A
+    verdict: proven_lab
+    proof: "13-c4-wo-name-prune pass/verified_on_203=true: step1 records the WO name and redacts its Get echo from current_state_json (Value key absent, marker absent from state); step2 removes the WO channel entirely and the removal apply succeeds host-verified on 203; after an out-of-band drift of the host value on 203, the refresh-only plan's refreshed current_state_json (read from prior_state per F04d) contains the drifted literal (c4_drifted_in_planned_current_state=true), proving the prior WO name was pruned and redaction is not permanent; marker absent from state/logs. Retention of prior names when a converge fails is unit-only (TestDSCResourceUpdate_PruneRetainedOnFailure689 in test_report.yaml) and beyond the criterion text as written, which requires only pruning when no longer present."
+  - id: C5
+    text: "Existing plaintext values for properties moved to write-only are purged on next apply (from Proposal compatibility note)."
+    tier: A
+    verdict: proven_lab
+    proof: "12-c5-plain-to-wo-purge pass/verified_on_203=true: step1 plain marker A present in state and host-verified on 203 (baseline true); step2 moves the property to properties_wo_list with a new marker and version bump — planned_values clean for both markers (prior_state/variables sections asserted separately as encoded pre-apply/TF_VAR snapshots), move apply exit 0 with the host registry value equal to the new marker on 203, both markers absent from terraform.tfstate after the move apply and absent from logs (transition-step core removal-diff lines excluded per F04), empty plan afterwards."
+closes_allowed: true
+leftovers: []

@@ -385,11 +385,13 @@ func (d *DSCResourceClient) dscGet(ctx context.Context, module, version, resourc
 // dscPrepare coerces and validates the desired properties and composes the
 // stdin payload shared by Test/Set/Get. It returns the coerced properties
 // (schema-canonical keys) and the two-line stdin document. Write-only
-// secrets (woStrings, issue #567; woLists, issue #660) are merged into the
-// coerced document by CoerceDSCProperties, so they travel on the first
-// stdin line with the other property values and never enter a script body.
-func dscPrepare(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, woStrings map[string]string, woLists map[string][]string) (map[string]any, string, error) {
-	coerced, err := CoerceDSCProperties(schema, props, creds, woStrings, woLists)
+// secrets of every shape (issue #689: strings, string lists, integers,
+// integer lists, bools, bool lists, embedded instances) are merged into
+// the coerced document by CoerceDSCPropertiesWO, so they travel on the
+// first stdin line with the other property values and never enter a
+// script body.
+func dscPrepare(schema *DSCResourceSchema, props map[string]any, creds map[string]DSCredential, wo DSCWOValues) (map[string]any, string, error) {
+	coerced, err := CoerceDSCPropertiesWO(schema, props, creds, wo)
 	if err != nil {
 		return nil, "", err
 	}
@@ -476,7 +478,7 @@ func (d *DSCResourceClient) Ensure(ctx context.Context, input DSCEnsureInput) (*
 	if err != nil {
 		return nil, err
 	}
-	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, input.PropertiesWO, input.PropertiesWOList)
+	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, dscWOValuesFromInput(input))
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +524,7 @@ func (d *DSCResourceClient) Read(ctx context.Context, input DSCEnsureInput) (*DS
 	if err != nil {
 		return nil, err
 	}
-	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, input.PropertiesWO, input.PropertiesWOList)
+	coerced, stdin, err := dscPrepare(schema, input.Properties, input.Credentials, dscWOValuesFromInput(input))
 	if err != nil {
 		return nil, err
 	}
@@ -563,6 +565,21 @@ func (d *DSCResourceClient) Delete(ctx context.Context, input DSCDeleteInput) er
 	if props == nil {
 		props = map[string]any{}
 	}
+	// Destroy-time secret refusal (issue #689): there is no write-only
+	// channel at destroy time (the provider's Delete has no config to read
+	// WriteOnly values from, and destroy_properties persists in state), so
+	// a destroy document carrying secret-sounding keys at any depth or of
+	// any type is refused here — before any host call — instead of being
+	// persisted or sent. Only key paths are named, never values.
+	if paths := DSCSecretPathsInValue(props); len(paths) > 0 {
+		return NewDSCResourceError(
+			DSCResourceErrorInvalidProperty,
+			fmt.Sprintf("destroy_properties of DSC resource %q (module %q) contains secret-sounding properties (%s): there is no write-only channel at destroy time, so values would persist in plaintext state. Remove the secret-sounding properties from the destroy configuration (an absent-state destroy usually needs only key properties such as Ensure), or clean up the instance out-of-band and remove it from state with `terraform state rm`.",
+				input.ResourceName, input.ModuleName, strings.Join(paths, ", ")),
+			nil,
+			map[string]string{"module": input.ModuleName, "resource": input.ResourceName, "properties": strings.Join(paths, ", ")},
+		)
+	}
 	creds := input.Credentials
 	if creds == nil {
 		creds = map[string]DSCredential{}
@@ -575,12 +592,12 @@ func (d *DSCResourceClient) Delete(ctx context.Context, input DSCDeleteInput) er
 		}
 		return err
 	}
-	// No write-only secrets at destroy time (issues #567/#660): the
-	// properties_wo and properties_wo_list channels are unavailable during
-	// destroy, exactly like credential_properties_wo. A destroy
-	// configuration needing such a value fails closed in coercion
-	// (missing_property when mandatory).
-	dscCoerced, stdin, err := dscPrepare(schema, props, creds, nil, nil)
+	// No write-only secrets at destroy time (issues #567/#660/#689): every
+	// properties_wo* channel is unavailable during destroy. Secret-sounding
+	// destroy properties were refused above; a destroy configuration whose
+	// mandatory property value was supplied write-only at create time
+	// fails closed in coercion (missing_property when mandatory).
+	dscCoerced, stdin, err := dscPrepare(schema, props, creds, DSCWOValues{})
 	if err != nil {
 		return err
 	}
@@ -589,26 +606,55 @@ func (d *DSCResourceClient) Delete(ctx context.Context, input DSCDeleteInput) er
 }
 
 // dscWOPropertyNames returns the sorted write-only property names
-// carried by input (values discarded): the union of the scalar
-// properties_wo names and the properties_wo_list names (issue #660).
-// These are the names excluded from the ID hash, credential-style.
+// carried by input (values discarded): the union of every
+// properties_wo* channel name (issues #567/#660/#689). These are the
+// names excluded from the ID hash, credential-style.
 func dscWOPropertyNames(input DSCEnsureInput) []string {
-	seen := make(map[string]bool, len(input.PropertiesWO)+len(input.PropertiesWOList))
-	names := make([]string, 0, len(input.PropertiesWO)+len(input.PropertiesWOList))
-	for name := range input.PropertiesWO {
+	seen := make(map[string]bool)
+	names := []string{}
+	add := func(name string) {
 		if !seen[strings.ToLower(name)] {
 			seen[strings.ToLower(name)] = true
 			names = append(names, name)
 		}
 	}
+	for name := range input.PropertiesWO {
+		add(name)
+	}
 	for name := range input.PropertiesWOList {
-		if !seen[strings.ToLower(name)] {
-			seen[strings.ToLower(name)] = true
-			names = append(names, name)
-		}
+		add(name)
+	}
+	for name := range input.PropertiesWOInt {
+		add(name)
+	}
+	for name := range input.PropertiesWOIntList {
+		add(name)
+	}
+	for name := range input.PropertiesWOBool {
+		add(name)
+	}
+	for name := range input.PropertiesWOBoolList {
+		add(name)
+	}
+	for name := range input.PropertiesWOObject {
+		add(name)
 	}
 	sort.Strings(names)
 	return names
+}
+
+// dscWOValuesFromInput projects the write-only channels of a
+// DSCEnsureInput into the DSCWOValues coercion input.
+func dscWOValuesFromInput(input DSCEnsureInput) DSCWOValues {
+	return DSCWOValues{
+		Strings:     input.PropertiesWO,
+		StringLists: input.PropertiesWOList,
+		Ints:        input.PropertiesWOInt,
+		IntLists:    input.PropertiesWOIntList,
+		Bools:       input.PropertiesWOBool,
+		BoolLists:   input.PropertiesWOBoolList,
+		Objects:     input.PropertiesWOObject,
+	}
 }
 
 // dscRedactNames returns every property name whose Get-output value must

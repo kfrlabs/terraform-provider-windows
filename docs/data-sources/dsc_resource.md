@@ -60,12 +60,12 @@ output "dsc_resource_info" {
 ### Optional
 
 - `module_version` (String) Exact DSC module version to query. When unset, the highest installed version is used and reported in resolved_module_version.
-- `properties` (Dynamic) Desired DSC resource properties as an object (for example `{ Ensure = "Present", Name = "FOO" }`). Property names are case-insensitive and validated against the live `Get-DscResource` schema; values are coerced pure-Go. PSCredential properties are not supported here (no credential inputs on this data source). Null/empty means schema defaults; mandatory schema properties still required.
+- `properties` (Dynamic) Desired DSC resource properties as an object (for example `{ Ensure = "Present", Name = "FOO" }`). Property names are case-insensitive and validated against the live `Get-DscResource` schema; values are coerced pure-Go. PSCredential properties are not supported here (no credential inputs on this data source). This data source has no write-only channel: secret-sounding values supplied here persist in state and plan, so avoid them: `current_state_json` redacts secret-sounding Get values of every type at every nesting depth, which does not cover values you supply as input. Null/empty means schema defaults; mandatory schema properties still required.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
 
-- `current_state_json` (String) Redacted Invoke-DscResource -Method Get output as canonical JSON (credential-like values dropped, secret-sounding string-typed property values dropped by name heuristic — innocuous property names are not covered — nulls omitted, schema-declared properties only). Informational only.
+- `current_state_json` (String) Redacted Invoke-DscResource -Method Get output as canonical JSON (credential-like values dropped, secret-sounding property values of every type at every nesting depth dropped by name heuristic — innocuous property names are not covered — nulls omitted, schema-declared properties only). Informational only.
 - `id` (String) Data source identifier, synthesised by the provider (not configured).
 - `in_desired_state` (Boolean) Outcome of the Invoke-DscResource -Method Test call: true when the host reports the desired state for the given properties.
 - `reboot_required` (Boolean) Whether the Test path reported RebootRequired. Advisory only: the provider never reboots the node.

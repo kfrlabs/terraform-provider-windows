@@ -30,6 +30,14 @@ type ResourceError struct {
 	Message  string
 	Context  map[string]string
 	Cause    error
+	// valueFree marks an error whose Message and Context are provably
+	// free of user-supplied values (property/key names and fixed type
+	// words only, set by the constructing helper — never inferred from
+	// the message text). Callers that must not echo secret values may
+	// surface such an error verbatim; all other errors keep their
+	// generic replacement. The marker is internal only: it never
+	// renders in Error() output or Context.
+	valueFree bool
 }
 
 // Error implements the error interface.

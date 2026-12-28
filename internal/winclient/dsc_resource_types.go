@@ -292,6 +292,38 @@ type DSCEnsureInput struct {
 	// supplied through exactly one write-only channel.
 	PropertiesWOList map[string][]string
 
+	// PropertiesWOInt maps an integer-typed DSC property name to its
+	// secret value (the properties_wo_int write-only channel, issue
+	// #689). Only integer scalar schema types (the dscIsIntegerType set)
+	// are accepted. Same transport, ID-exclusion and redaction guarantees
+	// as PropertiesWO.
+	PropertiesWOInt map[string]int64
+
+	// PropertiesWOIntList maps an integer[]-typed DSC property name to
+	// its secret values (the properties_wo_int_list write-only channel,
+	// issue #689). Only integer-array schema types are accepted.
+	PropertiesWOIntList map[string][]int64
+
+	// PropertiesWOBool maps a bool-typed DSC property name to its secret
+	// value (the properties_wo_bool write-only channel, issue #689).
+	// Only "bool"/"boolean" schema types are accepted.
+	PropertiesWOBool map[string]bool
+
+	// PropertiesWOBoolList maps a bool[]-typed DSC property name to its
+	// secret values (the properties_wo_bool_list write-only channel,
+	// issue #689). Only bool-array schema types are accepted.
+	PropertiesWOBoolList map[string][]bool
+
+	// PropertiesWOObject maps an embedded-instance-typed DSC property
+	// name to its secret value (the properties_wo_object write-only
+	// channel, issue #689): a one-level map of scalar/array values, or
+	// (for embedded-array schema types) a list of such maps. Only
+	// embedded-instance schema types (neither scalar, scalar-array nor
+	// PSCredential) are accepted. Values travel on the stdin properties
+	// line like every other property value and are dropped from Get
+	// output by redaction.
+	PropertiesWOObject map[string]any
+
 	// SecretPropertyNames lists additional property names (case-insensitive)
 	// whose values must be dropped from the Get output even when no value
 	// is supplied through PropertiesWO — the names-only channel the
@@ -350,9 +382,10 @@ type DSCDeleteInput struct {
 	HasDestroy bool
 
 	// Credentials maps a PSCredential property name to its value, as in
-	// DSCEnsureInput. WriteOnly values are unavailable at destroy time, so
-	// this is usually empty and mandatory credentials then fail closed
-	// with a missing_property diagnostic.
+	// DSCEnsureInput. The provider cannot supply credentials at destroy
+	// time (WriteOnly values are unavailable to Delete), so this is
+	// usually empty and mandatory credentials then fail closed with a
+	// missing_property diagnostic.
 	Credentials map[string]DSCredential
 }
 
