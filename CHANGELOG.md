@@ -69,8 +69,10 @@ All notable changes to this project will be documented in this file.
   keys, and an RSA `deleted` is proof-gated to verified-absent (no
   container carrying the certificate's modulus may remain in the
   keyset, proven by PInvoke enumeration or, for legacy-CSP keys,
-  managed enumeration when the PInvoke proof is unavailable in the
-  session, with the captured proof exception recorded on failure;
+  managed enumeration when the PInvoke proof is unavailable or
+  match-free in the session (never on a positive PInvoke match, and
+  only when every container could be read), with the captured proof
+  exception recorded on failure;
   the alternate route is attempted first) on both the
   create-cleanup and destroy paths. Keys with no deletion API are
   threaded into `cleanup_failed_thumbprints` plus
