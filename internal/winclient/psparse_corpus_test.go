@@ -1209,7 +1209,7 @@ try {
 			// hashtable), sans the F20 bind/fresh and rollback phases the
 			// miniature omits. $wantedBI stands in for the real body's
 			// earlier assignment so the ordered shape stays parseable.
-			script := bindingScriptVars(in, false) + "\n" +
+			script := bindingScriptVars(in, false, iisBindingThumbModeDetach) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + "\n" +

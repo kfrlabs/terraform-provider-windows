@@ -894,8 +894,9 @@ func TestIISBindingScripts_IPv6BindingPartsParsesFromRight(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
-	// F09: detaching via explicit null ($Thumb empty while $OldThumb is
-	// set) must clear the HTTP.sys SslBinding before Remove-WebBinding —
+	// F09: detaching via explicit "" ($ThumbMode 'detach' while $OldThumb
+	// is set; #690 threaded the tri-state, so a nil keep no longer reaches
+	// this clear) must clear the HTTP.sys SslBinding before Remove-WebBinding —
 	// Remove-WebBinding alone leaves the entry behind and the re-added
 	// binding would silently re-inherit the old certificate. #661: the
 	// fixture is retargeted to the certless hostile-SNI shape (the only
@@ -933,7 +934,7 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 		"detach-clear-get",
 		"detach-clear-remove",
 		"$detachHungPhase",
-		"$Thumb -eq ''",
+		"$ThumbMode -eq 'detach'",
 		"$OldThumb -ne ''",
 		"RemoveSslCertificate",
 		"$djTarget.RemoveSslCertificate()",

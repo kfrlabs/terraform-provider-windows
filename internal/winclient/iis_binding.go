@@ -13,8 +13,12 @@
 // for it. Read matches the exact binding (site plus protocol plus
 // bindingInformation). Update removes and re-adds the binding with the new
 // certificate/SNI pair in one script (identity fields are ForceNew and are
-// never re-written; a detach clears the SSL certificate first so the
-// re-added binding cannot re-inherit it; same applicationHost.config
+// never re-written; the certificate tri-state is threaded to the script as
+// $ThumbMode alongside $Thumb (#690): keep (nil thumbprint) leaves the
+// HTTP.sys SslBinding intact so the re-added binding re-inherits the bound
+// certificate, a genuine detach (pointer to "") clears it first so the
+// re-added binding cannot re-inherit it, and bind (re-)binds the configured
+// thumbprint; same applicationHost.config
 // removal fallback as Delete). Delete removes the SSL certificate first
 // and then the binding (with a lock-tolerant applicationHost.config
 // fallback when the cmdlet's own host-header match cannot find a resolved
@@ -277,7 +281,9 @@ try { Write-Heartbeat 'get' } catch {}
 `
 
 // iisBindingSSLCheckFragment emits the HTTP.sys SSL ownership pre-checks
-// for an https binding that will carry a certificate ($Thumb non-empty).
+// for an https binding that will carry a certificate ($ThumbMode 'bind').
+// Keep and detach modes carry no new certificate, so they skip the clash
+// checks entirely (#690).
 // The check runs over the $allBound enumeration plus a direct
 // IIS:\SslBindings lookup (IPAddress/Port/Thumbprint only — the stable
 // properties) so a stale sslcert with no live binding still conflicts
@@ -285,7 +291,7 @@ try { Write-Heartbeat 'get' } catch {}
 // $WantedIP, $WantedHost and $Thumb are script variables set by the caller;
 // $ExcludeSelf skips the caller's own binding on the Update path.
 const iisBindingSSLCheckFragment = `
-if ($Thumb -ne '') {
+if ($ThumbMode -eq 'bind') {
   $sniWanted = (($SslFlags -band 1) -ne 0)
   foreach ($e in $allBound) {
     if ([string]$e.protocol -ne 'https') { continue }
@@ -325,8 +331,11 @@ if ($Thumb -ne '') {
 // iisBindingCertCheckFragment verifies the configured certificate exists
 // in Cert:\LocalMachine\<store> and carries a private key. Certificates
 // are managed by windows_certificate and are never created implicitly.
+// The check runs only in bind mode ($ThumbMode 'bind'): keep mode verifies
+// nothing (no certificate change) and detach mode removes rather than
+// binds (#690).
 const iisBindingCertCheckFragment = `
-if ($Thumb -ne '') {
+if ($ThumbMode -eq 'bind') {
   $certPath = ('Cert:\LocalMachine\' + $Store)
   $cert = Get-ChildItem $certPath -ErrorAction Stop | Where-Object { $_.Thumbprint -eq $Thumb }
   if (-not $cert) {
@@ -836,17 +845,47 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 	}, nil
 }
 
+// Script-side $ThumbMode values for the certificate tri-state (#690):
+// keep leaves any bound certificate untouched, detach removes it, and
+// bind (re-)binds the configured thumbprint. The mode travels alongside
+// $Thumb so the scripts never have to guess whether an empty $Thumb means
+// "keep" or "detach".
+const (
+	iisBindingThumbModeKeep   = "keep"
+	iisBindingThumbModeDetach = "detach"
+	iisBindingThumbModeBind   = "bind"
+)
+
+// iisBindingThumbMode derives the script $ThumbMode from the input
+// thumbprint pointer: nil resolves to nilMode (the caller's nil contract),
+// a pointer to "" (or whitespace only) is a genuine detach, and a pointer
+// to a non-empty thumbprint is a bind.
+func iisBindingThumbMode(in IISBindingInput, nilMode string) string {
+	if in.CertificateThumbprint == nil {
+		return nilMode
+	}
+	if strings.TrimSpace(*in.CertificateThumbprint) == "" {
+		return iisBindingThumbModeDetach
+	}
+	return iisBindingThumbModeBind
+}
+
 // bindingScriptVars renders the shared $Name/$Protocol/$BindingInfo/
-// $WantedIP/$WantedHost/$Port/$SslFlags/$Thumb/$Store assignments for the
-// mutating scripts. Thumb is "" when no certificate is desired; Store
-// defaults to My then.
-func bindingScriptVars(in IISBindingInput, excludeSelf bool) string {
+// $WantedIP/$WantedHost/$Port/$SslFlags/$Thumb/$ThumbMode/$Store
+// assignments for the mutating scripts. Thumb is "" when no certificate is
+// to be bound; Store defaults to My then. nilThumbMode is the caller's
+// explicit nil contract (#690): Update passes keep (nil means "no
+// certificate change"), while Create passes detach (a fresh binding has
+// no certificate to keep, and detach on Create binds nothing — the same
+// script outcome as before the tri-state was threaded).
+func bindingScriptVars(in IISBindingInput, excludeSelf bool, nilThumbMode string) string {
 	thumb := ""
 	if in.CertificateThumbprint != nil {
 		if norm, err := NormalizeIISBindingThumbprint(*in.CertificateThumbprint); err == nil {
 			thumb = norm
 		}
 	}
+	thumbMode := iisBindingThumbMode(in, nilThumbMode)
 	store := IISBindingStoreMy
 	if in.CertificateStoreName != "" {
 		if canon, err := CanonicalizeIISBindingStoreName(in.CertificateStoreName); err == nil {
@@ -869,6 +908,7 @@ $WantedHost = %s
 $Port = %d
 $SslFlags = %d
 $Thumb = %s
+$ThumbMode = %s
 $Store = %s
 $ExcludeSelf = %s
 `,
@@ -880,6 +920,7 @@ $ExcludeSelf = %s
 		in.Port,
 		IISBindingSslFlags(sni),
 		psQuote(thumb),
+		psQuote(thumbMode),
 		psQuote(store),
 		psBoolLiteral(excludeSelf),
 	)
@@ -893,9 +934,11 @@ $ExcludeSelf = %s
 // rejects a nil thumbprint (there is no prior certificate to keep), while
 // Update keeps the Go-layer nil legality ("no certificate change") and only
 // rejects an explicit pointer to "" (a deliberate detach of the last
-// certificate from an https binding). Note the Update script currently
-// collapses nil and "" to the same $Thumb = "" (pre-existing behaviour,
-// tracked separately — collapsing here would change the nil contract).
+// certificate from an https binding). The tri-state is threaded into the
+// scripts as $ThumbMode (#690): Update dispatches nil as keep (the script
+// leaves any bound certificate untouched) and "" as detach (refused here
+// on https), while Create dispatches nil as detach (bind nothing on a
+// fresh binding — see bindingScriptVars).
 func checkIISBindingHTTPSCertificate(in IISBindingInput, rejectNilThumbprint bool) error {
 	protocol, _ := CanonicalizeIISBindingProtocol(in.Protocol)
 	if protocol != IISBindingProtocolHTTPS {
@@ -965,8 +1008,12 @@ func (b *IISBindingClient) Create(ctx context.Context, in IISBindingInput) (*IIS
 		return nil, err
 	}
 	// NOTE: $siteNames/$allBound come from the scan fragment, which must
-	// run after Ensure-IIS (it needs the WebAdministration drive).
-	script := bindingScriptVars(in, false) + `
+	// run after Ensure-IIS (it needs the WebAdministration drive). Create
+	// passes nilThumbMode=detach (#690): a fresh binding has no certificate
+	// to keep, and detach on Create binds nothing (there is no detach-clear
+	// phase on this path, so a stale HTTP.sys entry is never cleared
+	// implicitly).
+	script := bindingScriptVars(in, false, iisBindingThumbModeDetach) + `
 if (-not (Ensure-IIS)) { return }
 ` + iisBindingScanFragment + `
 if (-not ($siteNames -contains $Name)) {
@@ -1007,7 +1054,7 @@ try {
   New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
   $createdBinding = $true
   try {
-    if ($Thumb -ne '') {
+    if ($ThumbMode -eq 'bind') {
       # Tolerant $fresh resolution (F20, mirror of the update hostile-path):
       # the enumeration throws the hostile Value-range/Input-format family
       # on some headers even though New-WebBinding just succeeded. One
@@ -1167,7 +1214,7 @@ try {
       if (($vFlags -band 1) -ne 0) { $vSni = $true }
       $vThumbOut = ''
       $vStoreOut = ''
-      if ($Thumb -ne '') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+      if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }
       $readBack = [ordered]@{
         protocol = $Protocol
         binding_information = $BindingInfo
@@ -1318,13 +1365,17 @@ try {
 // certificate in one script; identity fields (site, protocol, IP, port,
 // host) are ForceNew and are never changed here. A nil
 // CertificateThumbprint leaves the certificate untouched; a pointer to ""
-// removes it; a pointer to a thumbprint (re-)binds it. #661: on https an
-// explicit "" detach is refused before dispatch unless the certless
-// hostile-SNI shape applies — https needs a certificate, so detaching the
-// last one would leave a certless https binding. The nil legality above is
-// a Go-layer contract only: the script currently collapses nil and "" to
-// the same $Thumb = "" (pre-existing script behaviour, tracked separately
-// and intentionally not fixed here). A detach clears the
+// removes it; a pointer to a thumbprint (re-)binds it. The tri-state is
+// threaded into the script as $ThumbMode alongside $Thumb (#690): keep
+// (nil) skips every SslBinding mutation — no detach-clear, no bind — so
+// the remove plus re-add leaves the HTTP.sys entry intact and the
+// re-added binding re-inherits the bound certificate, and the read-back
+// reports the observed old thumbprint/store; detach (pointer to "",
+// including whitespace-only) clears the SslBinding before the removal
+// exactly as before; bind (re-)binds the configured thumbprint. #661: on
+// https an explicit "" detach is refused before dispatch unless the
+// certless hostile-SNI shape applies — https needs a certificate, so
+// detaching the last one would leave a certless https binding. A detach clears the
 // HTTP.sys SslBinding before the removal (Delete already does this
 // ordering): Remove-WebBinding alone leaves the entry behind, so the
 // re-added binding would otherwise silently re-inherit the old certificate.
@@ -1361,7 +1412,7 @@ func (b *IISBindingClient) Update(ctx context.Context, in IISBindingInput) (*IIS
 	// "Cannot find drive. A drive with the name 'IIS' does not exist"
 	// (aggressive CLI campaign, 2026-11-17: every binding update issued
 	// as the first IIS call of a provider process failed this way).
-	script := bindingScriptVars(in, true) + `
+	script := bindingScriptVars(in, true, iisBindingThumbModeKeep) + `
 if (-not (Ensure-IIS)) { return }
 ` + iisBindingScanFragment + `
 if (-not ($siteNames -contains $Name)) {
@@ -1384,11 +1435,15 @@ if ($OldStore -eq '') { $OldStore = 'My' }
 # step. 'pre' covers the scan/pre-checks before the first phase assignment.
 $updatePhase = 'pre'
 `
-	// NOTE: $Thumb is always a string script-side ("" when the provider
-	// passes nil); the Go layer decides whether the certificate pair
-	// participates by comparing plan against prior state and only calling
-	// Update when it does. An empty $Thumb here therefore means "remove
-	// the certificate".
+	// NOTE: the certificate tri-state is threaded script-side as $ThumbMode
+	// alongside $Thumb (#690): nil dispatches as keep (empty $Thumb, no
+	// SslBinding mutation, read-back reports $OldThumb/$OldStore), a
+	// pointer to "" (or whitespace) as detach (empty $Thumb, detach-clear
+	// runs), and a thumbprint as bind (non-empty $Thumb, bind block runs).
+	// An empty $Thumb alone therefore no longer decides anything on this
+	// path — $ThumbMode does. The Go layer still decides whether the
+	// certificate pair participates by comparing plan against prior state
+	// and only calling Update when it does.
 	script += iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + fmt.Sprintf(`
 $wantedBI = Get-BindingParts $BindingInfo
 $escSite = Escape-BindingWildcard $Name
@@ -1396,8 +1451,11 @@ $hostilePath = $false
 try {
   # F09: when the old binding carries a certificate, clear the HTTP.sys
   # SslBinding first (Delete already does this ordering): Remove-WebBinding
-  # alone leaves the entry behind, so a detach ($Thumb empty) would let the
-  # re-added binding silently re-inherit the old certificate. Best-effort on
+  # alone leaves the entry behind, so a genuine detach ($ThumbMode
+  # 'detach') would let the re-added binding silently re-inherit the old
+  # certificate. Keep mode ($ThumbMode 'keep', #690) skips this clear
+  # entirely: the entry stays intact and the re-added binding re-inherits
+  # the still-bound certificate on purpose. Best-effort on
   # the resolvable path: never fails the update itself. On a hostile
   # enumeration (the binding object cannot be resolved, so the clear above
   # never ran) the entry is removed directly via IIS:\SslBindings instead;
@@ -1425,7 +1483,7 @@ try {
   # forbidden (F14 rule). RemoveSslCertificate() idempotence is unproven
   # live, hence no in-script replay either.
   $updatePhase = 'detach'
-  if ($Protocol -eq 'https' -and $Thumb -eq '' -and $OldThumb -ne '') {
+  if ($Protocol -eq 'https' -and $ThumbMode -eq 'detach' -and $OldThumb -ne '') {
     try {
       # Self-contained job body: jobs do not inherit the parent functions,
       # so the lookup re-implements the parsed-tuple match on scalar args
@@ -1616,7 +1674,7 @@ try {
       }
     }
     $updatePhase = 'bind'
-    if ($Thumb -ne '') {
+    if ($ThumbMode -eq 'bind') {
       # Tolerant fresh resolution: the enumeration itself throws Value-range
       # on hostile siblings (F12/F13 family). One bounded retry after a short
       # settle keeps a transient enumeration from failing an otherwise good
@@ -1730,7 +1788,11 @@ try {
       if (($vFlags -band 1) -ne 0) { $vSni = $true }
       $vThumbOut = ''
       $vStoreOut = ''
-      if ($Thumb -ne '') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+      # #690: bind reports the just-bound pair, keep reports the observed
+      # old pair (the SslBinding entry was left intact and re-inherited),
+      # detach reports ''.
+      if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }
+      elseif ($ThumbMode -eq 'keep') { $vThumbOut = $OldThumb; $vStoreOut = $OldStore }
       $readBack = [ordered]@{
         protocol = $Protocol
         binding_information = $BindingInfo
