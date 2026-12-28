@@ -51,6 +51,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_net_ip_address` (#616): Create/Update now refuse a new or
+  widened address whose connected prefix would cover the SSH client IP
+  and win route selection over the current management route
+  (`management_path_at_risk`), diverting the return path onto the wrong
+  interface (or on-link delivery where a gateway route carried it). An
+  unparsable current route (or invalid client IP) with a covering
+  candidate fails closed as `management_path_unknown`.
+  `unsafe_skip_management_check = true` bypasses the guard. Delete is
+  deliberately unchanged in #616: the exact-address check still
+  protects the management address itself, but deleting the sole owner
+  of a connected route that `Find-NetRoute` selected could drop the
+  SSH session mid-delete (recoverable — the server IP is untouched,
+  reconnect works, and deleting a gone address is a no-op success); a
+  route-owner delete guard mirroring `windows_net_route` is a
+  follow-up outside #616 scope.
 - `windows_iis_app_pool` (#615): app-pool create/update/delete now hold
   the global IIS write lock like site/binding writes, so parallel applies
   no longer race on applicationHost.config; lock-wait timeout surfaces as

@@ -233,7 +233,8 @@ func validateNetIPAddressInput(alias, ip string, prefix int, disableDHCP bool) (
 // resolveNetIPAddressManagementPath resolves the management path once per
 // operation, fail-closed, honouring unsafeSkip (which yields a nil path).
 // Callers must reuse the returned path for every guard in the same operation
-// (the address guard and the DHCP-disable guard) instead of probing again:
+// (the address guard, the connected-route hijack guard and the
+// DHCP-disable guard) instead of probing again:
 // two probes around a mutation race each other (TOCTOU).
 func (n *NetIPAddressClientImpl) resolveNetIPAddressManagementPath(ctx context.Context, op, alias string, ip netip.Addr, unsafeSkip bool) (*ManagementPath, error) {
 	if unsafeSkip {
@@ -250,6 +251,147 @@ func (n *NetIPAddressClientImpl) resolveNetIPAddressManagementPath(ctx context.C
 			})
 	}
 	return mp, nil
+}
+
+// netIPAddressHopIsOnLink reports whether a next-hop spelling denotes an
+// on-link (connected) hop: the empty spelling, the unspecified addresses
+// "0.0.0.0" and "::" (in any equivalent spelling, including 4-in-6), and
+// the invalid-Addr spelling ("invalid IP", the rendered form of a zero
+// netip.Addr). Windows reports an on-link route's next hop as 0.0.0.0
+// while a connected candidate carries no next hop at all; both must
+// compare equal so an identical on-link re-apply is not falsely refused.
+// Any other spelling — a real gateway, or an unparsable string — is not
+// on-link.
+func netIPAddressHopIsOnLink(hop string) bool {
+	trimmed := strings.TrimSpace(hop)
+	if trimmed == "" {
+		return true
+	}
+	if strings.EqualFold(trimmed, netip.Addr{}.String()) {
+		return true
+	}
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsUnspecified()
+}
+
+// sameNetIPAddressOnLinkHop reports whether both next-hop spellings denote
+// the on-link hop (see netIPAddressHopIsOnLink). A candidate connected
+// route is always on-link, so sameNetIPAddressOnLinkHop(current, "")
+// reduces to testing whether the current route's hop is on-link.
+func sameNetIPAddressOnLinkHop(a, b string) bool {
+	return netIPAddressHopIsOnLink(a) && netIPAddressHopIsOnLink(b)
+}
+
+// checkNetIPAddressConnectedRouteHijack refuses a Create/Update when the
+// connected route implied by the desired address would hijack the SSH
+// session's return path. Adding an address installs an on-link connected
+// route for its masked prefix; when that prefix covers the management
+// client IP, longest-prefix selection can divert the return traffic away
+// from the route the probe observed. The candidate has no explicit next
+// hop or metric (it is on-link by construction, and its effective metric
+// is unknown), so ManagementPath.WouldHijack cannot be reused as-is: it
+// returns false for an unparsable current route, it treats "" and
+// "0.0.0.0" as different hops, and it would allow a more-specific prefix
+// on the same interface/hop, which for a connected route can still break
+// reachability (a gateway-routed destination suddenly delivered on-link).
+//
+// Decision matrix (mp is the single probe already resolved for the
+// operation; this helper never probes):
+//
+//   - mp nil (unsafe_skip_management_check): allow.
+//   - ClientIP invalid, or the candidate prefix invalid: refuse
+//     management_path_unknown — containment cannot be evaluated, so the
+//     operation fails closed (the real probe already fails closed on an
+//     unparsable client IP with the same kind).
+//   - Candidate does not contain ClientIP (including cross-family):
+//     allow — it can never win selection for the session.
+//   - Current route prefix unparsable: refuse management_path_unknown —
+//     a covering candidate against an undeterminable current route
+//     cannot be proven safe. (Taxonomy: underdetermined current route =
+//     unknown; a covering candidate that would win = at-risk, below.)
+//   - Current route prefix is 4-in-6, or does not contain ClientIP
+//     (probe-inconsistent: the best route to the client must cover it):
+//     refuse management_path_unknown — a Bits comparison across
+//     families is meaningless, so safety cannot be proven.
+//   - Candidate less specific than the current route: allow — longest
+//     prefix never selects it over the current route.
+//   - Identical re-apply (same masked prefix, same interface index, and
+//     the current route's hop is on-link, equal to the candidate's
+//     implicit on-link hop under every on-link spelling): allow.
+//   - Otherwise (more specific covering prefix; equal specificity on a
+//     different interface; equal specificity where the current route is
+//     routed but the candidate is on-link; equal specificity with an
+//     unknown metric, i.e. a tie): refuse management_path_at_risk.
+//
+// It is pure and must run, together with the exact-address check in
+// checkNetIPAddressManagementTouches, before any mutating script
+// (including the DHCP-disable mutation).
+func checkNetIPAddressConnectedRouteHijack(op, alias, host string, ip netip.Addr, prefixLength, ifIdx int, mp *ManagementPath) error {
+	// A nil path means the guard was bypassed via
+	// unsafe_skip_management_check.
+	if mp == nil {
+		return nil
+	}
+	candidate := netip.PrefixFrom(ip.Unmap(), prefixLength).Masked()
+	baseContext := func() map[string]string {
+		return map[string]string{
+			"host":                             host,
+			"operation":                        op,
+			"interface_alias":                  alias,
+			"interface_index":                  strconv.Itoa(ifIdx),
+			"ip_address":                       ip.String(),
+			"candidate_prefix":                 candidate.String(),
+			"client_ip":                        mp.ClientIP.String(),
+			"management_client_ip":             mp.ClientIP.String(),
+			"current_route_destination_prefix": strings.TrimSpace(mp.RouteDestinationPrefix),
+			"current_route_next_hop":           mp.RouteNextHop,
+			"current_route_interface_index":    strconv.Itoa(mp.RouteInterfaceIndex),
+			"management_source":                mp.Source,
+		}
+	}
+	if !mp.ClientIP.IsValid() {
+		return NewNetIPAddressError(NetIPAddressErrorMgmtUnknown,
+			fmt.Sprintf("cannot determine the management client IP for this SSH session, refusing %s of %s on interface %q (index %d) fail-closed: its connected prefix %s cannot be evaluated against the SSH return path because the probed management path carries no valid client IP. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+				op, ip, alias, ifIdx, candidate, host),
+			nil, baseContext())
+	}
+	if !candidate.IsValid() {
+		return NewNetIPAddressError(NetIPAddressErrorMgmtUnknown,
+			fmt.Sprintf("cannot determine the candidate connected prefix for this SSH session, refusing %s of %s/%d on interface %q (index %d) fail-closed: the desired address or prefix length does not form a valid prefix, so whether it would hijack the return path to the management client %s cannot be determined. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+				op, ip, prefixLength, alias, ifIdx, mp.ClientIP, host),
+			nil, baseContext())
+	}
+	if !candidate.Contains(mp.ClientIP.Unmap()) {
+		return nil
+	}
+	curPrefix, err := netip.ParsePrefix(strings.TrimSpace(mp.RouteDestinationPrefix))
+	if err != nil || !curPrefix.IsValid() {
+		return NewNetIPAddressError(NetIPAddressErrorMgmtUnknown,
+			fmt.Sprintf("cannot determine the current management route for this SSH session, refusing %s of %s on interface %q (index %d) fail-closed: its connected prefix %s covers the management client IP %s but the current route destination prefix %q is unparsable, so whether it would hijack the SSH return path cannot be determined. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+				op, ip, alias, ifIdx, candidate, mp.ClientIP, mp.RouteDestinationPrefix, host),
+			nil, baseContext())
+	}
+	if curPrefix.Addr().Is4In6() || !curPrefix.Contains(mp.ClientIP.Unmap()) {
+		return NewNetIPAddressError(NetIPAddressErrorMgmtUnknown,
+			fmt.Sprintf("cannot determine the current management route for this SSH session, refusing %s of %s on interface %q (index %d) fail-closed: its connected prefix %s covers the management client IP %s but the current route destination prefix %q is probe-inconsistent (a 4-in-6 prefix, or a prefix that does not contain the management client IP), so comparing prefix lengths against it cannot determine whether it would hijack the SSH return path. Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+				op, ip, alias, ifIdx, candidate, mp.ClientIP, mp.RouteDestinationPrefix, host),
+			nil, baseContext())
+	}
+	if candidate.Bits() < curPrefix.Bits() {
+		return nil
+	}
+	if candidate.Masked() == curPrefix.Masked() &&
+		ifIdx == mp.RouteInterfaceIndex &&
+		sameNetIPAddressOnLinkHop(mp.RouteNextHop, "") {
+		return nil
+	}
+	return NewNetIPAddressError(NetIPAddressErrorMgmtAtRisk,
+		fmt.Sprintf("refusing %s of %s on interface %q (index %d): its connected prefix %s would hijack the return path of this SSH session (client %s, currently via %s next hop %q interface %d). Set unsafe_skip_management_check = true to proceed anyway; the host must stay reachable at the provider host address %q afterwards or the apply will hang and fail.",
+			op, ip, alias, ifIdx, candidate, mp.ClientIP, strings.TrimSpace(mp.RouteDestinationPrefix), mp.RouteNextHop, mp.RouteInterfaceIndex, host),
+		nil, baseContext())
 }
 
 // checkNetIPAddressManagementTouches refuses the operation when the resolved
@@ -279,6 +421,16 @@ func checkNetIPAddressManagementTouches(op, alias, host string, ip netip.Addr, m
 // the management address, or when the management path cannot be determined.
 // It must run before any mutation; nothing is applied when it returns an
 // error. Set unsafeSkip to bypass via unsafe_skip_management_check.
+//
+// Delete deliberately uses only this exact-address check, not the
+// connected-route hijack check. That exact-ServerIP check still
+// protects the management address itself. Deleting the sole owner of
+// a connected route that Find-NetRoute selected could nevertheless
+// drop this SSH session mid-delete; that is recoverable — ServerIP is
+// untouched and reconnect works, and deleting a gone address is a
+// no-op success. A route-owner delete guard mirroring net_route is a
+// follow-up outside #616 scope. Create and Update run the hijack
+// check against the same single probe after this exact check.
 func (n *NetIPAddressClientImpl) ensureNetIPAddressManagementSafe(ctx context.Context, op, alias string, ip netip.Addr, unsafeSkip bool) error {
 	mp, err := n.resolveNetIPAddressManagementPath(ctx, op, alias, ip, unsafeSkip)
 	if err != nil {
@@ -426,6 +578,9 @@ func (n *NetIPAddressClientImpl) Create(ctx context.Context, input NetIPAddressI
 		return nil, false, err
 	}
 	if err := checkNetIPAddressManagementTouches("create", alias, n.c.cfg.Host, addr, mp); err != nil {
+		return nil, false, err
+	}
+	if err := checkNetIPAddressConnectedRouteHijack("create", alias, n.c.cfg.Host, addr, input.PrefixLength, ifIdx, mp); err != nil {
 		return nil, false, err
 	}
 
@@ -671,6 +826,9 @@ func (n *NetIPAddressClientImpl) Update(ctx context.Context, interfaceAlias, ipA
 		return nil, false, err
 	}
 	if err := checkNetIPAddressManagementTouches("update", alias, n.c.cfg.Host, addr, mp); err != nil {
+		return nil, false, err
+	}
+	if err := checkNetIPAddressConnectedRouteHijack("update", alias, n.c.cfg.Host, addr, prefixLength, ifIdx, mp); err != nil {
 		return nil, false, err
 	}
 

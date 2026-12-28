@@ -129,7 +129,12 @@ func windowsNetIPAddressSchemaDefinition(ctx context.Context) schema.Schema {
 			"`windows_net_route`, which would otherwise fight over an address this resource does not own.\n\n" +
 			"Safety — managing the management interface: every mutating operation consults a management-path " +
 			"guard that refuses, fail-closed, to remove or alter the address the provider's own SSH session " +
-			"arrived on (or the route carrying it). When the path cannot be determined the operation is " +
+			"arrived on (or the route carrying it). Create or Update is likewise refused " +
+			"(`management_path_at_risk`) when the connected prefix of the new or widened address would " +
+			"cover the SSH client IP and win route selection over the current management route — " +
+			"refusal also covers equal-length ties where the connected route metric is unknown, and " +
+			"the decision uses a probe snapshot taken before the change. " +
+			"When the path cannot be determined the operation is " +
 			"refused as well. `unsafe_skip_management_check` bypasses the guard entirely: the change may " +
 			"apply and still end in an apply error (transport lost, timeout), and the host must stay " +
 			"reachable at the provider `host` address afterwards. " +
