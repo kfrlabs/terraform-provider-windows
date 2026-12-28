@@ -429,12 +429,109 @@ function Get-CertificateKeyTypeName([object]$C) {
   return 'unknown'
 }
 
-# Get-CertificateAllStoreKeyedPublicKeys enumerates every enumerable
+# Get-CertificateKeyContainerIdentity returns a stable identity for the
+# persisted key container backing a certificate, or '' when that identity
+# cannot be observed. It never invents one: an empty/inaccessible container
+# or unique name, provider, type or scope yields ''. CSP identity is
+# provider+type+scope+container name from CspKeyContainerInfo; CNG identity
+# is KSP provider+scope+UniqueName from a persisted CngKey (own object
+# first, then the typed RSA/ECDSA accessor). Components are lower-cased and
+# URI-escaped so the '|' separators are unambiguous and the identity can be
+# parsed back by Test-CertificateKeyContainerAbsent. A CNG key explicitly
+# reported non-persisted/ephemeral has no container identity: the typed RSA
+# accessor can materialise such a handle for a legacy-CSP key (F01), and
+# trusting its name would fabricate a distinct container.
+function ConvertTo-CertificateIdentityPart([string]$Value) {
+  return [Uri]::EscapeDataString($Value.Trim().ToLowerInvariant())
+}
+function Get-CngKeyContainerIdentity([object]$Key) {
+  if ($null -eq $Key -or -not ($Key -is [Security.Cryptography.CngKey])) { return '' }
+  try {
+    $persistedProp = $Key.PSObject.Properties['IsPersisted']
+    if ($null -ne $persistedProp -and -not [bool]$Key.IsPersisted) { return '' }
+    $ephemeralProp = $Key.PSObject.Properties['IsEphemeral']
+    if ($null -ne $ephemeralProp -and [bool]$Key.IsEphemeral) { return '' }
+    $uniqueName = [string]$Key.UniqueName
+    $providerName = ''
+    if ($null -ne $Key.Provider) { $providerName = [string]$Key.Provider.Provider }
+    if ([string]::IsNullOrWhiteSpace($uniqueName) -or [string]::IsNullOrWhiteSpace($providerName)) { return '' }
+    $isMachineKey = $null
+    try { $isMachineKey = $Key.IsMachineKey } catch { $isMachineKey = $null }
+    if ($null -eq $isMachineKey) { return '' }
+    $scope = 'user'
+    if ([bool]$isMachineKey) { $scope = 'machine' }
+    return ('cng|' + (ConvertTo-CertificateIdentityPart $providerName) + '|' + $scope + '|' + (ConvertTo-CertificateIdentityPart $uniqueName))
+  } catch { return '' }
+}
+function Get-CspKeyContainerIdentity([object]$Info) {
+  if ($null -eq $Info) { return '' }
+  try {
+    $containerName = [string]$Info.ContainerName
+    $providerName = [string]$Info.ProviderName
+    $providerType = [int]$Info.ProviderType
+    if ([string]::IsNullOrWhiteSpace($containerName) -or [string]::IsNullOrWhiteSpace($providerName) -or $providerType -le 0) { return '' }
+    $machineKeyStore = $null
+    try { $machineKeyStore = $Info.MachineKeyStore } catch { $machineKeyStore = $null }
+    if ($null -eq $machineKeyStore) { return '' }
+    $scope = 'user'
+    if ([bool]$machineKeyStore) { $scope = 'machine' }
+    return ('csp|' + (ConvertTo-CertificateIdentityPart $providerName) + '|' + [string]$providerType + '|' + $scope + '|' + (ConvertTo-CertificateIdentityPart $containerName))
+  } catch { return '' }
+}
+function Get-CertificateKeyContainerIdentity([object]$C, [string]$StoreLocation = '') {
+  if ($null -eq $C) { return '' }
+  $ownPk = $null
+  try { $ownPk = $C.PrivateKey } catch { $ownPk = $null }
+  if ($null -ne $ownPk) {
+    $identity = Get-CngKeyContainerIdentity $ownPk
+    if ($identity -ne '') { return $identity }
+    $ownKey = $null
+    try { $ownKey = $ownPk.Key } catch { $ownKey = $null }
+    $identity = Get-CngKeyContainerIdentity $ownKey
+    if ($identity -ne '') { return $identity }
+    $ownInfo = $null
+    try { $ownInfo = $ownPk.CspKeyContainerInfo } catch { $ownInfo = $null }
+    $identity = Get-CspKeyContainerIdentity $ownInfo
+    if ($identity -ne '') { return $identity }
+  }
+  $rsa = $null
+  try { $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($C) } catch { $rsa = $null }
+  if ($null -ne $rsa) {
+    $rsaKey = $null
+    try { $rsaKey = $rsa.Key } catch { $rsaKey = $null }
+    $identity = Get-CngKeyContainerIdentity $rsaKey
+    if ($identity -ne '') { return $identity }
+    $rsaInfo = $null
+    try { $rsaInfo = $rsa.CspKeyContainerInfo } catch { $rsaInfo = $null }
+    $identity = Get-CspKeyContainerIdentity $rsaInfo
+    if ($identity -ne '') { return $identity }
+  }
+  $ecdsa = $null
+  try { $ecdsa = [Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($C) } catch { $ecdsa = $null }
+  if ($null -ne $ecdsa) {
+    $ecdsaKey = $null
+    try { $ecdsaKey = $ecdsa.Key } catch { $ecdsaKey = $null }
+    $identity = Get-CngKeyContainerIdentity $ecdsaKey
+    if ($identity -ne '') { return $identity }
+    $ecdsaInfo = $null
+    try { $ecdsaInfo = $ecdsa.CspKeyContainerInfo } catch { $ecdsaInfo = $null }
+    $identity = Get-CspKeyContainerIdentity $ecdsaInfo
+    if ($identity -ne '') { return $identity }
+  }
+  return ''
+}
+
+# Get-CertificateAllStoreKeyedSnapshot enumerates every enumerable
 # certificate store in both locations (Cert: provider discovery, so custom
 # stores are included, and the target store is always included) and returns
-# the public keys of certificates that carry a private key (#686
-# cross-store widening of the #612 sharing guard; returning via the unary
-# comma keeps a single-element or empty result an array for the caller).
+# a hashtable snapshot of the certificates that carry a private key (#686
+# cross-store widening of the #612 sharing guard): PublicKeys (every keyed
+# public key), Identities (known key-container identities) and
+# UnknownIdentityPublicKeys (public keys whose container identity could not
+# be observed). The identity split is what lets the cleanup guard delete a
+# distinct duplicate container carrying the same key as a stored certificate
+# while still failing closed when a same-key stored certificate's container
+# is unknown and might be the candidate's own.
 # Any Cert: discovery failure, store-open or public-key read failure
 # throws so the caller fails closed (skips every deletion and reports the
 # candidates) instead of deleting a key that a certificate in an
@@ -444,8 +541,10 @@ function Get-CertificateKeyTypeName([object]$C) {
 # genuinely keyless stored certificate never protects a candidate, which
 # is what lets the already_exists keyless-leaf path remove its
 # just-imported container deterministically.
-function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName) {
+function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$TargetName, [object[]]$CandidatePublicKeys = @()) {
   $keyed = @()
+  $identities = @()
+  $unknownIdentityPublicKeys = @()
   foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     $names = @()
     # Discovery failure throws (fail closed, #686 review): narrowing to
@@ -470,12 +569,24 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
           $pk = $c.GetPublicKeyString()
           $hasKey = $false
           try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }
-          if ($hasKey) { $keyed += $pk }
+          if ($hasKey) {
+            $keyed += $pk
+            # Identity-probe only stored certificates sharing a
+            # candidate public key: probing every private key in
+            # every store could touch smart-card/TPM keys the cleanup
+            # has no business opening, and only same-key containers
+            # can protect a candidate.
+            if ($CandidatePublicKeys -contains $pk) {
+              $identity = ''
+              try { $identity = [string](Get-CertificateKeyContainerIdentity $c $loc) } catch { $identity = '' }
+              if ($identity -ne '') { $identities += $identity } else { $unknownIdentityPublicKeys += $pk }
+            }
+          }
         }
       } finally { try { $st.Close() } catch { } }
     }
   }
-  return ,$keyed
+  return @{ PublicKeys = $keyed; Identities = $identities; UnknownIdentityPublicKeys = $unknownIdentityPublicKeys }
 }
 
 # Test-CertificateRSAKeyAbsentManaged is the pure-managed absence proof
@@ -517,12 +628,12 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
   $rsaPub = $null
   try { $rsaPub = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert) } catch { $rsaPub = $null }
   if ($null -eq $rsaPub) {
-    return @{ Absent = $false; Reason = 'step=managed-non-rsa;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
+    return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=managed-non-rsa;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
   }
   $modB64 = ''
   try { $modB64 = [Convert]::ToBase64String($rsaPub.ExportParameters($false).Modulus) } catch { $modB64 = '' }
   if ($modB64 -eq '') {
-    return @{ Absent = $false; Reason = 'step=managed-pubkey;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
+    return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=managed-pubkey;hresult=0x00000000;capiSeen=0;capiSkipped=0;cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' }
   }
   $managedDir = ''
   $managedFlags = [Security.Cryptography.CspProviderFlags]::UseUserKeyStore
@@ -542,7 +653,7 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
   } catch {
     $managedEnumEx = ''
     try { $managedEnumEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $managedEnumEx = 'unreadable' }
-    return @{ Absent = $false; Reason = ('step=managed-enum;hresult=0xFFFFFFFF;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=;ex=' + $managedEnumEx) }
+    return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=managed-enum;hresult=0xFFFFFFFF;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=;ex=' + $managedEnumEx) }
   }
   foreach ($managedName in $managedNames) {
     $managedFresh = $null
@@ -558,7 +669,7 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
       } else {
         $seen = $seen + 1
         if ($managedMod -eq $modB64) {
-          return @{ Absent = $false; Reason = ('step=managed-match;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' + $managedName) }
+          return @{ Absent = $false; State = 'present'; Reason = ('step=managed-match;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=' + $managedName) }
         }
       }
     } catch {
@@ -572,15 +683,15 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
     # container might carry the modulus. Callers can still satisfy
     # the proof gate through the PInvoke superset proof alone,
     # which is consulted first.
-    return @{ Absent = $false; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
+    return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
   }
-  return @{ Absent = $true; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
+  return @{ Absent = $true; State = 'absent'; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
 }
 
 # Test-KeyAbsentPositiveMatch reports whether a
 # Confirm-CertificateKeyAbsent result positively matched a container
 # carrying the certificate modulus. Confirm exposes no structured
-# match field — only Absent and a Reason string whose leading step
+# match field — only Absent/State and a Reason string whose leading step
 # field (formatted by Format-KeyAbsentReason) names the outcome: its
 # only positive-match steps are capi-match (a container in one of
 # the four standard CAPI RSA providers) and cng-match (a CNG key in
@@ -595,9 +706,13 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
 # Strong-provider-only enumeration cannot see.
 function Test-KeyAbsentPositiveMatch([object]$Proof) {
   if ($null -eq $Proof) { return $false }
+  $state = ''
+  try { $state = [string]$Proof.State } catch { $state = '' }
+  if ($state -eq 'present') { return $true }
+  if ($state -eq 'absent' -or $state -eq 'indeterminate') { return $false }
   $reason = ''
   try { $reason = [string]$Proof.Reason } catch { $reason = '' }
-  return ($reason -match '^step=(capi-match|cng-match)(;|$)')
+  return ($reason -match '^step=(capi-match|cng-match|managed-match)(;|$)')
 }
 
 # Remove-CertificatePrivateKey returns a structured outcome (#686):
@@ -628,8 +743,8 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # RSA-modulus eligibility, not an own-object type probe — lab run
 # 2612280734, F07), dropping persistence and Clear()/Dispose(); a
 # modulus-matched container that survives that in-session is
-# escalated through guarded certutil -delkey and then deletion of
-# the matched existing keyset file, each step recorded, before any
+# escalated through guarded certutil -delkey, each step recorded,
+# before any
 # 'deleted' claim is arbitrated by the proof gate below.
 # Only when no existing container matches the modulus does deletion
 # fall through to the pre-existing routes: a legacy CSP own object
@@ -642,11 +757,19 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # trusting the typed handle.
 #
 # Proof gate (RSA only): 'deleted' is returned only after an absence
-# proof shows no container still carries the certificate's RSA modulus
-# in the store keyset (the helpers are RSA-only by design — non-RSA
-# keys are never proven absent — so the gate is scoped by the same
-# GetRSAPublicKey probe they use). The primary proof is
-# Confirm-CertificateKeyAbsent, but on the lab host that PInvoke
+# proof. The primary proof is targeted: the container identity
+# captured before deletion (Get-CertificateKeyContainerIdentity) is
+# verified absent by Test-CertificateKeyContainerAbsent, so an
+# unreadable third-party container cannot veto a proven deletion and
+# a distinct duplicate container is proven gone even while a stored
+# certificate carrying the same key remains. When the identity is
+# unknown or the targeted proof is present/indeterminate, the gate
+# falls back to the global proofs: Confirm-CertificateKeyAbsent
+# (tri-state present/absent/indeterminate; absent only on a complete
+# enumeration with no match and no indeterminate item) and the managed
+# enumeration below. The global helpers are RSA-only by design —
+# non-RSA keys are never proven absent — so the gate is scoped by the
+# same GetRSAPublicKey probe they use. On the lab host the PInvoke
 # enumeration throws on every call inside the provider's persistent
 # session and the exception used to be discarded behind a constant
 # sentinel reason (round 2, F05): the gate now captures the exception
@@ -672,8 +795,10 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # every proof fails the
 # alternate route is attempted best-effort (a fresh own-object
 # deletion, or the typed persisted-CNG deletion, whichever the primary
-# route did not use) and re-proven; only a proven absence returns
-# 'deleted', otherwise the helper throws so callers record a
+# route did not use) and re-proven (targeted identity first, then the
+# global proofs); only a proven absence returns 'deleted', otherwise
+# the helper throws — distinguishing a proven-present container from
+# an unproven absence — so callers record a
 # cleanup/key-deletion failure instead of trusting a silent no-op
 # Delete(). The gate lives here so both callers benefit: the PFX
 # create cleanup and the remove script (whose own
@@ -699,6 +824,15 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # ECDsaCng wraps, and a genuinely ephemeral EC key has no persisted
 # container to orphan. A failed typed/own ECDSA deletion still throws.
 function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
+  # Capture the persisted container identity before any deletion route
+  # runs: the proof gate verifies this precise container afterwards
+  # (Test-CertificateKeyContainerAbsent), so a third-party container the
+  # global enumeration cannot read cannot veto a proven deletion, and a
+  # distinct duplicate container can be proven gone even while a stored
+  # certificate carrying the same key remains. '' means unknown and the
+  # gate falls back to the global proofs.
+  $containerIdentity = ''
+  try { $containerIdentity = [string](Get-CertificateKeyContainerIdentity $C $StoreLocation) } catch { $containerIdentity = '' }
   # Capture the cert's own key object before any typed accessor runs:
   # the typed accessors may materialise a different (ephemeral) key
   # object than the one backing the cert (F01 above).
@@ -751,9 +885,10 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   # Clear()/Dispose() run; the matched container is then re-checked
   # in-session (existing file plus reopened modulus) because fresh
   # Clear() efficacy in this persistent session is unproven, and a
-  # container that survives is escalated in order: guarded certutil
-  # -delkey by the modulus-matched container name, then deletion of
-  # the modulus-matched existing keyset file. Every escalation step
+  # container that survives is escalated through guarded certutil
+  # -delkey by the modulus-matched container name. The keyset file is
+  # never deleted directly: removing the file is not removing the key
+  # and can leave an invalid keyset registration behind. Every step
   # is recorded in the proof reason and never throws raw here. The
   # route claims 'deleted'
   # only when at least one container matched AND absence is then
@@ -879,7 +1014,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
             # Microsoft certutil reference lists -user and -csp
             # among the -delkey options). A missing tool, a launch
             # failure or a non-zero result code is recorded and never
-            # thrown raw here: escalation (b) and the proof gate
+            # thrown raw here: the proof gate
             # below still arbitrate.
             try {
               $certutilCmd = Get-Command certutil.exe -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -897,30 +1032,6 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
               $certutilEx = ''
               try { $certutilEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $certutilEx = 'unreadable' }
               $freshEscalationParts += ('certutilEx=' + $certutilEx + ';name=' + [string]$candidateName)
-            }
-            # Escalation (b), last resort: delete the
-            # modulus-matched EXISTING keyset file only. Safe
-            # because identity is the modulus match proven this
-            # call and the path was enumerated from the keyset
-            # directory this call (re-checked immediately before
-            # deletion) — never a filename alone and never a blind
-            # derived path. The session account owns MachineKeys
-            # through the administrators group on the lab host
-            # (runner Remove-Item proof), so this NTFS delete does
-            # not depend on CSP handle semantics in this session.
-            if ([System.IO.File]::Exists($matchedPath)) {
-              try {
-                [System.IO.File]::Delete($matchedPath)
-                if ([System.IO.File]::Exists($matchedPath)) {
-                  $freshEscalationParts += ('fileDelete=stillPresent;name=' + [string]$candidateName)
-                } else {
-                  $freshEscalationParts += ('fileDelete=removed;name=' + [string]$candidateName)
-                }
-              } catch {
-                $fileDeleteEx = ''
-                try { $fileDeleteEx = ([string]$_.Exception.Message -replace '[\r\n;]+', ' ') } catch { $fileDeleteEx = 'unreadable' }
-                $freshEscalationParts += ('fileDeleteEx=' + $fileDeleteEx + ';name=' + [string]$candidateName)
-              }
             }
           }
         } elseif ($null -ne $fresh) {
@@ -943,6 +1054,15 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
           try { $freshConfirmExType = [string]$_.Exception.GetType().FullName } catch { }
           $freshConfirmEx = ('step=confirm-exception;ex=' + $freshConfirmExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
         }
+        $freshTargeted = $null
+        if ($containerIdentity -ne '') {
+          try { $freshTargeted = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $freshTargeted = $null }
+        }
+        if ((($null -ne $freshTargeted) -and ([string]$freshTargeted.State -eq 'absent')) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))) {
+          $deleted = $true
+          $routeUsed = 'fresh-csp'
+          return 'deleted'
+        }
         $freshProof = $null
         try { $freshProof = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch { $freshProof = $null }
         if (((($null -ne $freshConfirm) -and ($freshConfirm.Absent -eq $true)) -or ((($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))))) {
@@ -951,6 +1071,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
           return 'deleted'
         }
         if (($null -ne $freshProof) -and ($null -ne $freshProof.Reason)) { $freshProofReason = [string]$freshProof.Reason }
+        if (($null -ne $freshTargeted) -and ($null -ne $freshTargeted.Reason)) { $freshProofReason = ($freshProofReason + ';targeted=' + [string]$freshTargeted.Reason) }
         if ($freshConfirmEx -ne '') { $freshProofReason = ($freshProofReason + ';confirmEx=' + $freshConfirmEx) }
         if ($freshEscalationReason -ne '') { $freshProofReason = ($freshProofReason + ';' + $freshEscalationReason) }
       }
@@ -1074,6 +1195,19 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     if ([string]::IsNullOrWhiteSpace([string]$StoreLocation)) {
       throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent (the key may remain in the host key store)'
     }
+    # Targeted identity proof first: when the precise container captured
+    # before deletion is proven absent, the deletion is proven — a
+    # third-party container the global enumeration cannot read (State
+    # indeterminate) must not fail this destroy/cleanup, and a stored
+    # certificate carrying the same key in a distinct container is not a
+    # positive match against this candidate. Present/indeterminate/
+    # unknown identity falls through to the global proofs and alternate
+    # routes below.
+    $targeted = $null
+    if ($containerIdentity -ne '') {
+      try { $targeted = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $targeted = $null }
+      if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent')) { return 'deleted' }
+    }
     $absent = $null
     $confirmEx = ''
     try { $absent = Confirm-CertificateKeyAbsent $C $StoreLocation } catch {
@@ -1117,6 +1251,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     if (($null -ne $absent) -and ($null -ne $absent.Reason)) { $proofReason = [string]$absent.Reason }
     if (($null -ne $managed) -and ($null -ne $managed.Reason)) { $proofReason = [string]$managed.Reason }
     if ($freshProofReason -ne '') { $proofReason = $freshProofReason }
+    if (($null -ne $targeted) -and ($null -ne $targeted.Reason)) { $proofReason = ($proofReason + ';targeted=' + [string]$targeted.Reason) }
     if ($confirmEx -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmEx) }
     if ($managedEx -ne '') { $proofReason = ($proofReason + ';managedEx=' + $managedEx) }
     # The primary route left a container behind (or absence is
@@ -1163,8 +1298,14 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         }
       }
     } catch { }
+    $targetedAfterAlt = $null
+    if ($containerIdentity -ne '') {
+      try { $targetedAfterAlt = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $targetedAfterAlt = $null }
+      if (($null -ne $targetedAfterAlt) -and ([string]$targetedAfterAlt.State -eq 'absent')) { return 'deleted' }
+    }
     $absentAfterAlt = $null
     $confirmExAfterAlt = ''
+    $managedAfterAlt = $null
     try { $absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation } catch {
       $confirmExAfterAltType = 'unknown'
       try { $confirmExAfterAltType = [string]$_.Exception.GetType().FullName } catch { }
@@ -1177,7 +1318,6 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     # and — like the first check — it applies only when that re-proof
     # did not positively match.
     if ($cspScoped) {
-      $managedAfterAlt = $null
       $managedExAfterAlt = ''
       try { $managedAfterAlt = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch {
         $managedExAfterAltType = 'unknown'
@@ -1205,7 +1345,15 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         $remediationHint = ' Manual remediation: inspect the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), identify the modulus-matched container and delete it with certutil -delkey by container name, then retry.'
       }
     }
-    throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')' + $remediationHint)
+    if (($null -ne $targetedAfterAlt) -and ($null -ne $targetedAfterAlt.Reason)) { $proofReason = ($proofReason + ';targeted=' + [string]$targetedAfterAlt.Reason) }
+    # Distinguish a proven-present container from an unproven absence:
+    # an indeterminate enumeration (unreadable third-party containers,
+    # provider errors) must never be reported as 'still present'.
+    $finalProofState = 'indeterminate'
+    if ((Test-KeyAbsentPositiveMatch $absentAfterAlt) -or (Test-KeyAbsentPositiveMatch $managedAfterAlt) -or (($null -ne $targetedAfterAlt) -and ([string]$targetedAfterAlt.State -eq 'present'))) { $finalProofState = 'present' }
+    $proofVerdict = 'absence of the key container could not be proven after deletion'
+    if ($finalProofState -eq 'present') { $proofVerdict = 'key container still present after deletion' }
+    throw ('unable to delete the RSA private key: ' + $proofVerdict + ' (proof: ' + $proofReason + ';state=' + $finalProofState + ')' + $remediationHint)
   }
   if ($deleted) { return 'deleted' }
   if ($ecdsaSeen) { throw 'unable to delete the ECDSA private key (unsupported provider)' }
@@ -1239,43 +1387,41 @@ func certificateKeyFlags(location string, exportable bool) string {
 
 // psCertificateKeyAbsent defines Confirm-CertificateKeyAbsent, the F15
 // proof that a private key is really gone (deleted out-of-band) before
-// the remove script skips key deletion. It compares the certificate
-// public RSA modulus against every CAPI container of the four standard
-// RSA providers plus every CNG key of the Software KSP (required) and
-// the Platform KSP (optional, documented skip on hosts without TPM).
-// Any doubt returns Absent = $false (fail-closed): a present-but
-// unopenable key stays a loud key_delete_failed (F14 guard) and non-RSA
-// keys are never proven absent. BCRYPT_RSAKEYBLOB layout: cbPublicExp
-// at offset 8, modulus (big endian, like .NET Modulus) at 24 + cbExp.
-// CAPI PUBLICKEYBLOB layout: bit length at offset 12, modulus (little
-// endian) at offset 20, reversed before compare. Any enumeration error
-// (even on the optional KSP) is fail-closed, never a silent skip.
+// the remove script skips key deletion, plus the targeted
+// Test-CertificateKeyContainerAbsent identity proof. Confirm compares
+// the certificate public RSA modulus against every CAPI container of
+// the four standard RSA providers plus every CNG key of the Software
+// KSP (required) and the Platform KSP (optional, documented skip on
+// hosts without TPM). The result is tri-state: State 'present' only on
+// a positive modulus match, 'absent' (Absent = $true) only when the
+// enumeration completed with no match and no indeterminate item, and
+// 'indeterminate' otherwise (per-container/key errors are counted as
+// skipped/indeterminate and enumeration continues instead of aborting
+// on the first unreadable third-party container). Indeterminate is
+// fail-closed for absence claims but must never be reported as proof
+// the key is still present. Non-RSA keys are never proven absent.
+// BCRYPT_RSAKEYBLOB layout: cbPublicExp at offset 8, modulus (big
+// endian, like .NET Modulus) at 24 + cbExp. CAPI PUBLICKEYBLOB layout:
+// bit length at offset 12, modulus (little endian) at offset 20,
+// reversed before compare.
 const psCertificateKeyAbsent = `
 function Format-KeyAbsentReason([string]$Step, [string]$Hr, [int]$capiSeen, [int]$capiSkipped, [int]$cngSeen, [int]$cngSkipped, [int]$nonRsaSkipped, [bool]$skippedPlatform, [string]$Match) {
   return ('step=' + $Step + ';hresult=' + $Hr + ';capiSeen=' + $capiSeen + ';capiSkipped=' + $capiSkipped + ';cngSeen=' + $cngSeen + ';cngSkipped=' + $cngSkipped + ';nonRsaSkipped=' + $nonRsaSkipped + ';skippedPlatform=' + $skippedPlatform + ';match=' + $Match)
 }
 
-function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
-  $capiSeen = 0
-  $capiSkipped = 0
-  $cngSeen = 0
-  $cngSkipped = 0
-  $nonRsaSkipped = 0
-  $skippedPlatform = $false
-  $rsaPub = $null
-  try { $rsaPub = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert) } catch { $rsaPub = $null }
-  if ($null -eq $rsaPub) {
-    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'non-rsa' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
-  }
-  $pubB64 = ''
-  try { $pubB64 = [Convert]::ToBase64String($rsaPub.ExportParameters($false).Modulus) } catch { $pubB64 = '' }
-  if ($pubB64 -eq '') {
-    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'pubkey' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
-  }
+function New-KeyAbsentResult([string]$State, [string]$Reason) {
+  return @{ Absent = ($State -eq 'absent'); State = $State; Reason = ($Reason + ';state=' + $State) }
+}
+
+# Initialize-CertificateKeyNative loads the PInvoke surface shared by
+# Confirm-CertificateKeyAbsent and Test-CertificateKeyContainerAbsent
+# exactly once per session; $false means the native proof is
+# unavailable (callers report indeterminate, never absent).
+function Initialize-CertificateKeyNative {
   try {
     $known = ([System.Management.Automation.PSTypeName]'WinCertKeyAbsentNative').Type
     if ($null -eq $known) {
-      $nativeSrc = @"
+  $nativeSrc = @"
 using System;
 using System.Runtime.InteropServices;
 public class WinCertKeyAbsentKeyName {
@@ -1317,12 +1463,36 @@ public static class WinCertKeyAbsentNative {
   public static extern int NCryptFreeBuffer(IntPtr pvInput);
 }
 "@
-      Add-Type -TypeDefinition $nativeSrc -Language CSharp
+  Add-Type -TypeDefinition $nativeSrc -Language CSharp
     }
-  } catch {
-    return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'native-load' '0xFFFFFFFF' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+    return $true
+  } catch { return $false }
+}
+
+function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
+  $capiSeen = 0
+  $capiSkipped = 0
+  $cngSeen = 0
+  $cngSkipped = 0
+  $nonRsaSkipped = 0
+  $skippedPlatform = $false
+  $indeterminate = 0
+  $firstIndeterminate = ''
+  $rsaPub = $null
+  try { $rsaPub = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Cert) } catch { $rsaPub = $null }
+  if ($null -eq $rsaPub) {
+    return (New-KeyAbsentResult 'indeterminate' (Format-KeyAbsentReason 'non-rsa' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ''))
+  }
+  $pubB64 = ''
+  try { $pubB64 = [Convert]::ToBase64String($rsaPub.ExportParameters($false).Modulus) } catch { $pubB64 = '' }
+  if ($pubB64 -eq '') {
+    return (New-KeyAbsentResult 'indeterminate' (Format-KeyAbsentReason 'pubkey' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ''))
+  }
+  if (-not (Initialize-CertificateKeyNative)) {
+    return (New-KeyAbsentResult 'indeterminate' (Format-KeyAbsentReason 'native-load' '0xFFFFFFFF' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ''))
   }
   $PROV_RSA_FULL = 1
+  $PROV_RSA_AES = 24
   $CRYPT_VERIFYCONTEXT = 0xF0000000
   $CRYPT_MACHINE_KEYSET = 0x20
   $PP_ENUMCONTAINERS = 2
@@ -1334,10 +1504,11 @@ public static class WinCertKeyAbsentNative {
   # NCrypt status codes are signed HRESULTs (int) while the CAPI
   # GetLastError comparisons below use unsigned values: reinterpret
   # the signed codes bit-wise instead of casting. Casting a negative
-  # HRESULT to [uint32] throws 'Cannot convert value "-2146893781"
+  # HRESULT to [uint32] throws 'Cannot convert value "-2146893782"
   # to type "System.UInt32"' and killed every in-session Confirm call
   # (lab rerun2 at eabbae4), so the PInvoke proof could never report
-  # absence. Signed decimals: 0x8009002B, 0x80090016, 0x80090003.
+  # absence. Signed decimals: 0x8009002A (NTE_NO_MORE_ITEMS),
+  # 0x80090016 (NTE_BAD_KEYSET), 0x80090003 (NTE_BAD_KEY).
   # The same signed/unsigned trap applies to the CryptAcquireContext
   # dwFlags parameter: CRYPT_VERIFYCONTEXT (0xF0000000) is a negative
   # PS Int32 and converting it to a uint parameter throws the same
@@ -1347,23 +1518,36 @@ public static class WinCertKeyAbsentNative {
   # All other uint PInvoke parameters in this block receive small
   # positive values only (provider type, key specs, zero flags,
   # length locals filled with name/blob sizes) and stay uint.
-  $NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)
+  $NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893782), 0)
   $NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)
   $NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)
   $ERROR_NO_MORE_ITEMS = 259
+  # Provider name/type pairs: Base/Enhanced/Strong are PROV_RSA_FULL
+  # (1); the Enhanced RSA and AES provider is PROV_RSA_AES (24).
+  # Opening it as type 1 fails per-container on hosts where its
+  # containers are registered under type 24.
   $capiProviders = @(
-    'Microsoft Base Cryptographic Provider v1.0',
-    'Microsoft Enhanced Cryptographic Provider v1.0',
-    'Microsoft Strong Cryptographic Provider',
-    'Microsoft Enhanced RSA and AES Cryptographic Provider'
+    @{ Name = 'Microsoft Base Cryptographic Provider v1.0'; Type = $PROV_RSA_FULL },
+    @{ Name = 'Microsoft Enhanced Cryptographic Provider v1.0'; Type = $PROV_RSA_FULL },
+    @{ Name = 'Microsoft Strong Cryptographic Provider'; Type = $PROV_RSA_FULL },
+    @{ Name = 'Microsoft Enhanced RSA and AES Cryptographic Provider'; Type = $PROV_RSA_AES }
   )
   $openFlags = 0
-  if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET }
-  foreach ($prov in $capiProviders) {
+  # NCRYPT_MACHINE_KEY_FLAG: without it NCryptEnumKeys/NCryptOpenKey
+  # address CurrentUser keys even for a LocalMachine certificate. The
+  # flag belongs on those two calls, never on
+  # NCryptOpenStorageProvider.
+  $ncryptKeyFlags = 0
+  if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET; $ncryptKeyFlags = 0x20 }
+  foreach ($provEntry in $capiProviders) {
+    $prov = [string]$provEntry.Name
+    $provType = [int]$provEntry.Type
     $hEnum = [IntPtr]::Zero
-    if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hEnum, $null, $prov, $PROV_RSA_FULL, ($openFlags -bor $CRYPT_VERIFYCONTEXT))) {
+    if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hEnum, $null, $prov, $provType, ($openFlags -bor $CRYPT_VERIFYCONTEXT))) {
       $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
-      return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-enum-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+      $indeterminate++; $capiSkipped++
+      if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-enum-open/' + $hr) }
+      continue
     }
     try {
       $iter = $CRYPT_FIRST
@@ -1374,18 +1558,21 @@ public static class WinCertKeyAbsentNative {
           $le = [WinCertKeyAbsentNative]::GetLastError()
           if (($le -eq $NTE_NO_MORE_ITEMS) -or ($le -eq $ERROR_NO_MORE_ITEMS)) { break }
           $hr = ('0x{0:X8}' -f $le)
-          return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-enum' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+          $indeterminate++; $capiSkipped++
+          if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-enum/' + $hr) }
+          break
         }
         $cname = [Text.Encoding]::ASCII.GetString($buf, 0, [int]$len).Trim([char]0)
         $iter = $CRYPT_NEXT
         # Per-container open uses $openFlags (the store keyset) WITHOUT
         # CRYPT_VERIFYCONTEXT so the handle keeps key access rights.
         $hProv = [IntPtr]::Zero
-        if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hProv, $cname, $prov, $PROV_RSA_FULL, $openFlags)) {
+        if (-not [WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hProv, $cname, $prov, $provType, $openFlags)) {
           $le = [WinCertKeyAbsentNative]::GetLastError()
-          if ($le -eq $NTE_BAD_KEYSET) { $capiSkipped++; continue }
           $hr = ('0x{0:X8}' -f $le)
-          return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+          $indeterminate++; $capiSkipped++
+          if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-open/' + $hr) }
+          continue
         }
         $capiSeen++
         try {
@@ -1395,31 +1582,39 @@ public static class WinCertKeyAbsentNative {
               $le = [WinCertKeyAbsentNative]::GetLastError()
               if ($le -eq $NTE_BAD_KEY) { continue }
               $hr = ('0x{0:X8}' -f $le)
-              return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-key' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              $indeterminate++; $capiSkipped++
+              if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-key/' + $hr) }
+              continue
             }
             try {
               $need = [uint32]0
               $qok = [WinCertKeyAbsentNative]::CryptExportKey($hKey, [IntPtr]::Zero, $PUBLICKEYBLOB, 0, $null, [ref]$need)
               if ((-not $qok) -or ($need -lt 21)) {
                 $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $capiSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-export/' + $hr) }
+                continue
               }
               $blob = New-Object byte[] $need
               if (-not [WinCertKeyAbsentNative]::CryptExportKey($hKey, [IntPtr]::Zero, $PUBLICKEYBLOB, 0, $blob, [ref]$need)) {
                 $hr = ('0x{0:X8}' -f [WinCertKeyAbsentNative]::GetLastError())
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $capiSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('capi-export/' + $hr) }
+                continue
               }
               # PUBLICKEYBLOB: BLOBHEADER(8) + RSAPUBKEY(12, bit length at
               # offset 12) + modulus (little endian) at offset 20.
               $bitlen = [BitConverter]::ToUInt32($blob, 12)
               $modlen = [int]($bitlen / 8)
               if (($modlen -le 0) -or ($blob.Length -lt (20 + $modlen))) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $capiSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = 'capi-export/0x00000000' }
+                continue
               }
               $modLE = [byte[]]($blob[20..(20 + $modlen - 1)])
               [Array]::Reverse($modLE)
               if ([Convert]::ToBase64String($modLE) -eq $pubB64) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'capi-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($prov + '/' + $cname)) }
+                return (New-KeyAbsentResult 'present' (Format-KeyAbsentReason 'capi-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($prov + '/' + $cname)))
               }
             } finally {
               [WinCertKeyAbsentNative]::CryptDestroyKey($hKey) | Out-Null
@@ -1434,9 +1629,10 @@ public static class WinCertKeyAbsentNative {
     }
   }
   # H1: the optional Platform KSP may be missing (no TPM) so its open
-  # failure is a documented skip; the required Software KSP open failure
-  # is fail-closed; ANY enumeration error (even on the optional KSP)
-  # is fail-closed, never a silent skip.
+  # failure is a documented skip (skippedPlatform, not indeterminate:
+  # an absent provider holds no keys to miss); the required Software
+  # KSP open failure and any per-key enumeration error count as
+  # indeterminate and enumeration continues with the next key/KSP.
   $kspRequired = 'Microsoft Software Key Storage Provider'
   $kspOptional = 'Microsoft Platform Crypto Provider'
   $ksps = @(
@@ -1449,7 +1645,9 @@ public static class WinCertKeyAbsentNative {
     if ($st -ne 0) {
       $hr = ('0x{0:X8}' -f $st)
       if ($ksp.Required) {
-        return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-open' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+        $indeterminate++; $cngSkipped++
+        if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-open/' + $hr) }
+        continue
       }
       $skippedPlatform = $true
       $cngSkipped++
@@ -1460,33 +1658,41 @@ public static class WinCertKeyAbsentNative {
       try {
         while ($true) {
           $ppName = [IntPtr]::Zero
-          $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, 0)
+          $st = [WinCertKeyAbsentNative]::NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)
           if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }
           if ($st -ne 0) {
             $hr = ('0x{0:X8}' -f $st)
-            return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-enum' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+            $indeterminate++; $cngSkipped++
+            if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-enum/' + $hr) }
+            break
           }
           $cngSeen++
           try {
             $kn = [Runtime.InteropServices.Marshal]::PtrToStructure($ppName, [WinCertKeyAbsentKeyName])
             $hKey = [IntPtr]::Zero
-            $st = [WinCertKeyAbsentNative]::NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, 0)
+            $st = [WinCertKeyAbsentNative]::NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, $ncryptKeyFlags)
             if ($st -ne 0) {
               $hr = ('0x{0:X8}' -f $st)
-              return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-open-key' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+              $indeterminate++; $cngSkipped++
+              if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-open-key/' + $hr) }
+              continue
             }
             try {
               $asz = [int]0
               $st = [WinCertKeyAbsentNative]::NCryptGetProperty($hKey, 'Algorithm Group', $null, 0, [ref]$asz, 0)
               if (($st -ne 0) -or ($asz -le 0)) {
                 $hr = ('0x{0:X8}' -f $st)
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-alg' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-alg/' + $hr) }
+                continue
               }
               $abuf = New-Object byte[] $asz
               $st = [WinCertKeyAbsentNative]::NCryptGetProperty($hKey, 'Algorithm Group', $abuf, $asz, [ref]$asz, 0)
               if ($st -ne 0) {
                 $hr = ('0x{0:X8}' -f $st)
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-alg' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-alg/' + $hr) }
+                continue
               }
               $algo = [Text.Encoding]::Unicode.GetString($abuf, 0, $asz).Trim([char]0)
               if ($algo -ne 'RSA') {
@@ -1497,31 +1703,41 @@ public static class WinCertKeyAbsentNative {
               $st = [WinCertKeyAbsentNative]::NCryptExportKey($hKey, [IntPtr]::Zero, 'RSAPUBLICBLOB', [IntPtr]::Zero, $null, 0, [ref]$need, 0)
               if (($st -ne 0) -or ($need -lt 25)) {
                 $hr = ('0x{0:X8}' -f $st)
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-export/' + $hr) }
+                continue
               }
               $blob = New-Object byte[] $need
               $st = [WinCertKeyAbsentNative]::NCryptExportKey($hKey, [IntPtr]::Zero, 'RSAPUBLICBLOB', [IntPtr]::Zero, $blob, $need, [ref]$need, 0)
               if ($st -ne 0) {
                 $hr = ('0x{0:X8}' -f $st)
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' $hr $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = ('cng-export/' + $hr) }
+                continue
               }
               if ($blob.Length -lt 24) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = 'cng-export/0x00000000' }
+                continue
               }
               # BCRYPT_RSAKEYBLOB: cbPublicExp at offset 8, modulus (big
               # endian) at 24 + cbExp.
               $cbExp = [BitConverter]::ToUInt32($blob, 8)
               $cbMod = [BitConverter]::ToUInt32($blob, 12)
               if (($cbExp -gt 65536) -or ($cbMod -gt 65536) -or ($cbMod -eq 0)) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = 'cng-export/0x00000000' }
+                continue
               }
               $modOff = 24 + $cbExp
               if ($blob.Length -lt ($modOff + $cbMod)) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-export' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+                $indeterminate++; $cngSkipped++
+                if ($firstIndeterminate -eq '') { $firstIndeterminate = 'cng-export/0x00000000' }
+                continue
               }
               $mod = [byte[]]($blob[[int]$modOff..([int]($modOff + $cbMod) - 1)])
               if ([Convert]::ToBase64String($mod) -eq $pubB64) {
-                return @{ Absent = $false; Reason = (Format-KeyAbsentReason 'cng-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($ksp.Name + '/' + $kn.Name)) }
+                return (New-KeyAbsentResult 'present' (Format-KeyAbsentReason 'cng-match' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ($ksp.Name + '/' + $kn.Name)))
               }
             } finally {
               [WinCertKeyAbsentNative]::NCryptFreeObject($hKey) | Out-Null
@@ -1537,8 +1753,90 @@ public static class WinCertKeyAbsentNative {
       [WinCertKeyAbsentNative]::NCryptFreeObject($hKsp) | Out-Null
     }
   }
-  return @{ Absent = $true; Reason = (Format-KeyAbsentReason 'full-enumeration' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') }
+  if ($indeterminate -gt 0) {
+    return (New-KeyAbsentResult 'indeterminate' ((Format-KeyAbsentReason 'indeterminate' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform '') + ';indeterminate=' + $indeterminate + ';first=' + $firstIndeterminate))
+  }
+  return (New-KeyAbsentResult 'absent' (Format-KeyAbsentReason 'full-enumeration' '0x00000000' $capiSeen $capiSkipped $cngSeen $cngSkipped $nonRsaSkipped $skippedPlatform ''))
 }
+
+# Test-CertificateKeyContainerAbsent verifies one precise container
+# identity (Get-CertificateKeyContainerIdentity) by opening exactly
+# that container: State 'absent' only on NTE_BAD_KEYSET (0x80090016),
+# 'present' when the open succeeds, 'indeterminate' for an unknown/
+# malformed identity, native-load failure or any other error. The CSP
+# open passes no CRYPT_NEWKEYSET, so probing an absent container never
+# creates one; CRYPT_SILENT (0x40) and the machine-keyset flag scope
+# it. The CNG open passes NCRYPT_MACHINE_KEY_FLAG (0x20) for machine
+# scope plus NCRYPT_SILENT_FLAG (0x40) on NCryptOpenKey — never on
+# NCryptOpenStorageProvider.
+function Test-CertificateKeyContainerAbsent([string]$Identity) {
+  if ([string]::IsNullOrWhiteSpace($Identity)) {
+    return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-unknown;state=indeterminate' }
+  }
+  if (-not (Initialize-CertificateKeyNative)) {
+    return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-native-load;state=indeterminate' }
+  }
+  $parts = $Identity -split '\|'
+  try {
+    if ($parts.Count -eq 5 -and $parts[0] -eq 'csp') {
+      $providerName = [Uri]::UnescapeDataString($parts[1])
+      $providerType = [int]$parts[2]
+      $containerName = [Uri]::UnescapeDataString($parts[4])
+      if ([string]::IsNullOrWhiteSpace($providerName) -or $providerType -le 0 -or [string]::IsNullOrWhiteSpace($containerName)) {
+        return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-malformed;state=indeterminate' }
+      }
+      $flags = 0x40
+      if ($parts[3] -eq 'machine') { $flags = $flags -bor 0x20 }
+      $hProv = [IntPtr]::Zero
+      if ([WinCertKeyAbsentNative]::CryptAcquireContext([ref]$hProv, $containerName, $providerName, $providerType, $flags)) {
+        [WinCertKeyAbsentNative]::CryptReleaseContext($hProv, 0) | Out-Null
+        return @{ Absent = $false; State = 'present'; Reason = 'step=targeted-present;state=present' }
+      }
+      $le = [WinCertKeyAbsentNative]::GetLastError()
+      $hr = ('0x{0:X8}' -f $le)
+      if ($hr -eq '0x80090016') {
+        return @{ Absent = $true; State = 'absent'; Reason = 'step=targeted-absent;hresult=0x80090016;state=absent' }
+      }
+      return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=targeted-csp-open;hresult=' + $hr + ';state=indeterminate') }
+    }
+    if ($parts.Count -eq 4 -and $parts[0] -eq 'cng') {
+      $providerName = [Uri]::UnescapeDataString($parts[1])
+      $uniqueName = [Uri]::UnescapeDataString($parts[3])
+      if ([string]::IsNullOrWhiteSpace($providerName) -or [string]::IsNullOrWhiteSpace($uniqueName)) {
+        return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-malformed;state=indeterminate' }
+      }
+      $keyFlags = 0x40
+      if ($parts[2] -eq 'machine') { $keyFlags = $keyFlags -bor 0x20 }
+      $hKsp = [IntPtr]::Zero
+      $st = [WinCertKeyAbsentNative]::NCryptOpenStorageProvider([ref]$hKsp, $providerName, 0)
+      if ($st -ne 0) {
+        $hr = ('0x{0:X8}' -f $st)
+        return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=targeted-cng-provider;hresult=' + $hr + ';state=indeterminate') }
+      }
+      try {
+        $hKey = [IntPtr]::Zero
+        $st = [WinCertKeyAbsentNative]::NCryptOpenKey($hKsp, [ref]$hKey, $uniqueName, 0, $keyFlags)
+        if ($st -eq 0) {
+          [WinCertKeyAbsentNative]::NCryptFreeObject($hKey) | Out-Null
+          return @{ Absent = $false; State = 'present'; Reason = 'step=targeted-present;state=present' }
+        }
+        $hr = ('0x{0:X8}' -f $st)
+        if ($hr -eq '0x80090016') {
+          return @{ Absent = $true; State = 'absent'; Reason = 'step=targeted-absent;hresult=0x80090016;state=absent' }
+        }
+        return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=targeted-cng-open;hresult=' + $hr + ';state=indeterminate') }
+      } finally {
+        [WinCertKeyAbsentNative]::NCryptFreeObject($hKsp) | Out-Null
+      }
+    }
+  } catch {
+    $exType = 'unknown'
+    try { $exType = [string]$_.Exception.GetType().FullName } catch { }
+    return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=targeted-exception;ex=' + $exType + ';state=indeterminate') }
+  }
+  return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-malformed;state=indeterminate' }
+}
+
 `
 
 // ---------------------------------------------------------------------------
@@ -1609,9 +1907,10 @@ $friendlyName = %s
 // exportable). Their thumbprints are reported back in
 // additional_keyed_thumbprints so the provider layer can warn, and
 // their persisted private keys (Import runs with PersistKeySet) are
-// removed after the leaf Add, guarded by public key so a key shared
-// with a stored certificate is never deleted; a removal failure is
-// reported in the payload instead of failing the create, which would
+// removed after the leaf Add, guarded by key-container identity so a
+// container shared with a stored certificate is never deleted (a
+// distinct duplicate container carrying the same key is removed);
+// a removal failure is reported in the payload instead of failing the create, which would
 // strand the already-tracked leaf. Because exactly one certificate
 // is added, a failed Add leaves no partial bundle behind. Chain
 // intermediates without keys are likewise not added. A bundle with no
@@ -1669,7 +1968,7 @@ $friendlyName = %s
   # the leaf can be stored. The steps below therefore capture a
   # pending error instead of emitting one immediately; a single
   # cleanup phase after them removes the persisted-but-unstored keys
-  # (guarded by public key, #612 semantics) and only then emits the
+  # (guarded by container identity, #612/#686 semantics) and only then emits the
   # pending error, so a failed create leaves the host as found.
   # Cleanup failures never mask the pending error: they ride along
   # in its context (see the cleanup phase below).
@@ -1783,11 +2082,15 @@ $friendlyName = %s
   # certificate in the bundle is a candidate (the Import persisted its
   # key but no certificate was stored); on success only the extras are
   # candidates, as before (#554) — the leaf stays tracked. Removal is
-  # guarded by public key against every enumerable store (both
-  # locations, all store names): a key backing any KEYED certificate
-  # currently stored anywhere is never deleted (the just-added leaf on
-  # success, a pre-existing certificate on the already_exists path, or
-  # a same-key certificate stored in another store). A keyless stored
+  # guarded by key-container identity against every enumerable store
+  # (both locations, all store names): a container backing any KEYED
+  # certificate currently stored anywhere is never deleted (the
+  # just-added leaf on success, a pre-existing certificate on the
+  # already_exists path, or a same-container certificate stored in
+  # another store), while a distinct duplicate container carrying the
+  # same key as a stored certificate is deleted. When either side's
+  # identity is unknown the guard falls back to the public key and
+  # fails closed. A keyless stored
   # certificate never protects a candidate, so the already_exists
   # keyless-leaf path deterministically removes the just-imported
   # container instead of leaving it orphaned and exportable. When no
@@ -1799,8 +2102,10 @@ $friendlyName = %s
   # outcome is honoured: 'unsupported:<type>' is recorded in
   # $cleanupFailed (and $cleanupUnsupported with its key type) exactly
   # like a throw, never mistaken for success; candidates sharing one
-  # public key are deleted once ($deletedPubKeys) so a same-key
-  # duplicate does not produce a false cleanup failure. Partial-import
+  # container identity are deleted once ($deletedIdentities, with the
+  # public-key dedupe kept for unknown identities) so a same-container
+  # duplicate does not produce a false cleanup failure, while distinct
+  # duplicate containers are each removed. Partial-import
   # limitation (#686 minor, deferred): keys persisted by an Import that
   # throws before the collection materialises cannot be enumerated
   # through the managed API on PS 5.1/.NET Framework (no PKCS#12
@@ -1814,6 +2119,7 @@ $friendlyName = %s
   $cleanupFailedReasons = @()
   $cleanupUnsupported = @()
   $deletedPubKeys = @()
+  $deletedIdentities = @()
   # Certificates whose keyed read threw during enumeration (#651
   # review) start out as skipped candidates: not in $keyed, never
   # deleted, and surfaced below (pending-error context on failure,
@@ -1827,10 +2133,18 @@ $friendlyName = %s
     # bundle still opens no store at all. Any enumeration failure
     # leaves the guard unavailable (fail closed: skip + report).
     $storedKeyedPubKeys = @()
+    $storedIdentities = @()
+    $storedUnknownIdentityPubKeys = @()
     $guardAvailable = $false
+    $candidatePubKeys = @()
+    foreach ($candidate in $candidates) {
+      try { $candidatePubKeys += [string]$candidate.GetPublicKeyString() } catch { }
+    }
     try {
-      $guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName
-      $storedKeyedPubKeys = $guardSnap
+      $guardSnap = Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys
+      $storedKeyedPubKeys = @($guardSnap.PublicKeys)
+      $storedIdentities = @($guardSnap.Identities)
+      $storedUnknownIdentityPubKeys = @($guardSnap.UnknownIdentityPublicKeys)
       $guardAvailable = $true
     } catch { $guardAvailable = $false }
     foreach ($candidate in $candidates) {
@@ -1844,17 +2158,29 @@ $friendlyName = %s
           $cleanupFailed += [string]$candidate.Thumbprint
           continue
         }
-        # Guard-protected candidate (lab 2612272307, F02): a stored
-        # keyed certificate shares this public key, so the candidate's
-        # container is NOT deleted (the guard compares public keys,
-        # not container identity — it may be the stored cert's own
-        # container). Record the skip instead of silently continuing:
-        # a duplicate container left by the failed import must ride
-        # the skipped surfacing (cleanup_skipped_thumbprints on
-        # failure, merged into cleanup_failed_thumbprints on success)
-        # so protected-but-duplicate material is never invisible.
-        if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }
-        if ($deletedPubKeys -contains $candidatePubKey) { continue }
+        # Identity guard (#686 rework): a candidate whose container
+        # identity is known and absent from the snapshot is a distinct
+        # duplicate and is deleted even when a stored keyed certificate
+        # carries the same public key — unless a same-key stored
+        # certificate's identity is unknown, in which case the unknown
+        # container might be the candidate's own and the guard fails
+        # closed. A known identity present in the snapshot is the
+        # stored certificate's own container: protected. An unknown
+        # candidate identity falls back to the public-key guard.
+        # Protected candidates are recorded as skipped, never silently
+        # continued, so protected material rides the skipped surfacing
+        # (cleanup_skipped_thumbprints on failure, merged into
+        # cleanup_failed_thumbprints on success).
+        $candidateIdentity = ''
+        try { $candidateIdentity = [string](Get-CertificateKeyContainerIdentity $candidate $storeLocation) } catch { $candidateIdentity = '' }
+        $guardProtected = $false
+        if ($candidateIdentity -ne '') {
+          if ($storedIdentities -contains $candidateIdentity) { $guardProtected = $true }
+          elseif ($storedUnknownIdentityPubKeys -contains $candidatePubKey) { $guardProtected = $true }
+        } elseif ($storedKeyedPubKeys -contains $candidatePubKey) { $guardProtected = $true }
+        if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }
+        if ($candidateIdentity -ne '' -and ($deletedIdentities -contains $candidateIdentity)) { continue }
+        if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }
         $removeOutcome = $null
         try { $removeOutcome = Remove-CertificatePrivateKey $candidate $storeLocation } catch {
           $cleanupFailed += [string]$candidate.Thumbprint
@@ -1871,6 +2197,7 @@ $friendlyName = %s
           $cleanupUnsupported += ([string]$candidate.Thumbprint + '=' + ([string]$removeOutcome).Substring('unsupported:'.Length))
         } elseif ($removeOutcome -eq 'deleted') {
           $deletedPubKeys += $candidatePubKey
+          if ($candidateIdentity -ne '') { $deletedIdentities += $candidateIdentity }
         } elseif ($null -ne $removeOutcome) {
           $cleanupFailed += [string]$candidate.Thumbprint
           $cleanupFailedReasons += ([string]$candidate.Thumbprint + ': unexpected removal outcome ' + [string]$removeOutcome)
@@ -2133,9 +2460,9 @@ type certificateJSON struct {
 	// CleanupFailedThumbprints is present only on the PFX create
 	// payload (#651) when an extra certificate's persisted private
 	// key could not be removed (or removal was skipped because the
-	// public-key guard snapshot was unavailable, or because a stored
-	// keyed certificate shares the candidate's public key — lab run
-	// 2612272307, F02).
+	// identity guard snapshot was unavailable, or because a stored
+	// keyed certificate shares the candidate's key container — or its
+	// public key when either identity is unknown).
 	CleanupFailedThumbprints flexibleStringList `json:"cleanup_failed_thumbprints"`
 
 	// CleanupFailedReasons is present only on the PFX create

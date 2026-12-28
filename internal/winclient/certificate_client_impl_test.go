@@ -599,15 +599,16 @@ func TestCertificateCreatePFX_OnlyLeafAdded(t *testing.T) {
 		"$leaf.FriendlyName = $friendlyName",
 		"additional_keyed_thumbprints",
 		"$_.Thumbprint -eq $leaf.Thumbprint",
-		// #554 review + #651: key cleanup guarded by public key so a
-		// key shared with a stored certificate (leaf included) is
+		// #554 review + #651/#686: key cleanup guarded by container
+		// identity so a container shared with a stored certificate is
 		// never deleted. The single cleanup loop iterates
 		// $candidates; the success path selects only the extras
 		// (Skip 1) while the failure path selects every keyed cert.
 		"Remove-CertificatePrivateKey $candidate",
-		"$storedKeyedPubKeys -contains $candidatePubKey",
-		"Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
-		"$deletedPubKeys -contains $candidatePubKey",
+		"$storedIdentities -contains $candidateIdentity",
+		"$storedUnknownIdentityPubKeys -contains $candidatePubKey",
+		"Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys",
+		"$deletedIdentities -contains $candidateIdentity",
 		"StartsWith('unsupported:')",
 		"cleanup_unsupported_keys",
 		"foreach ($candidate in $candidates)",
@@ -719,8 +720,10 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		// Cross-store guard snapshot (#686): read-only enumeration of
 		// every enumerable store in both locations; any failure leaves
 		// the guard unavailable (fail closed).
-		"$guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
-		"$storedKeyedPubKeys = $guardSnap",
+		"$guardSnap = Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys",
+		"$storedKeyedPubKeys = @($guardSnap.PublicKeys)",
+		"$storedIdentities = @($guardSnap.Identities)",
+		"$storedUnknownIdentityPubKeys = @($guardSnap.UnknownIdentityPublicKeys)",
 		"$guardAvailable = $true",
 		// Candidate selection distinguishes the paths feeding the
 		// one guarded loop: failure = every keyed cert (leaf too),
@@ -730,13 +733,13 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 		// Guard-unavailable candidates are skipped, never deleted.
 		"if (-not $guardAvailable) {",
 		"$cleanupSkipped += [string]$candidate.Thumbprint",
-		// The keyed-public-key guard precedes every removal, and a
+		// The identity guard precedes every removal, and a
 		// same-key duplicate already deleted is not a failure (#686).
 		// Guard-protected candidates are recorded as skipped (F02,
 		// lab run 2612272307) instead of silently continued past.
-		"if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
+		"if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
 		"Remove-CertificatePrivateKey $candidate $storeLocation",
-		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
+		"if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }",
 		"$deletedPubKeys += $candidatePubKey",
 		"$cleanupFailed += [string]$candidate.Thumbprint",
 		// Failure surfacing: comma-joined context entries, added to
@@ -790,13 +793,13 @@ func TestCertificateCreatePFX_FailureCleanupPendingCapture(t *testing.T) {
 	}
 
 	// Inside the loop, before the removal call: the guard-unavailable
-	// skip and the public-key guard both gate the deletion.
+	// skip and the identity guard both gate the deletion.
 	loopSeg := body[loopIdx:removalIdx]
 	if !strings.Contains(loopSeg, "if (-not $guardAvailable)") || !strings.Contains(loopSeg, "$cleanupSkipped +=") {
 		t.Error("guard-unavailable candidates must be recorded as skipped before any removal")
 	}
-	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") {
-		t.Error("keyed-public-key guard (recorded skip, F02) must precede the removal call inside the loop")
+	if !strings.Contains(loopSeg, "if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") {
+		t.Error("identity guard (recorded skip, F02) must precede the removal call inside the loop")
 	}
 
 	// A removal throw is collected, never swallowed by a bare catch:
@@ -1068,7 +1071,7 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	s := buildCertificateCreatePFX("LocalMachine", "My", "", true)
 	for _, want := range []string{
-		"function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string]$TargetName)",
+		"function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$TargetName, [object[]]$CandidatePublicKeys = @())",
 		"foreach ($loc in @('LocalMachine', 'CurrentUser'))",
 		"Get-ChildItem -Path ('Cert:\\' + $loc) -ErrorAction Stop",
 		// B2 (#686 review): a Cert: discovery failure throws so the
@@ -1078,7 +1081,9 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 		"if ($loc -eq $TargetLocation -and $names -notcontains $TargetName) { $names += $TargetName }",
 		"$st.Open('ReadOnly')",
 		"try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }",
-		"if ($hasKey) { $keyed += $pk }",
+		"$keyed += $pk",
+		"$identities += $identity",
+		"$unknownIdentityPublicKeys += $pk",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("cross-store guard helper must contain %q", want)
@@ -1088,7 +1093,7 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	// unrelated well-known store-name lists elsewhere in the script
 	// cannot mask it) must contain no $discovered flag and no
 	// well-known-names fallback list.
-	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedPublicKeys")
+	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedSnapshot")
 	removeStart := strings.Index(s, "function Remove-CertificatePrivateKey")
 	if helperStart < 0 || removeStart <= helperStart {
 		t.Fatalf("guard helpers out of order: helper=%d remove=%d", helperStart, removeStart)
@@ -1108,11 +1113,11 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	}
 	body := s[bodyIdx:]
 	for _, want := range []string{
-		"$guardSnap = Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName",
+		"$guardSnap = Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys",
 		// F02 (lab run 2612272307): guard-protected candidates are
 		// recorded as skipped, never silently continued past.
-		"if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
-		"if ($deletedPubKeys -contains $candidatePubKey) { continue }",
+		"if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
+		"if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }",
 		"$cleanupFailed = @($cleanupFailed | Select-Object -Unique)",
 		"$cleanupUnsupported = @($cleanupUnsupported | Select-Object -Unique)",
 	} {
@@ -1132,15 +1137,15 @@ func TestCertificateCreatePFX_CrossStoreKeyedGuard(t *testing.T) {
 	}
 	// Guard snapshot precedes the removal loop; the keyed guard and the
 	// same-key dedupe both precede the removal call.
-	snap := strings.Index(body, "Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName")
+	snap := strings.Index(body, "Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys")
 	loop := strings.Index(body, "foreach ($candidate in $candidates)")
 	removal := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
 	if snap < 0 || loop <= snap || removal <= loop {
 		t.Errorf("guard snapshot must precede the cleanup loop and removal: snap=%d loop=%d removal=%d", snap, loop, removal)
 	}
 	loopSeg := body[loop:removal]
-	if !strings.Contains(loopSeg, "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") ||
-		!strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
+	if !strings.Contains(loopSeg, "if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }") ||
+		!strings.Contains(loopSeg, "if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }") {
 		t.Error("keyed guard (recorded skip, F02) and same-key dedupe must both gate the removal call inside the loop")
 	}
 	// B2 caller wiring (#686 review): the discovery throw must land
@@ -1894,15 +1899,15 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		"NCryptExportKey",
 		"RSAPUBLICBLOB",
 		"24 + $cbExp",
-		"0x8009002B",
+		"0x8009002A",
 		"0x80090016",
 		// NCrypt status codes are signed HRESULTs: the no-more-items
 		// comparison reinterprets the bits via BitConverter instead of
 		// casting a negative HRESULT to [uint32] (lab rerun2 at
-		// eabbae4: 'Cannot convert value "-2146893781" to type
+		// eabbae4: 'Cannot convert value "-2146893782" to type
 		// "System.UInt32"' on every in-session Confirm call).
 		"[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0)",
-		"[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)",
+		"[BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893782), 0)",
 		"key_absent_reason",
 		"already absent",
 		"Write-Warning",
@@ -1917,7 +1922,7 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 	for _, banned := range []string{
 		"uint dwProvType, uint dwFlags",
 		"[uint32]($st -band",
-		"[uint32]0x8009002B",
+		"[uint32]0x8009002A",
 		"$st -band 0xFFFFFFFF",
 		// Broader cast ban: any direct [uint32] cast of the signed
 		// NCrypt status $st reintroduces the lab rerun2 conversion
@@ -1930,7 +1935,7 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 			t.Errorf("remove script must not contain %q (casting a signed NCrypt HRESULT to UInt32 throws)", banned)
 		}
 	}
-	// The hex wants above (0x8009002B/0x80090016) are satisfied by the
+	// The hex wants above (0x8009002A/0x80090016) are satisfied by the
 	// explanatory comment alone, so they are NOT the load-bearing pin:
 	// each NTE constant must be defined by its exact signed-decimal
 	// BitConverter reinterpretation, exactly once, before every use,
@@ -1938,11 +1943,11 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 	// BitConverter and compare against $NTE_NO_MORE_ITEMS (a swapped
 	// RHS constant would otherwise pass the substring pins above).
 	for _, want := range []string{
-		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)",
+		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893782), 0)",
 		"$NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)",
 		"$NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)",
 		"if (($le -eq $NTE_NO_MORE_ITEMS) -or ($le -eq $ERROR_NO_MORE_ITEMS)) { break }",
-		"if ($le -eq $NTE_BAD_KEYSET) { $capiSkipped++; continue }",
+		"$firstIndeterminate = ('capi-open/' + $hr)",
 		"if ($le -eq $NTE_BAD_KEY) { continue }",
 		"if ([BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$st), 0) -eq $NTE_NO_MORE_ITEMS) { break }",
 	} {
@@ -1951,7 +1956,7 @@ func TestCertificateRemoveScript_KeyAbsentProof(t *testing.T) {
 		}
 	}
 	for _, def := range []string{
-		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893781), 0)",
+		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893782), 0)",
 		"$NTE_BAD_KEYSET = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893802), 0)",
 		"$NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)",
 	} {
@@ -2128,7 +2133,7 @@ func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
 	s := buildCertificateCreatePFX("LocalMachine", "My", "", true)
 
 	// Guard helper segment: exactly one append site, gated on $hasKey.
-	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedPublicKeys")
+	helperStart := strings.Index(s, "function Get-CertificateAllStoreKeyedSnapshot")
 	removeStart := strings.Index(s, "function Remove-CertificatePrivateKey")
 	if helperStart < 0 || removeStart <= helperStart {
 		t.Fatalf("guard helpers out of order: helper=%d remove=%d", helperStart, removeStart)
@@ -2137,14 +2142,14 @@ func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
 	if n := strings.Count(helper, "$keyed += $pk"); n != 1 {
 		t.Errorf("guard snapshot must have exactly one append site (keyed-gated), got %d", n)
 	}
-	if !strings.Contains(helper, "if ($hasKey) { $keyed += $pk }") {
+	if !strings.Contains(helper, "if ($hasKey) {") {
 		t.Error("guard snapshot must append only keyed certificates' public keys")
 	}
 	if !strings.Contains(helper, "try { $hasKey = [bool]$c.HasPrivateKey } catch { $hasKey = $true }") {
 		t.Error("a throwing HasPrivateKey read must fail closed (counts as keyed)")
 	}
 	pkIdx := strings.Index(helper, "$pk = $c.GetPublicKeyString()")
-	appendIdx := strings.Index(helper, "if ($hasKey) { $keyed += $pk }")
+	appendIdx := strings.Index(helper, "$keyed += $pk")
 	if pkIdx < 0 || appendIdx <= pkIdx {
 		t.Error("public key must be read before the keyed-gated append")
 	}
@@ -2157,7 +2162,7 @@ func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
 
 	// Same-key dedupe: recorded only on the 'deleted' outcome, after
 	// the unsupported branch has claimed its candidate as failed.
-	delBranch := "} elseif ($removeOutcome -eq 'deleted') {\n          $deletedPubKeys += $candidatePubKey\n        }"
+	delBranch := "} elseif ($removeOutcome -eq 'deleted') {\n          $deletedPubKeys += $candidatePubKey\n          if ($candidateIdentity -ne '') { $deletedIdentities += $candidateIdentity }"
 	if !strings.Contains(body, delBranch) {
 		t.Error("same-key dedupe must record $deletedPubKeys only on a 'deleted' outcome")
 	}
@@ -2185,7 +2190,7 @@ func TestCertificateCreatePFX_KeylessGuardAndSameKeyDedupe686(t *testing.T) {
 	// already_exists capture, so a keyless stored leaf (absent from
 	// the snapshot) does not protect the just-imported container.
 	alreadyIdx := strings.Index(body, "$pendingKind = 'already_exists'")
-	snapIdx := strings.Index(body, "Get-CertificateAllStoreKeyedPublicKeys $storeLocation $storeName")
+	snapIdx := strings.Index(body, "Get-CertificateAllStoreKeyedSnapshot $storeLocation $storeName $candidatePubKeys")
 	candIdx := strings.Index(body, "$candidates = @($keyed)")
 	if alreadyIdx < 0 || snapIdx <= alreadyIdx || candIdx <= alreadyIdx {
 		t.Errorf("already_exists capture must precede guard snapshot and candidate selection: already=%d snap=%d cand=%d", alreadyIdx, snapIdx, candIdx)
@@ -2409,8 +2414,8 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	if rel := strings.Index(helper[:freshRetIdx], "if ($freshMatched -ge 1) {"); rel < 0 {
 		t.Error("fresh-CSP 'deleted' return must sit inside the matched>=1 condition (no modulus match falls through, never claims deleted)")
 	}
-	if rel := strings.Index(helper[:freshRetIdx], "$freshProof.Absent -eq $true"); rel < 0 {
-		t.Error("fresh-CSP 'deleted' return must sit behind the managed-enumeration absence proof")
+	if rel := strings.Index(helper[:freshRetIdx], "Test-CertificateKeyContainerAbsent $containerIdentity"); rel < 0 {
+		t.Error("fresh-CSP first 'deleted' return must sit behind the targeted identity absence proof")
 	}
 	if rel := strings.Index(helper[:freshRetIdx], "Test-KeyAbsentPositiveMatch $freshConfirm"); rel < 0 {
 		t.Error("fresh-CSP 'deleted' return must sit behind the positive-match discriminator on the fresh Confirm proof (the managed proof must never override a Confirm match)")
@@ -2429,12 +2434,12 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	// an RSA key entering the gate can never reach the fallthrough
 	// 'deleted' or the unsupported return unproven (the two
 	// managed-proof returns inserted between the guarded returns are
-	// pinned by the F05 test below); and exactly six 'deleted'
-	// returns may exist (fresh-CSP Confirm/managed proof, first
-	// proof, managed proof, re-proof, managed re-proof, non-RSA
-	// fallthrough).
-	if n := strings.Count(helper, "return 'deleted'"); n != 6 {
-		t.Errorf("helper must have exactly 6 'deleted' returns (fresh-CSP Confirm/managed proof, first proof, managed proof, re-proof, managed re-proof, non-RSA fallthrough), got %d", n)
+	// pinned by the F05 test below); and exactly nine 'deleted'
+	// returns may exist (fresh targeted, fresh Confirm/managed,
+	// gate targeted, first proof, managed proof, re-proof targeted,
+	// re-proof, managed re-proof, non-RSA fallthrough).
+	if n := strings.Count(helper, "return 'deleted'"); n != 9 {
+		t.Errorf("helper must have exactly 9 'deleted' returns (fresh targeted, fresh Confirm/managed, gate targeted, first proof, managed proof, re-proof targeted, re-proof, managed re-proof, non-RSA fallthrough), got %d", n)
 	}
 	chain := []struct {
 		name string
@@ -2452,7 +2457,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		{"alternate typed-route CSP clear", "$altTypedCsp.Clear()"},
 		{"re-proof confirm", "$absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation"},
 		{"re-proof-guarded deleted", "if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }"},
-		{"still-present throw", "throw ('unable to delete the RSA private key: key container still present after deletion"},
+		{"proof-verdict throw", "throw ('unable to delete the RSA private key: ' + $proofVerdict + ' (proof: '"},
 		{"non-RSA fallthrough deleted", "if ($deleted) { return 'deleted' }"},
 		{"unsupported return", "return ('unsupported:' + $keyType)"},
 	}
@@ -2552,7 +2557,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		t.Fatal("PFX create script missing body")
 	}
 	body := pfx[bodyIdx:]
-	guardLine := "if ($storedKeyedPubKeys -contains $candidatePubKey) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }"
+	guardLine := "if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }"
 	loopIdx := strings.Index(body, "foreach ($candidate in $candidates)")
 	removalIdx := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
 	if loopIdx < 0 || removalIdx <= loopIdx {
@@ -2562,7 +2567,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	if !strings.Contains(loopSeg, guardLine) {
 		t.Error("guard-protected candidates must be recorded in $cleanupSkipped before any removal (F02)")
 	}
-	if !strings.Contains(loopSeg, "if ($deletedPubKeys -contains $candidatePubKey) { continue }") {
+	if !strings.Contains(loopSeg, "if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }") {
 		t.Error("same-key duplicates already deleted must keep the silent dedupe")
 	}
 	if !strings.Contains(body, "$out['cleanup_failed_thumbprints'] = @($cleanupFailed + $cleanupSkipped)") {
@@ -2585,7 +2590,7 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		t.Errorf("guard-protected skip must record in $cleanupSkipped before continue: %q", guardLine)
 	}
 	guardIdx := strings.Index(body, guardLine)
-	dedupeIdx := strings.Index(body, "if ($deletedPubKeys -contains $candidatePubKey) { continue }")
+	dedupeIdx := strings.Index(body, "if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }")
 	if guardIdx < 0 || dedupeIdx <= guardIdx || removalIdx <= dedupeIdx {
 		t.Errorf("guard-protected skip must precede same-key dedupe and removal: guard=%d dedupe=%d removal=%d", guardIdx, dedupeIdx, removalIdx)
 	}
@@ -2763,7 +2768,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	// chain can run; the proof gate below still fails closed when
 	// nothing removes the container. Chain order is pinned across
 	// the matched-container block: Clear() -> guarded certutil
-	// -delkey by matched name -> File.Delete on the matched path.
+	// -delkey by matched name (never a direct keyset-file delete).
 	seg := helper[freshPersistIdx:]
 	doneRel := strings.Index(seg, "$fresh = $null")
 	if doneRel < 0 {
@@ -2777,9 +2782,11 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		t.Errorf("fresh-CSP route must Clear then Dispose: clear=%d dispose=%d segment:\n%s", c, d, seg)
 	}
 	certutilIdx := strings.Index(helper, "'-delkey', '-csp'")
-	fileDeleteIdx := strings.Index(helper, "[System.IO.File]::Delete($matchedPath)")
-	if certutilIdx <= freshClearIdx || fileDeleteIdx <= certutilIdx {
-		t.Errorf("escalation chain must run fresh Clear -> certutil -delkey -> File.Delete: clear=%d certutil=%d fileDelete=%d", freshClearIdx, certutilIdx, fileDeleteIdx)
+	if certutilIdx <= freshClearIdx {
+		t.Errorf("escalation chain must run fresh Clear -> certutil -delkey: clear=%d certutil=%d", freshClearIdx, certutilIdx)
+	}
+	if strings.Contains(helper, "[System.IO.File]::Delete(") {
+		t.Error("the keyset file must never be deleted directly (removing the file is not removing the key)")
 	}
 	for _, want := range []string{
 		"Get-Command certutil.exe -ErrorAction SilentlyContinue",
@@ -2799,12 +2806,15 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	matchedIdx := strings.Index(helper, "if ($freshMatched -ge 1) {")
 	proofCallIdx := strings.Index(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation")
 	freshRetIdx := strings.Index(helper, "return 'deleted'")
-	if matchedIdx < 0 || proofCallIdx <= matchedIdx || freshRetIdx <= proofCallIdx {
-		t.Errorf("fresh 'deleted' must be gated on matched>=1 then the managed proof: matched=%d proofCall=%d freshReturn=%d", matchedIdx, proofCallIdx, freshRetIdx)
+	if matchedIdx < 0 || proofCallIdx <= matchedIdx || freshRetIdx <= matchedIdx {
+		t.Errorf("fresh 'deleted' must be gated on matched>=1 then a proof: matched=%d proofCall=%d freshReturn=%d", matchedIdx, proofCallIdx, freshRetIdx)
 	}
 	freshBlock := helper[matchedIdx:ownBranchIdx]
-	if n := strings.Count(freshBlock, "return 'deleted'"); n != 1 {
-		t.Errorf("fresh-CSP block must contain exactly one 'deleted' return (the Confirm/managed-proof return), got %d", n)
+	if n := strings.Count(freshBlock, "return 'deleted'"); n != 2 {
+		t.Errorf("fresh-CSP block must contain exactly two 'deleted' returns (targeted-identity and Confirm/managed-proof), got %d", n)
+	}
+	if !strings.Contains(freshBlock, "Test-CertificateKeyContainerAbsent $containerIdentity") {
+		t.Error("fresh-CSP block must run the targeted identity proof")
 	}
 	// Fallthrough on no-match and on matched-but-unproven: the fresh
 	// managed proof runs only inside the outer CSP gate above, and
@@ -3034,7 +3044,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		}
 	}
 	reAppendIdx := strings.Index(helper, "if ($confirmExAfterAlt -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmExAfterAlt) }")
-	stillPresentIdx := strings.Index(helper, "throw ('unable to delete the RSA private key: key container still present after deletion")
+	stillPresentIdx := strings.Index(helper, "throw ('unable to delete the RSA private key: ' + $proofVerdict")
 	destroyAppendIdx := strings.Index(s, "if ($confirmEx -ne '') { $proof = ($proof + ';confirmEx=' + $confirmEx) }")
 	destroyEmitIdx := strings.Index(s, "Emit-Err (Classify-Certificate $keyErr)")
 	if reAppendIdx < 0 || stillPresentIdx <= reAppendIdx || destroyAppendIdx < 0 || destroyEmitIdx <= destroyAppendIdx {
@@ -3106,16 +3116,18 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 	for _, once := range []string{
 		"function Test-KeyAbsentPositiveMatch([object]$Proof)",
 		"if ($null -eq $Proof) { return $false }",
+		"try { $state = [string]$Proof.State } catch { $state = '' }",
+		"if ($state -eq 'present') { return $true }",
 		"try { $reason = [string]$Proof.Reason } catch { $reason = '' }",
-		"return ($reason -match '^step=(capi-match|cng-match)(;|$)')",
+		"return ($reason -match '^step=(capi-match|cng-match|managed-match)(;|$)')",
 	} {
 		if n := strings.Count(s, once); n != 1 {
 			t.Errorf("discriminator wiring %q must appear exactly once in the remove script, got %d", once, n)
 		}
 	}
-	for _, step := range []string{"capi-match", "cng-match"} {
+	for _, step := range []string{"capi-match", "cng-match", "managed-match"} {
 		if n := strings.Count(discBody, step); n != 1 {
-			t.Errorf("discriminator body must name positive-match step %q exactly once (only two positive steps exist), got %d", step, n)
+			t.Errorf("discriminator body must name positive-match step %q exactly once (only three positive steps exist), got %d", step, n)
 		}
 	}
 	// The premise of the discriminator: Confirm's own positive
@@ -3149,17 +3161,19 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 			t.Errorf("managed-substitution return line %q must appear exactly once in the deletion helper, got %d", once, n)
 		}
 	}
-	if n := strings.Count(helper, "Test-KeyAbsentPositiveMatch $"); n != 3 {
-		t.Errorf("discriminator must be invoked at exactly three call sites (fresh route, proof gate, re-proof), got %d", n)
+	if n := strings.Count(helper, "Test-KeyAbsentPositiveMatch $"); n != 6 {
+		t.Errorf("discriminator must be invoked at exactly six call sites (fresh targeted, fresh managed, proof gate, re-proof, final state x2), got %d", n)
 	}
 	for _, arg := range []string{
 		"Test-KeyAbsentPositiveMatch $freshConfirm",
-		"Test-KeyAbsentPositiveMatch $absent)",
 		"Test-KeyAbsentPositiveMatch $absentAfterAlt",
 	} {
-		if n := strings.Count(helper, arg); n != 1 {
-			t.Errorf("discriminator call %q must appear exactly once with its own proof argument, got %d", arg, n)
+		if n := strings.Count(helper, arg); n != 2 {
+			t.Errorf("discriminator call %q must appear exactly twice with its own proof argument, got %d", arg, n)
 		}
+	}
+	if n := strings.Count(helper, "Test-KeyAbsentPositiveMatch $absent)"); n != 1 {
+		t.Errorf("discriminator gate call must appear exactly once, got %d", n)
 	}
 
 	// Fresh route ordering: matched>=1 gate -> Confirm call ->
@@ -3227,8 +3241,8 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 	}
 	managedBody := s[mStart : mStart+mEndRel]
 	skippedGateLine := "if ($skipped -gt 0) {"
-	skippedReturnLine := "return @{ Absent = $false; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
-	absentTrueLine := "return @{ Absent = $true; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
+	skippedReturnLine := "return @{ Absent = $false; State = 'indeterminate'; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
+	absentTrueLine := "return @{ Absent = $true; State = 'absent'; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
 	for _, once := range []string{skippedGateLine, skippedReturnLine, absentTrueLine} {
 		if n := strings.Count(managedBody, once); n != 1 {
 			t.Errorf("managed proof line %q must appear exactly once, got %d", once, n)
@@ -3259,7 +3273,7 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
 	for _, want := range []string{
 		"function Test-KeyAbsentPositiveMatch([object]$Proof)",
-		"return ($reason -match '^step=(capi-match|cng-match)(;|$)')",
+		"return ($reason -match '^step=(capi-match|cng-match|managed-match)(;|$)')",
 		freshExactLine,
 		gateExactLine,
 		reProofExactLine,
@@ -3288,14 +3302,12 @@ func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing
 //     captured fresh Clear -> in-session re-verification
 //     (existing file + reopened modulus) -> guarded certutil
 //     -delkey (Get-Command guard, machine default / CU -user arg
-//     array, exit recorded) -> File.Delete on the
-//     modulus-matched $matchedPath only -> proof re-verification
-//     (Confirm, then discriminator-gated managed), with
-//     clearEx/certutilExit/fileDelete recorded into
+//     array, exit recorded) -> proof re-verification
+//     (targeted identity, Confirm, then discriminator-gated
+//     managed), with clearEx/certutilExit recorded into
 //     $freshEscalationReason and threaded into $freshProofReason
-//     and the proof-gate reason. File.Delete must appear exactly
-//     once, bound to $matchedPath (itself bound from the
-//     enumerated candidate name + keyset dir) — never a bare name.
+//     and the proof-gate reason. The keyset file is never deleted
+//     directly.
 //   - F07 remediation hint branch: managed-skipped proofs get the
 //     unreadable-container hint (no match=, no certutil name),
 //     populated match= proofs keep the certutil -delkey hint, and
@@ -3417,11 +3429,11 @@ func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons261228073
 	}
 
 	// --- F07: escalation chain Clear -> re-verify -> certutil ->
-	// File.Delete -> proof re-verification -------------------------
+	// proof re-verification --------------------------------------
 	managedSkippedHint := `$remediationHint = ' Manual remediation: inspect and remove the unreadable container(s) in the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), then retry.'`
 	populatedMatchHint := `$remediationHint = ' Manual remediation: delete the modulus-matched container named in proof match= with certutil -delkey -csp "Microsoft Strong Cryptographic Provider" <container name>, then retry.'`
 	genericHint := `$remediationHint = ' Manual remediation: inspect the keyset directory (LocalMachine: %ProgramData%\Microsoft\Crypto\RSA\MachineKeys; CurrentUser: %APPDATA%\Microsoft\Crypto\RSA), identify the modulus-matched container and delete it with certutil -delkey by container name, then retry.'`
-	throwLine := `throw ('unable to delete the RSA private key: key container still present after deletion (proof: ' + $proofReason + ')' + $remediationHint)`
+	throwLine := `throw ('unable to delete the RSA private key: ' + $proofVerdict + ' (proof: ' + $proofReason + ';state=' + $finalProofState + ')' + $remediationHint)`
 	mustSeq("fresh escalation", helper, []string{
 		`if (($freshMod -ne '') -and ($freshMod -eq $freshModB64)) {`,
 		`$matchedPath = [System.IO.Path]::Combine($freshKeysetDir, [System.IO.Path]::GetFileName([string]$candidateName))`,
@@ -3447,11 +3459,6 @@ func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons261228073
 		`$null = & $certutilPath $certutilArgs 2>$null`,
 		`$freshEscalationParts += ('certutilExit=' + [string]$LASTEXITCODE + ';name=' + [string]$candidateName)`,
 		`$freshEscalationParts += ('certutilEx=' + $certutilEx + ';name=' + [string]$candidateName)`,
-		`if ([System.IO.File]::Exists($matchedPath)) {`,
-		`[System.IO.File]::Delete($matchedPath)`,
-		`$freshEscalationParts += ('fileDelete=stillPresent;name=' + [string]$candidateName)`,
-		`$freshEscalationParts += ('fileDelete=removed;name=' + [string]$candidateName)`,
-		`$freshEscalationParts += ('fileDeleteEx=' + $fileDeleteEx + ';name=' + [string]$candidateName)`,
 		`if ($freshEscalationParts.Count -gt 0) { $freshEscalationReason = ('freshEscalation=' + ($freshEscalationParts -join ' ')) }`,
 		`if ($freshMatched -ge 1) {`,
 		`$freshConfirm = Confirm-CertificateKeyAbsent $C $StoreLocation`,
@@ -3465,29 +3472,15 @@ func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons261228073
 		`if (($freshEscalationReason -ne '') -and (-not $proofReason.Contains($freshEscalationReason))) { $proofReason = ($proofReason + ';' + $freshEscalationReason) }`,
 		throwLine,
 	})
-	// File.Delete discipline: exactly one site, bound to the
-	// modulus-matched $matchedPath variable only — never a bare
-	// candidate name, the raw ContainerName, or a derived combine.
-	if n := strings.Count(helper, "[System.IO.File]::Delete("); n != 1 {
-		t.Errorf("helper must contain exactly one File.Delete call (the escalation on $matchedPath), got %d", n)
+	// No direct keyset-file deletion anywhere in the helper: the
+	// escalation ends at certutil -delkey and the proof gate.
+	if strings.Contains(helper, "[System.IO.File]::Delete(") {
+		t.Error("helper must not delete the keyset file directly")
 	}
-	if n := strings.Count(helper, "[System.IO.File]::Delete($matchedPath)"); n != 1 {
-		t.Errorf("File.Delete must target $matchedPath exactly once, got %d", n)
-	}
-	for _, banned := range []string{
-		"[System.IO.File]::Delete($candidateName)",
-		"[System.IO.File]::Delete($freshContainerName)",
-		"[System.IO.File]::Delete([System.IO.Path]::Combine",
-	} {
-		if strings.Contains(helper, banned) {
-			t.Errorf("File.Delete must only run on the modulus-matched $matchedPath variable, banned form %q", banned)
-		}
-	}
-	// All three $matchedPath existence guards: the re-verification
-	// open, the immediate pre-delete re-check, and the post-delete
-	// still-present check that records fileDelete=stillPresent.
-	if n := strings.Count(helper, "if ([System.IO.File]::Exists($matchedPath)) {"); n != 3 {
-		t.Errorf("$matchedPath must be existence-guarded at exactly three sites (re-verify, pre-delete, post-delete check), got %d", n)
+	// The single $matchedPath existence guard is the in-session
+	// re-verification open after the fresh Clear.
+	if n := strings.Count(helper, "if ([System.IO.File]::Exists($matchedPath)) {"); n != 1 {
+		t.Errorf("$matchedPath must be existence-guarded at exactly one site (re-verify), got %d", n)
 	}
 	// certutil guard discipline: exactly the machine-default arg
 	// array plus the CurrentUser -user variant, invoked as an arg
@@ -3503,7 +3496,7 @@ func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons261228073
 		t.Error("certutil invocation must be an arg-array call, never Invoke-Expression")
 	}
 	if n := strings.Count(helper, "if ($freshStillPresent) {"); n != 1 {
-		t.Errorf("both escalations must sit inside the single still-present gate, got %d sites", n)
+		t.Errorf("the certutil escalation must sit inside the single still-present gate, got %d sites", n)
 	}
 
 	// --- F07 hint branch: managed-skipped vs populated vs generic -
@@ -3590,16 +3583,126 @@ func TestCertificateRemovePrivateKey_F06F07Attempt2EscalationAndReasons261228073
 		t.Error("reason entries must never merge into the bare cleanup_failed thumbprint list")
 	}
 	// The PFX (create-cleanup) script carries the same escalation
-	// helper: the guarded certutil invocation, the $matchedPath
-	// File.Delete and the managed-skipped hint must ride along.
+	// helper: the guarded certutil invocation and the
+	// managed-skipped hint must ride along, with no direct
+	// keyset-file deletion.
+	if strings.Contains(pfx, "[System.IO.File]::Delete(") {
+		t.Error("PFX create script must not delete the keyset file directly")
+	}
 	for _, want := range []string{
 		`$null = & $certutilPath $certutilArgs 2>$null`,
-		`[System.IO.File]::Delete($matchedPath)`,
 		managedSkippedHint,
 		dwFlagsDecl,
 	} {
 		if !strings.Contains(pfx, want) {
 			t.Errorf("PFX create script must contain %q (create cleanup uses the same escalating helper)", want)
 		}
+	}
+}
+
+// #686 identity rework (PR #695 rescue): the cleanup guard compares
+// key-container identity (distinct duplicate deleted, shared container
+// protected, unknown identity fail-closed on the public key), the RSA
+// proof gate verifies the precise captured container first, and the
+// global Confirm proof is tri-state with correct CAPI provider types
+// and the NCrypt machine-key flag. Script-contract pins only; host
+// behaviour needs CI + lab at the same HEAD.
+func TestCertificateIdentityGuardAndTargetedProof686(t *testing.T) {
+	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	remove := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+
+	for _, want := range []string{
+		// Identity: CSP provider+type+scope+name, CNG provider+scope+
+		// UniqueName, never invented from an empty name, ephemeral
+		// CNG handles rejected.
+		"function Get-CertificateKeyContainerIdentity([object]$C, [string]$StoreLocation = '')",
+		"function Get-CngKeyContainerIdentity([object]$Key)",
+		"function Get-CspKeyContainerIdentity([object]$Info)",
+		"$uniqueName = [string]$Key.UniqueName",
+		"$providerName = [string]$Key.Provider.Provider",
+		"if ([string]::IsNullOrWhiteSpace($uniqueName)",
+		"if ($null -ne $persistedProp -and -not [bool]$Key.IsPersisted) { return '' }",
+		"if ($null -ne $ephemeralProp -and [bool]$Key.IsEphemeral) { return '' }",
+		"$containerName = [string]$Info.ContainerName",
+		"$providerType = [int]$Info.ProviderType",
+		"if ([bool]$machineKeyStore) { $scope = 'machine' }",
+		"return ('csp|' + (ConvertTo-CertificateIdentityPart $providerName)",
+		"return ('cng|' + (ConvertTo-CertificateIdentityPart $providerName)",
+		// Snapshot split: public keys, known identities, unknown-
+		// identity public keys.
+		"function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$TargetName, [object[]]$CandidatePublicKeys = @())",
+		"return @{ PublicKeys = $keyed; Identities = $identities; UnknownIdentityPublicKeys = $unknownIdentityPublicKeys }",
+		// Guard logic: known+present protected, known+distinct with a
+		// same-key unknown stored identity protected (fail-closed),
+		// unknown candidate falls back to the public key.
+		"$candidateIdentity = [string](Get-CertificateKeyContainerIdentity $candidate $storeLocation)",
+		"if ($storedIdentities -contains $candidateIdentity) { $guardProtected = $true }",
+		"elseif ($storedUnknownIdentityPubKeys -contains $candidatePubKey) { $guardProtected = $true }",
+		"} elseif ($storedKeyedPubKeys -contains $candidatePubKey) { $guardProtected = $true }",
+		"if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }",
+		"if ($candidateIdentity -ne '' -and ($deletedIdentities -contains $candidateIdentity)) { continue }",
+	} {
+		if !strings.Contains(pfx, want) {
+			t.Errorf("PFX create script must contain %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		// Identity captured before deletion, targeted proof first in
+		// the gate and after the alternate routes.
+		"$containerIdentity = [string](Get-CertificateKeyContainerIdentity $C $StoreLocation)",
+		"function Test-CertificateKeyContainerAbsent([string]$Identity)",
+		"$targeted = Test-CertificateKeyContainerAbsent $containerIdentity",
+		"$targetedAfterAlt = Test-CertificateKeyContainerAbsent $containerIdentity",
+		"if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent')) { return 'deleted' }",
+		// Targeted opens: absent only on NTE_BAD_KEYSET, machine
+		// flags scoped, no container creation.
+		"if ($parts[3] -eq 'machine') { $flags = $flags -bor 0x20 }",
+		"if ($parts[2] -eq 'machine') { $keyFlags = $keyFlags -bor 0x20 }",
+		"NCryptOpenKey($hKsp, [ref]$hKey, $uniqueName, 0, $keyFlags)",
+		"step=targeted-absent;hresult=0x80090016;state=absent",
+		// Confirm tri-state: provider types 1/1/1/24, NCrypt machine
+		// flag on EnumKeys/OpenKey, indeterminate counted not fatal.
+		"$PROV_RSA_AES = 24",
+		"$NTE_NO_MORE_ITEMS = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893782), 0)",
+		"@{ Name = 'Microsoft Base Cryptographic Provider v1.0'; Type = $PROV_RSA_FULL }",
+		"@{ Name = 'Microsoft Enhanced Cryptographic Provider v1.0'; Type = $PROV_RSA_FULL }",
+		"@{ Name = 'Microsoft Strong Cryptographic Provider'; Type = $PROV_RSA_FULL }",
+		"@{ Name = 'Microsoft Enhanced RSA and AES Cryptographic Provider'; Type = $PROV_RSA_AES }",
+		"if ($StoreLocation -eq 'LocalMachine') { $openFlags = $CRYPT_MACHINE_KEYSET; $ncryptKeyFlags = 0x20 }",
+		"NCryptEnumKeys($hKsp, $null, [ref]$ppName, [ref]$enumState, $ncryptKeyFlags)",
+		"NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, $ncryptKeyFlags)",
+		"function New-KeyAbsentResult([string]$State, [string]$Reason)",
+		"return (New-KeyAbsentResult 'present' (Format-KeyAbsentReason 'capi-match'",
+		"return (New-KeyAbsentResult 'present' (Format-KeyAbsentReason 'cng-match'",
+		"if ($indeterminate -gt 0) {",
+		"return (New-KeyAbsentResult 'absent' (Format-KeyAbsentReason 'full-enumeration'",
+		// Final verdict distinguishes present from unproven absence.
+		"$proofVerdict = 'absence of the key container could not be proven after deletion'",
+		"if ($finalProofState -eq 'present') { $proofVerdict = 'key container still present after deletion' }",
+	} {
+		if !strings.Contains(remove, want) {
+			t.Errorf("remove script must contain %q", want)
+		}
+	}
+	// The machine flag must never land on NCryptOpenStorageProvider.
+	if strings.Contains(remove, "NCryptOpenStorageProvider([ref]$hKsp, $ksp.Name, $ncryptKeyFlags)") ||
+		strings.Contains(remove, "NCryptOpenStorageProvider([ref]$hKsp, $providerName, $keyFlags)") {
+		t.Error("NCRYPT_MACHINE_KEY_FLAG must not be passed to NCryptOpenStorageProvider")
+	}
+	if strings.Contains(remove, "[System.IO.File]::Delete(") || strings.Contains(pfx, "[System.IO.File]::Delete(") {
+		t.Error("the keyset file must never be deleted directly")
+	}
+	// Identity capture precedes the fresh-CSP deletion route, and the
+	// targeted gate proof precedes the global Confirm proof.
+	captureIdx := strings.Index(remove, "$containerIdentity = [string](Get-CertificateKeyContainerIdentity $C $StoreLocation)")
+	freshIdx := strings.Index(remove, "$freshMatched = 0")
+	targetedIdx := strings.Index(remove, "$targeted = Test-CertificateKeyContainerAbsent $containerIdentity")
+	gateConfirmIdx := strings.Index(remove, "$absent = Confirm-CertificateKeyAbsent $C $StoreLocation")
+	if captureIdx < 0 || freshIdx <= captureIdx {
+		t.Errorf("container identity must be captured before the fresh deletion route: capture=%d fresh=%d", captureIdx, freshIdx)
+	}
+	if targetedIdx < 0 || gateConfirmIdx <= targetedIdx {
+		t.Errorf("targeted identity proof must precede the global Confirm proof in the gate: targeted=%d confirm=%d", targetedIdx, gateConfirmIdx)
 	}
 }

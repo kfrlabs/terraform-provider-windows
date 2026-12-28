@@ -67,21 +67,29 @@ All notable changes to this project will be documented in this file.
   session (both can report success while the container file
   remains); a modulus-matched container that survives the fresh
   `Clear()` in-session is escalated through guarded
-  `certutil -delkey` by container name and then deletion of the
-  matched existing keyset file, each step recorded in the proof
-  reason — falling through to the own-object and persisted
-  typed-CNG routes when no CSP container matches; typed CNG
-  deletion runs only for persisted keys, and an RSA `deleted` is
-  proof-gated to verified-absent (no container carrying the
-  certificate's modulus may remain in the keyset, proven by the
-  PInvoke enumeration or, when a modulus-matched Strong container
-  was engaged or a CSP deletion was performed, managed
-  enumeration when the PInvoke proof is unavailable or match-free
-  in the session (never on a positive PInvoke match, and only
-  when every container could be read), with the captured proof
-  exception recorded on failure;
-  the alternate route is attempted first) on both the
-  create-cleanup and destroy paths. Create-cleanup failures also
+  `certutil -delkey` by container name, each step recorded in the
+  proof reason (the keyset file is never deleted directly) —
+  falling through to the own-object and persisted typed-CNG routes
+  when no CSP container matches; typed CNG deletion runs only for
+  persisted keys, and an RSA `deleted` is proof-gated to
+  verified-absent: the precise key container captured before
+  deletion (CSP provider/type/scope/name or CNG provider/scope/
+  unique name) is verified absent by targeted open, so an
+  unreadable third-party container cannot fail a proven deletion
+  and a distinct duplicate container is proven gone even while a
+  stored certificate carrying the same key remains. When the
+  container identity is unknown or the targeted proof cannot
+  conclude, the gate falls back to the global proofs — the PInvoke
+  enumeration (now tri-state present/absent/indeterminate, with
+  correct CAPI provider types and the NCrypt machine-key flag) or,
+  when a modulus-matched Strong container was engaged or a CSP
+  deletion was performed, managed enumeration when the PInvoke
+  proof is unavailable or match-free (never on a positive match,
+  and only when every container could be read) — with the captured
+  proof exception recorded on failure and the alternate route
+  attempted first, on both the create-cleanup and destroy paths.
+  A failure now distinguishes a proven-present container from an
+  absence that could not be proven. Create-cleanup failures also
   surface the deletion helper's reason
   (`cleanup_failed_reasons`) alongside the thumbprints. Keys with no deletion API are
   threaded into `cleanup_failed_thumbprints` plus
@@ -103,13 +111,18 @@ All notable changes to this project will be documented in this file.
   snapshot to a subset of store names), a
   genuinely keyless stored certificate never protects a candidate
   so the `already_exists` keyless-leaf path removes its
-  just-imported container, and same-key duplicates are deleted
-  once without a false cleanup failure. Candidates skipped because
-  a stored keyed certificate shares their public key are now
-  recorded (`cleanup_skipped_thumbprints` on a failed create,
-  merged into `cleanup_failed_thumbprints` on success) instead of
-  silently skipped, so a protected duplicate container is never
-  invisible. Known limit: keys
+  just-imported container. The guard now compares key-container
+  identity, not just the public key: a distinct duplicate container
+  carrying the same key as a stored certificate is deleted, the
+  stored certificate's own container is protected, and when either
+  identity is unknown the guard falls back to the public key and
+  fails closed. Same-container duplicates are deleted once without
+  a false cleanup failure. Candidates skipped because a stored
+  keyed certificate shares their container (or their public key
+  when an identity is unknown) are recorded
+  (`cleanup_skipped_thumbprints` on a failed create, merged into
+  `cleanup_failed_thumbprints` on success) instead of silently
+  skipped, so protected material is never invisible. Known limit: keys
   persisted by a bundle import that throws before the collection
   materialises cannot be enumerated through the managed API on
   PS 5.1/.NET Framework and may remain on the host — audit the
