@@ -56,25 +56,34 @@ All notable changes to this project will be documented in this file.
   stores. Private-key removal now returns a structured outcome
   (`deleted` / `unsupported:<key type>` / failure): a generic
   CNG/CSP-backed deletion path is attempted for key types without a
-  typed RSA/ECDSA accessor. Deletion routes by the certificate's own
-  key object first — a legacy-CSP RSA key deletes through a freshly
-  opened `RSACryptoServiceProvider` matched by public modulus
-  against the containers already present in the store keyset,
-  because neither the typed `RSACng` accessor's `Delete()` nor the
-  certificate-associated CSP object's `Clear()` removes the CSP
-  container in the provider's persistent PowerShell session (both
-  can report success while the container file remains) — falling
-  through to the own-object and persisted typed-CNG routes when no
-  CSP container matches; typed CNG deletion runs only for persisted
-  keys, and an RSA `deleted` is proof-gated to verified-absent (no
-  container carrying the certificate's modulus may remain in the
-  keyset, proven by PInvoke enumeration or, for legacy-CSP keys,
-  managed enumeration when the PInvoke proof is unavailable or
-  match-free in the session (never on a positive PInvoke match, and
-  only when every container could be read), with the captured proof
+  typed RSA/ECDSA accessor. An RSA key deletes first through a
+  freshly opened `RSACryptoServiceProvider` matched by public
+  modulus against the containers already present in the store
+  keyset (entry is RSA-modulus eligibility, not the certificate's
+  own key-object type, which is unreliable in the provider's
+  persistent PowerShell session), because neither the typed
+  `RSACng` accessor's `Delete()` nor a certificate-associated CSP
+  object's `Clear()` reliably removes the CSP container in that
+  session (both can report success while the container file
+  remains); a modulus-matched container that survives the fresh
+  `Clear()` in-session is escalated through guarded
+  `certutil -delkey` by container name and then deletion of the
+  matched existing keyset file, each step recorded in the proof
+  reason — falling through to the own-object and persisted
+  typed-CNG routes when no CSP container matches; typed CNG
+  deletion runs only for persisted keys, and an RSA `deleted` is
+  proof-gated to verified-absent (no container carrying the
+  certificate's modulus may remain in the keyset, proven by the
+  PInvoke enumeration or, when a modulus-matched Strong container
+  was engaged or a CSP deletion was performed, managed
+  enumeration when the PInvoke proof is unavailable or match-free
+  in the session (never on a positive PInvoke match, and only
+  when every container could be read), with the captured proof
   exception recorded on failure;
   the alternate route is attempted first) on both the
-  create-cleanup and destroy paths. Keys with no deletion API are
+  create-cleanup and destroy paths. Create-cleanup failures also
+  surface the deletion helper's reason
+  (`cleanup_failed_reasons`) alongside the thumbprints. Keys with no deletion API are
   threaded into `cleanup_failed_thumbprints` plus
   `cleanup_unsupported_keys` (`<thumbprint>=<key type>`) — as a
   provider warning naming thumbprint and key type on a successful
