@@ -54,7 +54,9 @@ All notable changes to this project will be documented in this file.
 - `windows_iis_app_pool` (#615): app-pool create/update/delete now hold
   the global IIS write lock like site/binding writes, so parallel applies
   no longer race on applicationHost.config; lock-wait timeout surfaces as
-  `config_locked`.
+  `config_locked`. The lock is in-process only — external writers
+  (appcmd, IIS Manager, other provider processes) can still race, and the
+  existing flake retry is retained for that case.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept
