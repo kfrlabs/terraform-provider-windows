@@ -6,6 +6,7 @@ description: |-
   Manages the install / update / uninstall lifecycle of a Windows software package via the Microsoft Windows Package Manager (winget) by executing winget.exe directly. Access is performed over SSH + PowerShell. winget.exe (Microsoft App Installer) must already be present on the target host; the provider does not install it.
   Install scope is always machine-level (--scope machine), silent mode is always enforced, and package/source agreements are always auto-accepted.
   Payload size is tool-managed and is not hard-capped by the provider (unlike windows_file / windows_legacy_package, whose target-side downloads are hard-capped). Before starting the install tool, the provider pre-flights at least 1 GiB of free space on the target's system drive and fails with insufficient_disk_space without starting the tool when that headroom is unavailable; a payload larger than the free headroom can still fill the volume mid-operation, bounded only by the operation timeout.
+  Uninstall convergence (uninstall_not_converged, #652): uninstall re-reads the host after winget uninstall and fails with the typed error kind uninstall_not_converged when the package is still detected as installed, instead of recording state removal as applied; the resource is left in state so a retry can converge it. Fix the cause on the host and re-apply.
   Import format: <source>:<package_id> (e.g. winget:Microsoft.VisualStudioCode).
 ---
 
@@ -16,6 +17,8 @@ Manages the install / update / uninstall lifecycle of a Windows software package
 Install scope is always machine-level (`--scope machine`), silent mode is always enforced, and package/source agreements are always auto-accepted.
 
 Payload size is tool-managed and is not hard-capped by the provider (unlike `windows_file` / `windows_legacy_package`, whose target-side downloads are hard-capped). Before starting the install tool, the provider pre-flights at least 1 GiB of free space on the target's system drive and fails with `insufficient_disk_space` without starting the tool when that headroom is unavailable; a payload larger than the free headroom can still fill the volume mid-operation, bounded only by the operation timeout.
+
+**Uninstall convergence (`uninstall_not_converged`, #652):** uninstall re-reads the host after `winget uninstall` and fails with the typed error kind `uninstall_not_converged` when the package is still detected as installed, instead of recording state removal as applied; the resource is left in state so a retry can converge it. Fix the cause on the host and re-apply.
 
 **Import format**: `<source>:<package_id>` (e.g. `winget:Microsoft.VisualStudioCode`).
 

@@ -51,6 +51,35 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_feature` (#687): management tools in the install post-check are
+  now verified by the Windows-resolved identity set (captured pre-install
+  via `Install-WindowsFeature -IncludeManagementTools -WhatIf`,
+  intersected with the reachable `SubFeatures` tree; the previous
+  depth-1 `*Mgmt*`/`*Management*` pattern scope is now only an explicit
+  fallback when that probe is empty or unreliable, e.g. an
+  already-converged install). A recursive pattern check remains
+  rejected: depth-2 names such as `Web-Mgmt-Compat` can legitimately
+  remain `Available` after a successful `-IncludeManagementTools`.
+  `Read` now also walks the recursive sub-feature tree, and the new
+  additive computed attributes `observed_subfeatures`
+  (`<name>=<install_state>` entries sorted by name) and
+  `management_tools` (the persisted verified set, mirrored as
+  `observed_subfeatures` on the data source) are persisted on
+  Create/Update/Read, so out-of-band sub-feature removal now produces
+  a non-empty plan that repairs via Update when
+  `include_sub_features` or `include_management_tools` requests them.
+  A plan-time warning is emitted whenever
+  `include_management_tools` is known true at plan time: RSAT-separate
+  tools outside the feature's `SubFeatures` tree are not covered by the identity
+  verification or drift detection. Migration note: hosts with
+  pre-existing sub-feature drift may show a new (repairing) diff on
+  the next plan — that is the intended behaviour fix; the new state
+  attributes are additive and no configuration change is required.
+  Docs for `windows_feature` (`install_failed` post-check and the
+  management-tools limitation), `windows_winget_package`
+  (`uninstall_not_converged`), `windows_legacy_package`
+  (`still_installed`) and `windows_language_pack` (`install_failed`
+  post-check) now describe these #652 error kinds and limitations.
 - `windows_firewall_profile` (#685): the lockout guard's service axis
   now probes the Windows service owning this session's `sshd`
   (session-verified listener / session ancestry) instead of only
