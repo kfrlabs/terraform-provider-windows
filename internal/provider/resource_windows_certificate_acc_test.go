@@ -737,7 +737,12 @@ foreach ($tfaccKsp in $tfaccKsps) {
             throw ('container probe: NCryptEnumKeys failed for ' + $tfaccKsp.Name + ' scope ' + $tfaccScope.Key + ' (status ' + ('0x{0:X8}' -f $tfaccSt) + ')')
           }
           try {
-            $tfaccKn = [Runtime.InteropServices.Marshal]::PtrToStructure($tfaccPpName, [WinCertAccProbeKeyName])
+            # Manual NCryptKeyName parse: PtrToStructure on the
+            # marshaled class throws 'must be blittable or have
+            # layout information' in PS 5.1 (CI-verified); the
+            # struct starts with two LPWSTR fields.
+            $tfaccKeyName = [Runtime.InteropServices.Marshal]::PtrToStringUni([Runtime.InteropServices.Marshal]::ReadIntPtr($tfaccPpName))
+            $tfaccKn = @{ Name = $tfaccKeyName }
             if ([string]::IsNullOrEmpty($tfaccKn.Name) -or ($tfaccKn.Name -match '[|\x0D\x0A]')) {
               # A nameless key, or a name the Dir|Name|ModulusB64
               # line protocol cannot carry, makes the snapshot

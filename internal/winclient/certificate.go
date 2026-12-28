@@ -1674,7 +1674,10 @@ function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
           }
           $cngSeen++
           try {
-            $kn = [Runtime.InteropServices.Marshal]::PtrToStructure($ppName, [WinCertKeyAbsentKeyName])
+            # Manual NCryptKeyName parse (first field is the LPWSTR
+            # name): PtrToStructure on the marshaled class throws in
+            # PS 5.1, CI-verified in the acceptance probe.
+            $kn = @{ Name = [Runtime.InteropServices.Marshal]::PtrToStringUni([Runtime.InteropServices.Marshal]::ReadIntPtr($ppName)) }
             $hKey = [IntPtr]::Zero
             $st = [WinCertKeyAbsentNative]::NCryptOpenKey($hKsp, [ref]$hKey, $kn.Name, 0, $ncryptKeyFlags)
             if ($st -ne 0) {
