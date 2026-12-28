@@ -1,165 +1,203 @@
 issue: 686
 resource: windows_certificate
 tier: A
-tested_commit: 87a7c8e8d66fed0c6e455a87f24bfe9099a3383f
+tested_commit: d6c27aa2a74069930cd47417f72b9fccd194b2f8
 branch: fix/issue-686-2612272227
-run_id: "2612280734"
+run_id: "2612281205"
 lab:
   controller: LAB 201 (172.18.122.201)
   target: LAB 203 (172.18.122.203)
-  target_os: "Windows Server 2025, PowerShell 5.1 (LAB 203 per .opencode/docs/acc-lab.md machines table; run reports state PS 5.1)"
+  target_os: "Windows Server 2025, PowerShell 5.1"
   terraform_version: "1.16.5"
 scenarios:
   - {id: 12-regress-686-legacy-csp-cleanup, criterion: C3, status: pass, verified_on_203: true}
   - {id: 01-lifecycle-multipfx-success, criterion: C3, status: pass, verified_on_203: true}
   - {id: 02-idempotence-multipfx, criterion: guard-idempotence, status: pass, verified_on_203: true}
-  - {id: 09-ecdsa-multipfx-success, criterion: "reviewer-residual-ECDSA-extra", status: pass, verified_on_203: true}
+  - {id: 09-ecdsa-multipfx-success, criterion: reviewer-residual-ECDSA-extra, status: pass, verified_on_203: true}
   - {id: 03-c1-unsupported-failed-create, criterion: C1, status: pass, verified_on_203: true}
   - {id: 06-c2-keyless-leaf-alreadyexists, criterion: C2, status: pass, verified_on_203: true}
   - {id: 04-c2-crossstore-ca, criterion: C2, status: pass, verified_on_203: true}
   - {id: 05-c2-crossstore-currentuser, criterion: C2, status: pass, verified_on_203: true}
-  - {id: 08-b1-destroy-unsupported, criterion: "C1 (destroy branch, distinct path)", status: pass, verified_on_203: true}
+  - {id: 08-b1-destroy-unsupported, criterion: C1, status: pass, verified_on_203: true}
   - {id: 07-c1-unsupported-success-warning, criterion: C1, status: pass, verified_on_203: true}
   - {id: 11-c1-real-unsupported-create, criterion: C1, status: pass, verified_on_203: true}
-  - {id: 10-pss-single-create-destroy, criterion: "reviewer-residual-RSA-PSS", status: pass, verified_on_203: true}
+  - {id: 10-pss-single-create-destroy, criterion: reviewer-residual-RSA-PSS, status: pass, verified_on_203: true}
 criteria:
   - id: C1
     text: "Unsupported key type on a failed create surfaces in cleanup_failed_thumbprints and a provider warning (unit/script test), or the key is actually deleted."
     tier: A
     verdict: proven_lab
     proof: >-
-      proven_lab via 11-c1-real-unsupported-create in run_report_c1v2rerun.yaml
-      (status pass, verified_on_203 true, tested commit 87a7c8e) — the failed-create
-      artifact that asserts the core. Real Ed25519 extra (OID 1.3.101.112, B1-rev
-      ladder winner, probe2 provider-flags import, leaf pre-placed keyed in
-      LocalMachine\My) caused a failed create (apply exit 1, already_exists);
-      the verbatim error context recorded in the report is
-      'cleanup_failed_thumbprints=2BFB988507B50500757F83FEC2445D9B1B799E6F,
-      cleanup_skipped_thumbprints=55A9367CAC5946E6814C586408D906EE643B174E,
-      cleanup_unsupported_keys=2BFB988507B50500757F83FEC2445D9B1B799E6F=1.3.101.112'
-      (extra_in_cleanup_failed=true, leaf_in_cleanup_skipped=true,
-      leaf_in_cleanup_failed=false, unsupported_named_extra=true). The same
-      scenario DER-proves the extra container absent postapply
-      (MAP_SOURCE=der-public, MAP_DER_IMPORT=ok, CONTAINER_MAP_EXTRA=0,
-      MAP_OTHER=0, MAP_UNMAPPED=0, extra_container_state=absent; MAP_LEAF=1 is
-      the just-imported leaf duplicate, guard-skipped and reported), so both
-      the cleanup_failed surfacing prong and the key-absent outcome are
-      recorded on a failed create with a genuinely unsupported extra. Honest
-      wording on shape: on this failure path the surfacing is the provider
-      error-diagnostic Context, not a Warning-severity diagnostic; the
-      Warning-severity shape for the same real Ed25519 extra is proven on the
-      success sibling 07-c1-unsupported-success-warning (pass, c1v2rerun:
-      'Unsupported private key type(s) could not be removed:
-      2BFB9885...=1.3.101.112' inside the 'PFX bundle private key cleanup
-      failed' warning, extra_in_cleanup_failed=true, DER MAP_EXTRA=0), which
-      supports but is not transferred as the failed-create proof. Destroy-path
-      scenarios 08/10 are a distinct path and were not credited to C1's
-      failed-create claim. The superseded c1v2_first MAP (zero-default,
-      MAP_SOURCE=none) was NOT credited; only the c1v2rerun DER-proven MAP is.
-      Unit/script pins in test_report.yaml alone would leave Tier A C1
+      proven_lab via 11-c1-real-unsupported-create at d6c27aa (run_report.yaml:
+      status pass, verified_on_203 true; apply exit 1 already_exists) — the
+      failed-create artifact asserting the core on its own path, no transfer
+      from 07. Real Ed25519 extra OID 1.3.101.112, ladder v2-probe2 winner
+      B1-rev (c1_ladder: probe2 flags MachineKeySet|PersistKeySet, sha256
+      3cf29b955077f619b641adc9b94b02d90fe3a0a999256a382aa9438d64a40498, extra_oid
+      1.3.101.112); leaf pre-placed keyed LM\My 55A9367C...HASKEY=True preserved,
+      leaf_duplicate=deleted, leaf_in_cleanup_failed=false. Apply log
+      logs/11-c1-real-unsupported-create/11-c1-real-unsupported-create-3-apply.log:59-60
+      verbatim error Context: cleanup_failed_thumbprints=
+      2BFB988507B50500757F83FEC2445D9B1B799E6F,
+      cleanup_unsupported_keys=2BFB988507B50500757F83FEC2445D9B1B799E6F=1.3.101.112
+      (extra_in_cleanup_failed=true, unsupported_named_extra=true). Same scenario
+      DER-proves absence: logs/11-c1-real-unsupported-create/verify_postapply.txt
+      MAP_SOURCE=der-public, MAP_DER_IMPORT=ok, CONTAINER_NEW_COUNT=0,
+      CONTAINER_MAP_EXTRA=0, CONTAINER_MAP_UNMAPPED=0, EXTRA_CONTAINER_ABSENT=true
+      (extra_container_state=absent). Both prongs are therefore recorded on the
+      failed create itself: cleanup_failed surfacing AND key absent. Honest
+      wording: on this failed-create path the surfacing is the provider
+      error-diagnostic Context, not a Warning-severity diagnostic. Distinct
+      supporting path, not transferred as the failed-create proof:
+      07-c1-unsupported-success-warning (pass, apply exit 0) —
+      logs/07-c1-unsupported-success-warning/07-c1-unsupported-success-warning-3-apply.log:57
+      'Warning: PFX bundle private key cleanup failed', :68-70 'Unsupported
+      private key type(s) could not be removed:
+      2BFB988507B50500757F83FEC2445D9B1B799E6F=1.3.101.112';
+      extra_in_cleanup_failed=true, unsupported_named_extra=true, DER
+      MAP_EXTRA=0, extra_container_state=absent. Note the 07 warning text
+      generically says such keys 'may still be present / remain' while the host
+      probe proves absent — surfacing is proven by the warning, absence only by
+      the MAP, never conflated. 03 is RSA-fallback (unsupported_attempted=
+      RSA-fallback-after-ED25519-failed) and is NOT credited to the unsupported
+      core; 08 destroy-unsupported is a distinct path and is not credited to
+      the failed-create claim. Unit/script pins alone would leave Tier A C1
       not_proven and were not relied on.
   - id: C2
     text: "Cross-store shared key is preserved; already_exists keyless-leaf path leaves no unreported exportable container."
     tier: A
     verdict: proven_lab
     proof: >-
-      proven_lab at tested commit 87a7c8e (run_report_rerun_main_87a7c8e.yaml,
-      all cited scenarios pass, verified_on_203 true). Cross-store preservation:
-      04-c2-crossstore-ca and 05-c2-crossstore-currentuser both pass with
-      EXTRA_PRESERVED_KEYED=true — the pre-placed other-store cert remains
-      stored WITH its private key (EXTRA_CA_THUMB HASKEY=True in
-      LocalMachine\CA; EXTRA_CU_THUMB HASKEY=True in CurrentUser\My) while the
-      just-imported duplicates are named cleanup_skipped for both leaf and
-      extra (leaf_in_cleanup_skipped=true, extra_in_cleanup_skipped=true),
-      i.e. preserved, not deleted, and not silent. Keyless-leaf already_exists
-      path: 06-c2-keyless-leaf-alreadyexists passes STRICT —
-      CONTAINER_NEW_COUNT=0 with NEW_COUNT_LM_RSA/LM_CNG/CU_RSA/CU_CNG all 0
-      and MAP_LEAF=MAP_EXTRA=MAP_OTHER=MAP_UNMAPPED=0 postapply, the pre-existing
-      leaf still keyless (HASKEY=False) and the extra absent from all stores;
-      this is zero new containers, stronger than absent-or-reported. Supporting:
-      03-c1-unsupported-failed-create passes with extra strict-absent
-      (MAP_EXTRA=0, EXTRA_CONTAINER_ABSENT=true) and the leaf duplicate
-      guard-skipped-reported (leaf_in_cleanup_skipped=true), and 11 above shows
-      the same leaf-in-skipped-not-failed shape for a real unsupported bundle.
+      proven_lab at d6c27aa (run 2612281205, all cited scenarios pass,
+      verified_on_203 true), credited on container identity + HASKEY of the
+      pre-placed certs, not on an obligatory cleanup_skipped shape.
+      04-c2-crossstore-ca: EXTRA_PRESERVED_KEYED=true, EXTRA_CA_THUMB=
+      354E8789D9CE59D0BC54DD8857CFE39BD11CBBD7 HASKEY=True in LocalMachine\CA,
+      LEAF_MY HASKEY=True, CONTAINER_NEW_COUNT=0, MAP_LEAF=MAP_EXTRA=
+      MAP_OTHER=MAP_UNMAPPED=0, duplicate_state=
+      leaf_duplicate=deleted;extra_duplicate=deleted — a distinct duplicate
+      deleted by identity is a success because the pre-placed CA cert remains
+      keyed (both *_in_cleanup_skipped=false here precisely because deletion,
+      not skipping, occurred). 05-c2-crossstore-currentuser:
+      EXTRA_PRESERVED_KEYED=true, EXTRA_CU_THUMB=
+      EDF23B4EA74B7F1E3B22E96A53A7993959E08AEB HASKEY=True in CurrentUser\My,
+      CONTAINER_MAP_EXTRA=1 (really shared container retained),
+      duplicate_state=leaf_duplicate=deleted;extra_duplicate=skipped_reported,
+      extra_in_cleanup_skipped=true with cleanup_skipped_thumbprints=EDF23B4E...
+      in the apply log — preserved and not silent. Already_exists
+      keyless-leaf path, 06-c2-keyless-leaf-alreadyexists (pass, STRICT):
+      apply exit 1, pre-existing leaf still HASKEY=False, extra absent all
+      stores, CONTAINER_NEW_COUNT=0 with NEW_COUNT_LM_RSA/LM_CNG/CU_RSA/CU_CNG
+      all 0, MAP all 0, EXPECT_ABSENT_POSTAPPLY=true,
+      leaf/extra_reported_but_present=false — zero new containers, stronger
+      than absent-or-reported; no unreported exportable container remains.
+      Supporting: 03 (leaf_duplicate=deleted, extra strict-absent NEW=0,
+      pre-placed leaf HASKEY=True) and 11 (same leaf_duplicate=deleted shape).
   - id: C3
     text: "Acceptance test asserts container absence/reporting; lab trace recorded for a multi-cert PFX failure."
     tier: A
     verdict: proven_lab
     proof: >-
-      proven_lab via the executed versioned regression scenario
-      12-regress-686-legacy-csp-cleanup (criterion C3 in
-      run_report_rerun_main_87a7c8e.yaml: pass, verified_on_203 true) plus the
-      passing multi-cert PFX failure traces at the same tested commit. The
-      artifact that asserts the core in execution is scenario 12: strict both
-      legs — leg1 (single RSA) apply/plan0/destroy0 with postdestroy
-      CONTAINER_NEW_COUNT=0 and MAP_LEAF=MAP_EXTRA=MAP_OTHER=MAP_UNMAPPED=0;
-      leg2 (multi-cert) apply exit 0 leaf-only postapply (MAP_EXTRA=0) and
-      postdestroy zero new. Its step1/step2 main.tf on the lab host are lab
-      copies of the versioned test/acc/certificate/regress-686-rsa-legacy-csp-key-cleanup/main.tf
-      (verified by direct diff: only the run-prefixed friendly_name and
-      header comments differ; semantics identical), versioned in ddb27f0
-      (text only, on top of the tested commit; no compiled code). The lab
-      trace sub-claim is separately recorded by passing failure traces
-      03-c1-unsupported-failed-create, 06-c2-keyless-leaf-alreadyexists and
-      11-c1-real-unsupported-create above. Honest limit, stated rather than
-      waived: the Go acceptance test
-      TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup
-      (internal/provider/resource_windows_certificate_acc_test.go at the tested
-      commit) does assert the core in code — unconditional absent-or-reported
-      for extra / leaf-duplicate / unmapped-indeterminate containers
-      (indeterminate fails; sole logged exclusion is otherFiles, positively-read
-      other-modulus containers, and store_not_found counts as absent for the
-      extra probes only with the leaf read strict) — but that Go test was NOT
-      executed under TF_ACC in this run (test_report.yaml: compile-checked,
-      SKIP cleanly, no TF_ACC). No proof is claimed from its execution; the
-      executed acceptance proof is the versioned regress-686 lab scenario 12,
-      which is the alternative the previous verifier's missing-evidence
-      definition explicitly allowed ('Go acc under TF_ACC or the versioned
-      regress-686 lab scenario'). No waiver of the extra-container assertion
-      exists in the executed scenario (strict MAP counts, MAP_UNMAPPED=0).
+      proven_lab via executed versioned regression scenario
+      12-regress-686-legacy-csp-cleanup (run_report.yaml: pass,
+      verified_on_203 true) plus passing multi-cert PFX failure traces at the
+      same tested commit. Scenario 12 asserts the core in execution, strictly
+      on both identity-targeted legs with no indeterminate bypass:
+      leg1 (single RSA) apply/plan/destroy exit 0, postapply
+      CONTAINER_MAP_LEAF=1 MAP_EXTRA=MAP_OTHER=MAP_UNMAPPED=0, postdestroy
+      CONTAINER_NEW_COUNT=0 MAP all 0; leg2baseline refreshed
+      BASELINE_LEG2_COUNT=0 BASELINE_LEG2_LEFTOVER_VS_LEG1=0 (MAP_EPHEMERAL_
+      IMPORT=ok, MAP_UNMAPPED=0 in every phase); leg2 (multi-cert) apply exit 0
+      leaf-only postapply (MAP_EXTRA=0) and postdestroy zero new. The lab
+      step2 main.tf is the lab copy of the versioned
+      test/acc/certificate/regress-686-rsa-legacy-csp-key-cleanup/main.tf (both
+      read: identical filebase64/cert.pfx semantics and delete_private_key=true;
+      only friendly_name/run prefix and header comments differ). Lab-trace
+      sub-claim recorded at d6c27aa by failed multi-cert creates:
+      03-c1-unsupported-failed-create (apply 1 already_exists, extra
+      strict-absent, leaf_duplicate=deleted), 06-c2-keyless-leaf-alreadyexists
+      (apply 1, CONTAINER_NEW_COUNT=0) and 11-c1-real-unsupported-create
+      (apply 1 already_exists, cleanup_failed extra=1.3.101.112, DER-proven
+      extra absent). Go acceptance test, read in the worktree at the tested
+      head: TestAccWindowsCertificate_PFXMultiAlreadyExistsCleanup
+      (internal/provider/resource_windows_certificate_acc_test.go:1152) does
+      assert the core — direct leg plus CheckDestroy assert unconditional
+      absent-or-reported for extra / leaf-duplicate / unmapped-indeterminate
+      containers (indeterminate fails, :1098-1109 and :1227-1237; sole logged
+      exclusion is otherFiles, positively-read other-modulus containers;
+      store_not_found counts as absent for extra probes only, leaf read strict,
+      :1061-1079). Execution update vs the superseded @87a7c8e evidence
+      (compile+SKIP only then): dispatch-supplied CI_RUN testacc-windows run
+      52289060276 SUCCESS at head d6c27aa with the certificate/security-sharing
+      password lane passing; in-repo .github/testacc-groups.json:40 regex
+      ^TestAcc(WindowsCertificate|WindowsSmbShare|WindowsDomainMembership)
+      (DataSource)?_ includes this test, and certificate is not in
+      github.publickeyFamilies, so it proves the Go test under TF_ACC on the
+      GitHub windows-latest self-sshd (password auth) only — it does not prove
+      the LAB 203 legacy-CSP strict deletion, Ed25519-unsupported or
+      cross-store legs, which rest on scenarios 12/11/04/05 read directly.
+      Honest limit: gh log fetch was permission-denied in this verifier
+      session, so the CI run is cited from the dispatch reference plus the
+      workflow/group definitions read in the worktree, corroborating only;
+      the C3 verdict rests on proven_lab traces. No waiver exists in the
+      executed lab scenario (MAP_UNMAPPED=0 in every phase of 12).
 closes_allowed: true
 leftovers: []
 notes: >-
-  Source artifacts (reports/diff only; commit messages and agent claims
-  ignored): run_report_rerun_main_87a7c8e.yaml (12 scenarios, 10 pass,
-  07/11 scenario_error ladder-v1 at that point), run_report_c1v2rerun.yaml
-  (07+11 pass DER-proven, superseding the main-run 07/11 scenario_error and
-  the c1v2_first zero-default MAP, which was not credited),
-  run_report_c1v2_first_87a7c8e.yaml (superseded, not credited for MAP),
-  cleanup_report.yaml (final leftovers []), test_report.yaml (unit layer,
-  4973 PASS/0 FAIL/3 SKIP at its attempt-2 HEAD; script pins prove script
-  text only and were not relied on for any Tier A verdict), findings.yaml
-  F06-F10 (triage of the earlier 8510267 run, superseded by the 87a7c8e
-  reruns for behaviour), criteria.yaml, and the diff
-  b5ef53e..ddb27f0. FINDINGS F01-F05 are in ../2612272307/findings.yaml by
-  reference (earlier run @eabbae4: C2 proven_lab absent-or-reported,
-  C1/C3 not_proven — superseded by the traces above at 87a7c8e).
-  Tested-commit SHA note: the actual git object 87a7c8e resolves to
-  87a7c8e8d66fed0c6e455a87f24bfe9099a3383f (git rev-parse, corroborated by
-  run_report_c1v2rerun.yaml tested_commit_full and by ddb27f0^);
-  run_report_rerun_main_87a7c8e.yaml, cleanup_report.yaml and the dispatch
-  prompt transcribe one digit differently (…455a77… vs …455a87… at position
-  22). The git-resolved SHA is recorded above. ddb27f0 on top of 87a7c8e
-  adds only test/acc/certificate/regress-686 text files — no compiled code —
-  so the lab binary tested at 87a7c8e is the code under verdict.
-  Leftovers: final cleanup (cleanup_report.yaml cleanup_c1v2rerun) reports
-  remaining [] / leftovers [] with run2612280734 = 0 in LocalMachine\My,
-  LocalMachine\CA and CurrentUser\My after removing scenario 11's
-  pre-placed leaf by modulus-gated own-CSP delete; the 37 pre-existing
-  LM\CA tfacc certs (older runs) were verified untouched before and after
-  and are not this run's leftovers. Secret-leak count is 0 in every TF
-  scenario of both final reports (main rerun 10 pass; c1v2rerun 07/11).
-  Escalation mechanism: fresh_escalation_excerpts is [] in the main report
-  and no Clear-vs-certutil-vs-File.Delete attribution is logged on any
-  success path — deletion is proven by container MAP absence, mechanism
-  attribution is unproven; no criterion requires the mechanism, so this
-  does not affect any verdict. Known limits: (1) the Go TF_ACC acceptance
-  test was compile+SKIP only (see C3) — executed proof rests on lab
-  scenario 12 / traces 03/06/11; (2) the reviewer-Medium hybrid residual
-  (managed + inconclusive Confirm + duplicate CNG copy) was observed by no
-  scenario in either final report and remains unproven as a specific
-  combination — noted, it does not negate the observed 04/05/06 proofs for
-  C2 as written; (3) the versioned regress-686 README/main.tf header text
-  still describes the fix locus at 8510267 (pre-dwFlags/escalation);
-  its strict expectations are unchanged and were what scenario 12 executed.
-  No CI_RUN reference was provided, so no proven_ci verdict was available.
+  Source artifacts (reports/logs/source only; commit messages, PR bodies and
+  agent summaries ignored): run_report.yaml run 2612281205 @d6c27aa (12/12
+  pass, every scenario verified_on_203=true, secret_leak_count=0 in every
+  scenario, ladder_secret_leak_count=0), per-scenario logs under logs/
+  (verify_*.txt and apply logs cited in criteria), preflight-baseline.txt
+  (tested HEAD d6c27aa2a74069930cd47417f72b9fccd194b2f8, branch
+  fix/issue-686-2612272227, bin_sha256
+  279adb2b18c2420bfd7954cc1115ef9654ff2505b75ea4d7bf3642be66a848db local ==
+  remote, terraform 1.16.5, LAB 203 Windows Server 2025 PS 5.1.26100.33438 —
+  matching run_report.yaml tested_commit/bin_sha256), criteria.yaml, and the
+  worktree sources of the Go acceptance test, CI workflow/groups and the
+  versioned regress-686 scenario. This evidence supersedes the @87a7c8e /
+  run 2612280734 evidence (test/acc/certificate/evidence-686.yaml in the
+  worktree; work/fix-686/evidence.yaml); no proof is transferred from that
+  run — every verdict above is at d6c27aa / run 2612281205. CI_RUN references
+  from dispatch inputs at the same head (2026-12-28T11:51Z, all SUCCESS):
+  test.yml run 52289060230, testacc-windows run 52289060276, docs drift run
+  52289060263. test.yml covers the unit suite at that head; unit/script pins
+  prove script text only and were not relied on for any Tier A verdict. The
+  older work/fix-686/test_report.yaml (attempt-2, HEAD 9d280d8) and
+  test_report_attempt3_ci.yaml are stale for tested-commit purposes and are
+  not cited as proof at d6c27aa. Incidents, honestly recorded in
+  run_report.yaml postrun_incidents and logs/: (1) F26 guard aborted in the
+  SAFE direction on empty snapshots for 01/02/06/07/08/09/10/12
+  (F26_ABORT_NO_SNAPSHOT; designer gen pipeline Set-Content did not create
+  before.txt/initial.txt on PS5.1) — zero deletions by file-diff, own-object
+  Remove-Key still ran, verify NEW/MAP counts were exact against the empty
+  baseline keysets, and post-run keysets returned to baseline LM-RSA=0
+  LM-CNG=0 SystemKeys=2; 03/04/05/11 ran the guarded diff path normally.
+  Verdicts unaffected because provider behaviour was measured by the verify
+  probes, not by cleanup deletions. (2) Scenario 11 stored the ladder fixture
+  leaf CN=tfacc-2612280734-c1b1r-leaf thumb
+  55A9367CAC5946E6814C586408D906EE643B174E (prior-run CN, same fixture
+  material as 07; TF destroy after failed apply is a no-op and designer
+  cleanup matched tfacc-2612281205-11-* subjects only); removed post-run by
+  exact thumbprint after subject assertion —
+  logs/postrun-fixture-leaf-removal.txt REMOVED_FIXTURE_LEAF, LM_My_after=7,
+  thumb_present=0; no key file existed (LM-RSA=LM-CNG=0). (3) final_scan
+  (logs/_final/final_scan.txt): run2612281205=0 in LocalMachine\My,
+  LocalMachine\CA and CurrentUser\My, RECENT_CONTAINER_COUNT=0; all_tfacc
+  LM\My=1 is the fixture leaf above at scan time (pre-removal) and LM\CA=37
+  are pre-existing other-run certs, verified untouched. (4) The 7 pre-existing
+  probe-* LM\My certs are keyless in practice (PrivateKey null, keyset files
+  0, preflight-baseline.txt:37-51) and intact after the run
+  (logs/postrun-lmmy-list.txt:4-10, same thumbprints). Leftovers after the
+  targeted fixture removal: [] (postrun snapshot tfacc_total=0, LM-My=7
+  probes, keysets 0/0/2). fresh_escalation_excerpts is [] in every scenario:
+  which escalation step (Clear vs certutil vs File.Delete) removed a given
+  container is not attributed on success paths — deletion is proven by
+  container MAP/NEW absence, mechanism attribution is not claimed, and no
+  criterion requires it. Known residual noted, not credited either way: the
+  managed-proof + inconclusive-Confirm + duplicate-CNG-copy hybrid
+  combination was observed by no scenario in this run; it does not negate
+  the observed 03/04/05/06/11/12 proofs for the criteria as written. PR #695
+  head is this tested commit per dispatch inputs; the evidence-adding commit
+  itself (copying this file to test/acc/certificate/evidence-686.yaml) is
+  YAML-only and is not itself lab-tested.
