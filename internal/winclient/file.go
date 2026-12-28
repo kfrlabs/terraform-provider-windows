@@ -138,7 +138,14 @@ function Clear-FileReadOnly([string]$P) {
 }
 
 function Set-FileAttrs([string]$P, [string[]]$Wanted) {
-  $val = [System.IO.FileAttributes]::Normal
+  # Read-modify-write masked to the managed bits (archive/hidden/readonly/
+  # system/temporary), mirroring Set-DirAttrs: bits we do not manage
+  # (NotContentIndexed, Compressed, Encrypted, ReparsePoint, ...) round-trip
+  # exactly as currently set, and SetAttributes is skipped entirely when
+  # the result already matches, so they are not touched at all then.
+  $cur = [System.IO.File]::GetAttributes($P)
+  $managed = [System.IO.FileAttributes]::Archive -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::System -bor [System.IO.FileAttributes]::Temporary
+  $val = $cur -band (-bnot $managed)
   foreach ($w in $Wanted) {
     switch ($w) {
       'archive'   { $val = $val -bor [System.IO.FileAttributes]::Archive }
@@ -148,11 +155,14 @@ function Set-FileAttrs([string]$P, [string[]]$Wanted) {
       'temporary' { $val = $val -bor [System.IO.FileAttributes]::Temporary }
     }
   }
-  # Normal is only valid on its own.
-  if ($val -ne [System.IO.FileAttributes]::Normal) {
+  # Normal is only valid on its own: strip it when combined with any
+  # other bit (a wanted or preserved unmanaged bit).
+  if (($val -band [System.IO.FileAttributes]::Normal) -and ($val -ne [System.IO.FileAttributes]::Normal)) {
     $val = $val -band (-bnot [System.IO.FileAttributes]::Normal)
   }
-  [System.IO.File]::SetAttributes($P, $val)
+  if ($val -ne $cur) {
+    [System.IO.File]::SetAttributes($P, $val)
+  }
 }
 
 # Reset-InheritedAcl is applied ONLY to a freshly created file: it drops any
