@@ -68,7 +68,17 @@ All notable changes to this project will be documented in this file.
   of succeeding without one. On the hostile-header https read-back
   path a scan-defaulted empty thumbprint is never reported as
   observed: the bound pair is verified through a
-  `netsh http show sslcert` scrape or the update fails loud. An
+  `netsh http show sslcert` scrape or the update fails loud. When
+  the scan getters threw on a hostile header, so the old pair is
+  unproven, an https keep resolves the old pair under the old
+  endpoint before any mutation (scraping both old keys); ambiguous,
+  incomplete or conflicting evidence fails loud with no change
+  made. At the Terraform layer a known hostile header's in-place
+  `require_sni`/certificate changes go through replacement (delete
+  plus create); a hostile keep-mode SNI flip that reaches an
+  in-place update anyway (for example with an unknown plan header)
+  and whose old pair cannot be verified fails loud before any
+  change, rather than deciding from defaulted scan values. An
   explicit empty thumbprint still detaches where that is legal
   (the certless hostile-SNI https shape), and detaching the last
   certificate from a plain https binding is still refused before
