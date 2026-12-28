@@ -1159,11 +1159,12 @@ func ni616AssertMsgContains(t *testing.T, err error, subs ...string) {
 	}
 }
 
-// ni616AddressJSON builds a host-shaped Preferred address payload for ip.
-func ni616AddressJSON(ip string, prefix int) map[string]any {
+// ni616AddressJSON builds a host-shaped Preferred address payload for
+// 172.31.248.1/24 (the only address every Issue616 caller needs).
+func ni616AddressJSON() map[string]any {
 	m := testNetAddressJSON()
-	m["ip_address"] = ip
-	m["prefix_length"] = prefix
+	m["ip_address"] = "172.31.248.1"
+	m["prefix_length"] = 24
 	return m
 }
 
@@ -1477,7 +1478,7 @@ func TestNetIPAddressCreate_HijackRefusesBeforeMutation_Issue616(t *testing.T) {
 		case strings.Contains(script, "New-NetIPAddress -InterfaceIndex $ifIndex"):
 			// Would succeed if the guard were missing: the refusal
 			// assertions below are therefore not vacuous.
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		case strings.Contains(script, "-Dhcp Disabled"):
 			return niOK(t, map[string]any{"dhcp_disabled": true}), "", nil
 		case strings.Contains(script, "interface_index = $ifIndex"):
@@ -1524,14 +1525,14 @@ func TestNetIPAddressUpdate_HijackRefusesBeforeMutation_Issue616(t *testing.T) {
 		scripts = append(scripts, script)
 		switch {
 		case strings.Contains(script, "Set-NetIPAddress -InterfaceIndex $ifIndex"):
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		case strings.Contains(script, "-Dhcp Disabled"):
 			return niOK(t, map[string]any{"dhcp_disabled": true}), "", nil
 		case strings.Contains(script, "interface_index = $ifIndex"):
 			return niResolveOK(t), "", nil
 		default:
 			// Update pre-flight read.
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		}
 	})
 	defer restore()
@@ -1605,7 +1606,7 @@ func TestNetIPAddressCreate_HijackUnsafeSkipReachesMutation_Issue616(t *testing.
 		case strings.Contains(script, "interface_index = $ifIndex"):
 			return niResolveOK(t), "", nil
 		default:
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		}
 	})
 	defer restore()
@@ -1640,7 +1641,7 @@ func TestNetIPAddressCreate_SkipAsSourceHijackRefusesBeforeMutation_Issue616(t *
 		case strings.Contains(script, "New-NetIPAddress -InterfaceIndex $ifIndex"):
 			// Would succeed if the guard were missing: the refusal
 			// assertions below are therefore not vacuous.
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		case strings.Contains(script, "-Dhcp Disabled"):
 			return niOK(t, map[string]any{"dhcp_disabled": true}), "", nil
 		case strings.Contains(script, "interface_index = $ifIndex"):
@@ -1687,12 +1688,12 @@ func TestNetIPAddressUpdate_HijackUnsafeSkipReachesMutation_Issue616(t *testing.
 		scripts = append(scripts, script)
 		switch {
 		case strings.Contains(script, "Set-NetIPAddress -InterfaceIndex $ifIndex"):
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		case strings.Contains(script, "interface_index = $ifIndex"):
 			return niResolveOK(t), "", nil
 		default:
 			// Update pre-flight read.
-			return niOK(t, ni616AddressJSON("172.31.248.1", 24)), "", nil
+			return niOK(t, ni616AddressJSON()), "", nil
 		}
 	})
 	defer restore()
