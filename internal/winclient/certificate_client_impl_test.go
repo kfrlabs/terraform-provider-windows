@@ -2317,12 +2317,15 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	}
 
 	// Proof gate: every 'deleted' return in the helper sits behind
-	// an absence proof for this cert+location. Round 2 (F05) adds one
-	// return BEFORE the first Confirm proof: the fresh-CSP return,
-	// guarded by the matched>=1 condition and the managed-enumeration
-	// proof. Every other return still sits behind a
-	// Confirm-CertificateKeyAbsent proof (or the non-RSA fallthrough,
-	// which the gate cannot reach for RSA — see the chain below).
+	// an absence proof for this cert+location. The fresh-CSP return
+	// (round 2, F05) runs Confirm-CertificateKeyAbsent first: it may
+	// claim deletion on the Confirm proof itself, or on the managed
+	// enumeration proof only when Confirm did not positively match
+	// (capi-match/cng-match steps — review retry round 1), so no
+	// return precedes the first Confirm call. Every other return
+	// still sits behind a Confirm-CertificateKeyAbsent proof (or the
+	// non-RSA fallthrough, which the gate cannot reach for RSA — see
+	// the chain below).
 	confirmIdx := strings.Index(helper, "Confirm-CertificateKeyAbsent $C $StoreLocation")
 	if confirmIdx < 0 {
 		t.Fatal("RSA proof gate must call Confirm-CertificateKeyAbsent with the cert and store location")
@@ -2338,8 +2341,8 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		}
 		from += rel + len("return 'deleted'")
 	}
-	if beforeConfirm != 1 {
-		t.Errorf("exactly one 'deleted' return (the fresh-CSP managed-proof return) may precede the first Confirm proof, got %d", beforeConfirm)
+	if beforeConfirm != 0 {
+		t.Errorf("no 'deleted' return (including the fresh-CSP return) may precede the first Confirm proof, got %d", beforeConfirm)
 	}
 	freshRetIdx := strings.Index(helper, "return 'deleted'")
 	if rel := strings.Index(helper[:freshRetIdx], "if ($freshMatched -ge 1) {"); rel < 0 {
@@ -2347,6 +2350,9 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	}
 	if rel := strings.Index(helper[:freshRetIdx], "$freshProof.Absent -eq $true"); rel < 0 {
 		t.Error("fresh-CSP 'deleted' return must sit behind the managed-enumeration absence proof")
+	}
+	if rel := strings.Index(helper[:freshRetIdx], "Test-KeyAbsentPositiveMatch $freshConfirm"); rel < 0 {
+		t.Error("fresh-CSP 'deleted' return must sit behind the positive-match discriminator on the fresh Confirm proof (the managed proof must never override a Confirm match)")
 	}
 
 	// Proof-gate chain (F01 arbitration): the naive "every return
@@ -2363,10 +2369,11 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 	// 'deleted' or the unsupported return unproven (the two
 	// managed-proof returns inserted between the guarded returns are
 	// pinned by the F05 test below); and exactly six 'deleted'
-	// returns may exist (fresh-CSP managed proof, first proof,
-	// managed proof, re-proof, managed re-proof, non-RSA fallthrough).
+	// returns may exist (fresh-CSP Confirm/managed proof, first
+	// proof, managed proof, re-proof, managed re-proof, non-RSA
+	// fallthrough).
 	if n := strings.Count(helper, "return 'deleted'"); n != 6 {
-		t.Errorf("helper must have exactly 6 'deleted' returns (fresh-CSP managed proof, first proof, managed proof, re-proof, managed re-proof, non-RSA fallthrough), got %d", n)
+		t.Errorf("helper must have exactly 6 'deleted' returns (fresh-CSP Confirm/managed proof, first proof, managed proof, re-proof, managed re-proof, non-RSA fallthrough), got %d", n)
 	}
 	chain := []struct {
 		name string
@@ -2376,21 +2383,22 @@ func TestCertificateRemovePrivateKey_LegacyCSPAndProofGate2612272307(t *testing.
 		{"proof gate condition", "if ($isRsa -and ($deleted -or $rsaSeen)) {"},
 		{"empty-location guard", "if ([string]::IsNullOrWhiteSpace([string]$StoreLocation)) {"},
 		{"empty-location throw", "throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent"},
-		{"first proof", "Confirm-CertificateKeyAbsent $C $StoreLocation"},
+		{"first proof", "$absent = Confirm-CertificateKeyAbsent $C $StoreLocation"},
 		{"first proof-guarded deleted", "if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }"},
 		{"alternate own-route gate", "if (($routeUsed -ne 'own-csp') -and ($null -ne $altPk)) {"},
 		{"alternate own-route CSP clear", "$altPk.Clear()"},
 		{"alternate typed-route gate", "if ($routeUsed -ne 'typed-cng') {"},
 		{"alternate typed-route CSP clear", "$altTypedCsp.Clear()"},
-		{"re-proof confirm", "Confirm-CertificateKeyAbsent $C $StoreLocation"},
+		{"re-proof confirm", "$absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation"},
 		{"re-proof-guarded deleted", "if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }"},
 		{"still-present throw", "throw ('unable to delete the RSA private key: key container still present after deletion"},
 		{"non-RSA fallthrough deleted", "if ($deleted) { return 'deleted' }"},
 		{"unsupported return", "return ('unsupported:' + $keyType)"},
 	}
-	// The first and re-proof Confirm calls share one token; walk
-	// sequentially (first occurrence, then next) so the chain
-	// positions are the advancing occurrences, not the same index.
+	// The gate Confirm calls use their assignment tokens so the
+	// earlier fresh-route Confirm call is not mistaken for the gate
+	// proof; walk sequentially so the chain positions are the
+	// advancing occurrences, not the same index.
 	chainIdx := make([]int, len(chain))
 	off := 0
 	for i, step := range chain {
@@ -2705,9 +2713,10 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	}
 
 	// Managed-proof claim discipline: the ONLY fresh-block 'deleted'
-	// return sits inside `if ($freshMatched -ge 1)` after the managed
-	// re-enumeration call — no modulus match falls through to the
-	// existing routes and never claims 'deleted'.
+	// return sits inside `if ($freshMatched -ge 1)` after the fresh
+	// Confirm call and the managed re-enumeration call, gated on the
+	// positive-match discriminator — no modulus match falls through
+	// to the existing routes and never claims 'deleted'.
 	matchedIdx := strings.Index(helper, "if ($freshMatched -ge 1) {")
 	proofCallIdx := strings.Index(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation")
 	freshRetIdx := strings.Index(helper, "return 'deleted'")
@@ -2716,7 +2725,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	}
 	freshBlock := helper[matchedIdx:ownBranchIdx]
 	if n := strings.Count(freshBlock, "return 'deleted'"); n != 1 {
-		t.Errorf("fresh-CSP block must contain exactly one 'deleted' return (the managed-proof return), got %d", n)
+		t.Errorf("fresh-CSP block must contain exactly one 'deleted' return (the Confirm/managed-proof return), got %d", n)
 	}
 	// Fallthrough on no-match and on matched-but-unproven: the fresh
 	// managed proof runs only inside the outer CSP gate above, and
@@ -2730,7 +2739,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	if strings.Contains(freshBlock, "throw") {
 		t.Errorf("fresh matched-but-unproven must fall through to the own/typed routes, never throw here, segment:\n%s", freshBlock)
 	}
-	freshAbsentGateIdx := strings.Index(freshBlock, "if (($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) {")
+	freshAbsentGateIdx := strings.Index(freshBlock, "Test-KeyAbsentPositiveMatch $freshConfirm")
 	freshReasonIdx := strings.Index(freshBlock, "$freshProofReason = [string]$freshProof.Reason")
 	if freshAbsentGateIdx < 0 || freshReasonIdx <= freshAbsentGateIdx {
 		t.Errorf("fresh block must keep the unproven proof reason after the absent-return gate: absentGate=%d reason=%d", freshAbsentGateIdx, freshReasonIdx)
@@ -2756,6 +2765,7 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		"step=managed-enum",
 		"step=managed-match",
 		"step=managed-enumeration",
+		"step=managed-skipped",
 		"[System.IO.Directory]::GetFiles($managedDir)",
 		"New-Object Security.Cryptography.CspParameters(1, 'Microsoft Strong Cryptographic Provider')",
 		"$managedCp.KeyContainerName = $managedName",
@@ -2835,8 +2845,8 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 			t.Errorf("proof gate must contain %q", want)
 		}
 	}
-	if n := strings.Count(s, "';confirmEx='"); n != 3 {
-		t.Errorf("captured Confirm exceptions must be appended to the proof reason at all three sites (gate first proof, gate re-proof, destroy caller), got %d", n)
+	if n := strings.Count(s, "';confirmEx='"); n != 4 {
+		t.Errorf("captured Confirm exceptions must be appended to the proof reason at all four sites (fresh route, gate first proof, gate re-proof, destroy caller), got %d", n)
 	}
 	sentinelIdx := strings.Index(helper, "$proofReason = 'step=confirm-failed;")
 	appendIdx := strings.Index(helper[sentinelIdx:], "';confirmEx='")
@@ -2846,9 +2856,9 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	}
 	firstProofRetIdx := strings.Index(helper, "if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }")
 	cspScopedIdx := strings.Index(helper, "$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))")
-	managedRetIdx := strings.Index(helper, "if (($null -ne $managed) -and ($managed.Absent -eq $true)) { return 'deleted' }")
+	managedRetIdx := strings.Index(helper, "if ((($null -ne $managed) -and ($managed.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absent))) { return 'deleted' }")
 	reProofRetIdx := strings.Index(helper, "if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }")
-	managedReRetIdx := strings.Index(helper, "if (($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) { return 'deleted' }")
+	managedReRetIdx := strings.Index(helper, "if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }")
 	if firstProofRetIdx < 0 || cspScopedIdx <= firstProofRetIdx || managedRetIdx <= cspScopedIdx ||
 		reProofRetIdx <= managedRetIdx || managedReRetIdx <= reProofRetIdx {
 		t.Errorf("managed proof must be tried after each PInvoke proof, scoped to performed CSP deletions: first=%d scoped=%d managed=%d reproof=%d managedRe=%d",
@@ -2897,10 +2907,10 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 	cspChain := []string{
 		"if ($cspScoped) {",
 		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
-		"if (($null -ne $managed) -and ($managed.Absent -eq $true)) { return 'deleted' }",
+		"if ((($null -ne $managed) -and ($managed.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absent))) { return 'deleted' }",
 		"if ($cspScoped) {",
 		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
-		"if (($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) { return 'deleted' }",
+		"if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }",
 		"if ($cspScoped) { $remediationHint =",
 	}
 	chainOff := cspScopedIdx
@@ -2917,15 +2927,15 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		chainPrev = idx
 		chainOff = idx + len(tok)
 	}
-	// confirmEx at exactly three sites with per-site variable
-	// binding: each captured Confirm exception (gate first, gate
-	// re-proof, destroy caller) is appended to its own reason string
-	// — a dead append behind an always-empty variable, or the
-	// re-proof appending the first capture, must fail. The re-proof
-	// append precedes the still-present throw; the destroy append
-	// precedes the delete_key Emit-Err.
-	if n := strings.Count(s, "step=confirm-exception;ex="); n != 3 {
-		t.Errorf("captured Confirm exceptions must exist at exactly three sites (gate first proof, gate re-proof, destroy caller), got %d", n)
+	// confirmEx at exactly four sites with per-site variable
+	// binding: each captured Confirm exception (fresh route, gate
+	// first, gate re-proof, destroy caller) is appended to its own
+	// reason string — a dead append behind an always-empty variable,
+	// or the re-proof appending the first capture, must fail. The
+	// re-proof append precedes the still-present throw; the destroy
+	// append precedes the delete_key Emit-Err.
+	if n := strings.Count(s, "step=confirm-exception;ex="); n != 4 {
+		t.Errorf("captured Confirm exceptions must exist at exactly four sites (fresh route, gate first proof, gate re-proof, destroy caller), got %d", n)
 	}
 	for _, stmt := range []string{
 		"if ($confirmEx -ne '') { $proofReason = ($proofReason + ';confirmEx=' + $confirmEx) }",
