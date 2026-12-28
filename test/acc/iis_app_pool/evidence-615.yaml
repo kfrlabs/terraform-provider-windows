@@ -1,0 +1,30 @@
+issue: 615
+resource: windows_iis_app_pool
+tier: B
+tested_commit: 276f904e2157688f96cbbea6727a62b140bc0991
+branch: fix/issue-615-2612282120
+run_id: null
+lab:
+  controller: null
+  target: null
+  target_os: null
+  terraform_version: null
+scenarios: []
+criteria:
+  - id: C1
+    text: "Unit: concurrent runAppPoolWrite and runSiteWrite (and two runAppPoolWrite calls) against same host never overlap inside fake transport; writes to different hosts still run in parallel; cancelled context while waiting for lock returns promptly with typed config_locked error"
+    tier: C
+    verdict: proven_unit
+    proof: "TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite/AppPoolFirstSiteWaits, TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite/SiteFirstAppPoolWaits, TestIISAppPoolWrite_GlobalLockSerialisesTwoAppPoolWrites, TestIISAppPoolWrite_GlobalLockDifferentHostsRunInParallel, TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting in internal/winclient/iis_app_pool_client_impl_test.go (pass in work/fix-615/test_report.yaml, status pass, 2294/2294); behavioural assertions on observed fake-transport concurrency and typed config_locked error, not script substrings"
+  - id: C2
+    text: "Unit: app-pool reads do not take the lock (a read completes while a write holds the mutex)"
+    tier: C
+    verdict: proven_unit
+    proof: "TestIISAppPoolRead_DoesNotTakeGlobalWriteLock in internal/winclient/iis_app_pool_client_impl_test.go (pass in work/fix-615/test_report.yaml); read returns while writer parked inside transport, same-host concurrency 2 observed"
+  - id: C3
+    text: "Lab: apply stack of several app pools + sites + bindings with default parallelism repeatedly (e.g. 10 create/destroy cycles) with no config_locked/already_exists flakes"
+    tier: B
+    verdict: not_proven
+    proof: "missing: lab scenario run report (run_report.yaml absent, no acceptance run). Tier B criterion requires proven_lab or proven_ci; unit tests in test_report.yaml assert lock behaviour in-process only and do not prove real IIS behaviour. Lab blocked for IIS per conductor notes in criteria.yaml (LAB 202 has no IIS and installing is forbidden for this queue; LAB 203 IIS site start broken 0x800710D8) - cited only as missing-proof reason, not as lab proof. No scenario ran on any lab target."
+closes_allowed: false
+leftovers: []

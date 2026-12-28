@@ -369,6 +369,16 @@ func (a *IISAppPoolClient) runAppPoolEnvelopeWithInput(ctx context.Context, op, 
 // The backoff sleep honours ctx cancellation so a timed-out operation never
 // sleeps past its deadline.
 //
+// Serialisation (#615, F16): holds the host's global IIS write mutex for the
+// whole operation (flake retries included), so parallel app-pool, site and
+// binding writers cannot race on applicationHost.config (NullReference,
+// already_exists TOCTOU, disposed ServerManager share the one root cause:
+// concurrent writers). Reads never take this lock. Lock ordering: global
+// only here (no per-app-pool lock on the app-pool path), so no inversion is
+// possible; see iis_common.go for the global-then-per-site rule. The flake
+// retry stays inside the lock as defence against external writers (appcmd,
+// IIS Manager) racing our own writes.
+//
 // Create is not idempotent across retries: a first attempt may pass
 // New-WebAppPool and then fail on Set-ItemProperty with the flake while the
 // best-effort Remove-WebAppPool cleanup also fails, so the retry hits the
@@ -393,6 +403,17 @@ func isAppPoolWriteFlake(ae *IISAppPoolError) bool {
 func (a *IISAppPoolClient) runAppPoolWrite(
 	ctx context.Context, op, name, script, stdin string,
 ) (*psResponse, error) {
+	host := ""
+	if a != nil && a.c != nil {
+		host = a.c.cfg.Host
+	}
+	unlock, lockErr := iisLockGlobalWrite(ctx, host)
+	if lockErr != nil {
+		return nil, NewIISAppPoolError(IISAppPoolErrorConfigLocked,
+			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock (IIS writes are serialised process-wide; retry with -parallelism=1 or raise the operation timeout via a timeouts = { create/update/delete } block)", op),
+			lockErr, map[string]string{"name": name, "host": host})
+	}
+	defer unlock()
 	var flakeErr *IISAppPoolError
 	for attempt := 1; ; attempt++ {
 		var resp *psResponse
