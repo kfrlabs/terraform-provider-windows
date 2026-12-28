@@ -1624,6 +1624,13 @@ func TestFeatureInstall687_ProbeFallbackScriptPins(t *testing.T) {
 		"} catch { $mgmtProbeNames = @() }",
 		"$observedCanon.Contains($pkey)",
 		"$mgmtVerified += $observedCanon[$pkey]",
+		// pwsh 7 stringifies FeatureResult items to DisplayName
+		// strings (lab-verified on LAB 203): resolve them through
+		// the tree walk's DisplayName map as a second intersect leg.
+		"$observedDisplayCanon = @{}",
+		"$observedDisplayCanon[([string]$sf.DisplayName).ToLowerInvariant()] = $observedName",
+		"elseif ($observedDisplayCanon.Contains($pkey)) { $mgmtVerified += $observedDisplayCanon[$pkey] }",
+		"$mgmtResolvedKeys.Contains(([string]$failure['name']).ToLowerInvariant())",
 		"$postDepth -eq 1 -and (($observedName -like '*Mgmt*') -or ($observedName -like '*Management*'))",
 		"$mgmtScopeIsIdentity = $true",
 		"$mgmtIdentityVerified = @($mgmtVerified)",
@@ -1643,7 +1650,7 @@ func TestFeatureInstall687_ProbeFallbackScriptPins(t *testing.T) {
 		"foreach ($failure in $resolutionFailures) {",
 		"$failureInScope = $false",
 		"if ($IncludeSub) { $failureInScope = $true }",
-		"elseif ($IncludeMgmt -and ($failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }",
+		"elseif ($IncludeMgmt -and ($mgmtResolvedKeys.Contains(([string]$failure['name']).ToLowerInvariant()) -or $failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }",
 		"if ($failureInScope) { $missing += [string]$failure['name'] }",
 		"sub_features = @($observedSubfeatures)",
 	} {

@@ -32,7 +32,7 @@ function Record([string]$Step, [string]$Status, [string]$Detail) {
   Write-Host $line
 }
 
-function Invoke-203([string]$Label, [string]$PsScript, [int]$TimeoutSec) {
+function Invoke-203Once([string]$Label, [string]$PsScript, [int]$TimeoutSec) {
   $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($PsScript))
   $tmpOut = Join-Path $env:TEMP ('tfacc203-' + $Id + '-out.txt')
   $tmpErr = Join-Path $env:TEMP ('tfacc203-' + $Id + '-err.txt')
@@ -52,6 +52,17 @@ function Invoke-203([string]$Label, [string]$PsScript, [int]$TimeoutSec) {
   $text = ''
   if (Test-Path $tmpOut) { $text = (@(Get-Content $tmpOut) -join "`n") }
   return @{ Text = $text; Code = $proc.ExitCode }
+}
+
+function Invoke-203([string]$Label, [string]$PsScript, [int]$TimeoutSec) {
+  $r = Invoke-203Once $Label $PsScript $TimeoutSec
+  if ($r.Code -ne 0 -and [string]::IsNullOrWhiteSpace($r.Text)) {
+    Record $Label 'RETRY' 'first ssh to 203 returned no output; retrying once identically (uninstall scripts are idempotent on an already-Available feature)'
+    Start-Sleep -Seconds 5
+    $r2 = Invoke-203Once $Label $PsScript $TimeoutSec
+    if ($r2.Code -eq 0 -or -not [string]::IsNullOrWhiteSpace($r2.Text)) { return $r2 }
+  }
+  return $r
 }
 
 function Run-Tf([string]$Name, [string[]]$TfArgs) {
