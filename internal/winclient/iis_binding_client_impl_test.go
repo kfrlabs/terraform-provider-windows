@@ -1059,7 +1059,7 @@ func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
 			gateIdx := strings.Index(script, detachGate)
 			jobIdx := strings.Index(script, "$djTarget.RemoveSslCertificate()")
 			removeIdx := strings.Index(script, "Remove-WebBinding -Name 'web'")
-			if !(gateIdx >= 0 && jobIdx > gateIdx && removeIdx > jobIdx) {
+			if gateIdx < 0 || jobIdx <= gateIdx || removeIdx <= jobIdx {
 				t.Errorf("detach-clear must be gated before Remove-WebBinding (gate=%d job=%d remove=%d)", gateIdx, jobIdx, removeIdx)
 			}
 			// Cert-check, SSL-check, bind block and the fallback all
@@ -1070,7 +1070,7 @@ func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
 			if tc.wantMode == "bind" {
 				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
 				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
-				if !(bindIdx >= 0 && freshIdx > bindIdx) {
+				if bindIdx < 0 || freshIdx <= bindIdx {
 					t.Errorf("bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
 				}
 			}
@@ -1212,7 +1212,7 @@ func TestIISBindingCreate_ThumbMode(t *testing.T) {
 			if tc.wantMode == iisBindingThumbModeBind {
 				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
 				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
-				if !(bindIdx >= 0 && freshIdx > bindIdx) {
+				if bindIdx < 0 || freshIdx <= bindIdx {
 					t.Errorf("create bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
 				}
 			}

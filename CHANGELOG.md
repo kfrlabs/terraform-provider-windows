@@ -51,6 +51,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_iis_binding` (#690): the certificate tri-state is now
+  threaded into the Update script as `$ThumbMode`
+  (`keep` / `detach` / `bind`) alongside `$Thumb`, instead of
+  collapsing a nil thumbprint and an explicit empty thumbprint into
+  the same empty `$Thumb`. Behaviour change: an Update dispatched
+  with no thumbprint (nil) now keeps any certificate bound on the
+  host — it skips the HTTP.sys SslBinding detach-clear and bind
+  phases and reports the observed bound thumbprint/store — where
+  previously it could silently detach the certificate by accident
+  (e.g. an SNI flip on a binding whose certificate was attached
+  out-of-band). An explicit empty thumbprint still detaches where
+  that is legal (the certless hostile-SNI https shape), and
+  detaching the last certificate from a plain https binding is
+  still refused before dispatch (#661). No configuration or state
+  migration is required: at the Terraform layer an omitted
+  `certificate_thumbprint` with a thumbprint in prior state still
+  reconciles as an explicit detach (and is refused on plain https),
+  so existing configurations are unaffected.
 - `windows_dsc_resource` (#689): the write-only secret channel is now
   generalised by value shape. New `properties_wo_int`,
   `properties_wo_int_list`, `properties_wo_bool`, `properties_wo_bool_list`
