@@ -538,3 +538,34 @@ func TestDownloadCallSites617RedactedContextAndManualRedirects(t *testing.T) {
 		t.Error("windows_legacy_package: Emit-Err context must not interpolate the raw source_url")
 	}
 }
+
+// #617 attempt 3 regression pin (script text ONLY — proves the generated
+// fragment, never PowerShell's runtime conversion behaviour on a Windows
+// host; that behavioural proof remains the C4 lab/CI-parse-corpus domain
+// in proof_gaps): the initial [System.Uri](...) cast in psInvokeDownload
+// is guarded by try/catch rethrowing the fixed 'invalid source_url'
+// literal, for both headersExpr variants, and it is the ONLY
+// [System.Uri]( cast in the fragment (the redirect hop uses ::new).
+func TestPsInvokeDownload617GuardedInitialUriCast(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		headersExpr string
+	}{
+		{name: "empty_headers", headersExpr: ""},
+		{name: "stdin_wc_headers", headersExpr: "$__wcHeaders"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := psInvokeDownload("'https://example.invalid/x.msi'", tc.headersExpr, "$false", "$out", 1048576)
+			guarded := "try { $__wcCurrentUrl = [System.Uri]('https://example.invalid/x.msi') } catch { throw 'invalid source_url' }"
+			if !strings.Contains(out, guarded) {
+				t.Errorf("fragment must contain the guarded initial Uri cast %q:\n%s", guarded, out)
+			}
+			if n := strings.Count(out, "[System.Uri]("); n != 1 {
+				t.Errorf("fragment must contain exactly one [System.Uri]( cast (the guarded one), got %d:\n%s", n, out)
+			}
+			if rest := strings.Replace(out, guarded, "", 1); strings.Contains(rest, "[System.Uri](") {
+				t.Errorf("fragment must contain no unguarded [System.Uri]( cast outside the guarded try:\n%s", out)
+			}
+		})
+	}
+}
