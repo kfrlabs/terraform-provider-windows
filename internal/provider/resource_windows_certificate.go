@@ -263,7 +263,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(true),
-				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted regardless of whether certificates in other stores share the same key: destroy has no cross-store sharing guard, so set `false` when another store still needs the key. Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually.",
+				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted regardless of whether certificates in other stores share the same key: destroy has no cross-store sharing guard, so set `false` when another store still needs the key. Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually. When deletion of a supported key type fails, destroy fails and the certificate is left in place so the destroy can be retried.",
 			},
 
 			"thumbprint": schema.StringAttribute{
