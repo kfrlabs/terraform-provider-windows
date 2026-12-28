@@ -128,6 +128,66 @@ All notable changes to this project will be documented in this file.
   PS 5.1/.NET Framework and may remain on the host — audit the
   key stores manually (see the `windows_certificate` resource
   docs). No configuration change is required.
+- `windows_ssh_server` (#688): the legacy firewall sweep fingerprint and
+  the unique managed rule's Read/converge shape now also include the
+  interface-alias filter (`Get-NetFirewallInterfaceFilter`, pinned to
+  `Any`) and the security filter (`Get-NetFirewallSecurityFilter`, pinned
+  to the unscoped plain-creation defaults: `NotRequired`
+  authentication/encryption, `OverrideBlockRules` false, and `Any`
+  local/remote user and remote-machine principals). A same-display-name
+  rule scoped to a specific interface or to specific users/computers is
+  now foreign for the one-time sweep and is never removed by it
+  (previously it could be swept if every other fingerprint field
+  matched). Symmetrically, an out-of-band alias/security scoping of the
+  managed unique rule now reads as drift (`firewall_enabled` false on
+  refresh, so the next plan shows a diff) and is widened back to
+  `Any`/unscoped on the next apply, alongside the existing filter
+  repairs. Sweep re-arm semantics are now sticky: setting
+  `migrate_legacy_firewall_rule = false` records the decision, so
+  removing `false` later does not re-arm the sweep for that resource
+  instance (recreate the resource to run the migration later). The
+  fingerprint stays bound to the effective sshd port at sweep time, so a
+  legacy rule left on a previous port is never swept — remove it
+  manually. Compatibility: the tightened sweep removes fewer rules
+  (safer), and hosts with an alias/security-scoped managed rule may see
+  a new (repairing) diff on the next plan — that is intended. The
+  diff and repair materialise when `firewall_enabled = true` is
+  declared; when it is undeclared (Optional+Computed), the planned
+  value comes from the refreshed state, so declare `true` to force
+  the repair. The apply also verifies the managed rule converged to
+  the strict shape before the legacy sweep runs: a repair whose
+  filter resets do not take fails loudly and removes no legacy rule,
+  so the one-time sweep stays armed for the retry. No
+  configuration or state migration is required.
+- `windows_feature` (#687): management tools in the install post-check are
+  now verified by the Windows-resolved identity set (captured pre-install
+  via `Install-WindowsFeature -IncludeManagementTools -WhatIf`,
+  intersected with the reachable `SubFeatures` tree; the previous
+  depth-1 `*Mgmt*`/`*Management*` pattern scope is now only an explicit
+  fallback when that probe is empty or unreliable, e.g. an
+  already-converged install). A recursive pattern check remains
+  rejected: depth-2 names such as `Web-Mgmt-Compat` can legitimately
+  remain `Available` after a successful `-IncludeManagementTools`.
+  `Read` now also walks the recursive sub-feature tree, and the new
+  additive computed attributes `observed_subfeatures`
+  (`<name>=<install_state>` entries sorted by name) and
+  `management_tools` (the persisted verified set, mirrored as
+  `observed_subfeatures` on the data source) are persisted on
+  Create/Update/Read, so out-of-band sub-feature removal now produces
+  a non-empty plan that repairs via Update when
+  `include_sub_features` or `include_management_tools` requests them.
+  A plan-time warning is emitted whenever
+  `include_management_tools` is known true at plan time: RSAT-separate
+  tools outside the feature's `SubFeatures` tree are not covered by the identity
+  verification or drift detection. Migration note: hosts with
+  pre-existing sub-feature drift may show a new (repairing) diff on
+  the next plan — that is the intended behaviour fix; the new state
+  attributes are additive and no configuration change is required.
+  Docs for `windows_feature` (`install_failed` post-check and the
+  management-tools limitation), `windows_winget_package`
+  (`uninstall_not_converged`), `windows_legacy_package`
+  (`still_installed`) and `windows_language_pack` (`install_failed`
+  post-check) now describe these #652 error kinds and limitations.
 - `windows_firewall_profile` (#685): the lockout guard's service axis
   now probes the Windows service owning this session's `sshd`
   (session-verified listener / session ancestry) instead of only

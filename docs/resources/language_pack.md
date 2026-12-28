@@ -4,12 +4,15 @@ page_title: "windows_language_pack Resource - windows"
 subcategory: ""
 description: |-
   Installs a Windows language pack via Features on Demand capability or DISM .cab and configures system/user UI language, input methods, and regional format with reboot tracking.
+  Convergence post-check (install_failed, #652): after install, the pack (and any requested optional capabilities) are re-checked host-side; when they are not installed the apply fails with the typed error kind install_failed (phase postcheck) naming the missing capability, instead of recording the request as applied. Retry the apply; if it persists, check C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log on the host.
   Payload size is tool-managed and is not hard-capped by the provider (unlike windows_file / windows_legacy_package, whose target-side downloads are hard-capped). Before starting the install tool, the provider pre-flights at least 1 GiB of free space on the target's system drive and fails with insufficient_disk_space without starting the tool when that headroom is unavailable; a payload larger than the free headroom can still fill the volume mid-operation, bounded only by the operation timeout.
 ---
 
 # windows_language_pack (Resource)
 
 Installs a Windows language pack via Features on Demand capability or DISM `.cab` and configures system/user UI language, input methods, and regional format with reboot tracking.
+
+**Convergence post-check (`install_failed`, #652):** after install, the pack (and any requested optional capabilities) are re-checked host-side; when they are not installed the apply fails with the typed error kind `install_failed` (phase `postcheck`) naming the missing capability, instead of recording the request as applied. Retry the apply; if it persists, check `C:\Windows\Logs\DISM\dism.log` and `C:\Windows\Logs\CBS\CBS.log` on the host.
 
 Payload size is tool-managed and is not hard-capped by the provider (unlike `windows_file` / `windows_legacy_package`, whose target-side downloads are hard-capped). Before starting the install tool, the provider pre-flights at least 1 GiB of free space on the target's system drive and fails with `insufficient_disk_space` without starting the tool when that headroom is unavailable; a payload larger than the free headroom can still fill the volume mid-operation, bounded only by the operation timeout.
 

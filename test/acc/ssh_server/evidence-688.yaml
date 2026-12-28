@@ -1,0 +1,37 @@
+issue: 688
+resource: windows_ssh_server
+tier: A
+tested_commit: 56178122b5e7319404def2c72b7379f3b42f6b7a
+branch: fix/issue-688-2612281329
+run_id: '2612281405'
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Microsoft Windows Server 2025 Standard, PowerShell 5.1.26100.33438
+  terraform_version: null
+scenarios:
+  - {id: 01-guard-lifecycle-idempotence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 02-c1-foreign-alias-survives-sweep, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 03-c1-foreign-security-survives-sweep, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 04-c2-alias-drift-repair, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 05-c2-security-drift-repair, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 06-c3-sticky-optout-no-rearm, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 07-c3-oldport-legacy-never-swept, criterion: C3, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: "Foreign alias- or user-scoped same-DisplayName rule survives the sweep (script/unit test + lab trace)."
+    tier: A
+    verdict: proven_lab
+    proof: '02-c1-foreign-alias-survives-sweep pass/verified_on_203 (seeded TEST-alias foreign rule {d7ba4490-2aca-4778-a6f0-18002ae20d03} + true-legacy control {cef752bc-2d0e-4a4d-a7b5-f1da21c0fd4d}; armed apply exit 0 containing "Removed legacy" for the control only; assert_c1_alias_survived_control_swept PASS foreign TEST-scoped rule SURVIVED the armed sweep with scope intact, control swept, unique Any-alias rule present; also survives destroy) + 03-c1-foreign-security-survives-sweep pass/verified_on_203 (seeded LocalUser=D:(A;;CC;;;BA) foreign rule {747a136d-56b0-4d4a-af83-59469cf2c393} + control {65f0a820-e852-4d49-9aac-7f9a0fc529b3}; assert_c1_security_survived_control_swept PASS foreign user-scoped rule SURVIVED the armed sweep with scope intact, control swept, unique rule unscoped); versioned regress-688-c1-alias / regress-688-c1-security'
+  - id: C2
+    text: "Out-of-band alias/security edit on the managed rule produces a diff and is repaired or reported."
+    tier: A
+    verdict: proven_lab
+    proof: '04-c2-alias-drift-repair pass/verified_on_203 (oob_scope_managed_rule_to_test_alias_only PASS managed rule alias=TEST only; plan detailed_exit=2 containing firewall_enabled=false->true; repair apply exit 0; assert_alias_repaired_to_any_on_203 PASS alias widened back to Any, strict shape restored; post-repair plan empty) + 05-c2-security-drift-repair pass/verified_on_203 (oob_scope_managed_security_to_administrators PASS LocalUser=D:(A;;CC;;;BA) auth/enc=NotRequired; plan detailed_exit=2 containing firewall_enabled=false->true; repair apply exit 0; assert_security_repaired_to_any_on_203 PASS principals widened back to Any/Any/Any NotRequired; post-repair plan empty); versioned regress-688-c2-alias / regress-688-c2-security'
+  - id: C3
+    text: "Sweep re-arm and old-port legacy behaviour documented and tested."
+    tier: B
+    verdict: proven_lab
+    proof: '06-c3-sticky-optout-no-rearm pass/verified_on_203 (L1 survives opt-out apply; retiring false plans detailed_exit=2 migrate_legacy_firewall_rule=false->null, L1+L2 survive the sticky update and the destroy, then recreate (fresh instance) re-arms and sweeps both with "Removed legacy" - counter-proof the sweep was alive) + 07-c3-oldport-legacy-never-swept pass/verified_on_203 (TCP/2222 legacy rule {afe5f3d7-30e5-4586-8a03-1fea69af5caa} SURVIVED the armed sweep and destroy while the TCP/22 control was swept, port-bound fingerprint); documented in the migrate_legacy_firewall_rule schema description in internal/provider/resource_windows_ssh_server.go (sticky opt-out does not re-arm, recreate re-arms, previous-port legacy rule never matches and is never swept / remove manually) and docs/resources/ssh_server.md; versioned regress-688-c3-sticky / regress-688-c3-oldport'
+closes_allowed: true
+leftovers: []
