@@ -139,7 +139,9 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 			"no-op. Changing any identity attribute replaces the certificate: use a `lifecycle` " +
 			"`create_before_destroy` block when the new certificate must be usable before the old one is removed.\n\n" +
 			"Only `friendly_name` is updated in place. `delete_private_key` (default `true`) controls whether " +
-			"destroy also deletes the private key from the key store.\n\n" +
+			"destroy also deletes the private key from the key store, regardless of whether certificates in " +
+			"other stores share the same key (destroy has no cross-store sharing guard); unsupported key types " +
+			"may remain on the host (reported on destroy) and must be removed manually.\n\n" +
 			"Import format: `<store_location>/<store_name>/<thumbprint>` (e.g. `LocalMachine/My/A1B2...`). " +
 			"A PFX-backed certificate is recognised by its private key and imports with `pfx_wo_version = 1`: " +
 			"add the bundle and password back in configuration before the next apply.",
@@ -206,7 +208,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 					stringvalidator.AlsoRequires(path.MatchRoot("pfx_wo_version")),
 					certificateBase64Validator{},
 				},
-				Description: "Write-only base64-encoded PFX/PKCS#12 bundle (TPF v1.14+ WriteOnly). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. Only the leaf (the first certificate carrying a private key) is imported and tracked; additional keyed certificates in the bundle are not imported by this resource and produce a warning at apply (#554). The plaintext is never persisted in state; rotation is driven exclusively by `pfx_wo_version`. Changing only the bundle without bumping the version is a no-op.",
+				Description: "Write-only base64-encoded PFX/PKCS#12 bundle (TPF v1.14+ WriteOnly). Exactly one of `certificate_pem` and `pfx_base64_wo` must be set. Only the leaf (the first certificate carrying a private key) is imported and tracked; additional keyed certificates in the bundle are not imported by this resource and produce a warning at apply (#554). Additional keyed certificates' persisted private keys are removed best-effort after import (and, on a failed create, before the original error is returned), but never when the same public key backs a keyed certificate in any enumerable store in either location; a keyless stored certificate does not protect a just-imported key, so the `already_exists` keyless-leaf path removes its just-imported container (#651, #686). When removal fails or is skipped on a successful create, a warning names the thumbprints; when a key type has no deletion API on the host (for example DSA or Ed25519-class keys), the warning — or, on a failed create, the error context (`cleanup_unsupported_keys`) — names each unsupported key as `<thumbprint>=<key type>`, and that key may remain on the host and may still be exportable, so remove it manually (#686). Keys persisted by a bundle import that fails before the bundle collection materialises cannot be enumerated and may remain on the host (#686). The plaintext is never persisted in state; rotation is driven exclusively by `pfx_wo_version`. Changing only the bundle without bumping the version is a no-op.",
 			},
 
 			"pfx_password_wo": schema.StringAttribute{
@@ -261,7 +263,7 @@ func windowsCertificateSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(true),
-				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy.",
+				Description: "Whether destroy also deletes the private key from the key store. Defaults to `true`. Only affects destroy. When `true`, the private key is deleted regardless of whether certificates in other stores share the same key: destroy has no cross-store sharing guard, so set `false` when another store still needs the key. Key types with no deletion API on the host (for example DSA or Ed25519-class keys) may remain in the host key store after destroy; destroy reports them in a warning naming the thumbprint and key type, and any remaining key must be removed manually. When deletion of a supported key type fails, destroy fails and the certificate is left in place so the destroy can be retried.",
 			},
 
 			"thumbprint": schema.StringAttribute{
@@ -995,11 +997,23 @@ func (r *windowsCertificateResource) Create(ctx context.Context, req resource.Cr
 	// naming the thumbprints, so the leftover key material can be
 	// cleaned up manually.
 	if len(info.CleanupFailedThumbprints) > 0 {
+		detail := fmt.Sprintf("The certificate was imported, but the private key(s) for %d certificate(s) in the PFX bundle (%s) could not be removed from the host key store and may still be present on the host. Remove the leftover key material manually (for example the corresponding containers under %%ProgramData%%\\Microsoft\\Crypto\\RSA\\MachineKeys for CAPI keys, or the CNG key store for CNG keys) if it is not needed.",
+			len(info.CleanupFailedThumbprints), strings.Join(info.CleanupFailedThumbprints, ", "))
+		// #686: name thumbprint and key type for keys whose type has no
+		// host deletion API (DSA/Ed25519-class), instead of a bare
+		// thumbprint that looks like an ordinary removal failure. On a
+		// failed create the same pairs ride the error context via
+		// addCertificateDiag (cleanup_unsupported_keys).
+		if len(info.CleanupUnsupportedKeys) > 0 {
+			detail += fmt.Sprintf(" Unsupported private key type(s) could not be removed: %s (thumbprint=key type); those keys remain on the host and may still be exportable unless removed manually.", strings.Join(info.CleanupUnsupportedKeys, ", "))
+		}
+		if len(info.CleanupFailedReasons) > 0 {
+			detail += fmt.Sprintf(" Cleanup failure reason(s): %s", strings.Join(info.CleanupFailedReasons, " | "))
+		}
 		resp.Diagnostics.AddAttributeWarning(
 			path.Root("pfx_base64_wo"),
 			"PFX bundle private key cleanup failed",
-			fmt.Sprintf("The certificate was imported, but the private key(s) for %d certificate(s) in the PFX bundle (%s) could not be removed from the host key store and may still be present on the host. Remove the leftover key material manually (for example the corresponding containers under %%ProgramData%%\\Microsoft\\Crypto\\RSA\\MachineKeys for CAPI keys, or the CNG key store for CNG keys) if it is not needed.",
-				len(info.CleanupFailedThumbprints), strings.Join(info.CleanupFailedThumbprints, ", ")),
+			detail,
 		)
 	}
 
@@ -1138,7 +1152,10 @@ func (r *windowsCertificateResource) Update(ctx context.Context, req resource.Up
 // ---------------------------------------------------------------------------
 
 // Delete removes the certificate from the store, deleting the private key
-// first when delete_private_key is true.
+// first when delete_private_key is true. An unsupported key type (#686)
+// does not fail the destroy — the certificate entry is already removed —
+// but warns naming the thumbprint and key type, because the key may
+// remain in the host key store.
 func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state windowsCertificateModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -1170,12 +1187,30 @@ func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.De
 	if !state.DeletePrivateKey.IsNull() && !state.DeletePrivateKey.IsUnknown() {
 		deleteKey = state.DeletePrivateKey.ValueBool()
 	}
-	if err := r.certs.Delete(ctx, location, store, thumbprint, deleteKey); err != nil {
+	result, err := r.certs.Delete(ctx, location, store, thumbprint, deleteKey)
+	if err != nil {
 		if winclient.IsCertificateError(err, winclient.CertificateErrorNotFound) {
 			return // already gone
 		}
 		addCertificateDiag(&resp.Diagnostics, "Error deleting Windows certificate", err)
 		return
+	}
+	// #686: an unsupported key type removed the certificate but left
+	// the private key on the host. Warn (never fail the destroy — the
+	// store entry is already gone) naming thumbprint and key type so
+	// the leftover, possibly exportable, key is not mistaken for a
+	// clean deletion and can be removed manually.
+	if result != nil && strings.TrimSpace(result.UnsupportedKeyType) != "" {
+		keyThumbprint := thumbprint
+		if strings.TrimSpace(result.Thumbprint) != "" {
+			keyThumbprint = result.Thumbprint
+		}
+		resp.Diagnostics.AddAttributeWarning(
+			path.Root("delete_private_key"),
+			"Private key not removed on destroy",
+			fmt.Sprintf("The certificate %s was removed, but its private key of unsupported type %s could not be removed from the host key store and may remain on the host (and may still be exportable). Remove the leftover key manually if it is not needed.",
+				keyThumbprint, result.UnsupportedKeyType),
+		)
 	}
 }
 
