@@ -235,9 +235,10 @@ func IISConcurrentWriteNullReference(msg string) bool {
 // iisWriteMaxAttempts bounds the retry loop for IIS writes.
 const iisWriteMaxAttempts = 3
 
-// iisGlobalWriteLocks serialises ALL IIS mutating calls process-wide (F16):
-// site create/update/delete (runSiteWrite) and binding create/update/delete
-// (runBindingWrite) each hold the host's mutex for the whole operation,
+// iisGlobalWriteLocks serialises ALL IIS mutating calls process-wide (F16,
+// #615): site create/update/delete (runSiteWrite), binding
+// create/update/delete (runBindingWrite) and app-pool create/update/delete
+// (runAppPoolWrite, #615) each hold the host's mutex for the whole operation,
 // including Go-side retries. Concurrent WebAdministration writers race on
 // the single applicationHost.config (plus the shared ServerManager object:
 // NullReference on parallel creates of DISTINCT sites, already_exists
@@ -254,14 +255,16 @@ const iisWriteMaxAttempts = 3
 // where the configs are independent. An empty host collapses to one bucket
 // (safe over-serialisation, never under-serialisation).
 //
-// Lock ordering (deadlock rule, F16): GLOBAL first, PER-SITE second, never
-// the reverse. runBindingWrite is the ONLY place that acquires both (delete
-// path: global, then iisBindingLockSite). Site writes take only the global.
-// Coexists with the F08/F10 per-site mutex (same-site deletes still
-// serialise per-site; script-side verify-after-delete and XML Save retries
-// unchanged). No write path calls another write path while holding a lock
-// (each Create/Update/Delete calls its runner once; runners call only the
-// lock-free runSiteEnvelope/runBindingEnvelope), so the order is a strict
+// Lock ordering (deadlock rule, F16, #615): GLOBAL first, PER-SITE second,
+// never the reverse. runBindingWrite remains the ONLY place that acquires
+// both (delete path: global, then iisBindingLockSite). Site writes and
+// app-pool writes (runAppPoolWrite) take only the global — no inversion is
+// possible on either path. Coexists with the F08/F10 per-site mutex (same-site
+// deletes still serialise per-site; script-side verify-after-delete and XML
+// Save retries unchanged). No write path calls another write path while
+// holding a lock (each Create/Update/Delete calls its runner once; runners
+// call only the lock-free runSiteEnvelope/runBindingEnvelope/
+// runAppPoolEnvelope/runAppPoolEnvelopeWithInput), so the order is a strict
 // partial order with no cycle.
 var iisGlobalWriteLocks sync.Map // normalised host -> *sync.Mutex
 
