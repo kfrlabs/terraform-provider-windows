@@ -1562,6 +1562,52 @@ func TestWindowsCertificateResource_Delete_UnsupportedKeyWarning(t *testing.T) {
 	}
 }
 
+// #612: when another keyed certificate still uses the same persisted
+// key container, destroy keeps the shared key and warns (never fails)
+// naming the survivor(s), so the kept key is not mistaken for a clean
+// deletion and the survivor is not silently broken.
+func TestWindowsCertificateResource_Delete_SharedKeyKeptWarning(t *testing.T) {
+	const thumb = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+	const survivor = "B2C3D4E5F60718293A4B5C6D7E8F9012345678A1|LocalMachine|My"
+	fc := &fakeCertificateClient{deleteOut: &winclient.CertificateDeleteResult{
+		Thumbprint: thumb, SharedKeySurvivors: survivor,
+	}}
+	r := &windowsCertificateResource{certs: fc}
+	state := certState(t, map[string]tftypes.Value{
+		"id":                 tftypes.NewValue(tftypes.String, "LocalMachine/My/"+thumb),
+		"delete_private_key": tftypes.NewValue(tftypes.Bool, true),
+	})
+	resp := &resource.DeleteResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("kept shared key must warn, not fail the destroy: %v", certDiagSummaries(resp.Diagnostics))
+	}
+	var warnings []string
+	foundPath := false
+	for _, d := range resp.Diagnostics {
+		if d.Severity() == diag.SeverityWarning {
+			warnings = append(warnings, d.Summary()+": "+d.Detail())
+			if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("delete_private_key")) {
+				foundPath = true
+			}
+		}
+	}
+	if len(warnings) == 0 {
+		t.Fatalf("expected a warning diagnostic, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	if !foundPath {
+		t.Errorf("warning must be attached to the delete_private_key attribute, got %v", certDiagSummaries(resp.Diagnostics))
+	}
+	joined := strings.Join(warnings, "\n")
+	if !strings.Contains(joined, thumb) || !strings.Contains(joined, survivor) {
+		t.Errorf("warning must name thumbprint and surviving certificate, got %q", joined)
+	}
+	if !fc.deleteKey {
+		t.Error("delete_private_key=true must reach the client")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // ImportState
 // ---------------------------------------------------------------------------
