@@ -804,6 +804,8 @@ func featureObjectType() tftypes.Object {
 		"restart":                  tftypes.Bool,
 		"restart_pending":          tftypes.Bool,
 		"install_state":            tftypes.String,
+		"observed_subfeatures":     tftypes.List{ElementType: tftypes.String},
+		"management_tools":         tftypes.List{ElementType: tftypes.String},
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -852,6 +854,8 @@ func featObj(overrides map[string]tftypes.Value) tftypes.Value {
 		"restart":                  tftypes.NewValue(tftypes.Bool, false),
 		"restart_pending":          tftypes.NewValue(tftypes.Bool, nil),
 		"install_state":            tftypes.NewValue(tftypes.String, nil),
+		"observed_subfeatures":     tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
+		"management_tools":         tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
 		"timeouts":                 featureNullTimeoutsValue(),
 	}
 	for k, v := range overrides {
@@ -1368,4 +1372,981 @@ func diagDetails(d diag.Diagnostics) []string {
 		out = append(out, x.Summary()+" / "+x.Detail())
 	}
 	return out
+}
+
+// -----------------------------------------------------------------------------
+// #687 ModifyPlan observed-drift matrix, mgmt-tools warning, model semantics
+// -----------------------------------------------------------------------------
+//
+// These tests drive ModifyPlan / modelFromFeature with the schema-shaped
+// tftypes helpers above: refreshed state carries observed_subfeatures (and
+// the persisted management_tools set) exactly as a Read would leave it, and
+// the plan requests sub-features / management tools. Drift must mark the
+// pure-Computed attributes (including the new lists) unknown so the next
+// apply repairs via Update; converged observations must leave the plan
+// untouched (no computed unknowns). Host behaviour itself (the -WhatIf
+// probe shape, the recursive walk on a real host) is tier-B lab_pending and
+// is not claimed proven here.
+
+func feat687List(values []string) tftypes.Value {
+	if values == nil {
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil)
+	}
+	elems := make([]tftypes.Value, 0, len(values))
+	for _, v := range values {
+		elems = append(elems, tftypes.NewValue(tftypes.String, v))
+	}
+	return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, elems)
+}
+
+func feat687UnknownList() tftypes.Value {
+	return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue)
+}
+
+// feat687Obj builds a known Installed Web-Server object with the given
+// overrides on top of featObj defaults (flags false, empty lists).
+func feat687Obj(overrides map[string]tftypes.Value) tftypes.Value {
+	base := map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "Web-Server"),
+		"name":            tftypes.NewValue(tftypes.String, "Web-Server"),
+		"display_name":    tftypes.NewValue(tftypes.String, "Web Server"),
+		"description":     tftypes.NewValue(tftypes.String, "IIS"),
+		"installed":       tftypes.NewValue(tftypes.Bool, true),
+		"install_state":   tftypes.NewValue(tftypes.String, "Installed"),
+		"restart_pending": tftypes.NewValue(tftypes.Bool, false),
+	}
+	for k, v := range overrides {
+		base[k] = v
+	}
+	return featObj(base)
+}
+
+func feat687RunModifyPlan(t *testing.T, planRaw, stateRaw tftypes.Value) (windowsFeatureModel, diag.Diagnostics) {
+	t.Helper()
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	ctx := context.Background()
+	r := &windowsFeatureResource{}
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+	}
+	var m windowsFeatureModel
+	if !planRaw.IsNull() {
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+	}
+	return m, resp.Diagnostics
+}
+
+func feat687Join(values []string) string { return strings.Join(values, "|") }
+
+func feat687AssertDrift(t *testing.T, got windowsFeatureModel, wantDrift bool) {
+	t.Helper()
+	if wantDrift {
+		if !got.DisplayName.IsUnknown() || !got.Description.IsUnknown() ||
+			!got.Installed.IsUnknown() || !got.InstallState.IsUnknown() ||
+			!got.RestartPending.IsUnknown() ||
+			!got.ObservedSubfeatures.IsUnknown() || !got.ManagementTools.IsUnknown() {
+			t.Errorf("drift must mark all pure-Computed attrs (incl. lists) unknown, got %+v", got)
+		}
+		return
+	}
+	if got.DisplayName.IsUnknown() || got.Description.IsUnknown() ||
+		got.Installed.IsUnknown() || got.InstallState.IsUnknown() ||
+		got.RestartPending.IsUnknown() {
+		t.Errorf("converged plan must have no computed unknowns, got %+v", got)
+	}
+	if !got.Installed.ValueBool() || got.InstallState.ValueString() != "Installed" {
+		t.Errorf("converged plan must keep known Installed state, got %+v", got)
+	}
+}
+
+func TestFeatureModifyPlan687_ObservedDriftMatrix(t *testing.T) {
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	cases := []struct {
+		name      string
+		overrides map[string]tftypes.Value
+		wantDrift bool
+		// listsKnown asserts the plan lists stay known (not unknown) when
+		// no drift fires; false for the null/unknown-observed shapes where
+		// the input list itself is null/unknown.
+		listsKnown bool
+	}{
+		{
+			name: "converged sub-features and mgmt tools: empty plan",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features":     boolVal(true),
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Installed", "Web-Mgmt-Console=Installed"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "sub-feature Available drifts",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"observed_subfeatures": feat687List([]string{"Web-Ftp-Server=Available", "Web-Mgmt-Console=Installed"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "sub-feature Removed drifts",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"observed_subfeatures": feat687List([]string{"Web-Ftp-Server=Removed"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "InstallPending with restart_pending converged",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"restart_pending":      boolVal(true),
+				"observed_subfeatures": feat687List([]string{"Web-Ftp-Server=InstallPending"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "InstallPending case-insensitive with restart_pending converged",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"restart_pending":      boolVal(true),
+				"observed_subfeatures": feat687List([]string{"web-ftp-server=installpending"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "InstallPending without restart_pending drifts",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"observed_subfeatures": feat687List([]string{"Web-Ftp-Server=InstallPending"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "verified mgmt tool not installed in observed drifts",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Installed", "Web-Mgmt-Console=Available"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "verified mgmt tool missing from observed drifts",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Installed"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "verified mgmt tool case-fold match converged",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Mgmt-Console=Installed"}),
+				"management_tools":         feat687List([]string{"web-mgmt-console"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "verified mgmt tool InstallPending with restart_pending converged",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"restart_pending":          boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Mgmt-Console=InstallPending"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "verified mgmt tool InstallPending without restart_pending drifts",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Mgmt-Console=InstallPending"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift: true,
+		},
+		{
+			name: "empty verified set never drifts on the mgmt axis",
+			overrides: map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Available"}),
+				"management_tools":         feat687List([]string{}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "both flags false: Available sub and missing mgmt tool do not drift",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(false),
+				"observed_subfeatures": feat687List([]string{"Web-Ftp-Server=Available"}),
+				"management_tools":     feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift:  false,
+			listsKnown: true,
+		},
+		{
+			name: "null observed_subfeatures never drifts",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features": boolVal(true),
+				"observed_subfeatures": feat687List(nil),
+				"management_tools":     feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift: false,
+		},
+		{
+			name: "unknown observed_subfeatures never drifts",
+			overrides: map[string]tftypes.Value{
+				"include_sub_features":     boolVal(true),
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687UnknownList(),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			},
+			wantDrift: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := feat687Obj(tc.overrides)
+			got, _ := feat687RunModifyPlan(t, raw, raw)
+			feat687AssertDrift(t, got, tc.wantDrift)
+			if !tc.wantDrift && tc.listsKnown {
+				if got.ObservedSubfeatures.IsUnknown() || got.ObservedSubfeatures.IsNull() ||
+					got.ManagementTools.IsUnknown() || got.ManagementTools.IsNull() {
+					t.Errorf("converged plan must keep both lists known, got observed=%v mgmt=%v",
+						got.ObservedSubfeatures, got.ManagementTools)
+				}
+			}
+		})
+	}
+}
+
+// Case-fold + observed drift (#687 over #549): a case-only planned name folds
+// to the state spelling in both outcomes; converged observed state restores
+// the computed values (including the new lists) from state, while drifted
+// observed state still marks them unknown for a repairing update.
+func TestFeatureModifyPlan687_CaseFoldWithObservedDrift(t *testing.T) {
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	planObj := func() tftypes.Value {
+		return feat687Obj(map[string]tftypes.Value{
+			"name":                     tftypes.NewValue(tftypes.String, "web-server"),
+			"display_name":             unkStr,
+			"description":              unkStr,
+			"installed":                unkBool,
+			"install_state":            unkStr,
+			"restart_pending":          unkBool,
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"observed_subfeatures":     feat687UnknownList(),
+			"management_tools":         feat687UnknownList(),
+		})
+	}
+	stateObj := func(observed []string) tftypes.Value {
+		return feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"observed_subfeatures":     feat687List(observed),
+			"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+		})
+	}
+
+	// Converged: full fold restores scalars and both lists from state.
+	got, _ := feat687RunModifyPlan(t, planObj(),
+		stateObj([]string{"Web-Ftp-Server=Installed", "Web-Mgmt-Console=Installed"}))
+	if got.Name.ValueString() != "Web-Server" {
+		t.Errorf("case-fold converged: name = %q, want state spelling Web-Server", got.Name.ValueString())
+	}
+	if got.DisplayName.IsUnknown() || got.Installed.IsUnknown() || !got.Installed.ValueBool() ||
+		got.InstallState.IsUnknown() || got.ObservedSubfeatures.IsUnknown() || got.ManagementTools.IsUnknown() {
+		t.Errorf("case-fold converged must restore all computed values, got %+v", got)
+	}
+	if feat687Join(featureListStrings(got.ObservedSubfeatures)) != "Web-Ftp-Server=Installed|Web-Mgmt-Console=Installed" {
+		t.Errorf("case-fold converged must restore observed_subfeatures from state, got %v", featureListStrings(got.ObservedSubfeatures))
+	}
+	if feat687Join(featureListStrings(got.ManagementTools)) != "Web-Mgmt-Console" {
+		t.Errorf("case-fold converged must restore management_tools from state, got %v", featureListStrings(got.ManagementTools))
+	}
+
+	// Drifted sub-feature: name still folds, computed values go unknown.
+	got, _ = feat687RunModifyPlan(t, planObj(),
+		stateObj([]string{"Web-Ftp-Server=Available", "Web-Mgmt-Console=Installed"}))
+	if got.Name.ValueString() != "Web-Server" {
+		t.Errorf("case-fold drift: name = %q, want folded state spelling Web-Server", got.Name.ValueString())
+	}
+	feat687AssertDrift(t, got, true)
+}
+
+// Plan-time management-tools warning (#687 C1): present whenever the planned
+// include_management_tools is known true (create with null state included),
+// absent on destroy (null plan) and when the flag is false or unknown.
+func TestFeatureModifyPlan687_ManagementToolsWarningMatrix(t *testing.T) {
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	nullRaw := tftypes.NewValue(featureObjectType(), nil)
+
+	warningText := func(diags diag.Diagnostics) string {
+		var sb strings.Builder
+		for _, d := range diags {
+			if d.Severity() == diag.SeverityWarning {
+				sb.WriteString(d.Summary() + " " + d.Detail() + "\n")
+			}
+		}
+		return sb.String()
+	}
+	cases := []struct {
+		name     string
+		planRaw  tftypes.Value
+		stateRaw tftypes.Value
+		wantWarn bool
+		wantText string // required substring when wantWarn
+	}{
+		{
+			name:     "create (null state) with mgmt true warns",
+			planRaw:  feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(true)}),
+			stateRaw: nullRaw,
+			wantWarn: true,
+			wantText: "RSAT-style",
+		},
+		{
+			name:     "create (null state) with mgmt false does not warn",
+			planRaw:  feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(false)}),
+			stateRaw: nullRaw,
+			wantWarn: false,
+		},
+		{
+			name:     "create (null state) with mgmt unknown does not warn",
+			planRaw:  feat687Obj(map[string]tftypes.Value{"include_management_tools": unkBool}),
+			stateRaw: nullRaw,
+			wantWarn: false,
+		},
+		{
+			name: "update with mgmt true warns",
+			planRaw: feat687Obj(map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Mgmt-Console=Installed"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			}),
+			stateRaw: feat687Obj(map[string]tftypes.Value{
+				"include_management_tools": boolVal(true),
+				"observed_subfeatures":     feat687List([]string{"Web-Mgmt-Console=Installed"}),
+				"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+			}),
+			wantWarn: true,
+			wantText: "outside that tree",
+		},
+		{
+			name:     "update with mgmt false does not warn",
+			planRaw:  feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(false)}),
+			stateRaw: feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(false)}),
+			wantWarn: false,
+		},
+		{
+			name:     "update with mgmt unknown does not warn",
+			planRaw:  feat687Obj(map[string]tftypes.Value{"include_management_tools": unkBool}),
+			stateRaw: feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(true)}),
+			wantWarn: false,
+		},
+		{
+			name:     "destroy (null plan) never warns even when state mgmt true",
+			planRaw:  nullRaw,
+			stateRaw: feat687Obj(map[string]tftypes.Value{"include_management_tools": boolVal(true)}),
+			wantWarn: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, diags := feat687RunModifyPlan(t, tc.planRaw, tc.stateRaw)
+			text := warningText(diags)
+			if tc.wantWarn {
+				if diags.WarningsCount() == 0 {
+					t.Fatalf("expected management-tools warning, got none (diags %v)", diags)
+				}
+				if !strings.Contains(text, tc.wantText) {
+					t.Errorf("warning must contain %q, got %q", tc.wantText, text)
+				}
+				if !strings.Contains(text, "not covered") {
+					t.Errorf("warning must state the coverage limitation, got %q", text)
+				}
+			} else if diags.WarningsCount() != 0 {
+				t.Errorf("expected no warnings, got %q", text)
+			}
+		})
+	}
+}
+
+// modelFromFeature management-tools semantics (#687): a nil
+// FeatureInfo.ManagementTools (Read path) preserves the prior persisted set;
+// a non-nil set (Install path) is authoritative, including explicit empty.
+func TestModelFromFeature687_ManagementToolsPreserveVsAuthoritative(t *testing.T) {
+	baseInfo := func(mgmt []string) *winclient.FeatureInfo {
+		return &winclient.FeatureInfo{
+			Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+			Installed: true, InstallState: "Installed",
+			SubFeatures: []winclient.FeatureSubfeatureState{
+				{Name: "Web-Mgmt-Console", InstallState: "Installed"},
+				{Name: "Web-Ftp-Server", InstallState: "Available"},
+				{Name: "", InstallState: "Installed"},
+			},
+			ManagementTools: mgmt,
+		}
+	}
+	priorWith := func(mgmt types.List) windowsFeatureModel {
+		return windowsFeatureModel{
+			IncludeSubFeatures:     types.BoolValue(true),
+			IncludeManagementTools: types.BoolValue(true),
+			ManagementTools:        mgmt,
+			ObservedSubfeatures:    featureStringListValue([]string{"stale=Installed"}),
+		}
+	}
+
+	// Read shape (nil): prior persisted set preserved verbatim.
+	got, md := modelFromFeature(baseInfo(nil), priorWith(featureStringListValue([]string{"Web-Mgmt-Console"})))
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if feat687Join(featureListStrings(got.ManagementTools)) != "Web-Mgmt-Console" {
+		t.Errorf("preserve-on-Read: ManagementTools = %v, want persisted [Web-Mgmt-Console]", featureListStrings(got.ManagementTools))
+	}
+	// Observed always refreshed from info, sorted, empty names skipped.
+	if feat687Join(featureListStrings(got.ObservedSubfeatures)) != "Web-Ftp-Server=Available|Web-Mgmt-Console=Installed" {
+		t.Errorf("observed must refresh sorted from info, got %v", featureListStrings(got.ObservedSubfeatures))
+	}
+
+	// Read shape (nil) with unknown prior (Create plan): known empty list.
+	got, md = modelFromFeature(baseInfo(nil), priorWith(types.ListUnknown(types.StringType)))
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if got.ManagementTools.IsNull() || got.ManagementTools.IsUnknown() || len(got.ManagementTools.Elements()) != 0 {
+		t.Errorf("nil info + unknown prior must yield known empty list, got %v", got.ManagementTools)
+	}
+
+	// Install shape (non-nil empty): authoritative empty erases prior set.
+	got, md = modelFromFeature(baseInfo([]string{}), priorWith(featureStringListValue([]string{"Old-Tool"})))
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if got.ManagementTools.IsNull() || got.ManagementTools.IsUnknown() || len(got.ManagementTools.Elements()) != 0 {
+		t.Errorf("authoritative empty must erase prior set with known empty list, got %v", got.ManagementTools)
+	}
+
+	// Install shape (non-nil unsorted): authoritative set, sorted.
+	got, md = modelFromFeature(baseInfo([]string{"Web-Mgmt-Z", "dns-Mgmt"}), priorWith(featureStringListValue([]string{"Old-Tool"})))
+	if md.HasError() {
+		t.Fatalf("diags: %v", md)
+	}
+	if feat687Join(featureListStrings(got.ManagementTools)) != "dns-Mgmt|Web-Mgmt-Z" {
+		t.Errorf("authoritative set must replace prior and sort, got %v", featureListStrings(got.ManagementTools))
+	}
+}
+
+// Read handler (#687): a refreshed Read preserves the persisted verified
+// management-tools set while replacing observed_subfeatures with the newly
+// walked tree (including an out-of-band Available sub-feature).
+func TestFeatureRead687_PreservesManagementToolsRefreshesObserved(t *testing.T) {
+	fake := &fakeFeatureClient{readOut: &winclient.FeatureInfo{
+		Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+		Installed: true, InstallState: "Installed", RestartPending: false,
+		SubFeatures: []winclient.FeatureSubfeatureState{
+			{Name: "Web-Mgmt-Console", InstallState: "Available"},
+			{Name: "Web-Ftp-Server", InstallState: "Installed"},
+		},
+		ManagementTools: nil, // Read never computes the identity set
+	}}
+	r := &windowsFeatureResource{feat: fake}
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Installed"}),
+			"management_tools":         feat687List([]string{"Web-Mgmt-Console"}),
+		}),
+	}
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", resp.Diagnostics)
+	}
+	var m windowsFeatureModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if feat687Join(featureListStrings(m.ManagementTools)) != "Web-Mgmt-Console" {
+		t.Errorf("Read must preserve persisted management_tools, got %v", featureListStrings(m.ManagementTools))
+	}
+	if feat687Join(featureListStrings(m.ObservedSubfeatures)) != "Web-Ftp-Server=Installed|Web-Mgmt-Console=Available" {
+		t.Errorf("Read must refresh observed_subfeatures (sorted), got %v", featureListStrings(m.ObservedSubfeatures))
+	}
+}
+
+// Create handler (#687): the install-authoritative verified set (non-nil from
+// the client) is persisted sorted into state.
+func TestFeatureCreate687_InstallManagementToolsAuthoritative(t *testing.T) {
+	fake := &fakeFeatureClient{
+		installOut: &winclient.FeatureInfo{
+			Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+			Installed: true, InstallState: "Installed",
+			SubFeatures: []winclient.FeatureSubfeatureState{
+				{Name: "Web-Mgmt-Z", InstallState: "Installed"},
+				{Name: "dns-Mgmt", InstallState: "Installed"},
+			},
+			ManagementTools: []string{"Web-Mgmt-Z", "dns-Mgmt"},
+		},
+		installRes: &winclient.InstallResult{Success: true, ExitCode: "Success"},
+	}
+	r := &windowsFeatureResource{feat: fake}
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"management_tools":         feat687UnknownList(),
+			"observed_subfeatures":     feat687UnknownList(),
+		}),
+	}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaDef, Raw: featObj(nil)}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", resp.Diagnostics)
+	}
+	var m windowsFeatureModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if feat687Join(featureListStrings(m.ManagementTools)) != "dns-Mgmt|Web-Mgmt-Z" {
+		t.Errorf("Create must persist authoritative management_tools sorted, got %v", featureListStrings(m.ManagementTools))
+	}
+	if feat687Join(featureListStrings(m.ObservedSubfeatures)) != "dns-Mgmt=Installed|Web-Mgmt-Z=Installed" {
+		t.Errorf("Create must persist observed_subfeatures sorted, got %v", featureListStrings(m.ObservedSubfeatures))
+	}
+}
+
+// Import/defaults (#687): after import + first Read, the flags default false
+// (config absent), management_tools is a known empty list, observed state is
+// recorded, and the next plan against that state shows no spurious drift
+// even though an observed sub-feature is Available (neither flag requests it).
+func TestFeatureImport687_ReadDefaultsNoSpuriousDrift(t *testing.T) {
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	ctx := context.Background()
+	r := &windowsFeatureResource{feat: &fakeFeatureClient{readOut: &winclient.FeatureInfo{
+		Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+		Installed: true, InstallState: "Installed",
+		SubFeatures:     []winclient.FeatureSubfeatureState{{Name: "Web-Ftp-Server", InstallState: "Available"}},
+		ManagementTools: nil,
+	}}}
+
+	importResp := &resource.ImportStateResponse{State: tfsdk.State{Schema: schemaDef, Raw: featObj(nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "Web-Server"}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState diags: %v", importResp.Diagnostics)
+	}
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef, Raw: importResp.State.Raw.Copy()}}
+	r.Read(ctx, resource.ReadRequest{State: importResp.State}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", readResp.Diagnostics)
+	}
+	var m windowsFeatureModel
+	if d := readResp.State.Get(ctx, &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.IncludeSubFeatures.ValueBool() || m.IncludeManagementTools.ValueBool() {
+		t.Errorf("import defaults must keep both include flags false, got %+v", m)
+	}
+	if m.ManagementTools.IsNull() || m.ManagementTools.IsUnknown() || len(m.ManagementTools.Elements()) != 0 {
+		t.Errorf("import+Read must yield known empty management_tools, got %v", m.ManagementTools)
+	}
+	if feat687Join(featureListStrings(m.ObservedSubfeatures)) != "Web-Ftp-Server=Available" {
+		t.Errorf("import+Read must record observed_subfeatures, got %v", featureListStrings(m.ObservedSubfeatures))
+	}
+
+	// Next plan against the refreshed state (plan raw = state raw): no drift
+	// marking, no warning, computed values stay known.
+	_, diags := feat687RunModifyPlan(t, readResp.State.Raw.Copy(), readResp.State.Raw.Copy())
+	if diags.WarningsCount() != 0 {
+		t.Errorf("flags false must not warn, got %v", diags)
+	}
+	got, _ := feat687RunModifyPlan(t, readResp.State.Raw.Copy(), readResp.State.Raw.Copy())
+	feat687AssertDrift(t, got, false)
+	if got.ObservedSubfeatures.IsUnknown() || got.ManagementTools.IsUnknown() {
+		t.Errorf("flags false must not mark lists unknown (no spurious drift), got %+v", got)
+	}
+}
+
+// Schema surface (#687): both new attributes are computed-only string lists
+// and the limitation / identity text is present for the docs generation
+// (C3 unit-side text pin; docs/ regeneration itself is quality-gate work).
+func TestFeatureSchema687_ComputedListsAndLimitationText(t *testing.T) {
+	s := windowsFeatureSchemaDefinition(context.Background())
+	for _, name := range []string{"observed_subfeatures", "management_tools"} {
+		attr, ok := s.Attributes[name].(rschema.ListAttribute)
+		if !ok {
+			t.Fatalf("%s attr type = %T, want ListAttribute", name, s.Attributes[name])
+		}
+		if !attr.Computed {
+			t.Errorf("%s must be Computed", name)
+		}
+		if attr.ElementType != types.StringType {
+			t.Errorf("%s element type = %v, want String", name, attr.ElementType)
+		}
+		type reqOpt interface {
+			IsRequired() bool
+			IsOptional() bool
+		}
+		if ro, ok := s.Attributes[name].(reqOpt); ok && (ro.IsRequired() || ro.IsOptional()) {
+			t.Errorf("%s must be computed-only (not required/optional)", name)
+		}
+	}
+	top := s.MarkdownDescription
+	for _, want := range []string{"install_failed", "RSAT", "depth-1", "observed_subfeatures", "outside the feature tree"} {
+		if !strings.Contains(top, want) {
+			t.Errorf("top-level description must mention %q, got: %.200q", want, top)
+		}
+	}
+	// F1/F4/F2 schema text (attempt 3): the fallback is not persisted,
+	// the plan-time warning fires only for a value known true at plan
+	// time, and the legacy empty-set caveat is documented at resource
+	// level (not only in the CHANGELOG).
+	for _, want := range []string{
+		"the fallback set is not persisted as `management_tools`",
+		"a fallback install preserves the prior persisted identity set on Update",
+		"leaves it empty on Create",
+		"`include_management_tools` known true at plan time therefore warns at plan time",
+		"a value unknown at plan time that resolves true at apply does not warn that plan",
+		"**Legacy state caveat:** state created before #687",
+		"`include_management_tools = true`, `include_sub_features = false` and empty `management_tools`",
+		"has no persisted identity set to compare against `observed_subfeatures`",
+		"it does not drift on the management-tools axis until an install-ing apply (or replacement) repopulates the identity set",
+	} {
+		if !strings.Contains(top, want) {
+			t.Errorf("top-level description must mention %q (F1/F2/F4 text), got: %.400q", want, top)
+		}
+	}
+	mgmtAttr, ok := s.Attributes["include_management_tools"].(rschema.BoolAttribute)
+	if !ok {
+		t.Fatalf("include_management_tools attr type = %T, want BoolAttribute", s.Attributes["include_management_tools"])
+	}
+	for _, want := range []string{"RSAT", "warning", "install_failed"} {
+		if !strings.Contains(mgmtAttr.Description, want) {
+			t.Errorf("include_management_tools description must mention %q, got: %q", want, mgmtAttr.Description)
+		}
+	}
+	// F4 attribute-level wording (attempt 3): qualified to plan-time
+	// known-true, not "whenever true".
+	for _, want := range []string{
+		"when this is known true at plan time (unknown at plan time resolving true at apply does not warn that plan; ForceNew replacement re-plans)",
+	} {
+		if !strings.Contains(mgmtAttr.Description, want) {
+			t.Errorf("include_management_tools description must mention %q (F4 text), got: %q", want, mgmtAttr.Description)
+		}
+	}
+	toolsAttr, ok := s.Attributes["management_tools"].(rschema.ListAttribute)
+	if !ok {
+		t.Fatalf("management_tools attr type = %T, want ListAttribute", s.Attributes["management_tools"])
+	}
+	for _, want := range []string{
+		"the depth-1 pattern fallback that only gates the host-side post-check when that probe is empty/unreliable is NOT persisted here",
+		"preserved across Read/import and across fallback installs on Update (prior state set kept)",
+		"empty on Create when fallback was used",
+	} {
+		if !strings.Contains(toolsAttr.Description, want) {
+			t.Errorf("management_tools description must mention %q (F1 text), got: %q", want, toolsAttr.Description)
+		}
+	}
+}
+
+// modelFromFeatureWithPriorState (#687 F1, attempt 3): the Update path
+// threads req.State (not the plan) as the preserve source. A nil
+// (fallback / non-authoritative) install result must keep the PRIOR
+// STATE identity set even when the planned management_tools is
+// unknown (drift-marked) or carries a different known value; a
+// non-nil identity result stays authoritative, including explicit
+// empty. modelFromFeature (Read/Create) cannot prove this because
+// its single prior argument is both plan and preserve source there.
+func TestModelFromFeatureWithPriorState687_PreserveVsAuthoritative(t *testing.T) {
+	baseInfo := func(mgmt []string) *winclient.FeatureInfo {
+		return &winclient.FeatureInfo{
+			Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+			Installed: true, InstallState: "Installed",
+			SubFeatures: []winclient.FeatureSubfeatureState{
+				{Name: "Custom-Tool", InstallState: "Installed"},
+				{Name: "Web-Mgmt-Console", InstallState: "Installed"},
+			},
+			ManagementTools: mgmt,
+		}
+	}
+	planWith := func(mgmt types.List) windowsFeatureModel {
+		return windowsFeatureModel{
+			Name:                   types.StringValue("Web-Server"),
+			IncludeSubFeatures:     types.BoolValue(true),
+			IncludeManagementTools: types.BoolValue(true),
+			ManagementTools:        mgmt,
+			ObservedSubfeatures:    types.ListUnknown(types.StringType),
+		}
+	}
+	priorStateWith := func(mgmt types.List) windowsFeatureModel {
+		return windowsFeatureModel{
+			Name:                   types.StringValue("Web-Server"),
+			IncludeSubFeatures:     types.BoolValue(true),
+			IncludeManagementTools: types.BoolValue(true),
+			ManagementTools:        mgmt,
+			ObservedSubfeatures:    featureStringListValue([]string{"stale=Installed"}),
+		}
+	}
+
+	// Fallback (nil) + drift-marked unknown planned list: prior state
+	// set preserved verbatim (incl. the non-pattern Custom-Tool that
+	// a depth-1 fallback set could never have produced).
+	priorSet := featureStringListValue([]string{"Custom-Tool", "Web-Mgmt-Console"})
+	got, md := modelFromFeatureWithPriorState(baseInfo(nil), planWith(types.ListUnknown(types.StringType)), priorStateWith(priorSet))
+	if md.HasError() {
+		t.Fatalf("fallback+unknown-plan diags: %v", md)
+	}
+	if got.ManagementTools.IsNull() || got.ManagementTools.IsUnknown() ||
+		feat687Join(featureListStrings(got.ManagementTools)) != "Custom-Tool|Web-Mgmt-Console" {
+		t.Errorf("fallback must preserve prior STATE set on Update, got %v (plan was unknown)", featureListStrings(got.ManagementTools))
+	}
+	if feat687Join(featureListStrings(got.ObservedSubfeatures)) != "Custom-Tool=Installed|Web-Mgmt-Console=Installed" {
+		t.Errorf("observed must still refresh from install info, got %v", featureListStrings(got.ObservedSubfeatures))
+	}
+
+	// Fallback (nil) + known-but-different planned list: prior state
+	// still wins. This pins that the preserve source is req.State,
+	// not the planned model threaded as `plan`.
+	got, md = modelFromFeatureWithPriorState(baseInfo(nil),
+		planWith(featureStringListValue([]string{"Plan-Stale-Tool"})),
+		priorStateWith(priorSet))
+	if md.HasError() {
+		t.Fatalf("fallback+known-plan diags: %v", md)
+	}
+	if feat687Join(featureListStrings(got.ManagementTools)) != "Custom-Tool|Web-Mgmt-Console" {
+		t.Errorf("fallback must preserve prior STATE set over a known planned list, got %v", featureListStrings(got.ManagementTools))
+	}
+
+	// Identity (non-nil set): authoritative overwrite of prior state.
+	got, md = modelFromFeatureWithPriorState(baseInfo([]string{"Web-Mgmt-Z", "dns-Mgmt"}),
+		planWith(types.ListUnknown(types.StringType)), priorStateWith(priorSet))
+	if md.HasError() {
+		t.Fatalf("identity diags: %v", md)
+	}
+	if feat687Join(featureListStrings(got.ManagementTools)) != "dns-Mgmt|Web-Mgmt-Z" {
+		t.Errorf("identity set must overwrite prior state (sorted), got %v", featureListStrings(got.ManagementTools))
+	}
+
+	// Identity (non-nil empty): authoritative empty erases prior state.
+	got, md = modelFromFeatureWithPriorState(baseInfo([]string{}),
+		planWith(types.ListUnknown(types.StringType)), priorStateWith(priorSet))
+	if md.HasError() {
+		t.Fatalf("identity-empty diags: %v", md)
+	}
+	if got.ManagementTools.IsNull() || got.ManagementTools.IsUnknown() || len(got.ManagementTools.Elements()) != 0 {
+		t.Errorf("authoritative empty must erase prior state with a known empty list, got %v", got.ManagementTools)
+	}
+
+	// Fallback (nil) + unknown prior state (no persisted set to
+	// preserve, e.g. legacy/imported): known empty, never unknown.
+	got, md = modelFromFeatureWithPriorState(baseInfo(nil),
+		planWith(types.ListUnknown(types.StringType)),
+		priorStateWith(types.ListUnknown(types.StringType)))
+	if md.HasError() {
+		t.Fatalf("fallback+unknown-prior diags: %v", md)
+	}
+	if got.ManagementTools.IsNull() || got.ManagementTools.IsUnknown() || len(got.ManagementTools.Elements()) != 0 {
+		t.Errorf("nil info + unknown prior state must yield a known empty list, got %v", got.ManagementTools)
+	}
+}
+
+// Update handler (#687 F1, attempt 3): a converged-host fallback
+// install (client returns nil ManagementTools) with a drift-marked
+// plan (management_tools unknown) must persist the PRIOR STATE
+// identity set, not the depth-1 fallback pattern set and not empty.
+// Behavioural handler-level proof via the fake client; the script
+// emit split itself is pinned in the winclient tests.
+func TestFeatureUpdate687_FallbackNilPreservesPriorStateManagementTools(t *testing.T) {
+	fake := &fakeFeatureClient{
+		installOut: &winclient.FeatureInfo{
+			Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+			Installed: true, InstallState: "Installed",
+			SubFeatures: []winclient.FeatureSubfeatureState{
+				{Name: "Web-Mgmt-Console", InstallState: "Installed"},
+				{Name: "Custom-Tool", InstallState: "Installed"},
+				{Name: "Web-Ftp-Server", InstallState: "Installed"},
+			},
+			ManagementTools: nil, // fallback scope: non-authoritative
+		},
+		installRes: &winclient.InstallResult{Success: true, ExitCode: "Success"},
+	}
+	r := &windowsFeatureResource{feat: fake}
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	// Drift-marked plan: computed lists unknown at apply time.
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"management_tools":         feat687UnknownList(),
+			"observed_subfeatures":     feat687UnknownList(),
+		}),
+	}
+	// Prior state carries the probe-verified identity set, including
+	// a non-pattern tool a depth-1 fallback could never reproduce.
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"management_tools":         feat687List([]string{"Custom-Tool", "Web-Mgmt-Console"}),
+			"observed_subfeatures":     feat687List([]string{"Custom-Tool=Installed", "Web-Ftp-Server=Available", "Web-Mgmt-Console=Installed"}),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", resp.Diagnostics)
+	}
+	if !fake.installIn.IncludeManagementTools {
+		t.Fatalf("Update must run Install with management tools requested, got %+v", fake.installIn)
+	}
+	var m windowsFeatureModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.ManagementTools.IsNull() || m.ManagementTools.IsUnknown() {
+		t.Fatalf("fallback Update must write a known management_tools list, got %v", m.ManagementTools)
+	}
+	if feat687Join(featureListStrings(m.ManagementTools)) != "Custom-Tool|Web-Mgmt-Console" {
+		t.Errorf("fallback Update must preserve prior state management_tools, got %v", featureListStrings(m.ManagementTools))
+	}
+	if feat687Join(featureListStrings(m.ObservedSubfeatures)) != "Custom-Tool=Installed|Web-Ftp-Server=Installed|Web-Mgmt-Console=Installed" {
+		t.Errorf("fallback Update must still refresh observed_subfeatures from install, got %v", featureListStrings(m.ObservedSubfeatures))
+	}
+}
+
+// Update handler (#687 F1, attempt 3): a non-nil identity result is
+// authoritative on Update — it overwrites the prior state set,
+// including an explicit empty identity result (authoritative empty).
+func TestFeatureUpdate687_IdentityAuthoritativeOverwritesPriorState(t *testing.T) {
+	runUpdate := func(t *testing.T, mgmt []string) windowsFeatureModel {
+		t.Helper()
+		fake := &fakeFeatureClient{
+			installOut: &winclient.FeatureInfo{
+				Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+				Installed: true, InstallState: "Installed",
+				SubFeatures:     []winclient.FeatureSubfeatureState{{Name: "Web-Ftp-Server", InstallState: "Installed"}},
+				ManagementTools: mgmt,
+			},
+			installRes: &winclient.InstallResult{Success: true, ExitCode: "Success"},
+		}
+		r := &windowsFeatureResource{feat: fake}
+		schemaDef := windowsFeatureSchemaDefinition(context.Background())
+		boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+		plan := tfsdk.Plan{
+			Schema: schemaDef,
+			Raw: feat687Obj(map[string]tftypes.Value{
+				"include_sub_features":     boolVal(true),
+				"include_management_tools": boolVal(true),
+				"management_tools":         feat687UnknownList(),
+				"observed_subfeatures":     feat687UnknownList(),
+			}),
+		}
+		prior := tfsdk.State{
+			Schema: schemaDef,
+			Raw: feat687Obj(map[string]tftypes.Value{
+				"include_sub_features":     boolVal(true),
+				"include_management_tools": boolVal(true),
+				"management_tools":         feat687List([]string{"Old-Tool"}),
+				"observed_subfeatures":     feat687List([]string{"Web-Ftp-Server=Available"}),
+			}),
+		}
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()}}
+		r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("Update diags: %v", resp.Diagnostics)
+		}
+		var m windowsFeatureModel
+		if d := resp.State.Get(context.Background(), &m); d.HasError() {
+			t.Fatalf("State.Get: %v", d)
+		}
+		return m
+	}
+
+	t.Run("non-nil identity set overwrites prior state", func(t *testing.T) {
+		m := runUpdate(t, []string{"Web-Mgmt-Z", "dns-Mgmt"})
+		if feat687Join(featureListStrings(m.ManagementTools)) != "dns-Mgmt|Web-Mgmt-Z" {
+			t.Errorf("identity Update must overwrite prior state (sorted), got %v", featureListStrings(m.ManagementTools))
+		}
+	})
+	t.Run("non-nil empty identity set overwrites prior state to empty", func(t *testing.T) {
+		m := runUpdate(t, []string{})
+		if m.ManagementTools.IsNull() || m.ManagementTools.IsUnknown() || len(m.ManagementTools.Elements()) != 0 {
+			t.Errorf("authoritative empty identity Update must erase prior state with a known empty list, got %v", m.ManagementTools)
+		}
+	})
+}
+
+// Create handler (#687 F1, attempt 3): a fallback install on Create
+// (nil ManagementTools, no prior state to preserve) must persist a
+// known empty list — never unknown/null and never the pattern
+// fallback set presented as a verified identity set.
+func TestFeatureCreate687_FallbackNilManagementToolsKnownEmpty(t *testing.T) {
+	fake := &fakeFeatureClient{
+		installOut: &winclient.FeatureInfo{
+			Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+			Installed: true, InstallState: "Installed",
+			SubFeatures: []winclient.FeatureSubfeatureState{
+				{Name: "Web-Mgmt-Console", InstallState: "Installed"},
+			},
+			ManagementTools: nil, // fallback scope: non-authoritative
+		},
+		installRes: &winclient.InstallResult{Success: true, ExitCode: "Success"},
+	}
+	r := &windowsFeatureResource{feat: fake}
+	schemaDef := windowsFeatureSchemaDefinition(context.Background())
+	boolVal := func(b bool) tftypes.Value { return tftypes.NewValue(tftypes.Bool, b) }
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: feat687Obj(map[string]tftypes.Value{
+			"include_sub_features":     boolVal(true),
+			"include_management_tools": boolVal(true),
+			"management_tools":         feat687UnknownList(),
+			"observed_subfeatures":     feat687UnknownList(),
+		}),
+	}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaDef, Raw: featObj(nil)}}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", resp.Diagnostics)
+	}
+	var m windowsFeatureModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.ManagementTools.IsNull() || m.ManagementTools.IsUnknown() || len(m.ManagementTools.Elements()) != 0 {
+		t.Errorf("fallback Create must persist a known empty management_tools list, got %v", m.ManagementTools)
+	}
+	if feat687Join(featureListStrings(m.ObservedSubfeatures)) != "Web-Mgmt-Console=Installed" {
+		t.Errorf("fallback Create must still persist observed_subfeatures from install, got %v", featureListStrings(m.ObservedSubfeatures))
+	}
 }

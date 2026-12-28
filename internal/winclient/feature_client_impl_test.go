@@ -903,14 +903,17 @@ func TestFeatureInstallFreeDiskGuardPendingWorkGate(t *testing.T) {
 // accept InstallPending only when the install result reports a
 // pending restart, and Emit-Err install_failed/phase=postcheck naming
 // the missing features before any Emit-OK. With include_sub_features
-// every tree node is in scope; with include_management_tools alone
-// only DIRECT (depth-1) *Mgmt*/*Management* children are — recursive
-// *Mgmt* descendants such as Web-Mgmt-Compat/Web-Mgmt-Service are
-// excluded (LAB 203: -IncludeManagementTools -WhatIf on an installed
-// Web-Server reports NoChangeNeeded while Compat/Service stay
-// Available, so a recursive mgmt check would fail forever); with
-// neither flag the whole check stays inside the ($IncludeSub -or
-// $IncludeMgmt) guard.
+// every tree node is in scope. #687: with include_management_tools
+// alone the scope is the Windows-resolved identity set captured
+// pre-install (Install-WindowsFeature -WhatIf Feature names minus the
+// parent), intersected with tree-reachable nodes; only when that probe
+// is empty/unreliable does the explicit fallback apply today's
+// DIRECT (depth-1) *Mgmt*/*Management* scope — recursive *Mgmt*
+// descendants such as Web-Mgmt-Compat/Web-Mgmt-Service are excluded
+// either way (LAB 203: a recursive mgmt check would fail forever).
+// The tree walk itself is now unconditional so observed states are
+// persisted even for parent-only installs; with neither flag the
+// missing list is simply never populated.
 func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
 	var captured string
 	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
@@ -927,7 +930,10 @@ func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
 	}
 	for _, want := range []string{
 		"$missing = @()",
-		"if ($IncludeSub -or $IncludeMgmt) {",
+		"$observedSubfeatures = @()",
+		"$mgmtProbeNames = @()",
+		"Install-WindowsFeature @probeParams",
+		"WhatIf = $true",
 		"$restartPending = ($restartNeeded -or ($exitCode -like '*RestartRequired*'))",
 		"$postNames = @($f.SubFeatures)",
 		"$postDepths = @()",
@@ -943,25 +949,32 @@ func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
 		"if ($sf.SubFeatures) {",
 		"$postNames += @($sf.SubFeatures)",
 		"foreach ($childName in @($sf.SubFeatures)) { $postDepths += ($postDepth + 1) }",
-		"$inScope = $IncludeSub -or ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))",
+		"$mgmtFallback += $observedName",
+		"$mgmtVerified = @($mgmtFallback)",
 		"$sfState = [string]$sf.InstallState",
-		"$converged = ($sfState -eq 'Installed') -or ($sfState -eq 'InstallPending' -and $restartPending)",
-		"if (-not $converged) { $missing += $postName }",
+		"$converged = ($obsState -eq 'Installed') -or ($obsState -eq 'InstallPending' -and $restartPending)",
+		"if (-not $converged) { $missing += [string]$obs['name'] }",
+		"if (-not $converged) { $missing += $verifiedName }",
 		"Emit-Err 'install_failed'",
 		"phase = 'postcheck'",
 		"missing_subfeatures = $missingJoined",
 		"missing_subfeatures = @($missing)",
+		"sub_features = @($observedSubfeatures)",
+		"management_tools = $mgmtToolsPayload",
 	} {
 		if !strings.Contains(captured, want) {
 			t.Errorf("install script missing #652 post-check fragment %q", want)
 		}
 	}
-	// Regression pin: the mgmt-only scope must stay depth-1 bound. The
-	// old recursive predicate (any-depth *Mgmt*/*Management*) would
-	// name Web-Mgmt-Compat/Web-Mgmt-Service forever (LAB 203 WhatIf
-	// evidence above) and must not return.
+	// Regression pin (#652/#687): the pattern fallback must stay
+	// depth-1 bound and no recursive any-depth *Mgmt* predicate may
+	// return — it would name Web-Mgmt-Compat/Web-Mgmt-Service forever
+	// (LAB 203 WhatIf evidence above).
+	if !strings.Contains(captured, "$postDepth -eq 1 -and (($observedName -like '*Mgmt*')") {
+		t.Error("pattern fallback must require depth 1 ($postDepth -eq 1) on the observed name")
+	}
 	if strings.Contains(captured, "$inScope = $IncludeSub -or ($postName -like '*Mgmt*')") {
-		t.Error("mgmt-only scope must require depth 1 ($postDepth -eq 1), not any-depth *Mgmt*/*Management*")
+		t.Error("mgmt-only scope must not use any-depth *Mgmt*/*Management*")
 	}
 	installIdx := strings.Index(captured, "Install-WindowsFeature @params")
 	resolveIdx := strings.Index(captured, "$sf = Get-WindowsFeature -Name $postName -ErrorAction Stop")
@@ -979,8 +992,10 @@ func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
 		t.Errorf("missing Emit-Err (%d) must precede the deferred reboot schedule (%d)", missingIdx, shutdownIdx)
 	}
 	// Neither-flag invocation: the flags reach the script as $false and
-	// the missing Emit-Err stays inside the ($IncludeSub -or
-	// $IncludeMgmt) guard, so no missing-check error can fire.
+	// the missing list is only populated under the $IncludeSub /
+	// $IncludeMgmt branches (#687: the tree walk itself is now
+	// unconditional for observed-state persistence), so no
+	// missing-check error can fire parent-only.
 	var capturedNeither string
 	restoreNeither := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
 		capturedNeither = script
@@ -993,12 +1008,8 @@ func TestFeatureInstallSubfeaturePostcheck652_ScriptPins(t *testing.T) {
 	if !strings.Contains(capturedNeither, "-IncludeSub:$false") || !strings.Contains(capturedNeither, "-IncludeMgmt:$false") {
 		t.Errorf("neither-flag script must forward $false for both flags: %s", capturedNeither)
 	}
-	guardIdx := strings.Index(capturedNeither, "if ($IncludeSub -or $IncludeMgmt) {")
-	neitherMissingIdx := strings.Index(capturedNeither, "Emit-Err 'install_failed'")
-	guardCloseRel := strings.Index(capturedNeither[neitherMissingIdx:], "\n  }\n")
-	if guardIdx < 0 || neitherMissingIdx < 0 || guardCloseRel < 0 ||
-		neitherMissingIdx < guardIdx || neitherMissingIdx > guardIdx+strings.Index(capturedNeither[guardIdx:], "\n  }\n") {
-		t.Errorf("missing Emit-Err (%d) must stay inside the flags guard (guard=%d)", neitherMissingIdx, guardIdx)
+	if !strings.Contains(capturedNeither, "if ($IncludeSub) {") || !strings.Contains(capturedNeither, "} elseif ($IncludeMgmt) {") {
+		t.Errorf("missing population must stay inside the IncludeSub/IncludeMgmt branches: %s", capturedNeither)
 	}
 }
 
@@ -1189,4 +1200,535 @@ func TestToFeatureInfo_AllFields(t *testing.T) {
 // Compile-time assertion mirror.
 func TestFeatureClient_ImplementsInterface(t *testing.T) {
 	var _ WindowsFeatureClient = (*FeatureClient)(nil)
+}
+
+// -----------------------------------------------------------------------------
+// #687 observed sub-features / management-tools payload parsing
+// -----------------------------------------------------------------------------
+//
+// Behavioural tests: the fake runner returns host-shaped envelope payloads
+// (PowerShell ConvertTo-Json collapses one-element arrays to bare values on
+// some hosts) and the tests assert the projected FeatureInfo, not just the
+// script text. Script substring pins below are regression guards only; the
+// host behaviour of the -WhatIf probe and of the recursive walk remains
+// lab_pending (tier B, see test_report.yaml proof_gaps).
+
+// Read with a single-object (non-array) sub_features payload: PS can collapse
+// a one-sub-feature tree to a bare object, which must parse to exactly one
+// observed entry instead of failing the whole Read.
+func TestFeatureRead687_SingleObjectSubfeaturesCollapse(t *testing.T) {
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		data := fakeFeatureData("Web-Server", "Installed")
+		data["sub_features"] = map[string]any{
+			"name":          "Web-Ftp-Server",
+			"install_state": "Available",
+		}
+		return featOK(t, data), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	info, err := f.Read(context.Background(), "Web-Server")
+	if err != nil {
+		t.Fatalf("Read err: %v", err)
+	}
+	if info == nil {
+		t.Fatal("expected info, got nil")
+	}
+	if len(info.SubFeatures) != 1 {
+		t.Fatalf("single-object sub_features must collapse to one entry, got %+v", info.SubFeatures)
+	}
+	if info.SubFeatures[0].Name != "Web-Ftp-Server" || info.SubFeatures[0].InstallState != "Available" {
+		t.Errorf("unexpected collapsed entry: %+v", info.SubFeatures[0])
+	}
+	// A Read payload carries no management_tools key: the set must stay nil
+	// ("not computed here") so the provider preserves the persisted set.
+	if info.ManagementTools != nil {
+		t.Errorf("Read without management_tools must leave ManagementTools nil, got %#v", info.ManagementTools)
+	}
+}
+
+// Read with null / empty-array / absent sub_features: all three host/legacy
+// shapes yield no observed entries and must never fail parsing.
+func TestFeatureRead687_NullEmptyAbsentObserved(t *testing.T) {
+	cases := []struct {
+		name string
+		set  bool
+		val  any
+	}{
+		{"null sub_features", true, nil},
+		{"empty sub_features array", true, []any{}},
+		{"absent sub_features (legacy payload)", false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				data := fakeFeatureData("Web-Server", "Installed")
+				if tc.set {
+					data["sub_features"] = tc.val
+				}
+				return featOK(t, data), "", nil
+			})
+			defer restore()
+			f := NewFeatureClient(newFeatTestClient(t))
+			info, err := f.Read(context.Background(), "Web-Server")
+			if err != nil {
+				t.Fatalf("Read err: %v", err)
+			}
+			if info == nil {
+				t.Fatal("expected info, got nil")
+			}
+			if len(info.SubFeatures) != 0 {
+				t.Errorf("expected no observed sub-features, got %+v", info.SubFeatures)
+			}
+			if info.ManagementTools != nil {
+				t.Errorf("expected nil ManagementTools on Read payload, got %#v", info.ManagementTools)
+			}
+		})
+	}
+}
+
+// Read null-node shape (#687 F3, attempt 3): the Read script emits a
+// requested-scope node that resolves to null with an empty
+// install_state instead of dropping it. Behavioural fake-runner
+// proof that such a host-shaped payload parses and KEEPS the entry
+// (name with empty state) — dropping it here would silently erase
+// the drift signal the provider's != Installed check relies on.
+// Host-side emission itself is pinned by TestFeatureRead687_ScriptWalkPins
+// and remains lab_pending on a real host.
+func TestFeatureRead687_NullNodeEmptyInstallStatePreserved(t *testing.T) {
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		data := fakeFeatureData("Web-Server", "Installed")
+		data["sub_features"] = []any{
+			map[string]any{"name": "Ghost-Tool", "install_state": ""},
+			map[string]any{"name": "Web-Ftp-Server", "install_state": "Installed"},
+		}
+		return featOK(t, data), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	info, err := f.Read(context.Background(), "Web-Server")
+	if err != nil {
+		t.Fatalf("Read err: %v", err)
+	}
+	if info == nil {
+		t.Fatal("expected info, got nil")
+	}
+	got := make([]string, 0, len(info.SubFeatures))
+	for _, sf := range info.SubFeatures {
+		got = append(got, sf.Name+"="+sf.InstallState)
+	}
+	if strings.Join(got, "|") != "Ghost-Tool=|Web-Ftp-Server=Installed" {
+		t.Errorf("null-node entry must be preserved with empty install_state, got %q (%+v)", got, info.SubFeatures)
+	}
+	if info.ManagementTools != nil {
+		t.Errorf("Read payload must leave ManagementTools nil, got %#v", info.ManagementTools)
+	}
+}
+
+// Install payload management_tools shapes: bare string (PS one-element
+// collapse), unsorted/duplicated/whitespace-padded array, explicit empty
+// array (authoritative "no verified tools", non-nil), absent and null
+// (nil = not computed, distinguishable from authoritative empty).
+// The null case is the F1 fallback shape: the install script emits
+// management_tools=null on the fallback path, and Go must surface it
+// as nil (non-authoritative) so the provider preserves prior state.
+func TestFeatureInstall687_ManagementToolsPayloadParsing(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     bool
+		val     any
+		want    []string
+		wantNil bool
+	}{
+		{
+			name: "bare string collapses to one tool",
+			set:  true,
+			val:  "Web-Mgmt-Console",
+			want: []string{"Web-Mgmt-Console"},
+		},
+		{
+			name: "array is trimmed, case-insensitively deduped and sorted",
+			set:  true,
+			val:  []string{" Web-Mgmt-Z ", "dns-Mgmt", "DNS-MGMT", ""},
+			want: []string{"dns-Mgmt", "Web-Mgmt-Z"},
+		},
+		{
+			name: "explicit empty array stays non-nil empty (authoritative)",
+			set:  true,
+			val:  []string{},
+			want: []string{},
+		},
+		{
+			name:    "absent management_tools stays nil (legacy payload)",
+			set:     false,
+			wantNil: true,
+		},
+		{
+			name:    "null management_tools stays nil",
+			set:     true,
+			val:     nil,
+			wantNil: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				d := fakeInstallData("Web-Server", "Installed", false, "Success")
+				feat, ok := d["feature"].(map[string]any)
+				if !ok {
+					t.Fatalf("expected feature map, got %T", d["feature"])
+				}
+				if tc.set {
+					feat["management_tools"] = tc.val
+				}
+				feat["sub_features"] = []any{
+					map[string]any{"name": "Web-Ftp-Server", "install_state": "Installed"},
+				}
+				return featOK(t, d), "", nil
+			})
+			defer restore()
+			f := NewFeatureClient(newFeatTestClient(t))
+			info, _, err := f.Install(context.Background(), FeatureInput{
+				Name: "Web-Server", IncludeManagementTools: true,
+			})
+			if err != nil {
+				t.Fatalf("Install err: %v", err)
+			}
+			if info == nil {
+				t.Fatal("expected info, got nil")
+			}
+			if tc.wantNil {
+				if info.ManagementTools != nil {
+					t.Errorf("expected nil ManagementTools, got %#v", info.ManagementTools)
+				}
+			} else {
+				if info.ManagementTools == nil {
+					t.Fatalf("expected non-nil ManagementTools %q, got nil", tc.want)
+				}
+				if strings.Join(info.ManagementTools, "|") != strings.Join(tc.want, "|") {
+					t.Errorf("ManagementTools = %q, want %q", info.ManagementTools, tc.want)
+				}
+			}
+			if len(info.SubFeatures) != 1 || info.SubFeatures[0].Name != "Web-Ftp-Server" {
+				t.Errorf("unexpected SubFeatures: %+v", info.SubFeatures)
+			}
+		})
+	}
+}
+
+// toFeatureInfo normalization (#687): sub-features and management tools are
+// trimmed, case-insensitively deduped (first spelling wins), empty names
+// dropped, and sorted by name (case-insensitive, then exact) so persisted
+// state is deterministic regardless of host traversal order. nil slices
+// stay nil; a non-nil empty management-tools slice stays non-nil empty.
+func TestToFeatureInfo687_SortingNormalization(t *testing.T) {
+	var payload featureDataPayload
+	raw := `{
+		"name":"Web-Server","display_name":"Web Server","description":"IIS",
+		"installed":true,"install_state":"Installed","restart_pending":false,
+		"sub_features":[
+			{"name":" Web-Zed ","install_state":"Available"},
+			{"name":"web-alpha","install_state":"Installed"},
+			{"name":"WEB-ALPHA","install_state":"Removed"},
+			{"name":"","install_state":"Installed"},
+			{"name":"Web-Mid","install_state":"InstallPending"}
+		],
+		"management_tools":[" Web-Mgmt-Console ","web-mgmt-console","DNS-Mgmt",""]
+	}`
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	got := toFeatureInfo(&payload)
+	wantSubs := []string{"web-alpha=Installed", "Web-Mid=InstallPending", "Web-Zed=Available"}
+	gotSubs := make([]string, 0, len(got.SubFeatures))
+	for _, sf := range got.SubFeatures {
+		gotSubs = append(gotSubs, sf.Name+"="+sf.InstallState)
+	}
+	if strings.Join(gotSubs, "|") != strings.Join(wantSubs, "|") {
+		t.Errorf("SubFeatures = %q, want %q", gotSubs, wantSubs)
+	}
+	wantMgmt := []string{"DNS-Mgmt", "Web-Mgmt-Console"}
+	if strings.Join(got.ManagementTools, "|") != strings.Join(wantMgmt, "|") {
+		t.Errorf("ManagementTools = %q, want %q", got.ManagementTools, wantMgmt)
+	}
+
+	// nil stays nil on both axes (Read/legacy shapes).
+	bare := toFeatureInfo(&featureDataPayload{Name: "X", InstallState: "Available"})
+	if bare.SubFeatures != nil {
+		t.Errorf("nil SubFeatures must stay nil, got %#v", bare.SubFeatures)
+	}
+	if bare.ManagementTools != nil {
+		t.Errorf("nil ManagementTools must stay nil, got %#v", bare.ManagementTools)
+	}
+	// Non-nil empty management tools stay non-nil empty (Install authoritative).
+	empty := toFeatureInfo(&featureDataPayload{
+		Name: "X", InstallState: "Available",
+		ManagementTools: flexibleStringList{},
+	})
+	if empty.ManagementTools == nil || len(empty.ManagementTools) != 0 {
+		t.Errorf("empty ManagementTools must stay non-nil empty, got %#v", empty.ManagementTools)
+	}
+}
+
+// flexibleSubfeatureList JSON shapes on the wire (#687): array, single bare
+// object, empty object, empty array and null must all parse without error.
+func TestFlexibleSubfeatureList687_UnmarshalShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		json string
+		want int
+	}{
+		{"array of two", `[{"name":"A","install_state":"Installed"},{"name":"B","install_state":"Available"}]`, 2},
+		{"single bare object", `{"name":"A","install_state":"Installed"}`, 1},
+		{"empty object", `{}`, 0},
+		{"empty array", `[]`, 0},
+		{"null", `null`, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var list flexibleSubfeatureList
+			if err := json.Unmarshal([]byte(tc.json), &list); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.json, err)
+			}
+			if len(list) != tc.want {
+				t.Errorf("len = %d, want %d (%+v)", len(list), tc.want, list)
+			}
+			if tc.name == "single bare object" && (len(list) != 1 || list[0].Name != "A") {
+				t.Errorf("single object must keep its name, got %+v", list)
+			}
+		})
+	}
+}
+
+// #687 Read walk script pins (regression guards, not host proof): Read must
+// walk the recursive SubFeatures tree with a worklist + seen-set, resolve
+// each name via Get-WindowsFeature, enqueue nested names, and emit
+// sub_features. Read must NOT run the management-tools identity probe:
+// management_tools stays absent so the provider preserves the persisted set.
+func TestFeatureRead687_ScriptWalkPins(t *testing.T) {
+	var captured string
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		data := fakeFeatureData("Web-Server", "Installed")
+		data["sub_features"] = []any{
+			map[string]any{"name": "Web-Ftp-Server", "install_state": "Installed"},
+		}
+		return featOK(t, data), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	info, err := f.Read(context.Background(), "Web-Server")
+	if err != nil {
+		t.Fatalf("Read err: %v", err)
+	}
+	if info == nil || len(info.SubFeatures) != 1 {
+		t.Fatalf("expected one observed sub-feature, got %+v", info)
+	}
+	for _, want := range []string{
+		"$observedSubfeatures = @()",
+		"$readNames = @()",
+		"if ($f.SubFeatures) { $readNames = @($f.SubFeatures) }",
+		"$readSeen = @{}",
+		"while ($readNames.Count -gt 0)",
+		"$readName = [string]$readNames[0]",
+		"$readNames = @($readNames | Select-Object -Skip 1)",
+		"if ($readSeen.Contains($readName)) { continue }",
+		"$readSeen[$readName] = $true",
+		"$sf = Get-WindowsFeature -Name $readName -ErrorAction Stop",
+		"if (-not $sf) {",
+		"$observedSubfeatures += ([ordered]@{ name = $readName; install_state = '' })",
+		"$observedSubfeatures += ([ordered]@{ name = $observedName; install_state = [string]$sf.InstallState })",
+		"if ($sf.SubFeatures) { $readNames += @($sf.SubFeatures) }",
+		"sub_features   = @($observedSubfeatures)",
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("read script missing recursive-walk fragment %q", want)
+		}
+	}
+	for _, absent := range []string{"management_tools", "mgmtProbeNames", "WhatIf = $true"} {
+		if strings.Contains(captured, absent) {
+			t.Errorf("read script must not contain install-time probe fragment %q (preserve-on-Read semantics)", absent)
+		}
+	}
+	seenIdx := strings.Index(captured, "$readSeen[$readName] = $true")
+	resolveIdx := strings.Index(captured, "$sf = Get-WindowsFeature -Name $readName -ErrorAction Stop")
+	emitIdx := strings.Index(captured, "sub_features   = @($observedSubfeatures)")
+	if seenIdx < 0 || resolveIdx < 0 || emitIdx < 0 || seenIdx >= resolveIdx || resolveIdx >= emitIdx {
+		t.Errorf("read walk ordering must be seen-mark (%d) < resolve (%d) < emit sub_features (%d)", seenIdx, resolveIdx, emitIdx)
+	}
+	// F3 (attempt 3): a null-resolving node must stay visible with an
+	// empty install_state, emitted from the `if (-not $sf)` branch
+	// after resolution and before the resolved-node handling — not
+	// silently dropped from observed_subfeatures.
+	nullCheckIdx := strings.Index(captured, "if (-not $sf) {")
+	nullEmitIdx := strings.Index(captured, "$observedSubfeatures += ([ordered]@{ name = $readName; install_state = '' })")
+	resolvedIdx := strings.Index(captured, "$observedName = $readName")
+	if nullCheckIdx < 0 || nullEmitIdx < 0 || resolvedIdx < 0 ||
+		resolveIdx >= nullCheckIdx || nullCheckIdx >= nullEmitIdx || nullEmitIdx >= resolvedIdx {
+		t.Errorf("read null-node ordering must be resolve (%d) < if (-not $sf) (%d) < empty-state emit (%d) < resolved-node handling (%d)",
+			resolveIdx, nullCheckIdx, nullEmitIdx, resolvedIdx)
+	}
+	if n := strings.Count(captured, "install_state = '' })"); n != 1 {
+		t.Errorf("read null-node empty-state emit must appear exactly once, got %d", n)
+	}
+}
+
+// #687 install probe / fallback script pins (regression guards, not host
+// proof): the pre-install -WhatIf identity probe is best-effort (any failure
+// leaves the probe set empty), the verified set is the probe intersected
+// with tree-reachable nodes, and only an empty intersection falls back to
+// the depth-1 *Mgmt*/*Management* scope. Every -like pattern check in the
+// script must be depth-1 bound: the rejected recursive all-depths pattern
+// shape must NOT be used.
+func TestFeatureInstall687_ProbeFallbackScriptPins(t *testing.T) {
+	var captured string
+	restore := stubFeatRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		d := fakeInstallData("Web-Server", "Installed", false, "Success")
+		feat, ok := d["feature"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected feature map, got %T", d["feature"])
+		}
+		feat["management_tools"] = []string{"Web-Mgmt-Console"}
+		feat["sub_features"] = []any{}
+		return featOK(t, d), "", nil
+	})
+	defer restore()
+
+	f := NewFeatureClient(newFeatTestClient(t))
+	info, _, err := f.Install(context.Background(), FeatureInput{
+		Name: "Web-Server", IncludeManagementTools: true,
+	})
+	if err != nil {
+		t.Fatalf("Install err: %v", err)
+	}
+	if info == nil || len(info.ManagementTools) != 1 || info.ManagementTools[0] != "Web-Mgmt-Console" {
+		t.Fatalf("behavioural: install payload management_tools must round-trip, got %+v", info)
+	}
+	for _, want := range []string{
+		"$mgmtProbeNames = @()",
+		"$probeParams = @{ Name = $Name; ErrorAction = 'Stop'; IncludeManagementTools = $true; WhatIf = $true }",
+		"$probe = Install-WindowsFeature @probeParams",
+		"$probe.PSObject.Properties['Feature']",
+		"if ($pf -is [string]) { $pn = [string]$pf }",
+		"elseif ($pf.PSObject.Properties['Name']) { $pn = [string]$pf.Name }",
+		"$pn -ne $Name",
+		"} catch { $mgmtProbeNames = @() }",
+		"$observedCanon.Contains($pkey)",
+		"$mgmtVerified += $observedCanon[$pkey]",
+		"$postDepth -eq 1 -and (($observedName -like '*Mgmt*') -or ($observedName -like '*Management*'))",
+		"$mgmtScopeIsIdentity = $true",
+		"$mgmtIdentityVerified = @($mgmtVerified)",
+		"$mgmtVerified = @($mgmtFallback)",
+		"$mgmtToolsPayload = $null",
+		"if ($mgmtScopeIsIdentity) { $mgmtToolsPayload = @($mgmtIdentityVerified) }",
+		"management_tools = $mgmtToolsPayload",
+		"$mgmtScopeIsIdentity = $false",
+		"$resolutionFailures = @()",
+		"$mgmtProbeKeys.Contains($postName.ToLowerInvariant())",
+		"$isProbeNode = $mgmtProbeKeys.Contains($postName.ToLowerInvariant())",
+		"$resolveErr = ''",
+		"$resolveErr = $_.Exception.Message",
+		"if (-not $sf) {",
+		"$fallbackMatch = ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))",
+		"$resolutionFailures += ([ordered]@{ name = $postName; depth = $postDepth; probe_match = [bool]$isProbeNode; fallback_match = [bool]$fallbackMatch; message = $resolveErr })",
+		"foreach ($failure in $resolutionFailures) {",
+		"$failureInScope = $false",
+		"if ($IncludeSub) { $failureInScope = $true }",
+		"elseif ($IncludeMgmt -and ($failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }",
+		"if ($failureInScope) { $missing += [string]$failure['name'] }",
+		"sub_features = @($observedSubfeatures)",
+	} {
+		if !strings.Contains(captured, want) {
+			t.Errorf("install script missing #687 probe/fallback fragment %q", want)
+		}
+	}
+	// Rejected shape pin: no any-depth pattern check. Every code line that
+	// pattern-matches *Mgmt*/*Management* must carry the depth-1 guard,
+	// and the worklist name itself must never be pattern-matched.
+	likeLines := 0
+	for _, line := range strings.Split(captured, "\n") {
+		if strings.Contains(line, "-like '*Mgmt*'") || strings.Contains(line, "-like '*Management*'") {
+			likeLines++
+			if !strings.Contains(line, "$postDepth -eq 1") {
+				t.Errorf("any-depth *Mgmt*/*Management* pattern check is the rejected shape and must not be used: %s", strings.TrimSpace(line))
+			}
+		}
+	}
+	if likeLines == 0 {
+		t.Error("expected at least the depth-1 fallback -like line")
+	}
+	// The worklist name may be pattern-matched only under the depth-1
+	// guard (recording fallback_match for resolution failures); an
+	// unguarded any-depth $postName -like is the rejected shape. The
+	// $likeLines loop above already enforces the guard on every
+	// -like line; this pins the $postName variable specifically.
+	for _, line := range strings.Split(captured, "\n") {
+		if strings.Contains(line, "$postName -like") && !strings.Contains(line, "$postDepth -eq 1") {
+			t.Errorf("worklist name must not be pattern-matched at any depth (rejected recursive shape): %s", strings.TrimSpace(line))
+		}
+	}
+	if strings.Contains(captured, "$inScope") {
+		t.Error("mgmt scope must be the resolved identity set, not an $inScope pattern predicate (rejected recursive shape)")
+	}
+	probeIdx := strings.Index(captured, "Install-WindowsFeature @probeParams")
+	catchIdx := strings.Index(captured, "} catch { $mgmtProbeNames = @() }")
+	installIdx := strings.Index(captured, "Install-WindowsFeature @params")
+	resolveIdx := strings.Index(captured, "$sf = Get-WindowsFeature -Name $postName -ErrorAction Stop")
+	if probeIdx < 0 || catchIdx < 0 || installIdx < 0 || resolveIdx < 0 ||
+		probeIdx >= catchIdx || catchIdx >= installIdx || installIdx >= resolveIdx {
+		t.Errorf("ordering must be probe (%d) < probe-failure catch (%d) < real install (%d) < post-check walk (%d)",
+			probeIdx, catchIdx, installIdx, resolveIdx)
+	}
+	// F1 emit split (attempt 3): management_tools is emitted ONLY
+	// from the identity set, exactly once, guarded by
+	// $mgmtScopeIsIdentity; the fallback scope must never be
+	// persisted. $mgmtScopeIsIdentity is set true exactly once (the
+	// identity branch), never on the fallback assignment path.
+	if n := strings.Count(captured, "$mgmtScopeIsIdentity = $true"); n != 1 {
+		t.Errorf("$mgmtScopeIsIdentity = $true must appear exactly once (identity branch only), got %d", n)
+	}
+	if n := strings.Count(captured, "$mgmtToolsPayload = @($mgmtIdentityVerified)"); n != 1 {
+		t.Errorf("identity payload assignment must appear exactly once, got %d", n)
+	}
+	for _, absent := range []string{
+		"management_tools = @($mgmtVerified)",
+		"management_tools = @($mgmtFallback)",
+		"$mgmtToolsPayload = @($mgmtFallback)",
+		"$mgmtToolsPayload = @($mgmtVerified)",
+	} {
+		if strings.Contains(captured, absent) {
+			t.Errorf("fallback scope must never be emitted as management_tools (F1), found %q", absent)
+		}
+	}
+	identityTrueIdx := strings.Index(captured, "$mgmtScopeIsIdentity = $true")
+	fallbackAssignIdx := strings.Index(captured, "$mgmtVerified = @($mgmtFallback)")
+	if identityTrueIdx < 0 || fallbackAssignIdx < 0 || identityTrueIdx >= fallbackAssignIdx {
+		t.Errorf("identity flag (%d) must be set in the identity branch before the fallback assignment (%d), and never after it",
+			identityTrueIdx, fallbackAssignIdx)
+	}
+	// F3 resolution-failure path (attempt 3): per-node try/catch
+	// records the failure (probe_match / depth-1 fallback_match),
+	// scoped after the walk; in-scope failures join $missing so the
+	// existing install_failed/postcheck Emit-Err fires before any
+	// payload emit, and the payload split comes after the post-check.
+	walkCatchIdx := strings.Index(captured, "$resolveErr = $_.Exception.Message")
+	failAppendIdx := strings.Index(captured, "$resolutionFailures += ([ordered]@{")
+	scopeLoopIdx := strings.Index(captured, "foreach ($failure in $resolutionFailures) {")
+	inScopeIdx := strings.Index(captured, "if ($failureInScope) { $missing += [string]$failure['name'] }")
+	postcheckIdx := strings.Index(captured, "Emit-Err 'install_failed'")
+	payloadNullIdx := strings.Index(captured, "$mgmtToolsPayload = $null")
+	payloadIdentityIdx := strings.Index(captured, "if ($mgmtScopeIsIdentity) { $mgmtToolsPayload = @($mgmtIdentityVerified) }")
+	payloadEmitIdx := strings.Index(captured, "management_tools = $mgmtToolsPayload")
+	if walkCatchIdx < 0 || failAppendIdx < 0 || scopeLoopIdx < 0 || inScopeIdx < 0 || postcheckIdx < 0 ||
+		payloadNullIdx < 0 || payloadIdentityIdx < 0 || payloadEmitIdx < 0 ||
+		resolveIdx >= walkCatchIdx || walkCatchIdx >= failAppendIdx ||
+		failAppendIdx >= scopeLoopIdx || scopeLoopIdx >= inScopeIdx || inScopeIdx >= postcheckIdx ||
+		postcheckIdx >= payloadNullIdx || payloadNullIdx >= payloadIdentityIdx || payloadIdentityIdx >= payloadEmitIdx {
+		t.Errorf("F3/F1 ordering must be resolve (%d) < catch (%d) < failure-append (%d) < scope loop (%d) < in-scope missing (%d) < postcheck Emit-Err (%d) < payload null (%d) < identity-only payload (%d) < management_tools emit (%d)",
+			resolveIdx, walkCatchIdx, failAppendIdx, scopeLoopIdx, inScopeIdx, postcheckIdx, payloadNullIdx, payloadIdentityIdx, payloadEmitIdx)
+	}
 }

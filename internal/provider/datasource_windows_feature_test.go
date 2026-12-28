@@ -49,14 +49,15 @@ func (f *fakeFeatureClientDS) Uninstall(_ context.Context, _ winclient.FeatureIn
 
 func featureDSObjType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":              tftypes.String,
-		"name":            tftypes.String,
-		"display_name":    tftypes.String,
-		"description":     tftypes.String,
-		"installed":       tftypes.Bool,
-		"restart_pending": tftypes.Bool,
-		"install_state":   tftypes.String,
-		"timeouts":        dsTimeoutsObjType(),
+		"id":                   tftypes.String,
+		"name":                 tftypes.String,
+		"display_name":         tftypes.String,
+		"description":          tftypes.String,
+		"installed":            tftypes.Bool,
+		"restart_pending":      tftypes.Bool,
+		"install_state":        tftypes.String,
+		"observed_subfeatures": tftypes.List{ElementType: tftypes.String},
+		"timeouts":             dsTimeoutsObjType(),
 	}}
 }
 
@@ -67,14 +68,15 @@ func featureDSConfig(name string) tfsdk.Config {
 	return tfsdk.Config{
 		Schema: sr.Schema,
 		Raw: tftypes.NewValue(featureDSObjType(), map[string]tftypes.Value{
-			"id":              tftypes.NewValue(tftypes.String, nil),
-			"name":            tftypes.NewValue(tftypes.String, name),
-			"display_name":    tftypes.NewValue(tftypes.String, nil),
-			"description":     tftypes.NewValue(tftypes.String, nil),
-			"installed":       tftypes.NewValue(tftypes.Bool, nil),
-			"restart_pending": tftypes.NewValue(tftypes.Bool, nil),
-			"install_state":   tftypes.NewValue(tftypes.String, nil),
-			"timeouts":        dsNullTimeoutsValue(),
+			"id":                   tftypes.NewValue(tftypes.String, nil),
+			"name":                 tftypes.NewValue(tftypes.String, name),
+			"display_name":         tftypes.NewValue(tftypes.String, nil),
+			"description":          tftypes.NewValue(tftypes.String, nil),
+			"installed":            tftypes.NewValue(tftypes.Bool, nil),
+			"restart_pending":      tftypes.NewValue(tftypes.Bool, nil),
+			"install_state":        tftypes.NewValue(tftypes.String, nil),
+			"observed_subfeatures": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{}),
+			"timeouts":             dsNullTimeoutsValue(),
 		}),
 	}
 }
@@ -336,6 +338,51 @@ func TestFeatureDSRead_GenericError(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Read — model field mapping
 // ---------------------------------------------------------------------------
+
+// #687: the data source mirrors observed_subfeatures only (sorted
+// `<name>=<install_state>` entries from the shared recursive Read walk);
+// the resource-only persisted management_tools identity set is not exposed.
+func TestFeatureDSRead687_ObservedSubfeaturesMirrored(t *testing.T) {
+	d := &windowsFeatureDataSource{}
+	schemaResp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, schemaResp)
+	if _, ok := schemaResp.Schema.Attributes["observed_subfeatures"]; !ok {
+		t.Error("data source schema must expose observed_subfeatures (#687)")
+	}
+	if _, ok := schemaResp.Schema.Attributes["management_tools"]; ok {
+		t.Error("data source must NOT expose the resource-only management_tools set (#687)")
+	}
+
+	ds := &windowsFeatureDataSource{
+		feat: &fakeFeatureClientDS{
+			readOut: &winclient.FeatureInfo{
+				Name: "Web-Server", DisplayName: "Web Server", Description: "IIS",
+				Installed: true, InstallState: "Installed",
+				SubFeatures: []winclient.FeatureSubfeatureState{
+					{Name: "Web-Mgmt-Console", InstallState: "Available"},
+					{Name: "Web-Ftp-Server", InstallState: "Installed"},
+				},
+				// Install-time identity only: the data source must ignore it.
+				ManagementTools: []string{"Web-Mgmt-Console"},
+			},
+		},
+	}
+	cfg := featureDSConfig("Web-Server")
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	ds.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", resp.Diagnostics)
+	}
+	var state windowsFeatureDataSourceModel
+	if diags := resp.State.Get(context.Background(), &state); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	got := strings.Join(featureListStrings(state.ObservedSubfeatures), "|")
+	want := "Web-Ftp-Server=Installed|Web-Mgmt-Console=Available"
+	if got != want {
+		t.Errorf("observed_subfeatures = %q, want %q (sorted mirror of the recursive walk)", got, want)
+	}
+}
 
 func TestFeatureDSRead_ModelMapping_RestartPending(t *testing.T) {
 	d := &windowsFeatureDataSource{
