@@ -1490,3 +1490,728 @@ func TestDSCInvokeLock_CancelledContextFailsFast(t *testing.T) {
 		t.Fatalf("dscTest() with cancelled ctx = %v, want the lock-wait error", err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Issue #689: write-only channels generalised by value shape
+// -----------------------------------------------------------------------------
+
+// testDSCWOSchema689 is the schema for the #689 channel tests: one property
+// per secret shape (int scalar, int[], bool, bool[], embedded instance,
+// embedded-array), plus a PSCredential target that every channel must refuse.
+func testDSCWOSchema689() *DSCResourceSchema {
+	return &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "ApiKey", PropertyType: "string"},
+			{Name: "PinCode", PropertyType: "uint16", Mandatory: true},
+			{Name: "TokenExpiryHours", PropertyType: "uint32"},
+			{Name: "SecretPorts", PropertyType: "uint16[]", Mandatory: true},
+			{Name: "TokenEnabled", PropertyType: "bool", Mandatory: true},
+			{Name: "AuthFlags", PropertyType: "bool[]", Mandatory: true},
+			{Name: "Vault", PropertyType: "msft_vaultvalue", Mandatory: true},
+			{Name: "VaultEntries", PropertyType: "msft_vaultvalue[]"},
+			{Name: "Credential", PropertyType: "pscredential", Mandatory: true},
+		},
+	}
+}
+
+// dsc689PlainProps returns a complete plain document satisfying every
+// mandatory testDSCWOSchema689 property; channel tests remove one key and
+// supply it write-only instead.
+func dsc689PlainProps() map[string]any {
+	return map[string]any{
+		"Name":         "X",
+		"PinCode":      int64(7),
+		"SecretPorts":  []any{int64(1)},
+		"TokenEnabled": false,
+		"AuthFlags":    []any{true},
+		"Vault":        map[string]any{"Endpoint": "https://example.invalid"},
+	}
+}
+
+func dsc689Creds() map[string]DSCredential {
+	return map[string]DSCredential{"Credential": {Username: "u", Password: "p"}}
+}
+
+func dsc689CloneProps(props map[string]any, drop string) map[string]any {
+	out := make(map[string]any, len(props))
+	for k, v := range props {
+		if k != drop {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// TestCoerceDSCPropertiesWO_NewChannelsAccepted (issue #689, C1) proves each
+// new write-only channel — int, int[], bool, bool[], embedded instance and
+// embedded-array — merges a mandatory property's value into the coerced
+// document, and that the missing-mandatory guidance names the channel
+// matching the schema type.
+func TestCoerceDSCPropertiesWO_NewChannelsAccepted(t *testing.T) {
+	schema := testDSCWOSchema689()
+	base := dsc689PlainProps()
+
+	t.Run("int scalar channel satisfies mandatory property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, "PinCode"), dsc689Creds(),
+			DSCWOValues{Ints: map[string]int64{"PinCode": 4242}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		if out["PinCode"] != int64(4242) {
+			t.Errorf("PinCode = %v, want the write-only int merged into the coerced doc", out["PinCode"])
+		}
+	})
+
+	t.Run("int list channel satisfies mandatory property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, "SecretPorts"), dsc689Creds(),
+			DSCWOValues{IntLists: map[string][]int64{"SecretPorts": {1111, 2222}}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		got, ok := out["SecretPorts"].([]any)
+		if !ok || len(got) != 2 || got[0] != int64(1111) || got[1] != int64(2222) {
+			t.Errorf("SecretPorts = %v, want the write-only int list merged", out["SecretPorts"])
+		}
+	})
+
+	t.Run("bool channel satisfies mandatory property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, "TokenEnabled"), dsc689Creds(),
+			DSCWOValues{Bools: map[string]bool{"TokenEnabled": true}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		if out["TokenEnabled"] != true {
+			t.Errorf("TokenEnabled = %v, want the write-only bool merged", out["TokenEnabled"])
+		}
+	})
+
+	t.Run("bool list channel satisfies mandatory property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, "AuthFlags"), dsc689Creds(),
+			DSCWOValues{BoolLists: map[string][]bool{"AuthFlags": {true, false}}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		got, ok := out["AuthFlags"].([]any)
+		if !ok || len(got) != 2 || got[0] != true || got[1] != false {
+			t.Errorf("AuthFlags = %v, want the write-only bool list merged", out["AuthFlags"])
+		}
+	})
+
+	t.Run("embedded object channel satisfies mandatory property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, "Vault"), dsc689Creds(),
+			DSCWOValues{Objects: map[string]any{"Vault": map[string]any{
+				"PrivateKey": "synthetic-marker-vault-key",
+				"Retries":    int64(3),
+			}}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		vault, ok := out["Vault"].(map[string]any)
+		if !ok || vault["PrivateKey"] != "synthetic-marker-vault-key" || vault["Retries"] != int64(3) {
+			t.Errorf("Vault = %v, want the write-only embedded instance merged", out["Vault"])
+		}
+	})
+
+	t.Run("embedded array channel accepted for embedded-array property", func(t *testing.T) {
+		out, err := CoerceDSCPropertiesWO(schema, base, dsc689Creds(),
+			DSCWOValues{Objects: map[string]any{"VaultEntries": []any{
+				map[string]any{"Token": "synthetic-marker-entry-1"},
+				map[string]any{"Token": "synthetic-marker-entry-2", "Endpoint": "https://example.invalid"},
+			}}})
+		if err != nil {
+			t.Fatalf("coerce = %v, want nil", err)
+		}
+		entries, ok := out["VaultEntries"].([]any)
+		if !ok || len(entries) != 2 {
+			t.Fatalf("VaultEntries = %v, want the write-only embedded array merged", out["VaultEntries"])
+		}
+		first, ok := entries[0].(map[string]any)
+		if !ok || first["Token"] != "synthetic-marker-entry-1" {
+			t.Errorf("VaultEntries[0] = %v, want the write-only first entry", entries[0])
+		}
+	})
+
+	// Without any value, the missing-mandatory guidance must name the
+	// write-only channel matching the schema type (never a bare
+	// properties[...] instruction for a secret-shaped property).
+	for _, tc := range []struct {
+		drop     string
+		wantHint string
+	}{
+		{"PinCode", `properties_wo_int["PinCode"]`},
+		{"SecretPorts", `properties_wo_int_list["SecretPorts"]`},
+		{"TokenEnabled", `properties_wo_bool["TokenEnabled"]`},
+		{"AuthFlags", `properties_wo_bool_list["AuthFlags"]`},
+		{"Vault", `properties_wo_object["Vault"]`},
+	} {
+		t.Run("missing mandatory guidance for "+tc.drop, func(t *testing.T) {
+			_, err := CoerceDSCPropertiesWO(schema, dsc689CloneProps(base, tc.drop), dsc689Creds(), DSCWOValues{})
+			if !IsDSCResourceError(err, DSCResourceErrorMissingProperty) {
+				t.Fatalf("coerce = %v, want missing_property", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantHint) {
+				t.Errorf("missing guidance = %q, want it to name %s", err.Error(), tc.wantHint)
+			}
+		})
+	}
+}
+
+// TestCoerceDSCPropertiesWO_ExactTypeRejection (issue #689, C1) proves every
+// new channel refuses a schema type that is not its exact shape, refuses
+// PSCredential and unknown targets, and never echoes the rejected
+// write-only value in the error.
+func TestCoerceDSCPropertiesWO_ExactTypeRejection(t *testing.T) {
+	schema := testDSCWOSchema689()
+	base := dsc689PlainProps()
+	cases := []struct {
+		name    string
+		props   map[string]any
+		wo      DSCWOValues
+		wantMsg string
+		leak    string
+	}{
+		{
+			name:    "int channel refuses string property",
+			props:   base,
+			wo:      DSCWOValues{Ints: map[string]int64{"ApiKey": 987654321}},
+			wantMsg: "only integer-typed properties accept properties_wo_int",
+			leak:    "987654321",
+		},
+		{
+			name:    "int channel refuses int array property",
+			props:   dsc689CloneProps(base, "SecretPorts"),
+			wo:      DSCWOValues{Ints: map[string]int64{"SecretPorts": 5}},
+			wantMsg: "properties_wo_int_list",
+		},
+		{
+			name:    "int list channel refuses int scalar property",
+			props:   dsc689CloneProps(base, "PinCode"),
+			wo:      DSCWOValues{IntLists: map[string][]int64{"PinCode": {5}}},
+			wantMsg: "only integer[]-typed properties accept properties_wo_int_list",
+		},
+		{
+			name:    "int list channel refuses optional int scalar property",
+			props:   base,
+			wo:      DSCWOValues{IntLists: map[string][]int64{"TokenExpiryHours": {5}}},
+			wantMsg: "only integer[]-typed properties accept properties_wo_int_list",
+		},
+		{
+			name:    "bool channel refuses string property",
+			props:   base,
+			wo:      DSCWOValues{Bools: map[string]bool{"ApiKey": true}},
+			wantMsg: "only bool-typed properties accept properties_wo_bool",
+		},
+		{
+			name:    "bool channel refuses bool array property",
+			props:   dsc689CloneProps(base, "AuthFlags"),
+			wo:      DSCWOValues{Bools: map[string]bool{"AuthFlags": true}},
+			wantMsg: "properties_wo_bool_list",
+		},
+		{
+			name:    "bool list channel refuses bool scalar property",
+			props:   dsc689CloneProps(base, "TokenEnabled"),
+			wo:      DSCWOValues{BoolLists: map[string][]bool{"TokenEnabled": {true}}},
+			wantMsg: "only bool[]-typed properties accept properties_wo_bool_list",
+		},
+		{
+			name:    "object channel refuses string property without echoing the value",
+			props:   base,
+			wo:      DSCWOValues{Objects: map[string]any{"ApiKey": map[string]any{"PrivateKey": "synthetic-marker-object-value"}}},
+			wantMsg: "only embedded-instance properties accept properties_wo_object",
+			leak:    "synthetic-marker-object-value",
+		},
+		{
+			name:    "object channel refuses int property",
+			props:   base,
+			wo:      DSCWOValues{Objects: map[string]any{"TokenExpiryHours": map[string]any{"K": "v"}}},
+			wantMsg: "only embedded-instance properties accept properties_wo_object",
+		},
+		{
+			name:    "object channel refuses scalar array property",
+			props:   dsc689CloneProps(base, "SecretPorts"),
+			wo:      DSCWOValues{Objects: map[string]any{"SecretPorts": []any{int64(1)}}},
+			wantMsg: "only embedded-instance properties accept properties_wo_object",
+		},
+		{
+			name:    "int channel refuses PSCredential target with credential guidance",
+			props:   base,
+			wo:      DSCWOValues{Ints: map[string]int64{"Credential": 5}},
+			wantMsg: "credential_properties_wo",
+		},
+		{
+			name:    "object channel refuses PSCredential target with credential guidance",
+			props:   base,
+			wo:      DSCWOValues{Objects: map[string]any{"Credential": map[string]any{"username": "u"}}},
+			wantMsg: "credential_properties_wo",
+		},
+		{
+			name:    "bool list channel refuses unknown property",
+			props:   base,
+			wo:      DSCWOValues{BoolLists: map[string][]bool{"Bogus": {true}}},
+			wantMsg: "names no property",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CoerceDSCPropertiesWO(schema, tc.props, dsc689Creds(), tc.wo)
+			if !IsDSCResourceError(err, DSCResourceErrorInvalidProperty) {
+				t.Fatalf("coerce = %v, want invalid_property", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantMsg)
+			}
+			if tc.leak != "" && strings.Contains(err.Error(), tc.leak) {
+				t.Errorf("error echoes the rejected write-only value: %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestCoerceDSCPropertiesWO_ExactlyOneSource (issue #689, C1) proves a
+// property supplied both plainly and write-only, or through two write-only
+// channels, is refused for the new shapes as well.
+func TestCoerceDSCPropertiesWO_ExactlyOneSource(t *testing.T) {
+	schema := testDSCWOSchema689()
+	base := dsc689PlainProps()
+	cases := []struct {
+		name    string
+		props   map[string]any
+		wo      DSCWOValues
+		wantMsg string
+	}{
+		{
+			name:    "int also in plain properties",
+			props:   base,
+			wo:      DSCWOValues{Ints: map[string]int64{"PinCode": 9}},
+			wantMsg: "supplied in both properties and properties_wo_int",
+		},
+		{
+			name:    "int list also in plain properties",
+			props:   base,
+			wo:      DSCWOValues{IntLists: map[string][]int64{"SecretPorts": {9}}},
+			wantMsg: "supplied in both properties and properties_wo_int_list",
+		},
+		{
+			name:    "bool also in plain properties",
+			props:   base,
+			wo:      DSCWOValues{Bools: map[string]bool{"TokenEnabled": true}},
+			wantMsg: "supplied in both properties and properties_wo_bool",
+		},
+		{
+			name:    "bool list also in plain properties",
+			props:   base,
+			wo:      DSCWOValues{BoolLists: map[string][]bool{"AuthFlags": {false}}},
+			wantMsg: "supplied in both properties and properties_wo_bool_list",
+		},
+		{
+			name:    "embedded object also in plain properties",
+			props:   base,
+			wo:      DSCWOValues{Objects: map[string]any{"Vault": map[string]any{"K": "v"}}},
+			wantMsg: "supplied in both properties and properties_wo_object",
+		},
+		{
+			name:  "int and bool channels for the same property",
+			props: dsc689CloneProps(base, "PinCode"),
+			wo: DSCWOValues{
+				Ints:  map[string]int64{"PinCode": 9},
+				Bools: map[string]bool{"PinCode": true},
+			},
+			wantMsg: "supplied in both properties_wo_int and properties_wo_bool: supply it through exactly one write-only channel",
+		},
+		{
+			name:  "string and int channels for the same property",
+			props: base,
+			wo: DSCWOValues{
+				Strings: map[string]string{"TokenExpiryHours": "x"},
+				Ints:    map[string]int64{"TokenExpiryHours": 9},
+			},
+			wantMsg: "supplied in both properties_wo and properties_wo_int: supply it through exactly one write-only channel",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CoerceDSCPropertiesWO(schema, tc.props, dsc689Creds(), tc.wo)
+			if !IsDSCResourceError(err, DSCResourceErrorInvalidProperty) {
+				t.Fatalf("coerce = %v, want invalid_property", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantMsg)
+			}
+		})
+	}
+}
+
+// TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho (issue #689, C1) proves a
+// value-validation failure on a write-only int/int-list/embedded value is
+// replaced with a generic message that never echoes the secret.
+func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
+	schema := testDSCWOSchema689()
+	base := dsc689PlainProps()
+	cases := []struct {
+		name    string
+		props   map[string]any
+		wo      DSCWOValues
+		wantMsg string
+		leak    string
+	}{
+		{
+			name:    "int out of range for uint16",
+			props:   dsc689CloneProps(base, "PinCode"),
+			wo:      DSCWOValues{Ints: map[string]int64{"PinCode": 98765}},
+			wantMsg: "supplied through properties_wo_int failed validation",
+			leak:    "98765",
+		},
+		{
+			name:    "int list element out of range",
+			props:   dsc689CloneProps(base, "SecretPorts"),
+			wo:      DSCWOValues{IntLists: map[string][]int64{"SecretPorts": {1111, 98765}}},
+			wantMsg: "supplied through properties_wo_int_list failed validation",
+			leak:    "98765",
+		},
+		{
+			name:    "embedded object nested too deep",
+			props:   dsc689CloneProps(base, "Vault"),
+			wo:      DSCWOValues{Objects: map[string]any{"Vault": map[string]any{"Inner": map[string]any{"PrivateKey": "synthetic-marker-deep"}}}},
+			wantMsg: "supplied through properties_wo_object failed validation",
+			leak:    "synthetic-marker-deep",
+		},
+		{
+			name:    "embedded array with non-map element",
+			props:   base,
+			wo:      DSCWOValues{Objects: map[string]any{"VaultEntries": []any{map[string]any{"Token": "synthetic-marker-arr"}, "not-an-object"}}},
+			wantMsg: "supplied through properties_wo_object failed validation",
+			leak:    "synthetic-marker-arr",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CoerceDSCPropertiesWO(schema, tc.props, dsc689Creds(), tc.wo)
+			if !IsDSCResourceError(err, DSCResourceErrorInvalidValue) {
+				t.Fatalf("coerce = %v, want invalid_value", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error = %q, want it to contain %q", err.Error(), tc.wantMsg)
+			}
+			if strings.Contains(err.Error(), tc.leak) {
+				t.Errorf("error echoes the write-only value: %q", err.Error())
+			}
+		})
+	}
+}
+
+// TestDSCSecretPathsInValue_Nested689 (issue #689, C2a helper) pins the
+// shared dotted-path scan over decoded documents: any depth, arrays of
+// embedded instances, int/bool leaves, null leaves skipped, values never
+// returned.
+func TestDSCSecretPathsInValue_Nested689(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want []string
+	}{
+		{
+			name: "depth three",
+			v:    map[string]any{"A": map[string]any{"B": map[string]any{"PrivateKey": "synthetic-marker"}}},
+			want: []string{"A.B.PrivateKey"},
+		},
+		{
+			name: "array of embedded instances",
+			v:    map[string]any{"Entries": []any{map[string]any{"Token": "synthetic-marker"}, map[string]any{"Name": "ok"}}},
+			want: []string{"Entries.Token"},
+		},
+		{
+			name: "int and bool leaves",
+			v:    map[string]any{"TokenExpiryHours": int64(24), "PasswordNeverExpires": true, "Name": "X"},
+			want: []string{"PasswordNeverExpires", "TokenExpiryHours"},
+		},
+		{
+			name: "null secret leaf skipped",
+			v:    map[string]any{"ApiKey": nil, "Name": "X"},
+			want: nil,
+		},
+		{
+			name: "benign nested document",
+			v:    map[string]any{"Vault": map[string]any{"Endpoint": "https://example.invalid", "Retries": int64(3)}},
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DSCSecretPathsInValue(tc.v)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("DSCSecretPathsInValue() = %v, want %v", got, tc.want)
+			}
+			if strings.Contains(strings.Join(got, ","), "synthetic-marker") {
+				t.Errorf("paths echo a value: %v", got)
+			}
+		})
+	}
+}
+
+// dscFakePreflight689 is the canned preflight payload for the typed-channel
+// fake transport: one property per secret shape plus a secret-sounding bool.
+const dscFakePreflight689 = `{"ok":true,"data":{"refresh_mode":"PUSH","lcm_state":"Idle","module_name":"M","module_version":"1.1","resource_name":"R","properties":[{"name":"Name","property_type":"[string]","values":[],"is_mandatory":true,"is_key":true},{"name":"PinCode","property_type":"[uint32]","values":[],"is_mandatory":false,"is_key":false},{"name":"TokenExpiryHours","property_type":"[uint32]","values":[],"is_mandatory":false,"is_key":false},{"name":"PasswordNeverExpires","property_type":"[bool]","values":[],"is_mandatory":false,"is_key":false},{"name":"TokenEnabled","property_type":"[bool]","values":[],"is_mandatory":false,"is_key":false},{"name":"SecretPorts","property_type":"[uint16[]]","values":[],"is_mandatory":false,"is_key":false},{"name":"AuthFlags","property_type":"[bool[]]","values":[],"is_mandatory":false,"is_key":false},{"name":"Vault","property_type":"[msft_vaultvalue]","values":[],"is_mandatory":false,"is_key":false},{"name":"VaultEntries","property_type":"[msft_vaultvalue[]]","values":[],"is_mandatory":false,"is_key":false}]}}`
+
+// dscTypedFake689 serves the #689 fake transport and records every invoke
+// stdin/script pair so tests can prove where values travel.
+func dscTypedFake689(getState string, stdins *[]string, scripts *[]string) func(ctx context.Context, c *Client, script, stdin string) (string, string, error) {
+	return func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		if strings.Contains(script, "$method =") {
+			*stdins = append(*stdins, stdin)
+			*scripts = append(*scripts, script)
+		}
+		switch {
+		case strings.Contains(script, "$modReqVer"):
+			return dscFakePreflight689 + "\n", "", nil
+		case strings.Contains(script, "$method = 'Test'"):
+			return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+		case strings.Contains(script, "$method = 'Set'"):
+			return "{\"ok\":true,\"data\":{\"reboot_required\":false}}\n", "", nil
+		case strings.Contains(script, "$method = 'Get'"):
+			return "{\"ok\":true,\"data\":{\"state\":" + getState + "}}\n", "", nil
+		default:
+			return "{\"ok\":false,\"kind\":\"unknown\",\"message\":\"unexpected script\"}\n", "", nil
+		}
+	}
+}
+
+const dscTypedGetState689 = `{"Name":"X","PinCode":999,"TokenExpiryHours":111,"PasswordNeverExpires":true,"TokenEnabled":false,"SecretPorts":[7,8],"AuthFlags":[false],"Vault":{"PrivateKey":"host-echo-vault","Endpoint":"https://example.invalid"},"VaultEntries":[{"Token":"host-echo-entry"}]}`
+
+// TestDSCEnsure_WOTypedChannelsTravelOnStdinAndRedacted (issue #689, C1/C5)
+// drives every new channel end to end over the fake transport: the values
+// travel on the stdin properties line (never in a script body), the host
+// echo of every write-only property — including innocuous-named PinCode and
+// Vault, which the name heuristic alone would keep — is redacted from
+// CurrentState, and rotating the values keeps the Terraform ID stable.
+func TestDSCEnsure_WOTypedChannelsTravelOnStdinAndRedacted(t *testing.T) {
+	var stdins, scripts []string
+	withDSCFake(t, dscTypedFake689(dscTypedGetState689, &stdins, &scripts))
+
+	c := NewDSCResourceClient(newDSCTestClient(t))
+	res, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:   "M",
+		ResourceName: "R",
+		Properties:   map[string]any{"Name": "X"},
+		PropertiesWOInt: map[string]int64{
+			"PinCode":          13579,
+			"TokenExpiryHours": 987654321,
+		},
+		PropertiesWOIntList:  map[string][]int64{"SecretPorts": {1111, 2222}},
+		PropertiesWOBool:     map[string]bool{"TokenEnabled": true},
+		PropertiesWOBoolList: map[string][]bool{"AuthFlags": {true, false}},
+		PropertiesWOObject: map[string]any{
+			"Vault": map[string]any{
+				"PrivateKey": "synthetic-marker-a",
+				"Endpoint":   "https://example.invalid",
+			},
+			"VaultEntries": []any{map[string]any{"Token": "synthetic-marker-b"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Ensure() = %v", err)
+	}
+	if len(stdins) == 0 {
+		t.Fatal("fake transport captured no invoke stdin")
+	}
+	for i, stdin := range stdins {
+		lines := strings.Split(strings.TrimSuffix(stdin, "\n"), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("stdin[%d] has %d lines, want 2 (properties + credentials)", i, len(lines))
+		}
+		for _, want := range []string{
+			`"PinCode":13579`, `"TokenExpiryHours":987654321`,
+			`"SecretPorts":[1111,2222]`, `"TokenEnabled":true`, `"AuthFlags":[true,false]`,
+			`"PrivateKey":"synthetic-marker-a"`, `"Token":"synthetic-marker-b"`,
+		} {
+			if !strings.Contains(lines[0], want) {
+				t.Errorf("stdin[%d] properties line lacks %s: %s", i, want, lines[0])
+			}
+		}
+	}
+	for i, script := range scripts {
+		for _, leak := range []string{"synthetic-marker-a", "synthetic-marker-b", "13579", "987654321"} {
+			if strings.Contains(script, leak) {
+				t.Errorf("script[%d] leaks a write-only value (%s)", i, leak)
+			}
+		}
+	}
+	for _, dropped := range []string{"PinCode", "TokenExpiryHours", "TokenEnabled", "SecretPorts", "AuthFlags", "Vault", "VaultEntries"} {
+		if _, ok := res.CurrentState[dropped]; ok {
+			t.Errorf("CurrentState leaks write-only property %q: %v", dropped, res.CurrentState)
+		}
+	}
+	if res.CurrentState["Name"] != "X" {
+		t.Errorf("CurrentState = %v, want Name kept", res.CurrentState)
+	}
+	serialised, _ := json.Marshal(res.CurrentState)
+	for _, leak := range []string{"synthetic-marker-a", "synthetic-marker-b", "host-echo-vault", "host-echo-entry", "13579", "987654321"} {
+		if strings.Contains(string(serialised), leak) {
+			t.Errorf("serialised CurrentState leaks %q: %s", leak, serialised)
+		}
+	}
+
+	// Rotating every write-only typed value keeps the ID stable.
+	res2, err := c.Ensure(context.Background(), DSCEnsureInput{
+		ModuleName:           "M",
+		ResourceName:         "R",
+		Properties:           map[string]any{"Name": "X"},
+		PropertiesWOInt:      map[string]int64{"PinCode": 24680},
+		PropertiesWOObject:   map[string]any{"Vault": map[string]any{"PrivateKey": "synthetic-marker-rotated"}},
+		PropertiesWOIntList:  map[string][]int64{"SecretPorts": {3333}},
+		PropertiesWOBoolList: map[string][]bool{"AuthFlags": {false}},
+	})
+	if err != nil {
+		t.Fatalf("Ensure(rotated) = %v", err)
+	}
+	if res2.ID != res.ID {
+		t.Errorf("typed write-only rotation changed the ID: %q vs %q", res.ID, res2.ID)
+	}
+}
+
+// TestDSCRead_RedactsTypedSecrets689 (issue #689, C1/C5) proves the twin
+// read path — shared verbatim by the windows_dsc_resource data source,
+// which carries no write-only values or recorded names — drops
+// secret-sounding properties of every type from Get output by heuristic,
+// and that the resource refresh path additionally drops innocuous-named
+// properties recorded in SecretPropertyNames.
+func TestDSCRead_RedactsTypedSecrets689(t *testing.T) {
+	run := func(t *testing.T, names []string) map[string]any {
+		t.Helper()
+		var stdins, scripts []string
+		withDSCFake(t, dscTypedFake689(dscTypedGetState689, &stdins, &scripts))
+		c := NewDSCResourceClient(newDSCTestClient(t))
+		res, err := c.Read(context.Background(), DSCEnsureInput{
+			ModuleName:          "M",
+			ResourceName:        "R",
+			Properties:          map[string]any{"Name": "X"},
+			SecretPropertyNames: names,
+		})
+		if err != nil {
+			t.Fatalf("Read() = %v", err)
+		}
+		return res.CurrentState
+	}
+
+	t.Run("data source conditions: heuristic drops every secret-sounding type", func(t *testing.T) {
+		state := run(t, nil)
+		for _, dropped := range []string{"TokenExpiryHours", "PasswordNeverExpires", "TokenEnabled"} {
+			if _, ok := state[dropped]; ok {
+				t.Errorf("Read CurrentState retains secret-sounding %q (data source heuristic): %v", dropped, state)
+			}
+		}
+		// Nested secret-sounding keys inside an innocuous embedded
+		// property are dropped by the same heuristic.
+		vault, ok := state["Vault"].(map[string]any)
+		if !ok {
+			t.Fatalf("Vault lost its shape: %v", state)
+		}
+		if _, ok := vault["PrivateKey"]; ok {
+			t.Errorf("nested PrivateKey retained in Vault: %v", vault)
+		}
+		if vault["Endpoint"] != "https://example.invalid" {
+			t.Errorf("benign nested Endpoint lost: %v", vault)
+		}
+		serialised, _ := json.Marshal(state)
+		for _, leak := range []string{"host-echo-vault", "host-echo-entry"} {
+			if strings.Contains(string(serialised), leak) {
+				t.Errorf("serialised Read state leaks %q: %s", leak, serialised)
+			}
+		}
+		if state["Name"] != "X" {
+			t.Errorf("CurrentState = %v, want Name kept", state)
+		}
+	})
+
+	t.Run("resource refresh: recorded names drop innocuous properties too", func(t *testing.T) {
+		state := run(t, []string{"PinCode", "Vault"})
+		for _, dropped := range []string{"PinCode", "Vault"} {
+			if _, ok := state[dropped]; ok {
+				t.Errorf("refresh CurrentState retains recorded-name %q: %v", dropped, state)
+			}
+		}
+	})
+}
+
+// TestDSCDelete_RefusesSecretSoundingDestroyProps (issue #689, C2b) proves
+// the winclient Delete refuses secret-sounding destroy properties —
+// top-level, nested, non-string and inside arrays of embedded instances —
+// before any host call, naming only key paths; a benign destroy document
+// still converges.
+func TestDSCDelete_RefusesSecretSoundingDestroyProps(t *testing.T) {
+	cases := []struct {
+		name     string
+		props    map[string]any
+		wantPath string
+		leak     string
+	}{
+		{"top-level string", map[string]any{"Token": "synthetic-marker"}, "Token", "synthetic-marker"},
+		{"nested embedded", map[string]any{"Vault": map[string]any{"PrivateKey": "synthetic-marker"}}, "Vault.PrivateKey", "synthetic-marker"},
+		{"depth three", map[string]any{"A": map[string]any{"B": map[string]any{"ApiKey": "synthetic-marker"}}}, "A.B.ApiKey", "synthetic-marker"},
+		{"non-string int", map[string]any{"TokenExpiryHours": int64(987654321)}, "TokenExpiryHours", "987654321"},
+		{"non-string bool", map[string]any{"PasswordNeverExpires": true}, "PasswordNeverExpires", ""},
+		{"array of embedded", map[string]any{"Entries": []any{map[string]any{"Token": "synthetic-marker"}}}, "Entries.Token", "synthetic-marker"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+				calls++
+				return dscFakePreflight689 + "\n", "", nil
+			})
+			c := NewDSCResourceClient(newDSCTestClient(t))
+			err := c.Delete(context.Background(), DSCDeleteInput{
+				ModuleName: "M", ResourceName: "R", HasDestroy: true, DestroyProperties: tc.props,
+			})
+			if !IsDSCResourceError(err, DSCResourceErrorInvalidProperty) {
+				t.Fatalf("Delete() = %v, want invalid_property refusal", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantPath) {
+				t.Errorf("Delete error = %q, want it to name %q", err.Error(), tc.wantPath)
+			}
+			if tc.leak != "" && strings.Contains(err.Error(), tc.leak) {
+				t.Errorf("Delete error echoes a destroy value: %q", err.Error())
+			}
+			if calls != 0 {
+				t.Errorf("refused Delete made %d host calls, want 0 (refusal before preflight)", calls)
+			}
+		})
+	}
+
+	t.Run("benign destroy document still converges", func(t *testing.T) {
+		preflight := `{"ok":true,"data":{"refresh_mode":"PUSH","lcm_state":"Idle","module_name":"M","module_version":"1.1","resource_name":"R","properties":[{"name":"Name","property_type":"[string]","values":[],"is_mandatory":true,"is_key":true},{"name":"Ensure","property_type":"[string]","values":["Present","Absent"],"is_mandatory":false,"is_key":false}]}}`
+		testIdx, calls := 0, 0
+		var sawSet bool
+		withDSCFake(t, func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+			calls++
+			switch {
+			case strings.Contains(script, "$modReqVer"):
+				return preflight + "\n", "", nil
+			case strings.Contains(script, "$method = 'Test'"):
+				desired := testIdx > 0
+				testIdx++
+				if desired {
+					return "{\"ok\":true,\"data\":{\"in_desired_state\":true,\"reboot_required\":false}}\n", "", nil
+				}
+				return "{\"ok\":true,\"data\":{\"in_desired_state\":false,\"reboot_required\":false}}\n", "", nil
+			case strings.Contains(script, "$method = 'Set'"):
+				sawSet = true
+				return "{\"ok\":true,\"data\":{\"reboot_required\":false}}\n", "", nil
+			default:
+				return "{\"ok\":false,\"kind\":\"unknown\",\"message\":\"unexpected script\"}\n", "", nil
+			}
+		})
+		c := NewDSCResourceClient(newDSCTestClient(t))
+		err := c.Delete(context.Background(), DSCDeleteInput{
+			ModuleName: "M", ResourceName: "R", HasDestroy: true,
+			DestroyProperties: map[string]any{"Ensure": "Absent", "Name": "X"},
+		})
+		if err != nil {
+			t.Fatalf("benign Delete() = %v, want nil", err)
+		}
+		if calls == 0 || !sawSet {
+			t.Errorf("benign Delete made %d calls (Set seen %v), want a converged Set", calls, sawSet)
+		}
+	})
+}
