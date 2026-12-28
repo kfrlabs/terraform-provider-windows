@@ -1122,12 +1122,11 @@ func TestDSCSecretNameConfigValidator(t *testing.T) {
 	})
 }
 
-func TestDSCSuspiciousPropertyNames_UnknownAndNullSkip(t *testing.T) {
-	ctx := context.Background()
-	if got := dscSuspiciousPropertyNames(ctx, types.DynamicUnknown()); len(got) != 0 {
+func TestDSCSecretPathsFromDynamic_UnknownAndNullSkip(t *testing.T) {
+	if got := dscSecretPathsFromDynamic(types.DynamicUnknown()); len(got) != 0 {
 		t.Errorf("unknown = %v, want none", got)
 	}
-	if got := dscSuspiciousPropertyNames(ctx, types.DynamicNull()); len(got) != 0 {
+	if got := dscSecretPathsFromDynamic(types.DynamicNull()); len(got) != 0 {
 		t.Errorf("null = %v, want none", got)
 	}
 	dv := dscTestObject(t,
@@ -1137,9 +1136,9 @@ func TestDSCSuspiciousPropertyNames_UnknownAndNullSkip(t *testing.T) {
 			"Name":         types.StringValue("X"),
 			"UserPassword": types.StringValue("v"),
 		})
-	got := dscSuspiciousPropertyNames(ctx, dv)
+	got := dscSecretPathsFromDynamic(dv)
 	if len(got) != 2 || got[0] != "ApiKey" || got[1] != "UserPassword" {
-		t.Errorf("suspicious = %v, want [ApiKey UserPassword]", got)
+		t.Errorf("secret paths = %v, want [ApiKey UserPassword]", got)
 	}
 }
 

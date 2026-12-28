@@ -542,35 +542,6 @@ func (v dscSecretNameConfigValidator) ValidateResource(ctx context.Context, req 
 	}
 }
 
-// dscSuspiciousPropertyNames returns the sorted top-level keys of a DSC
-// dynamic object value whose names sound like secrets, via the shared
-// winclient.DSCSecretLikeName matcher (issues #567/#660). Null, unknown,
-// non-object and undecodable values yield no names (the check is skipped
-// for that attribute).
-func dscSuspiciousPropertyNames(ctx context.Context, dv types.Dynamic) []string {
-	if dv.IsNull() || dv.IsUnknown() {
-		return nil
-	}
-	uv := dv.UnderlyingValue()
-	if uv == nil {
-		return nil
-	}
-	obj, ok := uv.(types.Object)
-	if !ok || obj.IsUnknown() || obj.IsNull() {
-		return nil
-	}
-	var names []string
-	for name := range obj.AttributeTypes(ctx) {
-		// Single shared matcher (issue #660): the same helper backs the
-		// winclient heuristic redaction — never reimplement the loop here.
-		if winclient.DSCSecretLikeName(name) {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names
-}
-
 // dscSecretPathsFromDynamic returns the sorted dotted paths of every
 // secret-sounding key in a dynamic DSC properties value, at any depth
 // and inside objects nested in lists/sets/tuples/maps (issue #689). The
