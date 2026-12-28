@@ -417,7 +417,12 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   # Windows-resolved set the real install would apply (result
   # FeatureResult names, minus the parent itself; verified on LAB 203:
   # FeatureOperationResult carries FeatureResult[], and the legacy
-  # .Feature property is absent/empty under -WhatIf). Verifying exactly that resolved
+  # .Feature property is absent/empty under -WhatIf. Under pwsh 7 (the
+  # persistent-REPL host) FeatureResult items stringify to DisplayName
+  # strings instead of Name objects, so the intersect below also
+  # resolves probe strings through the tree walk's DisplayName map;
+  # under powershell.exe 5.1 the items are objects whose Name is the
+  # technical name). Verifying exactly that resolved
   # set — intersected below with the reachable SubFeatures tree —
   # replaces the old name-pattern scope, which could never cover
   # management tools whose names do not match *Mgmt*/*Management* and
@@ -526,6 +531,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   $observedSubfeatures = @()
   $observedStates = @{}
   $observedCanon = @{}
+  $observedDisplayCanon = @{}
   $mgmtVerified = @()
   $mgmtFallback = @()
   $mgmtIdentityVerified = @()
@@ -579,6 +585,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
     $observedSubfeatures += ([ordered]@{ name = $observedName; install_state = $sfState })
     $observedStates[$observedName.ToLowerInvariant()] = $sfState
     $observedCanon[$observedName.ToLowerInvariant()] = $observedName
+    if ($sf.PSObject.Properties['DisplayName'] -and -not [string]::IsNullOrEmpty([string]$sf.DisplayName)) { $observedDisplayCanon[([string]$sf.DisplayName).ToLowerInvariant()] = $observedName }
     if ($postDepth -eq 1 -and (($observedName -like '*Mgmt*') -or ($observedName -like '*Management*'))) { $mgmtFallback += $observedName }
   }
   if ($IncludeMgmt) {
@@ -586,6 +593,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
       foreach ($pn in $mgmtProbeNames) {
         $pkey = ([string]$pn).ToLowerInvariant()
         if ($observedCanon.Contains($pkey)) { $mgmtVerified += $observedCanon[$pkey] }
+        elseif ($observedDisplayCanon.Contains($pkey)) { $mgmtVerified += $observedDisplayCanon[$pkey] }
       }
     }
     if ($mgmtVerified.Count -gt 0) {
@@ -619,10 +627,12 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   # install_failed/phase=postcheck (before the deferred reboot).
   # Out-of-scope failures (parent-only observed walk) are skipped
   # consistently: not observed, not missing, never fatal.
+  $mgmtResolvedKeys = @{}
+  foreach ($verifiedName in $mgmtIdentityVerified) { $mgmtResolvedKeys[([string]$verifiedName).ToLowerInvariant()] = $true }
   foreach ($failure in $resolutionFailures) {
     $failureInScope = $false
     if ($IncludeSub) { $failureInScope = $true }
-    elseif ($IncludeMgmt -and ($failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }
+    elseif ($IncludeMgmt -and ($mgmtResolvedKeys.Contains(([string]$failure['name']).ToLowerInvariant()) -or $failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }
     if ($failureInScope) { $missing += [string]$failure['name'] }
   }
   if ($missing.Count -gt 0) {
