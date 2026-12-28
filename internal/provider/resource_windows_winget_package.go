@@ -119,6 +119,11 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 			"fails with `insufficient_disk_space` without starting the tool when that " +
 			"headroom is unavailable; a payload larger than the free headroom can " +
 			"still fill the volume mid-operation, bounded only by the operation timeout.\n\n" +
+			"**Uninstall convergence (`uninstall_not_converged`, #652):** uninstall re-reads " +
+			"the host after `winget uninstall` and fails with the typed error kind " +
+			"`uninstall_not_converged` when the package is still detected as installed, " +
+			"instead of recording state removal as applied; the resource is left in state " +
+			"so a retry can converge it. Fix the cause on the host and re-apply.\n\n" +
 			"**Import format**: `<source>:<package_id>` " +
 			"(e.g. `winget:Microsoft.VisualStudioCode`).",
 

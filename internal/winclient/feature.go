@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -142,6 +143,43 @@ func mapFeatureKind(k string) FeatureErrorKind {
 	}
 }
 
+// featureSubfeaturePayload mirrors one observed sub-feature entry in a
+// feature payload (#687).
+type featureSubfeaturePayload struct {
+	Name         string `json:"name"`
+	InstallState string `json:"install_state"`
+}
+
+// flexibleSubfeatureList unmarshals a JSON array of sub-feature objects,
+// a single bare object, or null. PowerShell's ConvertTo-Json collapses a
+// one-element array to a bare object on some hosts, so a one-sub-feature
+// tree must never fail to parse (mirrors flexibleStringList below for
+// string lists).
+type flexibleSubfeatureList []featureSubfeaturePayload
+
+// UnmarshalJSON implements json.Unmarshaler for flexibleSubfeatureList.
+func (f *flexibleSubfeatureList) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*f = nil
+		return nil
+	}
+	var arr []featureSubfeaturePayload
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*f = arr
+		return nil
+	}
+	var single featureSubfeaturePayload
+	if err := json.Unmarshal(data, &single); err != nil {
+		return err
+	}
+	if single.Name == "" && single.InstallState == "" {
+		*f = nil
+		return nil
+	}
+	*f = []featureSubfeaturePayload{single}
+	return nil
+}
+
 // featureDataPayload mirrors the JSON object returned by the read script.
 type featureDataPayload struct {
 	Name           string `json:"name"`
@@ -150,6 +188,22 @@ type featureDataPayload struct {
 	Installed      bool   `json:"installed"`
 	InstallState   string `json:"install_state"`
 	RestartPending bool   `json:"restart_pending"`
+	// SubFeatures is present on Read and Install payloads (#687): the
+	// observed recursive SubFeatures tree. Absent (nil) on legacy
+	// payloads and on the Uninstall payload.
+	SubFeatures flexibleSubfeatureList `json:"sub_features"`
+	// ManagementTools is present only on the Install payload (#687):
+	// the verified management-tools identity set. Absent/null (nil) on
+	// Read payloads signals "not computed here" so the provider
+	// preserves the persisted set; the Install script likewise emits
+	// null when its host-side post-check scope came from the depth-1
+	// pattern fallback (or management tools were not requested), so a
+	// fallback install never overwrites a persisted Windows-resolved
+	// identity set. A non-nil list is the identity-probe result and
+	// stays authoritative, including an explicit empty list from a
+	// legacy/stub payload (the current script cannot emit an
+	// identity-path empty: probe-empty/intersection-empty is fallback).
+	ManagementTools flexibleStringList `json:"management_tools"`
 }
 
 // installDataPayload mirrors the JSON returned by Install/Uninstall scripts.
@@ -172,7 +226,7 @@ func toFeatureInfo(d *featureDataPayload) *FeatureInfo {
 	if d == nil {
 		return nil
 	}
-	return &FeatureInfo{
+	info := &FeatureInfo{
 		Name:           d.Name,
 		DisplayName:    d.DisplayName,
 		Description:    d.Description,
@@ -180,9 +234,61 @@ func toFeatureInfo(d *featureDataPayload) *FeatureInfo {
 		InstallState:   d.InstallState,
 		RestartPending: d.RestartPending,
 	}
+	// #687 normalization: dedupe case-insensitively (first spelling wins)
+	// and sort by name (case-insensitive, then exact) so persisted state
+	// is deterministic regardless of host traversal order. A nil
+	// ManagementTools slice stays nil (Read: not computed; Install
+	// fallback scope: non-authoritative, see featureDataPayload); a
+	// non-nil but empty slice stays empty-but-non-nil (identity Install:
+	// authoritative).
+	seenSub := map[string]bool{}
+	for _, sf := range d.SubFeatures {
+		name := strings.TrimSpace(sf.Name)
+		if name == "" || seenSub[strings.ToLower(name)] {
+			continue
+		}
+		seenSub[strings.ToLower(name)] = true
+		info.SubFeatures = append(info.SubFeatures, FeatureSubfeatureState{Name: name, InstallState: sf.InstallState})
+	}
+	sort.Slice(info.SubFeatures, func(i, j int) bool {
+		li, lj := strings.ToLower(info.SubFeatures[i].Name), strings.ToLower(info.SubFeatures[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return info.SubFeatures[i].Name < info.SubFeatures[j].Name
+	})
+	if d.ManagementTools != nil {
+		info.ManagementTools = []string{}
+		seenMgmt := map[string]bool{}
+		for _, name := range d.ManagementTools {
+			name = strings.TrimSpace(name)
+			if name == "" || seenMgmt[strings.ToLower(name)] {
+				continue
+			}
+			seenMgmt[strings.ToLower(name)] = true
+			info.ManagementTools = append(info.ManagementTools, name)
+		}
+		sort.Slice(info.ManagementTools, func(i, j int) bool {
+			li, lj := strings.ToLower(info.ManagementTools[i]), strings.ToLower(info.ManagementTools[j])
+			if li != lj {
+				return li < lj
+			}
+			return info.ManagementTools[i] < info.ManagementTools[j]
+		})
+	}
+	return info
 }
 
 // psFeatureReadBody emits the feature data (or null when not found).
+// #687: Read also walks the recursive SubFeatures tree (worklist over
+// string[] names + seen-set dedupe, the same idiom as the install
+// post-check) resolving each node's InstallState, so out-of-band
+// sub-feature removal is observable at plan time instead of trusted
+// from the parent alone. Order emitted here is host traversal order;
+// Go normalizes to a deterministic name-sorted list (toFeatureInfo).
+// No management-tools identity is computed on Read (the probe is
+// install-time only); management_tools stays absent so the provider
+// preserves the persisted verified set.
 const psFeatureReadBody = `
 function Read-Feature([string]$Name) {
   try {
@@ -194,6 +300,35 @@ function Read-Feature([string]$Name) {
   }
   if (-not $f) { Emit-OK $null; return }
   $pending = Test-PendingReboot
+  $observedSubfeatures = @()
+  $readNames = @()
+  if ($f.SubFeatures) { $readNames = @($f.SubFeatures) }
+  $readSeen = @{}
+  while ($readNames.Count -gt 0) {
+    $readName = [string]$readNames[0]
+    $readNames = @($readNames | Select-Object -Skip 1)
+    if ([string]::IsNullOrEmpty($readName)) { continue }
+    if ($readSeen.Contains($readName)) { continue }
+    $readSeen[$readName] = $true
+    try {
+      $sf = Get-WindowsFeature -Name $readName -ErrorAction Stop
+    } catch {
+      $msg = $_.Exception.Message
+      Emit-Err (Classify-Feature $msg) $msg @{ name = $Name }
+      return
+    }
+    if (-not $sf) {
+      # Null-resolving node stays visible in the observed set with an
+      # empty install_state instead of silently vanishing: the
+      # provider drift loop treats anything != Installed as drift.
+      $observedSubfeatures += ([ordered]@{ name = $readName; install_state = '' })
+      continue
+    }
+    $observedName = $readName
+    if ($sf.PSObject.Properties['Name'] -and -not [string]::IsNullOrEmpty([string]$sf.Name)) { $observedName = [string]$sf.Name }
+    $observedSubfeatures += ([ordered]@{ name = $observedName; install_state = [string]$sf.InstallState })
+    if ($sf.SubFeatures) { $readNames += @($sf.SubFeatures) }
+  }
   Emit-OK ([ordered]@{
     name           = [string]$f.Name
     display_name   = [string]$f.DisplayName
@@ -201,6 +336,7 @@ function Read-Feature([string]$Name) {
     installed      = ($f.InstallState -eq 'Installed')
     install_state  = [string]$f.InstallState
     restart_pending = [bool]$pending
+    sub_features   = @($observedSubfeatures)
   })
 }
 `
@@ -276,6 +412,40 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   }
   if ($IncludeMgmt -and ($cur.InstallState -eq 'Installed')) { $needsWork = $true }
   if ($needsWork -and -not (Assert-WCFreeDiskSpace)) { return }
+  # Management-tools identity probe (#687 C1), captured PRE-install:
+  # Install-WindowsFeature -IncludeManagementTools -WhatIf reports the
+  # Windows-resolved set the real install would apply (result Feature
+  # names, minus the parent itself). Verifying exactly that resolved
+  # set — intersected below with the reachable SubFeatures tree —
+  # replaces the old name-pattern scope, which could never cover
+  # management tools whose names do not match *Mgmt*/*Management* and
+  # (in its rejected recursive form) failed forever on depth-2 names
+  # -IncludeManagementTools does not install (Web-Mgmt-Compat/Service).
+  # The probe is strictly best-effort: any failure (exception, no
+  # Feature list, empty/NoChangeNeeded on an already-converged install)
+  # leaves $mgmtProbeNames empty and the post-check falls back to the
+  # depth-1 pattern scope only (see fallback below) — an install must
+  # never fail solely because this probe is empty or unreliable. Lab
+  # verification of -WhatIf payload shape is pending orchestrator
+  # acceptance (#687 tier B); the capture tolerates feature objects
+  # (Name property), bare strings, and a missing Feature property.
+  $mgmtProbeNames = @()
+  if ($IncludeMgmt) {
+    try {
+      $probeParams = @{ Name = $Name; ErrorAction = 'Stop'; IncludeManagementTools = $true; WhatIf = $true }
+      if (-not [string]::IsNullOrEmpty($Source)) { $probeParams['Source'] = $Source }
+      $probe = Install-WindowsFeature @probeParams
+      if ($probe -and $probe.PSObject.Properties['Feature'] -and $probe.Feature) {
+        foreach ($pf in @($probe.Feature)) {
+          $pn = ''
+          if ($pf -is [string]) { $pn = [string]$pf }
+          elseif ($pf.PSObject.Properties['Name']) { $pn = [string]$pf.Name }
+          else { $pn = [string]$pf }
+          if (-not [string]::IsNullOrEmpty($pn) -and $pn -ne $Name) { $mgmtProbeNames += $pn }
+        }
+      }
+    } catch { $mgmtProbeNames = @() }
+  }
   $params = @{ Name = $Name; ErrorAction = 'Stop' }
   if ($IncludeSub)  { $params['IncludeAllSubFeature'] = $true }
   if ($IncludeMgmt) { $params['IncludeManagementTools'] = $true }
@@ -301,75 +471,156 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   }
   $f = Get-WindowsFeature -Name $Name -ErrorAction Stop
   $pending = Test-PendingReboot -or $restartNeeded
-  # Post-install sub-feature post-condition (#652): an Installed parent
-  # can still carry not-installed sub-features (verified on LAB 203,
-  # Server 2025: Web-Server Installed with Web-Ftp-Server Available),
-  # so trusting the parent re-read alone records requested work as
-  # converged and no later plan retries it. Re-resolve the recursive
-  # SubFeatures tree with the same worklist idiom as the #662
-  # pending-work predicate above (a string[] of names, not objects;
-  # seen-set dedupe; nested names enqueued) and collect every in-scope
-  # node that has not converged. Scope: $IncludeSub requires ALL
-  # recursive sub-features; $IncludeMgmt alone requires only DIRECT
-  # children of the parent (depth 1) whose names match
-  # *Mgmt*/*Management* (-like is case-insensitive) — NOT every
-  # *Mgmt*-named descendant. LAB 203 evidence: with Web-Server
-  # installed, Install-WindowsFeature -Name Web-Server
-  # -IncludeManagementTools -WhatIf reports Success/NoChangeNeeded
-  # (nothing pending) while Web-Mgmt-Compat and Web-Mgmt-Service
-  # (depth-2 descendants of Web-Mgmt-Tools) remain Available:
-  # -IncludeManagementTools installs only the manifest-applicable
-  # (direct) management tools, so a recursive *Mgmt* check would fail
-  # every mgmt-only apply forever naming Compat/Service. Depth is
-  # tracked in the parallel $postDepths queue (the parent's direct
-  # children seed at depth 1, enqueued children at depth+1);
-  # traversal still enqueues nested names in both modes and the scope
-  # predicate alone decides what must converge. Neither flag skips
-  # the check entirely (parent-only, as before); mgmt-only descendants
-  # and management tools not reachable via this SubFeatures tree
-  # (e.g. separate RSAT-style features) are not covered by the
-  # post-check — a documented limitation; -IncludeManagementTools
-  # still installs them. Converged means
+  # Post-install sub-feature post-condition (#652, identity scope #687):
+  # an Installed parent can still carry not-installed sub-features
+  # (verified on LAB 203, Server 2025: Web-Server Installed with
+  # Web-Ftp-Server Available), so trusting the parent re-read alone
+  # records requested work as converged and no later plan retries it.
+  # Re-resolve the recursive SubFeatures tree unconditionally (worklist
+  # idiom from #662: string[] names, seen-set dedupe, nested names
+  # enqueued, depth in the parallel $postDepths queue) so the observed
+  # tree is persisted on every Create/Update even for parent-only
+  # installs; the scope check below decides what must converge:
+  #   - $IncludeSub: ALL recursive sub-features must converge.
+  #   - $IncludeMgmt alone: exactly the verified identity set —
+  #     $mgmtProbeNames captured pre-install, intersected with tree
+  #     nodes reachable here (canonical tree spelling wins). NEVER a
+  #     recursive *Mgmt* pattern check (#652/#687 lab evidence:
+  #     Web-Mgmt-Compat/Service are depth-2 descendants that remain
+  #     Available after a successful -IncludeManagementTools, so a
+  #     recursive check fails forever).
+  #   - Explicit FALLBACK (only when the identity set is empty: probe
+  #     threw, returned no Feature list, reported NoChangeNeeded on an
+  #     already-converged install, or no probed tool was reachable in
+  #     the tree): today's depth-1 scope — DIRECT children matching
+  #     *Mgmt*/*Management* — verified host-side for the post-check
+  #     ONLY and NOT persisted as management_tools (the payload emits
+  #     null for fallback installs, so a persisted Windows-resolved
+  #     identity set survives a converged-host fallback install; the
+  #     provider preserves prior state on Update and yields empty on
+  #     Create). Probe-empty is fallback by design, so a genuinely
+  #     resolved-but-empty identity set never occurs here. This keeps
+  #     already-converged installs converging without an install ever
+  #     failing solely because the probe is empty/unreliable.
+  # RSAT-separate tools (capabilities/features outside this SubFeatures
+  # tree, not installed by -IncludeManagementTools on the parent) are
+  # outside the intersected identity set and NOT covered here — a
+  # documented limitation surfaced as a plan-time warning in the
+  # provider (#687 C1); -IncludeManagementTools still installs what
+  # Windows resolves for the parent. Converged means
   # InstallState=Installed, or InstallPending when the install result
-  # itself reports a pending restart ($restartNeeded from
-  # RestartNeeded, or a SuccessRestartRequired-family ExitCode): only
-  # then will the pending reboot finish the install. Every other state
-  # (Available, Removed, RemovePending, UninstallPending, empty) is
-  # missing. Returning here, before the deferred-reboot block below,
-  # means a post-check failure never schedules a reboot.
+  # itself reports a pending restart ($restartNeeded, or a
+  # SuccessRestartRequired-family ExitCode): only then will the pending
+  # reboot finish the install. Every other state is missing. Returning
+  # here, before the deferred-reboot block below, means a post-check
+  # failure never schedules a reboot.
   $missing = @()
-  if ($IncludeSub -or $IncludeMgmt) {
-    $restartPending = ($restartNeeded -or ($exitCode -like '*RestartRequired*'))
-    $postNames = @()
-    $postDepths = @()
-    if ($f -and $f.SubFeatures) {
-      $postNames = @($f.SubFeatures)
-      foreach ($seedName in $postNames) { $postDepths += 1 }
-    }
-    $postSeen = @{}
-    while ($postNames.Count -gt 0) {
-      $postName = [string]$postNames[0]
-      $postDepth = [int]$postDepths[0]
-      $postNames = @($postNames | Select-Object -Skip 1)
-      $postDepths = @($postDepths | Select-Object -Skip 1)
-      if ($postSeen.Contains($postName)) { continue }
-      $postSeen[$postName] = $true
+  $observedSubfeatures = @()
+  $observedStates = @{}
+  $observedCanon = @{}
+  $mgmtVerified = @()
+  $mgmtFallback = @()
+  $mgmtIdentityVerified = @()
+  $mgmtScopeIsIdentity = $false
+  $resolutionFailures = @()
+  $mgmtProbeKeys = @{}
+  foreach ($probeName in $mgmtProbeNames) { $mgmtProbeKeys[([string]$probeName).ToLowerInvariant()] = $true }
+  $restartPending = ($restartNeeded -or ($exitCode -like '*RestartRequired*'))
+  $postNames = @()
+  $postDepths = @()
+  if ($f -and $f.SubFeatures) {
+    $postNames = @($f.SubFeatures)
+    foreach ($seedName in $postNames) { $postDepths += 1 }
+  }
+  $postSeen = @{}
+  while ($postNames.Count -gt 0) {
+    $postName = [string]$postNames[0]
+    $postDepth = [int]$postDepths[0]
+    $postNames = @($postNames | Select-Object -Skip 1)
+    $postDepths = @($postDepths | Select-Object -Skip 1)
+    if ([string]::IsNullOrEmpty($postName)) { continue }
+    if ($postSeen.Contains($postName)) { continue }
+    $postSeen[$postName] = $true
+    # Per-node try/catch mirroring Read-Feature: a resolution failure
+    # must not abort the whole install walk with no Emit-Err after the
+    # host-side install already applied. Failures are recorded here
+    # and scoped after the walk (see below): fatal (install_failed/
+    # postcheck via $missing) only when the node is in the requested
+    # scope; out-of-scope failures (parent-only observed walk) are
+    # skipped from the observed payload by design.
+    $isProbeNode = $mgmtProbeKeys.Contains($postName.ToLowerInvariant())
+    $sf = $null
+    $resolveErr = ''
+    try {
       $sf = Get-WindowsFeature -Name $postName -ErrorAction Stop
-      if ($sf.SubFeatures) {
-        $postNames += @($sf.SubFeatures)
-        foreach ($childName in @($sf.SubFeatures)) { $postDepths += ($postDepth + 1) }
+    } catch {
+      $resolveErr = $_.Exception.Message
+    }
+    if (-not $sf) {
+      $fallbackMatch = ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))
+      $resolutionFailures += ([ordered]@{ name = $postName; depth = $postDepth; probe_match = [bool]$isProbeNode; fallback_match = [bool]$fallbackMatch; message = $resolveErr })
+      continue
+    }
+    if ($sf.SubFeatures) {
+      $postNames += @($sf.SubFeatures)
+      foreach ($childName in @($sf.SubFeatures)) { $postDepths += ($postDepth + 1) }
+    }
+    $observedName = $postName
+    if ($sf.PSObject.Properties['Name'] -and -not [string]::IsNullOrEmpty([string]$sf.Name)) { $observedName = [string]$sf.Name }
+    $sfState = [string]$sf.InstallState
+    $observedSubfeatures += ([ordered]@{ name = $observedName; install_state = $sfState })
+    $observedStates[$observedName.ToLowerInvariant()] = $sfState
+    $observedCanon[$observedName.ToLowerInvariant()] = $observedName
+    if ($postDepth -eq 1 -and (($observedName -like '*Mgmt*') -or ($observedName -like '*Management*'))) { $mgmtFallback += $observedName }
+  }
+  if ($IncludeMgmt) {
+    if ($mgmtProbeNames.Count -gt 0) {
+      foreach ($pn in $mgmtProbeNames) {
+        $pkey = ([string]$pn).ToLowerInvariant()
+        if ($observedCanon.Contains($pkey)) { $mgmtVerified += $observedCanon[$pkey] }
       }
-      $inScope = $IncludeSub -or ($postDepth -eq 1 -and (($postName -like '*Mgmt*') -or ($postName -like '*Management*')))
-      if (-not $inScope) { continue }
-      $sfState = [string]$sf.InstallState
-      $converged = ($sfState -eq 'Installed') -or ($sfState -eq 'InstallPending' -and $restartPending)
-      if (-not $converged) { $missing += $postName }
     }
-    if ($missing.Count -gt 0) {
-      $missingJoined = ($missing -join ',')
-      Emit-Err 'install_failed' ("Feature '" + $Name + "' did not converge: requested sub-features/management tools are not installed after install (post-check): " + $missingJoined + ". Retry the apply; if it persists, check the ServerManager/DISM logs on the host.") @{ name = $Name; phase = 'postcheck'; missing_subfeatures = $missingJoined }
-      return
+    if ($mgmtVerified.Count -gt 0) {
+      $mgmtScopeIsIdentity = $true
+      $mgmtIdentityVerified = @($mgmtVerified)
+    } else {
+      # Fallback scope gates the post-check below exactly as before,
+      # but is not identity: $mgmtScopeIsIdentity stays $false so the
+      # payload emits management_tools as null (non-authoritative).
+      $mgmtVerified = @($mgmtFallback)
     }
+  }
+  if ($IncludeSub) {
+    foreach ($obs in $observedSubfeatures) {
+      $obsState = [string]$obs['install_state']
+      $converged = ($obsState -eq 'Installed') -or ($obsState -eq 'InstallPending' -and $restartPending)
+      if (-not $converged) { $missing += [string]$obs['name'] }
+    }
+  } elseif ($IncludeMgmt) {
+    foreach ($verifiedName in $mgmtVerified) {
+      $vState = [string]$observedStates[$verifiedName.ToLowerInvariant()]
+      $converged = ($vState -eq 'Installed') -or ($vState -eq 'InstallPending' -and $restartPending)
+      if (-not $converged) { $missing += $verifiedName }
+    }
+  }
+  # Resolution failures collected during the walk: fatal only when the
+  # node is in scope as computed above — every node under
+  # $IncludeSub, a probe-matched identity node, or a depth-1 pattern
+  # node when the fallback scope is the operative one. In-scope
+  # failures join $missing so the Emit-Err below names them with
+  # install_failed/phase=postcheck (before the deferred reboot).
+  # Out-of-scope failures (parent-only observed walk) are skipped
+  # consistently: not observed, not missing, never fatal.
+  foreach ($failure in $resolutionFailures) {
+    $failureInScope = $false
+    if ($IncludeSub) { $failureInScope = $true }
+    elseif ($IncludeMgmt -and ($failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }
+    if ($failureInScope) { $missing += [string]$failure['name'] }
+  }
+  if ($missing.Count -gt 0) {
+    $missingJoined = ($missing -join ',')
+    Emit-Err 'install_failed' ("Feature '" + $Name + "' did not converge: requested sub-features/management tools are not installed after install (post-check): " + $missingJoined + ". Retry the apply; if it persists, check the ServerManager/DISM logs on the host.") @{ name = $Name; phase = 'postcheck'; missing_subfeatures = $missingJoined }
+    return
   }
   # Deferred reboot (#200): when the caller opted in ($Restart), the cmdlet
   # result above reports RestartNeeded, and the operation succeeded ($success),
@@ -386,11 +637,18 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   if ($Restart -and $restartNeeded -and $success) {
     try { & shutdown.exe /r /t 60 /c "Terraform windows_feature: reboot after install ($Name)" /d p:4:1 2>&1 | Out-Null; if ($LASTEXITCODE -eq 0) { $rebootScheduled = $true } } catch { $rebootScheduled = $false }
   }
+  # Persisted identity only: emit the verified set solely for the
+  # identity path; fallback scope (or no mgmt request) emits null so
+  # the provider preserves prior state on Update / empties on Create.
+  $mgmtToolsPayload = $null
+  if ($mgmtScopeIsIdentity) { $mgmtToolsPayload = @($mgmtIdentityVerified) }
   Emit-OK ([ordered]@{
     feature = [ordered]@{
       name = [string]$f.Name; display_name = [string]$f.DisplayName; description = [string]$f.Description
       installed = ($f.InstallState -eq 'Installed'); install_state = [string]$f.InstallState
       restart_pending = [bool]$pending
+      sub_features = @($observedSubfeatures)
+      management_tools = $mgmtToolsPayload
     }
     restart_needed = [bool]$restartNeeded
     success = [bool]$success

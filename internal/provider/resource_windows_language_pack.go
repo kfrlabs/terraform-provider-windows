@@ -125,6 +125,12 @@ func (r *windowsLanguagePackResource) Schema(ctx context.Context, _ resource.Sch
 		MarkdownDescription: "Installs a Windows language pack via Features on Demand " +
 			"capability or DISM `.cab` and configures system/user UI language, " +
 			"input methods, and regional format with reboot tracking.\n\n" +
+			"**Convergence post-check (`install_failed`, #652):** after install, the pack " +
+			"(and any requested optional capabilities) are re-checked host-side; when they " +
+			"are not installed the apply fails with the typed error kind `install_failed` " +
+			"(phase `postcheck`) naming the missing capability, instead of recording the " +
+			"request as applied. Retry the apply; if it persists, check " +
+			"`C:\\Windows\\Logs\\DISM\\dism.log` and `C:\\Windows\\Logs\\CBS\\CBS.log` on the host.\n\n" +
 			"Payload size is tool-managed and is not hard-capped by the provider " +
 			"(unlike `windows_file` / `windows_legacy_package`, whose target-side " +
 			"downloads are hard-capped). Before starting the install tool, the provider " +
