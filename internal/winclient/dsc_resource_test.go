@@ -1844,8 +1844,11 @@ func TestCoerceDSCPropertiesWO_ExactlyOneSource(t *testing.T) {
 }
 
 // TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho (issue #689, C1) proves a
-// value-validation failure on a write-only int/int-list/embedded value is
-// replaced with a generic message that never echoes the secret.
+// value-validation failure on a write-only value never echoes the secret:
+// scalar int/int-list failures keep the generic replacement, while
+// embedded STRUCTURAL failures on properties_wo_object keep their
+// value-free guidance (issue #689 F02 — property/key names and fixed type
+// words only, marker VALUES still absent from message and context).
 func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 	schema := testDSCWOSchema689()
 	base := dsc689PlainProps()
@@ -1871,17 +1874,21 @@ func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 			leak:    "98765",
 		},
 		{
-			name:    "embedded object nested too deep",
-			props:   dsc689CloneProps(base, "Vault"),
-			wo:      DSCWOValues{Objects: map[string]any{"Vault": map[string]any{"Inner": map[string]any{"PrivateKey": "synthetic-marker-deep"}}}},
-			wantMsg: "supplied through properties_wo_object failed validation",
+			name:  "embedded object nested too deep",
+			props: dsc689CloneProps(base, "Vault"),
+			wo:    DSCWOValues{Objects: map[string]any{"Vault": map[string]any{"Inner": map[string]any{"PrivateKey": "synthetic-marker-deep"}}}},
+			// F02: the value-free structural guidance (remedy + nested
+			// key name) is preserved; the marker VALUE is not.
+			wantMsg: `supports one nesting level: nested object "Inner" must hold only scalar or array values`,
 			leak:    "synthetic-marker-deep",
 		},
 		{
-			name:    "embedded array with non-map element",
-			props:   base,
-			wo:      DSCWOValues{Objects: map[string]any{"VaultEntries": []any{map[string]any{"Token": "synthetic-marker-arr"}, "not-an-object"}}},
-			wantMsg: "supplied through properties_wo_object failed validation",
+			name:  "embedded array with non-map element",
+			props: base,
+			wo:    DSCWOValues{Objects: map[string]any{"VaultEntries": []any{map[string]any{"Token": "synthetic-marker-arr"}, "not-an-object"}}},
+			// F02: embedded shape errors are likewise value-free and
+			// preserved (fixed type word "string", never the element).
+			wantMsg: "takes an array of embedded instances (objects with scalar values): got string",
 			leak:    "synthetic-marker-arr",
 		},
 	}
@@ -1896,6 +1903,16 @@ func TestCoerceDSCPropertiesWO_ValueErrorsNeverEcho(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), tc.leak) {
 				t.Errorf("error echoes the write-only value: %q", err.Error())
+			}
+			// The preserved structural context (property path) must be
+			// value-free too, not just the message.
+			var de *DSCResourceError
+			if errors.As(err, &de) {
+				for k, v := range de.Context {
+					if strings.Contains(k, tc.leak) || strings.Contains(v, tc.leak) {
+						t.Errorf("error context echoes the write-only value: %s = %s", k, v)
+					}
+				}
 			}
 		})
 	}

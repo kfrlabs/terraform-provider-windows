@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -425,6 +426,10 @@ func CoerceDSCProperties(schema *DSCResourceSchema, props map[string]any, creds 
 //     invalid_property with guidance. Coercion failures for write-only
 //     values are replaced with a generic invalid_value naming only the
 //     property and channel: write-only values never echo in errors.
+//     Sole exception: embedded structural errors on the
+//     properties_wo_object channel that carry the value-free marker
+//     (newDSCValueFreeError — property/key names and fixed type words
+//     only) are preserved verbatim with their context.
 //   - Mandatory schema properties (IsMandatory) with no value — neither in
 //     props nor, for credentials, in creds, nor through the write-only
 //     channel matching their type — are missing_property, with guidance
@@ -617,9 +622,21 @@ func coerceDSCPropertiesCore(schema *DSCResourceSchema, props map[string]any, cr
 			// properties. Coercion errors are replaced with a generic
 			// message: the shared ValueMap branch echoes the offending
 			// scalar, and write-only values must never reach an error.
+			// Sole exception (issue #689 F02): embedded STRUCTURAL
+			// errors from the properties_wo_object channel that carry
+			// the value-free marker (newDSCValueFreeError — property
+			// name, nested key names and fixed type words only, never
+			// values) are preserved verbatim with their context, so
+			// the "one nesting level" remedy survives like it does on
+			// the plain path. Scalar channels are unchanged: their
+			// errors are never marked and always take the generic
+			// replacement below.
 			if entry, wok := woByLower[strings.ToLower(sp.Name)]; wok {
 				coerced, err := coerceDSCValue(sp, entry.value, ctx)
 				if err != nil {
+					if entry.ch.attr == "properties_wo_object" && dscIsValueFreeError(err) {
+						return nil, err
+					}
 					msg := fmt.Sprintf("DSC property %q supplied through %s failed validation.", sp.Name, entry.ch.attr)
 					if entry.ch.failMsg != "" {
 						msg = fmt.Sprintf(entry.ch.failMsg, sp.Name, entry.ch.attr)
@@ -675,17 +692,41 @@ func coerceDSCPropertiesCore(schema *DSCResourceSchema, props map[string]any, cr
 	return out, nil
 }
 
+// newDSCValueFreeError builds an invalid_value error that is provably
+// free of user-supplied VALUES and marks it as such (see
+// ResourceError.valueFree). ONLY call this for messages built
+// exclusively from: the schema property name (sp.Name), nested KEY
+// names (map keys of an embedded instance — identifiers chosen by the
+// operator, never the values stored under them), fixed structural
+// words, and dscTypeName output (a fixed vocabulary: null, string,
+// bool, number, array, object, value). Never interpolate a value,
+// a %v/%q rendering of one, or anything derived from one. The
+// write-only branch preserves marked errors verbatim; every unmarked
+// error keeps the generic no-echo replacement.
+func newDSCValueFreeError(message string, ctx map[string]string) *DSCResourceError {
+	err := NewDSCResourceError(DSCResourceErrorInvalidValue, message, nil, ctx)
+	err.valueFree = true
+	return err
+}
+
+// dscIsValueFreeError reports whether err carries the value-free
+// marker (see newDSCValueFreeError).
+func dscIsValueFreeError(err error) bool {
+	var de *DSCResourceError
+	return errors.As(err, &de) && de.valueFree
+}
+
 // coerceDSCValue coerces one property value to its schema type.
 func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, error) {
 	pt := sp.PropertyType
 	if dscIsArrayType(pt) {
 		items, ok := v.([]any)
 		if !ok {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidValue,
+			// Value-free: property name, schema type and the fixed
+			// dscTypeName vocabulary only.
+			return nil, newDSCValueFreeError(
 				fmt.Sprintf("DSC property %q takes an array of %s: got %s.",
 					sp.Name, dscArrayBase(pt), dscTypeName(v)),
-				nil,
 				extendDSCContext(ctx, map[string]string{"property": sp.Name}),
 			)
 		}
@@ -698,11 +739,10 @@ func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, e
 			for _, item := range items {
 				m, ok := item.(map[string]any)
 				if !ok {
-					return nil, NewDSCResourceError(
-						DSCResourceErrorInvalidValue,
+					// Value-free: property name and fixed type word only.
+					return nil, newDSCValueFreeError(
 						fmt.Sprintf("DSC property %q takes an array of embedded instances (objects with scalar values): got %s.",
 							sp.Name, dscTypeName(item)),
-						nil,
 						extendDSCContext(ctx, map[string]string{"property": sp.Name}),
 					)
 				}
@@ -733,11 +773,10 @@ func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, e
 	// operator.
 	m, ok := v.(map[string]any)
 	if !ok {
-		return nil, NewDSCResourceError(
-			DSCResourceErrorInvalidValue,
+		// Value-free: property name and fixed type word only.
+		return nil, newDSCValueFreeError(
 			fmt.Sprintf("DSC property %q takes an embedded instance (object with scalar values): got %s.",
 				sp.Name, dscTypeName(v)),
-			nil,
 			extendDSCContext(ctx, map[string]string{"property": sp.Name}),
 		)
 	}
@@ -748,7 +787,11 @@ func coerceDSCValue(sp *DSCPropertySchema, v any, ctx map[string]string) (any, e
 // values must be scalars or arrays of scalars (one nesting level);
 // null-valued entries are dropped. Nested non-empty maps and arrays of
 // maps are rejected with the property path in the diagnostic (key names
-// only, never values).
+// only, never values). Every rejection here is built by
+// newDSCValueFreeError: the messages interpolate only sp.Name, the
+// nested KEY name k and dscTypeName output (fixed type vocabulary) —
+// audited site by site below, no value is ever rendered — so the
+// write-only branch may preserve them verbatim (issue #689 F02).
 func coerceDSCEmbeddedMap(m map[string]any, sp *DSCPropertySchema, ctx map[string]string) (map[string]any, error) {
 	nested := make(map[string]any, len(m))
 	keys := make([]string, 0, len(m))
@@ -762,41 +805,33 @@ func coerceDSCEmbeddedMap(m map[string]any, sp *DSCPropertySchema, ctx map[strin
 			continue
 		}
 		if sub, ok := nv.(map[string]any); ok && len(sub) > 0 {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidValue,
+			return nil, newDSCValueFreeError(
 				fmt.Sprintf("DSC property %q supports one nesting level: nested object %q must hold only scalar or array values.",
 					sp.Name, k),
-				nil,
 				extendDSCContext(ctx, map[string]string{"property": sp.Name + "." + k}),
 			)
 		}
 		if items, ok := nv.([]any); ok {
 			for _, item := range items {
 				if _, isMap := item.(map[string]any); isMap {
-					return nil, NewDSCResourceError(
-						DSCResourceErrorInvalidValue,
+					return nil, newDSCValueFreeError(
 						fmt.Sprintf("DSC property %q supports one nesting level: nested array %q must hold only scalar values.",
 							sp.Name, k),
-						nil,
 						extendDSCContext(ctx, map[string]string{"property": sp.Name + "." + k}),
 					)
 				}
 				if !dscIsScalar(item) {
-					return nil, NewDSCResourceError(
-						DSCResourceErrorInvalidValue,
+					return nil, newDSCValueFreeError(
 						fmt.Sprintf("DSC property %q supports one nesting level: nested array %q must hold only scalar values, got %s.",
 							sp.Name, k, dscTypeName(item)),
-						nil,
 						extendDSCContext(ctx, map[string]string{"property": sp.Name + "." + k}),
 					)
 				}
 			}
 		} else if !dscIsScalar(nv) {
-			return nil, NewDSCResourceError(
-				DSCResourceErrorInvalidValue,
+			return nil, newDSCValueFreeError(
 				fmt.Sprintf("DSC property %q supports one nesting level: nested value %q must be a scalar or an array, got %s.",
 					sp.Name, k, dscTypeName(nv)),
-				nil,
 				extendDSCContext(ctx, map[string]string{"property": sp.Name + "." + k}),
 			)
 		}
