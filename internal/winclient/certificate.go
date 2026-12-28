@@ -495,11 +495,18 @@ function Get-CertificateAllStoreKeyedPublicKeys([string]$TargetLocation, [string
 # throws on every call inside the provider's persistent PowerShell
 # session, while fresh managed opens by existing-file basename are
 # proven to read the modulus correctly. Unopenable containers are
-# counted as skipped, mirroring Confirm-CertificateKeyAbsent's
-# capiSkipped tolerance (a bad-keyset container carries no readable
-# modulus through any standard RSA provider); any doubt about the
-# certificate's own modulus or the directory listing itself returns
-# Absent = $false, never an assumed absence. Scoped to the legacy-CSP
+# counted as skipped, and any skipped container (unopenable, or open
+# but with no readable modulus) defeats the proof: Absent stays
+# $false (step=managed-skipped) because an unread container might
+# carry the modulus — under this provider or another one this helper
+# cannot open. Unlike Confirm-CertificateKeyAbsent, which tolerates
+# bad-keyset containers inside its wider enumeration, the managed
+# proof claims absence only when every existing container was read;
+# a caller may still prove absence through Confirm alone, whose
+# superset enumeration is consulted before this proof. Any doubt
+# about the certificate's own modulus or the directory listing
+# itself likewise returns not-absent, never an assumed absence.
+# Scoped to the legacy-CSP
 # keyset only: it proves nothing about CNG keys, so callers may use it
 # as a 'deleted' proof only for certificates whose own key object is a
 # legacy CSP key (see the proof gate in Remove-CertificatePrivateKey).
@@ -559,7 +566,37 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
       if ($null -ne $managedFresh) { try { $managedFresh.Dispose() } catch { } }
     }
   }
+  if ($skipped -gt 0) {
+    # Not proven (see the header comment): an unopenable or unread
+    # container might carry the modulus. Callers can still satisfy
+    # the proof gate through the PInvoke superset proof alone,
+    # which is consulted first.
+    return @{ Absent = $false; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
+  }
   return @{ Absent = $true; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }
+}
+
+# Test-KeyAbsentPositiveMatch reports whether a
+# Confirm-CertificateKeyAbsent result positively matched a container
+# carrying the certificate modulus. Confirm exposes no structured
+# match field — only Absent and a Reason string whose leading step
+# field (formatted by Format-KeyAbsentReason) names the outcome: its
+# only positive-match steps are capi-match (a container in one of
+# the four standard CAPI RSA providers) and cng-match (a CNG key in
+# the Software or Platform KSP), while a proven absence carries the
+# full-enumeration step. A null proof (Confirm threw or returned
+# nothing), a missing or unreadable Reason, and every other step are
+# NOT a positive match. The narrower managed enumeration proof may
+# substitute for Confirm only when this returns $false: it must
+# never override a positive match from Confirm's superset
+# enumeration (all four CAPI providers plus both CNG KSPs), because
+# a hybrid or migrated key can live in a provider/KSP the managed
+# Strong-provider-only enumeration cannot see.
+function Test-KeyAbsentPositiveMatch([object]$Proof) {
+  if ($null -eq $Proof) { return $false }
+  $reason = ''
+  try { $reason = [string]$Proof.Reason } catch { $reason = '' }
+  return ($reason -match '^step=(capi-match|cng-match)(;|$)')
 }
 
 # Remove-CertificatePrivateKey returns a structured outcome (#686):
@@ -612,10 +649,21 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
 # only evidence — and, for legacy-CSP keys whose deletion was actually
 # performed (fresh-CSP route or a routed CSP deletion), the managed
 # enumeration proof Test-CertificateRSAKeyAbsentManaged may satisfy
-# 'deleted' when it proves absence, so an in-session PInvoke failure
-# cannot veto a managed-proof deletion; absence is still proven by
-# enumeration, never assumed, and the managed proof never substitutes
-# for CNG keys it cannot enumerate. When every proof fails the
+# 'deleted' only when it proves absence AND Confirm-CertificateKeyAbsent
+# did not positively match (Test-KeyAbsentPositiveMatch: its
+# capi-match/cng-match steps) — i.e. Confirm was unavailable (threw
+# or returned nothing) or ended on a non-match step. The narrower
+# Strong-provider-only enumeration must never override a positive
+# match from Confirm's superset enumeration, and the managed proof
+# itself proves absence only when no container had to be skipped.
+# An in-session PInvoke failure therefore still cannot veto a
+# managed-proof deletion, while a PInvoke proof that does run either
+# proves absence itself or positively matches, in which case the
+# managed proof is gated off and deletion falls through to the
+# alternate routes below, failing closed if still present; absence
+# is still proven by enumeration, never assumed, and the managed
+# proof never substitutes for CNG keys it cannot enumerate. When
+# every proof fails the
 # alternate route is attempted best-effort (a fresh own-object
 # deletion, or the typed persisted-CNG deletion, whichever the primary
 # route did not use) and re-proven; only a proven absence returns
@@ -631,7 +679,12 @@ function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocati
 #
 # ECDSA mirrors the own-object-first routing and the IsPersisted gate
 # on the typed accessor (a CSP-backed ECDsaCryptoServiceProvider-class
-# own object is caught by the PersistKeyInCsp route above), but it is
+# own object reaches the PersistKeyInCsp route above only when the
+# PSObject property probe observes the property — that probe is
+# unreliable for pure-.NET CSP objects, as the RSA type-test note
+# above records, so such an object may instead fall through to the
+# typed/own routes; the behaviour stays fail-closed either way, as a
+# failed ECDSA deletion throws), but it is
 # not modulus-proof-gated: Confirm-CertificateKeyAbsent cannot prove
 # EC keys absent, and the legacy-CSP ephemeral-handle trap that hits
 # RSA has no EC counterpart on PS 5.1/.NET Framework — private EC
@@ -685,12 +738,17 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   # modulus-matched fresh object drops persistence and
   # Clear()/Dispose() run unguarded (a failure propagates, exactly
   # like the own-object CSP route below). The route claims 'deleted'
-  # only when at least one container matched AND the managed
-  # re-enumeration then finds no modulus match remaining; no match at
-  # all (CNG-native RSA, or a container under a different provider)
+  # only when at least one container matched AND absence is then
+  # proven by Confirm-CertificateKeyAbsent itself, or by the managed
+  # re-enumeration when Confirm did not positively match (its
+  # capi-match/cng-match steps — see Test-KeyAbsentPositiveMatch);
+  # the fresh block therefore runs Confirm first, exactly like the
+  # proof gate, instead of trusting the managed proof alone. No match
+  # at all (CNG-native RSA, or a container under a different provider)
   # falls through to the existing routes below without claiming
-  # anything, and a matched-but-still-present outcome likewise falls
-  # through to be arbitrated by the proof gate.
+  # anything, and a matched-but-unproven outcome (including a positive
+  # Confirm match in another provider/KSP) likewise falls through to
+  # be arbitrated by the proof gate.
   $isRsaEarly = $false
   $typedIsCspEarly = $false
   $freshMatched = 0
@@ -759,14 +817,29 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         }
       }
       if ($freshMatched -ge 1) {
+        # Confirm runs first here too (review, #686 retry round 1):
+        # the fresh route must not claim deletion on the managed
+        # proof alone when Confirm positively matched a container in
+        # its wider enumeration (its capi-match/cng-match steps).
+        # The managed proof applies only when Confirm is unavailable
+        # or match-free; a positive match falls through to the
+        # routes below and the proof gate, which fail closed.
+        $freshConfirm = $null
+        $freshConfirmEx = ''
+        try { $freshConfirm = Confirm-CertificateKeyAbsent $C $StoreLocation } catch {
+          $freshConfirmExType = 'unknown'
+          try { $freshConfirmExType = [string]$_.Exception.GetType().FullName } catch { }
+          $freshConfirmEx = ('step=confirm-exception;ex=' + $freshConfirmExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
+        }
         $freshProof = $null
         try { $freshProof = Test-CertificateRSAKeyAbsentManaged $C $StoreLocation } catch { $freshProof = $null }
-        if (($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) {
+        if (((($null -ne $freshConfirm) -and ($freshConfirm.Absent -eq $true)) -or ((($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))))) {
           $deleted = $true
           $routeUsed = 'fresh-csp'
           return 'deleted'
         }
         if (($null -ne $freshProof) -and ($null -ne $freshProof.Reason)) { $freshProofReason = [string]$freshProof.Reason }
+        if ($freshConfirmEx -ne '') { $freshProofReason = ($freshProofReason + ';confirmEx=' + $freshConfirmEx) }
       }
     }
   }
@@ -880,7 +953,8 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
   # deletion/throw semantics above. For legacy-CSP keys the managed
   # enumeration proof (Test-CertificateRSAKeyAbsentManaged) may
   # substitute when the PInvoke proof is unavailable in this session
-  # (F05) — see the detailed gate comment above.
+  # or match-free — never on a positive Confirm match (F05) — see
+  # the detailed gate comment above.
   $isRsa = $false
   try { $isRsa = ($null -ne [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($C)) } catch { $isRsa = $false }
   if ($isRsa -and ($deleted -or $rsaSeen)) {
@@ -895,13 +969,19 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       $confirmEx = ('step=confirm-exception;ex=' + $confirmExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
     }
     if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }
-    # Managed-enumeration proof (F05): when the PInvoke proof threw or
-    # reported present, a legacy-CSP key whose deletion was actually
-    # performed (routed CSP deletion or the fresh-CSP route) may still
-    # be proven absent by pure-managed enumeration of the CSP keyset,
-    # so an in-session PInvoke failure cannot veto a managed-proof
-    # deletion. Scoped to legacy-CSP keys only — the managed proof
-    # enumerates no CNG keyset and proves nothing for CNG-backed keys.
+    # Managed-enumeration proof (F05): when the PInvoke proof is
+    # unavailable (threw or returned nothing) or ended on a non-match
+    # step — never when it positively matched (its capi-match/cng-match
+    # steps; see Test-KeyAbsentPositiveMatch) — a legacy-CSP key whose
+    # deletion was actually performed (routed CSP deletion or the
+    # fresh-CSP route) may still be proven absent by pure-managed
+    # enumeration of the CSP keyset, so an in-session PInvoke failure
+    # cannot veto a managed-proof deletion. A positive Confirm match
+    # must never be overridden by the narrower managed enumeration:
+    # deletion then falls through to the alternate routes below and
+    # the gate fails closed if the key is still present. Scoped to
+    # legacy-CSP keys only — the managed proof enumerates no CNG
+    # keyset and proves nothing for CNG-backed keys.
     $cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))
     $managed = $null
     $managedEx = ''
@@ -911,7 +991,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         try { $managedExType = [string]$_.Exception.GetType().FullName } catch { }
         $managedEx = ('step=managed-exception;ex=' + $managedExType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
       }
-      if (($null -ne $managed) -and ($managed.Absent -eq $true)) { return 'deleted' }
+      if ((($null -ne $managed) -and ($managed.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absent))) { return 'deleted' }
     }
     # The sentinel is only the fallback when Confirm returned nothing
     # and threw nothing: a captured exception is always appended, so
@@ -976,7 +1056,9 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }
     # Managed re-proof (F05), scoped exactly like the first managed
     # check: the alternate routes may have deleted the CSP container
-    # even when the PInvoke re-proof is unavailable in this session.
+    # even when the PInvoke re-proof is unavailable in this session,
+    # and — like the first check — it applies only when that re-proof
+    # did not positively match.
     if ($cspScoped) {
       $managedAfterAlt = $null
       $managedExAfterAlt = ''
@@ -985,7 +1067,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         try { $managedExAfterAltType = [string]$_.Exception.GetType().FullName } catch { }
         $managedExAfterAlt = ('step=managed-exception;ex=' + $managedExAfterAltType + ':' + ([string]$_.Exception.Message -replace '[\r\n;]+', ' '))
       }
-      if (($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) { return 'deleted' }
+      if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }
       if (($null -ne $managedAfterAlt) -and ($null -ne $managedAfterAlt.Reason)) { $proofReason = [string]$managedAfterAlt.Reason }
       if ($managedExAfterAlt -ne '') { $proofReason = ($proofReason + ';managedEx=' + $managedExAfterAlt) }
     }
