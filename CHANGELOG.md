@@ -51,6 +51,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Provider `active_directory` block (#611): the ADR-0015 empty-string
+  opt-out is now reachable for `server` and `username`. Their
+  `LengthAtLeast(1)` schema validators rejected `""` at plan time, so an
+  aliased provider could not drop the inherited `WINDOWS_AD_SERVER` /
+  `WINDOWS_AD_USERNAME` fallback (and `password = ""` alone only turned
+  inheritance into a credential-pairing error). Both validators are
+  removed, mirroring `password` (#552 precedent): setting any attribute
+  to `""` blocks its environment fallback; `""`/`""` runs without a
+  second-hop credential, while a genuinely half-set credential still
+  fails the pairing check. No configuration change is required unless
+  you adopt the opt-out.
 - `windows_disk` / `windows_partition` / `windows_volume` (#610): the pagefile/crash-dump
   placement guard (`Test-DiskProtected`) now fails closed as documented.
   Drive letters are read from the `Get-Partition` object itself
