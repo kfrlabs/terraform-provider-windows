@@ -1105,7 +1105,7 @@ func TestSyncSmbShareAccess_ResolvesSIDToDisplayName(t *testing.T) {
 		}
 	}
 	// Revoke paths already use observed host names and must be untouched.
-	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name") {
+	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $obs.name") {
 		t.Errorf("revoke paths must keep using observed host names, got:\n%s", gotScript)
 	}
 }
@@ -1138,17 +1138,81 @@ func TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock(t *testing.T) {
 	}
 	// Both revoke paths must use the observed host names.
 	for _, want := range []string{
-		"Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
-		"Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+		"Revoke-SmbShareAccess -Name $Name -AccountName $obs.name",
+		"Unblock-SmbShareAccess -Name $Name -AccountName $obs.name",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("sync script must revoke via observed host names, missing %q", want)
 		}
 	}
-	// Both phases (level-change revoke and revoke-stale) must branch on the
-	// observed level so Deny/No entries take Unblock and Allow entries keep
-	// Revoke.
-	if got := strings.Count(gotScript, "if ($observed[$sid].level -eq 'No')"); got != 2 {
-		t.Errorf("both sync phases must branch revoke on the observed level, got %d Unblock guards", got)
+	// #614: both phases must act on the independently-tracked Allow and
+	// Deny sides (Unblock for the Deny side, Revoke for the Allow side)
+	// instead of branching on a single collapsed observed level.
+	for _, want := range []string{
+		"if ($obs.deny -and $want.level -ne 'No')",
+		"if ($null -ne $obs.allow -and -not $allowOk)",
+	} {
+		if got := strings.Count(gotScript, want); got != 1 {
+			t.Errorf("phase 1 must gate %q exactly once, got %d", want, got)
+		}
+	}
+	phase2Idx := strings.Index(gotScript, "# Phase 2")
+	if phase2Idx < 0 {
+		t.Fatal("sync script missing Phase 2")
+	}
+	phase2 := gotScript[phase2Idx:]
+	for _, want := range []string{
+		"if ($null -ne $obs.allow)",
+		"if ($obs.deny)",
+	} {
+		if !strings.Contains(phase2, want) {
+			t.Errorf("phase 2 must remove both ACE types where present, missing %q in:\n%s", want, phase2)
+		}
+	}
+}
+
+// #614: observed state must retain BOTH ACE types per trustee — the old
+// SID -> single-level map overwrote the first ACE enumerated, so a
+// trustee holding Allow+Deny kept only the survivor and the hidden ACE
+// (a residual Allow behind a Deny, or a hidden Deny behind the correct
+// Allow) survived every apply.
+func TestSyncSmbShareAccess_TracksAllowAndDenyIndependently(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			ReadAccess:   []string{"S-1-5-32-545"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		// Entry created once per SID, then both sides accumulated.
+		"$observed[$sid] = @{ name = $acct; allow = $null; deny = $false }",
+		"$observed[$sid].deny = $true",
+		"$observed[$sid].allow = 'Custom'",
+		"$observed[$sid].allow = $level",
+		// Phase 1 correctness is per-side, not level equality.
+		"$allowOk = ($null -ne $obs -and $obs.allow -eq $want.level -and $want.level -ne 'No')",
+		"$denyOk = ($null -ne $obs -and $obs.deny -and $want.level -eq 'No')",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must contain %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "$observed[$sid] = @{ level") {
+		t.Error("observed state must not collapse to a single level per trustee (#614)")
+	}
+	if strings.Contains(gotScript, "$observed[$sid].level") {
+		t.Error("no single-level observed model may remain (#614)")
 	}
 }

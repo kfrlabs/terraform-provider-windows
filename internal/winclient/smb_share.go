@@ -203,6 +203,11 @@ function Get-SmbShareData([string]$Name) {
 #   so the share never passes through a state with no access.
 #   Phase 2 revokes every observed trustee that is not desired, including the
 #   Everyone:Read entry New-SmbShare creates by default.
+# Observed state tracks Allow and Deny ACEs independently per trustee
+# (#614): Windows allows both for the same account at once, and
+# collapsing them to one level silently dropped whichever ACE enumerated
+# first — Revoke/Unblock each cover only one type, so the hidden ACE
+# survived every apply while the plan showed converged.
 function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, [string[]]$Read, [string[]]$No) {
   $desired = @{}
   foreach ($p in @($Full)) {
@@ -232,42 +237,58 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     $sid = ''
     try { $sid = Resolve-SmbShareSID $acct } catch { $sid = '' }
     if ([string]::IsNullOrEmpty($sid)) { $sid = 'NAME:' + $acct }
+    if (-not $observed.ContainsKey($sid)) {
+      $observed[$sid] = @{ name = $acct; allow = $null; deny = $false }
+    }
     $level = [string]$a.AccessRight
-    if ([string]$a.AccessControlType -eq 'Deny' -or $level -eq 'No') { $level = 'No' }
-    elseif ($level -ne 'Full' -and $level -ne 'Change' -and $level -ne 'Read') { $level = 'Custom' }
-    $observed[$sid] = @{ level = $level; name = $acct }
+    if ([string]$a.AccessControlType -eq 'Deny' -or $level -eq 'No') {
+      $observed[$sid].deny = $true
+    } elseif ($level -ne 'Full' -and $level -ne 'Change' -and $level -ne 'Read') {
+      $observed[$sid].allow = 'Custom'
+    } else {
+      $observed[$sid].allow = $level
+    }
   }
 
-  # Phase 1: grant-new-first.
+  # Phase 1: grant-new-first. A trustee whose correct-type ACE already
+  # matches is left alone only when the other type is also absent/correct
+  # (#614): a hidden Deny behind a correct Allow (or a hidden Allow
+  # behind a correct Deny) must be removed explicitly — Unblock for the
+  # Deny side, Revoke for the Allow side (F12) — before the matching
+  # grant/block is skipped.
   foreach ($sid in @($desired.Keys)) {
     $want = $desired[$sid]
-    if ($observed.ContainsKey($sid) -and $observed[$sid].level -eq $want.level) { continue }
-    if ($observed.ContainsKey($sid)) {
-      # Revoke follows the OBSERVED level, not the desired one: a level
-      # change is revoke-then-grant, and Revoke-SmbShareAccess silently
-      # ignores Deny ACEs (F12), so an observed Deny/No entry needs
-      # Unblock-SmbShareAccess while Allow entries keep Revoke.
-      if ($observed[$sid].level -eq 'No') {
-        Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
-      } else {
-        Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    $obs = $null
+    if ($observed.ContainsKey($sid)) { $obs = $observed[$sid] }
+    $allowOk = ($null -ne $obs -and $obs.allow -eq $want.level -and $want.level -ne 'No')
+    $denyOk = ($null -ne $obs -and $obs.deny -and $want.level -eq 'No')
+    if ($null -ne $obs) {
+      if ($obs.deny -and $want.level -ne 'No') {
+        Unblock-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
+      }
+      if ($null -ne $obs.allow -and -not $allowOk) {
+        Revoke-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
       }
     }
     if ($want.level -eq 'No') {
-      Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
-    } else {
+      if (-not $denyOk) {
+        Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
+      }
+    } elseif (-not $allowOk) {
       Grant-SmbShareAccess -Name $Name -AccountName $want.name -AccessRight $want.level -Force -ErrorAction Stop
     }
   }
 
-  # Phase 2: revoke-stale. Revoke follows the observed level for the
-  # same reason as Phase 1 (F12): stale Deny/No entries need Unblock.
+  # Phase 2: revoke-stale. Both ACE types are removed where present
+  # (#614): Revoke covers the Allow side, Unblock the Deny side (F12).
   foreach ($sid in @($observed.Keys)) {
     if ($desired.ContainsKey($sid)) { continue }
-    if ($observed[$sid].level -eq 'No') {
-      Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
-    } else {
-      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    $obs = $observed[$sid]
+    if ($null -ne $obs.allow) {
+      Revoke-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
+    }
+    if ($obs.deny) {
+      Unblock-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
     }
   }
 }

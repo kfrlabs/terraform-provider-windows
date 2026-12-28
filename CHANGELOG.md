@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
+  and Deny ACEs independently per trustee. Windows allows both for the
+  same account at once; the old SID → single-level observed map kept
+  only the last ACE enumerated, so convergence could declare the ACL
+  correct while a hidden ACE survived forever — a blocked user still
+  allowed (residual Allow behind the Deny) or an allowed user still
+  denied. Phase 1 now removes the wrong-type ACE explicitly (Unblock
+  for a Deny that should not be there, Revoke for an Allow that should
+  not be there) without disturbing a correct ACE of the other type,
+  and phase 2 removes both types for stale trustees.
 - `windows_smb_share` (#613): a managed share is no longer exposed with
   `New-SmbShare`'s default `Everyone:Read` grant during creation.
   Desired trustees are resolved before the share exists (an
