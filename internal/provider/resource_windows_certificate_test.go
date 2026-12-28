@@ -1241,6 +1241,7 @@ func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
 	// #686: unsupported key types ride alongside, naming thumbprint
 	// and key type in the warning.
 	info.CleanupUnsupportedKeys = []string{"DEADBEEF0123=DSA", "CAFEBABE4567=Ed25519"}
+	info.CleanupFailedReasons = []string{"DEADBEEF0123: step=managed-match;match=abc123"}
 	fc := &fakeCertificateClient{createOut: info}
 	r := &windowsCertificateResource{certs: fc}
 	plan := certPlan(t, map[string]tftypes.Value{
@@ -1264,7 +1265,8 @@ func TestWindowsCertificateResource_Create_PFXCleanupFailedWarns(t *testing.T) {
 		if d.Severity() == diag.SeverityWarning &&
 			strings.Contains(d.Detail(), "DEADBEEF0123") && strings.Contains(d.Detail(), "CAFEBABE4567") &&
 			strings.Contains(d.Detail(), "MachineKeys") &&
-			strings.Contains(d.Detail(), "DSA") && strings.Contains(d.Detail(), "Ed25519") {
+			strings.Contains(d.Detail(), "DSA") && strings.Contains(d.Detail(), "Ed25519") &&
+			strings.Contains(d.Detail(), "step=managed-match") {
 			found = true
 		}
 	}
