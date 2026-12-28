@@ -73,7 +73,14 @@ All notable changes to this project will be documented in this file.
   legacy rule left on a previous port is never swept — remove it
   manually. Compatibility: the tightened sweep removes fewer rules
   (safer), and hosts with an alias/security-scoped managed rule may see
-  a new (repairing) diff on the next plan — that is intended. No
+  a new (repairing) diff on the next plan — that is intended. The
+  diff and repair materialise when `firewall_enabled = true` is
+  declared; when it is undeclared (Optional+Computed), the planned
+  value comes from the refreshed state, so declare `true` to force
+  the repair. The apply also verifies the managed rule converged to
+  the strict shape before the legacy sweep runs: a repair whose
+  filter resets do not take fails loudly and removes no legacy rule,
+  so the one-time sweep stays armed for the retry. No
   configuration or state migration is required.
 - `windows_feature` (#687): management tools in the install post-check are
   now verified by the Windows-resolved identity set (captured pre-install
