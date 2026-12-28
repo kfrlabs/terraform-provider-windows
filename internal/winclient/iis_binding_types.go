@@ -582,7 +582,15 @@ type WindowsIISBindingClient interface {
 	// pointer to "" (or whitespace only) means explicit detach, which
 	// clears the HTTP.sys entry before the re-add and is refused on https
 	// (#661, except the certless hostile-SNI shape); a pointer to a
-	// thumbprint means bind ((re-)bind the configured pair).
+	// thumbprint means bind ((re-)bind the configured pair). Hostile-header
+	// keep with an SNI flip (#690 review loop 2): when the scan getters
+	// threw and the old pair is therefore unproven, Update resolves the old
+	// pair under the OLD endpoint shape before any mutation and fails loud
+	// (unknown, keep-old-pair-resolution) when it cannot be verified — a
+	// hostile-header keep with an SNI flip whose old pair cannot be verified
+	// fails loud before any change, so such flips go through replacement
+	// (delete plus create); scan-defaulted values never drive migration,
+	// pure-skip or the read-back fail-loud gate.
 	Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Delete removes the certificate binding (when https) and then the

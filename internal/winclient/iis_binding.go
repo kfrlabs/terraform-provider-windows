@@ -19,7 +19,12 @@
 // certificate — pure-skip only while the SNI bit is unchanged; an SNI flip
 // changes the sslcert key (ipport <-> hostnameport), so keep then re-binds
 // the observed old pair under the new key through the bind machinery and
-// verifies it fail-loud at read-back (#690 review loop 1) — a genuine
+// verifies it fail-loud at read-back (#690 review loop 1); when the scan
+// getters themselves threw (hostile header) the old pair is first resolved
+// under the OLD endpoint shape before any mutation, and a hostile-header
+// keep with an SNI flip whose old pair cannot be verified fails loud
+// pre-mutation instead (such flips go through replacement, #690 review
+// loop 2) — a genuine
 // detach (pointer to "") clears it first so the
 // re-added binding cannot re-inherit it, and bind (re-)binds the configured
 // thumbprint; same applicationHost.config
@@ -220,12 +225,18 @@ function Classify-Binding([string]$Msg) {
 
 // iisBindingScanFragment enumerates every binding on the host into
 // $allBound (@{ site, protocol, binding_information, ssl_flags, cert_hash,
-// cert_store, ip, port, host_header }) so Create/Update can detect
-// same-site duplicates (already_exists), cross-site duplicates (conflict)
-// and HTTP.sys SSL ownership clashes (ssl_binding_conflict) without
-// guessing IIS:\SslBindings property names. Site names come from the host
-// and are wildcard-escaped where they are used; every comparison below is
-// a literal -eq/-ne.
+// cert_store, ssl_flags_threw, cert_hash_threw, cert_store_threw, ip, port,
+// host_header }) so Create/Update can detect same-site duplicates
+// (already_exists), cross-site duplicates (conflict) and HTTP.sys SSL
+// ownership clashes (ssl_binding_conflict) without guessing
+// IIS:\SslBindings property names. Site names come from the host and are
+// wildcard-escaped where they are used; every comparison below is a
+// literal -eq/-ne. The *_threw markers (#690 review loop 2) record scan
+// provenance: they are true exactly when the WebAdministration getter for
+// that field threw and the value beside it is the defaulted one (flags 0,
+// empty hash/store). Only the Update keep logic reads the markers — Create
+// and the conflict scans keep their pre-existing behaviour on the
+// defaulted values unchanged.
 const iisBindingScanFragment = `
 $siteNames = @(Get-ChildItem 'IIS:\Sites' -ErrorAction Stop | ForEach-Object { $_.Name })
 $allBound = @()
@@ -252,7 +263,8 @@ foreach ($sn in $siteNames) {
     $parts = Get-BindingParts ([string]$b.bindingInformation)
     if ($null -eq $parts) { continue }
     $flags = 0
-    try { $flags = [int]$b.sslFlags } catch {}
+    $scFlagsThrew = $false
+    try { $flags = [int]$b.sslFlags } catch { $scFlagsThrew = $true }
     # F12/F13: the certificate property getters can throw Value-range on
     # hostile bindings (same .NET family as the enumeration throw); default
     # to '' exactly like Get-BindingData so one hostile entry neither kills
@@ -260,10 +272,16 @@ foreach ($sn in $siteNames) {
     # inside the write itself). Names are scan-scoped ($sc*): PowerShell
     # variables are case-insensitive, so $store would clobber the script's
     # $Store (the desired certificate store set by bindingScriptVars).
+    # #690 review loop 2: every getter that throws additionally raises its
+    # *_threw provenance marker, so the Update keep logic can tell a proven
+    # value from the defaulted one beside it (a defaulted flags 0 or hash
+    # '' must never drive migration, pure-skip or the fail-loud gate).
     $scHash = ''
-    try { $scHash = [string]$b.certificateHash } catch {}
+    $scHashThrew = $false
+    try { $scHash = [string]$b.certificateHash } catch { $scHashThrew = $true }
     $scStore = ''
-    try { $scStore = [string]$b.certificateStoreName } catch {}
+    $scStoreThrew = $false
+    try { $scStore = [string]$b.certificateStoreName } catch { $scStoreThrew = $true }
     $allBound += [ordered]@{
       site                = [string]$sn
       protocol            = [string]$b.protocol
@@ -271,6 +289,9 @@ foreach ($sn in $siteNames) {
       ssl_flags           = $flags
       cert_hash           = $scHash
       cert_store          = $scStore
+      ssl_flags_threw     = $scFlagsThrew
+      cert_hash_threw     = $scHashThrew
+      cert_store_threw    = $scStoreThrew
       ip                  = [string]$parts.ip
       port                = [int]$parts.port
       host_header         = [string]$parts.host_header
@@ -1400,6 +1421,23 @@ try {
 // a scan-defaulted empty old thumbprint is never projected as observed
 // on https: the bound pair is verified through a netsh http show sslcert
 // scrape (Create-style, endpoint-aware) or the update fails loud.
+// Scan-defaulted values never drive that logic (#690 review loop 2): the
+// scan records a getter-threw marker per field, and before any mutation
+// an https keep whose flip detection is unreliable (the sslFlags getter
+// threw, so the old SNI bit is the defaulted 0) or whose planned flip has
+// no proven thumbprint (the certificateHash getter threw) resolves the
+// old pair under the OLD endpoint shape — a netsh http show sslcert
+// scrape keyed by both possible old keys (ipport and hostnameport), with
+// the store adopted only from a B1-key-checked SslBindings entry or the
+// resolved block. Exactly one old key with an entry proves that key's
+// thumbprint and SNI shape; entries under both keys (or conflicting
+// evidence against a proven scan value) fail loud; no entry under either
+// key in a complete scrape proves the certless shape and proceeds
+// pure-skip; an incomplete scrape fails loud (unknown,
+// keep-old-pair-resolution). A hostile-header keep with an SNI flip whose
+// old pair cannot be verified therefore fails loud BEFORE any mutation —
+// acceptable by design: such flips go through replacement (delete plus
+// create), and no netsh new-key bind parity is attempted for them.
 // Detach (pointer to "", including whitespace-only) clears the
 // SslBinding before the removal exactly as before; bind (re-)binds the
 // configured thumbprint. #661: on
@@ -1460,6 +1498,175 @@ $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
 $OldSni = (([int]$OldFlags -band 1) -ne 0)
 $NewSni = (([int]$SslFlags -band 1) -ne 0)
+# #690 review loop 2 (scan provenance): the scan getters throw on hostile
+# headers and the values above are then DEFAULTED (flags 0, hash ''), not
+# observed. A defaulted flags 0 hides a real old SNI bit (an SNI flip reads
+# as no-flip) and a defaulted hash '' hides a bound certificate ($KeepMigrate
+# stays false, the new-key read-back scrape "proves" '' under the new key
+# while the cert lives under the old key, and the fail-loud gate at the
+# read-back passes off) — so migration, pure-skip and that gate must never
+# decide from defaulted values. The *_threw markers from the scan say which
+# old values are proven; $OldPairProven starts true only when both the flags
+# and the hash getters succeeded, and $KeepFlipPlanned is the planned flip
+# against the PROVEN old SNI bit (false while the flags getter threw, when
+# no flip verdict exists yet).
+$OldFlagsThrew = [bool]$mine.ssl_flags_threw
+$OldHashThrew = [bool]$mine.cert_hash_threw
+$OldStoreThrew = [bool]$mine.cert_store_threw
+$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)
+$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))
+# Pre-mutation old-pair resolution (#690 review loop 2): on https keep, when
+# flip detection is unreliable (flags getter threw, so the old SNI bit is a
+# default) or a proven flip is planned while the hash getter threw (the
+# thumbprint to migrate is a default), resolve the old pair under the OLD
+# endpoint shape BEFORE anything mutates (this block still precedes the
+# cert/SSL checks, the remove phase and the $KeepMigrate computation below,
+# which then runs on the resolved values in both flip directions). A proven
+# no-flip keep with only the hash getter thrown needs no resolution: pure-skip
+# re-inherits under the same key and the read-back scrape verifies the pair
+# under that key. Resolution scrapes netsh http show sslcert for BOTH possible
+# old keys (ipport and hostnameport): an entry under exactly one old key
+# proves that key's thumbprint and its shape gives the old SNI bit; entries
+# under both keys (or conflicting/duplicated blocks, or an endpoint block
+# with no readable thumbprint) are ambiguous and fail loud; no entry under
+# either key in a complete scrape proves the certless shape ($OldThumb ''
+# proven, pure-skip proceeds); an incomplete scrape (empty output or a
+# netsh failure) fails loud. Anything conflicting with a PROVEN scan value
+# (flags bit or non-empty hash) also fails loud. All failures Emit-Err
+# 'unknown' tagged keep-old-pair-resolution and return before any mutation:
+# a hostile-header keep with an SNI flip whose old pair cannot be verified
+# fails loud here by design (such flips go through replacement).
+$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))
+if ($ResolveOldPair) {
+  $rpSslIp = $WantedIP
+  if ($rpSslIp -eq '' -or $rpSslIp -eq '*') { $rpSslIp = '0.0.0.0' }
+  elseif ($rpSslIp.Contains(':')) { $rpSslIp = '[' + $rpSslIp + ']' }
+  $rpIpPortEp = ($rpSslIp + ':' + $Port)
+  $rpIpPortRe = [regex]::Escape($rpIpPortEp)
+  $rpHostPortEp = ''
+  if ($WantedHost -ne '') { $rpHostPortEp = ($WantedHost + ':' + $Port) }
+  $rpHostPortRe = ''
+  if ($rpHostPortEp -ne '') { $rpHostPortRe = [regex]::Escape($rpHostPortEp) }
+  $rpShowText = ''
+  $rpShowOk = $true
+  try {
+    $rpShowText = (netsh http show sslcert | Out-String)
+    if ($LASTEXITCODE -ne 0) { $rpShowOk = $false }
+  } catch { $rpShowOk = $false }
+  if (-not $rpShowOk -or [string]::IsNullOrWhiteSpace([string]$rpShowText)) {
+    Emit-Err 'unknown' ('the keep-mode update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not resolve the previously bound certificate pair before any change: the WebAdministration getters for this host header threw (hostile-header limitation), so the scan values are defaulted and unproven, and the netsh http show sslcert scrape needed to resolve the old pair under the old endpoint is unavailable or incomplete (phase keep-old-pair-resolution); no change was made — inspect the HTTP.sys sslcert entry before retrying, or replace the binding (delete plus create) for this flip') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'keep-old-pair-resolution' }
+    return
+  }
+  $rpIpportThumbs = @()
+  $rpHostThumbs = @()
+  $rpIpportBlocks = 0
+  $rpHostBlocks = 0
+  $rpUnprovenBlock = $false
+  $rpBothMatch = $false
+  $rpResolvedBlock = ''
+  foreach ($rpBlock in ([string]$rpShowText -split '\r?\n\s*\r?\n')) {
+    $rpIsIp = ($rpBlock -match ('(?m):\s*' + $rpIpPortRe + '\s*$'))
+    $rpIsHost = $false
+    if ($rpHostPortRe -ne '') { $rpIsHost = ($rpBlock -match ('(?m):\s*' + $rpHostPortRe + '\s*$')) }
+    if ($rpIsIp -and $rpIsHost) { $rpBothMatch = $true; continue }
+    if (-not $rpIsIp -and -not $rpIsHost) { continue }
+    $rpCompact = ([string]$rpBlock -replace '\s', '')
+    $rpThumbMatch = [regex]::Match($rpCompact, '[0-9A-Fa-f]{40}')
+    if (-not $rpThumbMatch.Success) { $rpUnprovenBlock = $true; continue }
+    $rpThumb = $rpThumbMatch.Value.ToUpper()
+    if ($rpIsIp) {
+      $rpIpportBlocks += 1
+      if ($rpIpportThumbs -notcontains $rpThumb) { $rpIpportThumbs += $rpThumb }
+      $rpResolvedBlock = $rpBlock
+    } else {
+      $rpHostBlocks += 1
+      if ($rpHostThumbs -notcontains $rpThumb) { $rpHostThumbs += $rpThumb }
+      $rpResolvedBlock = $rpBlock
+    }
+  }
+  if ($rpBothMatch -or $rpUnprovenBlock -or $rpIpportThumbs.Count -gt 1 -or $rpHostThumbs.Count -gt 1 -or ($rpIpportBlocks -gt 0 -and $rpHostBlocks -gt 0)) {
+    Emit-Err 'unknown' ('the keep-mode update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not resolve the previously bound certificate pair before any change: the netsh http show sslcert scrape shows HTTP.sys sslcert entries under both old endpoint keys (or conflicting entries), so the pair belonging to this binding cannot be attributed (phase keep-old-pair-resolution); no change was made — inspect the HTTP.sys sslcert entries before retrying, or replace the binding (delete plus create) for this flip') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'keep-old-pair-resolution' }
+    return
+  }
+  if ($rpIpportBlocks -eq 0 -and $rpHostBlocks -eq 0) {
+    # Complete scrape with no entry under either old key: the old pair is
+    # proven certless (the certless hostile-SNI shape). Pure-skip keep
+    # proceeds; there is no pair to migrate in either flip direction.
+    $OldThumb = ''
+    $OldPairProven = $true
+    $KeepFlipPlanned = $false
+  } else {
+    $rpResolvedSni = ($rpHostBlocks -gt 0)
+    $rpResolvedThumb = ''
+    if ($rpResolvedSni) { $rpResolvedThumb = $rpHostThumbs[0] } else { $rpResolvedThumb = $rpIpportThumbs[0] }
+    $rpConflict = $false
+    if ((-not $OldFlagsThrew) -and ($rpResolvedSni -ne $OldSni)) { $rpConflict = $true }
+    if (-not $OldHashThrew) {
+      $rpScanThumb = [string]$OldThumb
+      $rpScanThumb = ($rpScanThumb -replace '\s', '')
+      $rpScanThumb = $rpScanThumb.ToUpper()
+      if ($rpScanThumb -ne $rpResolvedThumb) { $rpConflict = $true }
+    }
+    if ($rpConflict) {
+      Emit-Err 'unknown' ('the keep-mode update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not resolve the previously bound certificate pair before any change: the pair resolved from netsh http show sslcert under the old endpoint conflicts with the values the scan proved for the existing binding (phase keep-old-pair-resolution); no change was made — inspect the HTTP.sys sslcert entry before retrying, or replace the binding (delete plus create) for this flip') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'keep-old-pair-resolution' }
+      return
+    }
+    $OldThumb = $rpResolvedThumb
+    $OldSni = $rpResolvedSni
+    if ($rpResolvedSni) { $OldFlags = 1 } else { $OldFlags = 0 }
+    # Store provenance: a proven scan store wins; otherwise adopt the store
+    # spelling from an IIS:\SslBindings entry only when it passes the same
+    # B1 key checks (ip/port match plus the hostname verdict for the
+    # RESOLVED old key shape) for this thumbprint; otherwise an exact
+    # My/WebHosting value line in the resolved netsh block; otherwise the
+    # pre-existing 'My' default stands.
+    $rpStore = ''
+    if ((-not $OldStoreThrew) -and $OldStore -ne '') { $rpStore = $OldStore }
+    if ($rpStore -eq '') {
+      try {
+        foreach ($rpS in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
+          if ($null -eq $rpS) { continue }
+          try { $rpSPort = [int]$rpS.Port } catch { continue }
+          if ($rpSPort -ne $Port) { continue }
+          $rpSIP = ''
+          try { $rpSIP = [string]$rpS.IPAddress } catch { continue }
+          $rpIpMatch = ($rpSIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($rpSIP -eq '*' -or $rpSIP -eq '0.0.0.0'))
+          if (-not $rpIpMatch) { continue }
+          $rpSThumb = ''
+          try { $rpSThumb = ([string]$rpS.Thumbprint -replace '\s', '') } catch { continue }
+          if ($rpSThumb -eq '' -or $rpSThumb -ne $rpResolvedThumb) { continue }
+          $rpSHost = ''
+          try {
+            $rpSPropNames = @($rpS.PSObject.Properties | ForEach-Object { $_.Name })
+            foreach ($rpHn in @('Host', 'Hostname', 'HostName', 'hostname')) {
+              if ($rpSPropNames -contains $rpHn) { $rpHv = [string]$rpS.$rpHn; if ($rpHv -ne '') { $rpSHost = $rpHv; break } }
+            }
+          } catch {}
+          if ($rpResolvedSni) {
+            if ($rpSHost -eq '' -or $rpSHost -ne $WantedHost) { continue }
+          } elseif ($rpSHost -ne '') { continue }
+          $rpSPropNames = @($rpS.PSObject.Properties | ForEach-Object { $_.Name })
+          foreach ($rpSn in @('CertificateStoreName', 'StoreName', 'CertStoreName', 'Store')) {
+            if ($rpSPropNames -contains $rpSn) { $rpSv = [string]$rpS.$rpSn; if ($rpSv -ne '') { $rpStore = $rpSv; break } }
+          }
+          break
+        }
+      } catch {}
+    }
+    if ($rpStore -eq '') {
+      foreach ($rpLine in ([string]$rpResolvedBlock -split '\r?\n')) {
+        $rpSep = $rpLine.IndexOf(':')
+        if ($rpSep -lt 0) { continue }
+        $rpVal = $rpLine.Substring($rpSep + 1).Trim()
+        if ($rpVal -ieq 'WebHosting') { $rpStore = 'WebHosting'; break }
+        if ($rpVal -ieq 'My') { $rpStore = 'My'; break }
+      }
+    }
+    if ($rpStore -ne '') { $OldStore = $rpStore }
+    $OldPairProven = $true
+    $KeepFlipPlanned = ($OldSni -ne $NewSni)
+  }
+}
 # #690 review loop 1 (Finding 1): keep is pure-skip only while the SNI bit
 # is unchanged. A flip changes the HTTP.sys sslcert key (ipport to
 # hostnameport or back), so the untouched entry would stay under the old
@@ -1859,8 +2066,12 @@ try {
         # when the scrape is unavailable. A nonempty scrape with no
         # endpoint block proves '' through the scrape itself (the certless
         # hostile-SNI shape). Scoped to https keep on this fallback path:
-        # a nonempty $OldThumb came from a successful scan getter, and
-        # the live read-back above stays authoritative when it succeeded.
+        # a nonempty $OldThumb came from a successful scan getter or from
+        # the pre-mutation old-pair resolution (#690 review loop 2: every
+        # flip-affecting unproven shape was resolved or failed loud before
+        # mutation, so this branch now proves only the proven-no-flip
+        # hash-threw and proven-certless shapes), and the live read-back
+        # above stays authoritative when it succeeded.
         if ($Protocol -eq 'https' -and $OldThumb -eq '') {
           $keepSniOut = (([int]$vFlags -band 1) -ne 0)
           $keepSslIp = $WantedIP
@@ -1884,15 +2095,35 @@ try {
           }
           if ($keepFoundThumb -ne '') {
             $vThumbOut = $keepFoundThumb
-            # Store: adopt the SslBindings store spelling when the entry
-            # exposes one for this thumbprint; otherwise keep $OldStore
-            # (the scan default) rather than guessing beyond it.
+            # Store: adopt the SslBindings store spelling only from an entry
+            # that passes the same B1 endpoint/key checks as the bind gate
+            # (ip/port match plus the hostname verdict for the NEW key shape
+            # $keepSniOut) for this thumbprint (#690 review loop 2: a
+            # thumbprint-only match could adopt a sibling entry's store);
+            # otherwise keep $OldStore (the scan default) rather than
+            # guessing beyond it.
             try {
               foreach ($ks in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
                 if ($null -eq $ks) { continue }
+                try { $ksPort = [int]$ks.Port } catch { continue }
+                if ($ksPort -ne $Port) { continue }
+                $ksIP = ''
+                try { $ksIP = [string]$ks.IPAddress } catch { continue }
+                $ksIpMatch = ($ksIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($ksIP -eq '*' -or $ksIP -eq '0.0.0.0'))
+                if (-not $ksIpMatch) { continue }
                 $ksThumb = ''
                 try { $ksThumb = ([string]$ks.Thumbprint -replace '\s','') } catch { continue }
                 if ($ksThumb -eq '' -or $ksThumb -ne $keepFoundThumb) { continue }
+                $ksHost = ''
+                try {
+                  $ksPropNames = @($ks.PSObject.Properties | ForEach-Object { $_.Name })
+                  foreach ($ksHn2 in @('Host','Hostname','HostName','hostname')) {
+                    if ($ksPropNames -contains $ksHn2) { $ksHv = [string]$ks.$ksHn2; if ($ksHv -ne '') { $ksHost = $ksHv; break } }
+                  }
+                } catch {}
+                if ($keepSniOut) {
+                  if ($ksHost -eq '' -or $ksHost -ne $WantedHost) { continue }
+                } elseif ($ksHost -ne '') { continue }
                 $ksPropNames = @($ks.PSObject.Properties | ForEach-Object { $_.Name })
                 foreach ($ksHn in @('CertificateStoreName','StoreName','CertStoreName','Store')) {
                   if ($ksPropNames -contains $ksHn) { $ksStoreV = [string]$ks.$ksHn; if ($ksStoreV -ne '') { $vStoreOut = $ksStoreV; break } }
@@ -1923,7 +2154,15 @@ try {
     # phase. Bind mode keeps its hostile fallback behaviour above
     # untouched (its projection is the just-bound pair, and a failed bind
     # already threw into the restore path).
-    if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate) -and [string]$readBack['certificate_thumbprint'] -eq '') {
+    # #690 review loop 2 (gate extension): scan-defaulted values must never
+    # decide this gate either — a defaulted '' $OldThumb with $KeepMigrate
+    # false used to pass here while the cert sat under the old key. Flip
+    # shapes are now resolved BEFORE mutation (keep-old-pair-resolution,
+    # which either proves the pair or fails loud pre-mutation), and the
+    # ($KeepFlipPlanned -and -not $OldPairProven) clause keeps the gate
+    # fail-loud for any https keep+flip whose old pair reaches this point
+    # unverified, in both flip directions.
+    if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '') {
       Emit-Err 'unknown' ('the keep-mode update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified no certificate thumbprint although a certificate was bound before the update (phase update-readback, keep verification): the re-added binding may be serving TLS without its certificate under the new SNI key; inspect the HTTP.sys sslcert entry before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
       return
     }

@@ -1417,17 +1417,22 @@ func TestIISBindingUpdate_KeepPureSkipWhenSNIUnchanged(t *testing.T) {
 // phase before Emit-OK, never succeed certless. The ($OldThumb -ne ” -or
 // $KeepMigrate) disjunction is the point: the gate is NOT limited to the
 // migration case, so a pure-skip keep whose entry vanished also fails loud.
+// #690 review loop 2 extends the disjunction with ($KeepFlipPlanned -and
+// -not $OldPairProven) so an unverified old pair on https keep+flip fails
+// loud here too (flip shapes are normally resolved or failed loud
+// pre-mutation by keep-old-pair-resolution; scan-defaulted values never
+// decide this gate).
 func TestIISBindingUpdate_KeepFailLoudOnEmptyReadback(t *testing.T) {
 	defer stubIISBindingManagementPath(22)()
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const gate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate) -and [string]$readBack['certificate_thumbprint'] -eq '') {"
+	const gate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '') {"
 	gateIdx := strings.Index(script, gate)
 	if gateIdx < 0 {
 		t.Fatalf("keep fail-loud gate missing: %q", gate)
 	}
-	if !strings.Contains(gate, "($OldThumb -ne '' -or $KeepMigrate)") {
+	if !strings.Contains(gate, "($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven))") {
 		t.Fatalf("fail-loud gate must cover any bound keep, not migration only: %q", gate)
 	}
 	rest := script[gateIdx:]
