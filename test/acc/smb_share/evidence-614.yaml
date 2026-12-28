@@ -1,0 +1,42 @@
+issue: 614
+resource: windows_smb_share
+tier: A
+tested_commit: 7bf73f814874c0374474324e578ff8e07f11a1a5
+branch: fix/issue-614-2612282035
+run_id: "2612282040"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: Windows Server 2025 Standard (LAB-WIN-01), PowerShell 5.1
+  terraform_version: not recorded in run wrapper (dev_overrides binary built from tested_commit; after a dead-code-only cleanup a spot-check of leg 1 was re-run with the final binary, exit 0, deny removed)
+  setup_note: "LAB 202 verified read-only 2026-12-28 evening; own run folders on 201 only (acc\\smb_share\\2612282040); session ses_d41e56a36ffeMnpWjTvbcNyo0Q idle at lab steps; no reaper on shared 201."
+  scenario: test/acc/smb_share/regress-614-dual-ace-sync/ (lab copies per leg)
+  host_diagnostics: "Sole-trustee Deny->Allow probe (host-side): born {Users:Deny}; Unblock Users -> {Everyone:Deny} floor materialises transiently; Grant Users Read -> {Users:Read Allow} only (floor cleared by the Grant); subsequent Unblock Everyone no-op. One apply converges, no exposure in the transient (deny-only)."
+scenarios:
+  - {id: leg1-read-desired-unblocks-hidden-deny, criterion: C2, status: pass, verified_on_202: true}
+  - {id: leg2-no-desired-revokes-hidden-allow, criterion: C3, status: pass, verified_on_202: true}
+  - {id: leg3-trustee-removed-unblocks-deny, criterion: C3, status: pass, verified_on_202: true}
+  - {id: leg4-level-change-change-then-read, criterion: C4, status: pass, verified_on_202: true}
+criteria:
+  - id: C1
+    text: "Unit/script test: Sync-SmbShareAccess builds observed state without overwriting (both ACE types retained per SID) and issues both Unblock and Revoke where both ACE types are present."
+    tier: A
+    verdict: proven_unit
+    proof: "TestSyncSmbShareAccess_TracksAllowAndDenyIndependently (entry created once with allow=$null/deny=$false, both sides accumulated incl. Custom, no single-level assignment remains, per-side Phase 1 predicates) + updated TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock (Phase 1 deny gate + Phase 2 both-type removal) in internal/winclient/smb_share_client_impl_test.go."
+  - id: C2
+    text: "Lab: pre-create a share with Allow Read + Deny for one trustee; apply read_access for that trustee; Get-SmbShareAccess afterwards shows only Allow Read and the trustee can actually read."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202 fixture (Administrators:Full/Allow + BUILTIN\\Users:Read/Allow + BUILTIN\\Users:Deny/Full; UNC read of test.txt denied pre-apply). Import + apply read_access=[BUILTIN\\Users] exit 0; host ACL afterwards exactly Administrators:Full + Users:Read (hidden Deny removed, correct Allow untouched); UNC read OK; re-plan exit 0. Re-run with final binary (dead-code cleanup) exit 0, same ACL."
+  - id: C3
+    text: "Lab: same starting ACL; apply no_access for that trustee, then remove the trustee from all sets; after each apply Get-SmbShareAccess shows exactly the Deny ACE, then no ACE for the trustee, with an empty plan after each."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202: dual ACE recreated host-side (UNC denied); apply no_access=[BUILTIN\\Users] exit 0 -> host ACL exactly Administrators:Full/Allow + Users:Deny/Full (hidden Allow revoked, correct Deny kept), re-plan 0. Then trustee removed from all sets: apply exit 0 -> host ACL Administrators:Full/Allow only (Deny unblocked, no Users ACE), re-plan 0."
+  - id: C4
+    text: "Lab: ordinary single-ACE convergence (level changes, stale revoke, stale unblock) still works with no extra churn."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202: grant Users Change (apply exit 0, ACL Users:Change/Allow only for Users) then level-change back to Read (exit 0, ACL Users:Read/Allow only), re-plan exit 0 after each; stale revoke (leg2/leg3) and stale unblock (leg3) covered above without extra churn (no spurious diffs)."
+closes_allowed: true
+leftovers: ["LAB 201: own run folder acc\\smb_share\\2612282040 (logs + scenario copies)"]
