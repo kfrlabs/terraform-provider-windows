@@ -2973,3 +2973,212 @@ func TestCertificateRemovePrivateKey_FreshCSPByModulus2612272307Round2(t *testin
 		}
 	}
 }
+
+// Review retry round 1 (blocking): the narrower managed
+// (Strong-provider-only, legacy-CSP-file-only) absence proof must
+// never override a POSITIVE match from the broader
+// Confirm-CertificateKeyAbsent superset enumeration (four CAPI
+// providers + Software/Platform CNG KSPs), and the managed proof
+// must fail closed when any container had to be skipped. The
+// coder fix adds Test-KeyAbsentPositiveMatch (anchored
+// ^step=(capi-match|cng-match)(;|$)), runs Confirm first at the
+// fresh-CSP route, gates the managed substitution on the
+// discriminator at the fresh route, the proof gate and the
+// re-proof, and returns Absent=$false step=managed-skipped from
+// the managed helper when skipped>0. The pre-existing pins covered
+// the two gate exact return lines, but the discriminator
+// DEFINITION itself was unpinned (deleting or widening it passed),
+// the fresh route had no exact return-line pin (a discriminator
+// token left as a dead statement before the return passed), the
+// fresh Confirm-before-managed-call ordering was unpinned, and
+// the managed-skipped rule was only a token presence check (the
+// `if ($skipped -gt 0)` gate could be weakened while the token
+// stayed). This test pins all of those as script-contract
+// regression guards only; host behaviour for hybrid/migrated keys
+// still needs the lab rerun.
+func TestCertificateRemovePrivateKey_KeyAbsentDiscriminator2612280637(t *testing.T) {
+	s := buildCertificateRemoveScript("LocalMachine", "My", "AB", true)
+
+	// Discriminator definition: defined exactly once, before the
+	// deletion helper that calls it; null proof -> $false, Reason
+	// extracted fail-soft, and the verdict is exactly the anchored
+	// regex with only the two positive-match steps capi-match /
+	// cng-match and a (;|$) terminator. A widened regex (extra
+	// step, missing anchor/terminator) or a deleted definition
+	// must fail here even though every call-site token survives.
+	discStart := strings.Index(s, "function Test-KeyAbsentPositiveMatch([object]$Proof)")
+	helperStart := strings.Index(s, "function Remove-CertificatePrivateKey")
+	if discStart < 0 || helperStart <= discStart {
+		t.Fatalf("discriminator must be defined before the deletion helper: disc=%d helper=%d", discStart, helperStart)
+	}
+	discEndRel := strings.Index(s[discStart:], "\n}\n")
+	if discEndRel < 0 {
+		t.Fatal("discriminator body must terminate before the deletion helper")
+	}
+	discBody := s[discStart : discStart+discEndRel]
+	for _, once := range []string{
+		"function Test-KeyAbsentPositiveMatch([object]$Proof)",
+		"if ($null -eq $Proof) { return $false }",
+		"try { $reason = [string]$Proof.Reason } catch { $reason = '' }",
+		"return ($reason -match '^step=(capi-match|cng-match)(;|$)')",
+	} {
+		if n := strings.Count(s, once); n != 1 {
+			t.Errorf("discriminator wiring %q must appear exactly once in the remove script, got %d", once, n)
+		}
+	}
+	for _, step := range []string{"capi-match", "cng-match"} {
+		if n := strings.Count(discBody, step); n != 1 {
+			t.Errorf("discriminator body must name positive-match step %q exactly once (only two positive steps exist), got %d", step, n)
+		}
+	}
+	// The premise of the discriminator: Confirm's own positive
+	// steps are exactly capi-match and cng-match, one formatted
+	// site each — no third positive step for the regex to miss.
+	for _, once := range []string{
+		"Format-KeyAbsentReason 'capi-match'",
+		"Format-KeyAbsentReason 'cng-match'",
+	} {
+		if n := strings.Count(s, once); n != 1 {
+			t.Errorf("Confirm positive step %q must have exactly one formatted site, got %d", once, n)
+		}
+	}
+
+	helperEnd := strings.Index(s, "function Format-KeyAbsentReason")
+	if helperEnd <= helperStart {
+		t.Fatalf("deletion helper slice missing: helper=%d proof=%d", helperStart, helperEnd)
+	}
+	helper := s[helperStart:helperEnd]
+
+	// All three managed-substitution sites carry the discriminator
+	// with the correct proof argument, pinned by exact return
+	// lines: dropping `-not (Test-KeyAbsentPositiveMatch ...)`
+	// from any one site (fresh route, proof gate, re-proof) must
+	// fail, not merely lose a substring that comments also carry.
+	freshExactLine := "if (((($null -ne $freshConfirm) -and ($freshConfirm.Absent -eq $true)) -or ((($null -ne $freshProof) -and ($freshProof.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))))) {"
+	gateExactLine := "if ((($null -ne $managed) -and ($managed.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absent))) { return 'deleted' }"
+	reProofExactLine := "if ((($null -ne $managedAfterAlt) -and ($managedAfterAlt.Absent -eq $true)) -and (-not (Test-KeyAbsentPositiveMatch $absentAfterAlt))) { return 'deleted' }"
+	for _, once := range []string{freshExactLine, gateExactLine, reProofExactLine} {
+		if n := strings.Count(helper, once); n != 1 {
+			t.Errorf("managed-substitution return line %q must appear exactly once in the deletion helper, got %d", once, n)
+		}
+	}
+	if n := strings.Count(helper, "Test-KeyAbsentPositiveMatch $"); n != 3 {
+		t.Errorf("discriminator must be invoked at exactly three call sites (fresh route, proof gate, re-proof), got %d", n)
+	}
+	for _, arg := range []string{
+		"Test-KeyAbsentPositiveMatch $freshConfirm",
+		"Test-KeyAbsentPositiveMatch $absent)",
+		"Test-KeyAbsentPositiveMatch $absentAfterAlt",
+	} {
+		if n := strings.Count(helper, arg); n != 1 {
+			t.Errorf("discriminator call %q must appear exactly once with its own proof argument, got %d", arg, n)
+		}
+	}
+
+	// Fresh route ordering: matched>=1 gate -> Confirm call ->
+	// managed call -> the exact discriminator-gated return. The
+	// fresh route computes both proofs (Confirm does not
+	// short-circuit there); precedence is enforced by the
+	// discriminator inside the return condition pinned above.
+	matchedIdx := strings.Index(helper, "if ($freshMatched -ge 1) {")
+	freshConfirmIdx := strings.Index(helper, "$freshConfirm = Confirm-CertificateKeyAbsent $C $StoreLocation")
+	freshManagedIdx := strings.Index(helper, "Test-CertificateRSAKeyAbsentManaged $C $StoreLocation")
+	freshReturnIdx := strings.Index(helper, freshExactLine)
+	if matchedIdx < 0 || freshConfirmIdx <= matchedIdx || freshManagedIdx <= freshConfirmIdx || freshReturnIdx <= freshManagedIdx {
+		t.Errorf("fresh route must run Confirm before the managed proof and gate the return on the discriminator: matched=%d confirm=%d managed=%d return=%d",
+			matchedIdx, freshConfirmIdx, freshManagedIdx, freshReturnIdx)
+	}
+
+	// Confirm-superset precedence at the proof gate and re-proof:
+	// each Confirm-absent return precedes $cspScoped and the
+	// managed call it guards, so a proven absence by Confirm
+	// returns before the managed proof is consulted, and a
+	// positive Confirm match (Absent=$false, capi/cng-match step)
+	// can never be overridden by the managed enumeration below.
+	gateChain := []string{
+		"$absent = Confirm-CertificateKeyAbsent $C $StoreLocation",
+		"if (($null -ne $absent) -and ($absent.Absent -eq $true)) { return 'deleted' }",
+		"$cspScoped = (($ownIsCsp -or $ownIsRsaCsp -or $typedIsCspEarly) -and ($deleted -or ($freshMatched -ge 1)))",
+		"if ($cspScoped) {",
+		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
+		gateExactLine,
+		"$absentAfterAlt = Confirm-CertificateKeyAbsent $C $StoreLocation",
+		"if (($null -ne $absentAfterAlt) -and ($absentAfterAlt.Absent -eq $true)) { return 'deleted' }",
+		"if ($cspScoped) {",
+		"Test-CertificateRSAKeyAbsentManaged $C $StoreLocation",
+		reProofExactLine,
+	}
+	off := 0
+	prev := -1
+	for i, tok := range gateChain {
+		rel := strings.Index(helper[off:], tok)
+		if rel < 0 {
+			t.Fatalf("proof-gate precedence chain step %d (%q) not found after offset %d", i, tok, off)
+		}
+		idx := off + rel
+		if idx <= prev {
+			t.Errorf("proof-gate precedence chain out of order at step %d: %d must follow %d", i, idx, prev)
+		}
+		prev = idx
+		off = idx + len(tok)
+	}
+
+	// Managed-skipped rule: every unreadable container increments
+	// $skipped (empty modulus inside the try, exception in the
+	// catch — exactly two increment sites), and any skipped>0
+	// defeats the proof with Absent=$false step=managed-skipped
+	// BEFORE the single Absent=$true enumeration return. Claiming
+	// absence despite skips (Absent=$true on the skipped branch,
+	// or a weakened/absent skipped gate) must fail here.
+	mStart := strings.Index(s, "function Test-CertificateRSAKeyAbsentManaged([object]$Cert, [string]$StoreLocation)")
+	if mStart < 0 {
+		t.Fatal("managed proof helper must be defined in the remove script")
+	}
+	mEndRel := strings.Index(s[mStart:], "\n}\n")
+	if mEndRel < 0 {
+		t.Fatal("managed proof body must terminate")
+	}
+	managedBody := s[mStart : mStart+mEndRel]
+	skippedGateLine := "if ($skipped -gt 0) {"
+	skippedReturnLine := "return @{ Absent = $false; Reason = ('step=managed-skipped;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
+	absentTrueLine := "return @{ Absent = $true; Reason = ('step=managed-enumeration;hresult=0x00000000;capiSeen=' + $seen + ';capiSkipped=' + $skipped + ';cngSeen=0;cngSkipped=0;nonRsaSkipped=0;skippedPlatform=False;match=') }"
+	for _, once := range []string{skippedGateLine, skippedReturnLine, absentTrueLine} {
+		if n := strings.Count(managedBody, once); n != 1 {
+			t.Errorf("managed proof line %q must appear exactly once, got %d", once, n)
+		}
+	}
+	if n := strings.Count(managedBody, "Absent = $true"); n != 1 {
+		t.Errorf("managed proof must claim absence at exactly one site (the final enumeration return), got %d", n)
+	}
+	if n := strings.Count(managedBody, "Absent = $false"); n != 5 {
+		t.Errorf("managed proof must fail closed (Absent=$false) at exactly five sites (non-rsa, pubkey, enum, match, skipped), got %d", n)
+	}
+	if n := strings.Count(managedBody, "$skipped = $skipped + 1"); n != 2 {
+		t.Errorf("managed proof must count skipped containers at exactly two sites (unreadable modulus, open exception), got %d", n)
+	}
+	lastSkipIdx := strings.LastIndex(managedBody, "$skipped = $skipped + 1")
+	skippedGateIdx := strings.Index(managedBody, skippedGateLine)
+	skippedReturnIdx := strings.Index(managedBody, skippedReturnLine)
+	absentTrueIdx := strings.Index(managedBody, absentTrueLine)
+	if lastSkipIdx < 0 || skippedGateIdx <= lastSkipIdx || skippedReturnIdx <= skippedGateIdx || absentTrueIdx <= skippedReturnIdx {
+		t.Errorf("managed proof must defeat absence on any skip before claiming it: lastSkip=%d gate=%d skippedReturn=%d absentTrue=%d",
+			lastSkipIdx, skippedGateIdx, skippedReturnIdx, absentTrueIdx)
+	}
+
+	// The create-cleanup path deletes through the same helper in
+	// the PFX script: the discriminator definition, its anchored
+	// regex and the fresh-route gated return must ride along,
+	// or the PFX path's call sites would be undefined at runtime.
+	pfx := buildCertificateCreatePFX("LocalMachine", "My", "", true)
+	for _, want := range []string{
+		"function Test-KeyAbsentPositiveMatch([object]$Proof)",
+		"return ($reason -match '^step=(capi-match|cng-match)(;|$)')",
+		freshExactLine,
+		gateExactLine,
+		reProofExactLine,
+	} {
+		if !strings.Contains(pfx, want) {
+			t.Errorf("PFX create script must contain %q (create cleanup uses the same discriminator-gated helper)", want)
+		}
+	}
+}
