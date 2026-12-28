@@ -805,16 +805,19 @@ func testAccCertificateContainerSnapshot(t *testing.T, c *winclient.Client) map[
 		}
 		parts := strings.Split(line, "|")
 		if len(parts) != 3 {
-			t.Fatalf("container probe snapshot indeterminate (unparseable line %q, refusing to waive the container assertion)", line)
+			accProbeAnnotation("container probe snapshot indeterminate: %q", line)
+			t.Fatalf("container probe snapshot indeterminate ( %q, refusing to waive the container assertion)", line)
 		}
 		f := accCertContainerFile{Dir: parts[0], Name: parts[1], ModulusB64: parts[2]}
 		switch f.Dir {
 		case "LM-RSA", "CU-RSA", "LM-CNG", "CU-CNG":
 		default:
-			t.Fatalf("container probe snapshot indeterminate (unknown container source in line %q, refusing to waive the container assertion)", line)
+			accProbeAnnotation("container probe snapshot indeterminate: %q", line)
+			t.Fatalf("container probe snapshot indeterminate ( in line %q, refusing to waive the container assertion)", line)
 		}
 		key := f.Dir + "/" + f.Name
 		if prev, dup := snap[key]; dup && prev.ModulusB64 != f.ModulusB64 {
+			accProbeAnnotation("container probe snapshot indeterminate: duplicate %q", key)
 			t.Fatalf("container probe snapshot indeterminate (container %q enumerated twice with different moduli, refusing to waive the container assertion)", key)
 		}
 		snap[key] = f
