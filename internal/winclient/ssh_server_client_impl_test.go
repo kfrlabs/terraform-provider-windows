@@ -1274,6 +1274,9 @@ func TestSSHServerFirewall_InterfaceSecurityShape688(t *testing.T) {
 	sshServerAssertOrder(t, body,
 		"$repairedFw | Get-NetFirewallInterfaceFilter | Set-NetFirewallInterfaceFilter -InterfaceAlias Any",
 		"$repairedFw | Get-NetFirewallSecurityFilter | Set-NetFirewallSecurityFilter -Authentication NotRequired",
+		// Review F2 (#688): the early convergence throw fires right
+		// after create/repair, BEFORE the first true-branch sweep.
+		"if (-not (Get-FirewallPresent $FwRuleName $eff.Port)) { throw ('firewall rule did not converge",
 		"$fw = Get-FirewallPresent $FwRuleName $eff2.Port",
 		"if ($DesiredFW -and -not $fw) { throw ('firewall rule did not converge",
 	)
@@ -1288,6 +1291,49 @@ func TestSSHServerFirewall_InterfaceSecurityShape688(t *testing.T) {
 			t.Errorf("delete body must contain %q (#688 C3: sweep port = effective port)", frag)
 		}
 	}
+}
+
+// TestSSHServerFirewall_EarlyConvergenceThrowF2 pins review follow-up
+// F2 (issue #688): in the DesiredFW=true branch, after create/repair
+// (all seven filter resets, incl. the #688 interface-alias and
+// security resets), Get-FirewallPresent is re-checked and a
+// non-converged unique rule throws IMMEDIATELY — before the first
+// (true-branch) $SweepLegacy sweep — so an ineffective reset fails
+// loudly while the sweep stays armed (its removal descriptors/warnings
+// are not lost in Emit-Err) for the retry. Exactly two convergence
+// throws exist in the apply body: this early one and the retained late
+// read-back verify, which still runs before the detached restart
+// dispatch. Script pins only; host behaviour needs the lab trace.
+func TestSSHServerFirewall_EarlyConvergenceThrowF2(t *testing.T) {
+	body := psSSHServerApplyBody
+	const convergeThrow = "throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName)"
+	if got := strings.Count(body, convergeThrow); got != 2 {
+		t.Errorf("apply body must contain exactly 2 convergence throws (early F2 + late verify), got %d (#688 F2)", got)
+	}
+	// Early throw: last repair reset (security) -> early throw ->
+	// first true-branch SweepLegacy gate -> sweep enumeration. The
+	// segment spans the repair block up to the service handling
+	// ($pendingStop), so it contains the early throw but not the late
+	// read-back verify.
+	trueSeg := sshServerSegment(t, body, "$repairedFw = Get-FwRuleByName $FwRuleName", "$pendingStop = $false")
+	if got := strings.Count(trueSeg, convergeThrow); got != 1 {
+		t.Errorf("DesiredFW=true branch must contain exactly 1 (early) convergence throw, got %d (#688 F2)", got)
+	}
+	sshServerAssertOrder(t, trueSeg,
+		"$repairedFw | Get-NetFirewallInterfaceFilter | Set-NetFirewallInterfaceFilter -InterfaceAlias Any",
+		"$repairedFw | Get-NetFirewallSecurityFilter | Set-NetFirewallSecurityFilter -Authentication NotRequired",
+		"if (-not (Get-FirewallPresent $FwRuleName $eff.Port)) { throw ('firewall rule did not converge",
+		"if ($SweepLegacy) {",
+		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
+	)
+	// Late verify retained: strict read-back -> late throw -> detached
+	// restart dispatch (never launch the restart over a non-converged
+	// rule, and never burn the 5s fuse on the throw path).
+	sshServerAssertOrder(t, body,
+		"$fw = Get-FirewallPresent $FwRuleName $eff2.Port",
+		"if ($DesiredFW -and -not $fw) { throw ('firewall rule did not converge",
+		"Invoke-DetachedSshdRestart -Stop:$pendingStop",
+	)
 }
 
 func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
@@ -1325,7 +1371,10 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 		"if ($null -ne (Get-FwRuleByName $FwRuleName)) { throw ('firewall rule still present after removal: ' + $FwRuleName) }",
 		"if ($null -ne (Get-FwRuleByName $legacyFw.Name)) { throw ('legacy firewall rule still present after removal: ' + [string]$legacyFw.Name) }",
 		"$fw = Get-FirewallPresent $FwRuleName $eff2.Port",
-		// Fail-loud convergence + envelope descriptors.
+		// Fail-loud convergence + envelope descriptors. Review F2
+		// (#688): the early throw in the DesiredFW=true branch (before
+		// the sweep) plus the retained late read-back verify below.
+		"if (-not (Get-FirewallPresent $FwRuleName $eff.Port)) { throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName) }",
 		"if ($DesiredFW -and -not $fw) { throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName) }",
 		"$data['legacy_firewall_removed'] = @($legacyFwRemoved)",
 	} {
@@ -1378,6 +1427,9 @@ func TestSSHServerApply_FirewallUniqueNameAndLegacyMigration(t *testing.T) {
 		"$repairedFw | Get-NetFirewallInterfaceTypeFilter | Set-NetFirewallInterfaceTypeFilter",
 		"$repairedFw | Get-NetFirewallInterfaceFilter | Set-NetFirewallInterfaceFilter -InterfaceAlias Any",
 		"$repairedFw | Get-NetFirewallSecurityFilter | Set-NetFirewallSecurityFilter -Authentication NotRequired",
+		// Review F2 (#688): early convergence throw after repair,
+		// BEFORE the first true-branch sweep gate.
+		"if (-not (Get-FirewallPresent $FwRuleName $eff.Port)) { throw ('firewall rule did not converge to the desired managed shape after repair: ' + $FwRuleName) }",
 		"if ($SweepLegacy) {",
 		"Get-FwLegacyManagedRules $FwName $FwRuleName $eff.Port",
 		"$legacyFwRemoved += $legacyFw",

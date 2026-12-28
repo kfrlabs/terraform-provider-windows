@@ -2742,6 +2742,43 @@ func TestWindowsSSHServerSchema_LegacyFirewallOptOut(t *testing.T) {
 	}
 }
 
+// TestWindowsSSHServerSchema_FirewallEnabledDescription pins review
+// follow-up F5 (#688): the resource firewall_enabled description must
+// state that false also covers an interface-alias/security-scoped
+// managed rule (presence requires the strict unscoped shape) and that
+// the diff/repair materialise only when firewall_enabled=true is
+// declared (undeclared Optional+Computed planned value comes from the
+// refreshed state).
+func TestWindowsSSHServerSchema_FirewallEnabledDescription(t *testing.T) {
+	s := sshServerTestSchema(context.Background())
+	a, ok := s.Attributes["firewall_enabled"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("firewall_enabled: expected schema.BoolAttribute, got %T", s.Attributes["firewall_enabled"])
+	}
+	for _, frag := range []string{
+		"false also means the managed rule exists but is interface-alias or security scoped",
+		"presence requires the strict unscoped shape (Any interface alias; NotRequired authentication/encryption with Any local/remote user and remote-machine principals)",
+		"a rule scoped to a specific interface or to specific users/computers reads false",
+		"resulting diff and repair materialise when firewall_enabled=true is declared",
+		"when undeclared (Optional+Computed), the planned value comes from the refreshed state",
+	} {
+		if !strings.Contains(a.Description, frag) {
+			t.Errorf("firewall_enabled Description must document %q (#688 F5), got %q", frag, a.Description)
+		}
+	}
+	for _, frag := range []string{
+		"`false` also means the managed rule exists but is interface-alias or security scoped",
+		"presence requires the strict unscoped shape (`Any` interface alias; `NotRequired` authentication/encryption with `Any` local/remote user and remote-machine principals)",
+		"a rule scoped to a specific interface or to specific users/computers reads `false`",
+		"repair materialise when `firewall_enabled=true` is declared",
+		"when undeclared (Optional+Computed), the planned value comes from the refreshed state",
+	} {
+		if !strings.Contains(a.MarkdownDescription, frag) {
+			t.Errorf("firewall_enabled MarkdownDescription must document %q (#688 F5), got %q", frag, a.MarkdownDescription)
+		}
+	}
+}
+
 // TestWindowsSSHServerResource_LegacyFirewallOptOutProjection pins the
 // hint projection: Read preserves false from prior state, and null
 // stays null (rotation-token pattern).
