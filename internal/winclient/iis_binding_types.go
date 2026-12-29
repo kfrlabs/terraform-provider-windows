@@ -578,11 +578,30 @@ type WindowsIISBindingClient interface {
 
 	// Update applies only the in-place fields (RequireSNI plus the
 	// certificate pair) to the named binding and returns the read-back
-	// state. On https, unmanaged SslFlags bits above bit 0 are preserved
+	// state. A missing site or binding yields site_not_found/not_found.
+	// On https, unmanaged SslFlags bits above bit 0 are preserved
 	// from the observed binding (#632) and a nil RequireSNI leaves
 	// SslFlags bit-for-bit unchanged; on http exactly the managed bit
-	// is written (nil -> 0). A missing site or binding yields
-	// site_not_found/not_found.
+	// is written (nil -> 0); keep-mode SNI-flip migration likewise
+	// re-binds under the derived flags. Certificate tri-state
+	// contract (#690): in.CertificateThumbprint nil means keep on
+	// Update (no certificate change: the bound SslBinding is left
+	// intact, except that an SNI-bit flip re-binds the observed old
+	// pair under the new sslcert key and verifies it fail-loud) and
+	// detach-equivalent on Create (a fresh binding binds nothing); a
+	// pointer to "" (or whitespace only) means explicit detach, which
+	// clears the HTTP.sys entry before the re-add and is refused on
+	// https (#661, except the certless hostile-SNI shape); a pointer
+	// to a thumbprint means bind ((re-)bind the configured pair).
+	// Hostile scan provenance: the #632 guard still aborts an https
+	// update before any change when the $mine sslFlags/certificateHash
+	// getters threw the hostile Value-range family; for the remaining
+	// (non-hostile-family) getter throws, a keep-mode update whose old
+	// pair is unproven resolves it under the OLD endpoint shape before
+	// any mutation and fails loud (unknown, keep-old-pair-resolution)
+	// when it cannot be verified (#690 review loop 2) — such flips go
+	// through replacement (delete plus create); scan-defaulted values
+	// never drive migration, pure-skip or the read-back fail-loud gate.
 	Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Delete removes the certificate binding (when https) and then the

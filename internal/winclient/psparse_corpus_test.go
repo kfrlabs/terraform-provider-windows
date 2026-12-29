@@ -1209,7 +1209,7 @@ try {
 			// hashtable), sans the F20 bind/fresh and rollback phases the
 			// miniature omits. $wantedBI stands in for the real body's
 			// earlier assignment so the ordered shape stays parseable.
-			script := bindingScriptVars(in, false, false) + "\n" +
+			script := bindingScriptVars(in, false, iisBindingThumbModeDetach, false) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + "\n" +
@@ -1272,7 +1272,7 @@ Emit-OK ($readBack)
 			// ssl_flags_hostile/cert_hash_hostile tracking parses in
 			// context. $wantedBI stands in for the real body's earlier
 			// assignment so the verification shape stays parseable.
-			script := bindingScriptVars(in, true, true) + "\n" +
+			script := bindingScriptVars(in, true, iisBindingThumbModeKeep, true) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				`$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.ip -eq $WantedIP -and [int]$_.port -eq $Port -and $_.host_header -eq $WantedHost }
