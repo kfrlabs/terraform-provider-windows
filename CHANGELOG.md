@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Provider `active_directory` block (#627): the AD service password is
+  now rejected at plan time (and at Configure for the
+  `WINDOWS_AD_PASSWORD` fallback) when it contains carriage return or
+  line feed characters. The password is streamed on stdin and read
+  host-side with `ReadLine()`, so a line break — typically a trailing
+  newline from an untrimmed secret file — used to silently truncate
+  it and surface later as an opaque AD `authentication_failed`. The
+  diagnostic suggests `trimspace()` for `file()`-sourced values and
+  never echoes the secret; clean passwords (spaces and punctuation
+  included) are accepted unchanged.
 - `windows_scheduled_task` / `windows_service` (#626): refresh no
   longer treats a failed host read as "does not exist". The scheduled
   task read only maps a genuine not-found (`ObjectNotFound` CIM query)
