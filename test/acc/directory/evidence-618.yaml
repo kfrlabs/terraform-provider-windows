@@ -1,0 +1,40 @@
+issue: 618
+resource: windows_directory
+tier: B
+tested_commit: 4f6ec20f3fd5a69f024a4c51866212c8830b040a
+branch: fix/issue-618-2612282346
+run_id: "2612290005"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: Windows Server 2025 Standard, PowerShell 5.1.26100.33438
+  terraform_version: "1.16.5"
+  target_note: "Target was LAB 202 (LAB-WIN-01) only; LAB 203 was not targeted or touched (run_report.yaml verified_on_lab203_host=false; its verified_on_203=true denotes the designated target host per binding override, recorded here literally as verified_on_203=false + verified_on_202=true)"
+scenarios:
+  - {id: 01-dir-attrs-preserved, criterion: C2, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 02-file-attrs-preserved, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 04-delete-not-empty, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 03-large-dir-count, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+criteria:
+  - id: C1
+    text: "Unit/script test: Set-DirAttrs performs read-modify-write masked to hidden/readonly/system and preserves other bits; Build-DirectoryData and delete body contain no GetFileSystemInfos() full materialisation"
+    tier: B
+    verdict: proven_unit
+    proof: "TestDirectoryScripts_NoGetFileSystemInfos_618, TestDirectorySetDirAttrs_MaskedRMW_618, TestDirectoryBuildData_StreamingEnumerate_618 and TestDirectoryDelete_FirstEntryBreakProbe_618 in internal/winclient/directory_client_impl_test.go, passing in test_report.yaml (status pass, targeted Directory/File tests PASS). The criterion's own text specifies a unit/script test and its core is script construction: pins assert the GetAttributes read + '-bnot $managed' mask over Hidden|ReadOnly|System + Directory re-assert + '$val -ne $cur' guard wrapping SetAttributes, EnumerateFileSystemInfos() in Build-DirectoryData and the delete first-entry break probe, and zero GetFileSystemInfos() in the directory scripts. The host-behaviour half is separately lab-proven under C2/C3. Precedent: evidence-610 C1 (script-construction criterion) rated proven_unit."
+  - id: C2
+    text: "Lab: set Archive+NotContentIndexed on a directory, apply windows_directory attributes=[] then [hidden], verify Archive/NotContentIndexed survive both applies while hidden toggles; removing hidden does not clear Archive either"
+    tier: B
+    verdict: proven_lab
+    proof: "Lab scenario 01-dir-attrs-preserved (pass, verified_on_202=true) on LAB 202: precreated Directory|Archive|NotContentIndexed raw 8240; adopt with attributes=[] left the host probe at raw 8240 with bits unchanged; update to [hidden] gave raw 8242 (Hidden added, Archive+NotContentIndexed retained); update back to [] gave raw 8240 (Hidden cleared, Archive+NotContentIndexed retained); follow-up plan -detailed-exitcode 0 and post-plan probe unchanged. Host probes via [IO.File]::GetAttributes recorded verbatim in run_report.yaml."
+  - id: C3
+    text: "Lab: directory with large number of entries (e.g. 100k files) read/refresh returns correct item_count/exists_children with bounded memory on target; delete of non-empty directory without recursive_delete still fails fast not_empty"
+    tier: B
+    verdict: proven_lab
+    proof: "Lab scenarios 03-large-dir-count and 04-delete-not-empty (both pass, verified_on_202=true) on LAB 202: 03 created exactly 100000 files (independent host count 100000), Terraform apply/output/state returned item_count=100000 and exists_children=true, timed refresh plan -detailed-exitcode 0 (2700ms), and recursive destroy exited 0 via Terraform (big_destroy_removed_by=terraform_recursive_delete, 31868ms); 04 state showed item_count=3/exists_children=true, first destroy tf_exit=1 with 'Directory not empty during Delete' and 'is not empty; set recursive_delete=true' (4518ms), directory and all 3 files intact on the host after the failed destroy, second destroy exit 0 after file removal. Bounded-memory aspect rests on the streaming EnumerateFileSystemInfos() construction pinned by the C1 unit tests (no GetFileSystemInfos() materialisation), exercised on the target at the exact 100k count."
+  - id: C4
+    text: "Sibling windows_file: Set-FileAttrs masked RMW preserves unmanaged bits (e.g. NotContentIndexed) while enforcing managed set; lab or unit proof"
+    tier: B
+    verdict: proven_lab
+    proof: "Sibling resource windows_file (evidence resource field is windows_directory per dispatch): lab scenario 02-file-attrs-preserved (pass, verified_on_202=true) plus unit pin TestFileSetFileAttrs_MaskedRMW_618 in internal/winclient/file_test.go. Lab step A strict: Archive+NotContentIndexed present, raw 8224, after adoption with attributes=[archive]; step B strict: Archive cleared, NotContentIndexed present, raw 8192, after attributes=[] (inline host PS: Archive=False, NotContentIndexed=True, content v1); step C content rewrite recorded verbatim: NotContentIndexed present, raw 8192, content v2-longer with strict sha256/size (recorded_not_content_indexed=present, scenario02_stepC_not_content_indexed=present), post-plan probe identical. Managed set was enforced while the unmanaged NotContentIndexed bit survived."
+closes_allowed: true
+leftovers: []
