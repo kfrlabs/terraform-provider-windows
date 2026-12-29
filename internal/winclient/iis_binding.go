@@ -214,12 +214,18 @@ function Classify-Binding([string]$Msg) {
 
 // iisBindingScanFragment enumerates every binding on the host into
 // $allBound (@{ site, protocol, binding_information, ssl_flags, cert_hash,
-// cert_store, ip, port, host_header }) so Create/Update can detect
-// same-site duplicates (already_exists), cross-site duplicates (conflict)
-// and HTTP.sys SSL ownership clashes (ssl_binding_conflict) without
-// guessing IIS:\SslBindings property names. Site names come from the host
-// and are wildcard-escaped where they are used; every comparison below is
-// a literal -eq/-ne.
+// cert_store, ssl_flags_hostile, cert_hash_hostile, ip, port, host_header })
+// so Create/Update can detect same-site duplicates (already_exists),
+// cross-site duplicates (conflict) and HTTP.sys SSL ownership clashes
+// (ssl_binding_conflict) without guessing IIS:\SslBindings property
+// names. Site names come from the host and are wildcard-escaped where
+// they are used; every comparison below is a literal -eq/-ne. The
+// ssl_flags_hostile/cert_hash_hostile flags (#632 review) record when
+// the sslFlags/certificateHash getters threw the hostile Value-range
+// family instead of silently fabricating 0/”: entries for other
+// bindings keep the F12/F13 tolerance, but Update fails loud before
+// deriving $NewFlags from its own ($mine) https entry when either flag
+// is set, mirroring Get-BindingData.
 const iisBindingScanFragment = `
 $siteNames = @(Get-ChildItem 'IIS:\Sites' -ErrorAction Stop | ForEach-Object { $_.Name })
 $allBound = @()
@@ -246,16 +252,30 @@ foreach ($sn in $siteNames) {
     $parts = Get-BindingParts ([string]$b.bindingInformation)
     if ($null -eq $parts) { continue }
     $flags = 0
-    try { $flags = [int]$b.sslFlags } catch {}
+    # #632 review: track a hostile-family sslFlags getter failure per
+    # entry instead of fabricating ssl_flags=0 (same Value-range /
+    # Input-format detection as Get-BindingData's $flagsHostile). The
+    # default only feeds conflict detection for OTHER entries; Update
+    # refuses to derive the re-add flags from a hostile $mine (see below).
+    $scFlagsHostile = $false
+    try { $flags = [int]$b.sslFlags } catch {
+      if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $scFlagsHostile = $true }
+    }
     # F12/F13: the certificate property getters can throw Value-range on
     # hostile bindings (same .NET family as the enumeration throw); default
     # to '' exactly like Get-BindingData so one hostile entry neither kills
     # the scan nor forges a conflict verdict (a real clash still fails loud
-    # inside the write itself). Names are scan-scoped ($sc*): PowerShell
-    # variables are case-insensitive, so $store would clobber the script's
-    # $Store (the desired certificate store set by bindingScriptVars).
+    # inside the write itself). The hash getter failure is likewise tracked
+    # ($scCertHostile, mirroring $certHostile) so Update never restores or
+    # detach-clears from a fabricated ''. Names are scan-scoped ($sc*):
+    # PowerShell variables are case-insensitive, so $store would clobber
+    # the script's $Store (the desired certificate store set by
+    # bindingScriptVars).
     $scHash = ''
-    try { $scHash = [string]$b.certificateHash } catch {}
+    $scCertHostile = $false
+    try { $scHash = [string]$b.certificateHash } catch {
+      if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $scCertHostile = $true }
+    }
     $scStore = ''
     try { $scStore = [string]$b.certificateStoreName } catch {}
     $allBound += [ordered]@{
@@ -265,6 +285,8 @@ foreach ($sn in $siteNames) {
       ssl_flags           = $flags
       cert_hash           = $scHash
       cert_store          = $scStore
+      ssl_flags_hostile   = $scFlagsHostile
+      cert_hash_hostile   = $scCertHostile
       ip                  = [string]$parts.ip
       port                = [int]$parts.port
       host_header         = [string]$parts.host_header
@@ -841,9 +863,10 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 // iisBindingSslFlagsUnmanaged is the script-side sentinel
 // bindingScriptVars renders as $SslFlags = -1 when RequireSNI is nil on
 // a path that permits it (Update only, #632): the Update script keeps
-// the observed $OldFlags bit-for-bit instead of writing the sentinel
-// itself. It must never reach New-WebBinding — Create has no observed
-// flags to preserve and always writes exactly 0/1.
+// the observed $OldFlags bit-for-bit on https (on http the derivation
+// writes exactly the managed bit instead, nil -> 0) rather than writing
+// the sentinel itself. It must never reach New-WebBinding — Create has
+// no observed flags to preserve and always writes exactly 0/1.
 const iisBindingSslFlagsUnmanaged int64 = -1
 
 // bindingScriptVars renders the shared $Name/$Protocol/$BindingInfo/
@@ -852,7 +875,8 @@ const iisBindingSslFlagsUnmanaged int64 = -1
 // defaults to My then. $SslFlags carries only the managed SNI bit (0/1),
 // except when allowUnmanaged is set (Update) and RequireSNI is nil: then
 // it carries the iisBindingSslFlagsUnmanaged sentinel and the Update
-// script keeps $OldFlags verbatim (#632). Create passes
+// script keeps $OldFlags verbatim on https (http writes the managed
+// bit only, nil -> 0; #632). Create passes
 // allowUnmanaged=false, so a nil RequireSNI there maps to 0 and new
 // bindings still get exactly 0/1. The provider always forwards a
 // non-nil RequireSNI for a known plan value, so the sentinel only
@@ -1361,14 +1385,19 @@ try {
 // the cmdlet bind — so a good re-add on a hostile header reports success
 // instead of a Value-range failure, and a read that cannot determine the
 // certificate state fails loud instead of projecting an empty thumbprint).
-// #632: the re-add SslFlags derive from the observed $OldFlags captured
-// by the scan — ($OldFlags -band (-bnot 1)) -bor managed bit — in the
-// cmdlet re-add, the XML fallback insert and the verification default
-// alike, so unmanaged bits above bit 0 (e.g. the central certificate
-// store bit) survive a certificate/SNI update; a nil RequireSNI
-// (sentinel $SslFlags = -1 via bindingScriptVars) keeps $OldFlags
-// bit-for-bit. The failed-re-add restore already re-writes $OldFlags
-// verbatim and is unchanged.
+// #632: on https the re-add SslFlags derive from the observed $OldFlags
+// captured by the scan — ($OldFlags -band (-bnot 1)) -bor managed bit —
+// in the cmdlet re-add, the XML fallback insert and the verification
+// default alike, so unmanaged bits above bit 0 (e.g. the central
+// certificate store bit) survive a certificate/SNI update; a nil
+// RequireSNI (sentinel $SslFlags = -1 via bindingScriptVars) keeps
+// $OldFlags bit-for-bit. Preservation is https-only: on http the
+// derivation writes exactly the managed bit (nil -> 0). When the scan
+// could not read $mine's sslFlags/certificateHash getters (hostile
+// Value-range family) the update fails loud before mutating, mirroring
+// Get-BindingData, instead of deriving from fabricated 0/”. The
+// failed-re-add restore already re-writes $OldFlags verbatim and is
+// unchanged.
 // When the re-add fails
 // the previous binding is restored best-effort and the original error is
 // returned.
@@ -1402,20 +1431,43 @@ if (-not $mine) {
   Emit-Err 'not_found' ('IIS binding ''' + $BindingInfo + ''' (' + $Protocol + ') was not found on site ''' + $Name + ''' on this host.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
   return
 }
+# #632 review: never derive $NewFlags (or restore $OldThumb) from a
+# scan entry whose sslFlags/certificateHash getters threw the hostile
+# Value-range family — the scan defaults those to 0/'' and deriving
+# from them would silently rewrite the re-add (and any failed-re-add
+# restore) with fabricated values, losing unmanaged bits and possibly
+# bit 0 itself. Mirror Get-BindingData (iisBindingReadFragment): fail
+# loud for an https $mine before any mutation instead of guessing.
+# http keeps the silent defaults (no certificate/flags meaning here;
+# the derivation below writes exactly the managed bit for http).
+if ($Protocol -eq 'https' -and ([bool]$mine.ssl_flags_hostile -or [bool]$mine.cert_hash_hostile)) {
+  Emit-Err 'unknown' ('The certificate properties of IIS binding ''' + $BindingInfo + ''' on site ''' + $Name + ''' cannot be read through WebAdministration for this host header (hostile-header read limitation; Value does not fall within the expected range). The binding was found but its certificate/SslFlags state is unknown, so the update was aborted before any change; inspect the site before retrying.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
+  return
+}
 $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
 # #632: sslFlags is a bitfield and this resource manages only bit 0
-# (require_sni). Derive the re-add flags from the observed $OldFlags so
-# unmanaged bits above bit 0 (e.g. the central certificate store bit)
-# survive an in-place certificate/SNI update: a managed update replaces
-# only bit 0, a nil RequireSNI (script sentinel $SslFlags = -1) keeps
-# $OldFlags bit-for-bit. $NewFlags feeds the cmdlet re-add, the XML
-# fallback insert and the verification default below; folding it back
-# into $SslFlags keeps the shared pre-check fragments (which read
-# $SslFlags) on the effective value.
-if ($SslFlags -lt 0) { $NewFlags = $OldFlags } else { $NewFlags = ($OldFlags -band (-bnot 1)) -bor $SslFlags }
+# (require_sni). On https, derive the re-add flags from the observed
+# $OldFlags so unmanaged bits above bit 0 (e.g. the central certificate
+# store bit) survive an in-place certificate/SNI update: a managed
+# update replaces only bit 0, a nil RequireSNI (script sentinel
+# $SslFlags = -1) keeps $OldFlags bit-for-bit. On http, SslFlags has
+# no managed meaning here (require_sni is https-only): write exactly
+# the managed bit instead — nil maps to 0 — so out-of-band http bits
+# are never preserved into the re-add and a nil RequireSNI cannot
+# smuggle bit 0 past the https-only validation. $NewFlags feeds the
+# cmdlet re-add, the XML fallback insert and the verification default
+# below; folding it back into $SslFlags keeps the shared pre-check
+# fragments (which read $SslFlags) on the effective value.
+if ($Protocol -ne 'https') {
+  if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }
+} elseif ($SslFlags -lt 0) {
+  $NewFlags = $OldFlags
+} else {
+  $NewFlags = ($OldFlags -band (-bnot 1)) -bor $SslFlags
+}
 $SslFlags = $NewFlags
 # F20/F12 phase tag (update): the two catches below share one step shape
 # across detach-clear, remove and re-add. The tag names the throwing phase
