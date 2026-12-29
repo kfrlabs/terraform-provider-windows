@@ -119,9 +119,16 @@ func (p *windowsProvider) Schema(_ context.Context, _ provider.SchemaRequest, re
 							"never in a script, command line, log or state. Must be set together " +
 							"with username. Prefer a sensitive variable or WINDOWS_AD_PASSWORD. " +
 							"An explicit empty string (\"\") blocks the environment fallback; " +
-							"pair it with username = \"\" to run without a second-hop credential.",
+							"pair it with username = \"\" to run without a second-hop credential. " +
+							"Must not contain carriage return or line feed characters (rejected " +
+							"at plan time): the value is read host-side with ReadLine(), so " +
+							"anything from the first line break on would be silently truncated; " +
+							"wrap file()-sourced values in trimspace().",
 						Optional:  true,
 						Sensitive: true,
+						Validators: []validator.String{
+							secretNoLineBreakValidator{},
+						},
 					},
 				},
 			},
