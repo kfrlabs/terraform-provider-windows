@@ -111,6 +111,8 @@ resource "windows_service" "app" {
 - `description` (String) Textual description of the service.
 - `display_name` (String) Human-readable display name shown in services.msc. Defaults to name if omitted.
 - `service_account` (String) Account under which the service runs. Defaults to LocalSystem.
+
+A non-built-in account (anything other than `LocalSystem` or `NT AUTHORITY\*`) requires a password: creating the service with a non-built-in account and no password is rejected before the service is created. On update, an unchanged account is not re-applied when no password is sent, so unrelated changes leave the stored credential untouched. Changing `service_account` to a non-built-in account in an apply that sends no password fails closed before any host change — set `service_password_wo` and bump `service_password_wo_version` (or change the legacy `service_password`). Changing to a built-in account needs no password.
 - `service_password` (String, Sensitive, Deprecated) **Deprecated, use `service_password_wo`.** Password for `service_account`. Sensitive and semantic write-only on the Windows side (not read back), but **persisted as a Sensitive value in `terraform.tfstate`** under the legacy attribute. For a no-state-leak alternative see `service_password_wo`.
 
 The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
@@ -119,6 +121,8 @@ The value must not contain carriage return or line feed characters (rejected at 
 The value must not contain carriage return or line feed characters (rejected at plan time): secrets are read with `ReadLine()`, so anything from the first line break on would be silently truncated. If the value comes from `file()`, wrap it with `trimspace()` to strip the trailing newline.
 
 Because the value is not in state, Terraform cannot detect changes to the password content. Rotation is driven exclusively by `service_password_wo_version`: increment the version and re-apply with the new password value. Changing only `service_password_wo` without bumping the version is a no-op.
+
+When a password is sent (version bump, or a legacy `service_password` change), the password is re-applied together with `service_account` via the SCM `Change` call. Changing `service_account` to a non-built-in account in an apply that sends no password fails closed (see `service_account`): the account is not re-applied passwordlessly, which could clear the stored credential.
 
 Mutually exclusive with `service_password`.
 - `service_password_wo_version` (Number) Version counter for `service_password_wo` rotation. Change this value to rotate the password: when it changes between prior state and plan, the provider re-applies the password via the SCM `Change` call regardless of whether the password value changed. Conventionally starts at 1. Changing only `service_password_wo` without changing this version leaves the stored credential untouched. Removing the version is not a rotation.

@@ -213,6 +213,8 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				Computed:    true,
 				Default:     stringdefault.StaticString("LocalSystem"),
 				Description: "Account under which the service runs. Defaults to LocalSystem.",
+				MarkdownDescription: "Account under which the service runs. Defaults to LocalSystem.\n\n" +
+					"A non-built-in account (anything other than `LocalSystem` or `NT AUTHORITY\\*`) requires a password: creating the service with a non-built-in account and no password is rejected before the service is created. On update, an unchanged account is not re-applied when no password is sent, so unrelated changes leave the stored credential untouched. Changing `service_account` to a non-built-in account in an apply that sends no password fails closed before any host change \u2014 set `service_password_wo` and bump `service_password_wo_version` (or change the legacy `service_password`). Changing to a built-in account needs no password.",
 			},
 			"service_password": schema.StringAttribute{
 				Optional:           true,
@@ -254,6 +256,11 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 					"password content. Rotation is driven exclusively by `service_password_wo_version`: " +
 					"increment the version and re-apply with the new password value. Changing only " +
 					"`service_password_wo` without bumping the version is a no-op.\n\n" +
+					"When a password is sent (version bump, or a legacy `service_password` change), " +
+					"the password is re-applied together with `service_account` via the SCM `Change` " +
+					"call. Changing `service_account` to a non-built-in account in an apply that sends " +
+					"no password fails closed (see `service_account`): the account is not re-applied " +
+					"passwordlessly, which could clear the stored credential.\n\n" +
 					"Mutually exclusive with `service_password`.",
 			},
 			"service_password_wo_version": schema.Int64Attribute{
