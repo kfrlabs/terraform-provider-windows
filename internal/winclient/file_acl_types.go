@@ -344,8 +344,12 @@ func ValidateFileACLInput(input *FileACLInput) error {
 			allow++
 		}
 		// Two rules differing only in rights are a config mistake: the last one
-		// silently wins in authoritative mode.
-		key := strings.ToLower(rule.Identity) + "|" + rule.Type + "|" + rule.Inheritance + "|" + rule.Propagation
+		// silently wins in authoritative mode. The key canonicalises
+		// well-known SID spellings (#629) so BUILTIN\Administrators,
+		// Administrators and S-1-5-32-544 collide here at plan time; every
+		// other spelling pair is caught host-side after SID resolution
+		// (psFileACLSetBody), which is the authoritative layer.
+		key := fileACLIdentityDedupeKey(rule.Identity) + "|" + rule.Type + "|" + rule.Inheritance + "|" + rule.Propagation
 		if seen[key] {
 			return &FileACLError{Resource: "windows_file_acl",
 				Kind: FileACLErrorInvalidInput,
@@ -375,6 +379,68 @@ func ValidateFileACLInput(input *FileACLInput) error {
 		input.PriorRules[i] = rule
 	}
 	return nil
+}
+
+// fileACLWellKnownSIDByName maps well-known trustee spellings (lowercased
+// qualified and bare forms) to their canonical SID for the Go-side
+// duplicate key (#629). Only spellings whose SID is fixed by Windows
+// itself belong here; anything account-specific stays a name key and is
+// deduped host-side after NTAccount translation. Bare forms are the
+// local machine's well-known groups (a bare "Users" cannot denote a
+// domain group), and qualified forms are matched in full, so e.g.
+// DOMAIN\Users never canonicalises to BUILTIN\Users.
+var fileACLWellKnownSIDByName = map[string]string{
+	`builtin\administrators`:   "S-1-5-32-544",
+	"administrators":           "S-1-5-32-544",
+	`builtin\users`:            "S-1-5-32-545",
+	"users":                    "S-1-5-32-545",
+	`builtin\guests`:           "S-1-5-32-546",
+	"guests":                   "S-1-5-32-546",
+	`builtin\backup operators`: "S-1-5-32-551",
+	"backup operators":         "S-1-5-32-551",
+	`builtin\replicator`:       "S-1-5-32-552",
+	"replicator":               "S-1-5-32-552",
+	`builtin\pre-windows 2000 compatible access`: "S-1-5-32-554",
+	"pre-windows 2000 compatible access":         "S-1-5-32-554",
+	`builtin\remote desktop users`:               "S-1-5-32-555",
+	"remote desktop users":                       "S-1-5-32-555",
+	`builtin\network configuration operators`:    "S-1-5-32-556",
+	"network configuration operators":            "S-1-5-32-556",
+	`builtin\incoming`:                           "S-1-5-32-557",
+	"incoming":                                   "S-1-5-32-557",
+	`builtin\performance monitor users`:          "S-1-5-32-558",
+	"performance monitor users":                  "S-1-5-32-558",
+	`builtin\performance log users`:              "S-1-5-32-559",
+	"performance log users":                      "S-1-5-32-559",
+	`builtin\distributed com users`:              "S-1-5-32-562",
+	"distributed com users":                      "S-1-5-32-562",
+	`nt authority\system`:                        "S-1-5-18",
+	"system":                                     "S-1-5-18",
+	`nt authority\local service`:                 "S-1-5-19",
+	"local service":                              "S-1-5-19",
+	`nt authority\network service`:               "S-1-5-20",
+	"network service":                            "S-1-5-20",
+	`nt authority\authenticated users`:           "S-1-5-11",
+	"authenticated users":                        "S-1-5-11",
+	`nt authority\anonymous logon`:               "S-1-5-7",
+	"anonymous logon":                            "S-1-5-7",
+	"everyone":                                   "S-1-1-0",
+}
+
+// fileACLIdentityDedupeKey returns the Go-side duplicate-detection key for
+// one identity (#629): the canonical SID for well-known spellings (raw
+// SID in any case, or a mapped qualified/bare name), otherwise the
+// lowercased raw spelling. Host-side SID resolution in the Set script
+// remains the authoritative dedupe for everything else.
+func fileACLIdentityDedupeKey(identity string) string {
+	id := strings.TrimSpace(identity)
+	if len(id) >= 4 && strings.EqualFold(id[:4], "S-1-") {
+		return "sid:" + strings.ToUpper(id)
+	}
+	if sid, ok := fileACLWellKnownSIDByName[strings.ToLower(id)]; ok {
+		return "sid:" + sid
+	}
+	return "name:" + strings.ToLower(id)
 }
 
 // normaliseFileACLRule validates one rule and fills in its canonical rights and
