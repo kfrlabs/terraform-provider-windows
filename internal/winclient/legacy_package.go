@@ -101,6 +101,10 @@ type LegacyPackageInput struct {
 	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
 
 	// LogPath is the path to the MSI /l*v log or EXE stdout/stderr capture.
+	// A user-supplied path that already exists on the host (including a
+	// directory, or a .out/.err sibling for EXE) fails closed with
+	// invalid_parameter before the installer runs (#623); an empty value
+	// generates a provider-owned path under $env:TEMP\windows_legacy_package.
 	LogPath string `json:"log_path,omitempty"`
 
 	// KeepLog preserves the installer log file after a successful run.
@@ -693,10 +697,47 @@ if ($installerType -eq 'msi') {
 $logDir = Join-Path $env:TEMP 'windows_legacy_package'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logPath = [string]$cfg.log_path
-if ([string]::IsNullOrEmpty($logPath)) {
+$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)
+if (-not $lpUserLogPath) {
   $stamp = (Get-Date).ToString('yyyyMMddHHmmss')
   $safeName = (([string]$cfg.name) -replace '[^A-Za-z0-9._-]', '_')
   $logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')
+}
+
+# 4b) Log ownership guard (#623): a user-supplied log_path is provider-
+# created scratch space only when nothing is there yet. If the path (or,
+# for EXE, its .out/.err redirect siblings) already exists on the host --
+# a pre-existing user file, a directory, or a log retained by a previous
+# failed run -- fail closed with invalid_parameter BEFORE the installer
+# runs, leaving the existing path byte-identical: msiexec /l*v, the EXE
+# stdout/stderr redirects and the merge Set-Content would otherwise
+# overwrite it, and the success cleanup would then delete it. A retry
+# after a failed run therefore fails here until the operator removes or
+# renames the retained log (or picks a different log_path); the error
+# message says so. Auto-generated paths keep the historical behaviour:
+# they live in the provider-owned $env:TEMP\windows_legacy_package
+# directory under a provider-chosen name, so a stale collision there is
+# the provider overwriting its own scratch file, and a retry (new
+# stamp) never collides with a log retained by a failed run.
+# $lpLogOwned records this run's ownership verdict and gates every
+# later deletion of the log / EXE siblings (defence in depth): it only
+# becomes true for a user-supplied path once the candidates are known
+# absent, and is always true for a provider-generated path.
+$lpLogOwned = -not $lpUserLogPath
+if ($lpUserLogPath) {
+  $lpLogCandidates = @($logPath)
+  if ($installerType -eq 'exe') {
+    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')
+  }
+  foreach ($lpLogCandidate in $lpLogCandidates) {
+    if (Test-Path -LiteralPath $lpLogCandidate) {
+      $lpLogKind = if (Test-Path -LiteralPath $lpLogCandidate -PathType Container) { 'directory' } else { 'file' }
+      Emit-Err 'invalid_parameter' ("log_path already exists on the host as a " + $lpLogKind + " and will not be overwritten or deleted: " + $lpLogCandidate + "; remove or rename the existing path (for example a log retained by a previous failed run) or choose a different log_path, then re-apply") @{ log_path = $lpLogCandidate }
+      if ($downloaded) { Remove-LpDownload $installerPath }
+      return
+    }
+  }
+  $lpLogOwned = $true
 }
 
 # 5) Build argument list (install_args_wo travels in the stdin payload
@@ -816,8 +857,13 @@ if ($installerType -eq 'exe') {
       [void]$sb.AppendLine((Get-Content -LiteralPath ($logPath + '.err') -Raw -ErrorAction SilentlyContinue))
     }
     Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue
+    # The .out/.err redirects are provider-created this run (the step 4b
+    # ownership guard rejected pre-existing siblings for a user-supplied
+    # log_path); only delete them when this run owns them (#623).
+    if ($lpLogOwned) {
+      Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue
+    }
   } catch {}
 }
 
@@ -884,12 +930,17 @@ if ($installerType -eq 'exe' -and $entries.Count -gt 1) {
 # 8) Cleanup on success. Unless keep_log is set, the installer log is
 # deleted too: a verbose MSI log records public property values, so it
 # would otherwise persist any secrets passed via install arguments in
-# clear text on the host.
+# clear text on the host. Deletion is gated on $lpLogOwned (step 4b,
+# #623): only a log created by this run is removed -- a path that
+# pre-existed for a user-supplied log_path fails closed before exec and
+# never reaches here, and the gate keeps it that way.
 if ($downloaded -and (Test-Path -LiteralPath $installerPath)) {
   Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
 }
 if (-not $cfg.keep_log) {
-  Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+  if ($lpLogOwned) {
+    Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $e = $entries[0]
