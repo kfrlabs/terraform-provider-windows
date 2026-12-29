@@ -78,7 +78,7 @@ func TestLPCreateScript_LogPathOwnershipGuard623(t *testing.T) {
 	// siblings cannot leak onto the MSI path).
 	lp623AssertOrder(t, guard, []string{
 		`$lpLogCandidates = @($logPath)`,
-		"if ($installerType -eq 'exe') {\n    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')\n  }",
+		"if ($installerType -eq 'exe') {\n    $lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))\n  }",
 		`foreach ($lpLogCandidate in $lpLogCandidates) {`,
 	})
 	if n := strings.Count(guard, `$logPath + '.out'`); n != 1 {
@@ -380,12 +380,17 @@ func TestLPCreateScript_LogPathAbsolutizedBeforeGuard623Round2(t *testing.T) {
 
 	// Guard candidates derive from the absolutized $logPath: exact
 	// three-line EXE block inside the guard (no relative re-derivation).
+	// Each concatenation is parenthesized: in PowerShell the comma
+	// operator binds tighter than '+', so the unparenthesized form
+	// collapsed both siblings into one space-joined candidate (#623 F01).
+	// This substring pin cannot prove PS evaluation semantics; the live
+	// LAB rerun is the proof.
 	guard := lp623Slice(t, body, "if ($lpUserLogPath) {", "# 5) Build argument list")
-	wantCand := "if ($installerType -eq 'exe') {\n    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')\n  }"
+	wantCand := "if ($installerType -eq 'exe') {\n    $lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))\n  }"
 	if !strings.Contains(guard, wantCand) {
 		t.Errorf("guard .out/.err candidates must be exact $logPath concatenations after absolutize, got:\n%s", guard)
 	}
-	if strings.Count(body, `$lpLogCandidates += @($logPath + '.out', $logPath + '.err')`) != 1 {
+	if strings.Count(body, `$lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))`) != 1 {
 		t.Errorf("absolutized .out/.err candidate concatenation must appear exactly once")
 	}
 
