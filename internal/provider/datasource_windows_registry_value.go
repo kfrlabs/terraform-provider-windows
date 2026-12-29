@@ -115,18 +115,18 @@ func (d *windowsRegistryValueDataSource) Schema(ctx context.Context, _ datasourc
 			"value_string": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. **Warning:** `Sensitive` only masks display — the value returned by this data source still persists in state.",
 			},
 			"value_strings": schema.ListAttribute{
 				ElementType: types.StringType,
 				Computed:    true,
 				Sensitive:   true,
-				Description: "Multi-string value for REG_MULTI_SZ. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "Multi-string value for REG_MULTI_SZ. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. **Warning:** `Sensitive` only masks display — the value returned by this data source still persists in state.",
 			},
 			"value_binary": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. **Warning:** `Sensitive` only masks display — the value returned by this data source still persists in state.",
 			},
 			// Read timeout (terraform-plugin-framework-timeouts): bounds the
 			// remote lookup so a stalled session surfaces a timeout

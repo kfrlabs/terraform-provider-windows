@@ -886,9 +886,18 @@ if ($cfg.environment_wo) {
     $lpEnvVars[$prop.Name] = [string]$prop.Value
   }
 }
-foreach ($lpEnvName in $lpEnvVars.Keys) {
-  $envSnapshot[$lpEnvName] = [Environment]::GetEnvironmentVariable($lpEnvName, 'Process')
-  [Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')
+try {
+  foreach ($lpEnvName in $lpEnvVars.Keys) {
+    $envSnapshot[$lpEnvName] = [Environment]::GetEnvironmentVariable($lpEnvName, 'Process')
+    [Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')
+  }
+} catch {
+  # A bad variable name (empty or containing '=') throws mid-loop; restore
+  # every variable already set from the snapshot before emitting the error
+  # so nothing leaks into this persistent PS session (#81, #634 review).
+  foreach ($k in $envSnapshot.Keys) { [Environment]::SetEnvironmentVariable($k, $envSnapshot[$k], 'Process') }
+  Emit-Err 'invalid_parameter' ("failed to set installer environment variable: " + $_.Exception.Message) @{ log_path = $logPath }
+  return
 }
 
 # 6) Execute

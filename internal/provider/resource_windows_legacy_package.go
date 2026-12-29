@@ -506,9 +506,10 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 				Optional:    true,
 				Sensitive:   true,
 				WriteOnly:   true,
-				Description: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged OVER `environment` at installer exec time (write-only wins per key); never persisted in state. Requires environment_wo_version. Bumping the version replaces the package (see environment_wo_version).",
+				Description: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged OVER `environment` at installer exec time (write-only wins per key); never persisted in state. Requires environment_wo_version. Bumping the version replaces the package (see environment_wo_version). The installer process receives these values in its environment and may expose them (for example by logging its environment); the installer log kept on failure — or after success when `keep_log` is true — may therefore contain them.",
 				MarkdownDescription: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged **over** `environment` at installer exec time (write-only wins per key); never persisted in state. Requires `environment_wo_version`.\n\n" +
-					"**Rotation semantics (#634):** bumping `environment_wo_version` forces replacement, mirroring `install_args_wo_version` — unlike the plain `environment` map, which records in place for the next run. The environment is only consumed while the installer process runs, and this resource's Update never reruns the installer (it only refreshes the Uninstall-registry state), so an in-place version bump could not apply the new secret anywhere; replacement is what actually delivers the rotated variables to a fresh installer run. Changing only the write-only values without bumping the version is a no-op.",
+					"**Rotation semantics (#634):** bumping `environment_wo_version` forces replacement, mirroring `install_args_wo_version` — unlike the plain `environment` map, which records in place for the next run. The environment is only consumed while the installer process runs, and this resource's Update never reruns the installer (it only refreshes the Uninstall-registry state), so an in-place version bump could not apply the new secret anywhere; replacement is what actually delivers the rotated variables to a fresh installer run. Changing only the write-only values without bumping the version is a no-op.\n\n" +
+					"**Exposure:** the installer process receives these values in its environment and may expose them (for example by logging its environment). The installer log — kept on failure, and after success when `keep_log` is `true` — may therefore contain values passed via `environment_wo`.",
 				PlanModifiers: []planmodifier.Map{mapplanmodifier.RequiresReplace()},
 				Validators: []validator.Map{
 					mapvalidator.AlsoRequires(path.MatchRoot("environment_wo_version")),
@@ -516,9 +517,10 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 			},
 
 			"environment_wo_version": schema.Int64Attribute{
-				Optional:            true,
-				Description:         "Version counter for environment_wo rotation. Bump the version (and change environment_wo) to replace the package so the installer reruns with the new secret variables. Conventionally starts at 1. Immutable (ForceNew).",
-				MarkdownDescription: "Version counter for `environment_wo` rotation. Bump the version and re-apply with the new values to replace the package, so the installer reruns with the new secret variables. Conventionally starts at `1`. **Immutable (ForceNew)** — see `environment_wo` for why rotation replaces instead of updating in place like the plain `environment` map.",
+				Optional:    true,
+				Description: "Version counter for environment_wo rotation. Bump the version (and change environment_wo) to replace the package so the installer reruns with the new secret variables. Conventionally starts at 1. Immutable (ForceNew). Setting it for the first time — including the first apply after import, which seeds no version — and removing it also plan a replacement.",
+				MarkdownDescription: "Version counter for `environment_wo` rotation. Bump the version and re-apply with the new values to replace the package, so the installer reruns with the new secret variables. Conventionally starts at `1`. **Immutable (ForceNew)** — see `environment_wo` for why rotation replaces instead of updating in place like the plain `environment` map.\n\n" +
+					"**First set, import and removal:** because the modifier is the built-in `RequiresReplace` on a known prior state value, setting the version for the first time also plans a replacement — including the first apply after `terraform import`, which seeds no `environment_wo_version` — and removing it plans a replacement too.",
 				PlanModifiers: []planmodifier.Int64{
 					int64planmodifier.RequiresReplace(),
 				},
@@ -585,6 +587,7 @@ func (r *windowsLegacyPackageResource) Configure(_ context.Context, req resource
 //   - For installer_type=exe, at least one of display_name_pattern or
 //     uninstall_command must be set (plan-time validator below; Create
 //     re-checks as defence in depth).
+//   - environment/environment_wo keys must be non-empty with no '='.
 func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
 		resourcevalidator.ExactlyOneOf(
@@ -596,6 +599,7 @@ func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []res
 		legacyPackageSourceValidator{},
 		legacyPackageDisplayNameMatchValidator{},
 		legacyPackageExeDiscoveryValidator{},
+		legacyPackageEnvironmentKeyValidator{},
 	}
 }
 
@@ -794,6 +798,56 @@ func (v legacyPackageExeDiscoveryValidator) ValidateResource(ctx context.Context
 		resp.Diagnostics.AddAttributeError(path.Root("display_name_pattern"),
 			"EXE installs require display_name_pattern or uninstall_command",
 			"installer_type = \"exe\" requires either display_name_pattern (to locate the install in the Uninstall registry) or uninstall_command (an explicit uninstall command) to be set.")
+	}
+}
+
+// legacyPackageEnvironmentKeyValidator rejects invalid environment
+// variable names in `environment` and `environment_wo` at config-validation
+// time (#634 review): an empty key, or a key containing '=', makes
+// [Environment]::SetEnvironmentVariable throw on the host mid-loop. The
+// host script also guards this (try/catch + snapshot restore before
+// Emit-Err) so every caller — including state/import paths that bypass
+// config validation — stays safe; this validator fails fast with a clear
+// provider-side diagnostic. Unknown/null maps skip validation. Only the
+// key (a variable name, never a value) is named in the diagnostic.
+type legacyPackageEnvironmentKeyValidator struct{}
+
+func (v legacyPackageEnvironmentKeyValidator) Description(_ context.Context) string {
+	return "validates environment/environment_wo keys are non-empty and contain no '='"
+}
+
+func (v legacyPackageEnvironmentKeyValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v legacyPackageEnvironmentKeyValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	for _, attrName := range []string{"environment", "environment_wo"} {
+		var m types.Map
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(attrName), &m)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if m.IsNull() || m.IsUnknown() {
+			continue
+		}
+		keys := make([]string, 0, len(m.Elements()))
+		for k := range m.Elements() {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if k == "" {
+				resp.Diagnostics.AddAttributeError(path.Root(attrName),
+					"Invalid environment variable name",
+					"Environment variable names in `"+attrName+"` must not be empty: [Environment]::SetEnvironmentVariable rejects an empty name on the host.")
+				continue
+			}
+			if strings.Contains(k, "=") {
+				resp.Diagnostics.AddAttributeError(path.Root(attrName),
+					"Invalid environment variable name",
+					"Environment variable name "+fmt.Sprintf("%q", k)+" in `"+attrName+"` must not contain '=': [Environment]::SetEnvironmentVariable rejects such a name on the host.")
+			}
+		}
 	}
 }
 
