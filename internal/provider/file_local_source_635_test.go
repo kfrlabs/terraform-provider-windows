@@ -140,7 +140,7 @@ func TestReadLocalSource635_BoundedConstruction(t *testing.T) {
 			t.Errorf("readLocalSource body missing %q (bounded-read construction regressed)", name)
 		}
 	}
-	if statIdx >= 0 && sizeIdx >= 0 && openIdx >= 0 && !(statIdx < sizeIdx && sizeIdx < openIdx) {
+	if statIdx >= 0 && sizeIdx >= 0 && openIdx >= 0 && (statIdx >= sizeIdx || sizeIdx >= openIdx) {
 		t.Errorf("readLocalSource must Stat and size-check before Open (stat=%d size=%d open=%d)", statIdx, sizeIdx, openIdx)
 	}
 	if limitIdx >= 0 && openIdx >= 0 && limitIdx < openIdx {
