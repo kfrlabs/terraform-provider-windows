@@ -51,6 +51,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_partition` (#619): a Create that fails after the partition
+  was created (for example applying `is_hidden`/`is_active`) now
+  deletes the just-created partition again instead of orphaning it
+  untracked, so an immediate retry is not blocked by a consumed
+  letter/extent. If the rollback also fails, the error reports both
+  failures and identifies the orphaned partition (disk, key, letter,
+  offset, size) for manual removal or re-import. No configuration
+  change is required.
 - `windows_directory` (#618): attribute handling is now a masked
   read-modify-write over the managed bits (hidden/readonly/system)
   instead of rebuilding the attribute set from scratch, so unmanaged

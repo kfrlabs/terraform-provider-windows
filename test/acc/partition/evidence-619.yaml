@@ -1,0 +1,36 @@
+issue: 619
+resource: windows_partition
+tier: A
+tested_commit: 50a98a91ae01286f2d1e5a86010d437414e9fbd1
+branch: fix/issue-619-2612280029
+run_id: null
+lab:
+  controller: null
+  target: null
+  target_os: null
+  terraform_version: null
+scenarios: []
+criteria:
+  - id: C1
+    text: "Unit test: fake partition client Create succeeds + SetFlags fails -> Create diagnostic returned AND (Delete called with created partition identity OR state contains partition), never neither"
+    tier: A
+    verdict: proven_unit
+    proof: "TestPartitionCreate_Handler_SetFlagsFailureRollsBack_619 in internal/provider/resource_windows_partition_test.go, passing in test_report.yaml (status pass, 5077/5077): fake Create succeeds, SetFlags fails; asserted error diagnostic containing the SetFlags error, rolled-back notice and created partition identity (disk-619, PartitionResourceKey(created), drive letter, offset, size), Delete called exactly once with (disk-619, PartitionResourceKey(created)), call sequence create,set_flags,delete, and no state persisted. The criterion by its own text defines proof as this fake-client unit test and the test exercises the production Create handler behaviourally (not a PowerShell script substring pin), so proven_unit per the evidence-610 precedent for Tier A unit-test criteria."
+  - id: C2
+    text: "Unit test: SetFlags fails and rollback Delete also fails -> diagnostic mentions both flag failure and orphaned partition identity"
+    tier: A
+    verdict: proven_unit
+    proof: "TestPartitionCreate_Handler_SetFlagsAndRollbackFailure_619 in internal/provider/resource_windows_partition_test.go, passing in test_report.yaml (status pass, 5077/5077): SetFlags fails and rollback Delete also fails; asserted diagnostics contain BOTH errors, rollback delete failed and remove it manually or re-import guidance plus the orphaned partition identity (disk-619, PartitionResourceKey(created), drive letter, offset, size), Delete attempted exactly once with the created identity, and no state persisted. The criterion by its own text defines proof as this fake-client unit test and the test exercises the production Create handler behaviourally, so proven_unit per the evidence-610 precedent for Tier A unit-test criteria."
+  - id: C3
+    text: "Acceptance/manual: forced Set-Partition failure leaves no new partition on disk (Get-Partition unchanged) and immediate retry succeeds"
+    tier: A
+    verdict: not_proven
+    proof: "No lab scenario ran anywhere (run_report.yaml absent, lab.target null, scenarios [], run_id null). Missing: an authorized lab/manual scenario forcing a real Set-Partition failure and verifying Get-Partition is unchanged with no new partition on disk and an immediate retry succeeding. Tier A disk operations are risk:forbidden on the lab per .opencode/docs/acc-lab.md (partition writes require explicit user authorization, not given for this queue; the conductor brief forbids destructive disk mutations on lab system disks and there is no disposable-disk/VHD fixture in acc-lab.md, so LAB 202/203 system disks stayed untouched). Unit tests alone cannot prove this Tier A Windows-behaviour criterion."
+  - id: C4
+    text: "Happy path unchanged: Create with is_hidden/is_active still converges in one apply"
+    tier: A
+    verdict: proven_unit
+    proof: "TestPartitionCreate_Handler_SetFlagsSucceedsNoRollback_619 and TestPartitionCreate_Handler_FlagsAlreadyMatchNoSetFlags_619 in internal/provider/resource_windows_partition_test.go, plus pre-existing TestPartitionCreate_Handler_HappyPath and TestPartitionCreate_Handler_AppliesConfiguredFlags in the same file, all passing in test_report.yaml (status pass, 5077/5077): when flags differ and SetFlags succeeds there are no error diagnostics, Delete is never called, SetFlags is called exactly once with the created identity, and state is set within the same Create; when flags already match or are unmanaged SetFlags and Delete are never called and state is set. Lab half NOT proven: no real-host one-apply convergence scenario ran (lab.target null, scenarios []; partition writes are risk:forbidden on the lab with no disposable-disk/VHD fixture), so this proven_unit verdict covers only the provider-side happy path asserted by the fake-client tests, not real Windows behaviour."
+closes_allowed: false
+leftovers: []
+notes: "Targeted acceptance was NOT run for this fix: Tier A partition writes are risk:forbidden on the lab per .opencode/docs/acc-lab.md without explicit user authorization (not given), the conductor brief forbids destructive disk mutations on lab system disks and requires no lab contact for rollback proof, and acc-lab.md provides no disposable-disk/VHD fixture. No scenario ran anywhere; LAB 202/203 system disks are untouched. Per the evidence-610 precedent the lab mutation criterion (C3) is not_proven, so closes_allowed is false and the PR must use Refs #619, never Closes #619."
