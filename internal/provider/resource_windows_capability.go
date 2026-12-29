@@ -146,11 +146,11 @@ func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.Schem
 				// must surface as a Read-time error diagnostic, never as
 				// plan-time schema rejection.
 				Computed:    true,
-				Description: "Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending.",
+				Description: "Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending. When the prior state is a known non-Installed state with `restart_pending=false`, the next plan forces an in-place update that re-attempts the idempotent install (the status attributes are planned unknown), so the plan stays non-empty until the capability reaches Installed or the update fails retryably; no update is forced while `restart_pending=true` (reboot the host out-of-band to clear the flag) or when the prior status is null/unknown.",
 			},
 			"restart_pending": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically.",
+				Description: "True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically. While `restart_pending=true` no convergence update is forced (the plan can stay empty until the reboot is cleared); once it clears to false on a non-Installed capability, the next plan forces the re-attempt described under `install_state`.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).

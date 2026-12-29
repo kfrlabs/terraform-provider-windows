@@ -63,9 +63,9 @@ resource "windows_capability" "rsat_dns" {
 
 - `display_name` (String) Human-readable DisplayName reported by Get-WindowsCapability for the capability.
 - `id` (String) Resource identifier; equals the host-returned canonical capability name.
-- `install_state` (String) Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending.
+- `install_state` (String) Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending. When the prior state is a known non-Installed state with `restart_pending=false`, the next plan forces an in-place update that re-attempts the idempotent install (the status attributes are planned unknown), so the plan stays non-empty until the capability reaches Installed or the update fails retryably; no update is forced while `restart_pending=true` (reboot the host out-of-band to clear the flag) or when the prior status is null/unknown.
 - `installed` (Boolean) True exactly when install_state is Installed.
-- `restart_pending` (Boolean) True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically.
+- `restart_pending` (Boolean) True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically. While `restart_pending=true` no convergence update is forced (the plan can stay empty until the reboot is cleared); once it clears to false on a non-Installed capability, the next plan forces the re-attempt described under `install_state`.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`
