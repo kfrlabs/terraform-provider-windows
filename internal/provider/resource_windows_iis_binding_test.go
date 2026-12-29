@@ -256,6 +256,19 @@ func TestWindowsIISBindingResource_Schema(t *testing.T) {
 	if !boolAttr.Optional || !boolAttr.Computed {
 		t.Error("require_sni must be Optional+Computed")
 	}
+	// #632 review (Low 4): the description must disclose the preservation
+	// decision — only bit 0 managed, unmanaged upper bits preserved on
+	// in-place updates and invisible here, full value via the data source.
+	for _, want := range []string{
+		"Only bit 0 is managed",
+		"unmanaged `SslFlags` bits above bit 0",
+		"drift in those upper bits is invisible to this resource",
+		"`windows_iis_binding` data source",
+	} {
+		if !strings.Contains(boolAttr.Description, want) {
+			t.Errorf("require_sni description must mention %q (#632 preservation/drift/DS pointer), got %q", want, boolAttr.Description)
+		}
+	}
 	if a := strAttr("certificate_thumbprint"); a.Computed || !a.Optional {
 		t.Error("certificate_thumbprint must be Optional without Computed (null = no certificate)")
 	}
@@ -1294,6 +1307,38 @@ func TestModelToIISBindingUpdateInput_UnknownThumbprintPrior(t *testing.T) {
 	}
 }
 
+// #632 pin: a known plan require_sni is always forwarded non-nil (managed
+// bit only — unmanaged SslFlags bits above bit 0 are preserved winclient-
+// side from $OldFlags); an unknown plan SNI stays nil, which the winclient
+// Update treats as unmanaged (sentinel: keep observed flags bit-for-bit).
+func TestModelToIISBindingUpdateInput_RequireSNINilContract(t *testing.T) {
+	prior := windowsIISBindingModel{
+		RequireSNI:            types.BoolValue(true),
+		CertificateThumbprint: types.StringNull(),
+		CertificateStoreName:  types.StringValue("My"),
+	}
+	planWith := func(sni types.Bool) windowsIISBindingModel {
+		return windowsIISBindingModel{
+			SiteName:              types.StringValue("web"),
+			RequireSNI:            sni,
+			CertificateThumbprint: types.StringNull(),
+			CertificateStoreName:  types.StringValue("My"),
+		}
+	}
+	in := modelToIISBindingUpdateInput(planWith(types.BoolUnknown()), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI != nil {
+		t.Errorf("unknown plan require_sni must stay nil (unmanaged sentinel path), got %+v", *in.RequireSNI)
+	}
+	in = modelToIISBindingUpdateInput(planWith(types.BoolValue(false)), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI == nil || *in.RequireSNI {
+		t.Errorf("known false require_sni must be forwarded as a non-nil false pointer, got %+v", in.RequireSNI)
+	}
+	in = modelToIISBindingUpdateInput(planWith(types.BoolValue(true)), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI == nil || !*in.RequireSNI {
+		t.Errorf("known true require_sni must be forwarded as a non-nil true pointer, got %+v", in.RequireSNI)
+	}
+}
+
 func TestWindowsIISBindingResource_Delete_HappyPath(t *testing.T) {
 	fc := &fakeIISBindingClient{}
 	r := &windowsIISBindingResource{binding: fc}
@@ -1569,6 +1614,20 @@ func TestWindowsIISBindingResource_ModifyPlan_HostileForcesReplacement(t *testin
 	}
 	if len(resp.Diagnostics.Warnings()) == 0 {
 		t.Error("forced hostile replacement must carry a documenting warning")
+	}
+	// #632 review (Low 3): replacement goes through Create, which writes
+	// exactly the managed SslFlags bit — the warning must say unmanaged
+	// bits above bit 0 are reset, not leave the loss silent.
+	if len(resp.Diagnostics.Warnings()) > 0 {
+		detail := resp.Diagnostics.Warnings()[0].Detail()
+		for _, want := range []string{
+			"Replacement recreates the binding with exactly the managed SslFlags bit (0 or 1 from require_sni)",
+			"unmanaged SslFlags bits above bit 0 on the existing binding are reset",
+		} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("replacement warning must disclose the SslFlags reset, missing %q in %q (#632)", want, detail)
+			}
+		}
 	}
 }
 

@@ -51,6 +51,26 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_iis_binding` (#632): an in-place https update (certificate
+  rotation or `require_sni` toggle) no longer rewrites `SslFlags` from
+  `require_sni` alone. The re-added binding derives its flags from the
+  observed value — only bit 0 (`require_sni`) is replaced, unmanaged
+  bits above it (e.g. the central-certificate-store bit) are preserved,
+  so `sslFlags=3` stays `3` and toggling `require_sni` off yields `2`,
+  not `0`; a nil (unknown-at-plan) `require_sni` on https leaves the
+  flags bit-for-bit unchanged. Preservation is https-only: an in-place
+  http update writes exactly the managed bit (nil maps to `0`) rather
+  than preserving out-of-band http bits. If the `sslFlags` or
+  certificate getters of an https binding fail with the hostile
+  Value-range family, the update now fails loud before mutating
+  anything instead of deriving the re-add flags from a fabricated `0`.
+  A hostile host header still forces delete+create replacement, which
+  recreates the binding with exactly the managed bit and therefore
+  resets unmanaged bits (disclosed in the plan warning). Create still
+  writes exactly `0`/`1`. The resource deliberately exposes no
+  computed `ssl_flags` attribute: the full observed `sslFlags` value
+  remains available read-only via the `windows_iis_binding` data
+  source (`ssl_flags`).
 - `windows_local_group_member` (#631): the group SID is no longer
   interpolated raw into the WQL `-Filter "SID='…'"` strings of the
   tier-2 (CIM) and tier-3 (`net localgroup`) member-enumeration

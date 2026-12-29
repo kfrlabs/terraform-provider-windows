@@ -122,6 +122,14 @@ func (r *windowsIISBindingResource) Schema(ctx context.Context, _ resource.Schem
 // ip_address, port, host_header) are ForceNew; require_sni,
 // certificate_thumbprint and certificate_store_name are updated in place;
 // binding_information is Computed (the canonical "IP:port:hostheader").
+//
+// #632 decision — no computed ssl_flags attribute on this resource: only
+// bit 0 is managed (require_sni), unmanaged bits above it are preserved
+// silently on Update by the winclient derivation, and the full observed
+// value is already exposed read-only by the windows_iis_binding data
+// source (ssl_flags). Adding a Computed attribute here would change the
+// state shape and require a docs regeneration for no managed meaning,
+// so the resource deliberately keeps modelling bit 0 only.
 func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 	return schema.Schema{
 		MarkdownDescription: "Manages one IIS binding on a site on a remote Windows host via SSH and PowerShell " +
@@ -222,7 +230,7 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "Whether the binding requires Server Name Indication (`SslFlags` bit 0). Needs `protocol = \"https\"` and a non-empty `host_header`. Updated in place. Defaults to `false`.",
+				Description: "Whether the binding requires Server Name Indication (`SslFlags` bit 0). Needs `protocol = \"https\"` and a non-empty `host_header`. Updated in place. Defaults to `false`. Only bit 0 is managed: in-place updates preserve any unmanaged `SslFlags` bits above bit 0 (e.g. the central certificate store bit), so drift in those upper bits is invisible to this resource — read the full observed `ssl_flags` value through the `windows_iis_binding` data source to observe it.",
 			},
 
 			"certificate_thumbprint": schema.StringAttribute{
@@ -533,6 +541,9 @@ func (r *windowsIISBindingResource) ConfigValidators(_ context.Context) []resour
 // certificate lost). Replacement deletes then recreates the same identity
 // through the Delete/Create paths, which both tolerate hostile headers via
 // the applicationHost.config fallback (Delete: F06/F11; Create: F20).
+// Replacement recreates the binding through Create, which writes exactly
+// the managed SslFlags bit (0/1 from require_sni), so unmanaged bits
+// above bit 0 are reset — the warning below states this.
 // Deletion runs first (the framework default): the identical listener
 // cannot be created twice, so create-before-destroy would always collide
 // with already_exists/conflict. Plain-header updates are untouched and
@@ -561,7 +572,7 @@ func (r *windowsIISBindingResource) ModifyPlan(ctx context.Context, req resource
 	}
 	resp.Diagnostics.AddWarning(
 		"Hostile host header forces replacement",
-		fmt.Sprintf("The host header %q contains a sequence the WebAdministration cmdlets cannot match internally (backtick, '$()', '${}' or brackets), so the planned in-place change (require_sni/certificate) cannot be applied natively and would fail. Terraform will delete and recreate the binding with the same identity instead; both paths tolerate hostile headers via the applicationHost.config fallback. Deletion runs first because the identical listener cannot be created twice.", hostile),
+		fmt.Sprintf("The host header %q contains a sequence the WebAdministration cmdlets cannot match internally (backtick, '$()', '${}' or brackets), so the planned in-place change (require_sni/certificate) cannot be applied natively and would fail. Terraform will delete and recreate the binding with the same identity instead; both paths tolerate hostile headers via the applicationHost.config fallback. Replacement recreates the binding with exactly the managed SslFlags bit (0 or 1 from require_sni), so any unmanaged SslFlags bits above bit 0 on the existing binding are reset. Deletion runs first because the identical listener cannot be created twice.", hostile),
 	)
 }
 

@@ -1209,7 +1209,7 @@ try {
 			// hashtable), sans the F20 bind/fresh and rollback phases the
 			// miniature omits. $wantedBI stands in for the real body's
 			// earlier assignment so the ordered shape stays parseable.
-			script := bindingScriptVars(in, false) + "\n" +
+			script := bindingScriptVars(in, false, false) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + "\n" +
@@ -1259,6 +1259,53 @@ if ($null -eq $readBack) {
 Emit-OK ($readBack)
 `,
 					psQuote(psEscapeWildcard(s)), psQuote(psEscapeWildcard(s)))
+			return psIISHeader + "\n" + script, nil
+		}},
+		{Name: "representative/iis_binding_update", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
+			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: BoolPtr(true)}
+			// #632 Update miniature: mirrors the real Update $mine capture,
+			// hostile-getter guard and https-gated $NewFlags derivation/fold
+			// (verbatim from the Update script), followed by the shared
+			// SSL pre-check and the three $NewFlags consumers (cmdlet
+			// re-add, XML fallback insert, verification default). The
+			// scan fragment is the real production const, so the
+			// ssl_flags_hostile/cert_hash_hostile tracking parses in
+			// context. $wantedBI stands in for the real body's earlier
+			// assignment so the verification shape stays parseable.
+			script := bindingScriptVars(in, true, true) + "\n" +
+				"if (-not (Ensure-IIS)) { return }\n" +
+				iisBindingScanFragment + "\n" +
+				`$mine = $allBound | Where-Object { $_.site -eq $Name -and $_.protocol -eq $Protocol -and $_.ip -eq $WantedIP -and [int]$_.port -eq $Port -and $_.host_header -eq $WantedHost }
+if (-not $mine) {
+  Emit-Err 'not_found' ('IIS binding ''' + $BindingInfo + ''' (' + $Protocol + ') was not found on site ''' + $Name + ''' on this host.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
+  return
+}
+if ($Protocol -eq 'https' -and ([bool]$mine.ssl_flags_hostile -or [bool]$mine.cert_hash_hostile)) {
+  Emit-Err 'unknown' ('The certificate properties of IIS binding ''' + $BindingInfo + ''' on site ''' + $Name + ''' cannot be read through WebAdministration for this host header (hostile-header read limitation; Value does not fall within the expected range). The binding was found but its certificate/SslFlags state is unknown, so the update was aborted before any change; inspect the site before retrying.') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo }
+  return
+}
+$OldFlags = [int]$mine.ssl_flags
+$OldThumb = [string]$mine.cert_hash
+$OldStore = [string]$mine.cert_store
+if ($OldStore -eq '') { $OldStore = 'My' }
+if ($Protocol -ne 'https') {
+  if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }
+} elseif ($SslFlags -lt 0) {
+  $NewFlags = $OldFlags
+} else {
+  $NewFlags = ($OldFlags -band (-bnot 1)) -bor $SslFlags
+}
+$SslFlags = $NewFlags
+` + "\n" +
+				iisBindingSSLCheckFragment + "\n" +
+				fmt.Sprintf(`$wantedBI = Get-BindingParts $BindingInfo
+New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $NewFlags -ErrorAction Stop
+$newBe.SetAttribute('sslFlags', "$NewFlags")
+$vFlags = $NewFlags
+try { $vFlags = [int]$vBe.sslFlags } catch {}
+Emit-OK @{ ssl_flags = $vFlags }
+`,
+					psQuote(psEscapeWildcard(s)))
 			return psIISHeader + "\n" + script, nil
 		}},
 		{Name: "representative/iis_binding_read", Render: func(s string) (string, error) {
@@ -1498,6 +1545,7 @@ func TestPSParseInlineRepresentativeCoverage(t *testing.T) {
 		"representative/timezone_set",
 		"representative/timezone_set_dst_disabled",
 		"representative/iis_binding_create",
+		"representative/iis_binding_update",
 		"representative/iis_binding_read",
 		"representative/service_create",
 		"representative/service_update",
