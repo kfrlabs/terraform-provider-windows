@@ -1673,3 +1673,115 @@ func TestLegacyPackageModelToInput_MapsDisplayNameMatch(t *testing.T) {
 		t.Errorf("DisplayNamePattern = %q", in.DisplayNamePattern)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// log_path config-vs-plan discrimination (#623 review round 2, M2)
+// ---------------------------------------------------------------------------
+
+// lp623LogPathCaptureClient records the Create input so handler tests can
+// assert exactly which log_path reaches the winclient installer.
+type lp623LogPathCaptureClient struct {
+	createInput winclient.LegacyPackageInput
+	createCalls int
+}
+
+func (f *lp623LogPathCaptureClient) Create(_ context.Context, in winclient.LegacyPackageInput) (*winclient.LegacyPackageState, error) {
+	f.createCalls++
+	f.createInput = in
+	return &winclient.LegacyPackageState{
+		ID:               "{01234567-89AB-CDEF-0123-456789ABCDEF}",
+		ProductID:        "{01234567-89AB-CDEF-0123-456789ABCDEF}",
+		InstalledVersion: "1.0.0",
+		Installed:        true,
+		InstallDate:      "2026-01-15",
+	}, nil
+}
+
+func (f *lp623LogPathCaptureClient) Read(_ context.Context, _ string) (*winclient.LegacyPackageState, error) {
+	return nil, nil
+}
+
+func (f *lp623LogPathCaptureClient) Update(_ context.Context, _ string, _ winclient.LegacyPackageInput) (*winclient.LegacyPackageState, error) {
+	return nil, nil
+}
+
+func (f *lp623LogPathCaptureClient) Delete(_ context.Context, _ string, _ winclient.LegacyPackageInput) error {
+	return nil
+}
+
+// TestLegacyPackageCreate_LogPathConfigDiscrimination623Round2 is the
+// behavioural M2 test at handler level (fake client capturing the Create
+// input, req.Config built via lpStateWith Raw as in the validator tests):
+//
+//   - (a) plan log_path = prior generated TEMP path (UseStateForUnknown
+//     resurrecting state) + config log_path null  => client gets "" so the
+//     host script generates a fresh provider-owned, guard-exempt path.
+//   - (b) config log_path explicit (plan carries the same value, as a real
+//     plan derived from config would) => client gets it verbatim and the
+//     host-side ownership guard applies to it.
+//   - (c) config log_path unknown => client gets "" per the implementation
+//     (configProvided && (IsNull || IsUnknown) discriminates on config).
+func TestLegacyPackageCreate_LogPathConfigDiscrimination623Round2(t *testing.T) {
+	ctx := context.Background()
+	const generatedTEMP = `C:\Windows\TEMP\windows_legacy_package\pkg_install_20260101000000.log`
+	const explicit = `C:\operator\install.log`
+	str := tftypes.String
+	cases := []struct {
+		name         string
+		planLogPath  tftypes.Value
+		configLog    tftypes.Value
+		wantInputLog string
+	}{
+		{
+			name:         "config_null_drops_prior_generated_plan_log_path",
+			planLogPath:  tftypes.NewValue(str, generatedTEMP),
+			configLog:    tftypes.NewValue(str, nil),
+			wantInputLog: "",
+		},
+		{
+			name:         "config_explicit_forwarded_verbatim",
+			planLogPath:  tftypes.NewValue(str, explicit),
+			configLog:    tftypes.NewValue(str, explicit),
+			wantInputLog: explicit,
+		},
+		{
+			name:         "config_unknown_drops_plan_log_path",
+			planLogPath:  tftypes.NewValue(str, generatedTEMP),
+			configLog:    tftypes.NewValue(str, tftypes.UnknownValue),
+			wantInputLog: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &lp623LogPathCaptureClient{}
+			r := &windowsLegacyPackageResource{lp: fake}
+			schemaResp := &resource.SchemaResponse{}
+			r.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+
+			plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
+				"name":           tftypes.NewValue(str, "pkg"),
+				"installer_type": tftypes.NewValue(str, "msi"),
+				"source_path":    tftypes.NewValue(str, `C:\inst.msi`),
+				"log_path":       tc.planLogPath,
+			})}
+			config := tfsdk.Config{Schema: schemaResp.Schema, Raw: lpStateWith(map[string]tftypes.Value{
+				"name":           tftypes.NewValue(str, "pkg"),
+				"installer_type": tftypes.NewValue(str, "msi"),
+				"source_path":    tftypes.NewValue(str, `C:\inst.msi`),
+				"log_path":       tc.configLog,
+			})}
+
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: lpNullRawState()}}
+			r.Create(ctx, resource.CreateRequest{Plan: plan, Config: config}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Create diags: %v", resp.Diagnostics)
+			}
+			if fake.createCalls != 1 {
+				t.Fatalf("fake client calls = %d, want 1", fake.createCalls)
+			}
+			if fake.createInput.LogPath != tc.wantInputLog {
+				t.Errorf("client Create input LogPath = %q, want %q", fake.createInput.LogPath, tc.wantInputLog)
+			}
+		})
+	}
+}

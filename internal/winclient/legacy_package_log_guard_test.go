@@ -156,6 +156,14 @@ func TestLPCreateScript_LogOwnershipGatesDeletions623(t *testing.T) {
 		`Remove-Item -LiteralPath ($logPath + '.out')`,
 		`Remove-Item -LiteralPath ($logPath + '.err')`,
 	})
+	// LOW-B (#623 review round 2): the merge Set-Content write itself —
+	// not only the .out/.err removals — is inside the $lpLogOwned gate.
+	// Exactly one merge write exists in the merge block, and it sits
+	// between the gate opening and the sibling removals (wantMerge above
+	// pins the exact consecutive block). Script-text pin only.
+	if n := strings.Count(merge, "Set-Content -LiteralPath $logPath -Value $sb.ToString()"); n != 1 {
+		t.Errorf("EXE merge must contain exactly one Set-Content write, found %d", n)
+	}
 }
 
 // TestLPCreateScript_GeneratedLogPathStillOwned623 pins the generated-path
@@ -332,6 +340,171 @@ func TestLPCreate_PreExistingLogPathEnvelope623(t *testing.T) {
 			}
 			if le.Context["operation"] != "Create" {
 				t.Errorf("context operation = %q, want Create", le.Context["operation"])
+			}
+		})
+	}
+}
+
+// TestLPCreateScript_LogPathAbsolutizedBeforeGuard623Round2 pins M1 of the
+// #623 review round: $logPath is absolutized exactly once, after the
+// user/generated branches converge, BEFORE the step-4b $lpLogCandidates /
+// Test-Path guard and before Invoke-LpProcess. The .out/.err guard
+// candidates and the EXE redirects are the exact concatenations
+// $logPath + '.out' / $logPath + '.err' on that already-absolutized
+// variable, and the success Emit-OK reports the same $logPath. Script-text
+// pins only: they prove ordering/text, never live Windows behaviour.
+func TestLPCreateScript_LogPathAbsolutizedBeforeGuard623Round2(t *testing.T) {
+	body := lpCreateScript()
+	const absolutize = `$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`
+	if n := strings.Count(body, absolutize); n != 1 {
+		t.Errorf("absolutize statement must appear exactly once, found %d", n)
+	}
+	lp623AssertOrder(t, body, []string{
+		`$logPath = [string]$cfg.log_path`,
+		`$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)`,
+		`if (-not $lpUserLogPath) {`,
+		`$logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')`,
+		absolutize,
+		`# 4b) Log ownership guard (#623)`,
+		`$lpLogOwned = -not $lpUserLogPath`,
+		`$lpLogCandidates = @($logPath)`,
+		`if (Test-Path -LiteralPath $lpLogCandidate) {`,
+		`$argList += '/i'`,
+		`$redirOut = $logPath + '.out'`,
+		`$redirErr = $logPath + '.err'`,
+		`$r = Invoke-LpProcess -FilePath $exe`,
+	})
+
+	// Guard candidates derive from the absolutized $logPath: exact
+	// three-line EXE block inside the guard (no relative re-derivation).
+	guard := lp623Slice(t, body, "if ($lpUserLogPath) {", "# 5) Build argument list")
+	wantCand := "if ($installerType -eq 'exe') {\n    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')\n  }"
+	if !strings.Contains(guard, wantCand) {
+		t.Errorf("guard .out/.err candidates must be exact $logPath concatenations after absolutize, got:\n%s", guard)
+	}
+	if strings.Count(body, `$lpLogCandidates += @($logPath + '.out', $logPath + '.err')`) != 1 {
+		t.Errorf("absolutized .out/.err candidate concatenation must appear exactly once")
+	}
+
+	// Emit-OK reports the absolutized $logPath (same variable, after the
+	// absolutize statement by construction of the ordering above).
+	emitOK := lp623Slice(t, body, "Emit-OK ([ordered]@{", "})\n")
+	if !strings.Contains(emitOK, "log_path") || !strings.Contains(emitOK, "= $logPath") {
+		t.Errorf("Emit-OK must report log_path = $logPath (absolutized), got:\n%s", emitOK)
+	}
+	if idxAbs, idxEmit := strings.Index(body, absolutize), strings.Index(body, "Emit-OK ([ordered]@{"); idxEmit <= idxAbs {
+		t.Errorf("Emit-OK log_path must come after absolutize (abs=%d emit=%d)", idxAbs, idxEmit)
+	}
+}
+
+// TestLPCreateScript_WhitespaceLogPathGeneratedBranch623Round2 pins LOW-A
+// of the #623 review round: user-supplied classification uses
+// [string]::IsNullOrWhiteSpace, so a whitespace-only " " log_path classifies
+// as NOT user-supplied ($lpUserLogPath = $false) and takes the generated
+// TEMP branch, with ownership granted and the guard skipped. Script-text
+// pin only — the " " -> generated-branch consequence is read from the
+// pinned classification + branch, not executed on a host.
+func TestLPCreateScript_WhitespaceLogPathGeneratedBranch623Round2(t *testing.T) {
+	body := lpCreateScript()
+	if strings.Contains(body, `$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`) {
+		t.Errorf("whitespace-only log_path must not be classified via IsNullOrEmpty")
+	}
+	lp623AssertOrder(t, body, []string{
+		`$logPath = [string]$cfg.log_path`,
+		`$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)`,
+		`if (-not $lpUserLogPath) {`,
+		`$logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')`,
+		`$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`,
+		`$lpLogOwned = -not $lpUserLogPath`,
+		`if ($lpUserLogPath) {`,
+	})
+}
+
+// TestLPCreate_RelativeLogPathGuardEnvelope623Round2 is the behavioural
+// (fake-runner) half for M1 with a RELATIVE user log_path: the stdin
+// payload carries the relative path verbatim and the dispatched script
+// absolutizes before the guard, so the host-shaped guard envelope names
+// the absolutized candidate, which surfaces verbatim in the typed
+// invalid_parameter error's message and log_path context.
+//
+// Honesty: the fake runner returns the envelope a host would emit AFTER
+// GetUnresolvedProviderPathFromPSPath resolved the relative path against
+// the session location; no PowerShell ran. The absolutization itself is
+// proven only by the script-shape pins above — live relative-path
+// resolution is a lab scenario (C2/C3 proof gaps), not claimed here.
+func TestLPCreate_RelativeLogPathGuardEnvelope623Round2(t *testing.T) {
+	cases := []struct {
+		name          string
+		installerType string
+		userLogPath   string // relative, as a user might configure
+		candidate     string // absolutized candidate a host would report
+	}{
+		{
+			name:          "msi_relative_log_path",
+			installerType: "msi",
+			userLogPath:   `install.log`,
+			candidate:     `C:\session\install.log`,
+		},
+		{
+			name:          "exe_relative_out_sibling",
+			installerType: "exe",
+			userLogPath:   `logs\tool.log`,
+			candidate:     `C:\session\logs\tool.log.out`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lp := lpNewClient(t)
+			msg := "log_path already exists on the host as a file" +
+				" and will not be overwritten or deleted: " + tc.candidate +
+				"; remove or rename the existing path (for example a log retained by a previous failed run) or choose a different log_path, then re-apply"
+			wantLogPathJSON, err := json.Marshal(tc.userLogPath)
+			if err != nil {
+				t.Fatalf("marshal user log_path: %v", err)
+			}
+			defer stubLPInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+				if !strings.Contains(stdin, `"log_path":`+string(wantLogPathJSON)) {
+					t.Errorf("stdin must carry the relative user log_path %s verbatim, got %q", wantLogPathJSON, stdin)
+				}
+				absIdx := strings.Index(script, `$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`)
+				candIdx := strings.Index(script, `$lpLogCandidates = @($logPath)`)
+				guardIdx := strings.Index(script, `if (Test-Path -LiteralPath $lpLogCandidate) {`)
+				if absIdx < 0 || candIdx < 0 || guardIdx < 0 || !(absIdx < candIdx && candIdx < guardIdx) {
+					t.Errorf("dispatched script must absolutize before candidates/guard (abs=%d cand=%d guard=%d)", absIdx, candIdx, guardIdx)
+				}
+				return lp623ErrEnvelope(t, "invalid_parameter", msg, map[string]string{
+					"log_path": tc.candidate,
+				}), "", nil
+			})()
+
+			in := LegacyPackageInput{
+				Name:          "pkg623r2",
+				InstallerType: tc.installerType,
+				SourcePath:    `C:\pkg623r2-installer.bin`,
+				LogPath:       tc.userLogPath,
+			}
+			if tc.installerType == "exe" {
+				in.DisplayNamePattern = "Pkg623*"
+			}
+			st, err := lp.Create(context.Background(), in)
+			if st != nil {
+				t.Errorf("state must be nil on guard failure, got %+v", st)
+			}
+			if err == nil {
+				t.Fatal("expected invalid_parameter error for relative pre-existing log_path")
+			}
+			if !IsLegacyPackageError(err, "invalid_parameter") {
+				t.Errorf("kind must be invalid_parameter, got %v", err)
+			}
+			var le *LegacyPackageError
+			if !errors.As(err, &le) {
+				t.Fatalf("expected *LegacyPackageError, got %T %v", err, err)
+			}
+			if le.Context["log_path"] != tc.candidate {
+				t.Errorf("context log_path = %q, want absolutized candidate %q", le.Context["log_path"], tc.candidate)
+			}
+			if !strings.Contains(le.Message, tc.candidate) {
+				t.Errorf("message must contain absolutized candidate %q, got %q", tc.candidate, le.Message)
 			}
 		})
 	}
