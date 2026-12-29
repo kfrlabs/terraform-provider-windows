@@ -55,14 +55,19 @@ All notable changes to this project will be documented in this file.
   plan and a later apply step failed (writing setting values,
   activation or verification), the duplicated plan was orphaned on
   the host and repeated failing applies accumulated copies. Settings
-  are now resolved before duplication, and any failure after
-  duplication deletes the duplicated plan again — restoring the
-  previously active plan first when the duplicate was already
-  activated. If that cleanup fails, the error reports
-  `duplicated_plan_guid` and the GUID is recorded in private state
-  so destroy can delete it when inactive (or it can be removed
-  manually with `powercfg /delete <guid>`). No configuration change
-  is required.
+  are now resolved before duplication, and any script-reported
+  failure after duplication deletes the duplicated plan again —
+  restoring the previously active plan first when the duplicate was
+  already activated. If that cleanup fails, the error reports
+  `duplicated_plan_guid` and the provider makes a further best-effort
+  attempt to delete the plan when inactive; on an update the GUID is
+  also recorded in private state so destroy can delete it when
+  inactive. On a first create the GUID cannot persist in private
+  state (no state exists yet), so it can be removed manually with
+  `powercfg /delete <guid>` once inactive. A transport timeout or
+  cancellation mid-script cannot be cleaned up by the script; check
+  `powercfg /list` afterwards and delete any orphaned duplicate
+  manually. No configuration change is required.
 - `windows_partition` (#619): a Create that fails after the partition
   was created (for example applying `is_hidden`/`is_active`) now
   deletes the just-created partition again instead of orphaning it
