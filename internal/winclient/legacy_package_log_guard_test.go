@@ -188,12 +188,15 @@ func TestLPCreateScript_GeneratedLogPathStillOwned623(t *testing.T) {
 		`$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`,
 		`$lpLogOwned = -not $lpUserLogPath`,
 	})
-	// No existence guard or emit may live in log-path resolution: the
-	// guard exists only inside the `if ($lpUserLogPath)` block of step 4b.
+	// No existence guard may live in log-path resolution: the guard
+	// exists only inside the `if ($lpUserLogPath)` block of step 4b. The
+	// absolutize try/catch legitimately emits invalid_parameter here (an
+	// unresolvable log_path spelling, e.g. a nonexistent PSDrive), so pin
+	// the guard's specific message rather than the generic kind.
 	if strings.Contains(resolution, "Test-Path -LiteralPath $lpLogCandidate") {
 		t.Errorf("generated-path resolution must not contain the candidate Test-Path guard, got:\n%s", resolution)
 	}
-	if strings.Contains(resolution, "Emit-Err 'invalid_parameter'") {
+	if strings.Contains(resolution, "log_path already exists on the host") {
 		t.Errorf("generated-path resolution must not contain the guard Emit-Err, got:\n%s", resolution)
 	}
 	// Guard block is entered only for a user-supplied path.
