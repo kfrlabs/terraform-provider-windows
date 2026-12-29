@@ -924,3 +924,431 @@ func TestReadStateBody_MultiDepContinuationStripsColon(t *testing.T) {
 		t.Error("read-state single-dep path ($Matches[1] on DEPENDENCIES key line) must stay as-is")
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Non-built-in account without a password (issue #624 defence-in-depth)
+//
+// Proof honesty: the Go guard tests below are behavioural (the fake runner
+// proves no script is dispatched on the rejected path). The $isBuiltin
+// ordering tests are substring pins on the rendered PowerShell — they
+// prove the guard text exists before the mutating call, never that the
+// host executed it. Host-side SCM/PS behaviour stays lab proof (C1/C4).
+// -----------------------------------------------------------------------------
+
+// TestValidateServiceAccountPassword_Issue624 pins the Go-side guard
+// matrix shared by Create and Update.
+func TestValidateServiceAccountPassword_Issue624(t *testing.T) {
+	cases := []struct {
+		name     string
+		account  string
+		password string
+		wantErr  bool
+	}{
+		{"non-built-in domain + empty password rejected", `DOMAIN\svc-app`, "", true},
+		{"non-built-in dot-local + empty password rejected", `.\svc-app`, "", true},
+		{"padded non-built-in domain + empty password rejected (LOW-1 trim must not weaken)", ` DOMAIN\svc-app `, "", true},
+		{"non-built-in + password passes", `DOMAIN\svc-app`, "secret-624", false},
+		{"LocalSystem + empty passes", `LocalSystem`, "", false},
+		{"localsystem case variant + empty passes", `localsystem`, "", false},
+		{"leading-padded LocalSystem + empty passes (LOW-1 trim)", ` LocalSystem`, "", false},
+		{"trailing-padded LocalSystem + empty passes (LOW-1 trim)", `LocalSystem `, "", false},
+		{"padded both-sides localsystem case variant + empty passes (LOW-1)", ` localsystem `, "", false},
+		{"NT AUTHORITY SYSTEM + empty passes", `NT AUTHORITY\SYSTEM`, "", false},
+		{"NT AUTHORITY LocalService case variant + empty passes", `nt authority\LocalService`, "", false},
+		{"NT AUTHORITY NETWORKSERVICE upper + empty passes", `NT AUTHORITY\NETWORKSERVICE`, "", false},
+		{"leading-padded NT AUTHORITY NetworkService + empty passes (LOW-1 trim)", ` NT AUTHORITY\NetworkService`, "", false},
+		{"padded NT AUTHORITY system case variant + empty passes (LOW-1)", ` nt authority\system `, "", false},
+		{"empty account + empty password passes (Update omission / Create default)", ``, "", false},
+		{"whitespace-only account + empty password passes (trimmed to omission, LOW-1)", `   `, "", false},
+		{"empty account + password rejected (silent no-op rotation, LOW-3)", ``, "secret-624", true},
+		{"whitespace-only account + password rejected (trimmed-empty, LOW-3)", `   `, "secret-624", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := validateServiceAccountPassword(c.account, c.password)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("validateServiceAccountPassword(%q, \"\") = nil, want invalid_parameter", c.account)
+				}
+				if !IsServiceError(err, ServiceErrorInvalidParameter) {
+					t.Errorf("kind = %v, want invalid_parameter (%v)", err, err)
+				}
+				if !errors.Is(err, ErrServiceInvalidParameter) {
+					t.Errorf("errors.Is(ErrServiceInvalidParameter) = false for %v", err)
+				}
+				if !strings.Contains(err.Error(), fmt.Sprintf("%q", strings.TrimSpace(c.account))) {
+					t.Errorf("error must name the (trimmed) account: %s", err.Error())
+				}
+				if strings.TrimSpace(c.account) == "" {
+					// LOW-3 empty-account branch: the message points at the
+					// missing account, not a missing password.
+					if !strings.Contains(err.Error(), "requires an explicit service_account") {
+						t.Errorf("error must require an explicit service_account: %s", err.Error())
+					}
+				} else if !strings.Contains(err.Error(), "requires a password") {
+					t.Errorf("error must name the missing password: %s", err.Error())
+				}
+				if c.password != "" && strings.Contains(err.Error(), c.password) {
+					t.Errorf("error leaks the password: %s", err.Error())
+				}
+			} else if err != nil {
+				t.Errorf("validateServiceAccountPassword(%q, pw-set=%v) = %v, want nil", c.account, c.password != "", err)
+			}
+		})
+	}
+}
+
+// TestCreateUpdate_NonBuiltinWithoutPassword_RejectedBeforeRunner_Issue624:
+// the guard fires in Go BEFORE any script is dispatched — the fake runner
+// (both transport seams) must record zero invocations, for Create and
+// Update alike. This is the behavioural core of the winclient defence.
+func TestCreateUpdate_NonBuiltinWithoutPassword_RejectedBeforeRunner_Issue624(t *testing.T) {
+	// The padded spelling (LOW-1) must still be rejected at entry: the
+	// entry-point trim feeds the same guard, it does not bypass it.
+	accounts := []string{`DOMAIN\svc-app`, `.\svc-app`, `OTHERHOST\svc-other`, ` DOMAIN\svc-app `}
+	for _, account := range accounts {
+		t.Run("Create "+account, func(t *testing.T) {
+			calls := 0
+			restore := stubBothPS(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				calls++
+				return okEnvelope(t, fakeState()), "", nil
+			})
+			defer restore()
+			s := NewServiceClient(newTestClient(t))
+			st, err := s.Create(context.Background(), ServiceInput{
+				Name: "svc", BinaryPath: `C:\svc.exe`, ServiceAccount: account,
+			})
+			if !IsServiceError(err, ServiceErrorInvalidParameter) {
+				t.Fatalf("Create(%q, no password) err = %v, want invalid_parameter", account, err)
+			}
+			if st != nil {
+				t.Errorf("rejected Create must return nil state, got %+v", st)
+			}
+			if calls != 0 {
+				t.Errorf("runner invoked %d times — the #624 guard must reject BEFORE dispatch", calls)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("%q", strings.TrimSpace(account))) {
+				t.Errorf("error must name the rejected (trimmed) account: %s", err.Error())
+			}
+		})
+		t.Run("Update "+account, func(t *testing.T) {
+			calls := 0
+			restore := stubBothPS(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				calls++
+				return okEnvelope(t, fakeState()), "", nil
+			})
+			defer restore()
+			s := NewServiceClient(newTestClient(t))
+			st, err := s.Update(context.Background(), "svc", ServiceInput{
+				ServiceAccount: account,
+			})
+			if !IsServiceError(err, ServiceErrorInvalidParameter) {
+				t.Fatalf("Update(%q, no password) err = %v, want invalid_parameter", account, err)
+			}
+			if st != nil {
+				t.Errorf("rejected Update must return nil state, got %+v", st)
+			}
+			if calls != 0 {
+				t.Errorf("runner invoked %d times — the #624 guard must reject BEFORE dispatch", calls)
+			}
+		})
+	}
+}
+
+// TestCreateUpdate_GuardPassCases_Dispatch_Issue624: the complementary
+// behavioural half — built-in accounts passwordlessly, non-built-in with a
+// password, and the empty-account provider omission (C2 input shape) all
+// pass the Go guard and DO dispatch exactly one script.
+func TestCreateUpdate_GuardPassCases_Dispatch_Issue624(t *testing.T) {
+	cases := []struct {
+		name     string
+		account  string
+		password string
+	}{
+		{"LocalSystem passwordless", `LocalSystem`, ""},
+		{"NT AUTHORITY SYSTEM passwordless", `NT AUTHORITY\SYSTEM`, ""},
+		{"nt authority localsvc case variant passwordless", `nt authority\LocalService`, ""},
+		{"NT AUTHORITY NetworkService passwordless", `NT AUTHORITY\NetworkService`, ""},
+		{"leading-padded LocalSystem passwordless (LOW-1 entry trim)", ` LocalSystem`, ""},
+		{"padded NT AUTHORITY NetworkService case variant passwordless (LOW-1 entry trim)", ` nt authority\networkservice `, ""},
+		{"non-builtin with password", `DOMAIN\svc-app`, "secret-624"},
+		{"empty account omission", ``, ""},
+	}
+	for _, c := range cases {
+		for _, op := range []string{"Create", "Update"} {
+			t.Run(op+" "+c.name, func(t *testing.T) {
+				calls := 0
+				restore := stubBothPS(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+					calls++
+					return okEnvelope(t, fakeState()), "", nil
+				})
+				defer restore()
+				s := NewServiceClient(newTestClient(t))
+				var err error
+				if op == "Create" {
+					_, err = s.Create(context.Background(), ServiceInput{
+						Name: "svc", BinaryPath: `C:\svc.exe`,
+						ServiceAccount: c.account, ServicePassword: c.password,
+					})
+				} else {
+					_, err = s.Update(context.Background(), "svc", ServiceInput{
+						ServiceAccount: c.account, ServicePassword: c.password,
+					})
+				}
+				if err != nil {
+					t.Fatalf("%s err = %v, want guard pass", op, err)
+				}
+				if calls == 0 {
+					t.Errorf("%s guard-pass case never dispatched a script", op)
+				}
+			})
+		}
+	}
+}
+
+// TestCreateUpdate_EmptyAccountWithPassword_RejectedBeforeRunner_Issue624
+// (LOW-3, review round 3): a password with an empty (or whitespace-only,
+// i.e. trimmed-empty) account is rejected invalid_parameter at the client
+// entry points, BEFORE any script is dispatched, for Create and Update
+// alike. Neither script branch consumes a password without an account, so
+// forwarding it would silently no-op the rotation. The complementary
+// omission path (empty account + NO password passes and dispatches) is the
+// "empty account omission" case in
+// TestCreateUpdate_GuardPassCases_Dispatch_Issue624 above.
+func TestCreateUpdate_EmptyAccountWithPassword_RejectedBeforeRunner_Issue624(t *testing.T) {
+	for _, account := range []string{``, `   `} {
+		for _, op := range []string{"Create", "Update"} {
+			t.Run(op+" account="+fmt.Sprintf("%q", account), func(t *testing.T) {
+				calls := 0
+				restore := stubBothPS(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+					calls++
+					return okEnvelope(t, fakeState()), "", nil
+				})
+				defer restore()
+				s := NewServiceClient(newTestClient(t))
+				var st *ServiceState
+				var err error
+				if op == "Create" {
+					st, err = s.Create(context.Background(), ServiceInput{
+						Name: "svc", BinaryPath: `C:\svc.exe`,
+						ServiceAccount: account, ServicePassword: "secret-624",
+					})
+				} else {
+					st, err = s.Update(context.Background(), "svc", ServiceInput{
+						ServiceAccount: account, ServicePassword: "secret-624",
+					})
+				}
+				if !IsServiceError(err, ServiceErrorInvalidParameter) {
+					t.Fatalf("%s(account %q, password set) err = %v, want invalid_parameter (LOW-3)", op, account, err)
+				}
+				if st != nil {
+					t.Errorf("rejected %s must return nil state, got %+v", op, st)
+				}
+				if calls != 0 {
+					t.Errorf("runner invoked %d times — the LOW-3 guard must reject BEFORE dispatch", calls)
+				}
+				if !strings.Contains(err.Error(), "requires an explicit service_account") {
+					t.Errorf("error must require an explicit service_account: %s", err.Error())
+				}
+				if strings.Contains(err.Error(), "secret-624") {
+					t.Errorf("error leaks the password: %s", err.Error())
+				}
+			})
+		}
+	}
+}
+
+// svc624Capture runs fn (a Create or Update) against stubRunInput capture
+// and returns the rendered script + stdin the host would have received.
+func svc624Capture(t *testing.T, fn func(s *ServiceClient) error) (string, string) {
+	t.Helper()
+	var capturedScript, capturedStdin string
+	restore := stubRunInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		capturedScript = script
+		capturedStdin = stdin
+		return okEnvelope(t, fakeState()), "", nil
+	})
+	defer restore()
+	s := NewServiceClient(newTestClient(t))
+	if err := fn(s); err != nil {
+		t.Fatalf("capture op err: %v", err)
+	}
+	if capturedScript == "" {
+		t.Fatal("no script captured")
+	}
+	return capturedScript, capturedStdin
+}
+
+// assertPSGuardBefore asserts the #624 PowerShell guard text exists and
+// precedes the named mutating call in the rendered script. PIN ONLY: this
+// proves script text/ordering, not host execution (see section header).
+func assertPSGuardBefore(t *testing.T, script, mutation string) {
+	t.Helper()
+	const guardExpr = `$isBuiltin = ($account -ieq 'LocalSystem') -or ($account -like 'NT AUTHORITY\*')`
+	gi := strings.Index(script, guardExpr)
+	if gi < 0 {
+		t.Fatalf("script missing the $isBuiltin guard expression:\n%s", firstContainingLine(script, "isBuiltin"))
+	}
+	guardLine := firstContainingLine(script, "refusing to apply it passwordlessly")
+	if !strings.Contains(guardLine, "Emit-Err 'invalid_parameter'") {
+		t.Errorf("guard line must Emit-Err invalid_parameter, got: %s", guardLine)
+	}
+	mi := strings.Index(script, mutation)
+	if mi < 0 {
+		t.Fatalf("script missing mutation %q", mutation)
+	}
+	if gi > mi {
+		t.Errorf("$isBuiltin guard (offset %d) must precede %q (offset %d)", gi, mutation, mi)
+	}
+	// The guard's Emit-Err line must also precede the mutation.
+	if gLineIdx := strings.Index(script, "refusing to apply it passwordlessly"); gLineIdx < 0 || gLineIdx > mi {
+		t.Errorf("guard Emit-Err must precede %q", mutation)
+	}
+}
+
+// TestServiceScripts_PSGuardPins_Issue624 pins the host-side guard in the
+// rendered Create/Update scripts (regression pins, not host proof) and the
+// C4 script shapes: built-in passwordless Create keeps the sc.exe obj=
+// branch; a password-sent Update keeps Win32_Service.Change; the
+// empty-account omission (C2) renders `$account = ”` with both credential
+// branches gated on a non-empty $account.
+func TestServiceScripts_PSGuardPins_Issue624(t *testing.T) {
+	t.Run("Create LocalSystem passwordless keeps sc.exe obj= branch (C4 pin)", func(t *testing.T) {
+		script, stdin := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Create(context.Background(), ServiceInput{
+				Name: "svc", BinaryPath: `C:\svc.exe`, ServiceAccount: "LocalSystem",
+			})
+			return err
+		})
+		assertPSGuardBefore(t, script, "New-Service @args")
+		if !strings.Contains(script, `$account = 'LocalSystem'`) {
+			t.Errorf("script must carry the quoted built-in account: %s", firstContainingLine(script, "$account"))
+		}
+		if !strings.Contains(script, "& sc.exe config $name obj= $account") {
+			t.Errorf("built-in passwordless Create must keep the sc.exe obj= branch:\n%s", firstContainingLine(script, "obj="))
+		}
+		if stdin != "\n" {
+			t.Errorf("passwordless Create stdin = %q, want a single newline (empty password line)", stdin)
+		}
+	})
+
+	t.Run("Create padded LocalSystem is trimmed before quoting (LOW-1 pin)", func(t *testing.T) {
+		// PIN ONLY (script text): the entry trim must feed the script the
+		// canonical spelling, because the PowerShell $isBuiltin guard is
+		// padding-sensitive. The behavioural half (guard pass + dispatch)
+		// is TestCreateUpdate_GuardPassCases_Dispatch_Issue624.
+		script, _ := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Create(context.Background(), ServiceInput{
+				Name: "svc", BinaryPath: `C:\svc.exe`, ServiceAccount: " LocalSystem ",
+			})
+			return err
+		})
+		if !strings.Contains(script, `$account = 'LocalSystem'`) {
+			t.Errorf("padded input must render the trimmed $account literal: %s", firstContainingLine(script, "$account"))
+		}
+		if strings.Contains(script, `' LocalSystem '`) {
+			t.Errorf("script must not carry the padded account spelling:\n%s", firstContainingLine(script, "LocalSystem"))
+		}
+	})
+
+	t.Run("Update NT AUTHORITY NetworkService passwordless keeps sc.exe obj= branch (C4 pin)", func(t *testing.T) {
+		script, stdin := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Update(context.Background(), "svc", ServiceInput{
+				ServiceAccount: `NT AUTHORITY\NetworkService`,
+			})
+			return err
+		})
+		assertPSGuardBefore(t, script, "Set-Service @setArgs")
+		if !strings.Contains(script, `$account  = 'NT AUTHORITY\NetworkService'`) {
+			t.Errorf("script must carry the quoted built-in account: %s", firstContainingLine(script, "$account  ="))
+		}
+		if !strings.Contains(script, "& sc.exe config $name obj= $account") {
+			t.Errorf("built-in passwordless Update must keep the sc.exe obj= branch")
+		}
+		if stdin != "\n" {
+			t.Errorf("passwordless Update stdin = %q, want a single newline", stdin)
+		}
+	})
+
+	t.Run("Update empty account omission gates both credential branches (C2 pin)", func(t *testing.T) {
+		script, _ := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Update(context.Background(), "svc", ServiceInput{
+				Description: "new description",
+			})
+			return err
+		})
+		assertPSGuardBefore(t, script, "Set-Service @setArgs")
+		if !strings.Contains(script, `$account  = ''`) {
+			t.Errorf("omission input must render an empty $account: %s", firstContainingLine(script, "$account  ="))
+		}
+		if !strings.Contains(script, "if ($account -and $password)") {
+			t.Errorf("Change branch must stay gated on a non-empty $account")
+		}
+		if !strings.Contains(script, "} elseif ($account) {") {
+			t.Errorf("obj= branch must stay gated on a non-empty $account")
+		}
+	})
+
+	t.Run("Update non-builtin with password keeps Win32_Service.Change (C4 pin)", func(t *testing.T) {
+		const secret = "Rotat3d#PWD!624"
+		script, stdin := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Update(context.Background(), "svc", ServiceInput{
+				ServiceAccount: `DOMAIN\svc-app`, ServicePassword: secret,
+			})
+			return err
+		})
+		assertPSGuardBefore(t, script, "Set-Service @setArgs")
+		wantChange := "Invoke-CimMethod -InputObject $svcCim -MethodName Change -Arguments @{ StartName = $account; StartPassword = $password }"
+		if !strings.Contains(script, wantChange) {
+			t.Errorf("password-sent Update must keep the Change call with StartName+StartPassword:\n%s", firstContainingLine(script, "Invoke-CimMethod"))
+		}
+		if strings.Contains(script, secret) {
+			t.Errorf("password must never appear in the script body")
+		}
+		if !strings.Contains(stdin, secret) {
+			t.Errorf("password must travel on stdin, got %q", stdin)
+		}
+	})
+
+	t.Run("Create non-builtin with password keeps credential branch (C4 pin)", func(t *testing.T) {
+		script, _ := svc624Capture(t, func(s *ServiceClient) error {
+			_, err := s.Create(context.Background(), ServiceInput{
+				Name: "svc", BinaryPath: `C:\svc.exe`,
+				ServiceAccount: `DOMAIN\svc-app`, ServicePassword: "secret-624",
+			})
+			return err
+		})
+		assertPSGuardBefore(t, script, "New-Service @args")
+		if !strings.Contains(script, "if ($account -and $password)") {
+			t.Errorf("Create credential branch must stay gated on account+password")
+		}
+	})
+}
+
+// TestUpdate_PSGuardEnvelope_MapsToInvalidParameter_Issue624: when the host
+// PowerShell guard fires, its Emit-Err 'invalid_parameter' envelope maps to
+// a typed invalid_parameter ServiceError. The fake runner returns the exact
+// envelope shape the PS guard emits (the password is sent here so the Go
+// guard passes and dispatch reaches the fake host) — this proves the
+// envelope->kind mapping, not host PS execution.
+func TestUpdate_PSGuardEnvelope_MapsToInvalidParameter_Issue624(t *testing.T) {
+	restore := stubBothPS(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return errEnvelope(t, "invalid_parameter",
+			`service_account 'DOMAIN\svc-app' is not a built-in account (LocalSystem, NT AUTHORITY\*) and requires a password; refusing to apply it passwordlessly`), "", nil
+	})
+	defer restore()
+
+	s := NewServiceClient(newTestClient(t))
+	_, err := s.Update(context.Background(), "svc", ServiceInput{
+		ServiceAccount: `DOMAIN\svc-app`, ServicePassword: "secret-624",
+	})
+	if !IsServiceError(err, ServiceErrorInvalidParameter) {
+		t.Fatalf("PS guard envelope err = %v, want invalid_parameter", err)
+	}
+	if !strings.Contains(err.Error(), "requires a password") {
+		t.Errorf("mapped error must surface the guard message: %s", err.Error())
+	}
+	if strings.Contains(err.Error(), "secret-624") {
+		t.Errorf("mapped error leaks the password: %s", err.Error())
+	}
+}

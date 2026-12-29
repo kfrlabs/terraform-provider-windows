@@ -51,6 +51,22 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_service` (#624): every update used to re-apply the service
+  account with `sc.exe config obj=` and no password for non-built-in
+  accounts, which could clear the stored credential. An unchanged
+  `service_account` is now omitted from updates that send no password,
+  so unrelated changes (for example a description-only update) leave
+  the stored account and credential untouched. Changing
+  `service_account` to a non-built-in account without sending a
+  password (`service_password_wo` with a `service_password_wo_version`
+  bump, or a changed legacy `service_password`) now fails closed
+  before any host change, and the winclient refuses to apply a
+  non-built-in account passwordlessly on create and update
+  (`invalid_parameter`) before any service is created or mutated.
+  Changing the account to a built-in account (`LocalSystem`,
+  `NT AUTHORITY\*`) still needs no password. Configurations that
+  change `service_account` to a non-built-in account must now supply
+  its password on the same apply.
 - `windows_legacy_package` (#623): a user-supplied `log_path` that
   already exists on the host (for `exe`, a `.out`/`.err` sibling too,
   or a directory at `log_path`) now fails closed with
