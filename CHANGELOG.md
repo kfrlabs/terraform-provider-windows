@@ -51,6 +51,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_eventlog` (#621): destroy with `restore_on_destroy` now
+  verifies the restore read-back against the captured snapshot —
+  maximum size (tolerating host rounding), retention/`LogMode`,
+  enabled and log file path (tolerating `%SystemRoot%` expansion) —
+  mirroring the apply verification, instead of reporting success on
+  write+readback alone. If the host does not reflect the captured
+  values (for example a Group Policy refresh races `SaveChanges`),
+  destroy fails with an `unknown` error carrying `policy_override`
+  in its context and the resource and its snapshot remain in state
+  for a retry, instead of silently discarding the snapshot. No
+  configuration change is required.
 - `windows_power_plan` (#620): when `create_if_missing` duplicated a
   plan and a later apply step failed (writing setting values,
   activation or verification), the duplicated plan was orphaned on
