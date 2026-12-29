@@ -2005,6 +2005,7 @@ func TestReadTaskStateClassification_Issue626(t *testing.T) {
 	body := psSTHeader[start:end]
 	for _, needle := range []string{
 		"ObjectNotFound",
+		"CmdletizationQuery_NotFound",
 		"No matching MSFT_ScheduledTask objects found",
 		"Emit-Err 'permission_denied'",
 		"Emit-Err 'unknown' $msg @{ task_name = $TaskName; task_path = $TaskPath }",
@@ -2022,7 +2023,7 @@ func TestReadTaskStateClassification_Issue626(t *testing.T) {
 	iNotFound := strings.Index(body, "ObjectNotFound")
 	iPerm := strings.Index(body, "Emit-Err 'permission_denied'")
 	iUnknown := strings.Index(body, "Emit-Err 'unknown'")
-	if !(iNotFound >= 0 && iNotFound < iPerm && iPerm < iUnknown) {
+	if iNotFound < 0 || iPerm <= iNotFound || iUnknown <= iPerm {
 		t.Errorf("classification order wrong: notFound@%d perm@%d unknown@%d", iNotFound, iPerm, iUnknown)
 	}
 }

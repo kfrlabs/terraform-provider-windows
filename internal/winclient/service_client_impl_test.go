@@ -1387,7 +1387,7 @@ func TestReadServiceStateClassification_Issue626(t *testing.T) {
 			iThrow = iSvc + rel
 		}
 	}
-	if !(iSvc >= 0 && iSvc < iNotFound && iNotFound < iThrow) {
+	if iSvc < 0 || iNotFound <= iSvc || iThrow <= iNotFound {
 		t.Errorf("classification order wrong: get@%d notFound@%d throw@%d", iSvc, iNotFound, iThrow)
 	}
 }
