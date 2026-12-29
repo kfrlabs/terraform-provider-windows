@@ -22,9 +22,12 @@
 //	                             a non-empty update plan (status unknown);
 //	                             restart_pending=true / Installed / null or
 //	                             unknown status force nothing; composes with
-//	                             the case-only name fold; imported Staged
-//	                             state forces via the same path; destroy
-//	                             (null plan) is a no-op
+//	                             the case-only name fold; convergence also
+//	                             composes with a genuine rename and with real
+//	                             source/limit_access changes (planned values
+//	                             preserved verbatim, fold ineligible);
+//	                             imported Staged state forces via the same
+//	                             path; destroy (null plan) is a no-op
 //	Read                       — happy, drift (nil + NotPresent), transitional
 //	                             states kept, unknown state, timeouts deadline
 //	Update                     — happy in-place, name fallback, error, warning,
@@ -1057,6 +1060,161 @@ func TestCapabilityModifyPlan_622ConvergenceMatrix(t *testing.T) {
 	}), nullRaw)
 	if got.DisplayName.IsUnknown() || got.InstallState.ValueString() != "Staged" {
 		t.Errorf("null state must leave the plan untouched, got %+v", got)
+	}
+}
+
+// ModifyPlan (#622, convergence x genuine-config-change): the convergence
+// forcing must compose correctly with real config changes, not just with
+// an unchanged config and a case-only name spelling.
+//
+//   - Genuine rename (planned name differs from the state name beyond
+//     case) + Staged/restart_pending=false: the planned name survives
+//     verbatim, so the RequiresReplace classification stays intact --
+//     the case fold must not downgrade a real rename to an in-place
+//     update -- while the four status attributes are still marked
+//     unknown.
+//   - Real source (resp. limit_access) change combined with a case-only
+//     planned name and a Staged/restart_pending=false prior state: the
+//     case fold is ineligible (its "no other configured attribute
+//     changes" guard fails on the source resp. limit_access conjunct),
+//     so the planned name keeps the config spelling and
+//     source/limit_access keep their planned values verbatim, while the
+//     status attributes are still marked unknown.
+//
+// The planned name/source/limit_access values are asserted explicitly,
+// not only the unknown-ness of the status attributes, so a regression
+// that restored state values over the planned config values fails here
+// even if the status blanking still happens. runMP fails the subtest on
+// any error diagnostic, pinning "no error" for every case.
+func TestCapabilityModifyPlan_622ConvergenceWithConfigChanges(t *testing.T) {
+	schemaDef := capabilityTestSchema(t)
+	ctx := context.Background()
+	r := &windowsCapabilityResource{}
+
+	// obj mirrors the matrix helper above: defaults are the converging
+	// Staged/false shape; per-case overrides set the planned/state
+	// config values under test. Planned status attributes start known
+	// (equal to the prior state), so blanking them to unknown is an
+	// observable effect of ModifyPlan, not of the input fixture.
+	obj := func(overrides map[string]tftypes.Value) tftypes.Value {
+		vals := map[string]tftypes.Value{
+			"id":              capStrVal(capTestName),
+			"name":            capStrVal(capTestName),
+			"limit_access":    capBoolVal(false),
+			"display_name":    capStrVal("OpenSSH Server"),
+			"installed":       capBoolVal(false),
+			"install_state":   capStrVal("Staged"),
+			"restart_pending": capBoolVal(false),
+		}
+		for k, v := range overrides {
+			vals[k] = v
+		}
+		return capabilityObj(t, vals)
+	}
+
+	runMP := func(planRaw, stateRaw tftypes.Value) windowsCapabilityModel {
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", capDiagStrings(resp.Diagnostics))
+		}
+		var m windowsCapabilityModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+
+	statusUnknown := func(m windowsCapabilityModel) bool {
+		return m.DisplayName.IsUnknown() && m.Installed.IsUnknown() &&
+			m.InstallState.IsUnknown() && m.RestartPending.IsUnknown()
+	}
+
+	cases := []struct {
+		name       string
+		plan       map[string]tftypes.Value
+		state      map[string]tftypes.Value
+		wantName   string
+		wantSource string
+		wantLimit  bool
+	}{
+		{
+			name: "genuine rename + Staged/false preserves planned name (replacement intact)",
+			plan: map[string]tftypes.Value{
+				"name":            capStrVal("Rsat.Dns.Tools~~~~0.0.1.0"),
+				"source":          capStrVal(`C:\FoD`),
+				"limit_access":    capBoolVal(true),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			state: map[string]tftypes.Value{
+				"source":          capStrVal(`C:\FoD`),
+				"limit_access":    capBoolVal(true),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			wantName:   "Rsat.Dns.Tools~~~~0.0.1.0",
+			wantSource: `C:\FoD`,
+			wantLimit:  true,
+		},
+		{
+			name: "source change + case-only name + Staged/false is fold-ineligible",
+			plan: map[string]tftypes.Value{
+				"name":            capStrVal("openssh.server~~~~0.0.1.0"),
+				"source":          capStrVal(`C:\FoD-new`),
+				"limit_access":    capBoolVal(false),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			state: map[string]tftypes.Value{
+				"source":          capStrVal(`C:\FoD-old`),
+				"limit_access":    capBoolVal(false),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			wantName:   "openssh.server~~~~0.0.1.0",
+			wantSource: `C:\FoD-new`,
+			wantLimit:  false,
+		},
+		{
+			name: "limit_access change + case-only name + Staged/false is fold-ineligible",
+			plan: map[string]tftypes.Value{
+				"name":            capStrVal("openssh.server~~~~0.0.1.0"),
+				"source":          capStrVal(`C:\FoD`),
+				"limit_access":    capBoolVal(true),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			state: map[string]tftypes.Value{
+				"source":          capStrVal(`C:\FoD`),
+				"limit_access":    capBoolVal(false),
+				"install_state":   capStrVal("Staged"),
+				"restart_pending": capBoolVal(false),
+			},
+			wantName:   "openssh.server~~~~0.0.1.0",
+			wantSource: `C:\FoD`,
+			wantLimit:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runMP(obj(tc.plan), obj(tc.state))
+			if got.Name.IsNull() || got.Name.IsUnknown() || got.Name.ValueString() != tc.wantName {
+				t.Errorf("planned name must be preserved verbatim as %q (not folded/restored to state %q), got %v", tc.wantName, capTestName, got.Name)
+			}
+			if got.Source.IsNull() || got.Source.IsUnknown() || got.Source.ValueString() != tc.wantSource {
+				t.Errorf("planned source must be preserved verbatim as %q, got %v", tc.wantSource, got.Source)
+			}
+			if got.LimitAccess.IsNull() || got.LimitAccess.IsUnknown() || got.LimitAccess.ValueBool() != tc.wantLimit {
+				t.Errorf("planned limit_access must be preserved verbatim as %v, got %v", tc.wantLimit, got.LimitAccess)
+			}
+			if !statusUnknown(got) {
+				t.Errorf("converging prior state must blank status attrs to unknown, got %+v", got)
+			}
+		})
 	}
 }
 
