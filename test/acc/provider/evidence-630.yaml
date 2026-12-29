@@ -1,0 +1,49 @@
+issue: 630
+resource: provider
+tier: B
+tested_commit: b695439e4b6c2889e4f9a44de225e585e2933188
+branch: fix/issue-630-2612291007
+run_id: "2612291026"
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: LAB 202 (172.18.122.202, LAB-WIN-01)
+  target_os: 'Windows Server 2025, PowerShell 5.1.26100.33438, WORKGROUP (LAB-WIN-01)'
+  terraform_version: null
+scenarios:
+  - {id: 01-c1-svc13260-notfound, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 02-c2-embedded-1326-not-auth, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 03-c3-genuine-logon-failure-auth, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 04-c4-every-row-positive-nearmiss, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 05-lifecycle-guard-ps-load-classify-cleanup, criterion: guard-lifecycle, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 06-idempotence-guard-rerun-identical, criterion: guard-idempotence, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 07-forbidden-real-ad-bind-not-executed, criterion: null, status: skipped, verified_on_202: false, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Classifier unit tests: 'Cannot find an object with identity: CN=svc-13260' classifies as not_found, not authentication_failed."
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 01-c1-svc13260-notfound (run_report.yaml: status pass, verified_on_202 true, verified_on_203 false; target LAB 202 per conductor brief) executed the hash-pinned shipped classifier (SHA256 0e2397e638fcef499517ce47d309c980c341b73796f45d64262950b0490fd187) under Windows PowerShell 5.1.26100.33438 on LAB-WIN-01: log shows "PASS c1-svc-13260 got=not_found msg=Cannot find an object with identity: CN=svc-13260" (plus trailing-comma DN and run-unique variants). Corroborated by scenario 04 near-miss-c1-identity-svc-13260 and unit test TestActiveDirectoryClassify_TableDriven/authentication_failed/near-miss-c1-identity-svc-13260 in internal/winclient/active_directory_test.go (test_report.yaml: pass).'
+  - id: C2
+    text: "Messages with 1326 embedded in a longer digit string (13260, 21326) or in a hostname do not classify as authentication_failed."
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 02-c2-embedded-1326-not-auth (pass, verified_on_202 true, verified_on_203 false) on LAB 202 PS 5.1 with the same hash-pinned shipped classifier: 21326 identity -> not_found, dc1326 hostname/identity (dc1326, dc1326.lab.priv, run-unique variants) -> not_found, dc1326 inside unable-to-contact messages -> server_unreachable, Win32 error 13260 / 13261 / error 1326x / 1326tfacc -> unknown; never authentication_failed. Corroborated by scenario 04 near-misses and unit subtests near-miss-embedded-leading-digit-21326, near-miss-embedded-in-hostname-dc1326, near-miss-hostname-dc1326-lab, near-miss-win32-error-13260, near-miss-trailing-letter-1326x. Residual (recorded honestly, judged non-blocking against the criteria/proposal as written): \b1326\b still matches delimiter-separated forms such as svc-1326 or dc-1326, because hyphen/dot are word boundaries; issue C3 and the proposal require a standalone 1326 token to match via \b1326\b, so that trade-off is inherent to the specified fix and is not credited as proven absent.'
+  - id: C3
+    text: "Genuine logon-failure messages still classify as authentication_failed: 'Logon failure: unknown user name or bad password', a message carrying standalone '1326', and one carrying 0x8007052e."
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 03-c3-genuine-logon-failure-auth (pass, verified_on_202 true, verified_on_203 false) on LAB 202 PS 5.1 with hash-pinned shipped classifier: "PASS c3-logon-failure-wording got=authentication_failed msg=Logon failure: unknown user name or bad password", standalone-1326 forms (Logon failure (1326), Win32 error 1326, error 1326, run-unique) -> authentication_failed, and Win32 error 0x8007052e (lower and upper case) -> authentication_failed. Corroborated by scenario 04 positives and unit subtests positive-logon-failure-wording, positive-standalone-1326-parenthesised, positive-win32-error-1326, positive-error-1326, positive-hex-0x8007052e.'
+  - id: C4
+    text: "Existing active_directory classifier tests pass; a table-driven test pins every row against at least one positive and one near-miss message."
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 04-c4-every-row-positive-nearmiss (pass, verified_on_202 true, verified_on_203 false) on LAB 202 PS 5.1 executed all 39 table cases (CASES=39, RESULT PASS criterion=C4) against the hash-pinned shipped classifier with an in-script gate failing if any of the 7 rows lacks >=1 positive or >=1 near-miss. Unit corroboration in test_report.yaml (status pass, 48/48): TestActiveDirectoryClassify_TableDriven in internal/winclient/active_directory_test.go enforces the same >=1 positive + >=1 near-miss per row in-test, plus pre-existing TestActiveDirectoryClassify_AcceptableRangeIsInvalidInput and the full internal/winclient package pass.'
+closes_allowed: true
+leftovers: []
+notes:
+  - 'Target deviation per conductor brief: LAB 202 (172.18.122.202, LAB-WIN-01) was the lab target, NOT LAB 203; run_report.yaml records verified_on_202: true and verified_on_203: false for scenarios 01-06, reproduced verbatim above. No claim of verification on 203 is made.'
+  - 'Proof mechanism: scenarios 01-06 dot-source classify-active-directory.shipped.ps1 extracted verbatim from internal/winclient/active_directory.go at tested_commit b695439e4b6c2889e4f9a44de225e585e2933188, hash-pinned on LAB 202 (SHA256 0e2397e638fcef499517ce47d309c980c341b73796f45d64262950b0490fd187, printed and matched in every run log), and assert Classify-ActiveDirectory return kinds under real PowerShell 5.1.26100.33438 (-match/.NET regex) with throwaway string literals only. This asserts the classifier core on Windows, not merely script text. Upload route was OpenChamber -> LAB 201 LAB_DIR -> LAB 202, with PS steps executed direct OpenChamber -> 202 via -EncodedCommand; file-hash identity is the pin (recorded in run_report.yaml execution_route).'
+  - 'Scenario 07-forbidden-real-ad-bind-not-executed was documented risk=forbidden and skipped (status skipped): a real AD bind risks account lockout and was explicitly forbidden by the criteria constraints. It is not relied on as proof for any criterion; C1-C4 rest on scenarios 01-04 plus unit tests.'
+  - 'findings.yaml for run 2612291026 was absent (not present under work/fix-630/acc/provider/2612291026/); no findings evidence was used. Attempt 1 in run_report.yaml failed at the 201->202 scp transfer (infra, provider not reached) and was superseded by attempt 2 (6 pass, 0 fail); cleanup done with leftovers [] on LAB 201 and LAB 202.'
+  - 'Residual reviewer note (non-blocking, recorded honestly): \b1326\b still matches delimiter-separated svc-1326 (hyphen/dot are word boundaries), so a delimiter-separated identity/hostname fragment containing a standalone 1326 token can still classify as authentication_failed. Judged against the issue criteria and proposal as written, which require standalone 1326 to match auth (C3) via \b1326\b mirroring domain_membership; the embedded-without-boundary cases in C2 (13260, 21326, dc1326, 1326x) are proven not-auth above. A stricter identity/hostname exclusion beyond \b is not proven and is not claimed.'
+  - 'terraform_version is null: no Terraform apply/plan was executed for scenarios 01-06 (pure PS classifier proof; provider.tf was context only and not applied), so no Terraform version is recorded in run_report.yaml and none is invented here. Unit proof: test_report.yaml status pass, 48 passed / 0 failed, Docker golang:1.26, covering TestActiveDirectoryClassify_TableDriven subtests for C1-C4 in internal/winclient/active_directory_test.go.'
