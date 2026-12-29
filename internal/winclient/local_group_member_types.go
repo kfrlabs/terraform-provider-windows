@@ -4,7 +4,7 @@
 //
 // File layout (this file only — no helpers):
 //
-//	LocalGroupMemberErrorKind  — string enum of typed error categories (8 kinds)
+//	LocalGroupMemberErrorKind  — string enum of typed error categories (9 kinds)
 //	LocalGroupMemberError      — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors            — pre-constructed *LocalGroupMemberError for errors.Is
 //	LocalGroupMemberInput      — parameters consumed by ClientLocalGroupMember.Add

@@ -133,7 +133,14 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			"`unsupported_on_domain_controller` when `DomainRole >= 4`, because membership changes " +
 			"there apply to the whole domain. Run against a member server or workstation instead. " +
 			"State already recorded against a domain controller must be removed with " +
-			"`terraform state rm` after checking the membership in Active Directory.",
+			"`terraform state rm` after checking the membership in Active Directory.\n\n" +
+			"~> **Malformed SIDs in state:** A malformed group or member SID recorded in state " +
+			"or supplied via an import ID fails with `invalid_input` before any host contact. " +
+			"Refresh keeps the prior state, and destroy also fails closed with `invalid_input`, " +
+			"so the membership cannot be removed until the malformed SID is fixed (e.g. " +
+			"`group_sid` in state) or the resource is removed from state. Remedy: correct the " +
+			"malformed SID in state (e.g. `group_sid`), or remove the resource with " +
+			"`terraform state rm` and re-import with a valid SID or group/member names.",
 
 		Attributes: map[string]schema.Attribute{
 
