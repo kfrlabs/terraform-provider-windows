@@ -158,7 +158,9 @@ function Read-TaskState([string]$TaskName, [string]$TaskPath) {
     # dropping the resource.
     $cat = ''
     try { $cat = [string]$_.CategoryInfo.Category } catch {}
-    if ($cat -eq 'ObjectNotFound' -or $msg -match 'No matching MSFT_ScheduledTask objects found' -or $msg -match 'No MSFT_ScheduledTask objects found') {
+    $fid = ''
+    try { $fid = [string]$_.FullyQualifiedErrorId } catch {}
+    if ($cat -eq 'ObjectNotFound' -or $fid -match 'CmdletizationQuery_NotFound' -or $msg -match 'No matching MSFT_ScheduledTask objects found' -or $msg -match 'No MSFT_ScheduledTask objects found') {
       Emit-OK $null
       return
     }
