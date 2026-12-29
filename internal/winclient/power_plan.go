@@ -265,9 +265,18 @@ $Settings = @@SETTINGS@@
 }
 `
 
-// ppApplyBody resolves the desired plan (duplicating the template when
-// requested and absent), writes the configured AC/DC values, activates the
-// plan and verifies by re-reading. Placeholders, all rendered by Go:
+// ppApplyBody resolves settings first, then resolves the desired plan
+// (duplicating the template when requested and absent), writes the
+// configured AC/DC values, activates the plan and verifies by re-reading.
+// Resolution runs BEFORE /duplicatescheme because it does not depend on
+// the effective plan GUID: a bad setting therefore fails without
+// allocating (and orphaning) a duplicated plan on the host (#620). Any
+// failure after duplication removes the just-duplicated plan
+// ($removeDuplicatedPlan: restore the previously active plan first when
+// the duplicate was already activated, then powercfg /delete
+// $duplicated; cleanup is best-effort and never masks the original
+// error) and reports duplicated_plan_guid in the Emit-Err context as a
+// backstop. Placeholders, all rendered by Go:
 // @@PLANGUID@@ (psQuote'd canonical GUID), @@TEMPLATEGUID@@ (psQuote'd,
 // used only for /duplicatescheme), @@CREATEIFMISSING@@ ($true/$false),
 // @@RESTORE@@ ($true/$false: restore mode removes snapshot-absent (nil)
@@ -289,25 +298,26 @@ $Settings = @@SETTINGS@@
 $Restore = @@RESTORE@@
 
 & {
+  $duplicated = ''
+  $previousActive = ''
+  $duplicatedActivated = $false
+  $removeDuplicatedPlan = {
+    if ([string]::IsNullOrEmpty($duplicated)) { return }
+    try {
+      if ($duplicatedActivated -and -not [string]::IsNullOrEmpty($previousActive)) {
+        $null = & $PowerCfg /setactive $previousActive 2>&1 | Out-String
+      }
+      $null = & $PowerCfg /delete $duplicated 2>&1 | Out-String
+    } catch { }
+  }
   try {
     if (-not (Test-Path -LiteralPath $PowerCfg -ErrorAction Stop)) { Emit-Err 'unsupported' ('powercfg.exe is not available on the target host: ' + $PowerCfg) @{ step = 'preflight' }; return }
     $machineId = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid
     $all = @(Get-PowerPlans)
     $known = @{}
     foreach ($p in $all) { $known[[string]$p.guid] = $p }
-    $effective = $PlanGuid.ToLowerInvariant()
-    $duplicated = ''
-    if (-not $known.ContainsKey($effective)) {
-      if (-not $CreateIfMissing) { Emit-Err 'plan_not_found' ('power plan ' + $PlanGuid + ' was not found on the target host') @{ step = 'preflight'; plan = $PlanGuid }; return }
-      try {
-        $dupOut = & $PowerCfg /duplicatescheme $TemplateGuid 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { Emit-Err 'plan_not_found' ('powercfg /duplicatescheme failed (exit {0}): {1}' -f $LASTEXITCODE, $dupOut.Trim()) @{ step = 'duplicate'; plan = $PlanGuid }; return }
-        $dm = [regex]::Match($dupOut, '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
-        if (-not $dm.Success) { Emit-Err 'unknown' ('powercfg /duplicatescheme did not report a new plan GUID: ' + $dupOut.Trim()) @{ step = 'duplicate'; plan = $PlanGuid }; return }
-        $effective = $dm.Groups[1].Value.ToLowerInvariant()
-        $duplicated = $effective
-      } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'duplicate'; plan = $PlanGuid }; return }
-    }
+    $prevActiveList = @($all | Where-Object { $_.is_active })
+    if ($prevActiveList.Count -gt 0) { $previousActive = [string]$prevActiveList[0].guid }
     $aliasTable = Get-PowerAliasTable $PowerCfg
     $resolved = @()
     foreach ($s in $Settings) {
@@ -319,25 +329,38 @@ $Restore = @@RESTORE@@
       if ($def.Count -eq 0) { Emit-Err 'setting_not_found' ('power setting ' + [string]$s.Setting + ' is unknown to the target host') @{ step = 'resolve'; setting = [string]$s.Setting }; return }
       $resolved += [ordered]@{ subgroup = $subGuid; setting = $setGuid; ac = $s.AC; dc = $s.DC }
     }
+    $effective = $PlanGuid.ToLowerInvariant()
+    if (-not $known.ContainsKey($effective)) {
+      if (-not $CreateIfMissing) { Emit-Err 'plan_not_found' ('power plan ' + $PlanGuid + ' was not found on the target host') @{ step = 'preflight'; plan = $PlanGuid }; return }
+      try {
+        $dupOut = & $PowerCfg /duplicatescheme $TemplateGuid 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { Emit-Err 'plan_not_found' ('powercfg /duplicatescheme failed (exit {0}): {1}' -f $LASTEXITCODE, $dupOut.Trim()) @{ step = 'duplicate'; plan = $PlanGuid }; return }
+        $dm = [regex]::Match($dupOut, '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})')
+        if (-not $dm.Success) { Emit-Err 'unknown' ('powercfg /duplicatescheme did not report a new plan GUID: ' + $dupOut.Trim()) @{ step = 'duplicate'; plan = $PlanGuid }; return }
+        $effective = $dm.Groups[1].Value.ToLowerInvariant()
+        $duplicated = $effective
+      } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'duplicate'; plan = $PlanGuid }; return }
+    }
     foreach ($r in $resolved) {
       if ($null -ne $r.ac) {
         $w = & $PowerCfg /setacvalueindex $effective $r.subgroup $r.setting ([int64]$r.ac) 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting }; return }
+        if ($LASTEXITCODE -ne 0) { & $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting; duplicated_plan_guid = $duplicated }; return }
       } elseif ($Restore) {
         Remove-PowerSettingValue $effective $r.subgroup 'AC' $r.setting
       }
       if ($null -ne $r.dc) {
         $w = & $PowerCfg /setdcvalueindex $effective $r.subgroup $r.setting ([int64]$r.dc) 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) { Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting }; return }
+        if ($LASTEXITCODE -ne 0) { & $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed (exit {0}): {1}' -f $LASTEXITCODE, $w.Trim()) @{ step = 'set'; setting = $r.setting; duplicated_plan_guid = $duplicated }; return }
       } elseif ($Restore) {
         Remove-PowerSettingValue $effective $r.subgroup 'DC' $r.setting
       }
     }
+    $duplicatedActivated = $true
     $a = & $PowerCfg /setactive $effective 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { Emit-Err (Classify-PowerPlan $a) ('powercfg /setactive failed (exit {0}): {1}' -f $LASTEXITCODE, $a.Trim()) @{ step = 'activate'; plan = $effective }; return }
+    if ($LASTEXITCODE -ne 0) { & $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $a) ('powercfg /setactive failed (exit {0}): {1}' -f $LASTEXITCODE, $a.Trim()) @{ step = 'activate'; plan = $effective; duplicated_plan_guid = $duplicated }; return }
     $back = @(Get-PowerPlans)
     $live = @($back | Where-Object { $_.is_active })
-    if ($live.Count -eq 0 -or ([string]$live[0].guid -ne $effective)) { Emit-Err 'unknown' ('power plan change did not take effect: active plan is not ' + $effective) @{ step = 'verify'; plan = $effective }; return }
+    if ($live.Count -eq 0 -or ([string]$live[0].guid -ne $effective)) { & $removeDuplicatedPlan; Emit-Err 'unknown' ('power plan change did not take effect: active plan is not ' + $effective) @{ step = 'verify'; plan = $effective; duplicated_plan_guid = $duplicated }; return }
     $vals = @()
     $restoreWarnings = @()
     foreach ($r in $resolved) {
@@ -346,9 +369,10 @@ $Restore = @@RESTORE@@
       try {
         if ($Restore -or ($null -ne $r.ac)) { $ac = Read-PowerSettingValue $effective $r.subgroup 'AC' $r.setting }
         if ($Restore -or ($null -ne $r.dc)) { $dc = Read-PowerSettingValue $effective $r.subgroup 'DC' $r.setting }
-      } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'verify'; setting = $r.setting }; return }
+      } catch { & $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'verify'; setting = $r.setting; duplicated_plan_guid = $duplicated }; return }
       if (($null -ne $r.ac -and $ac -ne [int64]$r.ac) -or ($null -ne $r.dc -and $dc -ne [int64]$r.dc)) {
-        Emit-Err 'unknown' ('power setting change did not take effect for ' + $r.setting) @{ step = 'verify'; setting = $r.setting }
+        & $removeDuplicatedPlan
+        Emit-Err 'unknown' ('power setting change did not take effect for ' + $r.setting) @{ step = 'verify'; setting = $r.setting; duplicated_plan_guid = $duplicated }
         return
       }
       if ($Restore -and (($null -eq $r.ac -and $null -ne $ac) -or ($null -eq $r.dc -and $null -ne $dc))) {
@@ -357,7 +381,10 @@ $Restore = @@RESTORE@@
       $vals += [ordered]@{ subgroup_guid = $r.subgroup; setting_guid = $r.setting; ac_value = $ac; dc_value = $dc }
     }
     Emit-OK ([ordered]@{ machine_id = [string]$machineId; plan_guid = $effective; plan_name = [string]$live[0].name; duplicated_plan_guid = $duplicated; settings = $vals; restore_warnings = $restoreWarnings })
-  } catch { Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'apply' } }
+  } catch {
+    if ($null -ne $removeDuplicatedPlan) { try { & $removeDuplicatedPlan } catch { } }
+    Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'apply'; duplicated_plan_guid = $duplicated }
+  }
 }
 `
 

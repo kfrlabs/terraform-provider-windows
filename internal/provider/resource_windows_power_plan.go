@@ -435,6 +435,7 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 
 	state, err := r.pp.Apply(ctx, in)
 	if err != nil {
+		recordPowerPlanDuplicatedGUIDFromError(ctx, r.pp, resp.Private.GetKey, resp.Private.SetKey, err)
 		addPowerPlanDiag(&resp.Diagnostics, "Error creating Windows power plan", err)
 		return
 	}
@@ -628,6 +629,7 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 
 	live, err := r.pp.Apply(ctx, in)
 	if err != nil {
+		recordPowerPlanDuplicatedGUIDFromError(ctx, r.pp, resp.Private.GetKey, resp.Private.SetKey, err)
 		addPowerPlanDiag(&resp.Diagnostics, "Error updating Windows power plan", err)
 		return
 	}
@@ -1133,6 +1135,29 @@ func updatePowerPlanOwnedPlan(ctx context.Context, client winclient.WindowsPower
 	}
 	snap.OwnedPlanGUID = owned
 	return setPowerPlanSnapshot(ctx, setKey, snap)
+}
+
+// recordPowerPlanDuplicatedGUIDFromError is the #620 backstop for a
+// failed Apply: the apply script deletes a just-duplicated plan itself
+// and reports its GUID in the Emit-Err context, which the winclient
+// envelope plumbing surfaces as duplicated_plan_guid on the typed
+// error. If that script-side cleanup itself failed, persisting the GUID
+// here (via updatePowerPlanOwnedPlan, preserving any snapshot already
+// written to the response store) lets a later Delete remove the plan
+// when inactive; if the cleanup succeeded, the recorded GUID names a
+// missing plan and Delete's cleanup stays an idempotent no-op. The
+// recording is best-effort: a failure never masks the original Apply
+// error, whose diagnostic already carries the GUID for manual cleanup.
+func recordPowerPlanDuplicatedGUIDFromError(ctx context.Context, client winclient.WindowsPowerPlanClient, getKey func(context.Context, string) ([]byte, diag.Diagnostics), setKey func(context.Context, string, []byte) diag.Diagnostics, err error) {
+	var pe *winclient.PowerPlanError
+	if !errors.As(err, &pe) || pe == nil {
+		return
+	}
+	guid := strings.TrimSpace(pe.Context["duplicated_plan_guid"])
+	if !winclient.IsPowerPlanGUID(guid) {
+		return
+	}
+	_ = updatePowerPlanOwnedPlan(ctx, client, getKey, setKey, strings.ToLower(guid))
 }
 
 // powerPlanSnapshotEntryKey identifies one snapshot entry by its
