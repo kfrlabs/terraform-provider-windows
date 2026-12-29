@@ -11,6 +11,7 @@ import (
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -183,6 +184,19 @@ func TestIISBindingDSSchema_Attributes(t *testing.T) {
 	}
 	if cc, ok := pa.(computedChecker); !ok || !cc.IsComputed() {
 		t.Error("protocol must be Computed (always populated in state)")
+	}
+	// #632 review (Low 4): ssl_flags is the only place the full observed
+	// value (unmanaged upper bits included) is visible — the description
+	// must say the resource manages only bit 0, preserves the upper bits
+	// in place, and that upper-bit drift is invisible on the resource.
+	sfAttr, ok := resp.Schema.Attributes["ssl_flags"].(datasourceschema.Int64Attribute)
+	if !ok {
+		t.Fatalf("ssl_flags is %T, want Int64Attribute", resp.Schema.Attributes["ssl_flags"])
+	}
+	for _, want := range []string{"bit 0", "`require_sni`", "preserve les bits superieurs", "invisibles sur la ressource"} {
+		if !strings.Contains(sfAttr.MarkdownDescription, want) {
+			t.Errorf("ssl_flags description must mention %q (#632 DS observability), got %q", want, sfAttr.MarkdownDescription)
+		}
 	}
 }
 

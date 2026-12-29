@@ -1130,8 +1130,8 @@ func TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits(t *testing.T) {
 	// bits above bit 0 (e.g. the central certificate store bit, flags=3)
 	// survive an in-place certificate/SNI update instead of being
 	// rewritten from the managed bit alone (0/1). Toggling require_sni
-	// off on flags=3 must yield 2, not 0 (Go-side mirror in
-	// TestIISBindingEffectiveSslFlags).
+	// off on flags=3 must yield 2, not 0. The script pins below are the
+	// source of truth (no Go-side mirror helper is kept).
 	defer stubIISBindingManagementPath(22)()
 	var gotScript string
 	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
@@ -1153,6 +1153,11 @@ func TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits(t *testing.T) {
 		"SetAttribute('sslFlags', \"$NewFlags\")", // XML fallback insert path
 		"$vFlags = $NewFlags",                     // verification default
 		"$SslFlags = 1",                           // managed bit for require_sni=true
+		// #632 review (https-only gate): preservation applies on https
+		// only; http writes exactly the managed bit (nil -> 0).
+		"if ($Protocol -ne 'https') {",
+		"if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }",
+		"} elseif ($SslFlags -lt 0) {",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("update script missing %q (#632 unmanaged-bit preservation)", want)
@@ -1219,7 +1224,10 @@ func TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched(t *testing.T) {
 	}
 	for _, want := range []string{
 		"$SslFlags = -1",
-		"if ($SslFlags -lt 0) { $NewFlags = $OldFlags }",
+		// https nil branch keeps $OldFlags bit-for-bit; the http gate
+		// ahead of it maps nil to exactly 0 (#632 review).
+		"if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }",
+		"} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags",
 		"-SslFlags $NewFlags",
 		"SetAttribute('sslFlags', \"$NewFlags\")",
 		"$vFlags = $NewFlags",
@@ -1242,9 +1250,157 @@ func TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched(t *testing.T) {
 	// placed before the sentinel is set would read the script-scoped
 	// previous value instead.
 	sentinelIdx := strings.Index(gotScript, "$SslFlags = -1")
-	branchIdx := strings.Index(gotScript, "if ($SslFlags -lt 0) { $NewFlags = $OldFlags }")
+	branchIdx := strings.Index(gotScript, "} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags")
 	if sentinelIdx < 0 || branchIdx < 0 || sentinelIdx >= branchIdx {
 		t.Errorf("nil-RequireSNI update script must set the $SslFlags = -1 sentinel before the $OldFlags branch (sentinel=%d branch=%d) (#632)", sentinelIdx, branchIdx)
+	}
+}
+
+// #632 review (Low 2): preservation is https-only. An http Update must
+// write exactly the managed bit — a nil RequireSNI maps to 0 through the
+// http gate instead of keeping $OldFlags bit-for-bit (which could smuggle
+// bit 0 past the https-only validation) and out-of-band http bits are
+// never preserved into the re-add. The https-side pins above only ever
+// generate https scripts; this test generates real http Update scripts
+// (nil and explicit false) and pins the gate order: the http branch must
+// precede the https nil branch and the $OldFlags derivation, so neither
+// can run for http. Script pins prove the generated text and branch
+// order; the host behaviour itself stays with the acceptance scenario.
+func TestIISBindingUpdate_HTTPGateWritesManagedBitOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sni        *bool
+		wantAssign string
+	}{
+		{"http nil RequireSNI", nil, "$SslFlags = -1"},
+		{"http explicit false", BoolPtr(false), "$SslFlags = 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer stubIISBindingManagementPath(22)()
+			var gotScript string
+			restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+				gotScript = script
+				return iisBindingOK(t, map[string]any{
+					"protocol": "http", "binding_information": "*:80:",
+					"ip_address": "*", "port": 80, "host_header": "",
+					"ssl_flags": 0, "require_sni": false,
+					"certificate_thumbprint": "", "certificate_store_name": "",
+				}), "", nil
+			})
+			defer restore()
+
+			in := IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, RequireSNI: tc.sni}
+			c := iisBindingNewClient(t)
+			if _, err := c.Update(context.Background(), in); err != nil {
+				t.Fatalf("http update must reach script dispatch: %v", err)
+			}
+			for _, want := range []string{
+				"$Protocol = 'http'",
+				tc.wantAssign,
+				"if ($Protocol -ne 'https') {",
+				"if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }",
+				"-SslFlags $NewFlags",
+				"SetAttribute('sslFlags', \"$NewFlags\")",
+				"$vFlags = $NewFlags",
+				// The hostile-getter guard stays https-only too: http
+				// keeps the silent scan defaults (no flags meaning).
+				"if ($Protocol -eq 'https' -and ([bool]$mine.ssl_flags_hostile -or [bool]$mine.cert_hash_hostile)) {",
+			} {
+				if !strings.Contains(gotScript, want) {
+					t.Errorf("http update script missing %q (#632 https-only gate)", want)
+				}
+			}
+			// Gate order: http branch < https nil branch < derivation.
+			// If evaluation reached the derivation for http, unmanaged
+			// http bits would be preserved into the re-add.
+			httpIdx := strings.Index(gotScript, "if ($Protocol -ne 'https') {")
+			nilIdx := strings.Index(gotScript, "} elseif ($SslFlags -lt 0) {")
+			deriveIdx := strings.Index(gotScript, "($OldFlags -band (-bnot 1)) -bor $SslFlags")
+			if httpIdx < 0 || nilIdx < 0 || deriveIdx < 0 {
+				t.Fatalf("http gate pins must all be present (http=%d nil=%d derive=%d) (#632)", httpIdx, nilIdx, deriveIdx)
+			}
+			if !(httpIdx < nilIdx && nilIdx < deriveIdx) {
+				t.Errorf("http gate (%d) must precede the https nil branch (%d) and the derivation (%d) (#632)", httpIdx, nilIdx, deriveIdx)
+			}
+			for _, absent := range []string{
+				"-SslFlags $SslFlags",
+				"SetAttribute('sslFlags', \"$SslFlags\")",
+				"$vFlags = $SslFlags",
+			} {
+				if strings.Contains(gotScript, absent) {
+					t.Errorf("http update script must not re-add with the raw $SslFlags, found %q (#632)", absent)
+				}
+			}
+		})
+	}
+}
+
+// #632 review (BLOCKING): the scan must not fabricate ssl_flags=0 /
+// cert_hash=” for $mine when the sslFlags/certificateHash getters throw
+// the hostile Value-range family — Update has to fail loud (mirroring
+// Get-BindingData) before deriving $NewFlags, instead of silently
+// rewriting the re-add (and any restore) from fabricated values. The
+// scan records the failure per entry (ssl_flags_hostile /
+// cert_hash_hostile, family-scoped detection like $flagsHostile); other
+// entries keep the F12/F13 scan tolerance.
+func TestIISBindingUpdate_FailsLoudOnHostileScanGetters(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if _, err := c.Update(context.Background(), iisBindingCreateInput()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		// Scan-side per-entry tracking (family-scoped, like Get-BindingData).
+		"$scFlagsHostile = $false",
+		"$scFlagsHostile = $true",
+		"$scCertHostile = $false",
+		"$scCertHostile = $true",
+		"ssl_flags_hostile   = $scFlagsHostile",
+		"cert_hash_hostile   = $scCertHostile",
+		// Update-side $mine guard: https only, loud hostile-header
+		// limitation, aborted before any change.
+		"if ($Protocol -eq 'https' -and ([bool]$mine.ssl_flags_hostile -or [bool]$mine.cert_hash_hostile)) {",
+		"hostile-header read limitation; Value does not fall within the expected range",
+		"certificate/SslFlags state is unknown, so the update was aborted before any change",
+		"Emit-Err 'unknown'",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("update script missing %q (#632 hostile-getter guard)", want)
+		}
+	}
+	// Order pin: the guard must sit after $mine is resolved but before
+	// $OldFlags is captured and $NewFlags derived — a guard placed after
+	// the capture would still read the fabricated scan values.
+	guardIdx := strings.Index(gotScript, "[bool]$mine.ssl_flags_hostile")
+	captureIdx := strings.Index(gotScript, "$OldFlags = [int]$mine.ssl_flags")
+	deriveIdx := strings.Index(gotScript, "($OldFlags -band (-bnot 1)) -bor $SslFlags")
+	if guardIdx < 0 || captureIdx < 0 || deriveIdx < 0 {
+		t.Fatalf("guard/capture/derive pins must all be present (guard=%d capture=%d derive=%d)", guardIdx, captureIdx, deriveIdx)
+	}
+	if !(guardIdx < captureIdx && captureIdx < deriveIdx) {
+		t.Errorf("hostile-getter guard (%d) must precede $OldFlags capture (%d) and derivation (%d) (#632)", guardIdx, captureIdx, deriveIdx)
+	}
+	// The scan fragment itself keeps the F13 per-site tolerance and the
+	// non-hostile defaults for other entries (guard lives in Update).
+	// Both getters must classify only the hostile Value-range /
+	// Input-format family (mirroring Get-BindingData's $flagsHostile /
+	// $certHostile): a different getter error must not set the flag and
+	// silently re-enable derivation from the fabricated default.
+	for _, want := range []string{
+		"$scFlagsHostile", "$scCertHostile", "ssl_flags_hostile", "cert_hash_hostile",
+		"if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $scFlagsHostile = $true }",
+		"if ([string]$_.Exception.Message -match 'Value does not fall within the expected range|Input string was not in a correct format') { $scCertHostile = $true }",
+	} {
+		if !strings.Contains(iisBindingScanFragment, want) {
+			t.Errorf("scan fragment missing %q (#632 hostile-getter tracking)", want)
+		}
 	}
 }
 
