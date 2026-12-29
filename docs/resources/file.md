@@ -113,8 +113,8 @@ variable "license" { sensitive = true }
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
 - `attributes` (Set of String) File attributes to enforce: hidden, readonly, archive, system, temporary. Attributes not listed here (e.g. not-content-indexed) are left untouched.
-- `content` (String) Inline text content, written using `encoding`. Stored in state.
-- `content_base64` (String) Base64-encoded binary content. Stored in state.
+- `content` (String, Sensitive) Inline text content, written using `encoding`. Stored in state. Sensitive: masked in plan/apply output, but the plain value still persists in state — for secrets use `content_wo` with `content_wo_version`, which is never persisted to state or plan.
+- `content_base64` (String, Sensitive) Base64-encoded binary content. Stored in state. Sensitive: masked in plan/apply output, but the plain value still persists in state — for secrets use `content_base64_wo` with `content_wo_version`, which is never persisted to state or plan.
 - `content_base64_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only base64 content: never persisted to state or plan. Requires `content_wo_version`.
 - `content_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only inline text content: never persisted to state or plan. Requires `content_wo_version`.
 - `content_wo_version` (String) Arbitrary version token for write-only content. Terraform cannot diff a write-only value, so bumping this token is what triggers a rewrite.
