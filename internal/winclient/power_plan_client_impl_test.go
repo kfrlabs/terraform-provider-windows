@@ -1248,7 +1248,7 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 	if knownIdx := idx("$known[[string]$p.guid] = $p"); knownIdx > pre {
 		t.Errorf("$known snapshot (at %d) must precede the plan_not_found preflight (at %d)", knownIdx, pre)
 	}
-	if !(pre < aliasIdx && aliasIdx < resolvedIdx && resolvedIdx < dupGuardIdx && dupGuardIdx < dup) {
+	if pre >= aliasIdx || aliasIdx >= resolvedIdx || resolvedIdx >= dupGuardIdx || dupGuardIdx >= dup {
 		t.Errorf("F5 ordering preflight (%d) -> resolution (%d/%d) -> duplication guard (%d) -> /duplicatescheme (%d) violated", pre, aliasIdx, resolvedIdx, dupGuardIdx, dup)
 	}
 	// Cleanup helper: defined once, guarded, restores the previous active
@@ -1296,8 +1296,9 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 	if n := strings.Count(got, "$exitCode = $LASTEXITCODE"); n != 4 {
 		t.Errorf("want 4 $exitCode = $LASTEXITCODE captures (duplicatescheme, set AC, set DC, activate), got %d", n)
 	}
-	if dupOutIdx := idx("$dupOut = & $PowerCfg /duplicatescheme $TemplateGuid 2>&1 | Out-String"); !(dupOutIdx < idx("$exitCode = $LASTEXITCODE") && idx("$exitCode = $LASTEXITCODE") < idx("if ($exitCode -ne 0) {")) {
-		t.Errorf("duplicatescheme exit code (at %d) must be captured immediately after /duplicatescheme (at %d), before the exit check", idx("$exitCode = $LASTEXITCODE"), dupOutIdx)
+	captureIdx := idx("$exitCode = $LASTEXITCODE")
+	if dupOutIdx := idx("$dupOut = & $PowerCfg /duplicatescheme $TemplateGuid 2>&1 | Out-String"); dupOutIdx >= captureIdx || captureIdx >= idx("if ($exitCode -ne 0) {") {
+		t.Errorf("duplicatescheme exit code (at %d) must be captured immediately after /duplicatescheme (at %d), before the exit check", captureIdx, dupOutIdx)
 	}
 	for _, want := range []string{
 		"if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE; & $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed (exit {0}): {1}' -f $exitCode, $w.Trim()) @{ step = 'set'; setting = $r.setting; duplicated_plan_guid = $duplicated }; return }",
@@ -1341,7 +1342,7 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 			nthIndex("{ $duplicated = $recovered; $effective = $recovered }", pathN),
 			nthIndex("& $removeDuplicatedPlan", pathN), // the 3 duplicate paths are the first 3 cleanup invocations
 			idx(emit)
-		if !(rec >= 0 && rec < assign && assign < cleanup && cleanup < emitIdx) {
+		if rec < 0 || rec >= assign || assign >= cleanup || cleanup >= emitIdx {
 			t.Errorf("duplicate-failure path %d: want recover (%d) < assign (%d) < cleanup (%d) < Emit-Err (%d)", pathN, rec, assign, cleanup, emitIdx)
 		}
 	}
