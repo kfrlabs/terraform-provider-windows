@@ -1319,7 +1319,7 @@ func TestIISBindingUpdate_HTTPGateWritesManagedBitOnly(t *testing.T) {
 			if httpIdx < 0 || nilIdx < 0 || deriveIdx < 0 {
 				t.Fatalf("http gate pins must all be present (http=%d nil=%d derive=%d) (#632)", httpIdx, nilIdx, deriveIdx)
 			}
-			if !(httpIdx < nilIdx && nilIdx < deriveIdx) {
+			if httpIdx >= nilIdx || nilIdx >= deriveIdx {
 				t.Errorf("http gate (%d) must precede the https nil branch (%d) and the derivation (%d) (#632)", httpIdx, nilIdx, deriveIdx)
 			}
 			for _, absent := range []string{
@@ -1384,7 +1384,7 @@ func TestIISBindingUpdate_FailsLoudOnHostileScanGetters(t *testing.T) {
 	if guardIdx < 0 || captureIdx < 0 || deriveIdx < 0 {
 		t.Fatalf("guard/capture/derive pins must all be present (guard=%d capture=%d derive=%d)", guardIdx, captureIdx, deriveIdx)
 	}
-	if !(guardIdx < captureIdx && captureIdx < deriveIdx) {
+	if guardIdx >= captureIdx || captureIdx >= deriveIdx {
 		t.Errorf("hostile-getter guard (%d) must precede $OldFlags capture (%d) and derivation (%d) (#632)", guardIdx, captureIdx, deriveIdx)
 	}
 	// The scan fragment itself keeps the F13 per-site tolerance and the
