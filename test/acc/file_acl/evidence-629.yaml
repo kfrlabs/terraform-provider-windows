@@ -1,0 +1,46 @@
+issue: 629
+resource: windows_file_acl
+tier: B
+tested_commit: 44f656c392cf8fe75d2206b1bf93775aae5e53d1
+branch: fix/issue-629-2612290930
+run_id: "2612290933"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: 'Windows Server 2025 Standard build 26100 (10.0.26100), PowerShell 5.1.26100.33438 (LAB-WIN-01)'
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-baseline, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 02-golayer-sid, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 03-golayer-bare, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 04-hostlayer, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 05-distinct, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 99-destroy, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false}
+criteria:
+  - id: C1
+    text: 'Unit/acceptance test: two allow rules for BUILTIN\Administrators and S-1-5-32-544 with identical type/inheritance/propagation and different rights fail with the duplicate access_rule error and leave the DACL unchanged.'
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 02-golayer-sid (pass, verified_on_202): baseline DACL (SYSTEM + BUILTIN\Administrators FullControl, SDDL sha256 92AC6E58...) unchanged after the rejected apply (exit 1, duplicate access_rule for identity "S-1-5-32-544" ... merge the rights into a single rule). The rejection came from the new Go canonicalisation layer before dialing; the host-side layer is proven separately in scenario 04. Unit corroboration: TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629 rejects qualified-vs-SID spellings.'
+  - id: C2
+    text: 'Same test with a bare local name vs its qualified form (e.g. Administrators vs BUILTIN\Administrators) is also rejected.'
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 03-golayer-bare (pass): bare Administrators Read next to BUILTIN\Administrators FullControl rejected exit 1 (duplicate access_rule for identity "Administrators"), DACL hash unchanged. Beyond the well-known table, scenario 04-hostlayer (pass) proves the authoritative host layer: bare throwaway user tfaccu629 vs its raw SID S-1-5-21-2988603582-4289855275-2042787539-1005 (Go validation passes this pair) was rejected host-side invalid_input with "(resolved SID ...; type allow, inheritance container_object, propagation none)", DACL hash again unchanged.'
+  - id: C3
+    text: 'Two rules for the same trustee that differ in type, inheritance or propagation (legitimate distinct ACEs) still apply successfully.'
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 05-distinct (pass): SYSTEM FullControl plus three BUILTIN\Administrators ACEs - allow Read inheritance none, allow Write inheritance container_object, deny ListDirectory - applied exit 0; independent Get-Acl read-back on LAB 202 shows all four ACEs with the expected SID/type/rights/inheritance, and the follow-up plan is clean (exit 0). Scenario fix noted: first attempt used the invalid right keyword ExecuteFile (rejected by validation, DACL unchanged) and was corrected to ListDirectory.'
+  - id: C4
+    text: 'Textually identical duplicates are still rejected Go-side before dialing (existing behaviour preserved).'
+    tier: B
+    verdict: proven_unit
+    proof: 'Pre-existing TestValidateFileACLInput/rejects_duplicate_rules (tfacc vs TFACC, case-insensitive textual duplicate) still passes, as do the new AlternateSpellings accept cases (allow-vs-deny and differing-inheritance pairs are not rejected Go-side). The guard remains in ValidateFileACLInput, which Set calls before any script is dispatched.'
+closes_allowed: true
+leftovers: []
+notes:
+  - 'Target deviation per conductor: LAB 202 via LAB 201 only; LAB 203 untouched. Fixtures were confined to C:\tfacc629-2612290933\data and throwaway user tfaccu629 on LAB 202 - no ACL of any system or pre-existing path was touched. Protection was applied only to the fixture directory with SYSTEM+Administrators allow rules retained throughout (no lockout state reachable). Cleanup re-probed: user absent, run dir absent, LAB 201 run dir absent.'
+  - 'Layering: Go canonicalisation covers well-known SIDs (S-1-5-32-* builtins, NT AUTHORITY principals, Everyone/SYSTEM) at plan/apply validation; the Set script resolve-then-dedupe (effective inheritance after target-type defaulting, before protection/purge/AddAccessRule) is authoritative for every other spelling pair, including inheritance-defaulted duplicates Go cannot see. Prior rules are intentionally not deduped (removal specs; prior/new same-SID pairs are the normal update path).'
+  - 'Post-lab review correction (44f656c) touched only comments in file_acl.go/file_acl_test.go (Go canonicalisation of DOMAIN\\Users wording, UPN example removed); compiled behaviour is unchanged and the lab binary at 1649f6e is functionally identical. tested_commit records the corrected source tip.'
+  - 'Unit proof scope: TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629 (6 reject spellings, 4 accept pairs incl. DOMAIN\Users not canonicalised to BUILTIN\Users) + TestFileACLSetScript_ResolveThenDedupe_Issue629 pinning script ordering; full short suites pass (winclient + provider).'

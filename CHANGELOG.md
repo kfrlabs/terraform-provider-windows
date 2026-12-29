@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_file_acl` (#629): duplicate `access_rule` detection no
+  longer keys on the raw identity spelling. Well-known trustee
+  spellings (`BUILTIN\Administrators`, `Administrators`,
+  `S-1-5-32-544`, `SYSTEM`, `Everyone`, ...) canonicalise to one SID
+  key Go-side at plan time, and the Set script additionally resolves
+  every identity to its SID host-side and rejects same-SID duplicates
+  (same type/inheritance/propagation) before mutating the DACL — so
+  two spellings of one trustee can no longer silently union their
+  rights via `AddAccessRule`. Rules for the same trustee that differ
+  in type, inheritance or propagation remain legitimate distinct ACEs.
 - `windows_hostname` (#628): the casing contract is now explicit —
   name comparison stays case-insensitive (EC-2) and the exact casing
   of the host name is not managed, because Windows canonicalizes
