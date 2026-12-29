@@ -1167,3 +1167,205 @@ func TestPowerPlanReadPlan_RejectsBadReference(t *testing.T) {
 		t.Error("client-side plan rejection must not reach the host")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// #620: duplicated plan must not be orphaned when Apply fails after
+// /duplicatescheme. These are script-text regression pins (they prove the
+// rendered script shape/order, never live-host behaviour; the fake-runner
+// envelope test below proves the Go plumbing) — live proof is C2/C3-lab.
+// ---------------------------------------------------------------------------
+
+// ppErrCtx marshals an Emit-Err envelope line carrying a script context,
+// mirroring the host-shaped post-duplication error envelopes (#620).
+func ppErrCtx(t *testing.T, kind, msg string, ctx map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"ok":      false,
+		"kind":    kind,
+		"message": msg,
+		"context": ctx,
+	})
+	if err != nil {
+		t.Fatalf("marshal err: %v", err)
+	}
+	return string(b) + "\n"
+}
+
+func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *testing.T) {
+	var got string
+	restore := stubPpRun(nil, func(script string) (string, string, error) {
+		got = script
+		return ppOK(t, ppStatePayload(map[string]any{
+			"plan_guid":            "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6",
+			"duplicated_plan_guid": "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6",
+			"settings":             []any{},
+		})), "", nil
+	})
+	defer restore()
+
+	in := ppApplyInput()
+	in.Plan = "ultimate_performance"
+	in.CreateIfMissing = true
+	if _, err := NewPowerPlanClient(newPpTestClient(t)).Apply(context.Background(), in); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !strings.Contains(got, "$CreateIfMissing = $true") {
+		t.Error("create_if_missing must render $CreateIfMissing = $true")
+	}
+	idx := func(name string) int {
+		i := strings.Index(got, name)
+		if i < 0 {
+			t.Fatalf("apply script missing %q", name)
+		}
+		return i
+	}
+	dup := idx("/duplicatescheme $TemplateGuid")
+	// Settings resolution precedes duplication: a bad setting must fail
+	// before any plan is allocated (#620 root cause).
+	for _, marker := range []string{
+		"$aliasTable = Get-PowerAliasTable $PowerCfg",
+		"Resolve-PowerGuid $aliasTable ([string]$s.Sub) 'subgroup'",
+		"$resolved += [ordered]@{ subgroup = $subGuid; setting = $setGuid; ac = $s.AC; dc = $s.DC }",
+		"$previousActive = [string]$prevActiveList[0].guid",
+		"Emit-Err 'setting_not_found' $_.Exception.Message @{ step = 'resolve'",
+	} {
+		if i := idx(marker); i > dup {
+			t.Errorf("settings resolution marker %q at %d must precede /duplicatescheme at %d", marker, i, dup)
+		}
+	}
+	// Cleanup helper: defined once, guarded, restores the previous active
+	// plan before deleting the duplicate (#620 C3 script shape).
+	for _, want := range []string{
+		"$removeDuplicatedPlan = {",
+		"if ([string]::IsNullOrEmpty($duplicated)) { return }",
+		"if ($duplicatedActivated -and -not [string]::IsNullOrEmpty($previousActive)) {",
+		"$null = & $PowerCfg /setactive $previousActive 2>&1 | Out-String",
+		"$null = & $PowerCfg /delete $duplicated 2>&1 | Out-String",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("apply script missing cleanup %q", want)
+		}
+	}
+	if idx("/setactive $previousActive") > idx("/delete $duplicated") {
+		t.Error("cleanup must restore $previousActive before /delete $duplicated")
+	}
+	// The activated flag is set after duplication, before activation, so
+	// cleanup knows whether it must restore the previous plan.
+	if act := idx("$duplicatedActivated = $true"); act < dup || act > idx("/setactive $effective") {
+		t.Errorf("$duplicatedActivated = $true (at %d) must sit between /duplicatescheme (%d) and /setactive $effective", act, dup)
+	}
+	// Every post-duplication failure path invokes the cleanup before its
+	// Emit-Err: set AC, set DC, activate, verify-active, verify-read
+	// (catch), verify-value, and the outer catch (7 invocations).
+	if n := strings.Count(got, "& $removeDuplicatedPlan"); n != 7 {
+		t.Errorf("want 7 & $removeDuplicatedPlan invocations on post-duplication paths, got %d", n)
+	}
+	for _, want := range []string{
+		"& $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed",
+		"& $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed",
+		"& $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $a) ('powercfg /setactive failed",
+		"& $removeDuplicatedPlan; Emit-Err 'unknown' ('power plan change did not take effect: active plan is not '",
+		"catch { & $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'verify'",
+		"Emit-Err 'unknown' ('power setting change did not take effect for ' + $r.setting) @{ step = 'verify'; setting = $r.setting; duplicated_plan_guid = $duplicated }",
+		"try { & $removeDuplicatedPlan } catch { }",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("apply script missing cleanup-invocation path %q", want)
+		}
+	}
+	// Error contexts carry duplicated_plan_guid = $duplicated on every
+	// post-duplication Emit-Err (7) plus the success Emit-OK (1) = 8.
+	if n := strings.Count(got, "duplicated_plan_guid = $duplicated"); n != 8 {
+		t.Errorf("want 8 duplicated_plan_guid = $duplicated (7 Emit-Err + 1 Emit-OK), got %d", n)
+	}
+	for _, tc := range []struct {
+		want  string
+		count int
+	}{
+		{"step = 'set'; setting = $r.setting; duplicated_plan_guid = $duplicated", 2},
+		{"step = 'activate'; plan = $effective; duplicated_plan_guid = $duplicated", 1},
+		{"step = 'verify'; plan = $effective; duplicated_plan_guid = $duplicated", 1},
+		{"step = 'verify'; setting = $r.setting; duplicated_plan_guid = $duplicated", 2},
+		{"step = 'apply'; duplicated_plan_guid = $duplicated", 1},
+		{"duplicated_plan_guid = $duplicated; settings = $vals", 1},
+	} {
+		if n := strings.Count(got, tc.want); n != tc.count {
+			t.Errorf("want %d occurrence(s) of %q, got %d", tc.count, tc.want, n)
+		}
+	}
+	if ppExitRe.MatchString(got) {
+		t.Error("apply script must not contain an exit statement (shared session)")
+	}
+}
+
+// TestPowerPlanApply_CreateIfMissing620_ErrorContextSurfacesDuplicatedGUID is
+// the behavioural half of the #620 backstop at the winclient layer: a
+// host-shaped Emit-Err envelope whose context carries duplicated_plan_guid
+// must surface verbatim on the typed PowerPlanError, so the provider helper
+// can persist it. (Live-host cleanup itself remains lab proof, C2/C3.)
+func TestPowerPlanApply_CreateIfMissing620_ErrorContextSurfacesDuplicatedGUID(t *testing.T) {
+	const dupGUIDUpper = "A1B2C3D4-E5F6-47A8-9B0C-D1E2F3A4B5C6"
+	restore := stubPpRun(nil, func(_ string) (string, string, error) {
+		return ppErrCtx(t, "invalid_value", "powercfg /setacvalueindex failed (exit 87): Invalid Parameters", map[string]string{
+			"step":                 "set",
+			"setting":              "29f6c1db-86da-48c5-9fdb-f2b67b1f44da",
+			"duplicated_plan_guid": dupGUIDUpper,
+		}), "", nil
+	})
+	defer restore()
+
+	in := ppApplyInput()
+	in.Plan = "ultimate_performance"
+	in.CreateIfMissing = true
+	_, err := NewPowerPlanClient(newPpTestClient(t)).Apply(context.Background(), in)
+	if !errors.Is(err, ErrPowerPlanInvalidValue) {
+		t.Fatalf("expected ErrPowerPlanInvalidValue, got %v", err)
+	}
+	var pe *PowerPlanError
+	if !errors.As(err, &pe) || pe == nil {
+		t.Fatalf("expected a *PowerPlanError, got %T (%v)", err, err)
+	}
+	if got := pe.Context["duplicated_plan_guid"]; got != dupGUIDUpper {
+		t.Errorf("duplicated_plan_guid context = %q, want the host value %q preserved verbatim", got, dupGUIDUpper)
+	}
+	if got := pe.Context["step"]; got != "set" {
+		t.Errorf("step context = %q, want set", got)
+	}
+}
+
+// TestPowerPlanApply_CreateIfMissing620_SuccessDuplicatedGUIDNormalised
+// covers the success-path gap next to
+// TestPowerPlanApply_CreateIfMissingDuplicates (which pins the lower-case
+// mapping): a host reporting upper-case GUIDs must still yield canonical
+// lower-case GUIDs, and the Emit-OK payload keeps carrying
+// duplicated_plan_guid = $duplicated (#620 C4 script shape).
+func TestPowerPlanApply_CreateIfMissing620_SuccessDuplicatedGUIDNormalised(t *testing.T) {
+	var got string
+	restore := stubPpRun(nil, func(script string) (string, string, error) {
+		got = script
+		return ppOK(t, ppStatePayload(map[string]any{
+			"plan_guid":            "A1B2C3D4-E5F6-47A8-9B0C-D1E2F3A4B5C6",
+			"duplicated_plan_guid": "A1B2C3D4-E5F6-47A8-9B0C-D1E2F3A4B5C6",
+			"settings":             []any{},
+		})), "", nil
+	})
+	defer restore()
+
+	in := ppApplyInput()
+	in.Plan = "ultimate_performance"
+	in.CreateIfMissing = true
+	st, err := NewPowerPlanClient(newPpTestClient(t)).Apply(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	const want = "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+	if st.DuplicatedPlanGUID != want {
+		t.Errorf("DuplicatedPlanGUID = %q, want canonical lower-case %q", st.DuplicatedPlanGUID, want)
+	}
+	if st.PlanGUID != want {
+		t.Errorf("PlanGUID = %q, want canonical lower-case %q", st.PlanGUID, want)
+	}
+	if !strings.Contains(got, "duplicated_plan_guid = $duplicated; settings = $vals") {
+		t.Error("success Emit-OK must keep carrying duplicated_plan_guid = $duplicated")
+	}
+}
