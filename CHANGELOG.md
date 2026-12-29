@@ -51,6 +51,18 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_power_plan` (#620): when `create_if_missing` duplicated a
+  plan and a later apply step failed (writing setting values,
+  activation or verification), the duplicated plan was orphaned on
+  the host and repeated failing applies accumulated copies. Settings
+  are now resolved before duplication, and any failure after
+  duplication deletes the duplicated plan again — restoring the
+  previously active plan first when the duplicate was already
+  activated. If that cleanup fails, the error reports
+  `duplicated_plan_guid` and the GUID is recorded in private state
+  so destroy can delete it when inactive (or it can be removed
+  manually with `powercfg /delete <guid>`). No configuration change
+  is required.
 - `windows_partition` (#619): a Create that fails after the partition
   was created (for example applying `is_hidden`/`is_active`) now
   deletes the just-created partition again instead of orphaning it
