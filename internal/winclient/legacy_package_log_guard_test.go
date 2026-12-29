@@ -649,3 +649,46 @@ func TestLPCreate_UnresolvableLogPathEnvelope623Round3(t *testing.T) {
 		t.Errorf("context operation = %q, want Create", le.Context["operation"])
 	}
 }
+
+// TestLPCreateScript_LogCandidatesParenthesized623Round4 is the F01
+// regression pin for the lab-found EXE .out/.err guard collapse (fix
+// be1c837, pin update 6cc1b99): in PowerShell the comma operator binds
+// tighter than '+', so the unparenthesized
+// @($logPath + '.out', $logPath + '.err') collapsed both siblings into a
+// single space-joined candidate and the Test-Path guard never probed a
+// pre-existing .out/.err file. The earlier substring pins counted
+// `$logPath + '.out'` / `$logPath + '.err'` individually, which occur in
+// BOTH the buggy collapsed text and the fixed text, so they passed on
+// the bug. This round-4 pin instead (1) requires the EXACT
+// parenthesized construction `@(($logPath + '.out'), ($logPath + '.err'))`
+// exactly once, (2) requires the collapsed form to occur ZERO times in
+// lpCreateBody — the production script string, not this test file (the
+// forbidden literal below appears here only as the search needle) — and
+// (3) pins the full candidates block verbatim, so .out and .err are
+// separate array elements inside the EXE-conditional +=.
+//
+// Honesty: substring/exact-count pins prove script text shape only —
+// they never execute PowerShell array/comma semantics. Live PS
+// evaluation (each sibling probed as its own candidate) is proven by
+// the lab rerun (scenarios 02/02b), not by this test; Tier-A C1/C2 are
+// not claimed proven by unit tests alone.
+func TestLPCreateScript_LogCandidatesParenthesized623Round4(t *testing.T) {
+	const parenthesized = `@(($logPath + '.out'), ($logPath + '.err'))`
+	const collapsed = `@($logPath + '.out', $logPath + '.err')`
+	if n := strings.Count(lpCreateBody, parenthesized); n != 1 {
+		t.Errorf("lpCreateBody must contain the exact parenthesized .out/.err construction %q exactly once, found %d", parenthesized, n)
+	}
+	if n := strings.Count(lpCreateBody, collapsed); n != 0 {
+		t.Errorf("lpCreateBody must not contain the collapsed (unparenthesized) .out/.err construction %q, found %d (comma binds tighter than '+' in PowerShell, so this form probes one collapsed candidate instead of two siblings)", collapsed, n)
+	}
+	// Full candidates block verbatim: .out and .err as separate
+	// parenthesized array elements under the EXE-conditional +=.
+	wantBlock := "  $lpLogCandidates = @($logPath)\n" +
+		"  if ($installerType -eq 'exe') {\n" +
+		"    $lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))\n" +
+		"  }\n" +
+		"  foreach ($lpLogCandidate in $lpLogCandidates) {"
+	if n := strings.Count(lpCreateBody, wantBlock); n != 1 {
+		t.Errorf("lpCreateBody must contain the full $lpLogCandidates block verbatim exactly once (\n%s\n), found %d", wantBlock, n)
+	}
+}
