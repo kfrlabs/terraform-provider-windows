@@ -252,7 +252,13 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 							"requires `password_wo_version` to be set as well. Any explicitly " +
 							"configured version satisfies this, including `0` (presence in " +
 							"config counts; the planned default of `0` does not). Changing " +
-							"only `password_wo` without bumping the version is a silent no-op.",
+							"only `password_wo` without bumping the version is a silent no-op. " +
+							"Changing the principal identity (`user_id`, or `logon_type` to `Password`) " +
+							"without bumping the version fails closed when the resulting `logon_type` " +
+							"is `Password`: the stored credential is bound to the prior identity, so " +
+							"bump `password_wo_version` and supply the new principal's password. A " +
+							"case-only respelling of `user_id` is the same identity and needs no " +
+							"bump; other respellings of the same account may still require one.",
 					},
 					"password_wo_version": schema.Int64Attribute{
 						Optional:            true,
@@ -260,7 +266,7 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 						Default:             int64default.StaticInt64(0),
 						Validators:          []validator.Int64{int64validator.AtLeast(0)},
 						PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
-						MarkdownDescription: "Increment to rotate the password without task replacement (EC-6 / ADR-ST-3).",
+						MarkdownDescription: "Increment to rotate the password without task replacement (EC-6 / ADR-ST-3). Also required (with the new principal's password) when `user_id` changes or `logon_type` becomes `Password` and the resulting `logon_type` is `Password`: without a bump the apply fails closed instead of silently dropping the stored credential (#625).",
 					},
 					"logon_type": schema.StringAttribute{
 						Optional: true,

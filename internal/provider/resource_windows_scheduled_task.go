@@ -249,12 +249,15 @@ func (r *windowsScheduledTaskResource) Update(ctx context.Context, req resource.
 	// the plan omitted them; otherwise Set-ScheduledTask would receive an empty
 	// User alongside a valid password and Windows reports a misleading
 	// "user name or password is incorrect" error.
+	var priorPrincipalUserID, priorPrincipalLogonType string
 	if planInput.Principal != nil && !currentState.Principal.IsNull() && !currentState.Principal.IsUnknown() {
 		var priorPrincipal windowsScheduledTaskPrincipalModel
 		resp.Diagnostics.Append(currentState.Principal.As(ctx, &priorPrincipal, basetypes.ObjectAsOptions{UnhandledNullAsEmpty: true})...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
+		priorPrincipalUserID = priorPrincipal.UserID.ValueString()
+		priorPrincipalLogonType = priorPrincipal.LogonType.ValueString()
 		if planInput.Principal.UserID == "" && !priorPrincipal.UserID.IsNull() && !priorPrincipal.UserID.IsUnknown() {
 			planInput.Principal.UserID = priorPrincipal.UserID.ValueString()
 		}
@@ -300,6 +303,29 @@ func (r *windowsScheduledTaskResource) Update(ctx context.Context, req resource.
 			"password required for rotation",
 			"password_wo_version changed but neither `password` nor `password_wo` is set. "+
 				"Provide a non-empty value on one of them.",
+		)
+		return
+	}
+	// Fail closed on a principal identity change without a version bump
+	// (#625): the stored credential is bound host-side to the prior
+	// identity, so re-registering `planInput` passwordlessly (the no-bump
+	// path above cleared the password) for a different user_id — or for a
+	// logon_type becoming Password — would silently drop the credential
+	// and the task would fail to log on at its next trigger. Mirrors the
+	// windows_service account-change guard (#624). Unchanged identity
+	// (including case-only respellings) keeps the steady-state no-bump
+	// behaviour above.
+	if planInput.Principal != nil && priorHasPrincipal &&
+		scheduledTaskPrincipalIdentityChanged(priorPrincipalUserID, priorPrincipalLogonType, planInput.Principal.UserID, planInput.Principal.LogonType) &&
+		scheduledTaskIdentityChangeRequiresPassword(planInput.Principal.LogonType, pwBumped) {
+		resp.Diagnostics.AddAttributeError(
+			scheduledTaskPasswordDiagPath(ctx, &plan, &config),
+			"principal identity changed without password_wo_version bump",
+			"`principal.user_id` or `principal.logon_type` changed but `password_wo_version` was not bumped, "+
+				"so no password will be sent on this apply. The stored credential is bound to the prior "+
+				"principal identity and would be silently dropped for the new identity. "+
+				"Bump `principal.password_wo_version` and supply the new principal's password via "+
+				"`principal.password_wo` (or the legacy `principal.password`).",
 		)
 		return
 	}
@@ -644,6 +670,42 @@ func scheduledTaskPasswordFailClosed(logonType, effectivePassword string, pwBump
 	return pwBumped || !priorHasPrincipal
 }
 
+// scheduledTaskPrincipalIdentityChanged reports whether the planned
+// principal identity (user_id / logon_type) differs from prior state, for
+// the #625 fail-closed guard. Comparison is case-insensitive modulo
+// surrounding whitespace: Read preserves the prior user_id spelling in
+// state (buildPrincipalModel), and Windows account names and logon-type
+// names are case-insensitive, so a case-only respelling such as
+// DOMAIN\SVC vs domain\svc is the same identity and must not demand a
+// bump. A planned field that is empty never counts as a change (Update
+// backfills it from prior state first). A planned non-empty field against
+// an empty prior field DOES count as a change (review B1, #625): a null
+// prior logon_type is a normal provider-produced state (operator omitted
+// it, buildPrincipalModel preserves the null), so adding
+// logon_type = "Password" later must fail closed rather than slip past
+// an "unprovable, therefore unchanged" comparison. RunLevel is not part
+// of the credential identity and is deliberately not compared.
+func scheduledTaskPrincipalIdentityChanged(priorUserID, priorLogonType, planUserID, planLogonType string) bool {
+	if planUserID != "" &&
+		!strings.EqualFold(strings.TrimSpace(priorUserID), strings.TrimSpace(planUserID)) {
+		return true
+	}
+	if planLogonType != "" &&
+		!strings.EqualFold(strings.TrimSpace(priorLogonType), strings.TrimSpace(planLogonType)) {
+		return true
+	}
+	return false
+}
+
+// scheduledTaskIdentityChangeRequiresPassword reports whether an identity
+// change must fail closed: the planned logon type needs a stored
+// credential (Password, exactly as scheduledTaskPasswordFailClosed
+// defines it) and no password will be sent because password_wo_version
+// was not bumped. Changing away from Password needs no credential.
+func scheduledTaskIdentityChangeRequiresPassword(planLogonType string, pwBumped bool) bool {
+	return !pwBumped && strings.EqualFold(strings.TrimSpace(planLogonType), "Password")
+}
+
 // scheduledTaskPasswordDiagPath routes the fail-closed diagnostic at the
 // credential attribute the operator intended (effectiveLocalUserPassword
 // precedent): legacy `principal.password` when set in plan or config,
@@ -918,6 +980,11 @@ func restoreScheduledTaskPrincipalSecrets(ctx context.Context, model *windowsSch
 	cur.Password = prev.Password
 	cur.PasswordWO = types.StringNull()
 	cur.PasswordWoVersion = prev.PasswordWoVersion
+	// Identity markers restore with the credentials (review N5, #625): a
+	// failed identity change must retry against the prior identity, not
+	// silently adopt the planned one from the partial projection.
+	cur.UserID = prev.UserID
+	cur.LogonType = prev.LogonType
 	obj, d := types.ObjectValueFrom(ctx, scheduledTaskPrincipalAttrTypes, cur)
 	diags.Append(d...)
 	if !diags.HasError() {

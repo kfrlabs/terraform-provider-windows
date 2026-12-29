@@ -1,0 +1,45 @@
+issue: 625
+resource: windows_scheduled_task
+tier: A
+tested_commit: d6234650185eefdeceecc8bd332dfd6d9a14ee94
+branch: fix/issue-625-2612290738
+run_id: "2612290758"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: 'Windows Server 2025 Standard build 26100 (10.0.26100), PowerShell 5.1.26100.33438 (LAB-WIN-01)'
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-create, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 02-nobump, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 03-bump, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 04-trigger-run, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 99-destroy, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+criteria:
+  - id: C1
+    text: 'Unit tests: user_id change without bump -> error diagnostic, client Update not called; user_id change with bump+password -> password sent via stdin/User parameter set.'
+    tier: A
+    verdict: proven_lab
+    proof: 'Lab run 2612290758 on LAB 202: scenario 02-nobump changed user_id LAB-WIN-01\tfaccua743 -> LAB-WIN-01\tfaccub743 with password_wo updated but version still 1; apply exited 1 with "principal identity changed without password_wo_version bump" and made no host change (scenario 03 plan still drifts A->B from unchanged state). Scenario 03-bump (version 2) applied exit 0, Get-ScheduledTask showed Principal.UserId=tfaccub743, and the trigger run under that principal succeeded (C4), which only the bump-sent password could produce. Unit corroboration: TestSTResource_Update_PrincipalIdentityChange_Issue625/user_id_change_without_bump_fails_closed (0 client calls, no secret in diagnostic) and /user_id_change_with_bump_sends_password (captured client input carries the password, which winclient sends only via the stdin -User/-Password parameter set). Adaptation stated: LAB 202 is WORKGROUP, so LAB-WIN-01\<user> is the analogue of DOMAIN\svc-old/new; the asserted core (identity-bound credential, fail-closed without bump, sent with bump) is what was verified.'
+  - id: C2
+    text: 'Unit tests: logon_type Interactive->Password without bump -> fail closed; description/trigger-only update with unchanged Password principal and no bump -> succeeds with password cleared (existing behaviour preserved).'
+    tier: A
+    verdict: proven_unit
+    proof: 'Criterion as written is a unit test, proven by TestSTResource_Update_PrincipalIdentityChange_Issue625/logon_Interactive_to_Password_without_bump_fails_closed (0 client calls) and /unchanged_Password_principal_no_bump_clears_password (1 call, password nil) in internal/provider/resource_windows_scheduled_task_test.go, plus the null-prior-logon (review B1), backfilled-logon and legacy-password rows added after review. Not upgraded to proven_lab: no lab leg switched Interactive->Password; lab idempotence plans (01b/03b No changes) corroborate only the preserved steady state.'
+  - id: C3
+    text: 'Case-only user_id respelling (DOMAIN\SVC vs domain\svc) does not falsely demand a bump if Read normalizes it, or is documented/tested as requiring one.'
+    tier: C
+    verdict: proven_unit
+    proof: 'TestSTResource_Update_PrincipalIdentityChange_Issue625/case-only_user_id_respelling_needs_no_bump (prior DOMAIN\SVC, plan domain\svc, no bump: 1 client call, password cleared) and TestScheduledTaskPrincipalIdentityChanged_Issue625 case-only/padded rows. Identity comparison is EqualFold+TrimSpace, matching the prior-spelling preservation Read performs in buildPrincipalModel. Other respellings (bare name, HOST\user, UPN) are documented in the schema as still requiring a bump (safe direction).'
+  - id: C4
+    text: 'Acceptance/manual: after identity change with bump, task runs successfully under the new user at trigger time.'
+    tier: B
+    verdict: proven_lab
+    proof: 'Lab scenario 04-trigger-run (pass, verified_on_202): after the bumped identity change, the fixture task Daily trigger fired at 2026-12-29 16:05:00 LAB202-local time, Get-ScheduledTaskInfo LastTaskResult=0, and the action marker file contained lab-win-01\tfaccub743. A stale/absent stored credential for the new user could not produce that logon. LAB 202 clock is skewed ~+7h (cosmetic, noted in acc-lab.md for 203; observed on 202 too) - the boundary was set from the host clock itself.'
+closes_allowed: true
+leftovers: []
+notes:
+  - 'Target deviation from acc-lab.md defaults per conductor: LAB 202 (172.18.122.202, LAB-WIN-01) via LAB 201 only; LAB 203 untouched (verified_on_203 false on every scenario). Only disposable fixture task tfacc625-2612290743 and throwaway local users tfaccua743/tfaccub743 were used; passwords were 14 chars (net.exe prompt behaviour above 14), supplied via stdin to the fixture and TF_VAR-only on LAB 201, local copies deleted. SeBatchLogonRight was granted to the two throwaway SIDs via secedit for the fixture and restored verbatim to the policy-before baseline (*S-1-5-32-544,*S-1-5-32-551,*S-1-5-32-559) in cleanup.'
+  - 'Review correction loop: reviewer found B1 (null prior logon_type/user_id counted as unchanged, so omitted-logon -> Password bypassed the guard). Fixed in 206be17 (planned non-empty field vs empty prior counts as change), with Update-level tests for null-logon, backfilled-logon, legacy-password shapes and identity restore on partial failure (03af836). The lab was then re-run end-to-end (run 2612290758) on the rebuilt binary from tested_commit d623465; attempt 1 (run 2612290743, binary 05e3bf6) had already shown the same create/no-bump/bump/trigger sequence green and is recorded in run_report.yaml but not cited as proof.'
+  - 'Host-behaviour question from the issue (silent credential loss vs Set-ScheduledTask error on passwordless identity change): not directly probed, because the fix makes the provider refuse that path before any client call; the lab proves the refusal (apply exit 1, state unchanged) and the bump path (principal changed, trigger logon succeeds). InteractiveOrPassword credential semantics were left out of scope (pre-existing EC-4 mapping, noted by the reviewer as follow-up).'
+  - 'Cleanup independently verified: terraform destroy exit 0; both throwaway users absent (Get-LocalUser re-probe False/False after net delete); fixture task absent; C:\tfacc2612290743 on LAB 202 removed; LAB 201 run dirs for both attempts removed; policy restored. leftovers [].'
