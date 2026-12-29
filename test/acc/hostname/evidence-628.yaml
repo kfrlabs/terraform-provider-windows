@@ -1,7 +1,7 @@
 issue: 628
 resource: windows_hostname
 tier: B
-tested_commit: b4a4facab28d59b34a18b6807f62935d22564b07
+tested_commit: 87f5b47733f75c230e59a967ad5253f7e3679787
 branch: fix/issue-628-2612290916
 run_id: null
 lab:
