@@ -1346,11 +1346,16 @@ func TestUpdate_VersionBump_ForwardsWOPassword(t *testing.T) {
 	schemaDef := windowsServiceSchemaDefinition(context.Background())
 	wo := "rotated-secret"
 	ver := int64(2)
+	// service_account is set in both plan and prior (unchanged rotation):
+	// since review LOW-3 a sent password with no account anywhere fails
+	// closed instead of silently no-oping, so the synthetic plan must
+	// name the account being rotated.
 	plan := tfsdk.Plan{
 		Schema: schemaDef,
 		Raw: svcObj(map[string]tftypes.Value{
 			"name":                        tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 2),
 		}),
 	}
@@ -1360,6 +1365,7 @@ func TestUpdate_VersionBump_ForwardsWOPassword(t *testing.T) {
 			"id":                          tftypes.NewValue(tftypes.String, "svc"),
 			"name":                        tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 1),
 		}),
 	}
@@ -1482,11 +1488,14 @@ func TestUpdate_LegacyPasswordChange_ForwardsPassword(t *testing.T) {
 	r := &windowsServiceResource{svc: fake}
 
 	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	// service_account set in plan and prior (unchanged account, legacy
+	// rotation): see TestUpdate_VersionBump_ForwardsWOPassword re LOW-3.
 	plan := tfsdk.Plan{
 		Schema: schemaDef,
 		Raw: svcObj(map[string]tftypes.Value{
 			"name":             tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":      tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":  tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password": tftypes.NewValue(tftypes.String, "new-secret"),
 		}),
 	}
@@ -1496,6 +1505,7 @@ func TestUpdate_LegacyPasswordChange_ForwardsPassword(t *testing.T) {
 			"id":               tftypes.NewValue(tftypes.String, "svc"),
 			"name":             tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":      tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":  tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password": tftypes.NewValue(tftypes.String, "old-secret"),
 		}),
 	}
@@ -1618,11 +1628,15 @@ func TestUpdate_PartialStateOnReconcileFailure(t *testing.T) {
 	schemaDef := windowsServiceSchemaDefinition(context.Background())
 	wo := "rotated-secret"
 	ver := int64(2)
+	// service_account set in plan and prior: a sent password with no
+	// account anywhere fails closed since review LOW-3, which would
+	// pre-empt the partial-state path this test exercises.
 	plan := tfsdk.Plan{
 		Schema: schemaDef,
 		Raw: svcObj(map[string]tftypes.Value{
 			"name":                        tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password":            tftypes.NewValue(tftypes.String, "new-secret"),
 			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 2),
 			"timeouts": tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
@@ -1647,6 +1661,7 @@ func TestUpdate_PartialStateOnReconcileFailure(t *testing.T) {
 			"id":                          tftypes.NewValue(tftypes.String, "svc"),
 			"name":                        tftypes.NewValue(tftypes.String, "svc"),
 			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"service_account":             tftypes.NewValue(tftypes.String, `DOMAIN\svc-app`),
 			"service_password":            tftypes.NewValue(tftypes.String, "old-secret"),
 			"service_password_wo_version": tftypes.NewValue(tftypes.Number, 1),
 		}),

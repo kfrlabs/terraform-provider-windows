@@ -953,7 +953,7 @@ func TestValidateServiceAccountPassword_Issue624(t *testing.T) {
 		{"NT AUTHORITY LocalService case variant + empty passes", `nt authority\LocalService`, "", false},
 		{"NT AUTHORITY NETWORKSERVICE upper + empty passes", `NT AUTHORITY\NETWORKSERVICE`, "", false},
 		{"empty account + empty password passes (Update omission / Create default)", ``, "", false},
-		{"empty account + password passes guard (other layers own EC-4)", ``, "secret-624", false},
+		{"empty account + password rejected (silent no-op rotation, LOW-3)", ``, "secret-624", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -968,8 +968,17 @@ func TestValidateServiceAccountPassword_Issue624(t *testing.T) {
 				if !errors.Is(err, ErrServiceInvalidParameter) {
 					t.Errorf("errors.Is(ErrServiceInvalidParameter) = false for %v", err)
 				}
-				if !strings.Contains(err.Error(), fmt.Sprintf("%q", c.account)) || !strings.Contains(err.Error(), "requires a password") {
-					t.Errorf("error must name the account and the missing password: %s", err.Error())
+				if !strings.Contains(err.Error(), fmt.Sprintf("%q", strings.TrimSpace(c.account))) {
+					t.Errorf("error must name the (trimmed) account: %s", err.Error())
+				}
+				if strings.TrimSpace(c.account) == "" {
+					// LOW-3 empty-account branch: the message points at the
+					// missing account, not a missing password.
+					if !strings.Contains(err.Error(), "requires an explicit service_account") {
+						t.Errorf("error must require an explicit service_account: %s", err.Error())
+					}
+				} else if !strings.Contains(err.Error(), "requires a password") {
+					t.Errorf("error must name the missing password: %s", err.Error())
 				}
 				if c.password != "" && strings.Contains(err.Error(), c.password) {
 					t.Errorf("error leaks the password: %s", err.Error())
