@@ -328,10 +328,24 @@ var builtinServiceAccountRe = regexp.MustCompile(`(?i)^(LocalSystem$|NT AUTHORIT
 // `sc.exe config obj= <account>` with no password= (which may clear the
 // stored credential). Runs before any script is sent, so a rejected
 // Create leaves no orphaned service and a rejected Update mutates
-// nothing. An empty account is allowed: Create defaults to LocalSystem
-// and Update leaves the stored account untouched (the provider omits an
-// unchanged account on Update).
+// nothing. An empty account without a password is allowed: Create
+// defaults to LocalSystem and Update leaves the stored account untouched
+// (the provider omits an unchanged account on Update). An empty account
+// WITH a password is rejected: neither script branch consumes a password
+// without an account, so the rotation would silently no-op while the
+// caller records success (review LOW-3). The account is TrimSpace'd
+// before every check (review LOW-1): SCM, the provider's
+// serviceAccountChanged and normaliseState all treat padded spellings as
+// the trimmed account, so the built-in regex must too — otherwise
+// " LocalSystem" is spuriously rejected as non-built-in while
+// "LocalSystem " passes (the regex $ anchor only tolerates one side).
 func validateServiceAccountPassword(account, password string) error {
+	account = strings.TrimSpace(account)
+	if account == "" && password != "" {
+		return NewServiceError(ServiceErrorInvalidParameter,
+			fmt.Sprintf("service_account %q is empty: a password requires an explicit service_account; refusing to apply a password without an account, which would silently no-op the rotation (issue #624)", account),
+			nil, map[string]string{"service_account": account})
+	}
 	if account != "" && password == "" && !builtinServiceAccountRe.MatchString(account) {
 		return NewServiceError(ServiceErrorInvalidParameter,
 			fmt.Sprintf("service_account %q is not a built-in account (LocalSystem, NT AUTHORITY\\*) and requires a password; refusing to apply it passwordlessly (issue #624)", account),
@@ -353,6 +367,15 @@ func (s *ServiceClient) Create(ctx context.Context, input ServiceInput) (*Servic
 	if input.BinaryPath == "" {
 		return nil, NewServiceError(ServiceErrorInvalidParameter, "BinaryPath is required", nil, nil)
 	}
+	// Trim the account once (review LOW-1): validation and the script's
+	// $account literal must agree on the canonical spelling, because the
+	// PowerShell $isBuiltin guard (-ieq / -like) is padding-sensitive —
+	// a padded input forwarded verbatim would be rejected host-side even
+	// though the Go layers accept it as the trimmed account. The only
+	// other uses of input.ServiceAccount are psQuote($account) here and
+	// the host-observed state projection, so mutating this by-value copy
+	// is safe (state always comes from the host read, never the input).
+	input.ServiceAccount = strings.TrimSpace(input.ServiceAccount)
 	if err := validateServiceAccountPassword(input.ServiceAccount, input.ServicePassword); err != nil {
 		return nil, err
 	}
@@ -521,6 +544,12 @@ func (s *ServiceClient) Update(ctx context.Context, name string, input ServiceIn
 	if name == "" {
 		return nil, NewServiceError(ServiceErrorInvalidParameter, "name is required", nil, nil)
 	}
+	// Trim the account once (review LOW-1), mirroring Create: the script
+	// $account literal must be the canonical spelling the Go guard (and
+	// the padding-sensitive PowerShell $isBuiltin check) evaluated.
+	// input is taken by value and the returned state is projected from
+	// the host read, so mutating this copy cannot corrupt caller state.
+	input.ServiceAccount = strings.TrimSpace(input.ServiceAccount)
 	if err := validateServiceAccountPassword(input.ServiceAccount, input.ServicePassword); err != nil {
 		return nil, err
 	}

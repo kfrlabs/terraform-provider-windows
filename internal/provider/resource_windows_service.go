@@ -214,7 +214,8 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 				Default:     stringdefault.StaticString("LocalSystem"),
 				Description: "Account under which the service runs. Defaults to LocalSystem.",
 				MarkdownDescription: "Account under which the service runs. Defaults to LocalSystem.\n\n" +
-					"A non-built-in account (anything other than `LocalSystem` or `NT AUTHORITY\\*`) requires a password: creating the service with a non-built-in account and no password is rejected before the service is created. On update, an unchanged account is not re-applied when no password is sent, so unrelated changes leave the stored credential untouched. Changing `service_account` to a non-built-in account in an apply that sends no password fails closed before any host change \u2014 set `service_password_wo` and bump `service_password_wo_version` (or change the legacy `service_password`). Changing to a built-in account needs no password.",
+					"A non-built-in account (anything other than `LocalSystem` or `NT AUTHORITY\\*`) requires a password: creating the service with a non-built-in account and no password is rejected before the service is created. On update, an unchanged account is not re-applied when no password is sent, so unrelated changes leave the stored credential untouched. Changing `service_account` to a non-built-in account in an apply that sends no password fails closed before any host change \u2014 set `service_password_wo` and bump `service_password_wo_version` (or change the legacy `service_password`). Changing to a built-in account needs no password. Changing `service_account` **to** a built-in account drops the previously stored credential: SCM needs no password for built-ins, so the old non-built-in password is discarded.\n\n" +
+					"A dot-local `.\\user` spelling counts as the same account as `<HOST>\\user` \u2014 and, because this comparison does not know the host name, as any `DOMAIN\\user` with the same user name. Changing only that prefix (same user name) therefore counts as unchanged: on a passwordless update the account is not re-applied and keeps its stored spelling and credential, so the prefix change itself is never applied. Change the user-name part as well if the account itself must change.",
 			},
 			"service_password": schema.StringAttribute{
 				Optional:           true,
@@ -404,7 +405,7 @@ func (r *windowsServiceResource) Create(ctx context.Context, req resource.Create
 	// logged.
 	servicePassword := effectiveServicePassword(plan, config)
 	if !plan.ServicePasswordWOVersion.IsNull() && !plan.ServicePasswordWOVersion.IsUnknown() && servicePassword == "" {
-		if acct := plan.ServiceAccount.ValueString(); acct != "" && !builtinAccountRe.MatchString(acct) {
+		if acct := strings.TrimSpace(plan.ServiceAccount.ValueString()); acct != "" && !builtinAccountRe.MatchString(acct) {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("service_password_wo_version"),
 				"service_password_wo_version is set but no password supplied",
@@ -423,7 +424,7 @@ func (r *windowsServiceResource) Create(ctx context.Context, req resource.Create
 		Description:     plan.Description.ValueString(),
 		StartType:       plan.StartType.ValueString(),
 		DesiredStatus:   plan.Status.ValueString(),
-		ServiceAccount:  plan.ServiceAccount.ValueString(),
+		ServiceAccount:  strings.TrimSpace(plan.ServiceAccount.ValueString()),
 		ServicePassword: servicePassword,
 		Dependencies:    deps,
 	}
@@ -606,8 +607,14 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 	// and SCM needs no credential for built-ins — leaving a non-built-in
 	// account this way drops the stored password, which is exactly the
 	// intent of the change.
-	planAccount := plan.ServiceAccount.ValueString()
-	priorAccount := prior.ServiceAccount.ValueString()
+	// Trim once (review LOW-1): serviceAccountChanged, normaliseState and
+	// SCM all treat padded spellings as the trimmed account, so every
+	// decision below — the built-in fail-closed check, the diagnostic
+	// text and the forwarded account — must use the same canonical
+	// spelling. Without this, " LocalSystem" spuriously fails the
+	// built-in regex while "LocalSystem " passes.
+	planAccount := strings.TrimSpace(plan.ServiceAccount.ValueString())
+	priorAccount := strings.TrimSpace(prior.ServiceAccount.ValueString())
 	accountChanged := serviceAccountChanged(planAccount, priorAccount)
 	if accountChanged && servicePassword == "" && !builtinAccountRe.MatchString(planAccount) {
 		resp.Diagnostics.AddAttributeError(
@@ -628,6 +635,24 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 			// Plan account unknown/null (synthetic plan-only callers):
 			// a password rotation re-applies the prior account.
 			serviceAccount = priorAccount
+		}
+		if serviceAccount == "" {
+			// Review LOW-3: a password is being sent but neither plan nor
+			// prior state names an account. Forwarding "" would make the
+			// winclient skip both credential branches: success without
+			// the rotation ever being applied (and the version marker
+			// would still advance). Fail closed instead, like the
+			// no-password change above. The winclient enforces the same
+			// rule in validateServiceAccountPassword (Create + Update).
+			resp.Diagnostics.AddAttributeError(
+				path.Root("service_account"),
+				"service_account is required when a password is sent",
+				"A password will be sent on this apply (rotation or legacy `service_password` change) "+
+					"but `service_account` is empty in both plan and prior state. Set an explicit "+
+					"`service_account` so the credential can be applied to it. "+
+					"(fail-closed: a password without an account would silently no-op the rotation).",
+			)
+			return
 		}
 	} else if accountChanged {
 		// Built-in target only (non-built-in was rejected above).
@@ -881,7 +906,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 			return
 		}
 		acct := data.ServiceAccount
-		if acct.IsNull() || acct.IsUnknown() || acct.ValueString() == "" || builtinAccountRe.MatchString(acct.ValueString()) {
+		if acct.IsNull() || acct.IsUnknown() || strings.TrimSpace(acct.ValueString()) == "" || builtinAccountRe.MatchString(strings.TrimSpace(acct.ValueString())) {
 			return
 		}
 		resp.Diagnostics.AddAttributeError(
@@ -894,7 +919,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 		return
 	}
 
-	if data.ServiceAccount.IsNull() || data.ServiceAccount.IsUnknown() || data.ServiceAccount.ValueString() == "" {
+	if data.ServiceAccount.IsNull() || data.ServiceAccount.IsUnknown() || strings.TrimSpace(data.ServiceAccount.ValueString()) == "" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root(pwAttr),
 			pwAttr+" requires service_account (EC-4)",
@@ -903,7 +928,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 		return
 	}
 
-	if builtinAccountRe.MatchString(data.ServiceAccount.ValueString()) {
+	if builtinAccountRe.MatchString(strings.TrimSpace(data.ServiceAccount.ValueString())) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root(pwAttr),
 			pwAttr+" must not be used with built-in accounts (EC-11)",
