@@ -469,7 +469,7 @@ func TestLPCreate_RelativeLogPathGuardEnvelope623Round2(t *testing.T) {
 				absIdx := strings.Index(script, `$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`)
 				candIdx := strings.Index(script, `$lpLogCandidates = @($logPath)`)
 				guardIdx := strings.Index(script, `if (Test-Path -LiteralPath $lpLogCandidate) {`)
-				if absIdx < 0 || candIdx < 0 || guardIdx < 0 || !(absIdx < candIdx && candIdx < guardIdx) {
+				if absIdx < 0 || candIdx < 0 || guardIdx < 0 || absIdx >= candIdx || candIdx >= guardIdx {
 					t.Errorf("dispatched script must absolutize before candidates/guard (abs=%d cand=%d guard=%d)", absIdx, candIdx, guardIdx)
 				}
 				return lp623ErrEnvelope(t, "invalid_parameter", msg, map[string]string{
