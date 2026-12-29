@@ -1,0 +1,49 @@
+issue: 633
+resource: windows_firewall_rule
+tier: A
+tested_commit: 0eb71743500c4cb480e39a4bfaa9a3fb6544cdc6
+branch: fix/issue-633-2612291415
+run_id: "2612291500"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202, LAB-WIN-01)
+  target_os: Windows Server 2025, PowerShell 5.1, NetSecurity 2.0.0.0
+  terraform_version: null
+scenarios:
+  - {id: 01-c4-lifecycle-happy-path, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 02-c3-already-exists, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 03-idempotence-guard, criterion: null, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 04-import-guard, criterion: null, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 05-datasource-guard, criterion: null, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 06-datasource-not-found-guard, criterion: null, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 90-c1-live-readback-failure-create-forbidden, criterion: C1, status: skipped, verified_on_202: false, verified_on_203: false}
+  - {id: 91-c2-live-readback-notfound-forbidden, criterion: C2, status: skipped, verified_on_202: false, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit test with a fake runner: create script succeeds, read-back fails => Create returns non-nil state (correct name/policy_store) and a non-nil error; provider-level test shows the state is persisted (tainted) rather than dropped."
+    tier: A
+    verdict: proven_unit
+    proof: "TestFirewallCreate_ReadBackFailure_ReturnsSyntheticState, TestFirewallCreate_ReadBackFailure_ExoticSyntheticProjection, TestFirewallUpdate_ReadBackFailure_ReturnsSyntheticState (internal/winclient/firewall_rule_client_impl_test.go) plus TestFirewallRuleCreate_ReadBackFailure_PersistsSyntheticState, TestFirewallRuleCreate_ReadBackFailure_ExoticSyntheticState_PersistsValidModel, TestFirewallRuleUpdate_ReadBackFailure_PersistsSyntheticState, TestFirewallRuleCreate_PartialStateOnError, TestFirewallRuleUpdate_PartialStateOnError, TestFirewallRuleUpdate_ReadBackFailure_OmittedAttrsCarryPriorValuesToSynthetic (internal/provider/resource_windows_firewall_rule_test.go), all PASS in test_report.yaml (attempt-2 targeted 18/18 top-level PASS exit 0; attempt-1 full short suite 5171 PASS / 0 FAIL). Behavioural fake-runner proof, not a script-substring pin: create script succeeds, read-back fails (permission_denied and unknown envelopes, transport error in the exotic empty-list subtest) => non-nil synthetic state with correct name/policy_store and a wrapped read-back error preserving kind and errors.Is reachability; provider half persists that synthetic-shaped state (tainted) as a decodable valid model. Caveat recorded in test_report.yaml: no single test composes the real winclient synthetic through the provider handler (package seam); the two halves are pinned separately with matching field values. Criterion as written specifies exactly this unit proof. Live scenario 90-c1-live-readback-failure-create-forbidden was forbidden/skipped and is NOT counted as proof. No CI_RUN was supplied, so proven_ci is NOT claimed (CI will run these tests on the PR is not proof); the verdict rests on the executed test_report.yaml tests."
+  - id: C2
+    text: "Unit test: read-back returns not-found after a successful create => explicit error, no (nil,nil) success, no panic in the provider handler."
+    tier: A
+    verdict: proven_unit
+    proof: "TestFirewallCreate_ReadBackNotFound_ReturnsSyntheticState, TestFirewallUpdate_ReadBackNotFound_ReturnsSyntheticState (internal/winclient/firewall_rule_client_impl_test.go) plus TestFirewallRuleCreate_NilNilClientResult_ErrorsWithoutPanic, TestFirewallRuleUpdate_NilNilClientResult_ErrorsWithoutPanic (internal/provider/resource_windows_firewall_rule_test.go), all PASS in test_report.yaml (attempt-2 targeted 18/18; attempt-1 full suite 5171 PASS / 0 FAIL). Read-back (nil,nil) after a successful create/update script yields an explicit not_found-wrapped could-not-be-read-back error plus synthetic state, never (nil,nil) success; the provider defensive guard turns a fake (nil,nil) client result into an error diagnostic with no nil dereference/panic, persisting nothing on create and leaving prior state untouched on update. Criterion as written specifies unit proof. Live scenario 91-c2-live-readback-notfound-forbidden was forbidden/skipped and is NOT counted as proof. No CI_RUN was supplied, so proven_ci is NOT claimed."
+  - id: C3
+    text: "Failures before the create script runs (validation, management-path guard, already_exists) still return nil state and persist nothing."
+    tier: A
+    verdict: proven_lab
+    proof: "Lab scenario 02-c3-already-exists (run_report.yaml: status pass, verified_on_202 true, verified_on_203 false; target LAB 202) asserts the already_exists pre-mutation leg on a real host: out-of-band fixture tfacc-2612291500-c3f (port 39165) present pre-apply, Terraform apply exit 1 with already exists in policy store PersistentStore, no tfstate file/instance persisted (STATE-CLEAN-OK 02), fixture unchanged host-side (HOST-PROOF-OK 02, TF port 39166 absent), TF destroy a no-op that did not touch the fixture, cleanup removed the fixture only. Remaining legs (wildcard/program validation, read-only store, management-path guard, create-script transport) are asserted by the passing behavioural unit tests TestFirewallCreate_PreMutationFailures_ReturnNilState and TestFirewallUpdate_PreMutationFailures_ReturnNilState (internal/winclient/firewall_rule_client_impl_test.go, incl. zero-script-dispatch assertions and the attempt-2 Update management-path guard subtest) and TestFirewallRuleCreate_NilStateOnError_StaysStateless (internal/provider/resource_windows_firewall_rule_test.go) in test_report.yaml. The lab leg is proven_lab on the actual campaign target LAB 202; validation/guard legs rest on those unit pins and are not claimed lab-proven (a live management-guard leg was deliberately not designed, as it is only safe while the guard itself is perfect)."
+  - id: C4
+    text: "Happy-path create/read-back behaviour and existing firewall_rule tests are unchanged."
+    tier: B
+    verdict: proven_lab
+    proof: "Lab scenario 01-c4-lifecycle-happy-path (run_report.yaml rerun attempt 2: status pass, verified_on_202 true, verified_on_203 false; target LAB 202): create tfacc-2612291500-c4a with host proof Inbound/Allow/Enabled/TCP/39163/Private, empty plan, in-place update to port 39164 with host proof (39163 gone), empty plan, destroy with host absence proven (HOST-PROOF-OK / VERIFY-OK 01). Corroborating lab guards 03-idempotence-guard, 04-import-guard, 05-datasource-guard and 06-datasource-not-found-guard all pass on LAB 202. Existing tests unchanged per test_report.yaml: TestFirewallRead_HappyPath, TestFirewallCreate_HappyPath, TestFirewallUpdate_HappyPath plus the attempt-1 full short suite (5171 PASS / 0 FAIL, exit 0) and attempt-2 targeted re-run (18/18 PASS) after the docs/precondition-only prod change."
+closes_allowed: true
+leftovers: []
+notes:
+  - "Exact lab target: LAB 202 (172.18.122.202, LAB-WIN-01) via LAB 201 controller, NOT LAB 203. run_report.yaml records verified_on_202 true and verified_on_203 false for scenarios 01-06 (skipped 90/91 false/false), reproduced verbatim above; no verification on 203 is claimed. LAB 202 is the target pinned by criteria.yaml constraints and the conductor brief (deviation from the acc-lab.md LAB 203 default, recorded in scenarios.yaml target.deviation_note and findings.yaml). proven_lab verdicts for C3/C4 therefore rest on the actual campaign target LAB 202."
+  - "Tier A ruling for C1/C2, judged per criteria as written: both criterion texts specify unit/fake-runner proof, and their cores are deterministic provider-side state-persistence logic (return synthetic state plus wrapped error; persist it tainted; never (nil,nil), never panic), which the cited behavioural fake-runner/fake-client tests assert exactly (not substring pins, not waived assertions). Scenarios 90/91 (live read-back-failure / read-back-not-found injection) are risk forbidden, status skipped, never executed because deterministic injection would require severing the SSH management path (lockout risk, unattributable to the read-back step); they are listed for traceability and counted as proof for nothing. No CI_RUN reference was supplied in this invocation, so proven_ci is not claimed for any criterion: that the same unit tests will execute in CI on the PR does not satisfy the concrete-CI-run requirement and is not relied on."
+  - "Findings reconciliation: findings.yaml F01-F03 classified attempt-1 failures of 01/03/05 as scenario_error (designer host-proof called the nonexistent Get-NetFirewallProfileFilter cmdlet; no provider bug, no infra_error). Run report rerun attempt 2 re-executed 01/03/05 with the corrected [string]$r.Profile host-proof line and all passed; final summary total 8, pass 6, fail 0, infra_error 0, scenario_error 0, skipped_forbidden 2. No findings evidence is credited as criterion proof beyond that reconciliation."
+  - "tested_commit 0eb71743500c4cb480e39a4bfaa9a3fb6544cdc6 is the lab binary commit (run_report.yaml commit 0eb7174, full SHA per brief, HEAD on branch fix/issue-633-2612291415). terraform_version is null because run_report.yaml records no Terraform version and none is invented. target_os is taken from scenarios.yaml/findings.yaml for LAB 202."
+  - "Cleanup: run_report.yaml cleanup done true, remaining [], LAB 202 rules matching tfacc-2612291500 final count 0, LAB_DIR on LAB 201 removed and absence verified; per-scenario leftovers [] throughout. leftovers [] here."
