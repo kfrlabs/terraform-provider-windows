@@ -194,3 +194,42 @@ func TestCertificateCreate_RejectsNewlinePassword(t *testing.T) {
 		assertLineBreakRejected(t, err, pw)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// active_directory provider block (#627: added after the #531 foundation,
+// which post-dated the original newline-hardening campaign)
+// ---------------------------------------------------------------------------
+
+func TestActiveDirectoryValidate_RejectsNewlinePassword(t *testing.T) {
+	for _, pw := range []string{"a\nb", "a\rb", "a\r\nb", "trailing\n"} {
+		cfg := ActiveDirectoryConfig{Username: `EXAMPLE\svc-terraform`, Password: pw}
+		assertLineBreakRejected(t, cfg.Validate(), pw)
+	}
+}
+
+func TestActiveDirectoryValidate_AcceptsCleanPassword(t *testing.T) {
+	for _, pw := range []string{"clean-password-123!", "with spaces and symbols !@#$%", "  padded  ", ""} {
+		cfg := ActiveDirectoryConfig{Username: `EXAMPLE\svc-terraform`, Password: pw}
+		if pw == "" {
+			cfg.Username = ""
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("password %q must be accepted unchanged, got: %v", pw, err)
+		}
+	}
+}
+
+// TestActiveDirectoryNew_RejectsNewlinePasswordBeforeDial proves the
+// client-construction path (which every entry point funnels through)
+// fails closed before any SSH dial for a line-break AD password.
+func TestActiveDirectoryNew_RejectsNewlinePasswordBeforeDial(t *testing.T) {
+	_, err := New(Config{
+		Host:                  "winsecret01",
+		Username:              "u",
+		Password:              "p",
+		Timeout:               30 * time.Second,
+		InsecureIgnoreHostKey: BoolPtr(true),
+		ActiveDirectory:       ActiveDirectoryConfig{Username: `EXAMPLE\svc-terraform`, Password: "a\nb"},
+	})
+	assertLineBreakRejected(t, err, "a\nb")
+}

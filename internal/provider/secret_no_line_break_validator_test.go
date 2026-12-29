@@ -16,6 +16,8 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
+	fwprovider "github.com/hashicorp/terraform-plugin-framework/provider"
+	fwproviderschema "github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -230,4 +232,39 @@ func TestCertificatePfxPasswordWo_NoLineBreak(t *testing.T) {
 func TestIISAppPoolPasswordWo_NoLineBreak(t *testing.T) {
 	s := windowsIISAppPoolSchemaDefinition(context.Background())
 	assertSecretAttrGuarded(t, path.Root("identity_password_wo"), secretAttrValidators(t, s, "identity_password_wo"))
+}
+
+// TestActiveDirectoryPassword_NoLineBreak_Issue627 wires the provider-level
+// active_directory.password into the same guard: it is streamed on stdin
+// and consumed with ReadLine() host-side (#531 foundation, missed by the
+// original #195 campaign). The explicit empty string (the #611 opt-out)
+// contains no line break and must still validate.
+func TestActiveDirectoryPassword_NoLineBreak_Issue627(t *testing.T) {
+	p := &windowsProvider{}
+	schemaResp := &fwprovider.SchemaResponse{}
+	p.Schema(context.Background(), fwprovider.SchemaRequest{}, schemaResp)
+	block, ok := schemaResp.Schema.Blocks["active_directory"].(fwproviderschema.SingleNestedBlock)
+	if !ok {
+		t.Fatal("active_directory block missing or not a SingleNestedBlock")
+	}
+	attr, ok := block.Attributes["password"].(fwproviderschema.StringAttribute)
+	if !ok {
+		t.Fatal("active_directory.password is not a StringAttribute")
+	}
+	attrPath := path.Root("active_directory").AtName("password")
+	assertSecretAttrGuarded(t, attrPath, attr.Validators)
+
+	// Empty opt-out stays valid; diagnostics must not echo the secret.
+	resp := runSecretValidators(t, attrPath, types.StringValue(""), attr.Validators)
+	if resp.Diagnostics.HasError() {
+		t.Errorf("empty active_directory.password (opt-out) must validate, got: %v", resp.Diagnostics)
+	}
+	for _, secret := range secretRejectValues {
+		resp := runSecretValidators(t, attrPath, types.StringValue(secret), attr.Validators)
+		for _, d := range resp.Diagnostics.Errors() {
+			if strings.Contains(d.Summary()+d.Detail(), secret) || strings.Contains(d.Summary()+d.Detail(), "pwlen") {
+				t.Errorf("diagnostic for %q must not contain the secret or its length, got: %s: %s", secret, d.Summary(), d.Detail())
+			}
+		}
+	}
 }

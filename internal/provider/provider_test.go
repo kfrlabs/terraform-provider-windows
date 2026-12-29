@@ -1338,6 +1338,31 @@ func TestProvider_Configure_ActiveDirectoryFromEnv(t *testing.T) {
 	}
 }
 
+// TestProvider_Configure_ActiveDirectoryEnvNewlinePassword_Issue627: a
+// WINDOWS_AD_PASSWORD carrying a line break (e.g. an untrimmed secret
+// file) must be rejected at Configure time, before any dial, and the
+// diagnostic must not echo the secret.
+func TestProvider_Configure_ActiveDirectoryEnvNewlinePassword_Issue627(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvActiveDirectoryUsername, "EXAMPLE\\svc-env")
+	t.Setenv(winclient.EnvActiveDirectoryPassword, "a\nb")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	if !configureHasAttributeError(resp, "active_directory") {
+		t.Fatalf("expected active_directory error for newline AD password, got: %v", resp.Diagnostics)
+	}
+	for _, d := range resp.Diagnostics.Errors() {
+		if strings.Contains(d.Summary()+d.Detail(), "a\nb") {
+			t.Errorf("diagnostic must not contain the secret, got: %s: %s", d.Summary(), d.Detail())
+		}
+	}
+}
+
 func TestProvider_Configure_ActiveDirectoryExplicitEmptyServerBlocksEnv(t *testing.T) {
 	clearProviderEnv(t)
 	t.Setenv(winclient.EnvActiveDirectoryServer, "dc-env.example.test")
