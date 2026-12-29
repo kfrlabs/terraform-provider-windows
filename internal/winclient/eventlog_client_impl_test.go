@@ -16,6 +16,9 @@
 //	buildEventLogRestoreBlock: verbatim incl. raw LogMode
 //	parseEventLogState: null, valid, bad JSON, Analytic normalisation
 //	verifyEventLogState: per-field mismatch detection + host-rounding size window
+//	verifyEventLogRestore via stubbed Restore (#621): per-dimension mismatch
+//	naming requested vs reported, matching tolerances (host-rounded size,
+//	%SystemRoot% expansion, unknown LogMode), policy_override context
 //	runEventLogEnvelope: timeout/transport/no-envelope/bad-JSON/Emit-Err mapping
 //	Read/Apply/Restore: happy paths, literal-match fragment, no-op Apply,
 //	not_found, unsupported, invalid_size
@@ -1000,5 +1003,256 @@ func TestEventLogRestore_NotFound(t *testing.T) {
 	_, err := c.Restore(context.Background(), snap)
 	if !IsEventLogError(err, EventLogErrorNotFound) {
 		t.Errorf("restore of a missing log must be not_found, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Restore verification (#621): stubbed read-back must match the snapshot.
+// These are behavioural tests through Restore itself (fake runner returning
+// host-shaped read-back payloads), not script-text pins: they prove the
+// post-condition that mirroring Apply added to Restore.
+// ---------------------------------------------------------------------------
+
+// elRestoreSnapshot is the default snapshot matching elTestStatePayload.
+func elRestoreSnapshot() EventLogState {
+	return EventLogState{
+		Name: "Application", LogType: "Administrative", IsClassic: true, IsEnabled: true,
+		LogMode: "Circular", MaximumSizeBytes: 20971520,
+		LogFilePath:   `%SystemRoot%\System32\Winevt\Logs\Application.evtx`,
+		RecordCount:   1234,
+		FileSizeBytes: 2105344,
+	}
+}
+
+func TestEventLogRestore_VerifyMismatch621(t *testing.T) {
+	cases := []struct {
+		name     string
+		snap     func(*EventLogState)
+		readback func(map[string]any)
+		want     []string
+	}{
+		{
+			name:     "size beyond host granularity",
+			readback: func(p map[string]any) { p["maximum_size_bytes"] = 1048576 },
+			want: []string{
+				"did not take effect",
+				"requested maximum_size_bytes 20971520",
+				"host reports 1048576",
+			},
+		},
+		{
+			name: "size one full valid step away",
+			snap: func(s *EventLogState) { s.MaximumSizeBytes = 1048576 },
+			readback: func(p map[string]any) {
+				p["maximum_size_bytes"] = 1048576 + 65536
+			},
+			want: []string{
+				"requested maximum_size_bytes 1048576",
+				"host reports 1114112",
+			},
+		},
+		{
+			name:     "known LogMode retention mismatch",
+			readback: func(p map[string]any) { p["log_mode"] = "Retain" },
+			want: []string{
+				`requested retention "overwrite" (Circular)`,
+				`host reports LogMode "Retain"`,
+			},
+		},
+		{
+			name: "unknown LogMode mismatched directly",
+			snap: func(s *EventLogState) { s.LogMode = "FutureMode" },
+			// Read-back keeps the default "Circular" spelling.
+			want: []string{
+				`requested LogMode "FutureMode"`,
+				`host reports "Circular"`,
+			},
+		},
+		{
+			name:     "IsEnabled mismatch",
+			readback: func(p map[string]any) { p["is_enabled"] = false },
+			want: []string{
+				"requested enabled true",
+				"host reports false",
+			},
+		},
+		{
+			name:     "LogFilePath mismatch",
+			readback: func(p map[string]any) { p["log_file_path"] = `C:\Other\Application.evtx` },
+			// The message formats paths with %q, so backslashes are escaped.
+			want: []string{
+				`requested log_file_path "%SystemRoot%\\System32\\Winevt\\Logs\\Application.evtx"`,
+				`host reports "C:\\Other\\Application.evtx"`,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := elRestoreSnapshot()
+			if tc.snap != nil {
+				tc.snap(&snap)
+			}
+			payload := elTestStatePayload()
+			if tc.readback != nil {
+				tc.readback(payload)
+			}
+			restore := stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				raw, _ := json.Marshal(payload)
+				return okEnvelope(t, json.RawMessage(raw)), "", nil
+			})
+			defer restore()
+
+			c := NewEventLogClient(newTestClient(t))
+			st, err := c.Restore(context.Background(), snap)
+			if err == nil {
+				t.Fatalf("mismatched read-back must fail Restore, got state %+v", st)
+			}
+			if st != nil {
+				t.Errorf("failed Restore must return no state, got %+v", st)
+			}
+			if !IsEventLogError(err, EventLogErrorUnknown) {
+				t.Fatalf("verify mismatch must be an unknown error, got %v", err)
+			}
+			var ee *EventLogError
+			if !errors.As(err, &ee) {
+				t.Fatalf("expected *EventLogError, got %T", err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(ee.Message, want) {
+					t.Errorf("error message %q missing %q", ee.Message, want)
+				}
+			}
+		})
+	}
+}
+
+func TestEventLogRestore_VerifyMatchingSucceeds621(t *testing.T) {
+	cases := []struct {
+		name     string
+		snap     func(*EventLogState)
+		readback func(map[string]any)
+	}{
+		{
+			name: "host-rounded read-back within granularity",
+			snap: func(s *EventLogState) { s.MaximumSizeBytes = 1048576 },
+			readback: func(p map[string]any) {
+				// F01: host reports the 1 MiB floor rounded up by 4 KiB.
+				p["maximum_size_bytes"] = 1052672
+			},
+		},
+		{
+			name: "host-rounded snapshot normalized, rounded read-back",
+			snap: func(s *EventLogState) { s.MaximumSizeBytes = 1052672 },
+			readback: func(p map[string]any) {
+				p["maximum_size_bytes"] = 1052672
+			},
+		},
+		{
+			name: "%SystemRoot% snapshot vs expanded read-back",
+			readback: func(p map[string]any) {
+				p["log_file_path"] = `C:\Windows\System32\Winevt\Logs\Application.evtx`
+			},
+		},
+		{
+			name: "expanded snapshot vs %SystemRoot% read-back",
+			snap: func(s *EventLogState) {
+				s.LogFilePath = `C:\Windows\System32\Winevt\Logs\Application.evtx`
+			},
+			// Read-back keeps the default %SystemRoot% spelling.
+		},
+		{
+			name: "unknown LogMode matching read-back",
+			snap: func(s *EventLogState) { s.LogMode = "FutureMode" },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "FutureMode"
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := elRestoreSnapshot()
+			if tc.snap != nil {
+				tc.snap(&snap)
+			}
+			payload := elTestStatePayload()
+			if tc.readback != nil {
+				tc.readback(payload)
+			}
+			restore := stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				raw, _ := json.Marshal(payload)
+				return okEnvelope(t, json.RawMessage(raw)), "", nil
+			})
+			defer restore()
+
+			c := NewEventLogClient(newTestClient(t))
+			st, err := c.Restore(context.Background(), snap)
+			if err != nil {
+				t.Fatalf("matching read-back must succeed, got %v", err)
+			}
+			if st == nil || st.Name != "Application" {
+				t.Errorf("expected the read-back state, got %+v", st)
+			}
+		})
+	}
+}
+
+func TestEventLogRestore_VerifyMismatchPolicyOverrideContext621(t *testing.T) {
+	// C2: a read-back carrying policy_override=true that differs from the
+	// snapshot must surface policy_override in the *EventLogError context,
+	// mirroring Apply — both on the delegated verifyEventLogState path
+	// (known LogMode) and on the direct unknown-LogMode comparison.
+	cases := []struct {
+		name     string
+		snap     func(*EventLogState)
+		readback func(map[string]any)
+	}{
+		{
+			name: "known-mode size mismatch with policy override",
+			readback: func(p map[string]any) {
+				p["maximum_size_bytes"] = 1048576
+				p["policy_override"] = true
+			},
+		},
+		{
+			name: "unknown-mode mismatch with policy override",
+			snap: func(s *EventLogState) { s.LogMode = "FutureMode" },
+			readback: func(p map[string]any) {
+				p["policy_override"] = true
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := elRestoreSnapshot()
+			if tc.snap != nil {
+				tc.snap(&snap)
+			}
+			payload := elTestStatePayload()
+			tc.readback(payload)
+			restore := stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				raw, _ := json.Marshal(payload)
+				return okEnvelope(t, json.RawMessage(raw)), "", nil
+			})
+			defer restore()
+
+			c := NewEventLogClient(newTestClient(t))
+			_, err := c.Restore(context.Background(), snap)
+			if !IsEventLogError(err, EventLogErrorUnknown) {
+				t.Fatalf("expected unknown verify error, got %v", err)
+			}
+			var ee *EventLogError
+			if !errors.As(err, &ee) {
+				t.Fatalf("expected *EventLogError, got %T", err)
+			}
+			if got := ee.Context["policy_override"]; got != "true" {
+				t.Errorf("policy_override context = %q, want %q (full context %v)", got, "true", ee.Context)
+			}
+			if got := ee.Context["log"]; got != "Application" {
+				t.Errorf("log context = %q, want Application (full context %v)", got, ee.Context)
+			}
+			if !strings.Contains(ee.Message, "did not take effect") {
+				t.Errorf("message must name the non-convergence, got %q", ee.Message)
+			}
+		})
 	}
 }
