@@ -62,8 +62,11 @@ All notable changes to this project will be documented in this file.
   `duplicated_plan_guid` and the provider makes a further best-effort
   attempt to delete the plan when inactive; on an update the GUID is
   also recorded in private state so destroy can delete it when
-  inactive. On a first create the GUID cannot persist in private
-  state (no state exists yet), so it can be removed manually with
+  inactive, unless a previously recorded duplicated plan still
+  exists and could not be confirmed gone, in which case the earlier
+  GUID stays recorded and the new GUID remains only in the error
+  for manual removal. On a first create the GUID cannot persist in
+  private state (no state exists yet), so it can be removed manually with
   `powercfg /delete <guid>` once inactive. A transport timeout or
   cancellation mid-script cannot be cleaned up by the script; check
   `powercfg /list` afterwards and delete any orphaned duplicate
