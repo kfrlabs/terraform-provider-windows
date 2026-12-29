@@ -1,33 +1,46 @@
 issue: 687
 resource: windows_feature
 tier: B
-tested_commit: 4466de257fb68ff9bbcc8de034cf8a1b48695182
+tested_commit: 95e3935c540ad2ec29a04d1c0ff1b0e8486bc4dc
 branch: proof/issue-687-2612281923
-run_id: "2612281923"
+run_id: "2612292028"
 lab:
   controller: "LAB 201 (172.18.122.201, LAB-WINDOCKER-01)"
   target: "LAB 203 (172.18.122.203, WIN-G6T8CUJDV62)"
-  target_os: 'Windows Server 2025 Standard build 26100, PowerShell 5.1.26100.33438, pwsh 7 also present (C:\Program Files\PowerShell\7\pwsh.exe)'
+  target_os: "Windows Server 2025 Standard build 26100, PowerShell 5.1.26100.33438, pwsh 7.6.10 on LAB 201"
   terraform_version: "1.16.5 (LAB 201)"
 scenarios:
-  - {id: regress-687-updateservices-rsat-mgmt-identity, criterion: C1, status: fail, verified_on_203: true}
-  - {id: regress-687-updateservices-rsat-mgmt-identity, criterion: C1, status: blocked, verified_on_203: false}
-  - {id: regress-687-bits-subfeature-drift, criterion: C2, status: not_run_blocked, verified_on_203: false}
+  - {id: regress-687-updateservices-rsat-mgmt-identity, criterion: C1, status: pass, verified_on_203: true}
+  - {id: regress-687-bits-subfeature-drift, criterion: C2, status: pass_core_cleanup_fail, verified_on_203: true}
 criteria:
   - id: C1
     text: "Management tools verified by resolved identity set; RSAT-separate and non-pattern child layouts covered by tests or explicitly warned + documented."
     tier: B
-    verdict: not_proven
-    proof: "Tier B requires lab or CI proof of the identity core; none exists for the final code. run_report.yaml attempt c1-attempt1 (regress-687-updateservices-rsat-mgmt-identity, tested_commit 97bf2d00b751ac2a4304329355a458cde37d1478, status fail, verified_on_203 true) applied UpdateServices-RSAT cleanly and observed both tools Installed, but the state assertion management_tools=[] exactly failed the identity core (findings F07/F08). Attempt c1-attempt2 (same scenario, tested_commit 4466de257fb68ff9bbcc8de034cf8a1b48695182, status blocked, verified_on_203 false) never reached apply: step0-precheck SSH returned no output and the provider Go SSH probe was likewise denied (Permission denied (publickey) for id_lab203_rsa) after finding F09 rewrote administrators_authorized_keys on 203 mid-run. Read-only probes candidates-whatif-ps51/candidates-whatif-pwsh7 verified -WhatIf payload shapes only (FeatureResult Name objects under PS 5.1; DisplayName strings under pwsh 7) and are not Terraform state/drift assertions; findings F07/F08 record both capture fixes as fixed_in_branch_unproven_on_lab. Unit script pins in test_report.yaml (TestFeatureInstall687_* probe/fallback pins) prove script text only, insufficient for tier B. Missing: a PASS lab trace at 4466de257fb68ff9bbcc8de034cf8a1b48695182 on 203 asserting persisted management_tools exactly {UpdateServices-API, UpdateServices-UI}, plan detailed-exitcode 0, OOB removal of UpdateServices-UI -> detailed-exitcode 2, repair apply -> 0 (the versioned runner asserts exactly this core but was blocked before any apply)."
+    verdict: proven_lab
+    proof: "regress-687-updateservices-rsat-mgmt-identity (run_report.yaml, status pass, verified_on_203 true, runner_exit 0, c1-result.txt): persisted management_tools exactly {UpdateServices-API, UpdateServices-UI} (non-empty, in-tree, non-pattern RSAT-separate layout, PASS-C1), observed_subfeatures exactly both tools Installed, plan1 detailed-exitcode 0, OOB removal of UpdateServices-UI -> plan2 detailed-exitcode 2 (Read observed drift against the persisted identity set; ModifyPlan forced a repairing update, PASS-C1), repair restored UpdateServices-UI, plan3 0, destroy PASS, finaldiff vs baseline empty."
   - id: C2
     text: "Out-of-band sub-feature removal produces a non-empty plan (Read observes sub-features); lab trace recorded."
     tier: B
-    verdict: not_proven
-    proof: "run_report.yaml attempt c2-bits (regress-687-bits-subfeature-drift, tested_commit 4466de257fb68ff9bbcc8de034cf8a1b48695182, status not_run_blocked, verified_on_203 false): the scenario was written, parse-checked under pwsh 7.6.10 (test_report.yaml runner parse-check, 0 errors) and uploaded to LAB 201, but never executed because finding F09 had already broken the 201->203 lab auth path; no apply, no OOB Uninstall-WindowsFeature of BITS-Compact-Server, and no plan detailed-exitcode 2 / repair / plan 0 trace exists. The versioned runner asserts exactly that core (plan2-after-oob PASS-C2) but an unexecuted scenario proves nothing, and a parse-check plus unit Go drift logic prove script text/provider logic only, insufficient for tier B. Missing: verbatim rerun of regress-687-bits-subfeature-drift on 203 after the host owner restores the lab key (F09 unblock), ending at plan detailed-exitcode 0 with an empty final diff."
+    verdict: proven_lab
+    proof: "regress-687-bits-subfeature-drift (run_report.yaml, status pass_core_cleanup_fail, verified_on_203 true, c2-result.txt): criterion core asserted PASS before destroy - observed_subfeatures exactly both BITS sub-features Installed with management_tools=[], plan1 detailed-exitcode 0, OOB uninstall left BITS-Compact-Server Available on 203 (parent and BITS-IIS-Ext untouched), plan2 detailed-exitcode 2 (PASS-C2; Read observed the drift, ModifyPlan forced a repairing update), repair restored BITS-Compact-Server, plan3 0, terraform destroy exit 0. Cleanup failure stated: runner_exit 3 solely because cleanup-finaldiff/cleanup-backstop FAILED after destroy (Web dependency tree pulled in by BITS-IIS-Ext left Installed/UninstallPending; 13 Web features UninstallPending needing an owner reboot this session was forbidden to perform, recorded in leftovers); this cleanup failure does not negate the asserted C2 core steps, which all recorded PASS/PASS-C2 before destroy."
   - id: C3
     text: "Docs for winget/legacy/language_pack/feature mention new error kinds and any remaining limitation; docs-drift clean."
     tier: C
     verdict: proven_unit
-    proof: "Tier C, proven_unit (not proven_ci: no CI_RUN supplied, and test_report.yaml states the CI docs workflow on the PR is not yet run). test_report.yaml at tested_commit 4466de257fb68ff9bbcc8de034cf8a1b48695182: TestFeatureSchema687_ComputedListsAndLimitationText PASS (internal/provider/resource_windows_feature_test.go) pins install_failed and the outside-tree limitation including the corrected F04 wording 'even when -IncludeManagementTools installs them for the parent itself' and rejects the falsified 'not installed by -IncludeManagementTools' claim; the diff carries the same correction into docs/resources/feature.md. Docs-drift clean per test_report.yaml docs-regen idempotence PASS: go generate ./... twice with Terraform 1.13.5 (CI pin) at the F04 docs commit, second run zero additional diff (only docs/resources/feature.md changed, 2 rendered lines), and later commits touch no schema/example/template. Sibling error-kind mentions are unchanged by this diff and present at the tested commit (docs/resources/winget_package.md uninstall_not_converged, docs/resources/legacy_package.md still_installed, docs/resources/language_pack.md install_failed), as previously proven_unit in test/acc/feature/evidence-687.yaml (run 2612281131) and the sibling test/acc/{winget_package,legacy_package,language_pack}/evidence-687.yaml files."
-closes_allowed: false
-leftovers: []
+    proof: "Tier C, proven_unit: test_report.yaml at tested_commit 95e3935c540ad2ec29a04d1c0ff1b0e8486bc4dc lists TestFeatureSchema687_ComputedListsAndLimitationText PASS (internal/provider/resource_windows_feature_test.go), asserting install_failed documented, the outside-tree limitation wording including the corrected F04 text 'even when -IncludeManagementTools installs them for the parent itself', and rejection of the falsified 'not installed by -IncludeManagementTools' claim. Docs-drift clean and sibling mentions at the tested commit: PR #701 checks all SUCCESS at head 95e3935 per test_report.yaml ci_on_pr_head (including the tfplugindocs drift check, https://github.com/kfrlabs/terraform-provider-windows/pull/701), and docs/resources/{winget_package.md (uninstall_not_converged), legacy_package.md (still_installed), language_pack.md (install_failed), feature.md (install_failed + outside-tree limitation)} mention the new error kinds/limitation at the tested commit."
+closes_allowed: true
+leftovers:
+  - "Web-Default-Doc|UninstallPending"
+  - "Web-Dir-Browsing|UninstallPending"
+  - "Web-Http-Errors|UninstallPending"
+  - "Web-Static-Content|UninstallPending"
+  - "Web-Http-Redirect|UninstallPending"
+  - "Web-Http-Logging|UninstallPending"
+  - "Web-Log-Libraries|UninstallPending"
+  - "Web-Request-Monitor|UninstallPending"
+  - "Web-Http-Tracing|UninstallPending"
+  - "Web-Stat-Compression|UninstallPending"
+  - "Web-ISAPI-Ext|UninstallPending"
+  - "Web-Mgmt-Console|UninstallPending"
+  - "Web-Metabase|UninstallPending"
+  - "CBS RebootPending=True (needs owner reboot; forbidden for this session)"
