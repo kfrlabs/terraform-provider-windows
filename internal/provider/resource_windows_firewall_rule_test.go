@@ -1252,6 +1252,395 @@ func TestFirewallRuleUpdate_PartialStateOnError(t *testing.T) {
 	}
 }
 
+// syntheticFwState mirrors the winclient synthetic projection (#633):
+// a complete state with host-default values for every unset field, as
+// returned alongside the read-back error after a successful create script.
+func syntheticFwState() *winclient.FirewallRuleState {
+	return &winclient.FirewallRuleState{
+		Name:                "fw-acc",
+		DisplayName:         "FW Acc",
+		Description:         "created, then read-back fails",
+		Enabled:             true,
+		Direction:           "Inbound",
+		Action:              "Allow",
+		Profile:             []string{"Any"},
+		EdgeTraversalPolicy: "Block",
+		Group:               "",
+		PolicyStore:         "PersistentStore",
+		Protocol:            "TCP",
+		LocalPort:           []string{"8443"},
+		RemotePort:          []string{"Any"},
+		LocalAddress:        []string{"Any"},
+		RemoteAddress:       []string{"Any"},
+		Program:             "Any",
+		Service:             "Any",
+		InterfaceType:       "Any",
+	}
+}
+
+func TestFirewallRuleCreate_ReadBackFailure_PersistsSyntheticState(t *testing.T) {
+	// C1 (provider half, #633): winclient returns (synthetic state,
+	// read-back error) after the create script succeeded — the partial
+	// state must be persisted (tainted) as a VALID model, not dropped.
+	readBackErr := winclient.NewFirewallRuleError(
+		winclient.FirewallRuleErrorPermission,
+		`firewall rule "fw-acc" was created in policy store "PersistentStore" but could not be read back`,
+		errors.New("access denied on read-back"),
+		map[string]string{"name": "fw-acc", "policy_store": "PersistentStore"})
+	fake := &fakeFwClient{createOut: syntheticFwState(), createErr: readBackErr}
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+			"policy_store": tftypes.NewValue(tftypes.String, "PersistentStore"),
+			"protocol":     tftypes.NewValue(tftypes.String, "TCP"),
+			"local_port":   tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{tftypes.NewValue(tftypes.String, "8443")}),
+		}),
+	}
+	resp := &resource.CreateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: fwObj(nil)},
+	}
+
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag from the read-back failure")
+	}
+	if !strings.Contains(resp.Diagnostics[0].Detail(), "could not be read back") {
+		t.Errorf("diag must carry the created-but-not-read-back message, got: %s", resp.Diagnostics[0].Detail())
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("persisted synthetic state must decode into a valid model: %v", d)
+	}
+	// Tainted and valid: required fields are real values, never null/"".
+	if m.ID.ValueString() != "fw-acc" || m.Name.ValueString() != "fw-acc" {
+		t.Errorf("persisted (tainted) identity = id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
+	}
+	for field, v := range map[string]types.String{
+		"display_name": m.DisplayName, "direction": m.Direction, "action": m.Action, "policy_store": m.PolicyStore,
+	} {
+		if v.IsNull() || v.IsUnknown() || v.ValueString() == "" {
+			t.Errorf("persisted %s must be a known non-empty value, got null=%v unknown=%v %q", field, v.IsNull(), v.IsUnknown(), v.ValueString())
+		}
+	}
+	if m.Protocol.IsNull() || m.Protocol.ValueString() != "TCP" {
+		t.Errorf("persisted protocol = %q (null=%v)", m.Protocol.ValueString(), m.Protocol.IsNull())
+	}
+	if m.EdgeTraversalPolicy.ValueString() != "Block" || m.Program.ValueString() != "Any" ||
+		m.Service.ValueString() != "Any" || m.InterfaceType.ValueString() != "Any" {
+		t.Errorf("persisted computed defaults = etp=%q program=%q service=%q interface_type=%q",
+			m.EdgeTraversalPolicy.ValueString(), m.Program.ValueString(), m.Service.ValueString(), m.InterfaceType.ValueString())
+	}
+	if len(m.LocalPort.Elements()) != 1 || len(m.RemotePort.Elements()) != 1 || len(m.Profile.Elements()) != 1 {
+		t.Errorf("persisted lists must be populated ([8443]/[Any]/[Any]), got local_port=%d remote_port=%d profile=%d elements",
+			len(m.LocalPort.Elements()), len(m.RemotePort.Elements()), len(m.Profile.Elements()))
+	}
+	if !m.Enabled.ValueBool() {
+		t.Error("persisted enabled must be true")
+	}
+}
+
+func TestFirewallRuleCreate_NilNilClientResult_ErrorsWithoutPanic(t *testing.T) {
+	// C2 (provider half, #633): a (nil, nil) client result must produce an
+	// error diagnostic — never a nil dereference in firewallStateToModel —
+	// and persist nothing.
+	fake := &fakeFwClient{} // Create returns (nil, nil)
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+		}),
+	}
+	resp := &resource.CreateResponse{State: tfsdk.State{
+		Schema: schemaDef,
+		Raw:    tftypes.NewValue(fwObjectType(), nil),
+	}}
+
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for a (nil, nil) client result")
+	}
+	if !strings.Contains(resp.Diagnostics[0].Detail(), "no state and no error") {
+		t.Errorf("diag must explain the defensive guard, got: %s", resp.Diagnostics[0].Detail())
+	}
+	if !resp.State.Raw.IsNull() {
+		t.Errorf("(nil, nil) result must persist nothing, got raw=%v", resp.State.Raw)
+	}
+}
+
+func TestFirewallRuleUpdate_ReadBackFailure_PersistsSyntheticState(t *testing.T) {
+	// #633 consistency on Update: (synthetic state, read-back error)
+	// persists the partial state with the updated values.
+	synth := syntheticFwState()
+	synth.DisplayName = "FW Acc Updated"
+	synth.Protocol = "UDP"
+	synth.LocalPort = []string{"5353"}
+	fake := &fakeFwClient{
+		updateOut: synth,
+		updateErr: winclient.NewFirewallRuleError(
+			winclient.FirewallRuleErrorNotFound,
+			`firewall rule "fw-acc" was updated in policy store "PersistentStore" but could not be read back`,
+			nil, map[string]string{"name": "fw-acc"}),
+	}
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+			"policy_store": tftypes.NewValue(tftypes.String, "PersistentStore"),
+		}),
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc Updated"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+			"policy_store": tftypes.NewValue(tftypes.String, "PersistentStore"),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw}}
+
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag from the read-back failure")
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("persisted synthetic state must decode into a valid model: %v", d)
+	}
+	if m.ID.ValueString() != "fw-acc" || m.DisplayName.ValueString() != "FW Acc Updated" {
+		t.Errorf("persisted partial identity = id=%q display_name=%q", m.ID.ValueString(), m.DisplayName.ValueString())
+	}
+	if m.Protocol.ValueString() != "UDP" {
+		t.Errorf("persisted protocol = %q, want UDP (synthetic projection)", m.Protocol.ValueString())
+	}
+}
+
+func TestFirewallRuleUpdate_NilNilClientResult_ErrorsWithoutPanic(t *testing.T) {
+	// C2 on Update (#633): (nil, nil) from the client errors instead of
+	// panicking, and the prior state is left untouched.
+	fake := &fakeFwClient{} // Update returns (nil, nil)
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+			"policy_store": tftypes.NewValue(tftypes.String, "PersistentStore"),
+		}),
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":         tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name": tftypes.NewValue(tftypes.String, "FW Acc Updated"),
+			"direction":    tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":       tftypes.NewValue(tftypes.String, "Allow"),
+			"policy_store": tftypes.NewValue(tftypes.String, "PersistentStore"),
+		}),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw}}
+
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag for a (nil, nil) client result")
+	}
+	if !strings.Contains(resp.Diagnostics[0].Detail(), "no state and no error") {
+		t.Errorf("diag must explain the defensive guard, got: %s", resp.Diagnostics[0].Detail())
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("prior state must remain decodable: %v", d)
+	}
+	if m.DisplayName.ValueString() != "FW Acc" {
+		t.Errorf("(nil, nil) update must keep prior state untouched, display_name = %q", m.DisplayName.ValueString())
+	}
+}
+
+// TestFirewallRuleCreate_ReadBackFailure_ExoticSyntheticState_PersistsValidModel
+// probes the provider half of the synthetic projection (#633) with exotic but
+// provider-reachable values: explicit non-default edge_traversal_policy, a
+// multi-valued profile, exotic remote-address tokens (masked CIDR, bare host
+// route, IPv6 range, restricted keyword), a parenthesised program path and
+// the empty group/description shapes. The persisted model must decode into a
+// valid model with no null/blank required-or-computed fields; the only null
+// allowed is description (Optional-only, strOrNull of the empty synthetic
+// description, exactly as for an observed rule with no description).
+func TestFirewallRuleCreate_ReadBackFailure_ExoticSyntheticState_PersistsValidModel(t *testing.T) {
+	fake := &fakeFwClient{
+		createOut: &winclient.FirewallRuleState{
+			Name:                "fw-acc",
+			DisplayName:         "FW Acc",
+			Description:         "", // observed-empty: provider maps to null
+			Enabled:             false,
+			Direction:           "Inbound",
+			Action:              "Allow",
+			Profile:             []string{"Domain", "Private"},
+			EdgeTraversalPolicy: "DeferToUser",
+			Group:               "", // observed-empty: known "" (no-group shape)
+			PolicyStore:         "PersistentStore",
+			Protocol:            "UDP",
+			LocalPort:           []string{"5353"},
+			RemotePort:          []string{"53"},
+			LocalAddress:        []string{"Any"},
+			RemoteAddress:       []string{"10.0.0.0/8", "192.0.2.1", "198.51.100.0/24", "2001:db8::1-2001:db8::5", "LocalSubnet6"},
+			Program:             `C:\Program Files (x86)\app.exe`,
+			Service:             "MSSQL$INSTANCE",
+			InterfaceType:       "Wireless",
+		},
+		createErr: winclient.NewFirewallRuleError(
+			winclient.FirewallRuleErrorUnknown,
+			`firewall rule "fw-acc" was created in policy store "PersistentStore" but could not be read back`,
+			errors.New("connection lost on read-back"),
+			map[string]string{"name": "fw-acc", "policy_store": "PersistentStore"}),
+	}
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	strListVal := func(vals ...string) tftypes.Value {
+		elems := make([]tftypes.Value, len(vals))
+		for i, v := range vals {
+			elems[i] = tftypes.NewValue(tftypes.String, v)
+		}
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, elems)
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: fwObj(map[string]tftypes.Value{
+			"name":                  tftypes.NewValue(tftypes.String, "fw-acc"),
+			"display_name":          tftypes.NewValue(tftypes.String, "FW Acc"),
+			"enabled":               tftypes.NewValue(tftypes.Bool, false),
+			"direction":             tftypes.NewValue(tftypes.String, "Inbound"),
+			"action":                tftypes.NewValue(tftypes.String, "Allow"),
+			"profile":               strListVal("Domain", "Private"),
+			"edge_traversal_policy": tftypes.NewValue(tftypes.String, "DeferToUser"),
+			"policy_store":          tftypes.NewValue(tftypes.String, "PersistentStore"),
+			"protocol":              tftypes.NewValue(tftypes.String, "UDP"),
+			"local_port":            strListVal("5353"),
+			"remote_port":           strListVal("53"),
+			"remote_address":        strListVal("10.0.0.1/8", "192.0.2.1/32", "198.51.100.0/255.255.255.0", "2001:db8::1-2001:db8::5", "LocalSubnet6"),
+			"program":               tftypes.NewValue(tftypes.String, `C:\Program Files (x86)\app.exe`),
+			"service":               tftypes.NewValue(tftypes.String, "MSSQL$INSTANCE"),
+			"interface_type":        tftypes.NewValue(tftypes.String, "Wireless"),
+		}),
+	}
+	resp := &resource.CreateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: fwObj(nil)},
+	}
+
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag from the read-back failure")
+	}
+	if !strings.Contains(resp.Diagnostics[0].Detail(), "could not be read back") {
+		t.Errorf("diag must carry the created-but-not-read-back message, got: %s", resp.Diagnostics[0].Detail())
+	}
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("persisted exotic synthetic state must decode into a valid model: %v", d)
+	}
+	if m.ID.ValueString() != "fw-acc" || m.Name.ValueString() != "fw-acc" {
+		t.Errorf("persisted (tainted) identity = id=%q name=%q", m.ID.ValueString(), m.Name.ValueString())
+	}
+	for field, v := range map[string]types.String{
+		"display_name":          m.DisplayName,
+		"direction":             m.Direction,
+		"action":                m.Action,
+		"policy_store":          m.PolicyStore,
+		"edge_traversal_policy": m.EdgeTraversalPolicy,
+		"program":               m.Program,
+		"service":               m.Service,
+		"interface_type":        m.InterfaceType,
+	} {
+		if v.IsNull() || v.IsUnknown() || v.ValueString() == "" {
+			t.Errorf("persisted %s must be a known non-empty value, got null=%v unknown=%v %q", field, v.IsNull(), v.IsUnknown(), v.ValueString())
+		}
+	}
+	if m.Protocol.IsNull() || m.Protocol.ValueString() != "UDP" {
+		t.Errorf("persisted protocol = %q (null=%v), want UDP", m.Protocol.ValueString(), m.Protocol.IsNull())
+	}
+	if m.EdgeTraversalPolicy.ValueString() != "DeferToUser" {
+		t.Errorf("persisted edge_traversal_policy = %q, want explicit DeferToUser preserved", m.EdgeTraversalPolicy.ValueString())
+	}
+	if m.Enabled.IsNull() || m.Enabled.ValueBool() {
+		t.Errorf("persisted enabled must be known false, got null=%v value=%v", m.Enabled.IsNull(), m.Enabled.ValueBool())
+	}
+	// Empty synthetic description/group are the observed shapes for a rule
+	// without them: description is Optional-only so null is valid; group is
+	// Optional+Computed and persists as a known "" (never null).
+	if !m.Description.IsNull() {
+		t.Errorf("persisted description must be null for the empty synthetic description, got %q", m.Description.ValueString())
+	}
+	if m.Group.IsNull() || m.Group.ValueString() != "" {
+		t.Errorf("persisted group must be a known empty string, got null=%v %q", m.Group.IsNull(), m.Group.ValueString())
+	}
+
+	listStrings := func(field string, elems []attr.Value) []string {
+		out := make([]string, len(elems))
+		for i, el := range elems {
+			s, ok := el.(types.String)
+			if !ok {
+				t.Fatalf("persisted %s element %d has type %T, want types.String", field, i, el)
+			}
+			out[i] = s.ValueString()
+		}
+		return out
+	}
+	for field, tc := range map[string]struct {
+		got  []attr.Value
+		want []string
+	}{
+		"profile":        {m.Profile.Elements(), []string{"Domain", "Private"}},
+		"local_port":     {m.LocalPort.Elements(), []string{"5353"}},
+		"remote_port":    {m.RemotePort.Elements(), []string{"53"}},
+		"local_address":  {m.LocalAddress.Elements(), []string{"Any"}},
+		"remote_address": {m.RemoteAddress.Elements(), []string{"10.0.0.0/8", "192.0.2.1", "198.51.100.0/24", "2001:db8::1-2001:db8::5", "LocalSubnet6"}},
+	} {
+		if strings.Join(listStrings(field, tc.got), "|") != strings.Join(tc.want, "|") {
+			t.Errorf("persisted %s = %v, want %v", field, listStrings(field, tc.got), tc.want)
+		}
+		for _, el := range listStrings(field, tc.got) {
+			if strings.TrimSpace(el) == "" {
+				t.Errorf("persisted %s contains a blank element %q (invalid model)", field, el)
+			}
+		}
+	}
+	if m.Profile.IsNull() || m.Profile.IsUnknown() || len(m.Profile.Elements()) == 0 {
+		t.Errorf("persisted profile must be a known non-empty list, got null=%v unknown=%v len=%d", m.Profile.IsNull(), m.Profile.IsUnknown(), len(m.Profile.Elements()))
+	}
+	if m.LocalPort.IsNull() || m.RemotePort.IsNull() {
+		t.Error("persisted local_port/remote_port must not be null")
+	}
+}
+
 func TestFirewallRuleImportState_SetsTypedNullTimeouts(t *testing.T) {
 	// ImportState full-Sets a model with no prior timeouts. The zero
 	// timeouts.Value carries no attribute types and is rejected by the
