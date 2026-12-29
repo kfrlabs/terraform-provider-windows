@@ -1,0 +1,208 @@
+issue: 623
+resource: windows_legacy_package
+tier: A
+tested_commit: 82fe924c16d595cb6a2942b911ebd6a2c010b9e3
+branch: fix/issue-623-2612290407
+run_id: "2612290500"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: "Windows Server 2025 Standard build 26100, PowerShell 5.1.26100.33438 (LAB-WIN-01)"
+  terraform_version: "1.16.5"
+  target_note: >-
+    Target was LAB 202 (172.18.122.202, LAB-WIN-01) via LAB 201 per conductor override
+    (criteria.yaml lab_target_preference); LAB 203 was never contacted. run_report.yaml
+    records verified_on_202 (not verified_on_203), transcribed literally here per
+    precedent evidence-618/622.
+scenarios:
+  - {id: 01-c2-guard-preexisting-log, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - id: 02-c2-guard-preexisting-out-sibling
+    criterion: C2
+    status: pass
+    verified_on_202: true
+    verified_on_203: false
+    attempt: 2
+    tested_commit_short: 82fe924
+    fix_commit: be1c837
+    attempt1: {status: fail, commit: a10dfd0ea6ec8c592cee090d6351459961f5873e, note: "F01 provider bug - collapsed @($logPath + '.out', $logPath + '.err') construction; guard did not trip, installer overwrote/consumed .out sentinel"}
+  - id: 02b-c2-guard-preexisting-err-sibling
+    criterion: C2
+    status: pass
+    verified_on_202: true
+    verified_on_203: false
+    attempt: 2
+    tested_commit_short: 82fe924
+    fix_commit: be1c837
+    attempt1: {status: not_run, note: "new leg added post-triage for F01 err_sibling recheck"}
+  - id: 03-c2-guard-preexisting-directory
+    criterion: C2
+    status: pass
+    verified_on_202: true
+    verified_on_203: false
+    attempt: 2
+    tested_commit_short: 82fe924
+    fix_commit: be1c837
+    attempt1: {status: scenario_error, commit: a10dfd0ea6ec8c592cee090d6351459961f5873e, note: "F03 regex-only (scenario expected 'already exists as a directory', provider wording 'already exists on the host as a directory'); provider behaviour correct already at attempt 1"}
+  - {id: 04-c3-userlog-keepfalse-success, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 05-c3-userlog-keeptrue-idempotence, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 06-c3-userlog-kept-on-failure, criterion: C3, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 07-c4-generated-keepfalse-success, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 08-c4-generated-keeptrue-success, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 09-m2-generated-replacement, criterion: "M2 (also_covers C4)", status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 10-unresolvable-logpath-envelope, criterion: R3-unresolvable, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 11-m1-relative-logpath-guard, criterion: M1, status: pass, verified_on_202: true, verified_on_203: false, attempt: 1, tested_commit: a10dfd0ea6ec8c592cee090d6351459961f5873e}
+  - {id: 12-msi-guard-forbidden, criterion: C2, status: skipped, verified_on_202: false, verified_on_203: false, note: "FORBIDDEN - documented only, never executed; contributes no proof for any criterion"}
+criteria:
+  - id: C1
+    text: "Unit/script test: install script checks Test-Path on user-supplied log_path (and .out/.err for EXE) and errors before invoking the installer when it exists."
+    tier: A
+    verdict: proven_lab
+    proof: >-
+      Lab scenarios 01-c2-guard-preexisting-log (pass), 02-c2-guard-preexisting-out-sibling
+      attempt 2 (pass @82fe924, fix be1c837), 02b-c2-guard-preexisting-err-sibling attempt 2
+      (pass @82fe924) and 03-c2-guard-preexisting-directory attempt 2 (pass @82fe924), all
+      verified_on_202: each apply exits 1 with [invalid_parameter] "log_path already exists
+      on the host as a file/directory ... will not be overwritten or deleted: <candidate>"
+      naming the main log_path (01, 03), the .out sibling (02, naming
+      ...\s02\install.log.out) and the .err sibling (02b, naming ...\s02b\install.log.err)
+      respectively, with installer marker/registry absent i.e. the installer never ran.
+      Corroborating pre-installer ordering legs: 11-m1-relative-logpath-guard (absolutized
+      relative path guard fires, installer never ran) and 10-unresolvable-logpath-envelope
+      (absolutize catch emits invalid_parameter before the guard/installer). Unit pins are
+      corroboration only and prove script text, not PowerShell behaviour:
+      TestLPCreateScript_LogPathOwnershipGuard623,
+      TestLPCreateScript_LogPathGuardPrecedesInstaller623 and
+      TestLPCreateScript_LogCandidatesParenthesized623Round4 (parenthesized construction
+      count==1, collapsed form count==0 in lpCreateBody) in
+      internal/winclient/legacy_package_log_guard_test.go (test_report.yaml attempt 4, pass).
+      MSI caveat (does not downgrade): scenario 12-msi-guard-forbidden was never executed and
+      contributes nothing (no valid disposable MSI fixture exists on LAB 202; a fake .msi dies
+      at step-3 ProductCode inspection before the step-4b guard, scenarios.yaml:97,835-864).
+      The verdict rests on shared-code-path coverage verified in the diff: for MSI the
+      candidate list is exactly @($logPath) and the foreach/Test-Path/Emit-Err/return block is
+      the identical step-4b code live-exercised via candidate[0] in scenarios 01/03/11; the
+      only MSI-vs-EXE difference is skipping the EXE-conditional .out/.err append (diff of
+      legacy_package.go; findings.yaml F01 msi_impact) - no MSI-specific guard statement is
+      left unexercised. This follows the evidence-622 C1/C4 pattern (live arm of a shared
+      block = proven_lab, unrun arm unit-corroborated and caveated in the proof text).
+  - id: C2
+    text: "Acceptance/manual: pre-existing file at log_path is byte-identical after a failed-fast apply; installer never ran."
+    tier: A
+    verdict: proven_lab
+    proof: >-
+      Lab scenarios (all pass, verified_on_202): 01-c2-guard-preexisting-log - sentinel at
+      log_path byte-identical (SETUP hash == VERIFY hash
+      9CA9CD1E855A2C147E35216A92914117E591AD955893B144E9EF1FBDE8D26E37), "VERIFIED C2 S01
+      sentinel byte-identical, installer never ran"; 02-c2-guard-preexisting-out-sibling
+      attempt 2 @82fe924 - .out sentinel byte-identical (SHA256
+      C14A939C9CFCBAA6B06E5CD6898402FFD01EFA27C049A6F01A1541CCF7CAC39A setup==verify), main
+      log and .err absent, installer marker+registry absent; 02b-c2-guard-preexisting-err-sibling
+      attempt 2 @82fe924 - .err sentinel byte-identical (SHA256
+      021FE056228104132CA1538DE0AB1A0C5658C057AF5213652D3F82F43CFC7FF5 setup==verify), main
+      log and .out absent, installer marker+registry absent; 03-c2-guard-preexisting-directory
+      attempt 2 @82fe924 - directory at log_path untouched and empty, installer marker+registry
+      absent, verbatim [invalid_parameter] "already exists on the host as a directory".
+      Attempt-1 history honestly recorded: 02 FAILED at a10dfd0 (F01 collapsed-candidates
+      provider bug destroyed the .out sentinel - the exact C2 harm), fixed by be1c837 and
+      rerun-pass; 03 attempt-1 scenario_error was regex-only (F03), behaviour already correct.
+      MSI caveat: same as C1 - scenario 12-msi-guard-forbidden never executed and proves
+      nothing; the MSI leg's only candidate is the main log_path, which is candidate[0] of
+      the same step-4b loop live-proven byte-identical in scenario 01 (and the directory form
+      in 03). Verdict rests on that shared live block plus the diff, not on scenario 12 or on
+      unit pins (TestLPCreate_PreExistingLogPathEnvelope623 msi_pre_existing_file/directory
+      corroborate MSI script text only).
+  - id: C3
+    text: "Acceptance/manual: non-existing user log_path works as today (created, deleted on success when keep_log=false, kept when keep_log=true or on failure)."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Lab scenarios (all pass, verified_on_202): 04-c3-userlog-keepfalse-success -
+      "VERIFIED C3 S04 install+uninstall ran, registry gone, user log deleted on success";
+      05-c3-userlog-keeptrue-idempotence - "VERIFIED C3 S05 kept log contains merged stdout,
+      destroy removed registry only", MARKER1 == MARKER2 (hash
+      D7706DDE9C5A123025CDE60FCC0D188F501BB2A8748C394C80DBE1067D8A45D0, identical ticks)
+      proving the no-op re-apply did not re-run the installer; 06-c3-userlog-kept-on-failure -
+      installer exit_code_invalid code 7, "VERIFIED C3 S06 log kept on failure with merged
+      stdout, no registry entry". Covers all three legs (created and kept/deleted as today)
+      live on LAB 202. Runner-transport rerun history for 04/05 (LAB 201 EncodedCommand
+      length, local log-name crash) did not involve provider behaviour changes
+      (run_report.yaml classification_notes).
+  - id: C4
+    text: "Auto-generated log path behaviour unchanged, including secret-bearing verbose-log deletion on success."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Lab scenarios (all pass, verified_on_202): 07-c4-generated-keepfalse-success -
+      "VERIFIED C4 S07 generated log deleted on success (zero s07 logs), fixture ran";
+      08-c4-generated-keeptrue-success - "VERIFIED C4 S08 exactly one retained generated log
+      tfacc-2612290500-s08_install_20261229131211.log with merged stdout";
+      09-m2-generated-replacement (also_covers C4) - "VERIFIED M2 S09 v1 log
+      tfacc-2612290500-s09_install_20261229131239.log untouched, v2 log
+      ...131254.log fresh, replacement succeeded", proving a replacement Create with config
+      log_path omitted generates a fresh provider-owned path end-to-end (M2 config
+      discrimination additionally unit-proven by
+      TestLegacyPackageCreate_LogPathConfigDiscrimination623Round2 in test_report.yaml).
+      MSI/secret caveat (does not downgrade): no live MSI leg exists (scenario 12 forbidden,
+      contributes nothing; no secret-bearing fixture was run - scenarios set no sensitive
+      attributes, secret_leak_hits [] throughout). The verdict rests on shared-code-path
+      coverage verified in the diff: step-8 deletion (if -not keep_log { if ($lpLogOwned)
+      Remove-Item $logPath }) is installer-type-unconditional and content-blind, and was
+      live-exercised for the generated path in scenario 07; the secret-bearing MSI verbose
+      log traverses the identical block. Unit pins corroborate the MSI/secret script text
+      only and are not load-bearing: TestLPCreateScript_SecretMergeAndLogLifecycle,
+      TestLegacyPackageSecret_KeepLogDefault,
+      TestLPCreateScript_LogOwnershipGatesDeletions623 and
+      TestLPCreateScript_GeneratedLogPathStillOwned623 in
+      internal/winclient/legacy_package_log_guard_test.go (test_report.yaml attempt 4, pass).
+      Evidence-622 C4 precedent: proven_lab on the live arm with the unrun arm caveated.
+closes_allowed: true
+leftovers: []
+notes:
+  - >-
+    tested_commit is the final code (82fe924c16d595cb6a2942b911ebd6a2c010b9e3, the attempt-2
+    rerun commit). Scenarios 01/04-11 passed at attempt-1 commit
+    a10dfd0ea6ec8c592cee090d6351459961f5873e and were not rerun at 82fe924 (run_report.yaml
+    attempts[1] notes: rerun ONLY 02/02b/03; "proof stands"). Verifier checked the diff
+    a10dfd0..82fe924 (read-only git): the sole production change is be1c837, the one-line
+    parenthesization `$lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))` in
+    internal/winclient/legacy_package.go; the rest is the round-4 test pin. That change
+    cannot alter the non-rerun outcomes: 01/11 trip on candidate[0] before any sibling is
+    probed; 04-06 set up no pre-existing .out/.err (collapsed bogus path and real siblings
+    both absent, ownership granted either way); 07-09 use generated paths (guard exempt);
+    10 fails in the absolutize catch before candidates are built.
+  - >-
+    Findings (findings.yaml, triage at a10dfd0): F01 critical in-scope provider_bug (EXE
+    .out/.err candidates collapsed by PowerShell comma/+ precedence) - FIXED by be1c837,
+    rerun-pass in scenarios 02/02b, pinned by
+    TestLPCreateScript_LogCandidatesParenthesized623Round4. F03 scenario_error (03 regex
+    wording) - resolved runner-side, rerun-pass. F02 adjacent suspected same-shape defect in
+    internal/winclient/language_pack.go (@('Language.Speech~~~'+$Tag+..., $WantSpeech) at
+    :417-419 and the :732 foreach list; mechanism probed in-memory only, NOT exercised
+    end-to-end, explicitly out of scope for #623) - noted here so it is not lost; it does
+    not count against any #623 criterion and needs its own issue/lab proof.
+  - >-
+    Unit proof (test_report.yaml attempt 4, pass): full short suites winclient+provider exit
+    0 (RUN=7840 PASS=7837 FAIL=0 SKIP=3, winclient 91.0% / provider 83.5%); 623 guard pins
+    incl. parenthesized-form/collapsed-absent counts, M2 config-discrimination handler tests,
+    whitespace/merge-gating pins and fake-runner envelope mapping. Per the report's own
+    honesty notes, pins prove production script text and fake-runners prove Go envelope
+    mapping only; no Tier A/B verdict above rests on them alone.
+  - >-
+    MSI-leg decision, stated explicitly: the MSI-leg gaps (C1 main candidate, C2 MSI
+    byte-identical leg, C4 MSI secret-bearing verbose-log deletion) do NOT make C1/C2/C4
+    not_proven. Scenario 12-msi-guard-forbidden is never cited as proof (forbidden-and-not-
+    executed proves nothing). Each verdict rests on (a) live LAB 202 execution of the
+    identical PowerShell block the MSI path executes (step-4b foreach/Test-Path for the main
+    candidate - MSI's only candidate; step-8 $lpLogOwned-gated deletion for C4), verified
+    statement-by-statement in the diff, and (b) the only MSI-differing statements being the
+    skipped EXE sibling append (a no-op for MSI) and the pre-existing, unchanged msiexec
+    /l*v invocation. Unit pins for the MSI rows are recorded as corroboration, never as the
+    proof. Had the MSI path contained any guard/deletion statement not exercised live via
+    EXE, the affected criterion would be not_proven and closes_allowed false.
+  - >-
+    Final cleanup verified on LAB 202 (run_report.yaml cleanup/final_cleanup): runroot and
+    transport dir absent (RUNROOT_EXISTS=False, TRANSPORT_EXISTS=False), REGKEY_COUNT=0
+    across both Uninstall views, GENLOGS_TFACC_COUNT=0, M1 home sentinel absent; LAB 201
+    run folder removed after empty-state verification; LAB 203 not contacted. leftovers [].
+    Combined campaign summary (run_report.yaml): 12 pass / 0 fail / 1 skipped-forbidden
+    across attempts 1+2.

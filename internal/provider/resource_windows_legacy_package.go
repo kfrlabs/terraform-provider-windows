@@ -472,8 +472,8 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 			"log_path": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Path to MSI /l*v log or EXE stdout/stderr capture. Auto-generated under $env:TEMP\\windows_legacy_package\\ when omitted. Updatable in place. A verbose MSI log records public property values: it is deleted after a successful run unless keep_log is true.",
-				MarkdownDescription: "Path to MSI `/l*v` log or EXE stdout/stderr capture. Auto-generated under `$env:TEMP\\windows_legacy_package\\` when omitted. **Updatable in place**.\n\n**Warning:** a verbose MSI log records public property values in clear text. The log file is deleted after a successful run unless `keep_log` is `true`, and kept after failure for troubleshooting.",
+				Description:         "Path to MSI /l*v log or EXE stdout/stderr capture. Auto-generated under $env:TEMP\\windows_legacy_package\\ when omitted. Updatable in place. A verbose MSI log records public property values: it is deleted after a successful run unless keep_log is true. A user-supplied log_path that already exists on the host (for exe, a .out/.err sibling too, or a directory at log_path) fails closed with invalid_parameter before the installer runs and is left untouched; remove or rename it (for example a log retained by a previous failed run) or choose a different log_path, then re-apply. The guard is evaluated at Create time on the resolved (absolutized) path; provider-generated paths under $env:TEMP\\windows_legacy_package\\ are exempt. Residual TOCTOU risk: a file created at log_path after the check by a same-trust actor is not covered.",
+				MarkdownDescription: "Path to MSI `/l*v` log or EXE stdout/stderr capture. Auto-generated under `$env:TEMP\\windows_legacy_package\\` when omitted. **Updatable in place**. A user-supplied `log_path` that already exists on the host (for `exe`, a `.out`/`.err` sibling too, or a directory at `log_path`) fails closed with `invalid_parameter` before the installer runs and is left untouched; remove or rename it (for example a log retained by a previous failed run) or choose a different `log_path`, then re-apply. The guard is evaluated at Create time on the resolved (absolutized) path; provider-generated paths under `$env:TEMP\\windows_legacy_package\\` are exempt. Residual TOCTOU risk: a file created at `log_path` after the check by a same-trust actor is not covered.\n\n**Warning:** a verbose MSI log records public property values in clear text. The log file is deleted after a successful run unless `keep_log` is `true`, and kept after failure for troubleshooting.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -893,7 +893,8 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 	// pfx_base64_wo precedent); the plan value is still consulted as a
 	// fallback for callers that bypass Config (unit tests driving Plan only).
 	var cfgModel windowsLegacyPackageModel
-	if !req.Config.Raw.IsNull() {
+	configProvided := !req.Config.Raw.IsNull()
+	if configProvided {
 		resp.Diagnostics.Append(req.Config.Get(ctx, &cfgModel)...)
 		if resp.Diagnostics.HasError() {
 			return
@@ -905,6 +906,28 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 		return
 	}
 	input.InstallArgsWO = woArgs
+
+	// log_path discrimination (#623 review): modelToInput copies the plan
+	// value verbatim, and UseStateForUnknown fills an omitted log_path
+	// with the prior state value in the plan — on a replacement Create
+	// that resurrects the previously generated TEMP path as if it were
+	// user-supplied, so the host-side ownership guard would fire on the
+	// provider's own retained log (e.g. after a keep_log=true run)
+	// after Delete already uninstalled, failing the replacement
+	// mid-apply. Discriminate on the config, not the plan: when
+	// log_path is omitted from config (null/unknown), pass "" so the
+	// host script generates a fresh provider-owned path (guard-exempt,
+	// always a fresh stamp); applyState then records that fresh path,
+	// exactly as on a first-time Create with log_path omitted. An
+	// explicit config value passes through unchanged and the guard
+	// applies to it. Callers that bypass Config (unit tests driving
+	// Plan only, Raw null) keep the planned value as a fallback,
+	// mirroring the install_args_wo overlay above. Update needs no
+	// equivalent: the client Update is Read-only and never forwards
+	// log_path to an installer run.
+	if configProvided && (cfgModel.LogPath.IsNull() || cfgModel.LogPath.IsUnknown()) {
+		input.LogPath = ""
+	}
 
 	tflog.Debug(ctx, "windows_legacy_package Create", map[string]interface{}{
 		"installer_type":  input.InstallerType,

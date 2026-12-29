@@ -51,6 +51,18 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_legacy_package` (#623): a user-supplied `log_path` that
+  already exists on the host (for `exe`, a `.out`/`.err` sibling too,
+  or a directory at `log_path`) now fails closed with
+  `invalid_parameter` before the installer runs and is left untouched,
+  instead of being overwritten (MSI `/l*v`, the EXE stdout/stderr
+  redirects and the merge write) and deleted after a successful run.
+  Remove or rename the existing path (for example a log retained by a
+  previous failed run) or choose a different `log_path`, then re-apply.
+  Auto-generated log paths under `$env:TEMP\windows_legacy_package`
+  are unchanged, including deletion of the verbose — potentially
+  secret-bearing — log after a successful run unless `keep_log` is
+  set.
 - `windows_capability` (#622): a capability accepted as `Staged` with
   `restart_pending=true` (DISM awaiting a reboot to finish the install)
   no longer traps Terraform in a permanent empty plan with
