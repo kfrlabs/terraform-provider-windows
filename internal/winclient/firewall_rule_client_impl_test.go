@@ -854,6 +854,550 @@ func TestFirewallCreate_WildcardName_RejectedBeforeDispatch(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Post-create/update read-back failure (#633, ADR-0012): the mutating
+// script succeeded, so Create/Update must return a synthetic state
+// projected from the input together with a wrapped read-back error —
+// never (nil, err) (orphan) and never (nil, nil) (provider panic).
+// Failures before the mutating script succeeds stay (nil, err).
+// ---------------------------------------------------------------------------
+
+func TestFirewallCreate_ReadBackFailure_ReturnsSyntheticState(t *testing.T) {
+	// C1 (winclient half): create script succeeds, read-back fails.
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)}, // create script: Emit-OK $null
+		{stdout: frErr(t, "permission_denied", "access denied on read-back")},
+	})()
+
+	enabled := true
+	input := FirewallRuleInput{
+		Name:        "tfacc-633-rule",
+		DisplayName: "TFACC 633 Rule",
+		Description: "created, then read-back fails",
+		Enabled:     &enabled,
+		Direction:   "Inbound",
+		Action:      "Allow",
+		Profile:     []string{"Domain"},
+		// EdgeTraversalPolicy intentionally empty: synthetic must
+		// project the host default "Block", never "".
+		Group:       "TfaccGroup",
+		PolicyStore: "PersistentStore",
+		Protocol:    "tcp", // canonicalises to TCP
+		LocalPort:   []string{"8443"},
+		// RemotePort/LocalAddress/RemoteAddress/Program/Service/
+		// InterfaceType intentionally unset: synthetic defaults to Any.
+	}
+	state, err := fw.Create(context.Background(), input)
+	if err == nil {
+		t.Fatal("expected read-back error after successful create")
+	}
+	if !strings.Contains(err.Error(), "was created in policy store") || !strings.Contains(err.Error(), "could not be read back") {
+		t.Errorf("error must state the rule was created but could not be read back, got: %v", err)
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorPermission) {
+		t.Errorf("read-back kind must be preserved on the wrapped error, got: %v", err)
+	}
+	if !errors.Is(err, ErrFirewallRulePermission) {
+		t.Errorf("read-back cause must stay reachable via errors.Is, got: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected synthetic non-nil state after successful create + failed read-back, got nil (orphan)")
+	}
+	if state.Name != "tfacc-633-rule" || state.PolicyStore != "PersistentStore" {
+		t.Errorf("synthetic identity = name=%q policy_store=%q", state.Name, state.PolicyStore)
+	}
+	if state.DisplayName != "TFACC 633 Rule" || state.Description != "created, then read-back fails" {
+		t.Errorf("synthetic display/description = %q/%q", state.DisplayName, state.Description)
+	}
+	if !state.Enabled || state.Direction != "Inbound" || state.Action != "Allow" {
+		t.Errorf("synthetic enabled/direction/action = %v/%q/%q", state.Enabled, state.Direction, state.Action)
+	}
+	if state.Protocol != "TCP" {
+		t.Errorf("synthetic Protocol = %q, want canonical TCP", state.Protocol)
+	}
+	if len(state.Profile) != 1 || state.Profile[0] != "Domain" {
+		t.Errorf("synthetic Profile = %v", state.Profile)
+	}
+	if state.EdgeTraversalPolicy != "Block" {
+		t.Errorf("synthetic EdgeTraversalPolicy = %q, want host default Block", state.EdgeTraversalPolicy)
+	}
+	if state.Group != "TfaccGroup" {
+		t.Errorf("synthetic Group = %q", state.Group)
+	}
+	if len(state.LocalPort) != 1 || state.LocalPort[0] != "8443" {
+		t.Errorf("synthetic LocalPort = %v", state.LocalPort)
+	}
+	for field, got := range map[string][]string{
+		"RemotePort": state.RemotePort, "LocalAddress": state.LocalAddress, "RemoteAddress": state.RemoteAddress,
+	} {
+		if len(got) != 1 || got[0] != "Any" {
+			t.Errorf("synthetic %s = %v, want [Any]", field, got)
+		}
+	}
+	if state.Program != "Any" || state.Service != "Any" || state.InterfaceType != "Any" {
+		t.Errorf("synthetic program/service/interface_type = %q/%q/%q, want Any/Any/Any", state.Program, state.Service, state.InterfaceType)
+	}
+}
+
+func TestFirewallCreate_ReadBackNotFound_ReturnsSyntheticState(t *testing.T) {
+	// C2 (winclient half): read-back returns (nil, nil) after a
+	// successful create — Create must surface an explicit error with a
+	// synthetic state, never (nil, nil).
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)}, // create script succeeds
+		{stdout: frOKNull()},   // read-back: rule reported absent
+	})()
+
+	input := FirewallRuleInput{
+		Name:        "tfacc-633-rule",
+		DisplayName: "TFACC 633 Rule",
+		Direction:   "Inbound",
+		Action:      "Allow",
+		PolicyStore: "PersistentStore",
+	}
+	state, err := fw.Create(context.Background(), input)
+	if err == nil {
+		t.Fatal("read-back not-found after successful create must be an explicit error, got (state, nil)")
+	}
+	if !strings.Contains(err.Error(), "could not be read back") {
+		t.Errorf("error must state the rule was created but could not be read back, got: %v", err)
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorNotFound) {
+		t.Errorf("expected wrapped not_found kind, got: %v", err)
+	}
+	if !errors.Is(err, ErrFirewallRuleNotFound) {
+		t.Errorf("not-found cause must stay reachable via errors.Is, got: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected synthetic non-nil state, got nil")
+	}
+	if state.Name != "tfacc-633-rule" || state.PolicyStore != "PersistentStore" {
+		t.Errorf("synthetic identity = name=%q policy_store=%q", state.Name, state.PolicyStore)
+	}
+	// Unset Enabled on Create projects the host default (true).
+	if !state.Enabled {
+		t.Error("synthetic Enabled must default to true when input leaves it unset")
+	}
+}
+
+// TestFirewallCreate_ReadBackFailure_ExoticSyntheticProjection probes the
+// synthetic projection (#633) with provider-reachable exotic inputs: empty
+// non-nil lists vs nil lists, explicit non-default edge_traversal_policy,
+// remote-address keywords/ranges/CIDR/host-route tokens, and the legacy "*"
+// program sentinel. Every projected computed string must be a real value and
+// every list a non-empty list of non-empty tokens, so firewallStateToModel
+// can never persist an invalid model from the synthetic state.
+func TestFirewallCreate_ReadBackFailure_ExoticSyntheticProjection(t *testing.T) {
+	assertCompleteProjection := func(t *testing.T, state *FirewallRuleState) {
+		t.Helper()
+		for field, v := range map[string]string{
+			"DisplayName": state.DisplayName, "Direction": state.Direction, "Action": state.Action,
+			"Protocol": state.Protocol, "EdgeTraversalPolicy": state.EdgeTraversalPolicy,
+			"Program": state.Program, "Service": state.Service, "InterfaceType": state.InterfaceType,
+		} {
+			if v == "" {
+				t.Errorf("synthetic %s must never be empty (invalid model), got %q", field, v)
+			}
+		}
+		for field, list := range map[string][]string{
+			"Profile": state.Profile, "LocalPort": state.LocalPort, "RemotePort": state.RemotePort,
+			"LocalAddress": state.LocalAddress, "RemoteAddress": state.RemoteAddress,
+		} {
+			if len(list) == 0 {
+				t.Errorf("synthetic %s must default to [Any], got empty", field)
+			}
+			for _, el := range list {
+				if strings.TrimSpace(el) == "" {
+					t.Errorf("synthetic %s contains a blank element %q (invalid model)", field, el)
+				}
+			}
+		}
+	}
+
+	t.Run("empty non-nil lists project like nil lists", func(t *testing.T) {
+		fw := frNewClient(t)
+		defer frStubSequence([]frResponse{
+			{stdout: frOK(t, nil)}, // create script succeeds
+			{err: errors.New("connection lost on read-back")},
+		})()
+
+		input := FirewallRuleInput{
+			Name:          "tfacc-633-exotic",
+			DisplayName:   "TFACC 633 Exotic",
+			Direction:     "Inbound",
+			Action:        "Allow",
+			PolicyStore:   "PersistentStore",
+			Profile:       []string{}, // empty non-nil, not nil
+			LocalPort:     []string{},
+			RemotePort:    []string{},
+			LocalAddress:  []string{},
+			RemoteAddress: []string{},
+			// Protocol/EdgeTraversalPolicy/Program/Service/InterfaceType
+			// left empty: synthetic must project the host defaults.
+		}
+		state, err := fw.Create(context.Background(), input)
+		if err == nil {
+			t.Fatal("expected read-back error after successful create")
+		}
+		if !strings.Contains(err.Error(), "was created in policy store") || !strings.Contains(err.Error(), "could not be read back") {
+			t.Errorf("error must state the rule was created but could not be read back, got: %v", err)
+		}
+		if state == nil {
+			t.Fatal("expected synthetic non-nil state, got nil (orphan)")
+		}
+		assertCompleteProjection(t, state)
+		for field, got := range map[string][]string{
+			"Profile": state.Profile, "LocalPort": state.LocalPort, "RemotePort": state.RemotePort,
+			"LocalAddress": state.LocalAddress, "RemoteAddress": state.RemoteAddress,
+		} {
+			if len(got) != 1 || got[0] != "Any" {
+				t.Errorf("empty-list synthetic %s = %v, want [Any] (same as nil)", field, got)
+			}
+		}
+		if state.Protocol != "Any" || state.EdgeTraversalPolicy != "Block" {
+			t.Errorf("synthetic protocol/edge_traversal_policy = %q/%q, want Any/Block", state.Protocol, state.EdgeTraversalPolicy)
+		}
+		if state.Program != "Any" || state.Service != "Any" || state.InterfaceType != "Any" {
+			t.Errorf("synthetic program/service/interface_type = %q/%q/%q, want Any/Any/Any", state.Program, state.Service, state.InterfaceType)
+		}
+		if !state.Enabled {
+			t.Error("synthetic Enabled must default to true when input leaves it unset")
+		}
+		if state.Group != "" || state.Description != "" {
+			t.Errorf("synthetic group/description = %q/%q, want empty (observed no-group/no-description shapes)", state.Group, state.Description)
+		}
+	})
+
+	t.Run("explicit edge traversal and exotic remote addresses", func(t *testing.T) {
+		fw := frNewClient(t)
+		defer frStubSequence([]frResponse{
+			{stdout: frOK(t, nil)}, // create script succeeds
+			{stdout: frErr(t, "unknown", "read-back exploded")},
+		})()
+
+		disabled := false
+		input := FirewallRuleInput{
+			Name:                "tfacc-633-exotic",
+			DisplayName:         "TFACC 633 Exotic",
+			Enabled:             &disabled,
+			Direction:           "Inbound",
+			Action:              "Allow",
+			Profile:             []string{"Domain", "Private"},
+			EdgeTraversalPolicy: "DeferToUser",
+			PolicyStore:         "PersistentStore",
+			Protocol:            "UDP",
+			LocalPort:           []string{"5353-5353"},
+			RemotePort:          []string{"53"},
+			LocalAddress:        []string{"any"},
+			RemoteAddress: []string{
+				"192.0.2.1/32",               // host route folds to the bare IP
+				"198.51.100.0/255.255.255.0", // dotted mask folds to CIDR
+				"10.0.0.1/8",                 // CIDR masks to the network address
+				"LocalSubnet6",               // IPv6-restricted keyword
+				"2001:db8::1-2001:db8::5",    // IPv6 range
+			},
+			Program:       `C:\Program Files (x86)\app.exe`,
+			Service:       "MSSQL$INSTANCE",
+			InterfaceType: "Wireless",
+		}
+		state, err := fw.Create(context.Background(), input)
+		if err == nil {
+			t.Fatal("expected read-back error after successful create")
+		}
+		if state == nil {
+			t.Fatal("expected synthetic non-nil state, got nil (orphan)")
+		}
+		assertCompleteProjection(t, state)
+		if state.Enabled {
+			t.Error("synthetic Enabled must keep the explicit false from input")
+		}
+		if state.EdgeTraversalPolicy != "DeferToUser" {
+			t.Errorf("synthetic EdgeTraversalPolicy = %q, want the explicit DeferToUser preserved", state.EdgeTraversalPolicy)
+		}
+		if len(state.Profile) != 2 || state.Profile[0] != "Domain" || state.Profile[1] != "Private" {
+			t.Errorf("synthetic Profile = %v, want [Domain Private]", state.Profile)
+		}
+		// The synthetic profile must be a copy: mutating the returned state
+		// must not rewrite the caller's input slice.
+		state.Profile[0] = "MUTATED"
+		if input.Profile[0] != "Domain" {
+			t.Errorf("synthetic Profile aliases the input slice: input.Profile[0] = %q", input.Profile[0])
+		}
+		if state.Protocol != "UDP" {
+			t.Errorf("synthetic Protocol = %q, want UDP", state.Protocol)
+		}
+		if len(state.LocalPort) != 1 || state.LocalPort[0] != "5353" {
+			t.Errorf("synthetic LocalPort = %v, want [5353] (degenerate range collapsed)", state.LocalPort)
+		}
+		if len(state.RemotePort) != 1 || state.RemotePort[0] != "53" {
+			t.Errorf("synthetic RemotePort = %v, want [53]", state.RemotePort)
+		}
+		if len(state.LocalAddress) != 1 || state.LocalAddress[0] != "Any" {
+			t.Errorf("synthetic LocalAddress = %v, want [Any]", state.LocalAddress)
+		}
+		wantRemote := []string{"10.0.0.0/8", "192.0.2.1", "198.51.100.0/24", "2001:db8::1-2001:db8::5", "LocalSubnet6"}
+		if strings.Join(state.RemoteAddress, "|") != strings.Join(wantRemote, "|") {
+			t.Errorf("synthetic RemoteAddress = %v, want %v", state.RemoteAddress, wantRemote)
+		}
+		if state.Program != `C:\Program Files (x86)\app.exe` || state.Service != "MSSQL$INSTANCE" || state.InterfaceType != "Wireless" {
+			t.Errorf("synthetic program/service/interface_type = %q/%q/%q, want verbatim input values",
+				state.Program, state.Service, state.InterfaceType)
+		}
+	})
+}
+
+func TestFirewallCreate_PreMutationFailures_ReturnNilState(t *testing.T) {
+	// C3: failures before the create script succeeds persist nothing —
+	// (nil, err) even though the provider would persist a non-nil state.
+	base := FirewallRuleInput{
+		Name:        "tfacc-633-rule",
+		DisplayName: "TFACC 633 Rule",
+		Direction:   "Inbound",
+		Action:      "Allow",
+		PolicyStore: "PersistentStore",
+	}
+
+	t.Run("already_exists", func(t *testing.T) {
+		fw := frNewClient(t)
+		defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return frErr(t, "already_exists", "rule already exists"), "", nil
+		})()
+		state, err := fw.Create(context.Background(), base)
+		if err == nil {
+			t.Fatal("expected already_exists error")
+		}
+		if state != nil {
+			t.Errorf("already_exists must return nil state, got %+v", state)
+		}
+	})
+
+	t.Run("validation wildcard name", func(t *testing.T) {
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+		input := base
+		input.Name = "ZZZ*"
+		state, err := fw.Create(context.Background(), input)
+		if err == nil {
+			t.Fatal("expected invalid_input error")
+		}
+		if state != nil {
+			t.Errorf("validation failure must return nil state, got %+v", state)
+		}
+		if runs != 0 {
+			t.Errorf("validation must precede any script dispatch, ran %d scripts", runs)
+		}
+	})
+
+	t.Run("validation program newline", func(t *testing.T) {
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+		input := base
+		input.Program = "C:\\bad\napp.exe"
+		state, err := fw.Create(context.Background(), input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorInvalidInput) {
+			t.Fatalf("expected invalid_input for a program with a line break, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("validation failure must return nil state, got %+v", state)
+		}
+		if runs != 0 {
+			t.Errorf("validation must precede any script dispatch, ran %d scripts", runs)
+		}
+	})
+
+	t.Run("read-only store", func(t *testing.T) {
+		fw := frNewClient(t)
+		input := base
+		input.PolicyStore = "GroupPolicy"
+		state, err := fw.Create(context.Background(), input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorReadOnlyStore) {
+			t.Fatalf("expected read_only_store, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("read-only store must return nil state, got %+v", state)
+		}
+	})
+
+	t.Run("management-path guard", func(t *testing.T) {
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+		defer frStubManagementPath(testManagementPath(), nil, nil)()
+		enabled := true
+		input := base
+		input.Action = "Block"
+		input.Protocol = "TCP"
+		input.Enabled = &enabled
+		input.LocalPort = []string{"22"} // probed SSH port: lockout shape
+		state, err := fw.Create(context.Background(), input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+			t.Fatalf("expected management_path_at_risk, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("guard refusal must return nil state, got %+v", state)
+		}
+		if runs != 0 {
+			t.Errorf("guard refusal must precede any script dispatch, ran %d scripts", runs)
+		}
+	})
+
+	t.Run("create script transport error", func(t *testing.T) {
+		fw := frNewClient(t)
+		defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			return "", "", errors.New("connection lost")
+		})()
+		state, err := fw.Create(context.Background(), base)
+		if err == nil {
+			t.Fatal("expected transport error")
+		}
+		if state != nil {
+			t.Errorf("create-script failure must return nil state, got %+v", state)
+		}
+	})
+}
+
+func TestFirewallUpdate_ReadBackFailure_ReturnsSyntheticState(t *testing.T) {
+	// #633 consistency: same contract on Update. The guard is skipped
+	// (UnsafeSkipManagementCheck), so the stub sequence is exactly
+	// update script + failing read-back.
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)}, // update script succeeds
+		{stdout: frErr(t, "permission_denied", "access denied on read-back")},
+	})()
+
+	input := FirewallRuleInput{
+		Name:                      "tfacc-633-rule",
+		DisplayName:               "TFACC 633 Updated",
+		Description:               "updated, then read-back fails",
+		Direction:                 "Inbound",
+		Action:                    "Allow",
+		PolicyStore:               "PersistentStore",
+		Protocol:                  "UDP",
+		LocalPort:                 []string{"5353"},
+		UnsafeSkipManagementCheck: true,
+	}
+	state, err := fw.Update(context.Background(), "tfacc-633-rule", "PersistentStore", input)
+	if err == nil {
+		t.Fatal("expected read-back error after successful update")
+	}
+	if !strings.Contains(err.Error(), "was updated in policy store") || !strings.Contains(err.Error(), "could not be read back") {
+		t.Errorf("error must state the rule was updated but could not be read back, got: %v", err)
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorPermission) {
+		t.Errorf("read-back kind must be preserved, got: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected synthetic non-nil state after successful update + failed read-back, got nil")
+	}
+	if state.Name != "tfacc-633-rule" || state.PolicyStore != "PersistentStore" {
+		t.Errorf("synthetic identity = name=%q policy_store=%q", state.Name, state.PolicyStore)
+	}
+	if state.DisplayName != "TFACC 633 Updated" || state.Protocol != "UDP" {
+		t.Errorf("synthetic display_name/protocol = %q/%q", state.DisplayName, state.Protocol)
+	}
+	if len(state.LocalPort) != 1 || state.LocalPort[0] != "5353" {
+		t.Errorf("synthetic LocalPort = %v", state.LocalPort)
+	}
+	if len(state.RemotePort) != 1 || state.RemotePort[0] != "Any" {
+		t.Errorf("synthetic RemotePort = %v, want [Any]", state.RemotePort)
+	}
+}
+
+func TestFirewallUpdate_ReadBackNotFound_ReturnsSyntheticState(t *testing.T) {
+	// Update read-back (nil, nil) must also be an explicit error with a
+	// synthetic state, never a (nil, nil) success.
+	fw := frNewClient(t)
+	defer frStubSequence([]frResponse{
+		{stdout: frOK(t, nil)}, // update script succeeds
+		{stdout: frOKNull()},   // read-back: rule reported absent
+	})()
+
+	input := FirewallRuleInput{
+		Name:                      "tfacc-633-rule",
+		DisplayName:               "TFACC 633 Updated",
+		Direction:                 "Inbound",
+		Action:                    "Allow",
+		PolicyStore:               "PersistentStore",
+		UnsafeSkipManagementCheck: true,
+	}
+	state, err := fw.Update(context.Background(), "tfacc-633-rule", "PersistentStore", input)
+	if err == nil {
+		t.Fatal("read-back not-found after successful update must be an explicit error, got (state, nil)")
+	}
+	if !strings.Contains(err.Error(), "was updated") || !strings.Contains(err.Error(), "could not be read back") {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if !IsFirewallRuleError(err, FirewallRuleErrorNotFound) {
+		t.Errorf("expected wrapped not_found kind, got: %v", err)
+	}
+	if state == nil {
+		t.Fatal("expected synthetic non-nil state, got nil")
+	}
+	if state.Name != "tfacc-633-rule" || state.DisplayName != "TFACC 633 Updated" {
+		t.Errorf("synthetic name/display_name = %q/%q", state.Name, state.DisplayName)
+	}
+}
+
+func TestFirewallUpdate_PreMutationFailures_ReturnNilState(t *testing.T) {
+	// C3 on Update: failures before the update script succeeds persist
+	// nothing — (nil, err) with no mutation dispatched.
+	t.Run("read-only store", func(t *testing.T) {
+		fw := frNewClient(t)
+		input := FirewallRuleInput{
+			Name:        "tfacc-633-rule",
+			DisplayName: "TFACC 633 Rule",
+			Direction:   "Inbound",
+			Action:      "Allow",
+			PolicyStore: "RSOP",
+		}
+		state, err := fw.Update(context.Background(), "tfacc-633-rule", "RSOP", input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorReadOnlyStore) {
+			t.Fatalf("expected read_only_store, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("pre-mutation update failure must return nil state, got %+v", state)
+		}
+	})
+
+	t.Run("management-path guard", func(t *testing.T) {
+		// Mirrors the Create management-guard subtest in
+		// TestFirewallCreate_PreMutationFailures_ReturnNilState: a
+		// covering inbound Block update is refused by the guard
+		// before any script is dispatched (Block-shape classification
+		// probes once and refuses without a prior read).
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+		defer frStubManagementPath(testManagementPath(), nil, nil)()
+		enabled := true
+		input := FirewallRuleInput{
+			Name:        "tfacc-633-rule",
+			DisplayName: "TFACC 633 Rule",
+			Direction:   "Inbound",
+			Action:      "Block",
+			PolicyStore: "PersistentStore",
+			Protocol:    "TCP",
+			Enabled:     &enabled,
+			LocalPort:   []string{"22"}, // probed SSH port: lockout shape
+		}
+		state, err := fw.Update(context.Background(), "tfacc-633-rule", "PersistentStore", input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+			t.Fatalf("expected management_path_at_risk, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("guard refusal must return nil state, got %+v", state)
+		}
+		if runs != 0 {
+			t.Errorf("guard refusal must precede any script dispatch, ran %d scripts", runs)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
 
