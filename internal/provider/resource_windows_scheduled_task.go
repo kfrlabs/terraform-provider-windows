@@ -677,16 +677,20 @@ func scheduledTaskPasswordFailClosed(logonType, effectivePassword string, pwBump
 // state (buildPrincipalModel), and Windows account names and logon-type
 // names are case-insensitive, so a case-only respelling such as
 // DOMAIN\SVC vs domain\svc is the same identity and must not demand a
-// bump. An empty field on either side (null/unknown plan value backfilled
-// from prior state, or a prior field never recorded) cannot prove a
-// change and reports unchanged for that field. RunLevel is not part of
-// the credential identity and is deliberately not compared.
+// bump. A planned field that is empty never counts as a change (Update
+// backfills it from prior state first). A planned non-empty field against
+// an empty prior field DOES count as a change (review B1, #625): a null
+// prior logon_type is a normal provider-produced state (operator omitted
+// it, buildPrincipalModel preserves the null), so adding
+// logon_type = "Password" later must fail closed rather than slip past
+// an "unprovable, therefore unchanged" comparison. RunLevel is not part
+// of the credential identity and is deliberately not compared.
 func scheduledTaskPrincipalIdentityChanged(priorUserID, priorLogonType, planUserID, planLogonType string) bool {
-	if priorUserID != "" && planUserID != "" &&
+	if planUserID != "" &&
 		!strings.EqualFold(strings.TrimSpace(priorUserID), strings.TrimSpace(planUserID)) {
 		return true
 	}
-	if priorLogonType != "" && planLogonType != "" &&
+	if planLogonType != "" &&
 		!strings.EqualFold(strings.TrimSpace(priorLogonType), strings.TrimSpace(planLogonType)) {
 		return true
 	}
@@ -976,6 +980,11 @@ func restoreScheduledTaskPrincipalSecrets(ctx context.Context, model *windowsSch
 	cur.Password = prev.Password
 	cur.PasswordWO = types.StringNull()
 	cur.PasswordWoVersion = prev.PasswordWoVersion
+	// Identity markers restore with the credentials (review N5, #625): a
+	// failed identity change must retry against the prior identity, not
+	// silently adopt the planned one from the partial projection.
+	cur.UserID = prev.UserID
+	cur.LogonType = prev.LogonType
 	obj, d := types.ObjectValueFrom(ctx, scheduledTaskPrincipalAttrTypes, cur)
 	diags.Append(d...)
 	if !diags.HasError() {
