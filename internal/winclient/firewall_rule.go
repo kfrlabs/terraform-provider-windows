@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -1400,6 +1401,139 @@ func parseFirewallRuleState(resp *psResponse, policyStore string) (*FirewallRule
 }
 
 // ---------------------------------------------------------------------------
+// Synthetic read-back state (#633, ADR-0012)
+// ---------------------------------------------------------------------------
+
+// syntheticFirewallRuleState projects the desired input onto a
+// FirewallRuleState for the post-script read-back failure path: the
+// New/Set-NetFirewallRule script has already succeeded, so the rule exists
+// (or carries the new values) on the host, but the follow-up Read failed or
+// reported the rule absent. Returning this projection alongside the
+// read-back error lets the provider's ADR-0012 branch persist it (tainted
+// on create, partial on update) instead of orphaning the host rule.
+//
+// Unset fields mirror the host defaults the Read pipeline normalises to
+// (frReadBody / parseFirewallRuleState): lists default to ["Any"], protocol
+// and program/service/interface_type to "Any", edge_traversal_policy to
+// "Block" and enabled to true. On Update an omitted field retains its prior
+// host value rather than taking the create default, but the provider plan
+// normally carries prior values for omitted Optional+Computed attributes,
+// and the tainted state is corrected by the next refresh Read in any case.
+// The projection is deliberately complete so firewallStateToModel never
+// sees null required fields (name/display_name/direction/action come from
+// the validated input; every computed string/list is a real value, never
+// "": group and description keep "" exactly as an observed rule with no
+// group/description does, which the provider maps to ""/null respectively).
+func syntheticFirewallRuleState(name, policyStore string, input FirewallRuleInput) *FirewallRuleState {
+	enabled := true
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+	// Copy the profile slice: normaliseStrArr returns its input unchanged
+	// when non-empty, and the caller's slice must not be aliased.
+	profile := append([]string(nil), normaliseStrArr(input.Profile)...)
+
+	protocol := CanonicalFirewallProtocol(input.Protocol)
+	if protocol == "" {
+		protocol = "Any"
+	}
+	edgeTraversalPolicy := input.EdgeTraversalPolicy
+	if edgeTraversalPolicy == "" {
+		edgeTraversalPolicy = "Block"
+	}
+	program := input.Program
+	if program == "" || program == "*" {
+		program = "Any"
+	}
+	service := input.Service
+	if service == "" || service == "*" {
+		service = "Any"
+	}
+	interfaceType := input.InterfaceType
+	if interfaceType == "" {
+		interfaceType = "Any"
+	}
+	store := policyStore
+	if store == "" {
+		store = input.PolicyStore
+	}
+
+	return &FirewallRuleState{
+		Name:                name,
+		DisplayName:         input.DisplayName,
+		Description:         input.Description,
+		Enabled:             enabled,
+		Direction:           input.Direction,
+		Action:              input.Action,
+		Profile:             profile,
+		EdgeTraversalPolicy: edgeTraversalPolicy,
+		Group:               input.Group,
+		PolicyStore:         store,
+		Protocol:            protocol,
+		LocalPort:           CanonicalFirewallPortList(normaliseStrArr(input.LocalPort)),
+		RemotePort:          CanonicalFirewallPortList(normaliseStrArr(input.RemotePort)),
+		LocalAddress:        CanonicalFirewallAddressList(normaliseFirewallAddressArr(input.LocalAddress)),
+		RemoteAddress:       CanonicalFirewallAddressList(normaliseFirewallAddressArr(input.RemoteAddress)),
+		Program:             program,
+		Service:             service,
+		InterfaceType:       interfaceType,
+	}
+}
+
+// newFirewallRuleReadBackError builds the wrapped error returned alongside
+// the synthetic state when the mutating script succeeded but the follow-up
+// Read failed (#633). The read-back error's kind is preserved on the outer
+// *FirewallRuleError (unknown for non-firewall causes) and the underlying
+// read error stays reachable via Unwrap, so errors.Is still matches the
+// original kind while the message states plainly that the rule was
+// created/updated but could not be read back.
+func (c *FirewallRuleClient) newFirewallRuleReadBackError(op, name, policyStore string, cause error) error {
+	past := "created"
+	if op == "update" {
+		past = "updated"
+	}
+	var kind FirewallRuleErrorKind = FirewallRuleErrorUnknown
+	var fe *FirewallRuleError
+	if errors.As(cause, &fe) && fe.Kind != "" {
+		kind = FirewallRuleErrorKind(fe.Kind)
+	}
+	return NewFirewallRuleError(kind,
+		fmt.Sprintf("firewall rule %q was %s in policy store %q but could not be read back; returning a state projected from the desired input so Terraform persists it tainted instead of orphaning the rule on the host — fix the cause and re-apply (refresh Read will then reconcile the observed values)", name, past, policyStore),
+		cause, map[string]string{
+			"name":         name,
+			"policy_store": policyStore,
+			"host":         c.c.cfg.Host,
+			"operation":    op,
+		})
+}
+
+// readBackAfterMutation runs the follow-up Read shared by Create and
+// Update and, when it fails or reports the rule absent (nil, nil) after
+// the mutating script already succeeded, returns the synthetic projection
+// of input plus the wrapped read-back error (#633). A successful Read
+// returns the observed state unchanged.
+func (c *FirewallRuleClient) readBackAfterMutation(ctx context.Context, op, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error) {
+	state, err := c.Read(ctx, name, policyStore)
+	if err != nil {
+		if state != nil {
+			// Defensive: an observed state always beats the synthetic
+			// projection (Read does not currently return both).
+			return state, c.newFirewallRuleReadBackError(op, name, policyStore, err)
+		}
+		return syntheticFirewallRuleState(name, policyStore, input),
+			c.newFirewallRuleReadBackError(op, name, policyStore, err)
+	}
+	if state == nil {
+		cause := NewFirewallRuleError(FirewallRuleErrorNotFound,
+			fmt.Sprintf("firewall rule %q not found in policy store %q on read-back after the %s script succeeded", name, policyStore, op),
+			nil, map[string]string{"name": name, "policy_store": policyStore, "host": c.c.cfg.Host, "operation": op})
+		return syntheticFirewallRuleState(name, policyStore, input),
+			c.newFirewallRuleReadBackError(op, name, policyStore, cause)
+	}
+	return state, nil
+}
+
+// ---------------------------------------------------------------------------
 // Create
 // ---------------------------------------------------------------------------
 
@@ -1408,6 +1542,14 @@ func parseFirewallRuleState(resp *psResponse, policyStore string) (*FirewallRule
 // management-path guard runs before the script is built or dispatched, so
 // a lockout shape is refused without touching the host (beyond at most one
 // probe).
+//
+// Partial failure (#633, ADR-0012): when the create script succeeded but
+// the follow-up Read fails or reports the rule absent, Create returns the
+// synthetic state projected from input together with a wrapped read-back
+// error, so the provider persists the resource tainted instead of
+// orphaning the just-created host rule. Every failure before the create
+// script succeeds (validation, read-only store, management-path guard,
+// already_exists, script error) returns (nil, err) and persists nothing.
 func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput) (*FirewallRuleState, error) {
 	if err := ValidateFirewallRuleName(input.Name); err != nil {
 		return nil, err
@@ -1443,7 +1585,7 @@ func (c *FirewallRuleClient) Create(ctx context.Context, input FirewallRuleInput
 		return nil, err
 	}
 
-	return c.Read(ctx, input.Name, input.PolicyStore)
+	return c.readBackAfterMutation(ctx, "create", input.Name, input.PolicyStore, input)
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,6 +1621,12 @@ func (c *FirewallRuleClient) Read(ctx context.Context, name, policyStore string)
 // Set-NetFirewallRule call. The management-path guard runs before the
 // script is built or dispatched (it may read the prior rule and probe at
 // most once, see ensureFirewallRuleManagementSafeForUpdate).
+//
+// Partial failure (#633, ADR-0012): when the update script succeeded but
+// the follow-up Read fails or reports the rule absent, Update returns the
+// synthetic state projected from input together with a wrapped read-back
+// error, so the provider persists the partial state. Every failure before
+// the update script succeeds returns (nil, err).
 func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error) {
 	if err := ValidateFirewallRuleName(name); err != nil {
 		return nil, err
@@ -1515,7 +1663,7 @@ func (c *FirewallRuleClient) Update(ctx context.Context, name, policyStore strin
 		return nil, err
 	}
 
-	return c.Read(ctx, name, policyStore)
+	return c.readBackAfterMutation(ctx, "update", name, policyStore, input)
 }
 
 // ---------------------------------------------------------------------------

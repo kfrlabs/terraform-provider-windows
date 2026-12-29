@@ -534,9 +534,11 @@ func (r *windowsFirewallRuleResource) Create(ctx context.Context, req resource.C
 	state, err := r.fw.Create(ctx, input)
 	if err != nil {
 		// Partial failure (ADR-0012): the rule may already exist on the
-		// host. Persist the observed state so the resource is tainted
-		// rather than dropped from state. A nil state (for example, the
-		// already_exists pre-flight) stays error-only.
+		// host. Persist the observed state (or, on a post-create
+		// read-back failure, the synthetic projection — #633) so the
+		// resource is tainted rather than dropped from state. A nil
+		// state (for example, the already_exists pre-flight) stays
+		// error-only.
 		if state != nil {
 			m := firewallStateToModel(state)
 			m.Timeouts = plan.Timeouts
@@ -544,6 +546,17 @@ func (r *windowsFirewallRuleResource) Create(ctx context.Context, req resource.C
 			resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 		}
 		addFirewallDiag(&resp.Diagnostics, "Error creating Windows Firewall rule", err)
+		return
+	}
+
+	if state == nil {
+		// Defensive guard (#633): the winclient contract is (state, nil)
+		// or (synthetic state, read-back error) — never (nil, nil).
+		// Refuse the empty result instead of nil-dereferencing it in
+		// firewallStateToModel. Nothing is persisted; the rule, if it
+		// was created, can be re-adopted with terraform import.
+		resp.Diagnostics.AddError("Error creating Windows Firewall rule",
+			fmt.Sprintf("winclient Create returned no state and no error for firewall rule %q in policy store %q; refusing to persist an empty state. The rule may exist on the target host — re-import it (terraform import) or remove it out-of-band with Remove-NetFirewallRule.", input.Name, input.PolicyStore))
 		return
 	}
 
@@ -652,6 +665,16 @@ func (r *windowsFirewallRuleResource) Update(ctx context.Context, req resource.U
 			resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 		}
 		addFirewallDiag(&resp.Diagnostics, "Error updating Windows Firewall rule", err)
+		return
+	}
+
+	if fwState == nil {
+		// Defensive guard (#633): Update never legitimately returns
+		// (nil, nil) — see the Create guard. Error instead of
+		// nil-dereferencing fwState in firewallStateToModel, and leave
+		// the prior state untouched.
+		resp.Diagnostics.AddError("Error updating Windows Firewall rule",
+			fmt.Sprintf("winclient Update returned no state and no error for firewall rule %q in policy store %q; refusing to persist an empty state. The prior state is kept — fix the cause and re-apply so the next refresh reconciles the observed values.", name, policyStore))
 		return
 	}
 

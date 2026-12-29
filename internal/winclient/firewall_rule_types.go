@@ -179,14 +179,23 @@ type FirewallRuleState struct {
 // Firewall rules via SSH (NetSecurity PowerShell module).
 type WindowsFirewallRuleClient interface {
 	// Create adds a new firewall rule via New-NetFirewallRule, then calls Read
-	// to populate all computed filter attributes.
+	// to populate all computed filter attributes. When the create script
+	// succeeded but the read-back fails or reports the rule absent, Create
+	// returns a synthetic state projected from input together with a wrapped
+	// read-back error (#633, ADR-0012) so the provider persists it tainted;
+	// failures before the create script succeeds return (nil, err). Create
+	// never returns (nil, nil).
 	Create(ctx context.Context, input FirewallRuleInput) (*FirewallRuleState, error)
 
 	// Read retrieves the current state of the named firewall rule.
 	// Returns (nil, nil) when the rule does not exist.
 	Read(ctx context.Context, name, policyStore string) (*FirewallRuleState, error)
 
-	// Update applies in-place changes to an existing firewall rule.
+	// Update applies in-place changes to an existing firewall rule. Like
+	// Create, a successful update script followed by a failed or absent
+	// read-back returns a synthetic state projected from input plus a
+	// wrapped read-back error (#633); earlier failures return (nil, err).
+	// Update never returns (nil, nil).
 	Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error)
 
 	// Delete removes the firewall rule via Remove-NetFirewallRule after the
