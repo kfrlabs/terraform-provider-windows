@@ -55,13 +55,13 @@ func (c ActiveDirectoryConfig) Configured() bool {
 // travels on stdin and is consumed host-side with
 // [Console]::In.ReadLine(), so a line break would silently truncate it
 // and surface later as an opaque authentication_failed. This mirrors
-// the line-break guards on every other stdin-framed secret; the
+// the line-break guards on the other stdin-framed secrets; the
 // WINDOWS_AD_PASSWORD environment path and direct winclient callers
 // reach this check through New/Configure before any dial. The value is
 // rejected, never trimmed: a trailing newline is indistinguishable
 // from a password that genuinely ends in whitespace.
 func (c ActiveDirectoryConfig) Validate() error {
-	if strings.ContainsAny(c.Password, "\r\n") {
+	if strings.ContainsAny(c.Password, "\r\n\x00") {
 		return fmt.Errorf("active_directory password must not contain carriage return or line feed characters: secrets are read with ReadLine(), so anything from the first line break on would be silently truncated; if the value comes from a file, wrap it with trimspace() to strip the trailing newline")
 	}
 	if c.Username != "" && c.Password == "" {
