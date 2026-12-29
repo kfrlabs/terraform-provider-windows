@@ -51,6 +51,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_firewall_rule` (#633): a rule created (or updated) on the host is
+  no longer orphaned when the follow-up read-back fails. When the
+  `New-`/`Set-NetFirewallRule` script succeeds but the read fails or reports
+  the rule absent, Create/Update now return a synthetic state projected from
+  the desired input together with a wrapped read-back error (the original
+  error kind preserved and reachable via the cause chain), so the provider's
+  ADR-0012 partial-failure branch persists it — tainted on create, partial
+  state on update — instead of dropping it from state. The projection fills
+  unset fields with the host defaults the read pipeline normalises to
+  (`[Any]` lists, `Any` protocol/program/service/interface type, `Block`
+  edge traversal, `enabled = true`); the next refresh Read reconciles the
+  observed values. A read-back reporting the rule absent is now an explicit
+  `not_found` read-back error, never a `(nil, nil)` success, and the provider
+  handlers guard a `(nil, nil)` client result with an error diagnostic
+  instead of panicking. Failures before the mutating script succeeds
+  (validation, read-only policy store, management-path guard,
+  `already_exists`, script errors) still return no state and persist nothing.
+  No new error kind and no schema change.
 - `windows_iis_binding` (#632): an in-place https update (certificate
   rotation or `require_sni` toggle) no longer rewrites `SslFlags` from
   `require_sni` alone. The re-added binding derives its flags from the
