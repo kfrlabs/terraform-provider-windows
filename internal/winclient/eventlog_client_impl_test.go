@@ -933,9 +933,14 @@ func TestEventLogRestore_RoundedSnapshotNormalized(t *testing.T) {
 	// never verbatim — verbatim replay would fail host-side validation and
 	// orphan the state entry.
 	var gotScript string
+	// The read-back matches the normalized snapshot (1048576, Circular,
+	// enabled, same path): Restore now verifies the read-back took effect,
+	// so the default payload (20971520) would be a genuine mismatch.
+	payload := elTestStatePayload()
+	payload["maximum_size_bytes"] = 1048576
 	restore := stubRun(func(_ context.Context, _ *Client, script string) (string, string, error) {
 		gotScript = script
-		raw, _ := json.Marshal(elTestStatePayload())
+		raw, _ := json.Marshal(payload)
 		return okEnvelope(t, json.RawMessage(raw)), "", nil
 	})
 	defer restore()
