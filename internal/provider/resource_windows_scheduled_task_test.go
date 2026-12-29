@@ -2094,8 +2094,16 @@ func stPrincipalWithIdentity(t *testing.T, obj types.Object, userID, logonType, 
 	if d := obj.As(ctx, &pm, basetypes.ObjectAsOptions{UnhandledNullAsEmpty: true}); d.HasError() {
 		t.Fatalf("principal As: %v", d)
 	}
-	pm.UserID = types.StringValue(userID)
-	pm.LogonType = types.StringValue(logonType)
+	if userID == "" {
+		pm.UserID = types.StringNull()
+	} else {
+		pm.UserID = types.StringValue(userID)
+	}
+	if logonType == "" {
+		pm.LogonType = types.StringNull()
+	} else {
+		pm.LogonType = types.StringValue(logonType)
+	}
 	if password == "" {
 		pm.Password = types.StringNull()
 	} else {
@@ -2129,7 +2137,9 @@ func TestScheduledTaskPrincipalIdentityChanged_Issue625(t *testing.T) {
 		{"logon becomes Password", `DOMAIN\svc`, "Interactive", `DOMAIN\svc`, "Password", true},
 		{"logon leaves Password", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "Interactive", true},
 		{"empty plan user backfilled", `DOMAIN\svc`, "Password", "", "Password", false},
-		{"empty prior user unprovable", "", "Password", `DOMAIN\svc`, "Password", false},
+		{"empty prior user with planned user counts as change (B1)", "", "Password", `DOMAIN\svc`, "Password", true},
+		{"empty prior logon to Password counts as change (B1)", `DOMAIN\svc`, "", `DOMAIN\svc`, "Password", true},
+		{"empty prior logon with empty plan logon unchanged", `DOMAIN\svc`, "", `DOMAIN\svc`, "", false},
 		{"empty plan logon", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "", false},
 	}
 	for _, tc := range cases {
@@ -2160,16 +2170,17 @@ func TestSTResource_Update_PrincipalIdentityChange_Issue625(t *testing.T) {
 	def := stTestSchema(t)
 
 	cases := []struct {
-		name          string
-		priorUser     string
-		priorLogon    string
-		planUser      string
-		planLogon     string
-		planVersion   int64
-		cfgPasswordWO string
-		wantErr       bool
-		wantCalls     int
-		wantSentPass  string // "" = expect no password sent
+		name           string
+		priorUser      string
+		priorLogon     string
+		planUser       string
+		planLogon      string
+		planVersion    int64
+		cfgPasswordWO  string
+		planLegacyPass string
+		wantErr        bool
+		wantCalls      int
+		wantSentPass   string // "" = expect no password sent
 	}{
 		{
 			name: "user_id change without bump fails closed", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
@@ -2201,13 +2212,33 @@ func TestSTResource_Update_PrincipalIdentityChange_Issue625(t *testing.T) {
 			planUser: `DOMAIN\svc-new`, planLogon: "Interactive", planVersion: 1, cfgPasswordWO: "",
 			wantErr: false, wantCalls: 1,
 		},
+		{
+			name: "null prior logon to Password without bump fails closed (B1)", priorUser: `DOMAIN\svc`, priorLogon: "",
+			planUser: `DOMAIN\svc`, planLogon: "Password", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: true, wantCalls: 0,
+		},
+		{
+			name: "user change with logon omitted backfills prior Password and fails closed", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: true, wantCalls: 0,
+		},
+		{
+			name: "legacy password user change without bump fails closed", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "Password", planVersion: 1, planLegacyPass: "legacy-new",
+			wantErr: true, wantCalls: 0,
+		},
+		{
+			name: "legacy password user change with bump sends legacy password", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "Password", planVersion: 2, planLegacyPass: "legacy-new",
+			wantErr: false, wantCalls: 1, wantSentPass: "legacy-new",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			priorModel := stBaseTestModel(t)
 			priorModel.Principal = stPrincipalWithIdentity(t, priorModel.Principal, tc.priorUser, tc.priorLogon, "old-secret", "", 1)
 			planModel := stBaseTestModel(t)
-			planModel.Principal = stPrincipalWithIdentity(t, planModel.Principal, tc.planUser, tc.planLogon, "", "", tc.planVersion)
+			planModel.Principal = stPrincipalWithIdentity(t, planModel.Principal, tc.planUser, tc.planLogon, tc.planLegacyPass, "", tc.planVersion)
 			configModel := stBaseTestModel(t)
 			configModel.Principal = stPrincipalWithIdentity(t, configModel.Principal, tc.planUser, tc.planLogon, "", tc.cfgPasswordWO, tc.planVersion)
 
@@ -2704,9 +2735,9 @@ func TestSTResource_Update_PartialStateOnError_RestoresVersion(t *testing.T) {
 	def := stTestSchema(t)
 
 	priorModel := stBaseTestModel(t)
-	priorModel.Principal = stPrincipalForTest(t, priorModel.Principal, "old-secret", "", 1)
+	priorModel.Principal = stPrincipalWithIdentity(t, priorModel.Principal, `DOMAIN\svc-old`, "Password", "old-secret", "", 1)
 	planModel := stBaseTestModel(t)
-	planModel.Principal = stPrincipalForTest(t, planModel.Principal, "", "", 2)
+	planModel.Principal = stPrincipalWithIdentity(t, planModel.Principal, `DOMAIN\svc-new`, "Password", "", "", 2)
 	configModel := stBaseTestModel(t)
 	configModel.Principal = stPrincipalForTest(t, configModel.Principal, "", "new-secret", 2)
 
@@ -2741,6 +2772,12 @@ func TestSTResource_Update_PartialStateOnError_RestoresVersion(t *testing.T) {
 	}
 	if pm.Password.ValueString() != "old-secret" {
 		t.Errorf("failed update must restore password from prior state, got %q", pm.Password.ValueString())
+	}
+	if pm.UserID.ValueString() != `DOMAIN\svc-old` {
+		t.Errorf("failed update must restore user_id from prior state (N5), got %q", pm.UserID.ValueString())
+	}
+	if pm.LogonType.ValueString() != "Password" {
+		t.Errorf("failed update must restore logon_type from prior state (N5), got %q", pm.LogonType.ValueString())
 	}
 }
 
