@@ -18,7 +18,8 @@
 //	verifyEventLogState: per-field mismatch detection + host-rounding size window
 //	verifyEventLogRestore via stubbed Restore (#621): per-dimension mismatch
 //	naming requested vs reported, matching tolerances (host-rounded size,
-//	%SystemRoot% expansion, unknown LogMode), policy_override context
+//	%SystemRoot% expansion, unknown LogMode incl. case/whitespace-insensitive
+//	direct compare per 59ed450), policy_override context
 //	runEventLogEnvelope: timeout/transport/no-envelope/bad-JSON/Emit-Err mapping
 //	Read/Apply/Restore: happy paths, literal-match fragment, no-op Apply,
 //	not_found, unsupported, invalid_size
@@ -1069,6 +1070,20 @@ func TestEventLogRestore_VerifyMismatch621(t *testing.T) {
 			},
 		},
 		{
+			// 59ed450 guard not weakened: the TrimSpace+EqualFold direct
+			// compare must still fail a genuinely different word, even
+			// when the snapshot spelling is non-canonical (lowercase).
+			name: "unknown LogMode genuinely different word still fails",
+			snap: func(s *EventLogState) { s.LogMode = "futuremode" },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "OtherMode"
+			},
+			want: []string{
+				`requested LogMode "futuremode"`,
+				`host reports "OtherMode"`,
+			},
+		},
+		{
 			name:     "IsEnabled mismatch",
 			readback: func(p map[string]any) { p["is_enabled"] = false },
 			want: []string{
@@ -1122,6 +1137,15 @@ func TestEventLogRestore_VerifyMismatch621(t *testing.T) {
 					t.Errorf("error message %q missing %q", ee.Message, want)
 				}
 			}
+			// Error context consistent with
+			// TestEventLogRestore_VerifyMismatchPolicyOverrideContext621:
+			// log name plus policy_override (false in the default payload).
+			if got := ee.Context["log"]; got != "Application" {
+				t.Errorf("log context = %q, want Application (full context %v)", got, ee.Context)
+			}
+			if got := ee.Context["policy_override"]; got != "false" {
+				t.Errorf("policy_override context = %q, want false (full context %v)", got, ee.Context)
+			}
 		})
 	}
 }
@@ -1165,6 +1189,39 @@ func TestEventLogRestore_VerifyMatchingSucceeds621(t *testing.T) {
 			snap: func(s *EventLogState) { s.LogMode = "FutureMode" },
 			readback: func(p map[string]any) {
 				p["log_mode"] = "FutureMode"
+			},
+		},
+		// 59ed450: the unknown-LogMode direct compare is TrimSpace +
+		// EqualFold (mirroring the PowerShell -ne write guard), so a
+		// non-canonical snapshot spelling verifies against the canonical
+		// read-back instead of trapping Restore. Otherwise-matching
+		// read-backs (size/enabled/path at their defaults) must succeed.
+		{
+			name: "unknown LogMode snapshot lowercase vs canonical read-back",
+			snap: func(s *EventLogState) { s.LogMode = "futuremode" },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "FutureMode"
+			},
+		},
+		{
+			name: "unknown LogMode snapshot trailing space vs canonical read-back",
+			snap: func(s *EventLogState) { s.LogMode = "FutureMode " },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "FutureMode"
+			},
+		},
+		{
+			name: "unknown LogMode snapshot padded upper vs canonical read-back",
+			snap: func(s *EventLogState) { s.LogMode = " FUTUREMODE " },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "FutureMode"
+			},
+		},
+		{
+			name: "unknown LogMode snapshot canonical vs lowercase padded read-back",
+			snap: func(s *EventLogState) { s.LogMode = "FutureMode" },
+			readback: func(p map[string]any) {
+				p["log_mode"] = "futuremode "
 			},
 		},
 	}
