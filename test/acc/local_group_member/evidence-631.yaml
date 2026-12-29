@@ -1,0 +1,43 @@
+issue: 631
+resource: windows_local_group_member
+tier: A
+tested_commit: 1edfb34ba0e0460cbf343d59ba7095f0b58b95eb
+branch: fix/issue-631-2612291217
+run_id: "2612291254"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202, LAB-WIN-01)  # NOT LAB 203 (172.18.122.203); deviation per criteria.yaml/scenarios.yaml/run_report.yaml
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-c3-lifecycle-valid-sid, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 02-c2-malformed-state-sid, criterion: C2, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 03-c1-wql-escape-host-proof, criterion: C1, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 04-c3-fallback-tiers-host, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 05-idempotence-guard, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 06-c3-datasource-valid, criterion: C3, status: pass, verified_on_203: false, verified_on_202: true}
+criteria:
+  - id: C1
+    text: "Unit test pins the generated script: both -Filter constructions use the escaped variable, and no raw `SID='$GroupSID'` interpolation remains (existing string-pin test at local_group_member_test.go updated accordingly)."
+    tier: C
+    verdict: proven_unit
+    proof: "TestLGMScript631WQLEscaping + TestLGMList_Script561 (internal/winclient/local_group_member_test.go) in test_report.yaml (status pass, 5152 pass / 0 fail / 3 skip; audit_report.yaml independently reran TestLGMScript631WQLEscaping PASS): both -Filter sites (tier2 line 200, tier3 line 269) use $escGroupSID, backslash replace precedes quote replace, $escGroupSID assigned before first -Filter, no raw SID='$GroupSID' remains. Tier C script pin only; lab corroboration 03-c1-wql-escape-host-proof pass (credited under C2 layer-2)."
+  - id: C2
+    text: "List with a groupSID containing a single quote (e.g. `S-1-5-32-544' OR Name='Administrators`) is rejected Go-side as invalid input without dialing, or provably queries only the literal SID."
+    tier: A
+    verdict: proven_lab
+    proof: "02-c2-malformed-state-sid pass on rerun attempt 3 (run_report.yaml: STATE-CRAFTED with payload S-1-5-32-544' OR Name='Administrators in group_sid+id; plan exit 1 matching invalid_input with STATE-KEPT-OK; destroy exit 1 matching invalid_input with state kept/restored; final plan exit 0, destroy exit 0, HOST-PROOF-OK Administrators never touched) PLUS Go-side no-dial unit pins TestLGMInvalidSID_InvalidInput631 (10 subtests incl. ListQuoteEscalation with the exact payload; List/Get/Add/Remove; zero stub PS calls in every subtest), TestLGMAdd_MemberQuoteSID_Unresolvable631, TestMapLGMKind, TestLocalGroupMemberError_Sentinels (internal/winclient/local_group_member_test.go) and provider mapping pins TestAddLGMDiag_InvalidInput631 / TestAddLGMCreateDiag_InvalidInput631_FallsBack / TestLocalGroupMemberRead_InvalidInput631_StateKept (internal/provider/resource_windows_local_group_member_test.go). Lab-observable no-dial inference: invalid_input is the pre-dial kind (scenarios.yaml proof_notes); direct zero-call proof is the unit pin. Layer-2 corroboration: 03-c1-wql-escape-host-proof pass (escaped payload queries 0/0 and backslash query 0; whole-function payloadTier=all_failed, payloadOk=False)."
+  - id: C3
+    text: "Normal enumeration for a valid SID (including orphaned-member fallback tiers) is unchanged; existing local_group_member tests pass."
+    tier: B
+    verdict: proven_lab
+    proof: "01-c3-lifecycle-valid-sid pass (valid-SID apply/host-proof/idempotent plan/destroy on LAB 202), 04-c3-fallback-tiers-host pass (orphaned member account deleted externally; whole shipped Get-LgmMembers enumerates live member SID-..-1012, tier=primary, refs=1; direct tier2 escaped-filter + REFERENCES OF lines and tier3 net-localgroup basis both see live member), 06-c3-datasource-valid pass, 05-idempotence-guard pass; plus passing existing unit suite in test_report.yaml incl. TestLGMValidSIDForms_Unchanged631, TestLGMList_Primary_HappyPath, TestLGMList_CIMFallback_EC6, TestLGMList_NetLocalGroupFallback_EC6, TestLGMList_Empty, TestLGMList_AllFallbacksFail_EC6, TestLGMGet_HappyPath (internal/winclient/local_group_member_test.go). Honest limit: scenario 04 records whole-function tier=primary (fallback selection not forced on lab) and exercises tier2/tier3 via hash-pinned verbatim lines/basis; fallback-tier parsing/selection is additionally unit-pinned."
+closes_allowed: true
+leftovers: []
+notes:
+  - "Exact host: LAB 202 (172.18.122.202, LAB-WIN-01) via LAB 201 controller, NOT LAB 203. verified_on_203 is false for every scenario; verified_on_202 is true. No verification on 203 is claimed (run_report.yaml line 4, scenarios.yaml lines 12-15)."
+  - "Findings reconciliation: findings.yaml F01 (attempt-2 triage) classified scenario 02 attempt 1/2 as a harness scenario_error (state-craft ConvertFrom-Json pipe; payload never reached the provider; no provider bug, no regress-* warranted). That is superseded by the corrected craft (scenarios.yaml step 4 treats attributes as the already-parsed object) and run_report.yaml attempt 3 rerun of 02-c2-malformed-state-sid: pass 1 / fail 0. Final run summary: total 6, pass 6, fail 0, infra_error 0, scenario_error 0."
+  - "Scenario 03/04 host proof uses lgm.shipped.ps1, a verbatim extract of the shipped Get-LgmMembers body SHA256-pinned to 92404BD0C4289D4B619955BF3D7EA3462B7C52C59F14949FECC10CF535C19BFF and dot-sourced on LAB 202; it is not code fetched from the built binary (scenarios.yaml proof_notes). Provider-binary lab execution is via scenarios 01/02/05/06 terraform steps."
+  - "Commit accounting: tested_commit is the lab binary commit (run_report.yaml commit 1edfb34; full sha per brief). test_report.yaml full-suite counts are its attempt-2 run (fix_commit 556d352); audit_report.yaml independently reran the #631 winclient/provider pin sets PASS after the schema LOW patch."
+  - "Reviewer Low residuals carried forward honestly; none changes a C1-C3 verdict (none permits a widened WQL query, a dial on a malformed state SID, or broken valid enumeration): (a) import-ID wording - an import-supplied malformed SID does not fail invalid_input before host contact (ImportState host-resolves via ResolveGroup/psQuote first and writes host-canonical SIDs; audit_report.yaml low_patched narrowed the schema claim to state-derived SIDs; import/group_name paths are not credited as C2 proof); (b) id remedy wording - schema remedy text (correct the malformed SID in state / terraform state rm + re-import) is imperfect against composite-id parsing, which splits the state id on the first '/' (scenario 02 crafts both group_sid and id); (c) SID alias canonical-only - Go-side validation accepts canonical SID syntax forms only, not alias/well-known-name forms as SID syntax."
+  - "Cleanup: run_report.yaml cleanup done=true, remaining []; LAB 202 post-cleanup inventory 0 tfacc-2612291254 groups/users, Administrators members only LAB-WIN-01\\Administrator and LAB-WIN-01\\adminlocalecritel. leftovers []."
