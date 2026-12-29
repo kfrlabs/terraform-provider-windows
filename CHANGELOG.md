@@ -51,6 +51,23 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_directory` (#618): attribute handling is now a masked
+  read-modify-write over the managed bits (hidden/readonly/system)
+  instead of rebuilding the attribute set from scratch, so unmanaged
+  attributes (e.g. archive, not-content-indexed) set outside Terraform
+  are no longer silently cleared on every create/adopt/update;
+  `SetAttributes` is skipped entirely when the managed bits already
+  match. Reads also no longer materialise the full child array just
+  to count it: `item_count`/`exists_children` now stream
+  `EnumerateFileSystemInfos()` with an O(1) counter, and the delete
+  path probes only the first entry before rejecting a non-empty
+  directory.
+- `windows_file` (#618, sibling of the `windows_directory` fix above):
+  `Set-FileAttrs` applies the same masked read-modify-write over its
+  five managed bits (archive/hidden/readonly/system/temporary),
+  preserving unmanaged bits (e.g. not-content-indexed) that the old
+  from-scratch rebuild cleared on every write; `Normal` is stripped
+  when combined with any other bit, as it is only valid on its own.
 - `windows_file` (#617): `source_url` userinfo is now rejected at plan
   time (credentials belong in `source_url_headers`), and download errors
   are redacted to scheme+host+path in both `download_on` modes — including

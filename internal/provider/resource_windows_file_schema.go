@@ -210,7 +210,8 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 					// adopted attributes to Normal unannounced.
 					setplanmodifier.UseStateForUnknown(),
 				},
-				Description: "File attributes to enforce: hidden, readonly, archive, system, temporary.",
+				Description: "File attributes to enforce: hidden, readonly, archive, system, temporary. " +
+					"Attributes not listed here (e.g. not-content-indexed) are left untouched.",
 				Validators: []validator.Set{
 					// Attribute-level enum (#324): duplicates the cross-field
 					// NormaliseFileAttributes check (which also enforces the
