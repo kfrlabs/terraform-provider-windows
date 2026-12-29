@@ -315,6 +315,31 @@ func trimDependencyNames(deps []string) []string {
 	return out
 }
 
+// builtinServiceAccountRe matches built-in service accounts that need no
+// password: LocalSystem exactly, or any NT AUTHORITY\* account.
+// Case-insensitive. This mirrors the provider-side builtinAccountRe
+// (internal/provider, separate package so it cannot be shared) and the
+// host-side PowerShell check in the Create/Update scripts below.
+var builtinServiceAccountRe = regexp.MustCompile(`(?i)^(LocalSystem$|NT AUTHORITY\\)`)
+
+// validateServiceAccountPassword is the Go-side defence-in-depth for
+// issue #624: a non-built-in account without a password must never reach
+// the host, where the account-without-password branch would run
+// `sc.exe config obj= <account>` with no password= (which may clear the
+// stored credential). Runs before any script is sent, so a rejected
+// Create leaves no orphaned service and a rejected Update mutates
+// nothing. An empty account is allowed: Create defaults to LocalSystem
+// and Update leaves the stored account untouched (the provider omits an
+// unchanged account on Update).
+func validateServiceAccountPassword(account, password string) error {
+	if account != "" && password == "" && !builtinServiceAccountRe.MatchString(account) {
+		return NewServiceError(ServiceErrorInvalidParameter,
+			fmt.Sprintf("service_account %q is not a built-in account (LocalSystem, NT AUTHORITY\\*) and requires a password; refusing to apply it passwordlessly (issue #624)", account),
+			nil, map[string]string{"service_account": account})
+	}
+	return nil
+}
+
 // -----------------------------------------------------------------------------
 // Create
 // -----------------------------------------------------------------------------
@@ -327,6 +352,9 @@ func (s *ServiceClient) Create(ctx context.Context, input ServiceInput) (*Servic
 	}
 	if input.BinaryPath == "" {
 		return nil, NewServiceError(ServiceErrorInvalidParameter, "BinaryPath is required", nil, nil)
+	}
+	if err := validateServiceAccountPassword(input.ServiceAccount, input.ServicePassword); err != nil {
+		return nil, err
 	}
 
 	startType := input.StartType
@@ -362,6 +390,12 @@ try {
   # EC-1 pre-existence check
   $existing = Get-Service -Name $name -ErrorAction SilentlyContinue
   if ($existing) { Emit-Err 'already_exists' "service '$name' already exists" @{}; return }
+
+  # Issue #624 defence-in-depth (mirrors validateServiceAccountPassword):
+  # a non-built-in account without a password must fail closed before
+  # New-Service, instead of reaching sc.exe config obj= passwordlessly.
+  $isBuiltin = ($account -ieq 'LocalSystem') -or ($account -like 'NT AUTHORITY\*')
+  if ($account -and -not $password -and -not $isBuiltin) { Emit-Err 'invalid_parameter' ("service_account '" + $account + "' is not a built-in account (LocalSystem, NT AUTHORITY\*) and requires a password; refusing to apply it passwordlessly") @{}; return }
 
   $args = @{ Name = $name; BinaryPathName = $binary; StartupType = $stype; DisplayName = $display }
   if ($desc) { $args['Description'] = $desc }
@@ -487,6 +521,9 @@ func (s *ServiceClient) Update(ctx context.Context, name string, input ServiceIn
 	if name == "" {
 		return nil, NewServiceError(ServiceErrorInvalidParameter, "name is required", nil, nil)
 	}
+	if err := validateServiceAccountPassword(input.ServiceAccount, input.ServicePassword); err != nil {
+		return nil, err
+	}
 	startType := input.StartType
 	if startType == "" {
 		startType = "Automatic"
@@ -526,6 +563,15 @@ try {
   $existing = Get-Service -Name $name -ErrorAction SilentlyContinue
   if (-not $existing) { Emit-Err 'not_found' "service '$name' does not exist" @{}; return }
 
+  # Issue #624 defence-in-depth (mirrors validateServiceAccountPassword):
+  # refuse a non-built-in account without a password before Set-Service
+  # mutates anything, instead of reaching sc.exe config obj=
+  # passwordlessly below. An empty $account (unchanged account omitted by
+  # the provider) skips both credential branches and leaves the stored
+  # account+credential untouched.
+  $isBuiltin = ($account -ieq 'LocalSystem') -or ($account -like 'NT AUTHORITY\*')
+  if ($account -and -not $password -and -not $isBuiltin) { Emit-Err 'invalid_parameter' ("service_account '" + $account + "' is not a built-in account (LocalSystem, NT AUTHORITY\*) and requires a password; refusing to apply it passwordlessly") @{}; return }
+
   # Set-Service handles display_name, description, and start_type only.
   $setArgs = @{ Name = $name; StartupType = $stype }
   if ($display) { $setArgs['DisplayName'] = $display }
@@ -547,7 +593,8 @@ try {
       return
     }
   } elseif ($account) {
-    # Built-in or passwordless service account.
+    # Built-in account only (LocalSystem / NT AUTHORITY\*): non-built-in
+    # accounts without a password are refused above (and Go-side).
     $out = & sc.exe config $name obj= $account 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { Emit-Err (Classify $out) ("sc.exe config obj= failed: " + $out.Trim()) @{}; return }
   }

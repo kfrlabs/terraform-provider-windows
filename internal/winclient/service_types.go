@@ -128,7 +128,11 @@ var (
 //   - Description ""  → no description set / cleared.
 //   - StartType ""    → defaults to "Automatic" on Create.
 //   - DesiredStatus "" → observe-only (no Start/Stop/Pause issued, ADR SS4).
-//   - ServiceAccount "" → Windows defaults to LocalSystem on Create.
+//   - ServiceAccount "" → Windows defaults to LocalSystem on Create; on
+//     Update the stored account (and credential) is left untouched.
+//   - ServiceAccount non-built-in with ServicePassword "" → rejected with
+//     invalid_parameter on Create and Update (issue #624: never apply
+//     `sc.exe config obj=` passwordlessly to a non-built-in account).
 //   - ServicePassword "" → no password / built-in account (never paired with
 //     built-in ServiceAccount).
 //   - Dependencies nil   → preserve existing deps on Update; none on Create.
