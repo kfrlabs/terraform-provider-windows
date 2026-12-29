@@ -15,10 +15,20 @@
 //	                             prior source/limit_access preserved, bad state
 //	addCapabilityDiag          — structured / plain errors
 //	addCapabilityRestartWarning — reboot warning only when pending
-//	Create                     — happy, restart warning, typed errors, nil client
+//	Create                     — happy, restart warning, Staged+restart
+//	                             accepted (#622 C2), typed errors, nil client
+//	ModifyPlan (#622)          — capabilityNeedsConvergence matrix: prior
+//	                             non-Installed + restart_pending=false forces
+//	                             a non-empty update plan (status unknown);
+//	                             restart_pending=true / Installed / null or
+//	                             unknown status force nothing; composes with
+//	                             the case-only name fold; imported Staged
+//	                             state forces via the same path; destroy
+//	                             (null plan) is a no-op
 //	Read                       — happy, drift (nil + NotPresent), transitional
 //	                             states kept, unknown state, timeouts deadline
-//	Update                     — happy in-place, name fallback, error, warning
+//	Update                     — happy in-place, name fallback, error, warning,
+//	                             Staged+restart accepted (#622 C2)
 //	Delete                     — happy, restart warning, not_found swallowed,
 //	                             still-installed guard (both flag/state halves),
 //	                             other errors, ID fallback, nil client
@@ -738,6 +748,372 @@ func TestCapabilityModifyPlan_CaseOnlyName(t *testing.T) {
 	}
 }
 
+// -----------------------------------------------------------------------------
+// #622: ModifyPlan convergence forcing for a persisted non-Installed state
+// -----------------------------------------------------------------------------
+
+// capabilityNeedsConvergence (#622): the helper is true iff the prior
+// install_state is a known enumerated non-Installed value AND
+// restart_pending is known false. Installed, restart_pending=true, and
+// null/unknown/unenumerated status on either axis never force — an
+// unobserved status carries no evidence of non-convergence, and forcing
+// there would manufacture a perpetual diff (Update would re-run, return
+// the same unobserved/transitional state, and force again forever).
+func TestCapabilityNeedsConvergence_622Matrix(t *testing.T) {
+	st := func(is types.String, rp types.Bool) windowsCapabilityModel {
+		return windowsCapabilityModel{InstallState: is, RestartPending: rp}
+	}
+	cases := []struct {
+		name  string
+		state windowsCapabilityModel
+		want  bool
+	}{
+		{"Staged/false forces", st(types.StringValue("Staged"), types.BoolValue(false)), true},
+		{"InstallPending/false forces", st(types.StringValue("InstallPending"), types.BoolValue(false)), true},
+		{"UninstallPending/false forces", st(types.StringValue("UninstallPending"), types.BoolValue(false)), true},
+		// NotPresent should not persist (Read removes the resource), but
+		// under -refresh=false it could be prior state; forcing an update
+		// (which reinstalls) is correct there, never a trap (C4).
+		{"NotPresent/false forces", st(types.StringValue("NotPresent"), types.BoolValue(false)), true},
+		{"Staged/true does not force", st(types.StringValue("Staged"), types.BoolValue(true)), false},
+		{"InstallPending/true does not force", st(types.StringValue("InstallPending"), types.BoolValue(true)), false},
+		{"UninstallPending/true does not force", st(types.StringValue("UninstallPending"), types.BoolValue(true)), false},
+		{"NotPresent/true does not force", st(types.StringValue("NotPresent"), types.BoolValue(true)), false},
+		{"Installed/false does not force", st(types.StringValue("Installed"), types.BoolValue(false)), false},
+		{"Installed/true does not force", st(types.StringValue("Installed"), types.BoolValue(true)), false},
+		{"null install_state does not force", st(types.StringNull(), types.BoolValue(false)), false},
+		{"unknown install_state does not force", st(types.StringUnknown(), types.BoolValue(false)), false},
+		{"Staged/null restart_pending does not force", st(types.StringValue("Staged"), types.BoolNull()), false},
+		{"Staged/unknown restart_pending does not force", st(types.StringValue("Staged"), types.BoolUnknown()), false},
+		{"unenumerated install_state does not force", st(types.StringValue("Bogus"), types.BoolValue(false)), false},
+		{"empty install_state does not force", st(types.StringValue(""), types.BoolValue(false)), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := capabilityNeedsConvergence(tc.state); got != tc.want {
+				t.Errorf("capabilityNeedsConvergence(install_state=%v restart_pending=%v) = %v, want %v",
+					tc.state.InstallState, tc.state.RestartPending, got, tc.want)
+			}
+		})
+	}
+}
+
+// ModifyPlan (#622 C1/C2/C4): through the handler, with the planned object
+// initially equal to prior state (unchanged config — nothing else can
+// differ). A converging prior state (enumerated non-Installed,
+// restart_pending=false) must yield a non-empty plan: the four
+// host-observed computed attributes unknown ("known after apply"), which
+// is exactly what makes Terraform plan an in-place Update whose Update
+// re-runs the idempotent install. The planned name is untouched and equal
+// to the state name, so the forced plan is an update, not a
+// destroy/replacement. Installed, restart-still-pending, and
+// null/unknown-status priors must leave the known planned values
+// untouched (empty plan). This is a handler-level behavioural pin on the
+// framework plan object, not a script-text pin; the real-host outcome
+// (whether the re-attempted install converges) is C3/lab-phase.
+func TestCapabilityModifyPlan_622ConvergenceMatrix(t *testing.T) {
+	schemaDef := capabilityTestSchema(t)
+	ctx := context.Background()
+	r := &windowsCapabilityResource{}
+
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	nullStr := tftypes.NewValue(tftypes.String, nil)
+	nullBool := tftypes.NewValue(tftypes.Bool, nil)
+
+	// obj builds a full plan/state object; defaults are the converged
+	// Staged/false shape with an unchanged config (source null,
+	// limit_access false).
+	obj := func(overrides map[string]tftypes.Value) tftypes.Value {
+		vals := map[string]tftypes.Value{
+			"id":              capStrVal(capTestName),
+			"name":            capStrVal(capTestName),
+			"limit_access":    capBoolVal(false),
+			"display_name":    capStrVal("OpenSSH Server"),
+			"installed":       capBoolVal(false),
+			"install_state":   capStrVal("Staged"),
+			"restart_pending": capBoolVal(false),
+		}
+		for k, v := range overrides {
+			vals[k] = v
+		}
+		return capabilityObj(t, vals)
+	}
+
+	runMP := func(planRaw, stateRaw tftypes.Value) windowsCapabilityModel {
+		resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+		r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+			Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+			State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("ModifyPlan diags: %v", capDiagStrings(resp.Diagnostics))
+		}
+		var m windowsCapabilityModel
+		if d := resp.Plan.Get(ctx, &m); d.HasError() {
+			t.Fatalf("plan Get: %v", d)
+		}
+		return m
+	}
+
+	// statusUnknown reports whether all four recomputed status
+	// attributes were blanked to unknown by the convergence forcing.
+	statusUnknown := func(m windowsCapabilityModel) bool {
+		return m.DisplayName.IsUnknown() && m.Installed.IsUnknown() &&
+			m.InstallState.IsUnknown() && m.RestartPending.IsUnknown()
+	}
+
+	cases := []struct {
+		name         string
+		overrides    map[string]tftypes.Value
+		wantForced   bool
+		wantInstStat string // checked only when !wantForced and non-empty
+	}{
+		{"Staged/false forces update", map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+		}, true, ""},
+		{"InstallPending/false forces update", map[string]tftypes.Value{
+			"install_state": capStrVal("InstallPending"), "restart_pending": capBoolVal(false),
+		}, true, ""},
+		{"UninstallPending/false forces update", map[string]tftypes.Value{
+			"install_state": capStrVal("UninstallPending"), "restart_pending": capBoolVal(false),
+		}, true, ""},
+		// C4 defensive pin: a persisted NotPresent (only reachable with
+		// -refresh=false, since Read removes it) forces convergence
+		// instead of trapping an empty plan.
+		{"NotPresent/false forces update", map[string]tftypes.Value{
+			"install_state": capStrVal("NotPresent"), "restart_pending": capBoolVal(false),
+		}, true, ""},
+		{"Staged/true does not force", map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(true),
+		}, false, "Staged"},
+		{"InstallPending/true does not force", map[string]tftypes.Value{
+			"install_state": capStrVal("InstallPending"), "restart_pending": capBoolVal(true),
+		}, false, "InstallPending"},
+		{"Installed/false does not force", map[string]tftypes.Value{
+			"installed": capBoolVal(true), "install_state": capStrVal("Installed"), "restart_pending": capBoolVal(false),
+		}, false, "Installed"},
+		{"Installed/true does not force", map[string]tftypes.Value{
+			"installed": capBoolVal(true), "install_state": capStrVal("Installed"), "restart_pending": capBoolVal(true),
+		}, false, "Installed"},
+		{"null install_state does not force", map[string]tftypes.Value{
+			"install_state": nullStr, "restart_pending": capBoolVal(false),
+		}, false, ""},
+		{"unknown install_state does not force", map[string]tftypes.Value{
+			"install_state": unkStr, "restart_pending": capBoolVal(false),
+		}, false, ""},
+		{"Staged/null restart_pending does not force", map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": nullBool,
+		}, false, "Staged"},
+		{"Staged/unknown restart_pending does not force", map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": unkBool,
+		}, false, "Staged"},
+		{"unenumerated install_state does not force", map[string]tftypes.Value{
+			"install_state": capStrVal("Bogus"), "restart_pending": capBoolVal(false),
+		}, false, "Bogus"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Plan equals prior state (unchanged config).
+			got := runMP(obj(tc.overrides), obj(tc.overrides))
+			if tc.wantForced {
+				if !statusUnknown(got) {
+					t.Errorf("converging prior state must blank status attrs to unknown (non-empty update plan), got %+v", got)
+				}
+				// Update, not destroy/replace: the planned name stays
+				// the known state name, so RequiresReplace cannot fire
+				// on the ModifyPlan output.
+				if got.Name.IsUnknown() || got.Name.ValueString() != capTestName {
+					t.Errorf("forced plan must keep planned name == state name %q, got %v", capTestName, got.Name)
+				}
+				if got.ID.ValueString() != capTestName {
+					t.Errorf("forced plan must preserve id %q, got %q", capTestName, got.ID.ValueString())
+				}
+				return
+			}
+			// No forcing: known planned status values survive untouched
+			// (display_name/installed are known in every case above, so
+			// blanking either would prove a spurious force).
+			if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "OpenSSH Server" ||
+				got.Installed.IsUnknown() {
+				t.Errorf("non-converging prior state must not blank status attrs, got %+v", got)
+			}
+			if tc.wantInstStat != "" && got.InstallState.ValueString() != tc.wantInstStat {
+				t.Errorf("install_state = %q, want untouched %q", got.InstallState.ValueString(), tc.wantInstStat)
+			}
+		})
+	}
+
+	// Case-only name + Staged/false (#622 composes with #549): the name
+	// folds to the state spelling AND the convergence forcing applies, so
+	// the result is a non-replacing update — name known and equal to
+	// state, status attrs unknown. The planned computed attrs start
+	// unknown, simulating core blanking on the RequiresReplace trigger.
+	got := runMP(
+		obj(map[string]tftypes.Value{
+			"name":            capStrVal("openssh.server~~~~0.0.1.0"),
+			"display_name":    unkStr,
+			"installed":       unkBool,
+			"install_state":   unkStr,
+			"restart_pending": unkBool,
+		}),
+		obj(map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+		}),
+	)
+	if got.Name.IsUnknown() || got.Name.ValueString() != capTestName {
+		t.Errorf("case-only+Staged/false: name must fold to state spelling %q (update, not replacement), got %v", capTestName, got.Name)
+	}
+	if !statusUnknown(got) {
+		t.Errorf("case-only+Staged/false: status attrs must be forced unknown, got %+v", got)
+	}
+	if got.ID.ValueString() != capTestName {
+		t.Errorf("case-only+Staged/false: id must stay %q, got %q", capTestName, got.ID.ValueString())
+	}
+
+	// Case-only name + Staged/true: folds, and the full fold restores the
+	// known Staged/restart_pending status from state — empty plan, no
+	// forcing while the reboot is still pending (C2 modulo the fold).
+	got = runMP(
+		obj(map[string]tftypes.Value{
+			"name":            capStrVal("openssh.server~~~~0.0.1.0"),
+			"display_name":    unkStr,
+			"installed":       unkBool,
+			"install_state":   unkStr,
+			"restart_pending": unkBool,
+		}),
+		obj(map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(true),
+		}),
+	)
+	if got.Name.ValueString() != capTestName {
+		t.Errorf("case-only+Staged/true: name must fold to %q, got %q", capTestName, got.Name.ValueString())
+	}
+	if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "OpenSSH Server" ||
+		got.Installed.IsUnknown() || got.Installed.ValueBool() ||
+		got.InstallState.IsUnknown() || got.InstallState.ValueString() != "Staged" ||
+		got.RestartPending.IsUnknown() || !got.RestartPending.ValueBool() {
+		t.Errorf("case-only+Staged/true: folded plan must restore known status from state (no forcing), got %+v", got)
+	}
+
+	// Unknown planned name must not suppress forcing: the convergence
+	// check keys off prior state only. The planned (known) status values
+	// are blanked to unknown; the unknown name itself is preserved.
+	got = runMP(
+		obj(map[string]tftypes.Value{
+			"name":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+		}),
+		obj(map[string]tftypes.Value{
+			"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+		}),
+	)
+	if !got.Name.IsUnknown() {
+		t.Errorf("unknown planned name must be preserved, got %v", got.Name)
+	}
+	if !statusUnknown(got) {
+		t.Errorf("unknown planned name must not suppress convergence forcing, got %+v", got)
+	}
+
+	// Control for the above: unknown planned name + Installed prior
+	// forces nothing (known planned status survives).
+	got = runMP(
+		obj(map[string]tftypes.Value{
+			"name":          tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+			"installed":     capBoolVal(true),
+			"install_state": capStrVal("Installed"), "restart_pending": capBoolVal(false),
+		}),
+		obj(map[string]tftypes.Value{
+			"installed": capBoolVal(true), "install_state": capStrVal("Installed"), "restart_pending": capBoolVal(false),
+		}),
+	)
+	if got.DisplayName.IsUnknown() || got.InstallState.ValueString() != "Installed" {
+		t.Errorf("unknown planned name + Installed must not force, got %+v", got)
+	}
+
+	// Destroy (null plan) early-returns even for a converging prior
+	// state: there is no plan to make non-empty, and forcing must never
+	// resurrect a destroy into an update.
+	nullRaw := tftypes.NewValue(capabilityObjType(t), nil)
+	stagedState := obj(map[string]tftypes.Value{
+		"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+	})
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: nullRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: nullRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stagedState.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("null-plan ModifyPlan diags: %v", capDiagStrings(resp.Diagnostics))
+	}
+	if !resp.Plan.Raw.IsNull() {
+		t.Error("null plan (destroy) must stay null after ModifyPlan, even for a converging prior state")
+	}
+
+	// Create (null state) early-returns too: a known planned status is
+	// left untouched (no prior state exists to converge from).
+	got = runMP(obj(map[string]tftypes.Value{
+		"install_state": capStrVal("Staged"), "restart_pending": capBoolVal(false),
+	}), nullRaw)
+	if got.DisplayName.IsUnknown() || got.InstallState.ValueString() != "Staged" {
+		t.Errorf("null state must leave the plan untouched, got %+v", got)
+	}
+}
+
+// Imported-state shape (#622): ModifyPlan keys off the prior state however
+// it was obtained, so a state produced by ImportState + first Read that
+// reports Staged/restart_pending=false forces via the same path. The
+// prior state here is built by actually chaining ImportState and Read
+// (fake client), not hand-assembled, so the pin covers the real imported
+// shape (id/name only at import; source null, limit_access observed
+// fallback, status from the first Read).
+func TestCapabilityModifyPlan_622ImportedStagedStateForces(t *testing.T) {
+	schemaDef := capabilityTestSchema(t)
+	ctx := context.Background()
+	r := &windowsCapabilityResource{client: &fakeCapabilityClient{readOut: &winclient.CapabilityState{
+		Name: capTestName, DisplayName: "OpenSSH Server",
+		InstallState: winclient.CapabilityInstallStateStaged, RestartPending: false,
+	}}}
+
+	importResp := &resource.ImportStateResponse{State: capabilityState(t, nil)}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "openssh.server~~~~0.0.1.0"}, importResp)
+	if importResp.Diagnostics.HasError() {
+		t.Fatalf("ImportState diags: %v", capDiagStrings(importResp.Diagnostics))
+	}
+	readResp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef, Raw: importResp.State.Raw.Copy()}}
+	r.Read(ctx, resource.ReadRequest{State: importResp.State}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", capDiagStrings(readResp.Diagnostics))
+	}
+	imported := capabilityModelFromState(t, readResp.State)
+	if imported.Name.ValueString() != "openssh.server~~~~0.0.1.0" || imported.ID.ValueString() != capTestName ||
+		imported.InstallState.ValueString() != "Staged" || imported.Installed.ValueBool() ||
+		imported.RestartPending.ValueBool() || !imported.Source.IsNull() {
+		t.Fatalf("import+Read prior state shape unexpected: %+v", imported)
+	}
+
+	// Unchanged-config plan == the refreshed imported state.
+	mpResp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: readResp.State.Raw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: readResp.State.Raw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: readResp.State.Raw.Copy()},
+	}, mpResp)
+	if mpResp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diags: %v", capDiagStrings(mpResp.Diagnostics))
+	}
+	var planned windowsCapabilityModel
+	if d := mpResp.Plan.Get(ctx, &planned); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	if !planned.DisplayName.IsUnknown() || !planned.Installed.IsUnknown() ||
+		!planned.InstallState.IsUnknown() || !planned.RestartPending.IsUnknown() {
+		t.Errorf("imported Staged/false prior state must force a non-empty update plan (status unknown), got %+v", planned)
+	}
+	if planned.Name.ValueString() != imported.Name.ValueString() || planned.ID.ValueString() != capTestName {
+		t.Errorf("forced imported plan must keep name/id (update, not replacement): name=%q id=%q", planned.Name.ValueString(), planned.ID.ValueString())
+	}
+}
+
 // Second-plan lowercase test (#549): a Create with a lowercase name against
 // a host reporting canonical casing must persist the config spelling in
 // name (canonical in id), so the next plan with the same lowercase config
@@ -984,6 +1360,39 @@ func TestCapabilityCreate_Handler_RestartWarning(t *testing.T) {
 	m := capabilityModelFromState(t, resp.State)
 	if !m.RestartPending.ValueBool() {
 		t.Error("state restart_pending must be true")
+	}
+}
+
+// Create with Staged+restart_pending (#622 C2, provider layer): the
+// winclient accepts this transitional result (pinned behaviourally with a
+// fake runner in capability_client_impl_test.go); the handler must persist
+// it as a success with the reboot warning, installed=false — the state
+// ModifyPlan then correctly leaves unforced until the restart clears.
+// (The Installed+RestartPending shape is pinned separately in
+// TestCapabilityCreate_Handler_RestartWarning.)
+func TestCapabilityCreate_Handler_StagedWithRestartPendingSucceedsWithWarning(t *testing.T) {
+	fake := &fakeCapabilityClient{createOut: &winclient.CapabilityState{
+		Name: capTestName, DisplayName: "OpenSSH Server",
+		Installed: false, InstallState: winclient.CapabilityInstallStateStaged,
+		RestartPending: true,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	resp := &resource.CreateResponse{State: capabilityState(t, nil)}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Staged+restart_pending Create must succeed (reboot pending), got %v", capDiagStrings(resp.Diagnostics))
+	}
+	if resp.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("expected exactly the reboot warning, got %v", capDiagStrings(resp.Diagnostics))
+	}
+	joined := capJoinedDiags(resp.Diagnostics)
+	if !strings.Contains(joined, "Reboot required") || !strings.Contains(joined, capTestName) {
+		t.Errorf("warning should name the reboot requirement and capability:\n%s", joined)
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if m.InstallState.ValueString() != "Staged" || m.Installed.ValueBool() || !m.RestartPending.ValueBool() {
+		t.Errorf("state must persist Staged/installed=false/restart_pending=true, got %+v", m)
 	}
 }
 
@@ -1367,6 +1776,45 @@ func TestCapabilityUpdate_Handler_RestartWarning(t *testing.T) {
 	}
 	if resp.Diagnostics.WarningsCount() == 0 {
 		t.Error("expected reboot warning on update with RestartPending")
+	}
+}
+
+// Update returning Staged+restart_pending (#622 C2, provider layer — the
+// twin of the Create pin above; the winclient acceptance is pinned
+// behaviourally in capability_client_impl_test.go): a convergence-forced
+// Update whose re-attempt still awaits a reboot succeeds with the reboot
+// warning and persists installed=false, never a silent success.
+func TestCapabilityUpdate_Handler_StagedWithRestartPendingSucceedsWithWarning(t *testing.T) {
+	fake := &fakeCapabilityClient{updateOut: &winclient.CapabilityState{
+		Name: capTestName, DisplayName: "OpenSSH Server",
+		Installed: false, InstallState: winclient.CapabilityInstallStateStaged,
+		RestartPending: true,
+	}}
+	r := &windowsCapabilityResource{client: fake}
+	plan := capabilityPlan(t, map[string]tftypes.Value{"name": capStrVal(capTestName)})
+	prior := capabilityState(t, map[string]tftypes.Value{
+		"id":   capStrVal(capTestName),
+		"name": capStrVal(capTestName),
+	})
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: capabilityTestSchema(t), Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Staged+restart_pending Update must succeed (reboot pending), got %v", capDiagStrings(resp.Diagnostics))
+	}
+	if fake.updateCalls != 1 {
+		t.Fatalf("Update calls = %d, want 1", fake.updateCalls)
+	}
+	if resp.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("expected exactly the reboot warning, got %v", capDiagStrings(resp.Diagnostics))
+	}
+	if !strings.Contains(capJoinedDiags(resp.Diagnostics), "Reboot required") {
+		t.Errorf("warning should name the reboot requirement:\n%s", capJoinedDiags(resp.Diagnostics))
+	}
+	m := capabilityModelFromState(t, resp.State)
+	if m.InstallState.ValueString() != "Staged" || m.Installed.ValueBool() || !m.RestartPending.ValueBool() {
+		t.Errorf("state must persist Staged/installed=false/restart_pending=true, got %+v", m)
 	}
 }
 
