@@ -560,6 +560,53 @@ func verifyEventLogState(want EventLogSettings, got *EventLogState) error {
 	return nil
 }
 
+// verifyEventLogRestore checks that a Restore read-back matches the
+// (size-normalized) snapshot it was asked to re-apply, mirroring Apply's
+// post-condition: every restored property — size (with host-granularity
+// tolerance), LogMode, enabled and log file path (with %SystemRoot%
+// expansion equivalence) — must have taken effect, and a mismatch is an
+// unknown error carrying the policy_override flag in its context. The size,
+// enabled and path checks delegate to verifyEventLogState so the tolerances
+// live in exactly one place.
+//
+// LogMode handling: a known mode (Circular, AutoBackup, Retain) is mapped
+// back to its retention spelling and verified through verifyEventLogState,
+// so the error message mirrors Apply. An unrecognised snapshot LogMode — a
+// future host spelling that EventLogLogModeToRetention passes through
+// verbatim and buildEventLogRestoreBlock writes verbatim — cannot round-trip
+// through EventLogRetentionToLogMode, so it is compared directly instead of
+// failing closed in the conversion. That comparison is trimmed and
+// case-insensitive, mirroring the PowerShell -ne write guard and the enum
+// canonicalization on assignment, so a non-canonical snapshot spelling
+// (e.g. "circular") still verifies against the canonical read-back.
+func verifyEventLogRestore(snapshot *EventLogState, got *EventLogState) error {
+	size := snapshot.MaximumSizeBytes
+	enabled := snapshot.IsEnabled
+	logPath := snapshot.LogFilePath
+	want := EventLogSettings{
+		MaximumSizeBytes: &size,
+		Enabled:          &enabled,
+		LogFilePath:      &logPath,
+	}
+	retention := EventLogLogModeToRetention(snapshot.LogMode)
+	_, retentionErr := EventLogRetentionToLogMode(retention)
+	if retentionErr == nil {
+		want.Retention = &retention
+	}
+	if verr := verifyEventLogState(want, got); verr != nil {
+		return verr
+	}
+	if retentionErr != nil && !strings.EqualFold(strings.TrimSpace(got.LogMode), strings.TrimSpace(snapshot.LogMode)) {
+		return NewEventLogError(
+			EventLogErrorUnknown,
+			fmt.Sprintf("event log change did not take effect: requested LogMode %q, host reports %q", snapshot.LogMode, got.LogMode),
+			nil,
+			map[string]string{"log": got.Name, "policy_override": fmt.Sprintf("%v", got.PolicyOverride)},
+		)
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
@@ -633,14 +680,19 @@ func (c *EventLogClient) Apply(ctx context.Context, name string, settings EventL
 // ---------------------------------------------------------------------------
 
 // Restore re-applies a previously captured snapshot (Delete with
-// restore_on_destroy), then returns the read-back state. The snapshot is a
-// host observation, not operator input: a host-rounded size is normalized to
-// the nearest valid multiple via EventLogNormalizeRestoreSize (the host
-// already accepted the converged value, and is never asked to write outside
-// its own granularity) instead of being sent verbatim — verbatim replay of
-// a rounded size would fail host-side validation and orphan the state
-// entry. Only a below-floor snapshot size fails closed without reaching the
-// host.
+// restore_on_destroy), verifies the read-back against the normalized
+// snapshot (see verifyEventLogRestore), then returns the read-back state.
+// The snapshot is a host observation, not operator input: a host-rounded
+// size is normalized to the nearest valid multiple via
+// EventLogNormalizeRestoreSize (the host already accepted the converged
+// value, and is never asked to write outside its own granularity) instead
+// of being sent verbatim — verbatim replay of a rounded size would fail
+// host-side validation and orphan the state entry. Only a below-floor
+// snapshot size fails closed without reaching the host. A snapshot whose
+// values did not take effect (for example a Group Policy refresh raced
+// SaveChanges) is an unknown error, mirroring Apply, so the caller keeps
+// the resource and its snapshot in state for a retry instead of silently
+// discarding them.
 func (c *EventLogClient) Restore(ctx context.Context, snapshot EventLogState) (*EventLogState, error) {
 	normalized, _, err := EventLogNormalizeRestoreSize(snapshot.MaximumSizeBytes)
 	if err != nil {
@@ -668,6 +720,9 @@ func (c *EventLogClient) Restore(ctx context.Context, snapshot EventLogState) (*
 			nil,
 			map[string]string{"log": snapshot.Name},
 		)
+	}
+	if verr := verifyEventLogRestore(&snapshot, st); verr != nil {
+		return nil, verr
 	}
 	return st, nil
 }

@@ -297,7 +297,10 @@ type EventLogState struct {
 //   - Restore re-applies a snapshot captured by an earlier Read (used by
 //     Delete with restore_on_destroy). Host-rounded snapshot sizes are
 //     normalized to the nearest valid multiple before writing; only
-//     below-floor sizes fail closed.
+//     below-floor sizes fail closed. After SaveChanges it re-reads the log
+//     and verifies every restored property took effect (mirroring Apply);
+//     a mismatch is an unknown error, so a restore that silently did not
+//     take effect fails the destroy instead of discarding the snapshot.
 //
 // Log names containing "/" (modern channels such as
 // Microsoft-Windows-PowerShell/Operational) are valid: the name is never
@@ -312,7 +315,8 @@ type WindowsEventLogClient interface {
 	// (EventLogConfiguration.SaveChanges), then re-reads and verifies.
 	Apply(ctx context.Context, name string, settings EventLogSettings) (*EventLogState, error)
 
-	// Restore re-applies a previously captured snapshot. A host-rounded
+	// Restore re-applies a previously captured snapshot, then re-reads and
+	// verifies every restored property took effect. A host-rounded
 	// snapshot size is normalized to the nearest valid multiple before
 	// writing; only a below-floor size fails closed.
 	Restore(ctx context.Context, snapshot EventLogState) (*EventLogState, error)
