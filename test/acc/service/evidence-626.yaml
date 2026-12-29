@@ -1,0 +1,36 @@
+issue: 626
+resource: windows_service
+tier: B
+tested_commit: bd8e3345ad1b25980f02b3b477f6fff1ae2764db
+branch: fix/issue-626-2612290812
+run_id: "2612290815"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: 'Windows Server 2025 Standard build 26100 (10.0.26100), PowerShell 5.1.26100.33438 (LAB-WIN-01)'
+  terraform_version: 1.16.5
+scenarios:
+  - {id: svc-01-create, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: svc-02-plan-clean, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: svc-03-oob-delete-plan, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: svc-04-error-leg, criterion: C4, status: skipped, verified_on_202: true, verified_on_203: false}
+criteria:
+  - id: C2
+    text: 'Unit/script tests: Get-Service failure other than not-found surfaces an error; missing service still returns (nil, nil) and Read removes the resource (EC-2 preserved).'
+    tier: B
+    verdict: proven_unit
+    proof: 'Criterion as written is a unit/script test: TestReadServiceStateClassification_Issue626 pins Get-Service -ErrorAction Stop with ObjectNotFound/NoServiceFoundForGivenName/"Cannot find any service" -> $null and throw otherwise (no SilentlyContinue remains), and TestServiceRead_ErrEnvelopeNotAbsence_Issue626 proves an unknown envelope errors while a null envelope stays (nil,nil), in internal/winclient/service_client_impl_test.go. Signatures probed live on LAB 202 (ObjectNotFound, NoServiceFoundForGivenName) and the absence leg ran live (svc-03: sc delete out-of-band -> plan exit 2 recreate proposal). The live non-not-found error leg was not produced (see C4), so not claimed proven_lab.'
+  - id: C3
+    text: 'Provider tests: Read error preserves prior state (no RemoveResource) for both resources.'
+    tier: B
+    verdict: proven_unit
+    proof: 'TestRead_Handler_ErrorPreservesState_Issue626 in internal/provider/resource_windows_service_test.go: unknown Read error -> error diagnostic, resp.State decodes with prior id/name intact (not removed); genuine absence keeps RemoveResource (pre-existing TestRead_Handler_NotFound_RemovesResource). Scheduled-task half is TestSTResource_Read_ErrorPreservesState_Issue626 (see evidence-626.yaml for windows_scheduled_task).'
+  - id: C4
+    text: 'Acceptance/manual: stopping/erroring the Task Scheduler or SCM query path during plan produces a diagnostic and an unchanged state file, not a recreate plan.'
+    tier: B
+    verdict: not_proven
+    proof: 'Missing: a live non-not-found Get-Service failure during plan. No scoped simulation exists on LAB 202 that cannot damage the host: making Get-Service fail transiently requires stopping or breaking SCM/the RPC path, which the conductor rules forbid for this issue ("never stop sshd or break the management path"; simulate only in ways that cannot damage the lab host or its services). Not attempted. Needs a future specifically-authorized lab scenario (fixture-host service stop between refresh steps) or acceptance of the unit/script proof.'
+closes_allowed: false
+leftovers: []
+notes:
+  - 'Sibling file test/acc/scheduled_task/evidence-626.yaml covers the windows_scheduled_task side (C1, shared C3/C4). Callers audit: Create/Update read-backs share Read-ServiceState inside try/catch (Classify Emit-Err) and Read-TaskState (now Emit-Err unknown) - genuine disappearance after create/update still maps to the pre-existing "disappeared after" errors via the $null leg; EC-1 pre-existence Get-Service SilentlyContinue probes in Create/Update are unchanged (a transient failure there falls through to New-Service/Set calls that surface their own errors). Fixture service used binary_path cmd.exe, Manual/Stopped, never started; deleted out-of-band for the EC-2 leg and state destroyed clean.'
