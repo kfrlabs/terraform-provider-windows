@@ -65,7 +65,8 @@ func TestLPCreateScript_LogPathOwnershipGuard623(t *testing.T) {
 	// User-supplied origin is recorded before any generated-path fallback.
 	lp623AssertOrder(t, body, []string{
 		`$logPath = [string]$cfg.log_path`,
-		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)`,
+		`$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`,
 		`$lpLogOwned = -not $lpUserLogPath`,
 		`if ($lpUserLogPath) {`,
 	})
@@ -110,7 +111,8 @@ func TestLPCreateScript_LogPathGuardPrecedesInstaller623(t *testing.T) {
 	body := lpCreateScript()
 	lp623AssertOrder(t, body, []string{
 		`$logPath = [string]$cfg.log_path`,
-		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)`,
+		`$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`,
 		`# 4b) Log ownership guard (#623)`,
 		`$lpLogOwned = -not $lpUserLogPath`,
 		`$lpLogCandidates = @($logPath)`,
@@ -124,8 +126,9 @@ func TestLPCreateScript_LogPathGuardPrecedesInstaller623(t *testing.T) {
 
 // TestLPCreateScript_LogOwnershipGatesDeletions623 pins ownership gating:
 // the step-8 success deletion of the log is nested inside both the
-// historical keep_log literal and $lpLogOwned, and the EXE .out/.err
-// sibling removals after the stream merge are inside $lpLogOwned.
+// historical keep_log literal and $lpLogOwned, and the EXE merge
+// Set-Content write plus the .out/.err sibling removals are inside
+// $lpLogOwned.
 func TestLPCreateScript_LogOwnershipGatesDeletions623(t *testing.T) {
 	body := lpCreateScript()
 
@@ -140,15 +143,16 @@ func TestLPCreateScript_LogOwnershipGatesDeletions623(t *testing.T) {
 		t.Errorf("step 8 must contain exactly one log removal, found %d", n)
 	}
 
-	// EXE stream merge: both sibling removals gated by $lpLogOwned.
+	// EXE stream merge: the Set-Content merge write and both sibling
+	// removals are gated by $lpLogOwned.
 	merge := lp623Slice(t, body, "# Merge EXE redirected streams into the single log file", "if ($r.TimedOut) {")
-	wantMerge := "    if ($lpLogOwned) {\n      Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue\n      Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue\n    }"
+	wantMerge := "    if ($lpLogOwned) {\n      Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue\n      Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue\n      Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue\n    }"
 	if !strings.Contains(merge, wantMerge) {
-		t.Errorf("EXE .out/.err removal must be gated by $lpLogOwned, got:\n%s", merge)
+		t.Errorf("EXE merge write and .out/.err removal must be gated by $lpLogOwned, got:\n%s", merge)
 	}
 	lp623AssertOrder(t, merge, []string{
-		`Set-Content -LiteralPath $logPath`,
 		`if ($lpLogOwned) {`,
+		`Set-Content -LiteralPath $logPath`,
 		`Remove-Item -LiteralPath ($logPath + '.out')`,
 		`Remove-Item -LiteralPath ($logPath + '.err')`,
 	})
@@ -170,9 +174,10 @@ func TestLPCreateScript_GeneratedLogPathStillOwned623(t *testing.T) {
 	lp623AssertOrder(t, resolution, []string{
 		`$logDir = Join-Path $env:TEMP 'windows_legacy_package'`,
 		`$logPath = [string]$cfg.log_path`,
-		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)`,
 		`if (-not $lpUserLogPath) {`,
 		`$logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')`,
+		`$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`,
 		`$lpLogOwned = -not $lpUserLogPath`,
 	})
 	// No existence guard or emit may live in log-path resolution: the
