@@ -1294,6 +1294,38 @@ func TestModelToIISBindingUpdateInput_UnknownThumbprintPrior(t *testing.T) {
 	}
 }
 
+// #632 pin: a known plan require_sni is always forwarded non-nil (managed
+// bit only — unmanaged SslFlags bits above bit 0 are preserved winclient-
+// side from $OldFlags); an unknown plan SNI stays nil, which the winclient
+// Update treats as unmanaged (sentinel: keep observed flags bit-for-bit).
+func TestModelToIISBindingUpdateInput_RequireSNINilContract(t *testing.T) {
+	prior := windowsIISBindingModel{
+		RequireSNI:            types.BoolValue(true),
+		CertificateThumbprint: types.StringNull(),
+		CertificateStoreName:  types.StringValue("My"),
+	}
+	planWith := func(sni types.Bool) windowsIISBindingModel {
+		return windowsIISBindingModel{
+			SiteName:              types.StringValue("web"),
+			RequireSNI:            sni,
+			CertificateThumbprint: types.StringNull(),
+			CertificateStoreName:  types.StringValue("My"),
+		}
+	}
+	in := modelToIISBindingUpdateInput(planWith(types.BoolUnknown()), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI != nil {
+		t.Errorf("unknown plan require_sni must stay nil (unmanaged sentinel path), got %+v", *in.RequireSNI)
+	}
+	in = modelToIISBindingUpdateInput(planWith(types.BoolValue(false)), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI == nil || *in.RequireSNI {
+		t.Errorf("known false require_sni must be forwarded as a non-nil false pointer, got %+v", in.RequireSNI)
+	}
+	in = modelToIISBindingUpdateInput(planWith(types.BoolValue(true)), prior, "https", "*", "example.com", 443)
+	if in.RequireSNI == nil || !*in.RequireSNI {
+		t.Errorf("known true require_sni must be forwarded as a non-nil true pointer, got %+v", in.RequireSNI)
+	}
+}
+
 func TestWindowsIISBindingResource_Delete_HappyPath(t *testing.T) {
 	fc := &fakeIISBindingClient{}
 	r := &windowsIISBindingResource{binding: fc}

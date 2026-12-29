@@ -406,6 +406,184 @@ resource "windows_iis_binding" "second" {
 	})
 }
 
+// testAccCheckIISBindingSslFlags reads one binding back through winclient
+// and asserts its observed sslFlags (#632): the Terraform schema exposes
+// only require_sni (bit 0), so the unmanaged bits above bit 0 can only be
+// verified host-side, never through state alone.
+func testAccCheckIISBindingSslFlags(site, protocol, bindingInformation string, want int64) func(*terraform.State) error {
+	return func(_ *terraform.State) error {
+		cfg := winclient.Config{Timeout: 60 * time.Second}
+		if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
+			return err
+		}
+		if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
+			cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
+		}
+		c, err := winclient.New(cfg)
+		if err != nil {
+			return fmt.Errorf("winclient.New: %w", err)
+		}
+		defer func() { _ = c.Close() }()
+		bindings := winclient.NewIISBindingClient(c)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		got, err := bindings.Read(ctx, site, protocol, bindingInformation)
+		if err != nil {
+			return fmt.Errorf("read binding %s|%s|%s: %w", site, protocol, bindingInformation, err)
+		}
+		if got == nil {
+			return fmt.Errorf("IIS binding %s|%s|%s no longer exists", site, protocol, bindingInformation)
+		}
+		if got.SslFlags != want {
+			return fmt.Errorf("IIS binding %s|%s|%s sslFlags = %d, want %d (#632)", site, protocol, bindingInformation, got.SslFlags, want)
+		}
+		return nil
+	}
+}
+
+// testAccSetIISBindingSslFlags changes one binding's sslFlags out-of-band
+// (direct applicationHost.config edit, the same mechanism the provider's
+// own XML fallback uses) and then polls the winclient Read until the host
+// reports the new value. It fails loud when the mutation never becomes
+// visible — a scenario that cannot set up sslFlags=3 must fail, never
+// waive the precondition (#632). All interpolated values are test-owned
+// constants with a safe charset (no quotes or $ sequences).
+func testAccSetIISBindingSslFlags(t *testing.T, site, bindingInformation string, flags int64) {
+	t.Helper()
+	cfg := winclient.Config{Timeout: 60 * time.Second}
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
+		t.Fatalf("winclient.ResolveFromEnv: %v", err)
+	}
+	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
+		cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
+	}
+	c, err := winclient.New(cfg)
+	if err != nil {
+		t.Fatalf("winclient.New: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	script := fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+$cfgPath = Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config'
+[xml]$cfgXml = Get-Content -Path $cfgPath -Raw -ErrorAction Stop
+$siteNode = @($cfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq '%s' }) | Select-Object -First 1
+if (-not $siteNode) { throw 'test site not found in applicationHost.config' }
+$found = $false
+foreach ($be in @($siteNode.bindings.binding)) {
+  if ([string]$be.protocol -eq 'https' -and [string]$be.bindingInformation -eq '%s') {
+    $be.SetAttribute('sslFlags', '%d')
+    $found = $true
+    break
+  }
+}
+if (-not $found) { throw 'test binding not found in applicationHost.config' }
+$cfgXml.Save($cfgPath)
+[Console]::Out.WriteLine('TFACC_SSLFLAGS_SET')
+`, site, bindingInformation, flags)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	stdout, stderr, err := c.RunPowerShell(ctx, script)
+	if err != nil {
+		t.Fatalf("set sslFlags=%d out-of-band: %v (stderr: %s)", flags, err, stderr)
+	}
+	if !regexp.MustCompile(`TFACC_SSLFLAGS_SET`).MatchString(stdout) {
+		t.Fatalf("set sslFlags=%d out-of-band: marker missing from output %q (stderr: %s)", flags, stdout, stderr)
+	}
+
+	// Poll: WAS reloads applicationHost.config asynchronously after the
+	// file save, so the new value may take a few seconds to become
+	// visible. Bounded at ~60s; expiry fails loud (no waiver).
+	bindings := winclient.NewIISBindingClient(c)
+	readCtx, readCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer readCancel()
+	for {
+		got, rerr := bindings.Read(readCtx, site, "https", bindingInformation)
+		if rerr == nil && got != nil && got.SslFlags == flags {
+			return
+		}
+		if readCtx.Err() != nil {
+			t.Fatalf("sslFlags=%d never became visible on the host (last read %+v, err %v) (#632 precondition)", flags, got, rerr)
+		}
+		select {
+		case <-readCtx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// TestAccWindowsIISBinding_PreservesUnmanagedSslFlags — #632 C2: a binding
+// whose observed sslFlags carry unmanaged bits above bit 0 (here bit 1,
+// the central-certificate-store bit, sslFlags=3) keeps them across an
+// in-place certificate rotation (still 3 with require_sni=true), and
+// toggling require_sni off drops only bit 0 (sslFlags=2, not 0). The
+// sslFlags=3 precondition is created out-of-band between steps (the
+// resource intentionally exposes no ssl_flags attribute to write it
+// with) and verified host-side before the update runs.
+func TestAccWindowsIISBinding_PreservesUnmanagedSslFlags(t *testing.T) {
+	testAccIISBindingPreCheck(t)
+	accEnsureIIS(t)
+
+	cert1 := testAccCertificateMint(t, "pem", true)
+	cert2 := testAccCertificateMint(t, "pem", true)
+
+	const site = "tf-acc-bind-sslflags"
+	host := "tf-acc-sslflags.example.com"
+	bindingInfo := "*:18445:" + host
+	config := func(thumb string, sni bool) string {
+		return testAccIISBindingSiteBlock(site) + fmt.Sprintf(`
+resource "windows_iis_binding" "https" {
+  site_name              = windows_iis_site.host.name
+  protocol               = "https"
+  port                   = 18445
+  host_header            = %q
+  require_sni            = %t
+  certificate_thumbprint = %q
+}
+`, host, sni, thumb)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckIISBindingDestroy,
+		Steps: []resource.TestStep{
+			{
+				// Create writes exactly the managed bit (#632 C4):
+				// require_sni=true on a new binding is sslFlags=1.
+				Config: config(cert1.Thumbprint, true),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "require_sni", "true"),
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "certificate_thumbprint", cert1.Thumbprint),
+					testAccCheckIISBindingSslFlags(site, "https", bindingInfo, 1),
+				),
+			},
+			{
+				// PreConfig sets sslFlags=3 out-of-band (and verifies
+				// it host-side) before the refresh; the certificate
+				// rotation then updates in place and must keep 3.
+				Config: config(cert2.Thumbprint, true),
+				PreConfig: func() {
+					testAccSetIISBindingSslFlags(t, site, bindingInfo, 3)
+				},
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "certificate_thumbprint", cert2.Thumbprint),
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "require_sni", "true"),
+					testAccCheckIISBindingSslFlags(site, "https", bindingInfo, 3),
+				),
+			},
+			{
+				// Toggling require_sni off drops only bit 0: the
+				// unmanaged bit survives, so sslFlags=2 (not 0).
+				Config: config(cert2.Thumbprint, false),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "require_sni", "false"),
+					resource.TestCheckResourceAttr("windows_iis_binding.https", "certificate_thumbprint", cert2.Thumbprint),
+					testAccCheckIISBindingSslFlags(site, "https", bindingInfo, 2),
+				),
+			},
+		},
+	})
+}
+
 // TestAccWindowsIISBinding_Lockout — binding the SSH management port is a
 // would_lock_out refusal before anything is applied.
 func TestAccWindowsIISBinding_Lockout(t *testing.T) {

@@ -1103,7 +1103,7 @@ func TestIISBindingUpdate_ReAddFallbackAndTolerantReadback(t *testing.T) {
 		"$reAddErr",
 		"$reCfgPath",
 		"SetAttribute('bindingInformation', $BindingInfo)",
-		"SetAttribute('sslFlags', \"$SslFlags\")",
+		"SetAttribute('sslFlags', \"$NewFlags\")",
 		"$reSaveAttempts",
 		"500 * $reSaveAttempts",
 		"$freshErr",
@@ -1119,6 +1119,216 @@ func TestIISBindingUpdate_ReAddFallbackAndTolerantReadback(t *testing.T) {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("update script missing %q (F12 re-add protection)", want)
 		}
+	}
+}
+
+func TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits(t *testing.T) {
+	// #632 (C1): the Update re-add must derive its SslFlags from the
+	// observed $OldFlags — ($OldFlags -band (-bnot 1)) -bor managed bit —
+	// in the cmdlet (New-WebBinding) path, the applicationHost.config XML
+	// fallback insert and the verification default alike, so unmanaged
+	// bits above bit 0 (e.g. the central certificate store bit, flags=3)
+	// survive an in-place certificate/SNI update instead of being
+	// rewritten from the managed bit alone (0/1). Toggling require_sni
+	// off on flags=3 must yield 2, not 0 (Go-side mirror in
+	// TestIISBindingEffectiveSslFlags).
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if _, err := c.Update(context.Background(), iisBindingCreateInput()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"$OldFlags = [int]$mine.ssl_flags",
+		"($OldFlags -band (-bnot 1)) -bor $SslFlags",
+		"$NewFlags = $OldFlags",                   // nil-RequireSNI branch (C3, pinned in full below)
+		"$SslFlags = $NewFlags",                   // shared pre-check fragments read the effective value
+		"-SslFlags $NewFlags",                     // cmdlet re-add path
+		"SetAttribute('sslFlags', \"$NewFlags\")", // XML fallback insert path
+		"$vFlags = $NewFlags",                     // verification default
+		"$SslFlags = 1",                           // managed bit for require_sni=true
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("update script missing %q (#632 unmanaged-bit preservation)", want)
+		}
+	}
+	for _, absent := range []string{
+		"-SslFlags $SslFlags",
+		"SetAttribute('sslFlags', \"$SslFlags\")",
+		"$vFlags = $SslFlags",
+	} {
+		if strings.Contains(gotScript, absent) {
+			t.Errorf("update script must not re-add with the managed bit alone, found %q (#632)", absent)
+		}
+	}
+	// Order pin (#632 review completion): bare substring presence would
+	// also pass a script that derives $NewFlags before $OldFlags is
+	// captured, folds it back after the shared pre-checks already read
+	// $SslFlags, or verifies with a stale default. The derivation must
+	// sit strictly between the $OldFlags capture and every consumer.
+	steps := []struct{ name, needle string }{
+		{"capture $OldFlags", "$OldFlags = [int]$mine.ssl_flags"},
+		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
+		{"fold into $SslFlags", "$SslFlags = $NewFlags"},
+		{"ssl pre-check reads effective flags", "$sniWanted = (($SslFlags -band 1) -ne 0)"},
+		{"cmdlet re-add", "-SslFlags $NewFlags"},
+		{"xml fallback re-add", "SetAttribute('sslFlags', \"$NewFlags\")"},
+		{"verification default", "$vFlags = $NewFlags"},
+	}
+	prev := -1
+	for _, st := range steps {
+		idx := strings.Index(gotScript, st.needle)
+		if idx < 0 {
+			t.Errorf("update script missing %q (%s, #632 order pin)", st.needle, st.name)
+			continue
+		}
+		if idx <= prev {
+			t.Errorf("update script order: %s (%q at byte %d) must come after the previous step (byte %d) (#632)", st.name, st.needle, idx, prev)
+		}
+		prev = idx
+	}
+}
+
+func TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched(t *testing.T) {
+	// #632 (C3): a nil RequireSNI at the winclient level is the documented
+	// "unmanaged" contract — bindingScriptVars must emit the explicit
+	// sentinel ($SslFlags = -1, never a literal 0/1) and the Update script
+	// must keep the observed $OldFlags bit-for-bit ($NewFlags = $OldFlags)
+	// through the cmdlet re-add, the XML fallback and verification. The
+	// provider forwards a non-nil RequireSNI for every known plan value,
+	// so this path is the unknown-at-plan / direct-caller shape.
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	in := iisBindingCreateInput()
+	in.RequireSNI = nil
+	c := iisBindingNewClient(t)
+	if _, err := c.Update(context.Background(), in); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"$SslFlags = -1",
+		"if ($SslFlags -lt 0) { $NewFlags = $OldFlags }",
+		"-SslFlags $NewFlags",
+		"SetAttribute('sslFlags', \"$NewFlags\")",
+		"$vFlags = $NewFlags",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("nil-RequireSNI update script missing %q (#632 unmanaged sentinel)", want)
+		}
+	}
+	for _, absent := range []string{
+		"$SslFlags = 0",
+		"$SslFlags = 1",
+		"-SslFlags $SslFlags",
+	} {
+		if strings.Contains(gotScript, absent) {
+			t.Errorf("nil-RequireSNI update script must not force a managed bit, found %q (#632)", absent)
+		}
+	}
+	// Order pin: the sentinel assignment (bindingScriptVars, script top)
+	// must precede the branch that consumes it; a $NewFlags derivation
+	// placed before the sentinel is set would read the script-scoped
+	// previous value instead.
+	sentinelIdx := strings.Index(gotScript, "$SslFlags = -1")
+	branchIdx := strings.Index(gotScript, "if ($SslFlags -lt 0) { $NewFlags = $OldFlags }")
+	if sentinelIdx < 0 || branchIdx < 0 || sentinelIdx >= branchIdx {
+		t.Errorf("nil-RequireSNI update script must set the $SslFlags = -1 sentinel before the $OldFlags branch (sentinel=%d branch=%d) (#632)", sentinelIdx, branchIdx)
+	}
+}
+
+func TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne(t *testing.T) {
+	// #632 (C4): Create has no observed binding to preserve flags from, so
+	// a nil RequireSNI must still yield exactly $SslFlags = 0 — never the
+	// Update-only unmanaged sentinel (-1) and never a $NewFlags
+	// derivation. (require_sni=true → 1 is pinned by
+	// TestIISBindingCreate_ScriptDecisions.)
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, map[string]any{
+			"protocol": "http", "binding_information": "*:80:",
+			"ip_address": "*", "port": 80, "host_header": "",
+			"ssl_flags": 0, "require_sni": false,
+			"certificate_thumbprint": "", "certificate_store_name": "",
+		}), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if _, err := c.Create(context.Background(), IISBindingInput{
+		SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80,
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(gotScript, "$SslFlags = 0") {
+		t.Errorf("create with nil RequireSNI must set SslFlags 0, got:\n%s", gotScript)
+	}
+	for _, absent := range []string{
+		"$SslFlags = -1",
+		"$NewFlags",
+	} {
+		if strings.Contains(gotScript, absent) {
+			t.Errorf("create script must stay exactly 0/1 (no unmanaged sentinel/derivation), found %q (#632 C4)", absent)
+		}
+	}
+}
+
+// #632 (C2 observability half, behavioural via fake runner): a host
+// binding carrying unmanaged bits must project them faithfully through
+// Read — ssl_flags=3 (SNI + unmanaged bit) reads back SslFlags=3 with
+// RequireSNI=true, and ssl_flags=2 reads back SslFlags=2 with
+// RequireSNI=false. This proves the read-back the C2 acceptance scenario
+// asserts on; it does NOT prove the Update script writes those values on
+// a real host (that half is the live-lab acceptance scenario, pending an
+// IIS-capable host — see TestAccWindowsIISBinding_PreservesUnmanagedSslFlags).
+func TestIISBindingRead_PreservesUnmanagedSslFlagsProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sslFlags   int64
+		wantSNI    bool
+		payloadSNI bool
+	}{
+		{"flags=3 sni+unmanaged", 3, true, true},
+		{"flags=2 unmanaged only", 2, false, false},
+		{"flags=7 sni+unmanaged bits", 7, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := testIISBindingState()
+			payload["ssl_flags"] = tc.sslFlags
+			payload["require_sni"] = tc.payloadSNI
+			restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+				return iisBindingOK(t, payload), "", nil
+			})
+			defer restore()
+
+			c := iisBindingNewClient(t)
+			got, err := c.Read(context.Background(), "web", "https", "*:443:example.com")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got == nil {
+				t.Fatal("host-shaped ssl_flags payload must read as a present binding")
+			}
+			if got.SslFlags != tc.sslFlags {
+				t.Errorf("read must project ssl_flags verbatim: got %d, want %d (#632)", got.SslFlags, tc.sslFlags)
+			}
+			if got.RequireSNI != tc.wantSNI {
+				t.Errorf("ssl_flags=%d must project require_sni=%v, got %v (#632)", tc.sslFlags, tc.wantSNI, got.RequireSNI)
+			}
+		})
 	}
 }
 

@@ -150,6 +150,46 @@ func TestIISBindingSslFlags(t *testing.T) {
 	}
 }
 
+func TestIISBindingEffectiveSslFlags(t *testing.T) {
+	// #632 (C1/C2/C3 Go mirror): Update must preserve unmanaged bits
+	// above bit 0 — flags=3 (SNI + central certificate store) stays 3
+	// with require_sni=true and drops only bit 0 (→ 2, not 0) with
+	// require_sni=false; a nil RequireSNI keeps the observed value
+	// bit-for-bit. Create never calls this helper (exactly 0/1 there).
+	tru, fls := true, false
+	for _, tc := range []struct {
+		old  int64
+		sni  *bool
+		want int64
+	}{
+		{old: 3, sni: &tru, want: 3},
+		{old: 3, sni: &fls, want: 2},
+		{old: 3, sni: nil, want: 3},
+		{old: 2, sni: &tru, want: 3},
+		{old: 2, sni: &fls, want: 2},
+		{old: 2, sni: nil, want: 2},
+		{old: 5, sni: &tru, want: 5},
+		{old: 5, sni: &fls, want: 4},
+		{old: 7, sni: nil, want: 7},
+		{old: 1, sni: &tru, want: 1},
+		{old: 1, sni: &fls, want: 0},
+		{old: 0, sni: &tru, want: 1},
+		{old: 0, sni: &fls, want: 0},
+		{old: 0, sni: nil, want: 0},
+	} {
+		sniName := "nil"
+		if tc.sni != nil {
+			sniName = "false"
+			if *tc.sni {
+				sniName = "true"
+			}
+		}
+		if got := IISBindingEffectiveSslFlags(tc.old, tc.sni); got != tc.want {
+			t.Errorf("EffectiveSslFlags(old=%d, require_sni=%s) = %d, want %d (#632)", tc.old, sniName, got, tc.want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Normalise / validate helpers
 // ---------------------------------------------------------------------------
