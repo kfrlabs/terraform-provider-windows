@@ -133,10 +133,16 @@ func windowsFirewallRuleSchemaDefinition(ctx context.Context) schema.Schema {
 			"policy store, the provider persists the observed state before reporting the error, so the resource " +
 			"is marked tainted. If update fails after Windows applied part of the change, the provider saves " +
 			"the observed partial state before reporting the error. " +
+			"If the create/update script succeeded but the follow-up read-back fails or reports the rule absent, " +
+			"the provider instead persists a state projected (synthesized) from the desired input — not the " +
+			"observed state — together with the read-back error, whose error kind is preserved; the resource " +
+			"is marked tainted (create) or partial (update), and the next refresh `Read` reconciles the " +
+			"projected values with the observed ones. " +
 			"Fix the cause and run `terraform apply` again to reconcile.\n\n" +
-			"A nil state on error does not guarantee nothing was created: a failure that returns no state " +
-			"leaves an orphaned rule that must be removed with `Remove-NetFirewallRule` or re-adopted " +
-			"with `terraform import`.\n\n" +
+			"A nil state on error does not guarantee nothing was created: a pre-script or " +
+			"mutation-script/envelope failure that returns no state (before the mutation is confirmed " +
+			"successful) leaves an orphaned rule that must be removed with `Remove-NetFirewallRule` or " +
+			"re-adopted with `terraform import`.\n\n" +
 			"Safety — a firewall rule can sever the provider's own SSH session: creating or " +
 			"updating an enabled inbound `Block` rule covering the SSH port, or disabling or " +
 			"deleting the inbound `Allow` rule covering it, is refused fail-closed, as is any " +

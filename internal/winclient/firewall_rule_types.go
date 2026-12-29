@@ -196,6 +196,19 @@ type WindowsFirewallRuleClient interface {
 	// read-back returns a synthetic state projected from input plus a
 	// wrapped read-back error (#633); earlier failures return (nil, err).
 	// Update never returns (nil, nil).
+	//
+	// Precondition on input (#633 review): the caller must populate input
+	// with the prior values for attributes omitted from the new
+	// configuration. Set-NetFirewallRule omits unset parameters, so the
+	// host retains the prior values for omitted attributes, and the
+	// synthetic projection assumes input carries them — an omitted field
+	// would project the create default (Any lists/protocol/program/
+	// service/interface_type, Block edge traversal, enabled=true) instead
+	// of the prior host value. The provider path satisfies this via
+	// UseStateForUnknown on the Optional+Computed attributes, so the plan
+	// (and hence the input built from it) carries the prior state values
+	// for omitted attributes; the next refresh Read reconciles any
+	// remaining mismatch in any case.
 	Update(ctx context.Context, name, policyStore string, input FirewallRuleInput) (*FirewallRuleState, error)
 
 	// Delete removes the firewall rule via Remove-NetFirewallRule after the
