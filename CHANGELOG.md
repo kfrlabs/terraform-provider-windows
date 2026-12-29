@@ -51,6 +51,15 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_scheduled_task` (#625): changing `principal.user_id` (or
+  switching `principal.logon_type` to `Password`) without bumping
+  `password_wo_version` used to re-register the task passwordlessly,
+  silently dropping the stored credential bound to the prior identity.
+  Such identity changes now fail closed before any host change, asking
+  for a `password_wo_version` bump with the new principal's password.
+  Unrelated updates with an unchanged principal still succeed without
+  resending the password, and a case-only respelling of `user_id` is
+  the same identity and needs no bump.
 - `windows_service` (#624): every update used to re-apply the service
   account with `sc.exe config obj=` and no password for non-built-in
   accounts, which could clear the stored credential. An unchanged
