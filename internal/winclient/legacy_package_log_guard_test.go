@@ -1,0 +1,333 @@
+// Unit/script tests for issue #623: a user-supplied log_path must not be
+// overwritten or deleted when it already exists on the host.
+//
+// Scope honesty: these tests pin the generated PowerShell script text and
+// the Go-side mapping of a host-shaped Emit-Err envelope (via the fake
+// runPSInput runner). A substring pin proves the script text, never the
+// Windows behaviour. Live proof that a pre-existing file stays
+// byte-identical and the installer never runs (C2), and that a
+// non-existing user log_path works as before (C3), is the lab phase —
+// these tests do not claim it.
+package winclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+// lp623Index returns the index of fragment in body or fails the test.
+func lp623Index(t *testing.T, body, fragment string) int {
+	t.Helper()
+	idx := strings.Index(body, fragment)
+	if idx < 0 {
+		t.Fatalf("create script is missing %q", fragment)
+	}
+	return idx
+}
+
+// lp623AssertOrder asserts every fragment occurs in body in the given order.
+func lp623AssertOrder(t *testing.T, body string, fragments []string) {
+	t.Helper()
+	prev := -1
+	for _, fragment := range fragments {
+		idx := lp623Index(t, body, fragment)
+		if idx <= prev {
+			t.Errorf("fragment %q (idx %d) must come after previous fragment (idx %d)", fragment, idx, prev)
+		}
+		prev = idx
+	}
+}
+
+// lp623Slice returns body[startMarker:endMarker] (end exclusive) or fails.
+func lp623Slice(t *testing.T, body, startMarker, endMarker string) string {
+	t.Helper()
+	start := lp623Index(t, body, startMarker)
+	endRel := strings.Index(body[start:], endMarker)
+	if endRel < 0 {
+		t.Fatalf("create script is missing end marker %q after %q", endMarker, startMarker)
+	}
+	return body[start : start+endRel]
+}
+
+// TestLPCreateScript_LogPathOwnershipGuard623 pins the step-4b guard (C1):
+// the user-supplied log_path is recorded from cfg, the candidate set is
+// log_path plus (EXE only) its .out/.err siblings, every candidate is
+// probed with Test-Path -LiteralPath (directories included, via a
+// -PathType Container probe that only selects the wording), and a hit
+// fails closed with invalid_parameter naming the candidate, cleaning up
+// a downloaded installer, before $lpLogOwned is granted.
+func TestLPCreateScript_LogPathOwnershipGuard623(t *testing.T) {
+	body := lpCreateScript()
+
+	// User-supplied origin is recorded before any generated-path fallback.
+	lp623AssertOrder(t, body, []string{
+		`$logPath = [string]$cfg.log_path`,
+		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`$lpLogOwned = -not $lpUserLogPath`,
+		`if ($lpUserLogPath) {`,
+	})
+
+	guard := lp623Slice(t, body, "if ($lpUserLogPath) {", "# 5) Build argument list")
+
+	// Candidates: log_path always; .out/.err siblings under an
+	// installer_type -eq 'exe' guard only (exact three-line block, so the
+	// siblings cannot leak onto the MSI path).
+	lp623AssertOrder(t, guard, []string{
+		`$lpLogCandidates = @($logPath)`,
+		"if ($installerType -eq 'exe') {\n    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')\n  }",
+		`foreach ($lpLogCandidate in $lpLogCandidates) {`,
+	})
+	if n := strings.Count(guard, `$logPath + '.out'`); n != 1 {
+		t.Errorf("guard must build the .out sibling exactly once, found %d", n)
+	}
+	if n := strings.Count(guard, `$logPath + '.err'`); n != 1 {
+		t.Errorf("guard must build the .err sibling exactly once, found %d", n)
+	}
+
+	// Existence probe, directory wording probe, fail-closed emit, and
+	// downloaded-installer cleanup on the guard failure path.
+	lp623AssertOrder(t, guard, []string{
+		`if (Test-Path -LiteralPath $lpLogCandidate) {`,
+		`$lpLogKind = if (Test-Path -LiteralPath $lpLogCandidate -PathType Container) { 'directory' } else { 'file' }`,
+		`Emit-Err 'invalid_parameter' ("log_path already exists on the host as a " + $lpLogKind + " and will not be overwritten or deleted: " + $lpLogCandidate + "; remove or rename the existing path (for example a log retained by a previous failed run) or choose a different log_path, then re-apply") @{ log_path = $lpLogCandidate }`,
+		`if ($downloaded) { Remove-LpDownload $installerPath }`,
+		"return",
+		// Ownership is only granted after the whole candidate loop
+		// completes without a hit.
+		`$lpLogOwned = $true`,
+	})
+}
+
+// TestLPCreateScript_LogPathGuardPrecedesInstaller623 pins C1 ordering in
+// the full expanded create script: resolution, the user-path flag, the
+// Test-Path guard and its Emit-Err all precede argument building and the
+// actual Invoke-LpProcess invocation, so a pre-existing path is rejected
+// before the installer can run.
+func TestLPCreateScript_LogPathGuardPrecedesInstaller623(t *testing.T) {
+	body := lpCreateScript()
+	lp623AssertOrder(t, body, []string{
+		`$logPath = [string]$cfg.log_path`,
+		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`# 4b) Log ownership guard (#623)`,
+		`$lpLogOwned = -not $lpUserLogPath`,
+		`$lpLogCandidates = @($logPath)`,
+		`if (Test-Path -LiteralPath $lpLogCandidate) {`,
+		`Emit-Err 'invalid_parameter' ("log_path already exists`,
+		`$argList += '/i'`,
+		`$redirOut = $logPath + '.out'`,
+		`$r = Invoke-LpProcess -FilePath $exe`,
+	})
+}
+
+// TestLPCreateScript_LogOwnershipGatesDeletions623 pins ownership gating:
+// the step-8 success deletion of the log is nested inside both the
+// historical keep_log literal and $lpLogOwned, and the EXE .out/.err
+// sibling removals after the stream merge are inside $lpLogOwned.
+func TestLPCreateScript_LogOwnershipGatesDeletions623(t *testing.T) {
+	body := lpCreateScript()
+
+	// Step 8: keep_log literal preserved verbatim, ownership gate nested
+	// inside it around the log removal.
+	step8 := lp623Slice(t, body, "# 8) Cleanup on success", "$e = $entries[0]")
+	wantStep8 := "if (-not $cfg.keep_log) {\n  if ($lpLogOwned) {\n    Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue\n  }\n}"
+	if !strings.Contains(step8, wantStep8) {
+		t.Errorf("step-8 cleanup must be keep_log + $lpLogOwned gated, got:\n%s", step8)
+	}
+	if n := strings.Count(step8, "Remove-Item -LiteralPath $logPath "); n != 1 {
+		t.Errorf("step 8 must contain exactly one log removal, found %d", n)
+	}
+
+	// EXE stream merge: both sibling removals gated by $lpLogOwned.
+	merge := lp623Slice(t, body, "# Merge EXE redirected streams into the single log file", "if ($r.TimedOut) {")
+	wantMerge := "    if ($lpLogOwned) {\n      Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue\n      Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue\n    }"
+	if !strings.Contains(merge, wantMerge) {
+		t.Errorf("EXE .out/.err removal must be gated by $lpLogOwned, got:\n%s", merge)
+	}
+	lp623AssertOrder(t, merge, []string{
+		`Set-Content -LiteralPath $logPath`,
+		`if ($lpLogOwned) {`,
+		`Remove-Item -LiteralPath ($logPath + '.out')`,
+		`Remove-Item -LiteralPath ($logPath + '.err')`,
+	})
+}
+
+// TestLPCreateScript_GeneratedLogPathStillOwned623 pins the generated-path
+// flow by script shape (there is no Go-side behavioural seam for the
+// PowerShell execution itself): when cfg.log_path is empty,
+// $lpUserLogPath is false, so the step-4b guard block is skipped and the
+// initial `$lpLogOwned = -not $lpUserLogPath` is true — which is what lets
+// the step-8 keep_log deletion (pinned above) still fire for
+// provider-generated TEMP paths (C4 script-level regression).
+func TestLPCreateScript_GeneratedLogPathStillOwned623(t *testing.T) {
+	body := lpCreateScript()
+
+	// The $lpLogOwned initialisation sits at the head of step 4b, just
+	// before the user-only guard block, so the slice runs to that block.
+	resolution := lp623Slice(t, body, "# 4) Log path resolution", "if ($lpUserLogPath) {")
+	lp623AssertOrder(t, resolution, []string{
+		`$logDir = Join-Path $env:TEMP 'windows_legacy_package'`,
+		`$logPath = [string]$cfg.log_path`,
+		`$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)`,
+		`if (-not $lpUserLogPath) {`,
+		`$logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')`,
+		`$lpLogOwned = -not $lpUserLogPath`,
+	})
+	// No existence guard or emit may live in log-path resolution: the
+	// guard exists only inside the `if ($lpUserLogPath)` block of step 4b.
+	if strings.Contains(resolution, "Test-Path -LiteralPath $lpLogCandidate") {
+		t.Errorf("generated-path resolution must not contain the candidate Test-Path guard, got:\n%s", resolution)
+	}
+	if strings.Contains(resolution, "Emit-Err 'invalid_parameter'") {
+		t.Errorf("generated-path resolution must not contain the guard Emit-Err, got:\n%s", resolution)
+	}
+	// Guard block is entered only for a user-supplied path.
+	lp623AssertOrder(t, body, []string{
+		`$lpLogOwned = -not $lpUserLogPath`,
+		`if ($lpUserLogPath) {`,
+		`$lpLogCandidates = @($logPath)`,
+	})
+	// ...and the generated path remains deletable on success: step 8's
+	// deletion is gated on $lpLogOwned, which the assignment above sets
+	// to true exactly when $lpUserLogPath is false.
+	step8 := lp623Slice(t, body, "# 8) Cleanup on success", "$e = $entries[0]")
+	lp623AssertOrder(t, step8, []string{
+		`if (-not $cfg.keep_log) {`,
+		`if ($lpLogOwned) {`,
+		`Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue`,
+	})
+}
+
+// lp623ErrEnvelope marshals a host-shaped Emit-Err envelope with an
+// explicit context map (the shared lpErr helper hardcodes its context).
+func lp623ErrEnvelope(t *testing.T, kind, msg string, ctx map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"ok":      false,
+		"kind":    kind,
+		"message": msg,
+		"context": ctx,
+	})
+	if err != nil {
+		t.Fatalf("lp623ErrEnvelope marshal: %v", err)
+	}
+	return string(b) + "\n"
+}
+
+// TestLPCreate_PreExistingLogPathEnvelope623 is the behavioural half of
+// C1 at the Go layer: a host-shaped Emit-Err envelope for a pre-existing
+// user log_path (MSI file, EXE .out sibling, or a directory) surfaces
+// from Create as a typed invalid_parameter *LegacyPackageError — not
+// install_failed or any exec/install kind — with the candidate named in
+// both the message and the log_path context, and the remedy spelled out.
+// The fake runner also asserts the script it received carries the guard
+// and the stdin payload carries the user log_path, tying the envelope to
+// the real create pipeline. It does not prove a live host emitted it.
+func TestLPCreate_PreExistingLogPathEnvelope623(t *testing.T) {
+	cases := []struct {
+		name          string
+		installerType string
+		userLogPath   string
+		candidate     string
+		kindWord      string
+	}{
+		{
+			name:          "msi_pre_existing_file",
+			installerType: "msi",
+			userLogPath:   `C:\operator\keep-me.log`,
+			candidate:     `C:\operator\keep-me.log`,
+			kindWord:      "file",
+		},
+		{
+			name:          "exe_pre_existing_out_sibling",
+			installerType: "exe",
+			userLogPath:   `C:\operator\tool.log`,
+			candidate:     `C:\operator\tool.log.out`,
+			kindWord:      "file",
+		},
+		{
+			name:          "msi_pre_existing_directory",
+			installerType: "msi",
+			userLogPath:   `C:\operator\logs`,
+			candidate:     `C:\operator\logs`,
+			kindWord:      "directory",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lp := lpNewClient(t)
+			msg := "log_path already exists on the host as a " + tc.kindWord +
+				" and will not be overwritten or deleted: " + tc.candidate +
+				"; remove or rename the existing path (for example a log retained by a previous failed run) or choose a different log_path, then re-apply"
+			wantLogPathJSON, err := json.Marshal(tc.userLogPath)
+			if err != nil {
+				t.Fatalf("marshal user log_path: %v", err)
+			}
+			defer stubLPInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+				if !strings.Contains(script, "if (Test-Path -LiteralPath $lpLogCandidate) {") {
+					t.Errorf("dispatched script is missing the #623 Test-Path guard")
+				}
+				if !strings.Contains(script, "-PathType Container") {
+					t.Errorf("dispatched script is missing the directory probe")
+				}
+				if !strings.Contains(stdin, `"log_path":`+string(wantLogPathJSON)) {
+					t.Errorf("stdin must carry the user-supplied log_path %s, got %q", wantLogPathJSON, stdin)
+				}
+				if !strings.Contains(stdin, `"installer_type":"`+tc.installerType+`"`) {
+					t.Errorf("stdin must carry installer_type %q, got %q", tc.installerType, stdin)
+				}
+				return lp623ErrEnvelope(t, "invalid_parameter", msg, map[string]string{
+					"log_path": tc.candidate,
+				}), "", nil
+			})()
+
+			in := LegacyPackageInput{
+				Name:          "pkg623",
+				InstallerType: tc.installerType,
+				SourcePath:    `C:\pkg623-installer.bin`,
+				LogPath:       tc.userLogPath,
+			}
+			if tc.installerType == "exe" {
+				in.DisplayNamePattern = "Pkg623*"
+			}
+			st, err := lp.Create(context.Background(), in)
+			if st != nil {
+				t.Errorf("state must be nil on guard failure, got %+v", st)
+			}
+			if err == nil {
+				t.Fatal("expected invalid_parameter error for pre-existing log_path")
+			}
+			if !IsLegacyPackageError(err, "invalid_parameter") {
+				t.Errorf("kind must be invalid_parameter, got %v", err)
+			}
+			if IsLegacyPackageError(err, "install_failed") {
+				t.Errorf("guard failure must not surface as install_failed, got %v", err)
+			}
+			var le *LegacyPackageError
+			if !errors.As(err, &le) {
+				t.Fatalf("expected *LegacyPackageError, got %T %v", err, err)
+			}
+			if le.Kind != "invalid_parameter" {
+				t.Errorf("typed kind = %q, want invalid_parameter", le.Kind)
+			}
+			for _, want := range []string{
+				tc.candidate,
+				"will not be overwritten or deleted",
+				"remove or rename the existing path",
+				"choose a different log_path",
+			} {
+				if !strings.Contains(le.Message, want) {
+					t.Errorf("message must contain %q, got %q", want, le.Message)
+				}
+			}
+			if le.Context["log_path"] != tc.candidate {
+				t.Errorf("context log_path = %q, want candidate %q", le.Context["log_path"], tc.candidate)
+			}
+			if le.Context["operation"] != "Create" {
+				t.Errorf("context operation = %q, want Create", le.Context["operation"])
+			}
+		})
+	}
+}
