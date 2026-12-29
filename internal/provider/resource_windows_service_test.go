@@ -543,19 +543,23 @@ func TestWindowsServiceModel_Shape(t *testing.T) {
 // handlers without touching SSH. Each method captures the last input and
 // returns a preset response/error for assertion.
 type fakeSvcClient struct {
-	createIn   winclient.ServiceInput
-	createOut  *winclient.ServiceState
-	createErr  error
-	readOut    *winclient.ServiceState
-	readErr    error
-	updateIn   winclient.ServiceInput
-	updateOut  *winclient.ServiceState
-	updateErr  error
-	deleteName string
-	deleteErr  error
-	startCalls int
-	stopCalls  int
-	pauseCalls int
+	createIn  winclient.ServiceInput
+	createOut *winclient.ServiceState
+	createErr error
+	readOut   *winclient.ServiceState
+	readErr   error
+	updateIn  winclient.ServiceInput
+	updateOut *winclient.ServiceState
+	updateErr error
+	// updateCalls counts Update invocations (issue #624 fail-closed tests
+	// assert the client is NEVER called on the rejected path, not merely
+	// that no input was captured).
+	updateCalls int
+	deleteName  string
+	deleteErr   error
+	startCalls  int
+	stopCalls   int
+	pauseCalls  int
 }
 
 func (f *fakeSvcClient) Create(_ context.Context, in winclient.ServiceInput) (*winclient.ServiceState, error) {
@@ -566,6 +570,7 @@ func (f *fakeSvcClient) Read(_ context.Context, _ string) (*winclient.ServiceSta
 	return f.readOut, f.readErr
 }
 func (f *fakeSvcClient) Update(_ context.Context, _ string, in winclient.ServiceInput) (*winclient.ServiceState, error) {
+	f.updateCalls++
 	f.updateIn = in
 	return f.updateOut, f.updateErr
 }
@@ -2385,5 +2390,437 @@ func TestUpdate_ObserveOnly_DoesNotForwardStatus(t *testing.T) {
 	}
 	if m.Status.ValueString() != "Paused" {
 		t.Errorf("post-apply status = %q, want observed %q written back", m.Status.ValueString(), "Paused")
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Credential forwarding on Update (issue #624): an unchanged non-built-in
+// account must never be re-applied without a password (the winclient would
+// run `sc.exe config obj= <account>` passwordlessly on every unrelated
+// update). Behavioural handler tests against fakeSvcClient: they assert the
+// exact ServiceInput the provider forwards, or that the client is never
+// called on the fail-closed path. Host-side SCM semantics remain lab proof
+// (criteria C1/C4-restart), never claimed from these unit tests.
+// -----------------------------------------------------------------------------
+
+func svc624Ptr[T any](v T) *T { return &v }
+
+type svc624UpdateCase struct {
+	name          string
+	planAccount   *string
+	priorAccount  *string
+	planLegacyPW  *string
+	priorLegacyPW *string
+	wo            *string
+	planVer       *int64
+	priorVer      *int64
+	useConfig     bool
+	// observedAccount is the account the fake winclient reports back on
+	// Update (the host-observed spelling projected into state).
+	observedAccount string
+}
+
+// runSvc624Update drives one windowsServiceResource.Update through the TPF
+// request flow for a #624 case: description always changes old -> new
+// (the unrelated change that must not drag the account along), and the
+// fake winclient returns the observed account in its state.
+func runSvc624Update(t *testing.T, tc svc624UpdateCase) (*fakeSvcClient, *resource.UpdateResponse) {
+	t.Helper()
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	obs := stateOK()
+	obs.ServiceAccount = tc.observedAccount
+	obs.Description = "new description"
+	fake := &fakeSvcClient{updateOut: obs}
+	r := &windowsServiceResource{svc: fake}
+
+	strVal := func(p *string) tftypes.Value {
+		if p == nil {
+			return tftypes.NewValue(tftypes.String, nil)
+		}
+		return tftypes.NewValue(tftypes.String, *p)
+	}
+	numVal := func(p *int64) tftypes.Value {
+		if p == nil {
+			return tftypes.NewValue(tftypes.Number, nil)
+		}
+		return tftypes.NewValue(tftypes.Number, *p)
+	}
+
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"name":                        tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"description":                 tftypes.NewValue(tftypes.String, "new description"),
+			"service_account":             strVal(tc.planAccount),
+			"service_password":            strVal(tc.planLegacyPW),
+			"service_password_wo_version": numVal(tc.planVer),
+		}),
+	}
+	priorState := tfsdk.State{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"id":                          tftypes.NewValue(tftypes.String, "svc"),
+			"name":                        tftypes.NewValue(tftypes.String, "svc"),
+			"binary_path":                 tftypes.NewValue(tftypes.String, `C:\svc.exe`),
+			"description":                 tftypes.NewValue(tftypes.String, "old description"),
+			"service_account":             strVal(tc.priorAccount),
+			"service_password":            strVal(tc.priorLegacyPW),
+			"service_password_wo_version": numVal(tc.priorVer),
+		}),
+	}
+	req := resource.UpdateRequest{Plan: plan, State: priorState}
+	if tc.useConfig {
+		req.Config = svcUpdateConfig(schemaDef, tc.wo, tc.planVer)
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: priorState.Raw.Copy()},
+	}
+	r.Update(context.Background(), req, resp)
+	return fake, resp
+}
+
+func svc624StateModel(t *testing.T, resp *resource.UpdateResponse) windowsServiceModel {
+	t.Helper()
+	var m windowsServiceModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	return m
+}
+
+func svc624DiagOnPath(resp *resource.UpdateResponse, attr string) (diag.Diagnostic, bool) {
+	for _, d := range resp.Diagnostics {
+		if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root(attr)) {
+			return d, true
+		}
+	}
+	return nil, false
+}
+
+// TestServiceAccountChanged_Issue624 pins the SS10-normalised comparison
+// behind the #624 forwarding decision (direct helper for the spelling
+// matrix; the behavioural Update tests below drive the same helper through
+// the handler).
+func TestServiceAccountChanged_Issue624(t *testing.T) {
+	cases := []struct {
+		name  string
+		plan  string
+		prior string
+		want  bool
+	}{
+		{"identical non-built-in", `DOMAIN\svc-app`, `DOMAIN\svc-app`, false},
+		{"case-only difference", `domain\SVC-APP`, `DOMAIN\svc-app`, false},
+		{"dot-local vs HOST spelling", `.\svc-app`, `WIN01\svc-app`, false},
+		{"dot-local case vs host spelling", `.\SVC-APP`, `win01\svc-app`, false},
+		{"LocalSystem vs NT AUTHORITY SYSTEM", `LocalSystem`, `NT AUTHORITY\SYSTEM`, false},
+		{"NT AUTHORITY SYSTEM vs LocalSystem", `nt authority\system`, `LocalSystem`, false},
+		{"domain account to other domain account", `DOMAIN\other`, `DOMAIN\svc-app`, true},
+		{"dot-local to different local user", `.\other`, `WIN01\svc-app`, true},
+		{"LocalSystem to domain account", `LocalSystem`, `DOMAIN\svc-app`, true},
+		{"domain account to LocalSystem", `DOMAIN\svc-app`, `LocalSystem`, true},
+		{"empty plan account never a change", ``, `DOMAIN\svc-app`, false},
+		{"plan set, prior empty is a change", `DOMAIN\svc-app`, ``, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := serviceAccountChanged(c.plan, c.prior); got != c.want {
+				t.Errorf("serviceAccountChanged(%q, %q) = %v, want %v", c.plan, c.prior, got, c.want)
+			}
+		})
+	}
+}
+
+// TestUpdate_UnchangedNonBuiltin_Omitted_Issue624 (C2): a description-only
+// Update with an unchanged non-built-in account and no version bump must
+// forward NO account and NO password, so the winclient Update script takes
+// neither credential branch (no `obj=` / no Win32_Service.Change). The
+// observed account is then projected back into state unchanged.
+func TestUpdate_UnchangedNonBuiltin_Omitted_Issue624(t *testing.T) {
+	cases := []svc624UpdateCase{
+		{
+			name:            "exact same domain account, no password configured",
+			planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+			priorAccount:    svc624Ptr(`DOMAIN\svc-app`),
+			observedAccount: `DOMAIN\svc-app`,
+		},
+		{
+			name:            "wo secret present but version not bumped",
+			planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+			priorAccount:    svc624Ptr(`DOMAIN\svc-app`),
+			wo:              svc624Ptr("secret-without-bump-624"),
+			planVer:         svc624Ptr(int64(1)),
+			priorVer:        svc624Ptr(int64(1)),
+			useConfig:       true,
+			observedAccount: `DOMAIN\svc-app`,
+		},
+		{
+			name:            "SS10 dot-local plan vs HOST prior",
+			planAccount:     svc624Ptr(`.\svc-app`),
+			priorAccount:    svc624Ptr(`WIN01\svc-app`),
+			observedAccount: `WIN01\svc-app`,
+		},
+		{
+			name:            "SS10 dot-local case variant vs host prior",
+			planAccount:     svc624Ptr(`.\SVC-APP`),
+			priorAccount:    svc624Ptr(`win01\svc-app`),
+			observedAccount: `WIN01\svc-app`,
+		},
+		{
+			name:            "case-only difference",
+			planAccount:     svc624Ptr(`domain\svc-app`),
+			priorAccount:    svc624Ptr(`DOMAIN\SVC-APP`),
+			observedAccount: `DOMAIN\SVC-APP`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, resp := runSvc624Update(t, tc)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", resp.Diagnostics)
+			}
+			if fake.updateCalls != 1 {
+				t.Fatalf("Update calls = %d, want exactly 1 (description change must still apply)", fake.updateCalls)
+			}
+			if fake.updateIn.Description != "new description" {
+				t.Errorf("description-only change must be forwarded, got %q", fake.updateIn.Description)
+			}
+			if fake.updateIn.ServiceAccount != "" {
+				t.Errorf("unchanged account must be OMITTED (#624), got %q", fake.updateIn.ServiceAccount)
+			}
+			if fake.updateIn.ServicePassword != "" {
+				t.Errorf("no password must be sent without bump/legacy change, got %q", fake.updateIn.ServicePassword)
+			}
+			m := svc624StateModel(t, resp)
+			if m.ServiceAccount.ValueString() != tc.observedAccount {
+				t.Errorf("state account = %q, want observed prior account %q projected back", m.ServiceAccount.ValueString(), tc.observedAccount)
+			}
+			if m.Description.ValueString() != "new description" {
+				t.Errorf("state description = %q, want new description", m.Description.ValueString())
+			}
+		})
+	}
+}
+
+// TestUpdate_ChangedToNonBuiltinWithoutPassword_FailsClosed_Issue624 (C3a):
+// changing service_account TO a non-built-in account when no password will
+// be sent on this apply fails closed with an AddAttributeError on
+// service_account BEFORE any client call — the fake must record zero
+// Update invocations.
+func TestUpdate_ChangedToNonBuiltinWithoutPassword_FailsClosed_Issue624(t *testing.T) {
+	cases := []svc624UpdateCase{
+		{
+			name:            "LocalSystem to domain account, no password anywhere",
+			planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+			priorAccount:    svc624Ptr(`LocalSystem`),
+			observedAccount: `DOMAIN\svc-app`,
+		},
+		{
+			name:            "domain to domain, wo present but version NOT bumped (password will not be sent)",
+			planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+			priorAccount:    svc624Ptr(`DOMAIN\old-app`),
+			wo:              svc624Ptr("secret-without-bump-624"),
+			planVer:         svc624Ptr(int64(1)),
+			priorVer:        svc624Ptr(int64(1)),
+			useConfig:       true,
+			observedAccount: `DOMAIN\svc-app`,
+		},
+		{
+			name:            "LocalSystem to dot-local account, legacy password unchanged",
+			planAccount:     svc624Ptr(`.\svc-app`),
+			priorAccount:    svc624Ptr(`LocalSystem`),
+			planLegacyPW:    svc624Ptr("old-secret"),
+			priorLegacyPW:   svc624Ptr("old-secret"),
+			observedAccount: `WIN01\svc-app`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, resp := runSvc624Update(t, tc)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("expected fail-closed error, got none (updateIn=%+v)", fake.updateIn)
+			}
+			d, ok := svc624DiagOnPath(resp, "service_account")
+			if !ok {
+				t.Fatalf("expected an error diagnostic on service_account, got: %s", diagSummary(resp.Diagnostics))
+			}
+			if !strings.Contains(d.Summary(), "service_account changed to a non-built-in account without a password") {
+				t.Errorf("summary = %q, want the #624 fail-closed summary", d.Summary())
+			}
+			if !strings.Contains(d.Detail(), "fail-closed") {
+				t.Errorf("detail must explain the fail-closed rationale: %q", d.Detail())
+			}
+			if fake.updateCalls != 0 {
+				t.Errorf("client Update must NEVER be called on the fail-closed path, got %d calls (input %+v)", fake.updateCalls, fake.updateIn)
+			}
+		})
+	}
+}
+
+// TestUpdate_ChangedToNonBuiltinWithPassword_Forwarded_Issue624 (C3b): the
+// same account change WITH a password being sent forwards account+password
+// (the winclient Change-path inputs). Host-side Change behaviour is a lab
+// criterion (C1/C4); this test proves the provider-side input contract.
+func TestUpdate_ChangedToNonBuiltinWithPassword_Forwarded_Issue624(t *testing.T) {
+	cases := []struct {
+		tc      svc624UpdateCase
+		wantPW  string
+		wantVer *int64
+	}{
+		{
+			tc: svc624UpdateCase{
+				name:            "account changed + wo version bump + wo password",
+				planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+				priorAccount:    svc624Ptr(`LocalSystem`),
+				wo:              svc624Ptr("new-secret-624"),
+				planVer:         svc624Ptr(int64(2)),
+				priorVer:        svc624Ptr(int64(1)),
+				useConfig:       true,
+				observedAccount: `DOMAIN\svc-app`,
+			},
+			wantPW:  "new-secret-624",
+			wantVer: svc624Ptr(int64(2)),
+		},
+		{
+			tc: svc624UpdateCase{
+				name:            "account changed + legacy password change",
+				planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+				priorAccount:    svc624Ptr(`DOMAIN\old-app`),
+				planLegacyPW:    svc624Ptr("new-legacy-secret"),
+				priorLegacyPW:   svc624Ptr("old-legacy-secret"),
+				observedAccount: `DOMAIN\svc-app`,
+			},
+			wantPW: "new-legacy-secret",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.tc.name, func(t *testing.T) {
+			fake, resp := runSvc624Update(t, c.tc)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", resp.Diagnostics)
+			}
+			if fake.updateCalls != 1 {
+				t.Fatalf("Update calls = %d, want 1", fake.updateCalls)
+			}
+			if fake.updateIn.ServiceAccount != `DOMAIN\svc-app` {
+				t.Errorf("changed account must be forwarded with its password, got %q", fake.updateIn.ServiceAccount)
+			}
+			if fake.updateIn.ServicePassword != c.wantPW {
+				t.Errorf("password = %q, want the sent password", fake.updateIn.ServicePassword)
+			}
+			m := svc624StateModel(t, resp)
+			if m.ServiceAccount.ValueString() != `DOMAIN\svc-app` {
+				t.Errorf("state account = %q, want DOMAIN\\svc-app", m.ServiceAccount.ValueString())
+			}
+			if c.wantVer != nil && m.ServicePasswordWOVersion.ValueInt64() != *c.wantVer {
+				t.Errorf("state wo version = %v, want %d", m.ServicePasswordWOVersion, *c.wantVer)
+			}
+		})
+	}
+}
+
+// TestUpdate_PasswordSent_ForwardsUnchangedAccount_Issue624 (C3c + C4 unit
+// part): when a password IS being sent (legacy change or wo version bump)
+// the account is forwarded even though it did not change — the winclient
+// Change call needs StartName alongside StartPassword. This is the sole
+// exception to the C2 omission rule.
+func TestUpdate_PasswordSent_ForwardsUnchangedAccount_Issue624(t *testing.T) {
+	cases := []struct {
+		name   string
+		tc     svc624UpdateCase
+		wantPW string
+	}{
+		{
+			name: "legacy service_password changed, account unchanged",
+			tc: svc624UpdateCase{
+				name:            "legacy rotation",
+				planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+				priorAccount:    svc624Ptr(`DOMAIN\svc-app`),
+				planLegacyPW:    svc624Ptr("rotated-legacy-secret"),
+				priorLegacyPW:   svc624Ptr("old-legacy-secret"),
+				observedAccount: `DOMAIN\svc-app`,
+			},
+			wantPW: "rotated-legacy-secret",
+		},
+		{
+			name: "wo version bump, account unchanged",
+			tc: svc624UpdateCase{
+				name:            "wo rotation",
+				planAccount:     svc624Ptr(`DOMAIN\svc-app`),
+				priorAccount:    svc624Ptr(`DOMAIN\svc-app`),
+				wo:              svc624Ptr("rotated-wo-secret"),
+				planVer:         svc624Ptr(int64(2)),
+				priorVer:        svc624Ptr(int64(1)),
+				useConfig:       true,
+				observedAccount: `DOMAIN\svc-app`,
+			},
+			wantPW: "rotated-wo-secret",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fake, resp := runSvc624Update(t, c.tc)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", resp.Diagnostics)
+			}
+			if fake.updateCalls != 1 {
+				t.Fatalf("Update calls = %d, want 1", fake.updateCalls)
+			}
+			if fake.updateIn.ServiceAccount != `DOMAIN\svc-app` {
+				t.Errorf("password-sent rotation must forward the (unchanged) account, got %q", fake.updateIn.ServiceAccount)
+			}
+			if fake.updateIn.ServicePassword != c.wantPW {
+				t.Errorf("password = %q, want %q", fake.updateIn.ServicePassword, c.wantPW)
+			}
+			m := svc624StateModel(t, resp)
+			if m.ServiceAccount.ValueString() != `DOMAIN\svc-app` {
+				t.Errorf("state account = %q, want DOMAIN\\svc-app", m.ServiceAccount.ValueString())
+			}
+		})
+	}
+}
+
+// TestUpdate_ChangedToBuiltinWithoutPassword_Forwarded_Issue624 (C3d/C4
+// unit part): changing TO a built-in account needs no password — it is
+// forwarded passwordlessly (winclient sc.exe obj= branch) and must not
+// trip the fail-closed guard. Leaving a non-built-in account this way
+// intentionally drops the stored credential.
+func TestUpdate_ChangedToBuiltinWithoutPassword_Forwarded_Issue624(t *testing.T) {
+	cases := []struct {
+		name            string
+		planAccount     string
+		priorAccount    string
+		observedAccount string
+	}{
+		{"domain to LocalSystem", `LocalSystem`, `DOMAIN\svc-app`, `LocalSystem`},
+		{"domain to NT AUTHORITY NetworkService", `NT AUTHORITY\NetworkService`, `DOMAIN\svc-app`, `NT AUTHORITY\NetworkService`},
+		{"host-local to NT AUTHORITY SYSTEM (host normalises to LocalSystem)", `NT AUTHORITY\SYSTEM`, `WIN01\svc-app`, `LocalSystem`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tc := svc624UpdateCase{
+				name:            c.name,
+				planAccount:     svc624Ptr(c.planAccount),
+				priorAccount:    svc624Ptr(c.priorAccount),
+				observedAccount: c.observedAccount,
+			}
+			fake, resp := runSvc624Update(t, tc)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", resp.Diagnostics)
+			}
+			if fake.updateCalls != 1 {
+				t.Fatalf("Update calls = %d, want 1", fake.updateCalls)
+			}
+			if fake.updateIn.ServiceAccount != c.planAccount {
+				t.Errorf("built-in target must be forwarded passwordlessly, got %q", fake.updateIn.ServiceAccount)
+			}
+			if fake.updateIn.ServicePassword != "" {
+				t.Errorf("no password must be sent for a built-in target, got %q", fake.updateIn.ServicePassword)
+			}
+			m := svc624StateModel(t, resp)
+			if m.ServiceAccount.ValueString() != c.observedAccount {
+				t.Errorf("state account = %q, want observed %q", m.ServiceAccount.ValueString(), c.observedAccount)
+			}
+		})
 	}
 }
