@@ -9,6 +9,7 @@ description: |-
   ~> BUILTIN groups are fully supported as the primary use case (Administrators S-1-5-32-544, Remote Desktop Users S-1-5-32-555, etc., EC-9).
   ~> Non-authoritative: do not use this resource concurrently with a future authoritative membership resource on the same group (EC-12).
   ~> Domain controllers: Not supported on domain controllers: operations fail with unsupported_on_domain_controller when DomainRole >= 4, because membership changes there apply to the whole domain. Run against a member server or workstation instead. State already recorded against a domain controller must be removed with terraform state rm after checking the membership in Active Directory.
+  ~> Malformed SIDs in state: A malformed group or member SID recorded in state fails with invalid_input before any host contact. Refresh keeps the prior state, and destroy also fails closed with invalid_input, so the membership cannot be removed until the malformed SID is fixed (e.g. group_sid in state) or the resource is removed from state. Remedy: correct the malformed SID in state (e.g. group_sid), or remove the resource with terraform state rm and re-import with a valid SID or group/member names.
 ---
 
 # windows_local_group_member (Resource)
@@ -24,6 +25,8 @@ The **composite resource ID** is `"<group_sid>/<member_sid>"` (e.g. `S-1-5-32-54
 ~> **Non-authoritative:** do **not** use this resource concurrently with a future authoritative membership resource on the same group (EC-12).
 
 ~> **Domain controllers:** Not supported on domain controllers: operations fail with `unsupported_on_domain_controller` when `DomainRole >= 4`, because membership changes there apply to the whole domain. Run against a member server or workstation instead. State already recorded against a domain controller must be removed with `terraform state rm` after checking the membership in Active Directory.
+
+~> **Malformed SIDs in state:** A malformed group or member SID recorded in state fails with `invalid_input` before any host contact. Refresh keeps the prior state, and destroy also fails closed with `invalid_input`, so the membership cannot be removed until the malformed SID is fixed (e.g. `group_sid` in state) or the resource is removed from state. Remedy: correct the malformed SID in state (e.g. `group_sid`), or remove the resource with `terraform state rm` and re-import with a valid SID or group/member names.
 
 ## Example Usage
 

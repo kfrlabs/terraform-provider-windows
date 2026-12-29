@@ -7,6 +7,7 @@ description: |-
   Both group_name and member_name are required. The resolved SIDs and principal source are returned as computed attributes.
   Returns an error when the group or member is not found.
   ~> Domain controllers: Not supported on domain controllers: reads fail with unsupported_on_domain_controller when DomainRole >= 4.
+  ~> Malformed SIDs: Reads fail with invalid_input when the group SID resolved from group_name is malformed and fails SID syntax validation, before any member enumeration. Supply a valid group name or SID as group_name and retry.
 ---
 
 # windows_local_group_member (Data Source)
@@ -18,6 +19,8 @@ Both `group_name` and `member_name` are required. The resolved SIDs and principa
 Returns an error when the group or member is not found.
 
 ~> **Domain controllers:** Not supported on domain controllers: reads fail with `unsupported_on_domain_controller` when `DomainRole >= 4`.
+
+~> **Malformed SIDs:** Reads fail with `invalid_input` when the group SID resolved from `group_name` is malformed and fails SID syntax validation, before any member enumeration. Supply a valid group name or SID as `group_name` and retry.
 
 ## Example Usage
 

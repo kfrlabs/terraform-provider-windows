@@ -135,7 +135,7 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			"State already recorded against a domain controller must be removed with " +
 			"`terraform state rm` after checking the membership in Active Directory.\n\n" +
 			"~> **Malformed SIDs in state:** A malformed group or member SID recorded in state " +
-			"or supplied via an import ID fails with `invalid_input` before any host contact. " +
+			"fails with `invalid_input` before any host contact. " +
 			"Refresh keeps the prior state, and destroy also fails closed with `invalid_input`, " +
 			"so the membership cannot be removed until the malformed SID is fixed (e.g. " +
 			"`group_sid` in state) or the resource is removed from state. Remedy: correct the " +
