@@ -68,7 +68,10 @@ All notable changes to this project will be documented in this file.
   instead of panicking. Failures before the mutating script succeeds
   (validation, read-only policy store, management-path guard,
   `already_exists`, script errors) still return no state and persist nothing.
-  No new error kind and no schema change.
+  No new error kind and no attribute schema change; the resource
+  documentation now spells out this partial-failure behaviour (projected
+  synthetic state on post-script read-back failure, no state on
+  pre-script/mutation-script failures).
 - `windows_iis_binding` (#632): an in-place https update (certificate
   rotation or `require_sni` toggle) no longer rewrites `SslFlags` from
   `require_sni` alone. The re-added binding derives its flags from the
