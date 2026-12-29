@@ -147,11 +147,26 @@ function Read-TaskState([string]$TaskName, [string]$TaskPath) {
     $task = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction Stop
   } catch {
     $msg = $_.Exception.Message
+    # #626: only a genuine not-found may map to $null (state removal).
+    # Verified on Server 2025 (build 26100): absent task raises
+    # ObjectNotFound / CmdletizationQuery_NotFound with message
+    # "No matching MSFT_ScheduledTask objects found by CIM query ...".
+    # The category check is locale-independent; the message patterns
+    # cover builds that surface the same failure without it. Every
+    # other read failure (CIM/WMI hiccup, corrupted task XML, RPC)
+    # is an error: Emit-Err preserves prior state instead of silently
+    # dropping the resource.
+    $cat = ''
+    try { $cat = [string]$_.CategoryInfo.Category } catch {}
+    if ($cat -eq 'ObjectNotFound' -or $msg -match 'No matching MSFT_ScheduledTask objects found' -or $msg -match 'No MSFT_ScheduledTask objects found') {
+      Emit-OK $null
+      return
+    }
     if ($msg -match 'Access is denied' -or $msg -match 'UnauthorizedAccess' -or $msg -match 'privilege') {
       Emit-Err 'permission_denied' $msg @{ task_name = $TaskName; task_path = $TaskPath }
       return
     }
-    Emit-OK $null
+    Emit-Err 'unknown' $msg @{ task_name = $TaskName; task_path = $TaskPath }
     return
   }
   if ($null -eq $task) { Emit-OK $null; return }
