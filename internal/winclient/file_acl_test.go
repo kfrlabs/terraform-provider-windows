@@ -420,9 +420,11 @@ func TestValidateFileACLInput_ForcesPreserveOffWhenAuthoritative(t *testing.T) {
 // TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629 pins the
 // Go-side canonicalisation layer: well-known trustee spellings that
 // resolve to one SID collide in ValidateFileACLInput. Spellings outside
-// the well-known table (account-specific SID vs name, DOMAIN\Users vs
-// BUILTIN\Users) deliberately pass Go-side and are rejected host-side
-// after SID resolution -- see TestFileACLSetScript_ResolveThenDedupe.
+// the well-known table deliberately pass Go-side: account-specific
+// pairs (bare name vs its SID) are rejected host-side after SID
+// resolution -- see TestFileACLSetScript_ResolveThenDedupe -- while
+// genuinely different trustees (DOMAIN\Users vs BUILTIN\Users) pass
+// both layers.
 func TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629(t *testing.T) {
 	mk := func(rules ...FileACLAccessRule) FileACLInput {
 		return FileACLInput{

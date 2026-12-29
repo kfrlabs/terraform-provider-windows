@@ -263,8 +263,8 @@ const psFileACLSetBody = `
 
     # Resolve-then-dedupe (#629): identities resolve to SIDs only on this
     # host, so two spellings of one trustee (BUILTIN\Administrators vs
-    # S-1-5-32-544, bare name vs qualified name, DOMAIN\user vs UPN) are
-    # invisible to any spelling-based check. Resolve every rule first and
+    # S-1-5-32-544, bare name vs qualified name) are invisible to any
+    # spelling-based check. Resolve every rule first and
     # reject duplicates -- with the effective (target-type-defaulted)
     # inheritance -- before any mutation: AddAccessRule would otherwise
     # silently union the rights into a single ACE. Prior rules are not
