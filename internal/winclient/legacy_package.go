@@ -767,7 +767,7 @@ $lpLogOwned = -not $lpUserLogPath
 if ($lpUserLogPath) {
   $lpLogCandidates = @($logPath)
   if ($installerType -eq 'exe') {
-    $lpLogCandidates += @($logPath + '.out', $logPath + '.err')
+    $lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))
   }
   foreach ($lpLogCandidate in $lpLogCandidates) {
     if (Test-Path -LiteralPath $lpLogCandidate) {
