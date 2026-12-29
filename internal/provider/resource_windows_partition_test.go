@@ -2025,3 +2025,59 @@ func TestPartitionCreate_Handler_CreateFailureNoRollback_619(t *testing.T) {
 	}
 	partition619AssertNoState(t, resp)
 }
+
+// SetFlags returns (nil, nil) — a client-contract violation the real
+// PartitionClient cannot produce (parsePartitionInfo fails on empty
+// payloads), but Create must not panic dereferencing the nil info: the
+// identity captured before SetFlags drives a rollback exactly once.
+func TestPartitionCreate_Handler_SetFlagsReturnsNilInfoRollsBack_619(t *testing.T) {
+	created := partition619Info()
+	expectedKey := winclient.PartitionResourceKey(created)
+	fake := &fakePartitionClient{createOut: created} // flagsOut nil, flagsErr nil -> SetFlags (nil, nil)
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"is_hidden": tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("nil SetFlags info after Create must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	for _, want := range []string{"no partition information", "rolled back"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, text)
+		}
+	}
+	partition619AssertIdentity(t, text, "disk-619", expectedKey)
+	if fake.deleteCalls != 1 {
+		t.Errorf("nil info must roll back exactly once, got %d (calls=%v)", fake.deleteCalls, fake.calls)
+	}
+	if fake.deleteID != "disk-619" || fake.deleteKey != expectedKey {
+		t.Errorf("rollback Delete identity = (%q, %q), want (%q, %q)", fake.deleteID, fake.deleteKey, "disk-619", expectedKey)
+	}
+	if got := strings.Join(fake.calls, ","); got != "create,set_flags,delete" {
+		t.Errorf("call sequence = %q, want create,set_flags,delete", got)
+	}
+	partition619AssertNoState(t, resp)
+}
+
+// Client Create returns (nil, nil): no identity exists to roll back, so
+// Create must error cleanly without SetFlags/Delete and without panicking.
+func TestPartitionCreate_Handler_CreateReturnsNilInfo_619(t *testing.T) {
+	fake := &fakePartitionClient{} // createOut nil, createErr nil -> Create (nil, nil)
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"is_hidden": tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("nil Create info must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	if !strings.Contains(text, "no partition information") {
+		t.Errorf("diagnostic must contain the nil-info message, got:\n%s", text)
+	}
+	if fake.deleteCalls != 0 || partition619CountCalls(fake.calls, "set_flags") != 0 {
+		t.Errorf("nil Create info must not call SetFlags/Delete, calls=%v deleteCalls=%d", fake.calls, fake.deleteCalls)
+	}
+	if got := strings.Join(fake.calls, ","); got != "create" {
+		t.Errorf("call sequence = %q, want create only", got)
+	}
+	partition619AssertNoState(t, resp)
+}

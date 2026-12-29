@@ -126,6 +126,9 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"`lifecycle { prevent_destroy = true }` for partitions holding data. Protected partitions " +
 			"(boot, system, EFI, MSR, recovery, or holding the active pagefile — or whose placement cannot " +
 			"be determined, fail closed) are refused with `protected_storage`.\n\n" +
+			"If a step after creation fails before state is saved (for example applying `is_hidden`/`is_active`), " +
+			"the just-created partition is deleted again; if that rollback fails, the error identifies the orphaned " +
+			"partition so it can be removed manually or re-imported.\n\n" +
 			"Typical layering is `windows_disk` → `windows_partition` → `windows_volume` (#292): adopt and " +
 			"initialize the disk, carve the partition, then format it.",
 		Attributes: map[string]schema.Attribute{
@@ -536,6 +539,10 @@ func partitionNullTimeouts() timeouts.Value {
 // a perpetual diff against the RequiresReplace pair.
 func partitionModelFromInfo(ctx context.Context, info *winclient.PartitionInfo, keep windowsPartitionModel, tm timeouts.Value) (windowsPartitionModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	if info == nil {
+		diags.AddError("Invalid partition identity", "the host returned no partition information")
+		return windowsPartitionModel{}, diags
+	}
 	m := windowsPartitionModel{
 		DiskUniqueID:      types.StringValue(info.DiskUniqueID),
 		SizeBytes:         types.Int64Value(info.SizeBytes),
@@ -811,6 +818,13 @@ func (r *windowsPartitionResource) Create(ctx context.Context, req resource.Crea
 	info, err := r.partitions.Create(ctx, opts)
 	if err != nil {
 		addPartitionDiag(&resp.Diagnostics, "Create windows_partition failed", err)
+		return
+	}
+	if info == nil {
+		// A (nil, nil) return breaks the client contract (Create re-reads
+		// and returns the observed state); without an identity there is
+		// nothing safe to roll back, so fail without touching the host.
+		resp.Diagnostics.AddError("Create windows_partition failed", "partition creation returned no partition information; the created partition could not be identified for rollback")
 		return
 	}
 
