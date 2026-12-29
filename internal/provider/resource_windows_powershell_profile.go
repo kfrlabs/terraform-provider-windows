@@ -219,16 +219,23 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 			// ---- Content sources (exactly one, CV-1) ----
 
 			"content": schema.StringAttribute{
-				Optional: true,
+				Optional:  true,
+				Sensitive: true,
 				Description: "Inline profile script, encoded with `encoding` and written verbatim (no " +
-					"line-ending translation). Stored in state. Exactly one content source required.",
+					"line-ending translation). Stored in state. Sensitive: masked in plan/apply output, " +
+					"but the plain value still persists in state — for profiles embedding secrets use " +
+					"`content_wo` with `content_wo_version`, which is never persisted. " +
+					"Exactly one content source required.",
 			},
 
 			"content_base64": schema.StringAttribute{
-				Optional: true,
+				Optional:  true,
+				Sensitive: true,
 				Description: "Base64-encoded profile bytes, written verbatim (`encoding` does not apply). " +
-					"Stored in state. Exactly one content source required. Standard base64; whitespace " +
-					"(wrapping) is tolerated.",
+					"Stored in state. Sensitive: masked in plan/apply output, but the plain value still " +
+					"persists in state — for profiles embedding secrets use `content_wo` with " +
+					"`content_wo_version`, which is never persisted. Exactly one content source required. " +
+					"Standard base64; whitespace (wrapping) is tolerated.",
 			},
 
 			"content_wo": schema.StringAttribute{

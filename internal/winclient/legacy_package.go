@@ -119,6 +119,13 @@ type LegacyPackageInput struct {
 	// Environment holds extra env vars injected into the installer process.
 	// Sensitive: may carry license keys or proxy credentials.
 	Environment map[string]string `json:"environment,omitempty"`
+
+	// EnvironmentWO holds extra env vars supplied via the WriteOnly
+	// environment_wo attribute (#634). They are merged OVER Environment
+	// (write-only wins per key) at installer exec time and never persisted
+	// in state. They travel to the host inside the stdin JSON payload only
+	// and are never interpolated into the script body.
+	EnvironmentWO map[string]string `json:"environment_wo,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -864,13 +871,24 @@ if ($installerType -eq 'exe') {
   }
 }
 
-# Environment overrides (process scope; restored after exec)
+# Environment overrides (process scope; restored after exec).
+# environment_wo is merged OVER environment (write-only wins per key, #634):
+# both travel in the stdin payload so secrets never appear in the script body.
 $envSnapshot = @{}
+$lpEnvVars = @{}
 if ($cfg.environment) {
   foreach ($prop in $cfg.environment.PSObject.Properties) {
-    $envSnapshot[$prop.Name] = [Environment]::GetEnvironmentVariable($prop.Name, 'Process')
-    [Environment]::SetEnvironmentVariable($prop.Name, [string]$prop.Value, 'Process')
+    $lpEnvVars[$prop.Name] = [string]$prop.Value
   }
+}
+if ($cfg.environment_wo) {
+  foreach ($prop in $cfg.environment_wo.PSObject.Properties) {
+    $lpEnvVars[$prop.Name] = [string]$prop.Value
+  }
+}
+foreach ($lpEnvName in $lpEnvVars.Keys) {
+  $envSnapshot[$lpEnvName] = [Environment]::GetEnvironmentVariable($lpEnvName, 'Process')
+  [Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')
 }
 
 # 6) Execute

@@ -76,12 +76,18 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 
 			"content": schema.StringAttribute{
-				Optional:    true,
-				Description: "Inline text content, written using `encoding`. Stored in state.",
+				Optional:  true,
+				Sensitive: true,
+				Description: "Inline text content, written using `encoding`. Stored in state. " +
+					"Sensitive: masked in plan/apply output, but the plain value still persists in state — " +
+					"for secrets use `content_wo` with `content_wo_version`, which is never persisted to state or plan.",
 			},
 			"content_base64": schema.StringAttribute{
-				Optional:    true,
-				Description: "Base64-encoded binary content. Stored in state.",
+				Optional:  true,
+				Sensitive: true,
+				Description: "Base64-encoded binary content. Stored in state. " +
+					"Sensitive: masked in plan/apply output, but the plain value still persists in state — " +
+					"for secrets use `content_base64_wo` with `content_wo_version`, which is never persisted to state or plan.",
 			},
 			"content_wo": schema.StringAttribute{
 				Optional:  true,
