@@ -51,6 +51,19 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_hostname` (#628): the casing contract is now explicit —
+  name comparison stays case-insensitive (EC-2) and the exact casing
+  of the host name is not managed, because Windows canonicalizes
+  NetBIOS names and the provider cannot distinguish that from an
+  out-of-band case-only rename. A case-only rename is accepted drift
+  (state keeps the prior spelling, `pending_name` carries the
+  live spelling while `current_name` keeps the active one until a
+  reboot, no corrective rename is planned), but
+  refresh now emits a warning when the live pending spelling differs
+  from state only by case and is not Windows' canonical uppercase
+  form, so the divergence is observable. The normal F01 path
+  (lowercase config, uppercase host read-back) remains warning-free
+  with an empty plan.
 - Provider `active_directory` block (#627): the AD service password is
   now rejected at plan time (and at Configure for the
   `WINDOWS_AD_PASSWORD` fallback) when it contains carriage return or

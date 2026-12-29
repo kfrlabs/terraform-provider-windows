@@ -1,0 +1,38 @@
+issue: 628
+resource: windows_hostname
+tier: B
+tested_commit: 87f5b47733f75c230e59a967ad5253f7e3679787
+branch: fix/issue-628-2612290916
+run_id: null
+lab:
+  controller: none (no lab run: windows_hostname writes are forbidden and the conductor forbids renaming any lab host, even case-only)
+  target: none
+  target_os: null
+  terraform_version: null
+scenarios: []
+criteria:
+  - id: C1
+    text: 'A test (unit-level with a fake hostname client, or acceptance) renames the host out-of-band to a case variant of the configured name and asserts the next plan is non-empty (option a) or emits the documented warning (option b).'
+    tier: B
+    verdict: not_proven
+    proof: 'Unit-level leg DONE (option b): TestHostnameRead_CaseOnlyRenameWarns_Issue628 drives Read with a fake client returning pending_name web01 against prior state WEB01 and asserts the casing warning, prior-spelling preservation, and live spelling in pending_name; TestHostnameCaseOnlyDrift_Issue628 pins the helper. LIVE leg MISSING by rule: no real host was renamed (windows_hostname is write-forbidden in acc-lab.md and the conductor forbids renaming LAB 201/202/203/204 even case-only), so a real out-of-band rename + reboot cycle was never exercised. Per conductor instruction the lab criterion stays not_proven and the PR uses Refs.'
+  - id: C2
+    text: 'Existing F01/F02 behaviour is preserved: a lowercase config against a host that merely reports uppercase after a Terraform-driven rename still produces an empty plan (no perpetual diff regression).'
+    tier: B
+    verdict: proven_unit
+    proof: 'Pre-existing TestHostnameModifyPlan_CaseOnlyFoldsToPrior (plan folds to prior, empty-plan semantics) still passes unchanged, and new TestHostnameRead_CanonicalUppercaseNoWarning_Issue628 asserts the canonical-uppercase read-back (prior web01, live WEB01) emits no warning and preserves the prior spelling. ModifyPlan/code paths for the fold were not modified by this fix.'
+  - id: C3
+    text: 'A genuine rename to a different name still plans a corrective Update (existing ModifyPlan live-guard behaviour at lines 389-392 unchanged).'
+    tier: B
+    verdict: proven_unit
+    proof: 'Pre-existing TestHostnameModifyPlan_GenuineChangeUntouched and TestHostnameModifyPlan_ExternalRenamePendingMismatchNotFolded still pass; the live-guard code is untouched by this diff (git diff shows no ModifyPlan changes).'
+  - id: C4
+    text: 'Schema/docs state the chosen casing contract explicitly.'
+    tier: C
+    verdict: proven_unit
+    proof: 'windowsHostnameSchemaDefinition now states the contract in the resource MarkdownDescription, the name Description and its MarkdownDescription (case-insensitive comparison, exact casing not managed, case-only rename = accepted drift, warning behaviour); docs/resources/hostname.md regenerated via go generate and committed; CHANGELOG entry added.'
+closes_allowed: false
+leftovers: []
+notes:
+  - 'Decision (option b of the issue): exact casing cannot be managed reliably because Windows canonicalizes NetBIOS read-back to uppercase, so option (a) would reintroduce the F01 perpetual diff for lowercase configs and still could not distinguish canonicalization from an external rename. The warning is gated to non-canonical live spellings (hostnameCaseOnlyDrift) so the normal F01 path stays silent; a case-only rename to the canonical uppercase form remains indistinguishable and silent, as documented.'
+  - 'No lab evidence exists or was claimed: verified_on_203/202 are absent because no scenario ran. Closing #628 needs either a specifically authorized lab rename (forbidden today) or acceptance of the unit-level proof; the PR therefore uses Refs #628.'

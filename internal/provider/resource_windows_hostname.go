@@ -139,7 +139,8 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 			"Renames are **asynchronous**: `Rename-Computer` only persists the new name to the registry; the change becomes active after the next reboot. " +
 			"This resource never reboots the host \u2014 it surfaces `pending_name` and `reboot_pending` so an operator (or a downstream `null_resource` / `windows_reboot`) can orchestrate the reboot.\n\n" +
 			"**Scope (v1):** workgroup machines only. Domain-joined machines are rejected at runtime (EC-5). The Terraform resource ID is anchored on `machine_id` (HKLM MachineGuid), not on the hostname, so the ID survives renames and detects machine replacement out-of-band.\n\n" +
-			"**Destroy is a no-op:** a Windows machine cannot exist without a hostname; `terraform destroy` only removes the resource from state.",
+			"**Destroy is a no-op:** a Windows machine cannot exist without a hostname; `terraform destroy` only removes the resource from state.\n\n" +
+			"**Casing contract (EC-2, #628):** `name` comparison is **case-insensitive** and the exact casing of the host name is **not managed**. Windows canonicalizes NetBIOS names (read-back is typically uppercase), so this resource cannot distinguish its own Terraform-driven rename from an out-of-band case-only rename, and never plans a corrective rename for a case-only difference. A case-only out-of-band rename is therefore accepted drift: state `name` keeps the prior spelling, `pending_name` carries the live spelling (`current_name` keeps the active spelling until a reboot), and the plan stays empty. When the live pending spelling differs from the state spelling only by case — and is not Windows' canonical uppercase form — refresh emits a warning so the divergence is at least observable.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -152,14 +153,14 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 			"name": schema.StringAttribute{
 				Required:    true,
 				CustomType:  hostnameNameType{},
-				Description: "Target NetBIOS computer name. 1..15 chars, alphanumeric + hyphen, cannot start/end with a hyphen, cannot be purely numeric. Case-insensitive comparison to current_name/pending_name.",
+				Description: "Target NetBIOS computer name. 1..15 chars, alphanumeric + hyphen, cannot start/end with a hyphen, cannot be purely numeric. Case-insensitive comparison to current_name/pending_name; exact casing is not managed (a case-only out-of-band rename is accepted drift, #628).",
 				MarkdownDescription: "Target NetBIOS computer name.\n\n" +
 					"Constraints (enforced by schema validators and re-checked server-side, EC-1):\n" +
 					"  * length 1..15 characters\n" +
 					"  * alphanumeric + hyphen only\n" +
 					"  * cannot start or end with a hyphen\n" +
 					"  * cannot be purely numeric\n\n" +
-					"Comparison against `current_name` / `pending_name` is **case-insensitive** (idempotency, EC-2).",
+					"Comparison against `current_name` / `pending_name` is **case-insensitive** (idempotency, EC-2). Exact casing is **not managed**: Windows canonicalizes NetBIOS names (read-back is typically uppercase), so a case-only out-of-band rename is accepted drift — no corrective rename is planned for a case-only difference, state `name` keeps the prior spelling, `pending_name` carries the live spelling (`current_name` keeps the active spelling until a reboot) (#628).",
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 15),
 					stringvalidator.RegexMatches(netbiosNameRegex,
@@ -532,6 +533,21 @@ func (r *windowsHostnameResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 	final := modelFromHostnameState(live, state)
+	// #628 option (b): casing is unmanaged (EC-2), but a case-only
+	// out-of-band rename must not be completely invisible. Warn when the
+	// live pending spelling differs from the prior state spelling only by
+	// case and is not Windows' canonical uppercase read-back — the normal
+	// F01 path (lowercase config, host reports uppercase) stays silent.
+	if hostnameCaseOnlyDrift(state.Name.ValueString(), live.PendingName) {
+		resp.Diagnostics.AddWarning(
+			"Hostname casing differs only by case (accepted drift)",
+			fmt.Sprintf("The live pending computer name %q differs from the state name %q only by case. "+
+				"windows_hostname compares names case-insensitively and does not manage exact casing, so this case-only divergence is accepted drift: no corrective rename will be planned, and state keeps the prior spelling. "+
+				"pending_name carries the live spelling (current_name keeps the active spelling until a reboot) if downstream consumers need it. "+
+				"This warning repeats on every refresh while the divergence persists; to silence it, rename the host back or align the configured casing with the live spelling and apply a force toggle.",
+				live.PendingName, state.Name.ValueString()),
+		)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
@@ -658,6 +674,26 @@ func modelFromHostnameState(state *winclient.HostnameState, prior windowsHostnam
 		// projection (Set overwrites the full state object).
 		Timeouts: prior.Timeouts,
 	}
+}
+
+// hostnameCaseOnlyDrift reports whether the live pending spelling differs
+// from the prior state spelling only by case in a way that is not Windows'
+// canonical uppercase NetBIOS read-back (#628 option (b)). The canonical
+// form is excluded so the normal F01 path — lowercase configuration, host
+// merely reporting its uppercase name after a Terraform-driven rename —
+// does not warn on every refresh, while a genuine case-only external
+// rename to a non-canonical spelling (e.g. WEB01 -> web01) is observable.
+// A genuinely different name is not case-only drift (ModifyPlan's live
+// guard plans the corrective rename for those), and empty/null spellings
+// prove nothing.
+func hostnameCaseOnlyDrift(priorName, livePending string) bool {
+	if priorName == "" || livePending == "" || priorName == livePending {
+		return false
+	}
+	if !strings.EqualFold(priorName, livePending) {
+		return false
+	}
+	return livePending != strings.ToUpper(livePending)
 }
 
 // maybeWarnRebootPending emits a TPF warning when the host needs a reboot to

@@ -1398,3 +1398,97 @@ func TestHostnameModifyPlan_ForceUnknownLeavesPlanIntact(t *testing.T) {
 		t.Error("computed must not be folded while force is unknown")
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Case-only out-of-band rename (#628, option (b): casing unmanaged, warned)
+// -----------------------------------------------------------------------------
+
+func TestHostnameCaseOnlyDrift_Issue628(t *testing.T) {
+	cases := []struct {
+		name        string
+		prior, live string
+		want        bool
+	}{
+		{"identical", "WEB01", "WEB01", false},
+		{"external rename to lowercase warns", "WEB01", "web01", true},
+		{"external rename to mixed case warns", "WEB01", "Web01", true},
+		{"canonical uppercase read-back silent (F01)", "web01", "WEB01", false},
+		{"mixed prior to canonical uppercase silent", "Web01", "WEB01", false},
+		{"genuine rename is not case-only", "WEB01", "WEB02", false},
+		{"empty prior unprovable", "", "web01", false},
+		{"empty live unprovable", "WEB01", "", false},
+		{"digits and hyphen only", "123-AB", "123-ab", true},
+		{"all-digit canonical unchanged", "1234", "1234", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hostnameCaseOnlyDrift(tc.prior, tc.live); got != tc.want {
+				t.Errorf("hostnameCaseOnlyDrift(%q, %q) = %v, want %v", tc.prior, tc.live, got, tc.want)
+			}
+		})
+	}
+}
+
+func hnReadCaseDriftSetup(t *testing.T, priorName, liveCurrent, livePending string) (*resource.ReadResponse, windowsHostnameModel) {
+	t.Helper()
+	fake := &fakeHostnameClient{readOut: fakeHnState("guid-1", liveCurrent, livePending, false)}
+	r := &windowsHostnameResource{hn: fake}
+	schemaDef := windowsHostnameSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: hnObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, "guid-1"),
+			"machine_id":   tftypes.NewValue(tftypes.String, "guid-1"),
+			"name":         tftypes.NewValue(tftypes.String, priorName),
+			"current_name": tftypes.NewValue(tftypes.String, priorName),
+			"pending_name": tftypes.NewValue(tftypes.String, priorName),
+		}),
+	}
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error diags: %v", resp.Diagnostics)
+	}
+	var got windowsHostnameModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatalf("decoded refreshed state: %v", d)
+	}
+	return resp, got
+}
+
+// TestHostnameRead_CaseOnlyRenameWarns_Issue628 (C1, option (b)): an
+// out-of-band case-only rename (fake client returns the new spelling)
+// surfaces a warning on refresh while state keeps the prior spelling and
+// the live spelling is carried in pending_name.
+func TestHostnameRead_CaseOnlyRenameWarns_Issue628(t *testing.T) {
+	resp, got := hnReadCaseDriftSetup(t, "WEB01", "web01", "web01")
+	found := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		if strings.Contains(d.Summary(), "casing") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("#628: expected casing warning on case-only rename, got: %v", resp.Diagnostics)
+	}
+	if got.Name.ValueString() != "WEB01" {
+		t.Errorf("accepted drift must keep prior state spelling, got name=%q", got.Name.ValueString())
+	}
+	if got.PendingName.ValueString() != "web01" {
+		t.Errorf("live spelling must be carried in pending_name, got %q", got.PendingName.ValueString())
+	}
+}
+
+// TestHostnameRead_CanonicalUppercaseNoWarning_Issue628 (C2): the normal
+// F01 path — lowercase prior/config spelling, host merely reporting the
+// canonical uppercase name — must not warn and must keep the prior
+// spelling (empty-plan behaviour preserved by the ModifyPlan fold tests).
+func TestHostnameRead_CanonicalUppercaseNoWarning_Issue628(t *testing.T) {
+	resp, got := hnReadCaseDriftSetup(t, "web01", "WEB01", "WEB01")
+	if len(resp.Diagnostics.Warnings()) != 0 {
+		t.Fatalf("canonical uppercase read-back must not warn, got: %v", resp.Diagnostics.Warnings())
+	}
+	if got.Name.ValueString() != "web01" {
+		t.Errorf("F01 prior spelling must be preserved, got name=%q", got.Name.ValueString())
+	}
+}
