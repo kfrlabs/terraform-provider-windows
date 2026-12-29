@@ -4,7 +4,7 @@
 //
 // File layout (this file only — no helpers):
 //
-//	LocalGroupMemberErrorKind  — string enum of typed error categories (7 kinds)
+//	LocalGroupMemberErrorKind  — string enum of typed error categories (8 kinds)
 //	LocalGroupMemberError      — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors            — pre-constructed *LocalGroupMemberError for errors.Is
 //	LocalGroupMemberInput      — parameters consumed by ClientLocalGroupMember.Add
@@ -77,6 +77,17 @@ const (
 	// address the domain database (#650).
 	LocalGroupMemberErrorUnsupportedOnDC = "unsupported_on_domain_controller"
 
+	// LocalGroupMemberErrorInvalidInput is returned when a SID-typed
+	// argument (the group SID on every operation, the member SID on
+	// Get/Remove) fails Go-side SID syntax validation (#631). Validation
+	// runs before any dial, so a malformed or quote-bearing SID derived
+	// from state or an import ID never reaches PowerShell — let alone
+	// the WQL -Filter strings in Get-LgmMembers tiers 2/3. A member
+	// *identity* on Add is not necessarily a SID (names and UPNs are
+	// accepted) and keeps the existing member_unresolvable path for
+	// S-form inputs (F01).
+	LocalGroupMemberErrorInvalidInput = "invalid_input"
+
 	// LocalGroupMemberErrorUnknown is the catch-all for unrecognised
 	// PowerShell errors or SSH transport failures.
 	LocalGroupMemberErrorUnknown = "unknown"
@@ -138,6 +149,9 @@ var ErrLocalGroupMemberEnumerationFailed = &LocalGroupMemberError{Resource: "win
 
 // ErrLocalGroupMemberUnsupportedOnDC is a sentinel for any operation on a domain controller.
 var ErrLocalGroupMemberUnsupportedOnDC = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnsupportedOnDC}
+
+// ErrLocalGroupMemberInvalidInput is a sentinel for a malformed SID argument rejected before dialing (#631).
+var ErrLocalGroupMemberInvalidInput = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorInvalidInput}
 
 // ErrLocalGroupMemberUnknown is a sentinel for unmapped errors.
 var ErrLocalGroupMemberUnknown = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnknown}
@@ -230,10 +244,14 @@ type ClientLocalGroupMember interface {
 	// the resulting *LocalGroupMemberState. An empty Get after a successful
 	// Add is a hard ErrLocalGroupMemberUnresolvable (F01), never a
 	// minimal-state fallback.
+	// A malformed group SID is rejected Go-side with
+	// ErrLocalGroupMemberInvalidInput before any dial (#631).
 	Add(ctx context.Context, input LocalGroupMemberInput) (*LocalGroupMemberState, error)
 
 	// Remove removes the member identified by memberSID from the group.
 	// Treats "member not found" and "group not found" as success (idempotent).
+	// A malformed group or member SID is rejected Go-side with
+	// ErrLocalGroupMemberInvalidInput before any dial (#631).
 	Remove(ctx context.Context, groupSID string, memberSID string) error
 
 	// Get returns the observed state of the membership.
@@ -243,6 +261,8 @@ type ClientLocalGroupMember interface {
 	//   (nil, nil)                    — membership absent; group exists (EC-4 drift).
 	//   (nil, ErrLocalGroupMemberGroupNotFound) — group absent (EC-5 drift).
 	//   (nil, ErrLocalGroupMemberEnumerationFailed) — total read failure (#561).
+	//   (nil, ErrLocalGroupMemberInvalidInput) — malformed SID argument,
+	//     rejected before any dial (#631).
 	Get(ctx context.Context, groupSID string, memberSID string) (*LocalGroupMemberState, error)
 
 	// List returns all current members of the group, applying the three-tier
@@ -251,5 +271,7 @@ type ClientLocalGroupMember interface {
 	// empty list, which is reserved for a tier that authoritatively
 	// reports no members.
 	// Returns (nil, ErrLocalGroupMemberGroupNotFound) when the group is absent.
+	// A malformed group SID is rejected Go-side with
+	// ErrLocalGroupMemberInvalidInput before any dial (#631).
 	List(ctx context.Context, groupSID string) ([]*LocalGroupMemberState, error)
 }
