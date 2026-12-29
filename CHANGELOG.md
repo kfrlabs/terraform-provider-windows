@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Provider `active_directory` block (#630): the shared AD error
+  classifier no longer treats a bare `1326` digit sequence as a logon
+  failure. `\b1326\b` (mirroring the domain-membership classifier)
+  matches only a standalone Win32 1326 token, so messages embedding
+  the digits in an identity (`CN=svc-13260`), a longer number
+  (`21326`) or a host name (`dc1326`) now fall through to their correct
+  kind (e.g. `not_found`) instead of claiming `authentication_failed`;
+  `error 1355` / `error 1753` gained the same trailing word boundary.
+  Genuine logon-failure wording, a standalone `1326` and `0x8007052e`
+  still classify as `authentication_failed`.
 - `windows_file_acl` (#629): duplicate `access_rule` detection no
   longer keys on the raw identity spelling. Well-known trustee
   spellings (`BUILTIN\Administrators`, `Administrators`,
