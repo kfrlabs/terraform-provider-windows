@@ -56,8 +56,9 @@ All notable changes to this project will be documented in this file.
   of the host name is not managed, because Windows canonicalizes
   NetBIOS names and the provider cannot distinguish that from an
   out-of-band case-only rename. A case-only rename is accepted drift
-  (state keeps the prior spelling, `current_name`/`pending_name`
-  carry the live spelling, no corrective rename is planned), but
+  (state keeps the prior spelling, `pending_name` carries the
+  live spelling while `current_name` keeps the active one until a
+  reboot, no corrective rename is planned), but
   refresh now emits a warning when the live pending spelling differs
   from state only by case and is not Windows' canonical uppercase
   form, so the divergence is observable. The normal F01 path

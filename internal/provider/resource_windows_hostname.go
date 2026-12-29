@@ -140,7 +140,7 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 			"This resource never reboots the host \u2014 it surfaces `pending_name` and `reboot_pending` so an operator (or a downstream `null_resource` / `windows_reboot`) can orchestrate the reboot.\n\n" +
 			"**Scope (v1):** workgroup machines only. Domain-joined machines are rejected at runtime (EC-5). The Terraform resource ID is anchored on `machine_id` (HKLM MachineGuid), not on the hostname, so the ID survives renames and detects machine replacement out-of-band.\n\n" +
 			"**Destroy is a no-op:** a Windows machine cannot exist without a hostname; `terraform destroy` only removes the resource from state.\n\n" +
-			"**Casing contract (EC-2, #628):** `name` comparison is **case-insensitive** and the exact casing of the host name is **not managed**. Windows canonicalizes NetBIOS names (read-back is typically uppercase), so this resource cannot distinguish its own Terraform-driven rename from an out-of-band case-only rename, and never plans a corrective rename for a case-only difference. A case-only out-of-band rename is therefore accepted drift: state `name` keeps the prior spelling, `current_name`/`pending_name` carry the live spelling, and the plan stays empty. When the live pending spelling differs from the state spelling only by case — and is not Windows' canonical uppercase form — refresh emits a warning so the divergence is at least observable.",
+			"**Casing contract (EC-2, #628):** `name` comparison is **case-insensitive** and the exact casing of the host name is **not managed**. Windows canonicalizes NetBIOS names (read-back is typically uppercase), so this resource cannot distinguish its own Terraform-driven rename from an out-of-band case-only rename, and never plans a corrective rename for a case-only difference. A case-only out-of-band rename is therefore accepted drift: state `name` keeps the prior spelling, `pending_name` carries the live spelling (`current_name` keeps the active spelling until a reboot), and the plan stays empty. When the live pending spelling differs from the state spelling only by case — and is not Windows' canonical uppercase form — refresh emits a warning so the divergence is at least observable.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -160,7 +160,7 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 					"  * alphanumeric + hyphen only\n" +
 					"  * cannot start or end with a hyphen\n" +
 					"  * cannot be purely numeric\n\n" +
-					"Comparison against `current_name` / `pending_name` is **case-insensitive** (idempotency, EC-2). Exact casing is **not managed**: Windows canonicalizes NetBIOS names (read-back is typically uppercase), so a case-only out-of-band rename is accepted drift — no corrective rename is planned for a case-only difference, state `name` keeps the prior spelling, and `current_name`/`pending_name` carry the live spelling (#628).",
+					"Comparison against `current_name` / `pending_name` is **case-insensitive** (idempotency, EC-2). Exact casing is **not managed**: Windows canonicalizes NetBIOS names (read-back is typically uppercase), so a case-only out-of-band rename is accepted drift — no corrective rename is planned for a case-only difference, state `name` keeps the prior spelling, `pending_name` carries the live spelling (`current_name` keeps the active spelling until a reboot) (#628).",
 				Validators: []validator.String{
 					stringvalidator.LengthBetween(1, 15),
 					stringvalidator.RegexMatches(netbiosNameRegex,
@@ -543,7 +543,8 @@ func (r *windowsHostnameResource) Read(ctx context.Context, req resource.ReadReq
 			"Hostname casing differs only by case (accepted drift)",
 			fmt.Sprintf("The live pending computer name %q differs from the state name %q only by case. "+
 				"windows_hostname compares names case-insensitively and does not manage exact casing, so this case-only divergence is accepted drift: no corrective rename will be planned, and state keeps the prior spelling. "+
-				"current_name/pending_name carry the live spelling if downstream consumers need it.",
+				"pending_name carries the live spelling (current_name keeps the active spelling until a reboot) if downstream consumers need it. "+
+				"This warning repeats on every refresh while the divergence persists; to silence it, rename the host back or align the configured casing with the live spelling and apply a force toggle.",
 				live.PendingName, state.Name.ValueString()),
 		)
 	}
