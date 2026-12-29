@@ -222,6 +222,25 @@ func TestLocalGroupMemberSchema_HasAllAttributes(t *testing.T) {
 	}
 }
 
+// #631 attempt 2 (audit HIGH): the schema MarkdownDescription must document
+// the invalid_input kind for malformed state/import SIDs and the
+// terraform state rm remedy — previously it lived only in the CHANGELOG.
+func TestLocalGroupMemberSchema_MalformedSIDInvalidInput631(t *testing.T) {
+	s := windowsLocalGroupMemberSchemaDefinition(context.Background())
+	for _, want := range []string{
+		"Malformed SIDs in state",
+		"`invalid_input`",
+		"before any host contact",
+		"destroy also fails closed",
+		"terraform state rm",
+		"re-import with a valid SID",
+	} {
+		if !strings.Contains(s.MarkdownDescription, want) {
+			t.Errorf("schema MarkdownDescription missing %q (audit HIGH #631 attempt 2)", want)
+		}
+	}
+}
+
 func TestLocalGroupMemberSchema_GroupIsRequired_ForceNew(t *testing.T) {
 	s := windowsLocalGroupMemberSchemaDefinition(context.Background())
 	attr, ok := s.Attributes["group"].(rschema.StringAttribute)
