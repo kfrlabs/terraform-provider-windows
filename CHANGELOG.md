@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_scheduled_task` / `windows_service` (#626): refresh no
+  longer treats a failed host read as "does not exist". The scheduled
+  task read only maps a genuine not-found (`ObjectNotFound` CIM query)
+  to absence, and the service read now runs `Get-Service
+  -ErrorAction Stop`, mapping only the genuine not-found signatures to
+  absence and erroring on anything else. A transient Task Scheduler,
+  SCM or RPC failure during plan now returns an error diagnostic
+  and preserves prior state instead of silently dropping the resource
+  and proposing a recreate. Genuine deletions are still detected as
+  absence and removed from state (EC-2).
 - `windows_scheduled_task` (#625): changing `principal.user_id` (or
   switching `principal.logon_type` to `Password`) without bumping
   `password_wo_version` used to re-register the task passwordlessly

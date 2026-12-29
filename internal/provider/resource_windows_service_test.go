@@ -939,6 +939,40 @@ func TestRead_Handler_ClientError(t *testing.T) {
 	}
 }
 
+// TestRead_Handler_ErrorPreservesState_Issue626: a non-not-found Read error
+// must surface a diagnostic and leave prior state untouched (no
+// RemoveResource), unlike the EC-2 genuine-absence case above.
+func TestRead_Handler_ErrorPreservesState_Issue626(t *testing.T) {
+	fake := &fakeSvcClient{readErr: winclient.NewServiceError(
+		winclient.ServiceErrorUnknown, "RPC server unavailable", nil, nil)}
+	r := &windowsServiceResource{svc: fake}
+	schemaDef := windowsServiceSchemaDefinition(context.Background())
+	priorState := tfsdk.State{
+		Schema: schemaDef,
+		Raw: svcObj(map[string]tftypes.Value{
+			"id":   tftypes.NewValue(tftypes.String, "svc"),
+			"name": tftypes.NewValue(tftypes.String, "svc"),
+		}),
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: priorState.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: priorState}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag on read failure")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatal("#626: read error must preserve prior state, got removed (null) state")
+	}
+	var got windowsServiceModel
+	if d := resp.State.Get(context.Background(), &got); d.HasError() {
+		t.Fatalf("preserved state must decode: %v", d)
+	}
+	if got.ID.ValueString() != "svc" || got.Name.ValueString() != "svc" {
+		t.Errorf("preserved state identity = %q/%q, want svc/svc", got.ID.ValueString(), got.Name.ValueString())
+	}
+}
+
 func TestUpdate_Handler_HappyPath(t *testing.T) {
 	fake := &fakeSvcClient{updateOut: stateOK()}
 	r := &windowsServiceResource{svc: fake}

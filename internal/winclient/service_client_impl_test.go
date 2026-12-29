@@ -1352,3 +1352,70 @@ func TestUpdate_PSGuardEnvelope_MapsToInvalidParameter_Issue624(t *testing.T) {
 		t.Errorf("mapped error leaks the password: %s", err.Error())
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Read classification (issue #626): Get-Service -ErrorAction Stop; only the
+// genuine not-found signature returns $null, anything else throws into the
+// caller's Classify/Emit-Err so prior state survives.
+// -----------------------------------------------------------------------------
+
+func TestReadServiceStateClassification_Issue626(t *testing.T) {
+	for _, needle := range []string{
+		"Get-Service -Name $Name -ErrorAction Stop",
+		"ObjectNotFound",
+		"NoServiceFoundForGivenName",
+		"Cannot find any service",
+		"throw",
+	} {
+		if !strings.Contains(psReadStateBody, needle) {
+			t.Errorf("psReadStateBody must contain %q", needle)
+		}
+	}
+	if strings.Contains(psReadStateBody, "Get-Service -Name $Name -ErrorAction SilentlyContinue") {
+		t.Error("Read-ServiceState must not suppress Get-Service errors with SilentlyContinue (#626)")
+	}
+	// The not-found return precedes the sc.exe qc 1060 handling, and the
+	// throw of other failures is inside the same catch block.
+	iSvc := strings.Index(psReadStateBody, "Get-Service -Name $Name -ErrorAction Stop")
+	iNotFound := -1
+	iThrow := -1
+	if iSvc >= 0 {
+		if rel := strings.Index(psReadStateBody[iSvc:], "NoServiceFoundForGivenName"); rel >= 0 {
+			iNotFound = iSvc + rel
+		}
+		if rel := strings.Index(psReadStateBody[iSvc:], "\n    throw\n"); rel >= 0 {
+			iThrow = iSvc + rel
+		}
+	}
+	if iSvc < 0 || iNotFound <= iSvc || iThrow <= iNotFound {
+		t.Errorf("classification order wrong: get@%d notFound@%d throw@%d", iSvc, iNotFound, iThrow)
+	}
+}
+
+// TestServiceRead_ErrEnvelopeNotAbsence_Issue626 proves the Go side: a
+// non-not-found read failure surfaces as a typed error, never (nil, nil);
+// the genuine not-found envelope still maps to (nil, nil) (EC-2).
+func TestServiceRead_ErrEnvelopeNotAbsence_Issue626(t *testing.T) {
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return errEnvelope(t, "unknown", "RPC server unavailable (0x800706BA)"), "", nil
+	})()
+	s := NewServiceClient(newTestClient(t))
+	st, err := s.Read(context.Background(), "svc")
+	if err == nil {
+		t.Fatal("Read must return an error for a non-not-found host failure, got (nil, nil)")
+	}
+	if st != nil {
+		t.Errorf("state = %+v, want nil alongside the error", st)
+	}
+	if !IsServiceError(err, ServiceErrorUnknown) {
+		t.Errorf("error kind = %v, want unknown (%v)", err, err)
+	}
+
+	defer stubRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return okEnvelope(t, nil), "", nil
+	})()
+	st, err = s.Read(context.Background(), "svc")
+	if err != nil || st != nil {
+		t.Errorf("genuine absence must stay (nil, nil) (EC-2), got (%v, %v)", st, err)
+	}
+}

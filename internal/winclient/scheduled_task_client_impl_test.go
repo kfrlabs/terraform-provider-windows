@@ -1990,3 +1990,59 @@ func TestStPayloadToState_NormalizesBoundaryOffset(t *testing.T) {
 		t.Errorf("NextRunTime = %q, want 2026-02-01T00:00:00Z", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Read classification (issue #626): only genuine not-found maps to $null;
+// every other Get-ScheduledTask failure Emit-Errs so prior state survives.
+// ---------------------------------------------------------------------------
+
+func TestReadTaskStateClassification_Issue626(t *testing.T) {
+	start := strings.Index(psSTHeader, "function Read-TaskState")
+	end := strings.Index(psSTHeader, "function Ensure-TaskFolder")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatal("Read-TaskState function not found in psSTHeader")
+	}
+	body := psSTHeader[start:end]
+	for _, needle := range []string{
+		"ObjectNotFound",
+		"CmdletizationQuery_NotFound",
+		"No matching MSFT_ScheduledTask objects found",
+		"Emit-Err 'permission_denied'",
+		"Emit-Err 'unknown' $msg @{ task_name = $TaskName; task_path = $TaskPath }",
+	} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("Read-TaskState must contain %q", needle)
+		}
+	}
+	// Exactly two $null emits remain: the not-found catch branch and the
+	// null-task guard. The old default-to-absent third emit is gone.
+	if n := strings.Count(body, "Emit-OK $null"); n != 2 {
+		t.Errorf("Read-TaskState Emit-OK $null count = %d, want 2 (not-found branch + null-task guard)", n)
+	}
+	// Classification order: not-found before permission before unknown.
+	iNotFound := strings.Index(body, "ObjectNotFound")
+	iPerm := strings.Index(body, "Emit-Err 'permission_denied'")
+	iUnknown := strings.Index(body, "Emit-Err 'unknown'")
+	if iNotFound < 0 || iPerm <= iNotFound || iUnknown <= iPerm {
+		t.Errorf("classification order wrong: notFound@%d perm@%d unknown@%d", iNotFound, iPerm, iUnknown)
+	}
+}
+
+// TestScheduledTaskRead_ErrEnvelopeNotAbsence_Issue626 proves the Go side:
+// a non-not-found read failure surfaces as a typed error, never (nil, nil).
+func TestScheduledTaskRead_ErrEnvelopeNotAbsence_Issue626(t *testing.T) {
+	defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return stErrEnvelope(t, "unknown", "CIM query failed (0x800706BA)"), "", nil
+	})()
+	c := newSTTestClient(t)
+	st, err := c.Read(context.Background(), `\MyTask`)
+	if err == nil {
+		t.Fatal("Read must return an error for a non-not-found host failure, got (nil, nil)")
+	}
+	if st != nil {
+		t.Errorf("state = %+v, want nil alongside the error", st)
+	}
+	if !IsScheduledTaskError(err, ScheduledTaskErrorUnknown) {
+		t.Errorf("error kind = %v, want unknown (%v)", err, err)
+	}
+}

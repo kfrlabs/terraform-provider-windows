@@ -165,7 +165,28 @@ func mapKind(k string) ServiceErrorKind {
 // ok=true / data=null so the caller can surface ErrServiceNotFound.
 const psReadStateBody = `
 function Read-ServiceState([string]$Name) {
-  $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+  # #626: -ErrorAction Stop with explicit not-found classification.
+  # Verified on Server 2025 (build 26100): absent service raises
+  # ObjectNotFound / NoServiceFoundForGivenName with message
+  # "Cannot find any service with service name '<name>'." Only that
+  # failure returns $null (the EC-2 state-removal signal, mirroring
+  # the sc.exe qc 1060 handling below); any other Get-Service failure
+  # throws so the caller's Classify/Emit-Err preserves prior state
+  # instead of silently treating the service as gone.
+  $svc = $null
+  try {
+    $svc = Get-Service -Name $Name -ErrorAction Stop
+  } catch {
+    $cat = ''
+    try { $cat = [string]$_.CategoryInfo.Category } catch {}
+    $fqid = ''
+    try { $fqid = [string]$_.FullyQualifiedErrorId } catch {}
+    $msg = $_.Exception.Message
+    if ($cat -eq 'ObjectNotFound' -or $fqid -match '^NoServiceFoundForGivenName' -or $msg -match 'Cannot find any service') {
+      return $null
+    }
+    throw
+  }
   if (-not $svc) { return $null }
 
   # sc.exe qc
