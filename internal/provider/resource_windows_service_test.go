@@ -2651,6 +2651,16 @@ func TestUpdate_ChangedToNonBuiltinWithoutPassword_FailsClosed_Issue624(t *testi
 			priorLegacyPW:   svc624Ptr("old-secret"),
 			observedAccount: `WIN01\svc-app`,
 		},
+		{
+			// LOW-1 (review round 3): trimming the plan account before the
+			// built-in check must not weaken the guard — a padded
+			// non-built-in spelling is still non-built-in after trim and
+			// still fails closed passwordlessly.
+			name:            "padded non-built-in domain account, no password anywhere (LOW-1 trim must not weaken)",
+			planAccount:     svc624Ptr(` DOMAIN\svc-app `),
+			priorAccount:    svc624Ptr(`LocalSystem`),
+			observedAccount: `DOMAIN\svc-app`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2838,6 +2848,108 @@ func TestUpdate_ChangedToBuiltinWithoutPassword_Forwarded_Issue624(t *testing.T)
 			m := svc624StateModel(t, resp)
 			if m.ServiceAccount.ValueString() != c.observedAccount {
 				t.Errorf("state account = %q, want observed %q", m.ServiceAccount.ValueString(), c.observedAccount)
+			}
+		})
+	}
+}
+
+// TestUpdate_PaddedBuiltinWithoutPassword_Forwarded_Issue624 (LOW-1, review
+// round 3): changing TO a built-in account spelled with leading/trailing
+// padding (and case variants) must be recognised as built-in after the
+// provider trims the plan account, and forwarded passwordlessly TRIMMED —
+// no fail-closed diagnostic, exactly one client Update call. Without the
+// trim, " LocalSystem" spuriously failed the built-in regex (anchored at
+// string start) while "LocalSystem " passed via the $ anchor.
+func TestUpdate_PaddedBuiltinWithoutPassword_Forwarded_Issue624(t *testing.T) {
+	cases := []struct {
+		name            string
+		planAccount     string
+		priorAccount    string
+		wantForwarded   string // TrimSpace(planAccount): case preserved, padding gone
+		observedAccount string // what the fake host reports back (SCM-normalised)
+	}{
+		{"leading-padded LocalSystem", " LocalSystem", `DOMAIN\svc-app`, "LocalSystem", "LocalSystem"},
+		{"trailing-padded LocalSystem", "LocalSystem ", `DOMAIN\svc-app`, "LocalSystem", "LocalSystem"},
+		{"padded both sides, lower-case localsystem", " localsystem ", `DOMAIN\svc-app`, "localsystem", "LocalSystem"},
+		{"leading-padded NT AUTHORITY NetworkService", ` NT AUTHORITY\NetworkService`, `DOMAIN\svc-app`, `NT AUTHORITY\NetworkService`, `NT AUTHORITY\NetworkService`},
+		{"trailing-padded NT AUTHORITY NetworkService case variant", `nt authority\networkservice `, `DOMAIN\svc-app`, `nt authority\networkservice`, `NT AUTHORITY\NetworkService`},
+		{"padded NT AUTHORITY SYSTEM case variant (host normalises observed to LocalSystem)", ` NT AUTHORITY\SYSTEM `, `WIN01\svc-app`, `NT AUTHORITY\SYSTEM`, "LocalSystem"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tc := svc624UpdateCase{
+				name:            c.name,
+				planAccount:     svc624Ptr(c.planAccount),
+				priorAccount:    svc624Ptr(c.priorAccount),
+				observedAccount: c.observedAccount,
+			}
+			fake, resp := runSvc624Update(t, tc)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("padded built-in target must not fail closed (LOW-1): diags: %v", resp.Diagnostics)
+			}
+			if fake.updateCalls != 1 {
+				t.Fatalf("Update calls = %d, want exactly 1 (padded built-in forwarded)", fake.updateCalls)
+			}
+			if fake.updateIn.ServiceAccount != c.wantForwarded {
+				t.Errorf("forwarded account = %q, want trimmed %q (padding stripped, case preserved)", fake.updateIn.ServiceAccount, c.wantForwarded)
+			}
+			if fake.updateIn.ServicePassword != "" {
+				t.Errorf("no password must be sent for a built-in target, got %q", fake.updateIn.ServicePassword)
+			}
+			m := svc624StateModel(t, resp)
+			if m.ServiceAccount.ValueString() != c.observedAccount {
+				t.Errorf("state account = %q, want observed %q", m.ServiceAccount.ValueString(), c.observedAccount)
+			}
+		})
+	}
+}
+
+// TestUpdate_PasswordSentEmptyAccount_FailsClosed_Issue624 (LOW-3, review
+// round 3): when a password WILL be sent on this apply (wo version bump, or
+// legacy password change) but service_account resolves to "" in BOTH plan
+// and prior state, Update must fail closed with an AddAttributeError on
+// service_account BEFORE any client call. Forwarding "" with a password
+// would make the winclient skip both credential branches — success while
+// the rotation silently never happens (and the version marker advances).
+func TestUpdate_PasswordSentEmptyAccount_FailsClosed_Issue624(t *testing.T) {
+	cases := []svc624UpdateCase{
+		{
+			name:            "wo version bump with password, plan and prior account both empty",
+			planAccount:     svc624Ptr(""),
+			priorAccount:    svc624Ptr(""),
+			wo:              svc624Ptr("rotated-wo-secret-624"),
+			planVer:         svc624Ptr(int64(2)),
+			priorVer:        svc624Ptr(int64(1)),
+			useConfig:       true,
+			observedAccount: "",
+		},
+		{
+			name:            "legacy password changed, plan and prior account both empty",
+			planAccount:     svc624Ptr(""),
+			priorAccount:    svc624Ptr(""),
+			planLegacyPW:    svc624Ptr("rotated-legacy-secret"),
+			priorLegacyPW:   svc624Ptr("old-legacy-secret"),
+			observedAccount: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, resp := runSvc624Update(t, tc)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("expected LOW-3 fail-closed error, got none (updateIn=%+v)", fake.updateIn)
+			}
+			d, ok := svc624DiagOnPath(resp, "service_account")
+			if !ok {
+				t.Fatalf("expected an error diagnostic on service_account, got: %s", diagSummary(resp.Diagnostics))
+			}
+			if !strings.Contains(d.Summary(), "service_account is required when a password is sent") {
+				t.Errorf("summary = %q, want the LOW-3 fail-closed summary", d.Summary())
+			}
+			if !strings.Contains(d.Detail(), "fail-closed") || !strings.Contains(d.Detail(), "silently no-op") {
+				t.Errorf("detail must explain the fail-closed silent-no-op rationale: %q", d.Detail())
+			}
+			if fake.updateCalls != 0 {
+				t.Errorf("client Update must NEVER be called when a password is sent with an empty resolved account, got %d calls (input %+v)", fake.updateCalls, fake.updateIn)
 			}
 		})
 	}
