@@ -122,6 +122,14 @@ func (r *windowsIISBindingResource) Schema(ctx context.Context, _ resource.Schem
 // ip_address, port, host_header) are ForceNew; require_sni,
 // certificate_thumbprint and certificate_store_name are updated in place;
 // binding_information is Computed (the canonical "IP:port:hostheader").
+//
+// #632 decision — no computed ssl_flags attribute on this resource: only
+// bit 0 is managed (require_sni), unmanaged bits above it are preserved
+// silently on Update by the winclient derivation, and the full observed
+// value is already exposed read-only by the windows_iis_binding data
+// source (ssl_flags). Adding a Computed attribute here would change the
+// state shape and require a docs regeneration for no managed meaning,
+// so the resource deliberately keeps modelling bit 0 only.
 func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 	return schema.Schema{
 		MarkdownDescription: "Manages one IIS binding on a site on a remote Windows host via SSH and PowerShell " +

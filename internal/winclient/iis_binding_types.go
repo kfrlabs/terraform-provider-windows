@@ -379,6 +379,26 @@ func IISBindingSslFlags(requireSNI bool) int64 {
 // value carries the SNI bit.
 func IISBindingRequireSNIFromSslFlags(flags int64) bool { return flags&1 != 0 }
 
+// IISBindingEffectiveSslFlags derives the SslFlags value an Update re-add
+// must write from the observed flags and the managed require_sni setting
+// (#632): sslFlags is a bitfield and only bit 0 is managed here, so every
+// unmanaged bit above bit 0 (e.g. the central-certificate-store bit) is
+// preserved from oldFlags — require_sni=true yields (old &^ 1) | 1,
+// require_sni=false yields old &^ 1, and a nil requireSNI (unmanaged)
+// keeps oldFlags bit-for-bit. It mirrors the $NewFlags derivation in the
+// Update script (iis_binding.go); Create never uses it because a new
+// binding has no observed flags and always gets exactly 0/1 via
+// IISBindingSslFlags.
+func IISBindingEffectiveSslFlags(oldFlags int64, requireSNI *bool) int64 {
+	if requireSNI == nil {
+		return oldFlags
+	}
+	if *requireSNI {
+		return (oldFlags &^ 1) | 1
+	}
+	return oldFlags &^ 1
+}
+
 // ---------------------------------------------------------------------------
 // Import ID helpers (ResolveVolumeImportID-style)
 // ---------------------------------------------------------------------------
@@ -469,7 +489,11 @@ type IISBindingState struct {
 // SiteName, Protocol, IPAddress, Port and HostHeader identify the binding
 // (all ForceNew on the provider side): Update never changes them and only
 // applies RequireSNI plus the certificate pair in place. A nil
-// RequireSNI means "unmanaged" (leave SslFlags untouched); a nil
+// RequireSNI means "unmanaged" on Update — the observed SslFlags are
+// kept bit-for-bit, unmanaged bits above bit 0 included (#632, via the
+// script-side sentinel in bindingScriptVars); on Create there is no
+// observed binding to preserve from, so nil maps to 0 (no SNI) and new
+// bindings always get exactly 0/1. A nil
 // CertificateThumbprint means "no certificate change" on Update and "no
 // certificate" on Create. CertificateStoreName is honoured only alongside
 // a thumbprint (default "My").
@@ -573,7 +597,10 @@ type WindowsIISBindingClient interface {
 
 	// Update applies only the in-place fields (RequireSNI plus the
 	// certificate pair) to the named binding and returns the read-back
-	// state. A missing site or binding yields site_not_found/not_found.
+	// state. Unmanaged SslFlags bits above bit 0 are preserved from the
+	// observed binding (#632); a nil RequireSNI leaves SslFlags
+	// bit-for-bit unchanged. A missing site or binding yields
+	// site_not_found/not_found.
 	Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Delete removes the certificate binding (when https) and then the

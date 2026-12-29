@@ -15,7 +15,9 @@
 // certificate/SNI pair in one script (identity fields are ForceNew and are
 // never re-written; a detach clears the SSL certificate first so the
 // re-added binding cannot re-inherit it; same applicationHost.config
-// removal fallback as Delete). Delete removes the SSL certificate first
+// removal fallback as Delete). The re-add derives its SslFlags from the
+// observed flags ((old &^ 1) | managed bit, #632), so unmanaged bits
+// above bit 0 survive an in-place update. Delete removes the SSL certificate first
 // and then the binding (with a lock-tolerant applicationHost.config
 // fallback when the cmdlet's own host-header match cannot find a resolved
 // target) and verifies the removal by re-resolving the binding; a missing
@@ -836,11 +838,27 @@ func parseIISBindingState(op, site string, data json.RawMessage) (*IISBindingSta
 	}, nil
 }
 
+// iisBindingSslFlagsUnmanaged is the script-side sentinel
+// bindingScriptVars renders as $SslFlags = -1 when RequireSNI is nil on
+// a path that permits it (Update only, #632): the Update script keeps
+// the observed $OldFlags bit-for-bit instead of writing the sentinel
+// itself. It must never reach New-WebBinding — Create has no observed
+// flags to preserve and always writes exactly 0/1.
+const iisBindingSslFlagsUnmanaged int64 = -1
+
 // bindingScriptVars renders the shared $Name/$Protocol/$BindingInfo/
 // $WantedIP/$WantedHost/$Port/$SslFlags/$Thumb/$Store assignments for the
 // mutating scripts. Thumb is "" when no certificate is desired; Store
-// defaults to My then.
-func bindingScriptVars(in IISBindingInput, excludeSelf bool) string {
+// defaults to My then. $SslFlags carries only the managed SNI bit (0/1),
+// except when allowUnmanaged is set (Update) and RequireSNI is nil: then
+// it carries the iisBindingSslFlagsUnmanaged sentinel and the Update
+// script keeps $OldFlags verbatim (#632). Create passes
+// allowUnmanaged=false, so a nil RequireSNI there maps to 0 and new
+// bindings still get exactly 0/1. The provider always forwards a
+// non-nil RequireSNI for a known plan value, so the sentinel only
+// reaches the host for an unknown-at-plan SNI (or a direct client
+// caller honouring the documented nil contract).
+func bindingScriptVars(in IISBindingInput, excludeSelf bool, allowUnmanaged bool) string {
 	thumb := ""
 	if in.CertificateThumbprint != nil {
 		if norm, err := NormalizeIISBindingThumbprint(*in.CertificateThumbprint); err == nil {
@@ -853,9 +871,12 @@ func bindingScriptVars(in IISBindingInput, excludeSelf bool) string {
 			store = canon
 		}
 	}
-	var sni bool
-	if in.RequireSNI != nil {
-		sni = *in.RequireSNI
+	sslFlags := int64(0)
+	switch {
+	case in.RequireSNI != nil:
+		sslFlags = IISBindingSslFlags(*in.RequireSNI)
+	case allowUnmanaged:
+		sslFlags = iisBindingSslFlagsUnmanaged
 	}
 	ip, _ := NormalizeIISBindingIPAddress(in.IPAddress)
 	protocol, _ := CanonicalizeIISBindingProtocol(in.Protocol)
@@ -878,7 +899,7 @@ $ExcludeSelf = %s
 		psQuote(ip),
 		psQuote(host),
 		in.Port,
-		IISBindingSslFlags(sni),
+		sslFlags,
 		psQuote(thumb),
 		psQuote(store),
 		psBoolLiteral(excludeSelf),
@@ -966,7 +987,7 @@ func (b *IISBindingClient) Create(ctx context.Context, in IISBindingInput) (*IIS
 	}
 	// NOTE: $siteNames/$allBound come from the scan fragment, which must
 	// run after Ensure-IIS (it needs the WebAdministration drive).
-	script := bindingScriptVars(in, false) + `
+	script := bindingScriptVars(in, false, false) + `
 if (-not (Ensure-IIS)) { return }
 ` + iisBindingScanFragment + `
 if (-not ($siteNames -contains $Name)) {
@@ -1340,6 +1361,14 @@ try {
 // the cmdlet bind — so a good re-add on a hostile header reports success
 // instead of a Value-range failure, and a read that cannot determine the
 // certificate state fails loud instead of projecting an empty thumbprint).
+// #632: the re-add SslFlags derive from the observed $OldFlags captured
+// by the scan — ($OldFlags -band (-bnot 1)) -bor managed bit — in the
+// cmdlet re-add, the XML fallback insert and the verification default
+// alike, so unmanaged bits above bit 0 (e.g. the central certificate
+// store bit) survive a certificate/SNI update; a nil RequireSNI
+// (sentinel $SslFlags = -1 via bindingScriptVars) keeps $OldFlags
+// bit-for-bit. The failed-re-add restore already re-writes $OldFlags
+// verbatim and is unchanged.
 // When the re-add fails
 // the previous binding is restored best-effort and the original error is
 // returned.
@@ -1361,7 +1390,7 @@ func (b *IISBindingClient) Update(ctx context.Context, in IISBindingInput) (*IIS
 	// "Cannot find drive. A drive with the name 'IIS' does not exist"
 	// (aggressive CLI campaign, 2026-11-17: every binding update issued
 	// as the first IIS call of a provider process failed this way).
-	script := bindingScriptVars(in, true) + `
+	script := bindingScriptVars(in, true, true) + `
 if (-not (Ensure-IIS)) { return }
 ` + iisBindingScanFragment + `
 if (-not ($siteNames -contains $Name)) {
@@ -1377,6 +1406,17 @@ $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
+# #632: sslFlags is a bitfield and this resource manages only bit 0
+# (require_sni). Derive the re-add flags from the observed $OldFlags so
+# unmanaged bits above bit 0 (e.g. the central certificate store bit)
+# survive an in-place certificate/SNI update: a managed update replaces
+# only bit 0, a nil RequireSNI (script sentinel $SslFlags = -1) keeps
+# $OldFlags bit-for-bit. $NewFlags feeds the cmdlet re-add, the XML
+# fallback insert and the verification default below; folding it back
+# into $SslFlags keeps the shared pre-check fragments (which read
+# $SslFlags) on the effective value.
+if ($SslFlags -lt 0) { $NewFlags = $OldFlags } else { $NewFlags = ($OldFlags -band (-bnot 1)) -bor $SslFlags }
+$SslFlags = $NewFlags
 # F20/F12 phase tag (update): the two catches below share one step shape
 # across detach-clear, remove and re-add. The tag names the throwing phase
 # in the step string without changing any trigger, classification or retry:
@@ -1557,11 +1597,11 @@ try {
     # Input-format errors) even though $mine was resolved via the
     # parsed-tuple match. On those trigger signatures the binding is inserted
     # via a direct applicationHost.config edit (same parsed tuple, same
-    # SslFlags); otherwise the original error is rethrown and the existing
+    # $NewFlags — #632); otherwise the original error is rethrown and the existing
     # $OldFlags/$OldThumb restore below keeps the non-destructive guarantee
     # (old binding intact if the re-add fails).
     try {
-      New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
+      New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $NewFlags -ErrorAction Stop
     } catch {
       $reAddErr = [string]$_.Exception.Message
       if ($reAddErr -match 'Cannot find binding|was not found|Cannot find path|Value does not fall within the expected range|Input string was not in a correct format') {
@@ -1582,7 +1622,7 @@ try {
             $newBe = $reCfgXml.CreateElement('binding')
             $newBe.SetAttribute('protocol', $Protocol)
             $newBe.SetAttribute('bindingInformation', $BindingInfo)
-            $newBe.SetAttribute('sslFlags', "$SslFlags")
+            $newBe.SetAttribute('sslFlags', "$NewFlags")
             [void]$reSite.bindings.AppendChild($newBe)
             $reSaveAttempts = 0
             $reSaved = $false
@@ -1658,7 +1698,7 @@ try {
       } elseif ($freshHostile) {
         # B1: gate the skip on non-SNI, or on an SNI hostname match when the
         # SslBindings entry exposes one; otherwise fail loud (see above).
-        $sniWantedUpdate = (([int]$SslFlags -band 1) -ne 0)
+        $sniWantedUpdate = (([int]$NewFlags -band 1) -ne 0)
         $boundOk = $false
         foreach ($s in @(Get-ChildItem 'IIS:\SslBindings' -ErrorAction SilentlyContinue)) {
           if ($null -eq $s) { continue }
@@ -1713,7 +1753,7 @@ try {
       [xml]$vCfgXml = Get-Content -Path $vCfgPath -Raw -ErrorAction Stop
       $vSite = @($vCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
       $vFound = $false
-      $vFlags = $SslFlags
+      $vFlags = $NewFlags
       if ($vSite -and $vSite.bindings -and $vSite.bindings.binding) {
         foreach ($vBe in @($vSite.bindings.binding)) {
           $vParts = Get-BindingParts ([string]$vBe.bindingInformation)
