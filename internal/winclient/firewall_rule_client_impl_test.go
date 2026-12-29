@@ -1343,22 +1343,58 @@ func TestFirewallUpdate_ReadBackNotFound_ReturnsSyntheticState(t *testing.T) {
 }
 
 func TestFirewallUpdate_PreMutationFailures_ReturnNilState(t *testing.T) {
-	// C3 on Update: read-only store is refused before any script runs.
-	fw := frNewClient(t)
-	input := FirewallRuleInput{
-		Name:        "tfacc-633-rule",
-		DisplayName: "TFACC 633 Rule",
-		Direction:   "Inbound",
-		Action:      "Allow",
-		PolicyStore: "RSOP",
-	}
-	state, err := fw.Update(context.Background(), "tfacc-633-rule", "RSOP", input)
-	if !IsFirewallRuleError(err, FirewallRuleErrorReadOnlyStore) {
-		t.Fatalf("expected read_only_store, got %v", err)
-	}
-	if state != nil {
-		t.Errorf("pre-mutation update failure must return nil state, got %+v", state)
-	}
+	// C3 on Update: failures before the update script succeeds persist
+	// nothing — (nil, err) with no mutation dispatched.
+	t.Run("read-only store", func(t *testing.T) {
+		fw := frNewClient(t)
+		input := FirewallRuleInput{
+			Name:        "tfacc-633-rule",
+			DisplayName: "TFACC 633 Rule",
+			Direction:   "Inbound",
+			Action:      "Allow",
+			PolicyStore: "RSOP",
+		}
+		state, err := fw.Update(context.Background(), "tfacc-633-rule", "RSOP", input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorReadOnlyStore) {
+			t.Fatalf("expected read_only_store, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("pre-mutation update failure must return nil state, got %+v", state)
+		}
+	})
+
+	t.Run("management-path guard", func(t *testing.T) {
+		// Mirrors the Create management-guard subtest in
+		// TestFirewallCreate_PreMutationFailures_ReturnNilState: a
+		// covering inbound Block update is refused by the guard
+		// before any script is dispatched (Block-shape classification
+		// probes once and refuses without a prior read).
+		fw := frNewClient(t)
+		runs := 0
+		defer frStubCountingRun([]frResponse{{stdout: frOKNull()}}, &runs)()
+		defer frStubManagementPath(testManagementPath(), nil, nil)()
+		enabled := true
+		input := FirewallRuleInput{
+			Name:        "tfacc-633-rule",
+			DisplayName: "TFACC 633 Rule",
+			Direction:   "Inbound",
+			Action:      "Block",
+			PolicyStore: "PersistentStore",
+			Protocol:    "TCP",
+			Enabled:     &enabled,
+			LocalPort:   []string{"22"}, // probed SSH port: lockout shape
+		}
+		state, err := fw.Update(context.Background(), "tfacc-633-rule", "PersistentStore", input)
+		if !IsFirewallRuleError(err, FirewallRuleErrorMgmtAtRisk) {
+			t.Fatalf("expected management_path_at_risk, got %v", err)
+		}
+		if state != nil {
+			t.Errorf("guard refusal must return nil state, got %+v", state)
+		}
+		if runs != 0 {
+			t.Errorf("guard refusal must precede any script dispatch, ran %d scripts", runs)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

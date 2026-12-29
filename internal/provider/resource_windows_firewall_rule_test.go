@@ -1438,6 +1438,173 @@ func TestFirewallRuleUpdate_ReadBackFailure_PersistsSyntheticState(t *testing.T)
 	}
 }
 
+// TestFirewallRuleUpdate_ReadBackFailure_OmittedAttrsCarryPriorValuesToSynthetic
+// pins the Update synthetic precondition (#633 review, Low 2) at the
+// provider seam: for attributes omitted from the configuration, the
+// framework's UseStateForUnknown plan modifiers deliver a plan carrying
+// the prior state values, so the input built from that plan — and hence
+// the winclient synthetic projection built from the input — carries the
+// prior values rather than the create defaults. The plan below is
+// constructed exactly as the framework would deliver it (only
+// display_name changed; every Optional+Computed attribute carries its
+// prior value), and the fake returns the synthetic state the winclient
+// projection would build from that input.
+func TestFirewallRuleUpdate_ReadBackFailure_OmittedAttrsCarryPriorValuesToSynthetic(t *testing.T) {
+	strListVal := func(vals ...string) tftypes.Value {
+		elems := make([]tftypes.Value, len(vals))
+		for i, v := range vals {
+			elems[i] = tftypes.NewValue(tftypes.String, v)
+		}
+		return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, elems)
+	}
+	// Prior values, all deliberately non-default so a create-default
+	// projection (Any/Block) would stand out.
+	priorVals := map[string]tftypes.Value{
+		"name":                  tftypes.NewValue(tftypes.String, "fw-acc"),
+		"display_name":          tftypes.NewValue(tftypes.String, "FW Acc"),
+		"description":           tftypes.NewValue(tftypes.String, "prior description"),
+		"enabled":               tftypes.NewValue(tftypes.Bool, true),
+		"direction":             tftypes.NewValue(tftypes.String, "Inbound"),
+		"action":                tftypes.NewValue(tftypes.String, "Allow"),
+		"profile":               strListVal("Domain", "Private"),
+		"edge_traversal_policy": tftypes.NewValue(tftypes.String, "DeferToUser"),
+		"group":                 tftypes.NewValue(tftypes.String, "prior-group"),
+		"policy_store":          tftypes.NewValue(tftypes.String, "PersistentStore"),
+		"protocol":              tftypes.NewValue(tftypes.String, "UDP"),
+		"local_port":            strListVal("5353"),
+		"remote_port":           strListVal("53"),
+		"local_address":         strListVal("10.0.0.1"),
+		"remote_address":        strListVal("192.0.2.1"),
+		"program":               tftypes.NewValue(tftypes.String, `C:\apps\prior.exe`),
+		"service":               tftypes.NewValue(tftypes.String, "PriorSvc"),
+		"interface_type":        tftypes.NewValue(tftypes.String, "Wireless"),
+	}
+	planVals := make(map[string]tftypes.Value, len(priorVals))
+	for k, v := range priorVals {
+		planVals[k] = v
+	}
+	planVals["display_name"] = tftypes.NewValue(tftypes.String, "FW Acc Updated")
+
+	synth := syntheticFwState()
+	synth.DisplayName = "FW Acc Updated"
+	synth.Description = "prior description"
+	synth.Profile = []string{"Domain", "Private"}
+	synth.EdgeTraversalPolicy = "DeferToUser"
+	synth.Group = "prior-group"
+	synth.Protocol = "UDP"
+	synth.LocalPort = []string{"5353"}
+	synth.RemotePort = []string{"53"}
+	synth.LocalAddress = []string{"10.0.0.1"}
+	synth.RemoteAddress = []string{"192.0.2.1"}
+	synth.Program = `C:\apps\prior.exe`
+	synth.Service = "PriorSvc"
+	synth.InterfaceType = "Wireless"
+	fake := &fakeFwClient{
+		updateOut: synth,
+		updateErr: winclient.NewFirewallRuleError(
+			winclient.FirewallRuleErrorPermission,
+			`firewall rule "fw-acc" was updated in policy store "PersistentStore" but could not be read back`,
+			errors.New("access denied on read-back"),
+			map[string]string{"name": "fw-acc", "policy_store": "PersistentStore"}),
+	}
+	r := &windowsFirewallRuleResource{fw: fake}
+
+	schemaDef := windowsFirewallRuleSchemaDefinition(context.Background())
+	prior := tfsdk.State{Schema: schemaDef, Raw: fwObj(priorVals)}
+	plan := tfsdk.Plan{Schema: schemaDef, Raw: fwObj(planVals)}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw}}
+
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diag from the read-back failure")
+	}
+	// The input handed to the winclient must carry the prior values for
+	// the omitted attributes (the precondition the synthetic projection
+	// relies on), with only display_name changed.
+	in := fake.updateIn
+	if in.DisplayName != "FW Acc Updated" {
+		t.Errorf("input display_name = %q, want the changed value", in.DisplayName)
+	}
+	for _, tc := range []struct{ field, got, want string }{
+		{"description", in.Description, "prior description"},
+		{"edge_traversal_policy", in.EdgeTraversalPolicy, "DeferToUser"},
+		{"group", in.Group, "prior-group"},
+		{"protocol", in.Protocol, "UDP"},
+		{"program", in.Program, `C:\apps\prior.exe`},
+		{"service", in.Service, "PriorSvc"},
+		{"interface_type", in.InterfaceType, "Wireless"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("input %s = %q, want prior value %q", tc.field, tc.got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		field string
+		got   []string
+		want  []string
+	}{
+		{"profile", in.Profile, []string{"Domain", "Private"}},
+		{"local_port", in.LocalPort, []string{"5353"}},
+		{"remote_port", in.RemotePort, []string{"53"}},
+		{"local_address", in.LocalAddress, []string{"10.0.0.1"}},
+		{"remote_address", in.RemoteAddress, []string{"192.0.2.1"}},
+	} {
+		if !reflect.DeepEqual(tc.got, tc.want) {
+			t.Errorf("input %s = %v, want prior value %v", tc.field, tc.got, tc.want)
+		}
+	}
+
+	// The persisted synthetic state must carry those prior values, not
+	// the create defaults.
+	var m windowsFirewallRuleModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("persisted synthetic state must decode into a valid model: %v", d)
+	}
+	if m.DisplayName.ValueString() != "FW Acc Updated" {
+		t.Errorf("persisted display_name = %q, want the changed value", m.DisplayName.ValueString())
+	}
+	for _, tc := range []struct{ field, got, want string }{
+		{"description", m.Description.ValueString(), "prior description"},
+		{"edge_traversal_policy", m.EdgeTraversalPolicy.ValueString(), "DeferToUser"},
+		{"group", m.Group.ValueString(), "prior-group"},
+		{"protocol", m.Protocol.ValueString(), "UDP"},
+		{"program", m.Program.ValueString(), `C:\apps\prior.exe`},
+		{"service", m.Service.ValueString(), "PriorSvc"},
+		{"interface_type", m.InterfaceType.ValueString(), "Wireless"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("persisted %s = %q, want prior value %q", tc.field, tc.got, tc.want)
+		}
+	}
+	listStrings := func(elems []attr.Value) []string {
+		out := make([]string, len(elems))
+		for i, el := range elems {
+			s, ok := el.(types.String)
+			if !ok {
+				t.Fatalf("persisted list element %d has type %T, want types.String", i, el)
+			}
+			out[i] = s.ValueString()
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		field string
+		got   []attr.Value
+		want  []string
+	}{
+		{"profile", m.Profile.Elements(), []string{"Domain", "Private"}},
+		{"local_port", m.LocalPort.Elements(), []string{"5353"}},
+		{"remote_port", m.RemotePort.Elements(), []string{"53"}},
+		{"local_address", m.LocalAddress.Elements(), []string{"10.0.0.1"}},
+		{"remote_address", m.RemoteAddress.Elements(), []string{"192.0.2.1"}},
+	} {
+		if got := listStrings(tc.got); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("persisted %s = %v, want prior value %v", tc.field, got, tc.want)
+		}
+	}
+}
+
 func TestFirewallRuleUpdate_NilNilClientResult_ErrorsWithoutPanic(t *testing.T) {
 	// C2 on Update (#633): (nil, nil) from the client errors instead of
 	// panicking, and the prior state is left untouched.
