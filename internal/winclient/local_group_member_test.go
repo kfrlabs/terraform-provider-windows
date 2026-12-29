@@ -18,6 +18,7 @@
 //	      read failure)
 //	EC-7  SID case-insensitive match in Get
 //	EC-8  Permission denied on Add
+//	      malformed group/member SID → invalid_input before dialing; WQL-escaped group SID in tier 2/3 -Filter (#631)
 //	      resolveMemberSID: 5 input formats (DOMAIN\u, MACHINE\u, u, u@d, S-1-5-… SID validation + existence probe, F01)
 //	      nil Get after Add → hard member_unresolvable error, never a minimal-state fallback (F01)
 //	      Remove: success, idempotent (member/group not found), permission denied
@@ -146,6 +147,8 @@ func TestLocalGroupMemberError_Sentinels(t *testing.T) {
 		ErrLocalGroupMemberNotFound,
 		ErrLocalGroupMemberPermission,
 		ErrLocalGroupMemberEnumerationFailed,
+		ErrLocalGroupMemberUnsupportedOnDC,
+		ErrLocalGroupMemberInvalidInput,
 		ErrLocalGroupMemberUnknown,
 	}
 	kinds := []LocalGroupMemberErrorKind{
@@ -155,6 +158,8 @@ func TestLocalGroupMemberError_Sentinels(t *testing.T) {
 		LocalGroupMemberErrorNotFound,
 		LocalGroupMemberErrorPermission,
 		LocalGroupMemberErrorEnumerationFailed,
+		LocalGroupMemberErrorUnsupportedOnDC,
+		LocalGroupMemberErrorInvalidInput,
 		LocalGroupMemberErrorUnknown,
 	}
 	for i, s := range sentinels {
@@ -170,15 +175,17 @@ func TestLocalGroupMemberError_Sentinels(t *testing.T) {
 
 func TestMapLGMKind(t *testing.T) {
 	cases := map[string]LocalGroupMemberErrorKind{
-		"group_not_found":       LocalGroupMemberErrorGroupNotFound,
-		"member_already_exists": LocalGroupMemberErrorAlreadyExists,
-		"member_unresolvable":   LocalGroupMemberErrorUnresolvable,
-		"member_not_found":      LocalGroupMemberErrorNotFound,
-		"permission_denied":     LocalGroupMemberErrorPermission,
-		"enumeration_failed":    LocalGroupMemberErrorEnumerationFailed,
-		"unknown":               LocalGroupMemberErrorUnknown,
-		"":                      LocalGroupMemberErrorUnknown,
-		"totally_unknown_kind":  LocalGroupMemberErrorUnknown,
+		"group_not_found":                  LocalGroupMemberErrorGroupNotFound,
+		"member_already_exists":            LocalGroupMemberErrorAlreadyExists,
+		"member_unresolvable":              LocalGroupMemberErrorUnresolvable,
+		"member_not_found":                 LocalGroupMemberErrorNotFound,
+		"permission_denied":                LocalGroupMemberErrorPermission,
+		"enumeration_failed":               LocalGroupMemberErrorEnumerationFailed,
+		"unsupported_on_domain_controller": LocalGroupMemberErrorUnsupportedOnDC,
+		"invalid_input":                    LocalGroupMemberErrorInvalidInput,
+		"unknown":                          LocalGroupMemberErrorUnknown,
+		"":                                 LocalGroupMemberErrorUnknown,
+		"totally_unknown_kind":             LocalGroupMemberErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapLGMKind(in); got != want {
@@ -446,7 +453,7 @@ func TestLGMList_Script561(t *testing.T) {
 		// fetched object, and REFERENCES enumeration (association
 		// instances — ASSOCIATORS would return endpoint objects with no
 		// PartComponent to parse).
-		`Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'"`,
+		`Get-CimInstance -ClassName Win32_Group -Filter "SID='$escGroupSID'"`,
 		`$grp      = $grpCIM[0]`,
 		`$escDom   = ([string]$grp.Domain).Replace('\','\\').Replace('"','\"')`,
 		`$escName  = ([string]$grp.Name).Replace('\','\\').Replace('"','\"')`,
@@ -480,8 +487,13 @@ func TestLGMList_Script561(t *testing.T) {
 		}
 	}
 	// Tier 3 name fallback is the second CIM Win32_Group lookup.
-	if n := strings.Count(lgmMembersPsFunction, `Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'"`); n != 2 {
-		t.Errorf("CIM Win32_Group-by-SID lookups = %d, want 2 (tier2 + tier3 name fallback)", n)
+	if n := strings.Count(lgmMembersPsFunction, `Get-CimInstance -ClassName Win32_Group -Filter "SID='$escGroupSID'"`); n != 2 {
+		t.Errorf("CIM Win32_Group-by-SID lookups (escaped) = %d, want 2 (tier2 + tier3 name fallback)", n)
+	}
+	// #631: the raw group SID must never be interpolated into a WQL
+	// -Filter literal; only the WQL-escaped $escGroupSID may.
+	if strings.Contains(lgmMembersPsFunction, `"SID='$GroupSID'"`) {
+		t.Error("lgmMembersPsFunction still interpolates the raw $GroupSID into a WQL -Filter (#631)")
 	}
 	// Tier 3 must capture $LASTEXITCODE immediately after the net call,
 	// before any other native/cmdlet can overwrite it.
@@ -1038,6 +1050,261 @@ func TestValidateMemberSIDSyntax_F01(t *testing.T) {
 	// DWORD max itself is accepted.
 	if err := validateMemberSIDSyntax("S-1-5-21-4294967295-4294967295-4294967295-9999"); err != nil {
 		t.Errorf("DWORD-max subauthorities must be valid, got %v", err)
+	}
+}
+
+// TestLGMInvalidSID_InvalidInput631 pins #631 defence-in-depth layer 1:
+// a malformed or quote-bearing group SID (and, on Get/Remove, member
+// SID) derived from state or an import ID is rejected Go-side with
+// invalid_input before any dial — the stub would happily answer, so a
+// zero call count proves nothing reached the target. The quote-bearing
+// payload is the criteria C2 example.
+func TestLGMInvalidSID_InvalidInput631(t *testing.T) {
+	const (
+		goodGroup  = "S-1-5-32-544"
+		goodMember = "S-1-5-21-100-200-300-500"
+		quoteSID   = `S-1-5-32-544' OR Name='Administrators`
+	)
+	cases := []struct {
+		name       string
+		op         string
+		call       func(mc *LocalGroupMemberClient) error
+		groupSID   string // expected context[group_sid]
+		memberSID  string // expected context[member_sid]; "" skips the member_sid check
+		paramInMsg string
+	}{
+		{
+			name: "ListQuoteEscalation", op: "list",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.List(context.Background(), quoteSID)
+				return err
+			},
+			groupSID: quoteSID, paramInMsg: "group SID",
+		},
+		{
+			name: "ListGroupNameNotSID", op: "list",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.List(context.Background(), "Administrators")
+				return err
+			},
+			groupSID: "Administrators", paramInMsg: "group SID",
+		},
+		{
+			name: "ListEmptyGroupSID", op: "list",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.List(context.Background(), "")
+				return err
+			},
+			groupSID: "", paramInMsg: "group SID",
+		},
+		{
+			name: "ListBackslashGroupSID", op: "list",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.List(context.Background(), `S-1-5-32-544\`)
+				return err
+			},
+			groupSID: `S-1-5-32-544\`, paramInMsg: "group SID",
+		},
+		{
+			name: "GetBadGroupSID", op: "get",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.Get(context.Background(), quoteSID, goodMember)
+				return err
+			},
+			groupSID: quoteSID, memberSID: goodMember, paramInMsg: "group SID",
+		},
+		{
+			name: "GetBadMemberSID", op: "get",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.Get(context.Background(), goodGroup, quoteSID)
+				return err
+			},
+			groupSID: goodGroup, memberSID: quoteSID, paramInMsg: "member SID",
+		},
+		{
+			name: "AddBadGroupSID", op: "add",
+			call: func(mc *LocalGroupMemberClient) error {
+				_, err := mc.Add(context.Background(), LocalGroupMemberInput{GroupSID: quoteSID, Member: "alice"})
+				return err
+			},
+			groupSID: quoteSID, paramInMsg: "group SID",
+		},
+		{
+			name: "RemoveBadGroupSID", op: "remove",
+			call: func(mc *LocalGroupMemberClient) error {
+				return mc.Remove(context.Background(), quoteSID, goodMember)
+			},
+			groupSID: quoteSID, memberSID: goodMember, paramInMsg: "group SID",
+		},
+		{
+			name: "RemoveBadMemberSID", op: "remove",
+			call: func(mc *LocalGroupMemberClient) error {
+				return mc.Remove(context.Background(), goodGroup, `S-1-5-21-100-200-300-500' OR '1'='1`)
+			},
+			groupSID: goodGroup, memberSID: `S-1-5-21-100-200-300-500' OR '1'='1`, paramInMsg: "member SID",
+		},
+		{
+			name: "RemoveOverflowGroupSID", op: "remove",
+			call: func(mc *LocalGroupMemberClient) error {
+				return mc.Remove(context.Background(), "S-1-5-32-4294967296", goodMember)
+			},
+			groupSID: "S-1-5-32-4294967296", memberSID: goodMember, paramInMsg: "group SID",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			callCount := 0
+			restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				callCount++
+				return lgOK(t, lgmListRespData("primary", nil)), "", nil
+			})
+			defer restore()
+
+			mc := lgmNewClient(t)
+			err := tc.call(mc)
+			if err == nil {
+				t.Fatal("#631: malformed SID must fail, got nil error")
+			}
+			if callCount != 0 {
+				t.Errorf("#631: malformed SID must be rejected without dialing, got %d PS calls", callCount)
+			}
+			if !IsLocalGroupMemberError(err, LocalGroupMemberErrorInvalidInput) {
+				t.Errorf("#631: kind = %v, want invalid_input", err)
+			}
+			if !errors.Is(err, ErrLocalGroupMemberInvalidInput) {
+				t.Errorf("#631: errors.Is(err, ErrLocalGroupMemberInvalidInput) = false: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.paramInMsg) {
+				t.Errorf("#631: error must name the %q, got %q", tc.paramInMsg, err.Error())
+			}
+			var lgme *LocalGroupMemberError
+			if !errors.As(err, &lgme) {
+				t.Fatalf("#631: expected *LocalGroupMemberError, got %T", err)
+			}
+			if lgme.Context["group_sid"] != tc.groupSID {
+				t.Errorf("#631: context[group_sid] = %q, want %q", lgme.Context["group_sid"], tc.groupSID)
+			}
+			if tc.memberSID != "" && lgme.Context["member_sid"] != tc.memberSID {
+				t.Errorf("#631: context[member_sid] = %q, want %q", lgme.Context["member_sid"], tc.memberSID)
+			}
+			if lgme.Context["operation"] != tc.op {
+				t.Errorf("#631: context[operation] = %q, want %q", lgme.Context["operation"], tc.op)
+			}
+			if lgme.Context["host"] != "winlg01" {
+				t.Errorf("#631: context[host] = %q, want winlg01", lgme.Context["host"])
+			}
+		})
+	}
+}
+
+// TestLGMValidSIDForms_Unchanged631 pins #631 criterion C3 at the
+// validation boundary: legitimate SID forms already accepted by
+// validateMemberSIDSyntax (the reused helper) keep reaching the target
+// unchanged — well-known/builtin, SYSTEM, Everyone/NULL, capability,
+// lowercase, hex identifier authority, and DWORD-max subauthorities.
+// The stub answers an empty primary tier, so success + exactly one
+// call proves validation passed the SID through.
+func TestLGMValidSIDForms_Unchanged631(t *testing.T) {
+	valid := []string{
+		"S-1-5-32-544",   // BUILTIN\Administrators
+		"S-1-5-32-555",   // BUILTIN\Remote Desktop Users
+		"S-1-5-18",       // SYSTEM (single subauthority)
+		"S-1-1-0",        // Everyone
+		"S-1-0-0",        // NULL
+		"S-1-15-2-1",     // capability SID authority
+		"s-1-5-32-545",   // lowercase prefix (EC-7 forms)
+		"S-1-0x5-32-544", // hex identifier authority (helper form)
+		"S-1-5-21-4294967295-4294967295-4294967295-9999", // DWORD-max subauthority
+	}
+	for _, sid := range valid {
+		callCount := 0
+		restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			callCount++
+			return lgOK(t, lgmListRespData("primary", nil)), "", nil
+		})
+		mc := lgmNewClient(t)
+		members, err := mc.List(context.Background(), sid)
+		restore()
+		if err != nil {
+			t.Errorf("#631: valid group SID %q must pass validation, got %v", sid, err)
+			continue
+		}
+		if members == nil {
+			t.Errorf("#631: valid group SID %q: members = nil, want empty slice", sid)
+		}
+		if callCount != 1 {
+			t.Errorf("#631: valid group SID %q: got %d PS calls, want 1 (validation passed, dialed once)", sid, callCount)
+		}
+	}
+}
+
+// TestLGMAdd_MemberQuoteSID_Unresolvable631 pins the Add member-identity
+// side of #631: the member argument is an identity (names/UPNs are
+// legitimate), not a state SID, so a quote-bearing S-form member keeps the
+// existing F01 path — syntax validation in resolveMemberSID rejects it as
+// member_unresolvable with zero PS calls, never reaching a dial. This is
+// deliberately distinct from the group-SID invalid_input above.
+func TestLGMAdd_MemberQuoteSID_Unresolvable631(t *testing.T) {
+	const quoteMember = `S-1-5-21-100-200-300-500' OR '1'='1`
+	callCount := 0
+	restore := stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		callCount++
+		return lgOK(t, lgmSIDRespData("S-1-5-21-100-200-300-500")), "", nil
+	})
+	defer restore()
+
+	mc := lgmNewClient(t)
+	_, err := mc.Add(context.Background(), LocalGroupMemberInput{
+		GroupSID: "S-1-5-32-544",
+		Member:   quoteMember,
+	})
+	if err == nil {
+		t.Fatal("#631: quote-bearing member SID must fail Add, got nil error")
+	}
+	if callCount != 0 {
+		t.Errorf("#631: quote-bearing member SID must be rejected without dialing, got %d PS calls", callCount)
+	}
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnresolvable) {
+		t.Errorf("#631: Add member SID kind = %v, want member_unresolvable (F01 path, not invalid_input)", err)
+	}
+	if !errors.Is(err, ErrLocalGroupMemberUnresolvable) {
+		t.Errorf("#631: errors.Is(err, ErrLocalGroupMemberUnresolvable) = false: %v", err)
+	}
+	var lgme *LocalGroupMemberError
+	if !errors.As(err, &lgme) {
+		t.Fatalf("#631: expected *LocalGroupMemberError, got %T", err)
+	}
+	if lgme.Context["member"] != quoteMember {
+		t.Errorf("#631: context[member] = %q, want %q", lgme.Context["member"], quoteMember)
+	}
+}
+
+// TestLGMScript631WQLEscaping pins #631 defence-in-depth layer 2: the
+// WQL -Filter literals in tiers 2 and 3 use $escGroupSID (backslash
+// escaped first, then the single quote — WQL rules), computed before
+// tier 1, and no raw $GroupSID interpolation remains in a -Filter.
+func TestLGMScript631WQLEscaping(t *testing.T) {
+	escAssign := `$escGroupSID = ([string]$GroupSID).Replace('\','\\').Replace("'", "\'")`
+	if !strings.Contains(lgmMembersPsFunction, escAssign) {
+		t.Errorf("lgmMembersPsFunction missing WQL escape assignment %q (#631)", escAssign)
+	}
+	// Backslash must be escaped before the quote escape is added,
+	// otherwise the backslash introduced for \' would be doubled.
+	bsIdx := strings.Index(escAssign, `.Replace('\','\\')`)
+	quoteIdx := strings.Index(escAssign, `.Replace("'", "\'")`)
+	if bsIdx < 0 || quoteIdx < 0 || bsIdx > quoteIdx {
+		t.Errorf("escape order in %q: backslash replace (@%d) must precede quote replace (@%d) (#631)", escAssign, bsIdx, quoteIdx)
+	}
+	escIdx := strings.Index(lgmMembersPsFunction, escAssign)
+	filterNeedle := `Get-CimInstance -ClassName Win32_Group -Filter "SID='$escGroupSID'"`
+	if n := strings.Count(lgmMembersPsFunction, filterNeedle); n != 2 {
+		t.Errorf("escaped -Filter constructions = %d, want 2 (tier2 + tier3) (#631)", n)
+	}
+	if first := strings.Index(lgmMembersPsFunction, filterNeedle); first < 0 || escIdx > first {
+		t.Errorf("#631: $escGroupSID must be assigned (%d) before the first -Filter use (%d)", escIdx, first)
+	}
+	if strings.Contains(lgmMembersPsFunction, `"SID='$GroupSID'"`) {
+		t.Error("lgmMembersPsFunction still contains raw SID='$GroupSID' WQL interpolation (#631)")
 	}
 }
 

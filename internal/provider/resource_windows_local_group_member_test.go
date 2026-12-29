@@ -523,6 +523,32 @@ func TestAddLGMDiag_GenericError(t *testing.T) {
 	}
 }
 
+// TestAddLGMDiag_InvalidInput631 pins the provider layer against the new
+// invalid_input kind (#631): the generic diag helper must surface it as an
+// error diagnostic carrying "Kind: invalid_input" — the kind must not slip
+// through as success or be misrouted to a not-found branch.
+func TestAddLGMDiag_InvalidInput631(t *testing.T) {
+	var diags diag.Diagnostics
+	const quoteSID = `S-1-5-32-544' OR Name='Administrators`
+	lgme := winclient.NewLocalGroupMemberError(
+		winclient.LocalGroupMemberErrorInvalidInput,
+		"list: group SID \"S-1-5-32-544' OR Name='Administrators\" is not a valid SID: SID subauthority \"544' OR Name='Administrators\" is not a decimal number",
+		nil,
+		map[string]string{"group_sid": quoteSID, "operation": "list", "host": "win01"},
+	)
+	addLocalGroupMemberDiag(&diags, "Read windows_local_group_member failed", lgme)
+	if !diags.HasError() {
+		t.Fatal("#631: invalid_input must produce an error diagnostic")
+	}
+	detail := diags[0].Detail()
+	if !strings.Contains(detail, "invalid_input") {
+		t.Errorf("#631: detail should contain kind invalid_input: %s", detail)
+	}
+	if !strings.Contains(detail, quoteSID) {
+		t.Errorf("#631: detail should carry the offending group_sid context: %s", detail)
+	}
+}
+
 func TestAddLGMDiag_WithCause(t *testing.T) {
 	var diags diag.Diagnostics
 	lgme := winclient.NewLocalGroupMemberError(
@@ -630,6 +656,33 @@ func TestAddLGMCreateDiag_GroupNotFound_EC2(t *testing.T) {
 	addLocalGroupMemberCreateDiag(&diags, "DOMAIN\\alice", err)
 	if !diags.HasError() {
 		t.Fatal("EC-2: expected error diagnostic")
+	}
+}
+
+// TestAddLGMCreateDiag_InvalidInput631_FallsBack pins the Create-path
+// switch against the new kind (#631): addLocalGroupMemberCreateDiag has no
+// explicit invalid_input case, so it must fall through to the generic diag
+// (an error diagnostic carrying "Kind: invalid_input") rather than
+// succeeding silently or routing to a wrong attribute. Group SIDs normally
+// arrive host-resolved here, so this is defence-in-depth coverage.
+func TestAddLGMCreateDiag_InvalidInput631_FallsBack(t *testing.T) {
+	var diags diag.Diagnostics
+	err := winclient.NewLocalGroupMemberError(
+		winclient.LocalGroupMemberErrorInvalidInput,
+		"add: group SID \"bad\" is not a valid SID: SID must have at least 4 dash-separated parts",
+		nil,
+		map[string]string{"group_sid": "bad", "operation": "add", "host": "win01"},
+	)
+	addLocalGroupMemberCreateDiag(&diags, "DOMAIN\\alice", err)
+	if !diags.HasError() {
+		t.Fatal("#631: invalid_input on Create must produce an error diagnostic")
+	}
+	combined := strings.Join(lgmDiagDetails(diags), "\n")
+	if !strings.Contains(combined, "invalid_input") {
+		t.Errorf("#631: Create diag should carry kind invalid_input: %s", combined)
+	}
+	if !strings.Contains(combined, "Create windows_local_group_member failed") {
+		t.Errorf("#631: Create diag should be the generic Create failure: %s", combined)
 	}
 }
 
@@ -768,6 +821,39 @@ func TestLocalGroupMemberRead_EnumerationFailed561_StateKept(t *testing.T) {
 	}
 	if resp.State.Raw.IsNull() {
 		t.Error("#561: enumeration_failed must NOT remove state (RemoveResource not called); prior state kept")
+	}
+}
+
+// TestLocalGroupMemberRead_InvalidInput631_StateKept pins #631 at the
+// provider layer: a malformed state/import-derived SID now fails Get with
+// invalid_input before any dial, and Read must surface an error diagnostic
+// WITHOUT RemoveResource — unlike EC-4 (member absent) and EC-5 (group
+// gone), a malformed SID is a local data problem, not observed drift, so
+// prior state is kept for the operator to repair (state rm / re-import).
+func TestLocalGroupMemberRead_InvalidInput631_StateKept(t *testing.T) {
+	const quoteSID = `S-1-5-32-544' OR Name='Administrators`
+	fake := &fakeLocalGroupMemberClient{
+		getErr: winclient.NewLocalGroupMemberError(
+			winclient.LocalGroupMemberErrorInvalidInput,
+			`get: group SID "S-1-5-32-544' OR Name='Administrators" is not a valid SID: SID subauthority "544' OR Name='Administrators" is not a decimal number`,
+			nil,
+			map[string]string{"group_sid": quoteSID, "operation": "get", "host": "win01"},
+		),
+	}
+	r := &windowsLocalGroupMemberResource{member: fake}
+	prior := lgmState("S-1-5-32-544", "Administrators")
+	resp := &resource.ReadResponse{State: prior}
+
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("#631: invalid_input on Read must produce an error diagnostic")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Error("#631: invalid_input must NOT remove state (RemoveResource not called); prior state kept")
+	}
+	combined := strings.Join(lgmDiagDetails(resp.Diagnostics), "\n")
+	if !strings.Contains(combined, "invalid_input") {
+		t.Errorf("#631: Read diag should carry kind invalid_input: %s", combined)
 	}
 }
 
