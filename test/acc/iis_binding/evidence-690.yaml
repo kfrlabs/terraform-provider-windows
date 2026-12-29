@@ -1,0 +1,41 @@
+issue: 690
+resource: windows_iis_binding
+tier: B
+tested_commit: 43d857128c84d9f781f287f26b0cfc0c98109dba
+branch: fix/issue-690-reprise
+run_id: "2612292142"
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: LAB 203 (172.18.122.203, WIN-G6T8CUJDV62)
+  target_os: Windows Server 2025 Standard (10.0.26100.0), PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: p1-fresh-iis-install, criterion: C1, status: pass, verified_on_203: true}
+  - {id: p3-https-bind-mode, criterion: C1, status: pass, verified_on_203: true}
+  - {id: p4-oob-drift-plan, criterion: C3, status: pass, verified_on_203: true}
+  - {id: p4-tf-apply-bindback, criterion: C3, status: fail, verified_on_203: true}
+  - {id: p5-https-detach-refused-tf, criterion: C2, status: pass, verified_on_203: true}
+  - {id: p6-keep-harness, criterion: C1, status: pass, verified_on_203: true}
+  - {id: p6-https-detach-refused-winclient, criterion: C2, status: pass, verified_on_203: true}
+  - {id: p7-http-detach-harness, criterion: C2, status: fail, verified_on_203: true}
+  - {id: p7-http-keep-control, criterion: C2, status: pass, verified_on_203: true}
+  - {id: p8-cleanup, criterion: C1, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: "Script/unit tests pin keep/detach/bind modes; nil Update leaves an out-of-band certificate attached (lab trace)."
+    tier: B
+    verdict: proven_lab
+    proof: "Lab trace only (unit pins are not tier-B proof and no test_report.yaml is in the artifacts): p6 winclient harness on LAB 203, transcribed in notes.md P6 (no preserved p6 log file and no run_report.yaml in the run dir): OOB netsh switch to cert B, keep Update (nil thumbprint) sni=false => UPDATE-OK thumb=B flags=0, netsh ipport B intact; keep SNI flip on => UPDATE-OK thumb=B flags=1, hostnameport B added (old ipport entry also remains); flip back => thumb=B flags=0. Setup corroborated by TF logs p3-apply.log (https binding created with thumb A 0924...F144) and p4-plan.log (B 772B...BF0E observed). Caveat: stale old-key sslcert entry remains after flips (both keys listed) - core 'leaves OOB cert attached' is asserted, clean key migration is not."
+  - id: C2
+    text: "Explicit detach still works where legal (http) and is still refused on https per #661."
+    tier: B
+    verdict: not_proven
+    proof: "https half proven (p5-apply.log TF 'https needs a certificate', host cert A intact; p6 notes winclient detach UPDATE-ERR certificate_thumbprint is required for protocol https), but criterion is conjunctive and http half missing: p7 notes explicit-detach http Update (thumb=\"\") on http binding with OOB netsh sslcert entry timed out twice (>300s, >8m6s context deadline), entry remains thumb=B; no completed http detach artifact exists (no p7 harness log file). Controls in notes: keep (nil) with entry hangs >240s identically, keep without entry UPDATE-OK instantly. Diff check: detach-clear gate is https-only on both versions - HEAD internal/winclient/iis_binding.go:1851 'Protocol -eq https -and ThumbMode -eq detach' vs origin/main:1520 'Protocol -eq https -and Thumb -eq ''' - semantics re protocol unchanged (not byte-identical), so http detach never enters that gate in either version; hang is inferred (controls, no instrumented phase log) to be in the pre-existing Update remove phase for http+HTTP.sys entry. Pre-existing attribution does not prove the http detach half."
+  - id: C3
+    text: "Out-of-band certificate attach/detach appears as drift in plan."
+    tier: B
+    verdict: proven_lab
+    proof: "p4-plan.log (UTF-16LE TF run 2612292142 on LAB 203): after OOB netsh switch A->B, plan shows update in-place certificate_thumbprint \"772B0693...BF0E\" -> \"0924E029...F144\", 1 to change; p4b-plan.log: after OOB restore to A, 'No changes'. Plans run with -detailed-exitcode (run-tf.ps1:17); exit=2/0 themselves are not in retrieved logs (no .exit files locally) and are inferred from plan output. Scope: proven on https only - TF-level http drift plan was not run (p7-plan.log No changes is post-control convergence after entry removal; p7 winclient Read thumb=B is notes-only and is not a TF plan). Separate disclosed failure: p4 TF apply bind-back failed ssl_binding_conflict (p4-apply.log); the direct IIS:\\SslBindings loop has no self-exclusion on HEAD (iis_binding.go:369-379) or origin/main (:332-342) - logic identical except $Thumb/$EffThumb rename and $Thumb-ne''/$EffBind guard, i.e. semantically pre-existing, not literally byte-identical. C3 is about plan drift, which p4/p4b assert despite the apply failure."
+closes_allowed: false
+leftovers: []
+final_state: "LAB 203 after cleanup (2026-12-30T05:22Z probe): IIS left INSTALLED by design (Web-Server=Installed, Web-Mgmt-Console=Installed, W3SVC=Running/Automatic, WAS=Running; Default Web Site only), Web features pending=0, CBS_RebootPending=False, WU_RebootRequired=False, PendingFileRename=null; run_id objects all removed (site tfacc-2612292142 gone, docroot gone, certs A/B deleted, tfacc users/certs=0, TF destroy exit 0); netsh http show sslcert lists ONLY the pre-existing non-tfacc entry deploy-iis.example.com:18443 (present before the run, untouched). C:\\inetpub\\history residual from the pre-run IIS install survives (documented in brief)."
