@@ -1035,22 +1035,51 @@ func (binaryPathNoOuterQuotesValidator) ValidateString(
 
 // serviceAccountChanged reports whether the planned service_account differs
 // from the prior-state account, for issue #624 Update forwarding. Account
-// names are case-insensitive. Two spellings the winclient Read path
-// normalises into one stored form count as unchanged (SS10 normaliseState):
-// `.\user` (stored as HOSTNAME\user) and `NT AUTHORITY\SYSTEM` (stored as
-// LocalSystem). An empty/unknown planned account (ValueString "" for null
-// or unknown) never counts as a change: there is nothing to forward, and
-// the observed account is projected back into state by modelFromState.
+// names are case-insensitive. It mirrors the winclient SS10 normaliseState
+// (internal/winclient/service.go:278-284), which TrimSpace's the observed
+// account, maps `NT AUTHORITY\SYSTEM` and `LocalSystem` (case-insensitive)
+// both to "LocalSystem", and resolves a dot-local `.\user` (single
+// backslash) to `<hostname>\user`. Spellings that normalisation collapses
+// into one stored form therefore count as unchanged here too. An
+// empty/unknown planned account (ValueString "" for null or unknown) never
+// counts as a change: there is nothing to forward, and the observed
+// account is projected back into state by modelFromState.
+//
+// Dot-local equivalence: normaliseState substitutes the host's actual
+// hostname for ".", but this helper receives no hostname (state carries
+// only the account string), so it compares account-name parts
+// case-insensitively and treats dot-local as same-host: `.\user` counts as
+// unchanged against any prior `HOST\user` with a matching name, and
+// symmetrically for a dot-local prior (legacy/hostname-less states). The
+// prior host part is not checked against a known hostname — `OTHERHOST\user`
+// (or `DOMAIN\user`) with the same name is indistinguishable from the
+// normalised hostname form in these inputs, so it also counts as unchanged.
+// That is the safe direction for #624: the account is omitted on Update and
+// the stored credential is never cleared by an unrelated change. UPN
+// spellings (`user@domain`) are intentionally not equated: normaliseState
+// has no UPN case, so neither does this helper.
 func serviceAccountChanged(planAccount, priorAccount string) bool {
+	// Mirror normaliseState's TrimSpace (winclient/service.go:278).
+	planAccount = strings.TrimSpace(planAccount)
+	priorAccount = strings.TrimSpace(priorAccount)
 	if planAccount == "" {
 		return false
 	}
 	if strings.EqualFold(planAccount, priorAccount) {
 		return false
 	}
-	if strings.HasPrefix(planAccount, `.\\`) {
-		local := strings.TrimPrefix(planAccount, `.\\`)
+	// SS10 dot-local equivalence (winclient/service.go:282-283): the prefix
+	// is a dot followed by a SINGLE backslash, matching normaliseState's
+	// literal. Compare only the account-name parts, case-insensitively.
+	// An empty name part never equates (degenerate `.\` / `HOST\` inputs
+	// stay "changed" unless the EqualFold above already matched).
+	if local, ok := strings.CutPrefix(planAccount, `.\`); ok && local != "" {
 		if idx := strings.LastIndex(priorAccount, `\`); idx >= 0 && strings.EqualFold(priorAccount[idx+1:], local) {
+			return false
+		}
+	}
+	if local, ok := strings.CutPrefix(priorAccount, `.\`); ok && local != "" {
+		if idx := strings.LastIndex(planAccount, `\`); idx >= 0 && strings.EqualFold(planAccount[idx+1:], local) {
 			return false
 		}
 	}
