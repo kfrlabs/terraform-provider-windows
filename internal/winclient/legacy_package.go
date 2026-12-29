@@ -723,8 +723,23 @@ if (-not $lpUserLogPath) {
 # of any process working directory. GetUnresolvedProviderPathFromPSPath
 # keeps provider-qualified spellings (UNC shares, extended-length
 # \\?\ paths) on the FileSystem provider path; generated paths are
-# already absolute, so this is a no-op for them.
-$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)
+# already absolute, so this is a no-op for them. The call is wrapped:
+# a log_path naming a nonexistent PSDrive (e.g. "Foo:\install.log")
+# throws DriveNotFoundException, and a bare call under
+# $ErrorActionPreference='Stop' would escape this script without an
+# Emit-Err envelope (degraded unknown/no_envelope diagnostics) and skip
+# the downloaded-installer cleanup below. The catch mirrors the step-4b
+# guard failure: invalid_parameter naming the pre-absolutize value,
+# downloaded-installer removal, return. $logPath is only assigned on
+# success, so the absolutization still happens exactly once.
+$lpPreAbsLogPath = $logPath
+try {
+  $logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)
+} catch {
+  Emit-Err 'invalid_parameter' ("log_path cannot be resolved to an absolute provider path: " + $lpPreAbsLogPath + ": " + $_.Exception.Message) @{ log_path = $lpPreAbsLogPath }
+  if ($downloaded) { Remove-LpDownload $installerPath }
+  return
+}
 
 # 4b) Log ownership guard (#623): a user-supplied log_path is provider-
 # created scratch space only when nothing is there yet. If the path (or,
