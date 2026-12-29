@@ -52,15 +52,17 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeSTClient struct {
-	createOut *winclient.ScheduledTaskState
-	createErr error
-	readOut   *winclient.ScheduledTaskState
-	readErr   error
-	updateOut *winclient.ScheduledTaskState
-	updateErr error
-	deleteErr error
-	importOut *winclient.ScheduledTaskState
-	importErr error
+	createOut   *winclient.ScheduledTaskState
+	createErr   error
+	readOut     *winclient.ScheduledTaskState
+	readErr     error
+	updateOut   *winclient.ScheduledTaskState
+	updateErr   error
+	updateCalls int
+	updateInput winclient.ScheduledTaskInput
+	deleteErr   error
+	importOut   *winclient.ScheduledTaskState
+	importErr   error
 }
 
 func (f *fakeSTClient) Create(_ context.Context, _ winclient.ScheduledTaskInput) (*winclient.ScheduledTaskState, error) {
@@ -69,7 +71,9 @@ func (f *fakeSTClient) Create(_ context.Context, _ winclient.ScheduledTaskInput)
 func (f *fakeSTClient) Read(_ context.Context, _ string) (*winclient.ScheduledTaskState, error) {
 	return f.readOut, f.readErr
 }
-func (f *fakeSTClient) Update(_ context.Context, _ string, _ winclient.ScheduledTaskInput) (*winclient.ScheduledTaskState, error) {
+func (f *fakeSTClient) Update(_ context.Context, _ string, in winclient.ScheduledTaskInput) (*winclient.ScheduledTaskState, error) {
+	f.updateCalls++
+	f.updateInput = in
 	return f.updateOut, f.updateErr
 }
 func (f *fakeSTClient) Delete(_ context.Context, _ string) error { return f.deleteErr }
@@ -2076,6 +2080,173 @@ func TestScheduledTaskUpdate_PwBumpedFailClosed(t *testing.T) {
 			wantPath := path.Root("principal").AtName(tc.wantDiagAttr)
 			if gotPath.String() != wantPath.String() {
 				t.Errorf("diag path = %q, want %q", gotPath.String(), wantPath.String())
+			}
+		})
+	}
+}
+
+// stPrincipalWithIdentity returns obj with identity + credential markers
+// replaced (issue #625 test helper).
+func stPrincipalWithIdentity(t *testing.T, obj types.Object, userID, logonType, password, passwordWO string, version int64) types.Object {
+	t.Helper()
+	ctx := context.Background()
+	var pm windowsScheduledTaskPrincipalModel
+	if d := obj.As(ctx, &pm, basetypes.ObjectAsOptions{UnhandledNullAsEmpty: true}); d.HasError() {
+		t.Fatalf("principal As: %v", d)
+	}
+	pm.UserID = types.StringValue(userID)
+	pm.LogonType = types.StringValue(logonType)
+	if password == "" {
+		pm.Password = types.StringNull()
+	} else {
+		pm.Password = types.StringValue(password)
+	}
+	if passwordWO == "" {
+		pm.PasswordWO = types.StringNull()
+	} else {
+		pm.PasswordWO = types.StringValue(passwordWO)
+	}
+	pm.PasswordWoVersion = types.Int64Value(version)
+	out, d := types.ObjectValueFrom(ctx, scheduledTaskPrincipalAttrTypes, pm)
+	if d.HasError() {
+		t.Fatalf("ObjectValueFrom: %v", d)
+	}
+	return out
+}
+
+func TestScheduledTaskPrincipalIdentityChanged_Issue625(t *testing.T) {
+	cases := []struct {
+		name                                       string
+		priorUser, priorLogon, planUser, planLogon string
+		want                                       bool
+	}{
+		{"identical", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "Password", false},
+		{"case-only user", `DOMAIN\SVC`, "Password", `domain\svc`, "Password", false},
+		{"padded user", `DOMAIN\svc`, "Password", ` DOMAIN\svc `, "Password", false},
+		{"case-only logon", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "password", false},
+		{"user changed", `DOMAIN\svc-old`, "Password", `DOMAIN\svc-new`, "Password", true},
+		{"domain changed same name", `DOMAIN1\svc`, "Password", `DOMAIN2\svc`, "Password", true},
+		{"logon becomes Password", `DOMAIN\svc`, "Interactive", `DOMAIN\svc`, "Password", true},
+		{"logon leaves Password", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "Interactive", true},
+		{"empty plan user backfilled", `DOMAIN\svc`, "Password", "", "Password", false},
+		{"empty prior user unprovable", "", "Password", `DOMAIN\svc`, "Password", false},
+		{"empty plan logon", `DOMAIN\svc`, "Password", `DOMAIN\svc`, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scheduledTaskPrincipalIdentityChanged(tc.priorUser, tc.priorLogon, tc.planUser, tc.planLogon); got != tc.want {
+				t.Errorf("identityChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if scheduledTaskIdentityChangeRequiresPassword("Password", false) != true {
+		t.Error("Password without bump must require password on identity change")
+	}
+	if scheduledTaskIdentityChangeRequiresPassword("Password", true) != false {
+		t.Error("bumped rotation already sends the password")
+	}
+	if scheduledTaskIdentityChangeRequiresPassword("Interactive", false) != false {
+		t.Error("leaving Password needs no credential")
+	}
+}
+
+// TestSTResource_Update_PrincipalIdentityChange_Issue625 drives Update with
+// the fake client: identity changes without a password_wo_version bump
+// fail closed before any client call (#625, C1/C2), while unchanged
+// identity (incl. case-only respelling, C3) keeps the steady-state
+// no-bump behaviour with the password cleared.
+func TestSTResource_Update_PrincipalIdentityChange_Issue625(t *testing.T) {
+	ctx := context.Background()
+	def := stTestSchema(t)
+
+	cases := []struct {
+		name          string
+		priorUser     string
+		priorLogon    string
+		planUser      string
+		planLogon     string
+		planVersion   int64
+		cfgPasswordWO string
+		wantErr       bool
+		wantCalls     int
+		wantSentPass  string // "" = expect no password sent
+	}{
+		{
+			name: "user_id change without bump fails closed", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "Password", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: true, wantCalls: 0,
+		},
+		{
+			name: "user_id change with bump sends password", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "Password", planVersion: 2, cfgPasswordWO: "new-secret",
+			wantErr: false, wantCalls: 1, wantSentPass: "new-secret",
+		},
+		{
+			name: "logon Interactive to Password without bump fails closed", priorUser: `DOMAIN\svc`, priorLogon: "Interactive",
+			planUser: `DOMAIN\svc`, planLogon: "Password", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: true, wantCalls: 0,
+		},
+		{
+			name: "unchanged Password principal no bump clears password", priorUser: `DOMAIN\svc`, priorLogon: "Password",
+			planUser: `DOMAIN\svc`, planLogon: "Password", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: false, wantCalls: 1,
+		},
+		{
+			name: "case-only user_id respelling needs no bump", priorUser: `DOMAIN\SVC`, priorLogon: "Password",
+			planUser: `domain\svc`, planLogon: "Password", planVersion: 1, cfgPasswordWO: "cfg-secret",
+			wantErr: false, wantCalls: 1,
+		},
+		{
+			name: "Password to Interactive with user change allowed passwordless", priorUser: `DOMAIN\svc-old`, priorLogon: "Password",
+			planUser: `DOMAIN\svc-new`, planLogon: "Interactive", planVersion: 1, cfgPasswordWO: "",
+			wantErr: false, wantCalls: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			priorModel := stBaseTestModel(t)
+			priorModel.Principal = stPrincipalWithIdentity(t, priorModel.Principal, tc.priorUser, tc.priorLogon, "old-secret", "", 1)
+			planModel := stBaseTestModel(t)
+			planModel.Principal = stPrincipalWithIdentity(t, planModel.Principal, tc.planUser, tc.planLogon, "", "", tc.planVersion)
+			configModel := stBaseTestModel(t)
+			configModel.Principal = stPrincipalWithIdentity(t, configModel.Principal, tc.planUser, tc.planLogon, "", tc.cfgPasswordWO, tc.planVersion)
+
+			priorState := tfsdk.State{Schema: def, Raw: stRawFromModel(t, def, priorModel)}
+			plan := tfsdk.Plan{Schema: def, Raw: stRawFromModel(t, def, planModel)}
+			config := tfsdk.Config{Schema: def, Raw: stRawFromModel(t, def, configModel)}
+
+			fake := &fakeSTClient{updateOut: minimalSTState("T", `\`)}
+			r := &windowsScheduledTaskResource{stClient: fake}
+			resp := &resource.UpdateResponse{State: tfsdk.State{Schema: def, Raw: priorState.Raw}}
+			r.Update(ctx, resource.UpdateRequest{Plan: plan, State: priorState, Config: config}, resp)
+
+			if got := resp.Diagnostics.HasError(); got != tc.wantErr {
+				t.Fatalf("HasError() = %v, want %v; diagnostics: %v", got, tc.wantErr, resp.Diagnostics)
+			}
+			if fake.updateCalls != tc.wantCalls {
+				t.Fatalf("client Update calls = %d, want %d", fake.updateCalls, tc.wantCalls)
+			}
+			if tc.wantErr {
+				found := false
+				for _, d := range resp.Diagnostics.Errors() {
+					if strings.Contains(d.Summary(), "identity changed") && strings.Contains(d.Detail(), "password_wo_version") {
+						found = true
+					}
+					if strings.Contains(d.Detail(), "cfg-secret") || strings.Contains(d.Detail(), "new-secret") {
+						t.Errorf("diagnostic leaks a secret value: %v", d)
+					}
+				}
+				if !found {
+					t.Fatalf("expected identity-change diagnostic mentioning password_wo_version, got: %v", resp.Diagnostics)
+				}
+				return
+			}
+			sent := ""
+			if fake.updateInput.Principal != nil && fake.updateInput.Principal.Password != nil {
+				sent = *fake.updateInput.Principal.Password
+			}
+			if sent != tc.wantSentPass {
+				t.Errorf("sent password = %q, want %q", sent, tc.wantSentPass)
 			}
 		})
 	}
