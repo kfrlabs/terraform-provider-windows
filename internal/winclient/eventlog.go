@@ -575,7 +575,10 @@ func verifyEventLogState(want EventLogSettings, got *EventLogState) error {
 // future host spelling that EventLogLogModeToRetention passes through
 // verbatim and buildEventLogRestoreBlock writes verbatim — cannot round-trip
 // through EventLogRetentionToLogMode, so it is compared directly instead of
-// failing closed in the conversion.
+// failing closed in the conversion. That comparison is trimmed and
+// case-insensitive, mirroring the PowerShell -ne write guard and the enum
+// canonicalization on assignment, so a non-canonical snapshot spelling
+// (e.g. "circular") still verifies against the canonical read-back.
 func verifyEventLogRestore(snapshot *EventLogState, got *EventLogState) error {
 	size := snapshot.MaximumSizeBytes
 	enabled := snapshot.IsEnabled
@@ -593,7 +596,7 @@ func verifyEventLogRestore(snapshot *EventLogState, got *EventLogState) error {
 	if verr := verifyEventLogState(want, got); verr != nil {
 		return verr
 	}
-	if retentionErr != nil && got.LogMode != snapshot.LogMode {
+	if retentionErr != nil && !strings.EqualFold(strings.TrimSpace(got.LogMode), strings.TrimSpace(snapshot.LogMode)) {
 		return NewEventLogError(
 			EventLogErrorUnknown,
 			fmt.Sprintf("event log change did not take effect: requested LogMode %q, host reports %q", snapshot.LogMode, got.LogMode),
