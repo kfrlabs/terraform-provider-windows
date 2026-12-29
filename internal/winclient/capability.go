@@ -79,9 +79,10 @@ type CapabilityClient interface {
 	// data source landing in Phase 5.5 of this delivery, same PR).
 	Read(ctx context.Context, name string) (*CapabilityState, error)
 
-	// Update converges the capability in place (name is ForceNew, so only
-	// source/limit_access changes reach Update) and returns the observed
-	// state.
+	// Update converges the capability in place (name is ForceNew, so
+	// source/limit_access changes reach Update — as does the provider's
+	// ModifyPlan-forced convergence for a persisted non-Installed state
+	// with no restart pending, #622) and returns the observed state.
 	Update(ctx context.Context, input CapabilityInput) (*CapabilityState, error)
 
 	// Delete removes the capability if present and verifies the removal.
@@ -506,9 +507,12 @@ func (c *CapabilityClientImpl) Create(ctx context.Context, input CapabilityInput
 	return c.apply(ctx, input, "create")
 }
 
-// Update implements CapabilityClient.Update. Name is ForceNew, so only
-// source/limit_access changes reach Update; convergence is the same
-// idempotent install as Create.
+// Update implements CapabilityClient.Update. Name is ForceNew, so
+// source/limit_access changes reach Update — as does the provider's
+// ModifyPlan-forced convergence (#622), which arrives here with an
+// unchanged config on a still-Staged capability; the shared apply path
+// re-runs Add for that state (it refuses only the pending states), so
+// convergence is the same idempotent install as Create.
 func (c *CapabilityClientImpl) Update(ctx context.Context, input CapabilityInput) (*CapabilityState, error) {
 	return c.apply(ctx, input, "update")
 }

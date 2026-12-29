@@ -51,6 +51,30 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_capability` (#622): a capability accepted as `Staged` with
+  `restart_pending=true` (DISM awaiting a reboot to finish the install)
+  no longer traps Terraform in a permanent empty plan with
+  `installed=false` once the reboot clears the flag. The status
+  attributes are pure Computed and nothing else could differ for an
+  unchanged configuration, so every subsequent plan reported
+  "No changes". ModifyPlan now forces convergence: when the prior
+  state is a known non-Installed state (`Staged`, `InstallPending`,
+  `UninstallPending` or `NotPresent`) with `restart_pending=false`,
+  the host-observed status attributes (`display_name`, `installed`,
+  `install_state`, `restart_pending`) are planned unknown, making the
+  next plan a non-empty in-place update whose Update re-runs the
+  idempotent install — reaching Installed or failing retryably
+  (for example `transitional_state` while CBS is still busy, or
+  `install_failed` for a Staged result with no restart pending),
+  never a silent empty plan while `installed=false`. Installed
+  state, and any state still awaiting its reboot
+  (`restart_pending=true`), force nothing, so no perpetual diff is
+  manufactured while a restart is pending; a null/unknown or
+  unenumerated prior status likewise never forces. A case-only
+  `name` spelling still folds to the state spelling, so a forced
+  convergence plan is an update, not a replacement. The provider
+  still never reboots the host automatically. No configuration
+  change is required.
 - `windows_eventlog` (#621): destroy with `restore_on_destroy` now
   verifies the restore read-back against the captured snapshot —
   maximum size (tolerating host rounding), retention/`LogMode`,
