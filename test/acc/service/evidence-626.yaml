@@ -1,9 +1,9 @@
 issue: 626
 resource: windows_service
 tier: B
-tested_commit: bd8e3345ad1b25980f02b3b477f6fff1ae2764db
+tested_commit: f259cca07853d50fc659cf1282499e3f906275ac
 branch: fix/issue-626-2612290812
-run_id: "2612290815"
+run_id: "2612290821"
 lab:
   controller: LAB 201 (172.18.122.201)
   target: LAB 202 (172.18.122.202)
@@ -33,4 +33,6 @@ criteria:
 closes_allowed: false
 leftovers: []
 notes:
-  - 'Sibling file test/acc/scheduled_task/evidence-626.yaml covers the windows_scheduled_task side (C1, shared C3/C4). Callers audit: Create/Update read-backs share Read-ServiceState inside try/catch (Classify Emit-Err) and Read-TaskState (now Emit-Err unknown) - genuine disappearance after create/update still maps to the pre-existing "disappeared after" errors via the $null leg; EC-1 pre-existence Get-Service SilentlyContinue probes in Create/Update are unchanged (a transient failure there falls through to New-Service/Set calls that surface their own errors). Fixture service used binary_path cmd.exe, Manual/Stopped, never started; deleted out-of-band for the EC-2 leg and state destroyed clean.'
+  - 'Sibling file test/acc/scheduled_task/evidence-626.yaml covers the windows_scheduled_task side (C1, shared C3/C4). Callers audit: Create/Update read-backs share Read-ServiceState inside try/catch (Classify Emit-Err) and Read-TaskState (now Emit-Err unknown) - genuine disappearance after create/update still maps to the pre-existing "disappeared after" errors via the $null leg; EC-1 pre-existence Get-Service SilentlyContinue probes in Create/Update are unchanged (review note: in Create a transient failure falls through to New-Service which surfaces its own error; in Update the pre-check instead reports not_found before mutating - misleading kind only, provider keeps prior state on the error). Post-reconcile Go re-reads in Create/Update also still swallow errors (pre-existing, self-heals on next refresh). Fixture service used binary_path cmd.exe, Manual/Stopped, never started; deleted out-of-band for the EC-2 leg and state destroyed clean.'
+
+  - 'Correction loop (attempt 2): CI QF1001 lint in the new tests fixed (f259cca) with no behaviour change; the abbreviated lab sequence was re-run on the rebuilt binary (run 2612290821, cited here): create exit 0, clean plan exit 0, out-of-band sc delete, plan exit 2. Attempt 1 (run 2612290815 at bd8e334) had shown the same legs plus the not-found signature probes, recorded in the run report history.'
