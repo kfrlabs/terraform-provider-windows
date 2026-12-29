@@ -495,9 +495,9 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 				ElementType: types.StringType,
 				Optional:    true,
 				Sensitive:   true,
-				Description: "Extra environment variables injected into the installer process. Updatable in place (recorded for the next installer run; changing it does not rerun the installer). " +
+				Description: "Extra environment variables injected into the installer process. Updatable in place (recorded for the next installer run; changing it does not rerun the installer). Keys must be non-empty and must not contain '='. " +
 					"**Warning:** `Sensitive` only masks display — values persist in state. For secrets (license keys, proxy credentials) use `environment_wo` with `environment_wo_version`, which is merged over this map at installer exec time and never persisted in state.",
-				MarkdownDescription: "Extra environment variables injected into the installer process. **Updatable in place** (recorded for the next installer run; changing it does not rerun the installer).\n\n" +
+				MarkdownDescription: "Extra environment variables injected into the installer process. **Updatable in place** (recorded for the next installer run; changing it does not rerun the installer). Keys must be non-empty and must not contain `=`.\n\n" +
 					"**Warning:** `Sensitive` only masks display — values persist in state. For secrets (license keys, proxy credentials) use `environment_wo` with `environment_wo_version`: it is merged **over** this map at installer exec time and never persisted in state.",
 			},
 
@@ -506,10 +506,10 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 				Optional:    true,
 				Sensitive:   true,
 				WriteOnly:   true,
-				Description: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged OVER `environment` at installer exec time (write-only wins per key); never persisted in state. Requires environment_wo_version. Bumping the version replaces the package (see environment_wo_version). The installer process receives these values in its environment and may expose them (for example by logging its environment); the installer log kept on failure — or after success when `keep_log` is true — may therefore contain them.",
+				Description: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged OVER `environment` at installer exec time (write-only wins per key); never persisted in state. Requires environment_wo_version. Bumping the version replaces the package (see environment_wo_version). The installer process receives these values in its environment and may expose them (for example by logging its environment); the installer log kept on failure — or after success when `keep_log` is true — may therefore contain them. Keys must be non-empty and must not contain '='.",
 				MarkdownDescription: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged **over** `environment` at installer exec time (write-only wins per key); never persisted in state. Requires `environment_wo_version`.\n\n" +
 					"**Rotation semantics (#634):** bumping `environment_wo_version` forces replacement, mirroring `install_args_wo_version` — unlike the plain `environment` map, which records in place for the next run. The environment is only consumed while the installer process runs, and this resource's Update never reruns the installer (it only refreshes the Uninstall-registry state), so an in-place version bump could not apply the new secret anywhere; replacement is what actually delivers the rotated variables to a fresh installer run. Changing only the write-only values without bumping the version is a no-op.\n\n" +
-					"**Exposure:** the installer process receives these values in its environment and may expose them (for example by logging its environment). The installer log — kept on failure, and after success when `keep_log` is `true` — may therefore contain values passed via `environment_wo`.",
+					"**Exposure:** the installer process receives these values in its environment and may expose them (for example by logging its environment). The installer log — kept on failure, and after success when `keep_log` is `true` — may therefore contain values passed via `environment_wo`. Keys must be non-empty and must not contain `=`.",
 				PlanModifiers: []planmodifier.Map{mapplanmodifier.RequiresReplace()},
 				Validators: []validator.Map{
 					mapvalidator.AlsoRequires(path.MatchRoot("environment_wo_version")),
