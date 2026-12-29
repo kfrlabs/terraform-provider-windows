@@ -1233,14 +1233,25 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 			t.Errorf("settings resolution marker %q at %d must precede /duplicatescheme at %d", marker, i, dup)
 		}
 	}
+	// Missing plan without create_if_missing is preflighted BEFORE
+	// settings resolution (error-kind precedence): only when the plan
+	// exists, or duplication is allowed, does resolution run.
+	if pre := idx("if (-not $planExists -and -not $CreateIfMissing)"); pre > idx("$aliasTable = Get-PowerAliasTable $PowerCfg") {
+		t.Errorf("plan_not_found preflight (at %d) must precede settings resolution", pre)
+	}
 	// Cleanup helper: defined once, guarded, restores the previous active
-	// plan before deleting the duplicate (#620 C3 script shape).
+	// plan before deleting the duplicate (#620 C3 script shape). The
+	// recovery helper diffs Get-PowerPlans against the $known snapshot
+	// taken before /duplicatescheme, for failures of the duplicate step
+	// itself that created a plan without reporting its GUID.
 	for _, want := range []string{
 		"$removeDuplicatedPlan = {",
 		"if ([string]::IsNullOrEmpty($duplicated)) { return }",
 		"if ($duplicatedActivated -and -not [string]::IsNullOrEmpty($previousActive)) {",
 		"$null = & $PowerCfg /setactive $previousActive 2>&1 | Out-String",
 		"$null = & $PowerCfg /delete $duplicated 2>&1 | Out-String",
+		"$recoverDuplicatedPlan = {",
+		"if (-not $known.ContainsKey($g)) { $found = $g; break }",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("apply script missing cleanup %q", want)
@@ -1255,15 +1266,22 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 		t.Errorf("$duplicatedActivated = $true (at %d) must sit between /duplicatescheme (%d) and /setactive $effective", act, dup)
 	}
 	// Every post-duplication failure path invokes the cleanup before its
-	// Emit-Err: set AC, set DC, activate, verify-active, verify-read
-	// (catch), verify-value, and the outer catch (7 invocations).
-	if n := strings.Count(got, "& $removeDuplicatedPlan"); n != 7 {
-		t.Errorf("want 7 & $removeDuplicatedPlan invocations on post-duplication paths, got %d", n)
+	// Emit-Err: duplicate non-zero exit, duplicate regex mismatch,
+	// duplicate catch, set AC, set DC, activate, verify-active,
+	// verify-read (catch), verify-value, and the outer catch (10
+	// invocations). At the set/activate sites the failing exit code is
+	// captured into $exitCode BEFORE cleanup runs, so cleanup cannot
+	// clobber $LASTEXITCODE in the formatted message.
+	if n := strings.Count(got, "& $removeDuplicatedPlan"); n != 10 {
+		t.Errorf("want 10 & $removeDuplicatedPlan invocations on post-duplication paths, got %d", n)
+	}
+	if n := strings.Count(got, "$recovered = & $recoverDuplicatedPlan"); n != 3 {
+		t.Errorf("want 3 $recoverDuplicatedPlan invocations on duplicate-failure paths, got %d", n)
 	}
 	for _, want := range []string{
-		"& $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed",
-		"& $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed",
-		"& $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $a) ('powercfg /setactive failed",
+		"$exitCode = $LASTEXITCODE; & $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setacvalueindex failed",
+		"$exitCode = $LASTEXITCODE; & $removeDuplicatedPlan; Emit-Err 'invalid_value' ('powercfg /setdcvalueindex failed",
+		"$exitCode = $LASTEXITCODE; & $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $a) ('powercfg /setactive failed",
 		"& $removeDuplicatedPlan; Emit-Err 'unknown' ('power plan change did not take effect: active plan is not '",
 		"catch { & $removeDuplicatedPlan; Emit-Err (Classify-PowerPlan $_) $_.Exception.Message @{ step = 'verify'",
 		"Emit-Err 'unknown' ('power setting change did not take effect for ' + $r.setting) @{ step = 'verify'; setting = $r.setting; duplicated_plan_guid = $duplicated }",
@@ -1274,14 +1292,15 @@ func TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts(t *test
 		}
 	}
 	// Error contexts carry duplicated_plan_guid = $duplicated on every
-	// post-duplication Emit-Err (7) plus the success Emit-OK (1) = 8.
-	if n := strings.Count(got, "duplicated_plan_guid = $duplicated"); n != 8 {
-		t.Errorf("want 8 duplicated_plan_guid = $duplicated (7 Emit-Err + 1 Emit-OK), got %d", n)
+	// post-duplication Emit-Err (10) plus the success Emit-OK (1) = 11.
+	if n := strings.Count(got, "duplicated_plan_guid = $duplicated"); n != 11 {
+		t.Errorf("want 11 duplicated_plan_guid = $duplicated (10 Emit-Err + 1 Emit-OK), got %d", n)
 	}
 	for _, tc := range []struct {
 		want  string
 		count int
 	}{
+		{"step = 'duplicate'; plan = $PlanGuid; duplicated_plan_guid = $duplicated", 3},
 		{"step = 'set'; setting = $r.setting; duplicated_plan_guid = $duplicated", 2},
 		{"step = 'activate'; plan = $effective; duplicated_plan_guid = $duplicated", 1},
 		{"step = 'verify'; plan = $effective; duplicated_plan_guid = $duplicated", 1},

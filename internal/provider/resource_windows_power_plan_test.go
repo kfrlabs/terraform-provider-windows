@@ -2176,9 +2176,16 @@ func TestWindowsPowerPlanRestoreSnapshot658(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// #620: Apply error carrying duplicated_plan_guid persists the GUID to
-// private state (best-effort backstop). Behavioural at the provider layer
-// via the fake client; live-host cleanup remains lab proof (C2/C3-lab).
+// #620: Apply error carrying duplicated_plan_guid — best-effort backstop.
+// On Update (prior state exists) the helper makes a Go-side deletion
+// attempt and records a surviving GUID in the response private-state
+// store, subject to the prior-owned-plan survival rule. These are
+// store-level tests against a fake store: they prove the helper writes
+// to the store it is given, NOT that Terraform Core persists private
+// data — on a failed first Create Core discards private data (the
+// response state is null), so Create uses Go-side deletion only (see
+// TestWindowsPowerPlanResource_Create620_* below). Live-host cleanup
+// remains lab proof (C2/C3-lab).
 // ---------------------------------------------------------------------------
 
 // ppDupGUID620 is the duplicated-plan GUID used across the #620 tests.
@@ -2207,9 +2214,13 @@ func TestPowerPlanRecordDuplicatedGUIDFromError620(t *testing.T) {
 		{name: "existing snapshot preserved", err: validErr(),
 			seed:      &winclient.PowerPlanSnapshot{PlanGUID: winclient.PowerPlanBalancedGUID, Settings: okPowerPlanState().Settings},
 			wantOwned: ppDupGUID620, wantPlan: winclient.PowerPlanBalancedGUID, wantSet: 1},
-		{name: "stale owned deleted then overwritten", err: validErr(),
+		// The fake List returns no plans, so the stale owned plan is
+		// confirmed gone by absence (no Delete call needed) and may be
+		// overwritten. A surviving (e.g. active) stale plan keeping the
+		// prior GUID is covered by the test-engineer seed test (F2).
+		{name: "stale owned confirmed gone then overwritten", err: validErr(),
 			seed:      &winclient.PowerPlanSnapshot{OwnedPlanGUID: "11111111-2222-3333-4444-555555555555"},
-			wantOwned: ppDupGUID620, wantDelete: []string{"11111111-2222-3333-4444-555555555555"}},
+			wantOwned: ppDupGUID620},
 		{name: "no GUID key ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
 			map[string]string{"step": "set"})},
 		{name: "empty GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
@@ -2279,11 +2290,24 @@ func TestPowerPlanRecordDuplicatedGUIDFromError620(t *testing.T) {
 	}
 }
 
-func TestWindowsPowerPlanResource_Create620_ApplyErrorRecordsDuplicatedGUID(t *testing.T) {
-	// restore_on_destroy=true: the snapshot captured before Apply must
-	// survive, with the error-path GUID added as the owned plan.
+func TestWindowsPowerPlanResource_Create620_ApplyErrorCleansUpDuplicatedGUID(t *testing.T) {
+	// restore_on_destroy=true: the snapshot captured before Apply stays
+	// in the (test) private store, but the error-path GUID must NOT be
+	// recorded as owned: Terraform Core discards private data on a
+	// failed first Create (no state), so Create instead deletes the
+	// duplicated plan best-effort from Go (List confirms it exists and
+	// is inactive, then Delete). The store-level Owned assertion below
+	// proves only that no recording is attempted — persistence on
+	// Create is impossible by design, not proven here.
 	fc := &fakePowerPlanClient{
 		readOut: okPowerPlanState(),
+		listOut: &winclient.PowerPlanListState{
+			ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+			Plans: []winclient.PowerPlanInfo{
+				{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+				{GUID: ppDupGUID620},
+			},
+		},
 		applyErr: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue,
 			"powercfg /setacvalueindex failed (exit 87): Invalid Parameters", nil,
 			map[string]string{"step": "set", "duplicated_plan_guid": strings.ToUpper(ppDupGUID620)}),
@@ -2312,8 +2336,11 @@ func TestWindowsPowerPlanResource_Create620_ApplyErrorRecordsDuplicatedGUID(t *t
 	if !ok || snap == nil {
 		t.Fatalf("expected snapshot in private state after Apply error, got (%+v, %v)", snap, ok)
 	}
-	if snap.OwnedPlanGUID != ppDupGUID620 {
-		t.Errorf("OwnedPlanGUID = %q, want lower-cased %q from the error context", snap.OwnedPlanGUID, ppDupGUID620)
+	if len(fc.deleted) != 1 || fc.deleted[0] != ppDupGUID620 {
+		t.Errorf("Go-side cleanup deleted = %v, want [%s] (lower-cased error GUID deleted when inactive)", fc.deleted, ppDupGUID620)
+	}
+	if snap.OwnedPlanGUID != "" {
+		t.Errorf("OwnedPlanGUID = %q, want empty: Create must not record private-state ownership on error (Core would discard it)", snap.OwnedPlanGUID)
 	}
 	if snap.PlanGUID != winclient.PowerPlanHighPerformanceGUID || len(snap.Settings) == 0 {
 		t.Errorf("pre-Apply restore snapshot must be preserved, got %+v", snap)
