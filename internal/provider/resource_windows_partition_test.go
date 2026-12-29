@@ -60,9 +60,10 @@ type fakePartitionClient struct {
 	flagsHidden *bool
 	flagsActive *bool
 
-	deleteErr error
-	deleteID  string
-	deleteKey string
+	deleteErr   error
+	deleteID    string
+	deleteKey   string
+	deleteCalls int
 
 	calls []string
 }
@@ -112,6 +113,7 @@ func (f *fakePartitionClient) SetFlags(_ context.Context, diskUniqueID, key stri
 func (f *fakePartitionClient) Delete(_ context.Context, diskUniqueID, key string) error {
 	f.calls = append(f.calls, "delete")
 	f.deleteID, f.deleteKey = diskUniqueID, key
+	f.deleteCalls++
 	return f.deleteErr
 }
 
@@ -1705,4 +1707,321 @@ func TestPartitionUpdate_Handler_LetterNonConvergenceErrors(t *testing.T) {
 	if !strings.Contains(strings.Join(diagDetails(resp.Diagnostics), "\n"), "did not converge") {
 		t.Errorf("expected convergence diagnostic, got: %v", diagDetails(resp.Diagnostics))
 	}
+}
+
+// ---------------------------------------------------------------------------
+// #619: Create rollback when a post-Create step fails
+// ---------------------------------------------------------------------------
+//
+// After client Create succeeds a real partition exists on the host but no
+// Terraform state has been persisted yet. Any failure before State.Set
+// (SetFlags, model building) must therefore roll the partition back via
+// Delete instead of returning a bare diagnostic and orphaning it; if the
+// rollback also fails the diagnostic must name both errors and the orphaned
+// partition identity. These are behavioural fake-client assertions on
+// calls, arguments, diagnostics and state — never script-text pins. C3
+// (no partition left on a real host, immediate retry) is a lab criterion
+// and is deliberately not claimed here.
+
+func partition619Info() *winclient.PartitionInfo {
+	info := okPartitionInfo()
+	info.DiskUniqueID = "disk-619"
+	info.DriveLetter = "E"
+	info.IsHidden = false
+	info.IsActive = false
+	return info
+}
+
+func partition619Overrides(extra map[string]tftypes.Value) map[string]tftypes.Value {
+	m := map[string]tftypes.Value{
+		"disk_unique_id": tftypes.NewValue(tftypes.String, "disk-619"),
+		"size_bytes":     tftypes.NewValue(tftypes.Number, 16777216),
+		"drive_letter":   tftypes.NewValue(tftypes.String, "E"),
+	}
+	for k, v := range extra {
+		m[k] = v
+	}
+	return m
+}
+
+func partition619Create(t *testing.T, fake *fakePartitionClient, overrides map[string]tftypes.Value) *resource.CreateResponse {
+	t.Helper()
+	r := &windowsPartitionResource{partitions: fake}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	plan := tfsdk.Plan{Schema: schemaDef, Raw: partitionObj(overrides)}
+	resp := &resource.CreateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: partitionObj(nil)},
+	}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	return resp
+}
+
+func partition619DiagText(resp *resource.CreateResponse) string {
+	return strings.Join(diagDetails(resp.Diagnostics), "\n")
+}
+
+func partition619CountCalls(calls []string, name string) int {
+	n := 0
+	for _, c := range calls {
+		if c == name {
+			n++
+		}
+	}
+	return n
+}
+
+// partition619AssertNoState proves Create did not persist a partition: the
+// response state still carries the all-null initial object (id and
+// disk_unique_id null), as opposed to a State.Set projected model.
+func partition619AssertNoState(t *testing.T, resp *resource.CreateResponse) {
+	t.Helper()
+	var m windowsPartitionModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.ID.IsNull() || !m.DiskUniqueID.IsNull() {
+		t.Errorf("state must not be set on failed Create, got id=%v disk_unique_id=%v", m.ID, m.DiskUniqueID)
+	}
+}
+
+func partition619AssertIdentity(t *testing.T, text, diskID, key string) {
+	t.Helper()
+	for _, want := range []string{diskID, key, `"E"`, "1048576", "16777216"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic must name partition identity fragment %q, got:\n%s", want, text)
+		}
+	}
+}
+
+// C1: SetFlags fails after a successful Create -> diagnostic carries the
+// SetFlags error, the rollback notice and the created identity, and Delete
+// is called exactly once with the created partition identity.
+func TestPartitionCreate_Handler_SetFlagsFailureRollsBack_619(t *testing.T) {
+	created := partition619Info() // IsHidden=false, letter E, offset/size known
+	expectedKey := winclient.PartitionResourceKey(created)
+	fake := &fakePartitionClient{
+		createOut: created,
+		flagsErr:  errors.New("setflags boom 619"),
+	}
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"is_hidden": tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("SetFlags failure after Create must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	for _, want := range []string{"setflags boom 619", "rolled back"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, text)
+		}
+	}
+	partition619AssertIdentity(t, text, "disk-619", expectedKey)
+	if fake.deleteCalls != 1 {
+		t.Errorf("rollback Delete must be called exactly once, got %d (calls=%v)", fake.deleteCalls, fake.calls)
+	}
+	if fake.deleteID != "disk-619" || fake.deleteKey != expectedKey {
+		t.Errorf("rollback Delete identity = (%q, %q), want (%q, %q)", fake.deleteID, fake.deleteKey, "disk-619", expectedKey)
+	}
+	if got := strings.Join(fake.calls, ","); got != "create,set_flags,delete" {
+		t.Errorf("call sequence = %q, want create,set_flags,delete", got)
+	}
+	partition619AssertNoState(t, resp)
+}
+
+// C2: SetFlags fails and the rollback Delete also fails -> diagnostics
+// collectively mention both errors and the orphaned partition identity,
+// with manual-removal / re-import guidance.
+func TestPartitionCreate_Handler_SetFlagsAndRollbackFailure_619(t *testing.T) {
+	created := partition619Info()
+	expectedKey := winclient.PartitionResourceKey(created)
+	fake := &fakePartitionClient{
+		createOut: created,
+		flagsErr:  errors.New("setflags boom 619"),
+		deleteErr: errors.New("delete boom 619"),
+	}
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"is_hidden": tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("double failure must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	for _, want := range []string{
+		"setflags boom 619",
+		"delete boom 619",
+		"rollback delete failed",
+		"remove it manually or re-import",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, text)
+		}
+	}
+	partition619AssertIdentity(t, text, "disk-619", expectedKey)
+	if fake.deleteCalls != 1 {
+		t.Errorf("rollback Delete must be attempted exactly once, got %d (calls=%v)", fake.deleteCalls, fake.calls)
+	}
+	if fake.deleteID != "disk-619" || fake.deleteKey != expectedKey {
+		t.Errorf("rollback Delete identity = (%q, %q), want (%q, %q)", fake.deleteID, fake.deleteKey, "disk-619", expectedKey)
+	}
+	partition619AssertNoState(t, resp)
+}
+
+// C4 (flags differ, SetFlags succeeds): no rollback, state converges with
+// the planned letter/type spellings (normalized letter, planned type).
+func TestPartitionCreate_Handler_SetFlagsSucceedsNoRollback_619(t *testing.T) {
+	created := partition619Info()
+	expectedKey := winclient.PartitionResourceKey(created)
+	hiddenOut := partition619Info()
+	hiddenOut.IsHidden = true
+	fake := &fakePartitionClient{createOut: created, flagsOut: hiddenOut}
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"drive_letter": tftypes.NewValue(tftypes.String, "e"),
+		"gpt_type":     tftypes.NewValue(tftypes.String, "basic_data"),
+		"is_hidden":    tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("diags: %v", resp.Diagnostics)
+	}
+	if fake.deleteCalls != 0 || partition619CountCalls(fake.calls, "delete") != 0 {
+		t.Errorf("successful Create must never roll back, calls=%v deleteCalls=%d", fake.calls, fake.deleteCalls)
+	}
+	if partition619CountCalls(fake.calls, "set_flags") != 1 {
+		t.Fatalf("differing flags must call SetFlags exactly once, calls=%v", fake.calls)
+	}
+	if fake.flagsID != "disk-619" || fake.flagsKey != expectedKey {
+		t.Errorf("SetFlags identity = (%q, %q), want (%q, %q)", fake.flagsID, fake.flagsKey, "disk-619", expectedKey)
+	}
+	if fake.flagsHidden == nil || !*fake.flagsHidden {
+		t.Errorf("SetFlags must carry hidden=true, got %v", fake.flagsHidden)
+	}
+	var m windowsPartitionModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	wantID, err := winclient.BuildPartitionID("disk-619", expectedKey)
+	if err != nil {
+		t.Fatalf("BuildPartitionID: %v", err)
+	}
+	if m.ID.ValueString() != wantID {
+		t.Errorf("id = %q, want %q", m.ID.ValueString(), wantID)
+	}
+	if m.DiskUniqueID.ValueString() != "disk-619" || m.DriveLetter.ValueString() != "E" {
+		t.Errorf("state disk/letter = %q/%q, want disk-619/E (plan letter normalized)", m.DiskUniqueID.ValueString(), m.DriveLetter.ValueString())
+	}
+	if m.GptType.ValueString() != "basic_data" {
+		t.Errorf("state gpt_type = %q, want planned spelling basic_data", m.GptType.ValueString())
+	}
+	if !m.IsHidden.ValueBool() {
+		t.Error("state must reflect the applied hidden flag")
+	}
+}
+
+// C4 (flags already match / unmanaged): SetFlags must not be called at all
+// and no rollback happens; state is set from the observed info.
+func TestPartitionCreate_Handler_FlagsAlreadyMatchNoSetFlags_619(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]tftypes.Value
+	}{
+		{"explicit false matches observed false", map[string]tftypes.Value{
+			"is_hidden": tftypes.NewValue(tftypes.Bool, false),
+		}},
+		{"null flags unmanaged", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := partition619Info()
+			expectedKey := winclient.PartitionResourceKey(created)
+			fake := &fakePartitionClient{createOut: created, flagsOut: partition619Info()}
+			resp := partition619Create(t, fake, partition619Overrides(tc.extra))
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("diags: %v", resp.Diagnostics)
+			}
+			if partition619CountCalls(fake.calls, "set_flags") != 0 {
+				t.Errorf("matching/unmanaged flags must never call SetFlags, calls=%v", fake.calls)
+			}
+			if fake.deleteCalls != 0 {
+				t.Errorf("happy path must never roll back, deleteCalls=%d calls=%v", fake.deleteCalls, fake.calls)
+			}
+			if got := strings.Join(fake.calls, ","); got != "create" {
+				t.Errorf("call sequence = %q, want create only", got)
+			}
+			var m windowsPartitionModel
+			if d := resp.State.Get(context.Background(), &m); d.HasError() {
+				t.Fatalf("State.Get: %v", d)
+			}
+			wantID, err := winclient.BuildPartitionID("disk-619", expectedKey)
+			if err != nil {
+				t.Fatalf("BuildPartitionID: %v", err)
+			}
+			if m.ID.ValueString() != wantID {
+				t.Errorf("id = %q, want %q", m.ID.ValueString(), wantID)
+			}
+		})
+	}
+}
+
+// Post-Create model-build failure: partitionModelFromInfo rejects an info
+// whose DiskUniqueID is empty (BuildPartitionID error) — reachable through
+// the fake without production hooks. Create must roll back exactly once
+// and the diagnostics must keep the original model error alongside the
+// rolled-back notice. No flags are configured, so SetFlags stays out.
+func TestPartitionCreate_Handler_ModelBuildFailureRollsBack_619(t *testing.T) {
+	created := partition619Info()
+	created.DiskUniqueID = "" // malformed host identity -> BuildPartitionID fails in partitionModelFromInfo
+	expectedKey := winclient.PartitionResourceKey(created)
+	fake := &fakePartitionClient{createOut: created}
+	resp := partition619Create(t, fake, partition619Overrides(nil))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("model-build failure after Create must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	for _, want := range []string{
+		"cannot build a partition ID from an empty disk UniqueId or partition key",
+		"rolled back",
+		expectedKey,
+		`"E"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("diagnostic must contain %q, got:\n%s", want, text)
+		}
+	}
+	if fake.deleteCalls != 1 {
+		t.Errorf("model failure must roll back exactly once, got %d (calls=%v)", fake.deleteCalls, fake.calls)
+	}
+	if fake.deleteID != "" || fake.deleteKey != expectedKey {
+		t.Errorf("rollback Delete identity = (%q, %q), want (%q, %q)", fake.deleteID, fake.deleteKey, "", expectedKey)
+	}
+	if got := strings.Join(fake.calls, ","); got != "create,delete" {
+		t.Errorf("call sequence = %q, want create,delete (no set_flags)", got)
+	}
+	partition619AssertNoState(t, resp)
+}
+
+// Client Create itself fails: no partition exists, so rollback must never
+// fire and the diagnostic is the bare Create error.
+func TestPartitionCreate_Handler_CreateFailureNoRollback_619(t *testing.T) {
+	fake := &fakePartitionClient{createErr: errors.New("create boom 619")}
+	resp := partition619Create(t, fake, partition619Overrides(map[string]tftypes.Value{
+		"is_hidden": tftypes.NewValue(tftypes.Bool, true),
+	}))
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("client Create failure must return an error diagnostic")
+	}
+	text := partition619DiagText(resp)
+	if !strings.Contains(text, "create boom 619") {
+		t.Errorf("diagnostic must contain the Create error, got:\n%s", text)
+	}
+	if strings.Contains(text, "rolled back") || strings.Contains(text, "rollback") {
+		t.Errorf("no partition was created, so no rollback may be reported, got:\n%s", text)
+	}
+	if len(resp.Diagnostics) != 1 {
+		t.Errorf("diagnostic must be the single Create error, got %d diags: %s", len(resp.Diagnostics), text)
+	}
+	if fake.deleteCalls != 0 || partition619CountCalls(fake.calls, "set_flags") != 0 {
+		t.Errorf("failed Create must not call SetFlags/Delete, calls=%v deleteCalls=%d", fake.calls, fake.deleteCalls)
+	}
+	if got := strings.Join(fake.calls, ","); got != "create" {
+		t.Errorf("call sequence = %q, want create only", got)
+	}
+	partition619AssertNoState(t, resp)
 }
