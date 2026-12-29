@@ -318,7 +318,7 @@ func TestEffectiveLegacyPackageEnvironmentWO_ConfigPrecedence(t *testing.T) {
 // exec time); the secret never lands in the state model.
 func TestLegacyPackageCreate_EnvironmentWOForwardedNotPersisted(t *testing.T) {
 	ctx := context.Background()
-	const secret = "canary-env-wo-634"
+	const secret = "canary-env-wo-634" // gitleaks:allow -- deliberate fake canary fixture, not a real credential
 	str := tftypes.String
 	num := tftypes.Number
 	plainEnv := tftypes.NewValue(tftypes.Map{ElementType: str}, map[string]tftypes.Value{
@@ -407,7 +407,7 @@ func TestLegacyPackageEnvironmentWO_WithoutVersionRejected(t *testing.T) {
 	if !ok {
 		t.Fatal("environment_wo must be a MapAttribute")
 	}
-	woVal, diags := types.MapValueFrom(ctx, types.StringType, map[string]string{"SECRET": "canary-env-wo-634"})
+	woVal, diags := types.MapValueFrom(ctx, types.StringType, map[string]string{"SECRET": "canary-env-wo-634"}) // gitleaks:allow -- deliberate fake canary fixture
 	if diags.HasError() {
 		t.Fatalf("MapValueFrom: %v", diags)
 	}
@@ -523,7 +523,7 @@ func TestLegacyPackageEnvironmentWOVersion_ForceNewOnBumpOnly(t *testing.T) {
 		}
 	}
 
-	woVal, diags := types.MapValueFrom(ctx, types.StringType, map[string]string{"SECRET": "rotated-canary-634"})
+	woVal, diags := types.MapValueFrom(ctx, types.StringType, map[string]string{"SECRET": "rotated-canary-634"}) // gitleaks:allow -- deliberate fake canary fixture
 	if diags.HasError() {
 		t.Fatalf("MapValueFrom: %v", diags)
 	}

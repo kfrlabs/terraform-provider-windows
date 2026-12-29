@@ -713,7 +713,10 @@ func TestRegistryValueWriteOnly_DescriptionsDocumentRotationNoOp(t *testing.T) {
 			t.Errorf("%s description must document the no-op without a bump and point at value_wo_version, got: %q", name, desc)
 		}
 	}
-	ver := s.Attributes["value_wo_version"].(schema.Int64Attribute)
+	ver, ok := s.Attributes["value_wo_version"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("value_wo_version is %T, want schema.Int64Attribute", s.Attributes["value_wo_version"])
+	}
 	if desc := ver.GetDescription(); !strings.Contains(desc, "sentinel") || !strings.Contains(desc, "`0`") {
 		t.Errorf("value_wo_version description must document the import sentinel 0, got: %q", desc)
 	}
