@@ -103,8 +103,10 @@ type LegacyPackageInput struct {
 	// LogPath is the path to the MSI /l*v log or EXE stdout/stderr capture.
 	// A user-supplied path that already exists on the host (including a
 	// directory, or a .out/.err sibling for EXE) fails closed with
-	// invalid_parameter before the installer runs (#623); an empty value
-	// generates a provider-owned path under $env:TEMP\windows_legacy_package.
+	// invalid_parameter before the installer runs (#623), evaluated at
+	// Create time on the resolved (absolutized) path; an empty or
+	// whitespace-only value generates a provider-owned path under
+	// $env:TEMP\windows_legacy_package (exempt from that guard).
 	LogPath string `json:"log_path,omitempty"`
 
 	// KeepLog preserves the installer log file after a successful run.
@@ -697,12 +699,32 @@ if ($installerType -eq 'msi') {
 $logDir = Join-Path $env:TEMP 'windows_legacy_package'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logPath = [string]$cfg.log_path
-$lpUserLogPath = -not [string]::IsNullOrEmpty($logPath)
+# Whitespace-only counts as omitted (#623 review): a " " log_path is not
+# a usable user path, so it takes the generated branch below instead of
+# creating stray " .out"/" .err" files. Non-whitespace-only values
+# (spaces inside a legitimate name included) stay user-supplied.
+$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)
 if (-not $lpUserLogPath) {
   $stamp = (Get-Date).ToString('yyyyMMddHHmmss')
   $safeName = (([string]$cfg.name) -replace '[^A-Za-z0-9._-]', '_')
   $logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')
 }
+# Absolutize once, after the user/generated branches converge and before
+# the step-4b guard: Test-Path probes resolve a relative path against
+# this PowerShell session's location, while the msiexec child (whose
+# WorkingDirectory is the installer directory or working_directory) and
+# the EXE stdout/stderr redirects resolve a relative path against the
+# child's working directory. Without this, "install.log" could pass the
+# guard for the session-location file while msiexec overwrites (and the
+# success cleanup then deletes) a different file in the installer
+# directory. After absolutization the guard, the MSI /l*v argument, the
+# EXE .out/.err redirects (.out/.err are derived from $logPath below),
+# the merge and the cleanup all name the same absolute file regardless
+# of any process working directory. GetUnresolvedProviderPathFromPSPath
+# keeps provider-qualified spellings (UNC shares, extended-length
+# \\?\ paths) on the FileSystem provider path; generated paths are
+# already absolute, so this is a no-op for them.
+$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)
 
 # 4b) Log ownership guard (#623): a user-supplied log_path is provider-
 # created scratch space only when nothing is there yet. If the path (or,
@@ -719,6 +741,9 @@ if (-not $lpUserLogPath) {
 # directory under a provider-chosen name, so a stale collision there is
 # the provider overwriting its own scratch file, and a retry (new
 # stamp) never collides with a log retained by a failed run.
+# The guard is evaluated here, at Create time, on the resolved
+# (absolutized) path; a file created at log_path between this check
+# and the installer run by a same-trust actor is not covered (TOCTOU).
 # $lpLogOwned records this run's ownership verdict and gates every
 # later deletion of the log / EXE siblings (defence in depth): it only
 # becomes true for a user-supplied path once the candidates are known
@@ -856,11 +881,12 @@ if ($installerType -eq 'exe') {
       [void]$sb.AppendLine('--- stderr ---')
       [void]$sb.AppendLine((Get-Content -LiteralPath ($logPath + '.err') -Raw -ErrorAction SilentlyContinue))
     }
-    Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
-    # The .out/.err redirects are provider-created this run (the step 4b
-    # ownership guard rejected pre-existing siblings for a user-supplied
-    # log_path); only delete them when this run owns them (#623).
+    # The merge write and the .out/.err redirects are provider-created
+    # this run (the step 4b ownership guard rejected pre-existing
+    # siblings for a user-supplied log_path); only write the merged log
+    # and delete them when this run owns them (#623).
     if ($lpLogOwned) {
+      Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
       Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue
       Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue
     }
