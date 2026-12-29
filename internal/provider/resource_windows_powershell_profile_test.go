@@ -397,6 +397,21 @@ func TestPowershellProfileSchema_AttributeShapes(t *testing.T) {
 			t.Errorf("%s must be optional only", k)
 		}
 	}
+	// #634: plain content attributes are Sensitive (masked in plan output)
+	// but still persist in state; descriptions steer secrets to content_wo.
+	// Same treatment as windows_file (identical content shape).
+	for _, k := range []string{"content", "content_base64"} {
+		a := strAttr(k)
+		if !a.Sensitive {
+			t.Errorf("%s must be Sensitive (#634)", k)
+		}
+		if a.WriteOnly {
+			t.Errorf("%s must not be WriteOnly (plain variant)", k)
+		}
+		if desc := a.GetDescription(); !strings.Contains(desc, "persists in state") || !strings.Contains(desc, "content_wo") {
+			t.Errorf("%s description must state it persists in state and point to content_wo (#634 C5), got: %q", k, desc)
+		}
+	}
 	if a := strAttr("encoding"); !a.Optional || !a.Computed || a.Required {
 		t.Error("encoding must be Optional+Computed (defaults to utf8bom)")
 	}

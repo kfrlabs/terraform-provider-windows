@@ -83,6 +83,31 @@ func TestWindowsFileResource_SchemaShape(t *testing.T) {
 		}
 	}
 
+	// #634: plain content attributes are Sensitive (masked in plan output)
+	// but still persist in state; descriptions steer secrets to content_wo.
+	for k, woName := range map[string]string{"content": "content_wo", "content_base64": "content_base64_wo"} {
+		a, ok := s.Attributes[k].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s is not a StringAttribute", k)
+		}
+		if !a.Sensitive {
+			t.Errorf("%s must be Sensitive (#634: plan output must mask file content)", k)
+		}
+		if a.WriteOnly {
+			t.Errorf("%s must not be WriteOnly (plain variant persists in state by design)", k)
+		}
+		if !a.Optional {
+			t.Errorf("%s must stay Optional", k)
+		}
+		desc := a.GetDescription()
+		if !strings.Contains(desc, "persists in state") && !strings.Contains(desc, "Stored in state") {
+			t.Errorf("%s description must state the value persists in state, got: %q", k, desc)
+		}
+		if !strings.Contains(desc, woName) {
+			t.Errorf("%s description must point secrets to %s (#634 C5), got: %q", k, woName, desc)
+		}
+	}
+
 	// Ownership/ACL are out of scope: they belong to windows_file_acl.
 	for _, k := range []string{"owner", "permissions", "acl", "access_rule"} {
 		if _, ok := s.Attributes[k]; ok {

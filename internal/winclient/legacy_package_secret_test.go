@@ -51,6 +51,61 @@ func TestLPCreate_MergesInstallArgsWOFromStdin(t *testing.T) {
 	}
 }
 
+// #634: environment_wo travels in the stdin payload and is merged OVER the
+// plain environment at exec time; the secret never appears in the script body.
+func TestLPCreate_ForwardsEnvironmentWO(t *testing.T) {
+	lp := lpNewClient(t)
+	defer stubLPInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(stdin), &payload); err != nil {
+			t.Fatalf("stdin is not JSON: %v", err)
+		}
+		wo, ok := payload["environment_wo"].(map[string]any)
+		if !ok || wo["SECRET"] != "s3cret-env" || wo["SHARED"] != "wo-wins" {
+			t.Errorf("stdin environment_wo = %v, want SECRET=s3cret-env SHARED=wo-wins", payload["environment_wo"])
+		}
+		env, ok := payload["environment"].(map[string]any)
+		if !ok || env["SHARED"] != "plain-loses" {
+			t.Errorf("stdin environment = %v, want the plain map forwarded separately", payload["environment"])
+		}
+		if strings.Contains(script, "s3cret-env") {
+			t.Error("script body must not contain the WriteOnly environment secret")
+		}
+		return lpOK(t, lpStateMap("{01234567-89AB-CDEF-0123-456789ABCDEF}", "1.0")), "", nil
+	})()
+
+	_, err := lp.Create(context.Background(), LegacyPackageInput{
+		Name:          "pkg",
+		InstallerType: "msi",
+		SourcePath:    `C:\pkg.msi`,
+		Environment:   map[string]string{"SHARED": "plain-loses"},
+		EnvironmentWO: map[string]string{"SECRET": "s3cret-env", "SHARED": "wo-wins"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+}
+
+func TestLPCreateScript_EnvironmentWOMergedOverPlain(t *testing.T) {
+	body := lpCreateScript()
+	plainIdx := strings.Index(body, "if ($cfg.environment) {")
+	woIdx := strings.Index(body, "if ($cfg.environment_wo) {")
+	if plainIdx < 0 || woIdx < 0 {
+		t.Fatalf("create script must read both environment and environment_wo (plain idx %d, wo idx %d)", plainIdx, woIdx)
+	}
+	if woIdx < plainIdx {
+		t.Error("environment_wo must be merged AFTER environment so write-only values win per key (#634)")
+	}
+	for _, want := range []string{
+		"$lpEnvVars[$prop.Name] = [string]$prop.Value",
+		"[Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("create script is missing %q", want)
+		}
+	}
+}
+
 func TestLPCreate_ForwardsKeepLog(t *testing.T) {
 	lp := lpNewClient(t)
 	defer stubLPInput(func(_ context.Context, _ *Client, _, stdin string) (string, string, error) {
