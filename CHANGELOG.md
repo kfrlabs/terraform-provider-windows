@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_local_group_member` (#631): the group SID is no longer
+  interpolated raw into the WQL `-Filter "SID='…'"` strings of the
+  tier-2 (CIM) and tier-3 (`net localgroup`) member-enumeration
+  fallbacks. The SID is WQL-escaped host-side (backslash, then single
+  quote) and, defence in depth, List/Get/Add/Remove now syntax-validate
+  their SID arguments Go-side with the shared member-SID validator,
+  rejecting a malformed or quote-bearing SID derived from state or an
+  import ID as `invalid_input` before any dial. Valid SIDs (including
+  well-known, capability, hex-authority and lowercase forms) are
+  unaffected.
 - Provider `active_directory` block (#630): the shared AD error
   classifier no longer treats a bare `1326` digit sequence as a logon
   failure. `\b1326\b` (mirroring the domain-membership classifier)

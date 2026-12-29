@@ -71,7 +71,10 @@ func (d *windowsLocalGroupMemberDataSource) Schema(ctx context.Context, _ dataso
 			"principal source are returned as computed attributes.\n\n" +
 			"Returns an error when the group or member is not found.\n\n" +
 			"~> **Domain controllers:** Not supported on domain controllers: reads fail with " +
-			"`unsupported_on_domain_controller` when `DomainRole >= 4`.",
+			"`unsupported_on_domain_controller` when `DomainRole >= 4`.\n\n" +
+			"~> **Malformed SIDs:** Reads fail with `invalid_input` when the group SID resolved " +
+			"from `group_name` is malformed and fails SID syntax validation, before any member " +
+			"enumeration. Supply a valid group name or SID as `group_name` and retry.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
