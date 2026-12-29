@@ -2857,3 +2857,32 @@ func TestSTResource_Update_PartialStateOnError_AddPrincipalKeepsObserved(t *test
 		t.Errorf("partial state must zero version when prior managed no principal, got %v", pm.PasswordWoVersion)
 	}
 }
+
+// TestSTResource_Read_ErrorPreservesState_Issue626: a non-not-found Read
+// error must surface a diagnostic and leave prior state untouched (no
+// RemoveResource), unlike genuine absence (nil state).
+func TestSTResource_Read_ErrorPreservesState_Issue626(t *testing.T) {
+	ctx := context.Background()
+	def := stTestSchema(t)
+	priorModel := stBaseTestModel(t)
+	priorState := tfsdk.State{Schema: def, Raw: stRawFromModel(t, def, priorModel)}
+
+	fake := &fakeSTClient{readErr: winclient.NewScheduledTaskError(
+		winclient.ScheduledTaskErrorUnknown, "CIM query failed", nil, nil)}
+	r := &windowsScheduledTaskResource{stClient: fake}
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: def, Raw: priorState.Raw}}
+	r.Read(ctx, resource.ReadRequest{State: priorState}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("#626: expected error diag on read failure")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatal("#626: read error must preserve prior state, got removed (null) state")
+	}
+	var got windowsScheduledTaskModel
+	if d := resp.State.Get(ctx, &got); d.HasError() {
+		t.Fatalf("preserved state must decode: %v", d)
+	}
+	if got.ID.ValueString() != priorModel.ID.ValueString() {
+		t.Errorf("preserved state id = %q, want %q", got.ID.ValueString(), priorModel.ID.ValueString())
+	}
+}
