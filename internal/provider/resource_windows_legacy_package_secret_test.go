@@ -567,3 +567,87 @@ func TestLegacyPackageEnvironmentWOVersion_ForceNewOnBumpOnly(t *testing.T) {
 		t.Error("plain environment must stay updatable in place (no RequiresReplace modifier)")
 	}
 }
+
+// #634 review (Medium): environment/environment_wo keys that are empty or
+// contain '=' are rejected at config validation (the host script also
+// guards with snapshot restore, so this is the fail-fast provider side).
+func TestLegacyPackageEnvironmentKeyValidator(t *testing.T) {
+	ctx := context.Background()
+	s := lpSchemaForSecretTest(t)
+	r := &windowsLegacyPackageResource{}
+	var val legacyPackageEnvironmentKeyValidator
+	found := false
+	for _, v := range r.ConfigValidators(ctx) {
+		if ev, ok := v.(legacyPackageEnvironmentKeyValidator); ok {
+			val = ev
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("legacyPackageEnvironmentKeyValidator missing from ConfigValidators")
+	}
+	str := tftypes.String
+	mkMap := func(kv map[string]tftypes.Value) tftypes.Value {
+		return tftypes.NewValue(tftypes.Map{ElementType: str}, kv)
+	}
+	run := func(overrides map[string]tftypes.Value) string {
+		cfg := tfsdk.Config{Schema: s, Raw: lpStateWith(overrides)}
+		resp := &resource.ValidateConfigResponse{}
+		val.ValidateResource(ctx, resource.ValidateConfigRequest{Config: cfg}, resp)
+		var b strings.Builder
+		for _, d := range resp.Diagnostics {
+			b.WriteString(d.Summary() + ": " + d.Detail() + "\n")
+		}
+		if resp.Diagnostics.HasError() {
+			b.WriteString("HASERROR\n")
+		}
+		return b.String()
+	}
+	v := func(s string) tftypes.Value { return tftypes.NewValue(str, s) }
+
+	if out := run(map[string]tftypes.Value{"environment": mkMap(map[string]tftypes.Value{"": v("x")})}); !strings.Contains(out, "HASERROR") || !strings.Contains(out, "must not be empty") {
+		t.Errorf("environment with empty key must be rejected, got: %q", out)
+	}
+	if out := run(map[string]tftypes.Value{"environment": mkMap(map[string]tftypes.Value{"BAD=KEY": v("x")})}); !strings.Contains(out, "HASERROR") || !strings.Contains(out, "BAD=KEY") || !strings.Contains(out, "must not contain '='") {
+		t.Errorf("environment with '=' key must be rejected naming the key, got: %q", out)
+	}
+	if out := run(map[string]tftypes.Value{"environment_wo": mkMap(map[string]tftypes.Value{"BAD=KEY": v("x")})}); !strings.Contains(out, "HASERROR") {
+		t.Errorf("environment_wo with '=' key must be rejected, got: %q", out)
+	}
+	if out := run(map[string]tftypes.Value{"environment": mkMap(map[string]tftypes.Value{"GOOD": v("x"), "ALSO_GOOD": v("y")})}); strings.Contains(out, "HASERROR") {
+		t.Errorf("valid environment keys must pass, got: %q", out)
+	}
+	if out := run(nil); strings.Contains(out, "HASERROR") {
+		t.Errorf("null environment maps must pass, got: %q", out)
+	}
+	unknownMap := tftypes.NewValue(tftypes.Map{ElementType: str}, tftypes.UnknownValue)
+	if out := run(map[string]tftypes.Value{"environment": unknownMap}); strings.Contains(out, "HASERROR") {
+		t.Errorf("unknown environment map must pass (undecidable), got: %q", out)
+	}
+}
+
+// #634 review (Low3/Low4): environment_wo documents installer-log exposure;
+// environment_wo_version documents first-set/import/removal replacement.
+func TestLegacyPackageEnvironmentWO_DescriptionsDocumentExposureAndFirstSet(t *testing.T) {
+	s := lpSchemaForSecretTest(t)
+	wo, ok := s.Attributes["environment_wo"].(schema.MapAttribute)
+	if !ok {
+		t.Fatal("environment_wo must be a MapAttribute")
+	}
+	woText := wo.GetDescription() + "\n" + wo.GetMarkdownDescription()
+	for _, want := range []string{"installer", "log", "keep_log", "may expose"} {
+		if !strings.Contains(woText, want) {
+			t.Errorf("environment_wo description must document installer-log exposure (%q missing), got: %q", want, woText)
+		}
+	}
+	ver, ok := s.Attributes["environment_wo_version"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatal("environment_wo_version must be an Int64Attribute")
+	}
+	verText := ver.GetDescription() + "\n" + ver.GetMarkdownDescription()
+	for _, want := range []string{"first", "import", "remov"} {
+		if !strings.Contains(verText, want) {
+			t.Errorf("environment_wo_version description must document first-set/import/removal replacement (%q missing), got: %q", want, verText)
+		}
+	}
+}

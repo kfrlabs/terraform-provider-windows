@@ -2392,6 +2392,50 @@ func TestPowershellProfileImportState_ContentSeeding(t *testing.T) {
 	}
 }
 
+// #634 review (Low5): a non-truncated import seeds the plain
+// content/content_base64 state attribute and must warn that the imported
+// content persists in state until a content_wo apply clears it. Covered
+// on both the direct-return (UTF-16LE BOM) and fall-through branches.
+func TestPowershellProfileImportState_ContentSeedingWarnsStatePersistence(t *testing.T) {
+	utf16, err := encodeFileContent("hi profile", fileEncodingUTF16LEBOM)
+	if err != nil {
+		t.Fatalf("encode fixture: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"plain utf8", []byte("Write-Host hi")},
+		{"utf16le bom early return", utf16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePowershellProfileClient{
+				readContentOut: &winclient.PowershellProfileContent{
+					ContentBase64: pspUnitB64For(tc.raw),
+					SizeBytes:     int64(len(tc.raw)),
+					ContentSHA256: sha256Hex(tc.raw),
+				},
+			}
+			r := &windowsPowershellProfileResource{client: fake}
+			resp := pspUnitImportResponse(t)
+			r.ImportState(context.Background(), resource.ImportStateRequest{ID: "pwsh:all_users_all_hosts"}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("import diags: %v", pspUnitJoinedDiags(resp.Diagnostics))
+			}
+			found := false
+			for _, d := range resp.Diagnostics.Warnings() {
+				if strings.Contains(d.Summary(), "Imported content stored in state") &&
+					strings.Contains(d.Detail(), "persists in state") && strings.Contains(d.Detail(), "content_wo") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("expected imported-content state-persistence warning (#634), got %v", resp.Diagnostics)
+			}
+		})
+	}
+}
+
 func TestPowershellProfileImportState_TruncatedWarns(t *testing.T) {
 	fake := &fakePowershellProfileClient{
 		readContentOut: &winclient.PowershellProfileContent{

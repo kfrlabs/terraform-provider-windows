@@ -589,6 +589,23 @@ func TestParseMultiStringPayload_Malformed(t *testing.T) {
 	}
 }
 
+// #634 review (Low1): the parse error must be generic — the raw payload can
+// carry a REG_MULTI_SZ secret and must never be echoed into the error
+// (which surfaces in provider diagnostics).
+func TestParseMultiStringPayload_MalformedDoesNotEchoPayload(t *testing.T) {
+	const canary = "canary-multi-sz-secret-634"
+	_, err := parseMultiStringPayload(json.RawMessage(`["` + canary + `",]`))
+	if err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Errorf("error must not echo the raw payload (possible REG_MULTI_SZ secret), got: %v", err)
+	}
+	if err.Error() != "cannot parse value_strings from JSON" {
+		t.Errorf("error must be the generic message, got: %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // parseDataPayload — all 7 kinds + found=false + null/malformed
 // ---------------------------------------------------------------------------

@@ -1044,6 +1044,63 @@ func (f *fakeFileResourceClient) ReadContent(_ context.Context, _ string, _ int6
 
 func (f *fakeFileResourceClient) Delete(_ context.Context, _ string) error { return nil }
 
+// fakeFileImportClient overrides ReadContent (the embedded fake panics on
+// it) so ImportState tests can drive the content-seeding path (#634 review).
+type fakeFileImportClient struct {
+	fakeFileResourceClient
+	content    *winclient.FileContent
+	contentErr error
+}
+
+func (f *fakeFileImportClient) ReadContent(_ context.Context, _ string, _ int64) (*winclient.FileContent, error) {
+	return f.content, f.contentErr
+}
+
+// #634 review (Low5): a non-truncated import seeds the plain
+// content/content_base64 state attribute and must warn that the imported
+// content persists in state until a content_wo apply clears it.
+func TestWindowsFileImportState_ContentSeedingWarnsStatePersistence(t *testing.T) {
+	raw := []byte("hello import")
+	fake := &fakeFileImportClient{content: &winclient.FileContent{
+		ContentBase64: pspUnitB64For(raw),
+		SizeBytes:     int64(len(raw)),
+	}}
+	r := &windowsFileResource{client: fake}
+	s := fileSchema(t)
+	typ := s.Type().TerraformType(context.Background())
+	objTyp, ok := typ.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", typ)
+	}
+	vals := make(map[string]tftypes.Value, len(objTyp.AttributeTypes))
+	for name, at := range objTyp.AttributeTypes {
+		vals[name] = tftypes.NewValue(at, nil)
+	}
+	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(objTyp, vals)}}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: `C:\acc\adopt.txt`}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("import diags: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		if strings.Contains(d.Summary(), "Imported content stored in state") &&
+			strings.Contains(d.Detail(), "persists in state") && strings.Contains(d.Detail(), "content_wo") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected imported-content state-persistence warning (#634), got %v", resp.Diagnostics)
+	}
+	var content types.String
+	resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root("content"), &content)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("GetAttribute content: %v", resp.Diagnostics)
+	}
+	if content.ValueString() != "hello import" {
+		t.Errorf("imported content must still be seeded into state, got %q", content.ValueString())
+	}
+}
+
 // fileUpdateObjType mirrors the windows_file resource schema for the F03
 // Update tests.
 func fileUpdateObjType() tftypes.Object {

@@ -106,6 +106,37 @@ func TestLPCreateScript_EnvironmentWOMergedOverPlain(t *testing.T) {
 	}
 }
 
+// #634 review (Medium): the environment set loop must sit inside a
+// try/catch that restores the snapshot before Emit-Err, so a key that makes
+// [Environment]::SetEnvironmentVariable throw (empty or containing '=')
+// cannot leak already-set variables into the persistent PS session (#81).
+func TestLPCreateScript_EnvironmentSetLoopRestoresOnFailure(t *testing.T) {
+	body := lpCreateScript()
+	envIdx := strings.Index(body, "# Environment overrides")
+	tryIdx := strings.Index(body, "try {\n  foreach ($lpEnvName in $lpEnvVars.Keys) {")
+	setIdx := strings.Index(body, "[Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')")
+	catchIdx := strings.Index(body, "failed to set installer environment variable")
+	execIdx := strings.Index(body, "# 6) Execute")
+	if envIdx < 0 || tryIdx < 0 || setIdx < 0 || catchIdx < 0 || execIdx < 0 {
+		t.Fatalf("create script missing env try/catch shape (env=%d try=%d set=%d err=%d exec=%d)", envIdx, tryIdx, setIdx, catchIdx, execIdx)
+	}
+	if envIdx >= tryIdx || tryIdx >= setIdx || setIdx >= catchIdx || catchIdx >= execIdx {
+		t.Errorf("env set loop must be wrapped in try/catch before Emit-Err and before installer exec (env=%d try=%d set=%d err=%d exec=%d)", envIdx, tryIdx, setIdx, catchIdx, execIdx)
+	}
+	// Between the set loop and the exec marker, the catch must restore the
+	// snapshot before emitting the error envelope, then return.
+	region := body[tryIdx:execIdx]
+	restoreIdx := strings.Index(region, "foreach ($k in $envSnapshot.Keys) { [Environment]::SetEnvironmentVariable($k, $envSnapshot[$k], 'Process') }")
+	emitIdx := strings.Index(region, "Emit-Err 'invalid_parameter' (\"failed to set installer environment variable: \"")
+	returnIdx := strings.Index(region[emitIdx:], "return")
+	if restoreIdx < 0 || emitIdx < 0 || restoreIdx > emitIdx || returnIdx < 0 {
+		t.Errorf("catch must restore snapshot before Emit-Err 'invalid_parameter' and return, got:\n%s", region)
+	}
+	if !strings.Contains(region, "$envSnapshot[$lpEnvName] = [Environment]::GetEnvironmentVariable($lpEnvName, 'Process')") {
+		t.Errorf("set loop must snapshot each variable before setting it, got:\n%s", region)
+	}
+}
+
 func TestLPCreate_ForwardsKeepLog(t *testing.T) {
 	lp := lpNewClient(t)
 	defer stubLPInput(func(_ context.Context, _ *Client, _, stdin string) (string, string, error) {
