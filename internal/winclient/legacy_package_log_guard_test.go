@@ -512,3 +512,135 @@ func TestLPCreate_RelativeLogPathGuardEnvelope623Round2(t *testing.T) {
 		})
 	}
 }
+
+// TestLPCreateScript_LogPathAbsolutizeTryCatch623Round3 pins the round-3
+// try/catch wrap around absolutization (commit 584a40f): the
+// pre-absolutize value is captured in $lpPreAbsLogPath before the try,
+// GetUnresolvedProviderPathFromPSPath runs inside the try, and the catch
+// emits invalid_parameter naming the pre-absolutize value (message and
+// log_path context), removes a downloaded installer only when
+// $downloaded, and returns — all before the $lpLogCandidates guard.
+// Script-text pin only: it proves the generated script shape, never that
+// a live PowerShell session threw, caught, cleaned up, or returned.
+func TestLPCreateScript_LogPathAbsolutizeTryCatch623Round3(t *testing.T) {
+	body := lpCreateScript()
+	const absolutize = `$logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)`
+	if n := strings.Count(body, absolutize); n != 1 {
+		t.Errorf("absolutize statement must appear exactly once after the try/catch wrap, found %d", n)
+	}
+	if n := strings.Count(body, `$lpPreAbsLogPath = $logPath`); n != 1 {
+		t.Errorf("pre-absolutize capture must appear exactly once, found %d", n)
+	}
+	if n := strings.Count(body, "log_path cannot be resolved to an absolute provider path"); n != 1 {
+		t.Errorf("unresolvable log_path Emit-Err must appear exactly once, found %d", n)
+	}
+
+	// Narrow window from the capture to the step-4b guard head so generic
+	// fragments ("try {", "return") are judged inside this block only.
+	window := lp623Slice(t, body, "$lpPreAbsLogPath = $logPath", "# 4b) Log ownership guard (#623)")
+	wantHead := "$lpPreAbsLogPath = $logPath\ntry {\n  " + absolutize + "\n} catch {"
+	if !strings.Contains(window, wantHead) {
+		t.Errorf("capture must precede try and absolutize must sit inside it, got:\n%s", window)
+	}
+	wantCatch := "} catch {\n  Emit-Err 'invalid_parameter' (\"log_path cannot be resolved to an absolute provider path: \" + $lpPreAbsLogPath + \": \" + $_.Exception.Message) @{ log_path = $lpPreAbsLogPath }\n  if ($downloaded) { Remove-LpDownload $installerPath }\n  return\n}"
+	if !strings.Contains(window, wantCatch) {
+		t.Errorf("catch must emit invalid_parameter naming $lpPreAbsLogPath with @{ log_path = $lpPreAbsLogPath }, remove the download only under if ($downloaded), and return, got:\n%s", window)
+	}
+	lp623AssertOrder(t, window, []string{
+		`$lpPreAbsLogPath = $logPath`,
+		"try {",
+		absolutize,
+		"} catch {",
+		`Emit-Err 'invalid_parameter' ("log_path cannot be resolved`,
+		`@{ log_path = $lpPreAbsLogPath }`,
+		`if ($downloaded) { Remove-LpDownload $installerPath }`,
+		"return",
+	})
+
+	// The catch block sits before the $lpLogCandidates guard in the full
+	// script, so an unresolvable path fails before any Test-Path probe.
+	catchIdx := strings.Index(body, `("log_path cannot be resolved to an absolute provider path: "`)
+	candIdx := strings.Index(body, `$lpLogCandidates = @($logPath)`)
+	if catchIdx < 0 || candIdx < 0 || catchIdx >= candIdx {
+		t.Errorf("absolutize catch (idx %d) must precede $lpLogCandidates guard (idx %d)", catchIdx, candIdx)
+	}
+}
+
+// TestLPCreate_UnresolvableLogPathEnvelope623Round3 is the behavioural
+// (fake-runner) half for round 3: a host-shaped envelope of the kind the
+// absolutize catch emits for a log_path naming a nonexistent PSDrive
+// (Foo:\install.log) surfaces from Create as a typed invalid_parameter
+// *LegacyPackageError — not unknown, which is how this client maps a
+// missing envelope (EnvelopeStageNoEnvelope) — with the pre-absolutize
+// value in both the message and the log_path context.
+//
+// Honesty: the fake runner returns the envelope; no PowerShell provider
+// resolution ran, no PSDrive was probed, and the catch's
+// Remove-LpDownload cleanup was not executed. The script-shape half is
+// pinned above. Live throw/catch/cleanup on a host is a lab scenario
+// (see proof_gaps), not claimed here.
+func TestLPCreate_UnresolvableLogPathEnvelope623Round3(t *testing.T) {
+	lp := lpNewClient(t)
+	const userLogPath = `Foo:\install.log`
+	const excText = "Cannot find drive. A drive with the name 'Foo' does not exist."
+	msg := "log_path cannot be resolved to an absolute provider path: " + userLogPath + ": " + excText
+	wantLogPathJSON, err := json.Marshal(userLogPath)
+	if err != nil {
+		t.Fatalf("marshal user log_path: %v", err)
+	}
+	defer stubLPInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		if !strings.Contains(stdin, `"log_path":`+string(wantLogPathJSON)) {
+			t.Errorf("stdin must carry the unresolvable user log_path %s verbatim, got %q", wantLogPathJSON, stdin)
+		}
+		preIdx := strings.Index(script, `$lpPreAbsLogPath = $logPath`)
+		catchIdx := strings.Index(script, `("log_path cannot be resolved to an absolute provider path: "`)
+		candIdx := strings.Index(script, `$lpLogCandidates = @($logPath)`)
+		if preIdx < 0 || catchIdx < 0 || candIdx < 0 || preIdx >= catchIdx || catchIdx >= candIdx {
+			t.Errorf("dispatched script must capture, catch, and only then guard (pre=%d catch=%d cand=%d)", preIdx, catchIdx, candIdx)
+		}
+		if !strings.Contains(script, "if ($downloaded) { Remove-LpDownload $installerPath }") {
+			t.Errorf("dispatched script is missing the gated downloaded-installer cleanup")
+		}
+		return lp623ErrEnvelope(t, "invalid_parameter", msg, map[string]string{
+			"log_path": userLogPath,
+		}), "", nil
+	})()
+
+	in := LegacyPackageInput{
+		Name:          "pkg623r3",
+		InstallerType: "msi",
+		SourcePath:    `C:\pkg623r3-installer.bin`,
+		LogPath:       userLogPath,
+	}
+	st, err := lp.Create(context.Background(), in)
+	if st != nil {
+		t.Errorf("state must be nil on unresolvable log_path, got %+v", st)
+	}
+	if err == nil {
+		t.Fatal("expected invalid_parameter error for unresolvable log_path")
+	}
+	if !IsLegacyPackageError(err, "invalid_parameter") {
+		t.Errorf("kind must be invalid_parameter, got %v", err)
+	}
+	if IsLegacyPackageError(err, "unknown") {
+		t.Errorf("unresolvable log_path must not degrade to unknown/no_envelope, got %v", err)
+	}
+	var le *LegacyPackageError
+	if !errors.As(err, &le) {
+		t.Fatalf("expected *LegacyPackageError, got %T %v", err, err)
+	}
+	if le.Kind != "invalid_parameter" {
+		t.Errorf("typed kind = %q, want invalid_parameter", le.Kind)
+	}
+	for _, want := range []string{"log_path cannot be resolved", userLogPath, excText} {
+		if !strings.Contains(le.Message, want) {
+			t.Errorf("message must contain %q, got %q", want, le.Message)
+		}
+	}
+	if le.Context["log_path"] != userLogPath {
+		t.Errorf("context log_path = %q, want pre-absolutize value %q", le.Context["log_path"], userLogPath)
+	}
+	if le.Context["operation"] != "Create" {
+		t.Errorf("context operation = %q, want Create", le.Context["operation"])
+	}
+}
