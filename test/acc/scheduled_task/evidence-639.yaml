@@ -1,0 +1,92 @@
+issue: 639
+resource: windows_scheduled_task
+tier: B
+tested_commit: 9cb920f2b64bc41499ed9901f4e30e21fbb1a980
+branch: fix/issue-639-2612302151
+run_id: "2612302236"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-c3-name-only, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-c3-path-only, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 03-c3-both, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 04-c1-guard-planonly, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 05-lifecycle-idempotence, criterion: lifecycle-idempotence, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: 'Unit tests (ModifyPlan): service name "myagent" vs state "MyAgent" plans "MyAgent" (no replacement); "OtherAgent" still RequiresReplace. Task name and path case-only changes fold the same way, independently and together.'
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      windows_scheduled_task arm only (windows_service arm is verified separately
+      in evidence-service.yaml and is not claimed here). TestScheduledTaskModifyPlan_CaseOnlyNamePath_Issue639,
+      TestScheduledTaskModifyPlan_CaseOnlyGuardExhaustive_Issue639,
+      TestScheduledTaskModifyPlan_IdentityUnknownBlocksRestore_Issue639,
+      TestScheduledTaskModifyPlan_WOPrincipal_Issue639 and
+      TestScheduledTaskModifyPlan_TimeoutsExcluded_Issue639 in
+      internal/provider/resource_windows_scheduled_task_test.go, passing in
+      test_report.yaml (attempts 1+2 PASS, full -short PASS). The task arm asserts
+      name-only, path-only and both folds, and a genuine rename (OtherTask) plus a
+      genuine move (different path) left untouched so RequiresReplace still applies
+      downstream (mixed case-only-name + genuine-move folds the name independently).
+      The criterion text itself specifies this unit test and its core is deterministic
+      provider-side ModifyPlan logic (EqualFold over plan/state values, production
+      handler called directly, not a script substring pin), so proven_unit applies
+      despite the Tier-B label (evidence-622/626 precedent, as in the service arm);
+      the genuine rename/move leg is unit-level only and is not upgraded. Lab
+      corroboration, not relied on for the verdict: 01/02/03 (case-only folds plan
+      empty) and 04-c1-guard-planonly (case-only name plus a real description change
+      blocks the fold, plan detailed-exitcode 2 with actions [delete,create] and
+      forces replacement, never applied).
+  - id: C2
+    text: "Unit test: Read with host casing differing only by case from prior state preserves the prior spelling in name/path and puts host casing in id."
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      windows_scheduled_task arm only (windows_service arm is verified separately
+      in evidence-service.yaml and is not claimed here).
+      TestScheduledTaskStateToModel_CasingPreserved_Issue639 in
+      internal/provider/resource_windows_scheduled_task_test.go, passing in
+      test_report.yaml: production stateToModel called with host name/path
+      MyTask and \Folder\ preserves prior name/path spellings independently when
+      each EqualFolds the host value and puts the host composite \Folder\MyTask in
+      id, with null/unknown/empty/different priors and a nil prior (import) falling
+      back to host spelling. The criterion text itself specifies this unit test and
+      its core is the deterministic provider-side stateToModel EqualFold projection,
+      so proven_unit applies despite the Tier-B label (evidence-622/626 precedent,
+      as in the service arm). Lab corroboration, not relied on for the verdict:
+      scenario outputs show the step1 spelling preserved in name/path and the host
+      composite in id, but the fixtures create no divergent host-vs-prior casing
+      pair on LAB 203, so C2 is not upgraded to proven_lab.
+  - id: C3
+    text: "Acceptance test: create service/task, change only casing in config, plan is empty."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      windows_scheduled_task arm only (windows_service arm is verified separately
+      in evidence-service.yaml; no service lab proof is claimed here). Lab
+      scenarios 01-c3-name-only, 02-c3-path-only and 03-c3-both (each pass,
+      verified_on_203: true) in acc/scheduled_task/2612302236/run_report.yaml,
+      with step1/step2 HCL under scenarios/ in the same run folder: fixture created
+      on LAB 203, then step2 changes ONLY leaf-name casing (01:
+      NightlyTfAcc01ME -> nightlytfacc01me), ONLY folder-path casing (02:
+      \TfAcc-2612302236-Fold02\ -> \tfaCC-2612302236-fOLD02\), or both together
+      (03), every other attribute byte-identical. In each scenario the step2 plan
+      (and the plan after the no-op apply) exits detailed-exitcode 0 with plan JSON
+      actions [[no-op]], forces=False and NoChanges=True; host tokens show the
+      fixture present and unchanged on 203 (HOST TaskName/TaskPath equals the step1
+      spelling, HOST_PRESENT_OK) via folded-identity lookup; outputs are identical
+      after the no-op apply; destroy then verifies ABSENT_OK. Leftovers [] in
+      every scenario.
+closes_allowed: true
+leftovers: []
+notes:
+  - Per-resource evidence for windows_scheduled_task only; the windows_service arm of C1/C2/C3 is covered by its own evidence file (evidence-service.yaml) and lab run, not by this file, and no service lab proof is claimed here.
+  - No findings.yaml exists for this run (acc/scheduled_task/2612302236/findings.yaml absent); run_report.yaml summary is total 5, pass 5, fail 0, so there are no provider-bug findings to map.
+  - No CI artifact exists (PR not created yet); no proven_ci is claimed.
+  - Attempt history preserved in run_report.yaml attempts/runner_note: attempt 1 failed 0/5 due to a runner UTF-16LE log-decoding bug (emergency destroy+cleanup left the host clean, verified); attempt 2 was a clean rerun from clean LAB_DIR scenario folders with fixed decoding and passed 5/5. The scenario results above are the attempt-2 results.
+  - Cleanup done per run_report.yaml (cleanup.done true, remaining []); per-scenario cleanup_ps/verify_ps tokens (CLEANUP_OK, ABSENT_OK) and leftovers [] in every scenario.
+  - terraform_version 1.16.5 from the plan show -json logs of this run (acc/scheduled_task/2612302236/logs/, terraform_version field); target_os is LAB 203 per .opencode/docs/acc-lab.md.
