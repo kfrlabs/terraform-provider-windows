@@ -128,9 +128,12 @@ func (d *windowsDSCResourceDataSource) Schema(ctx context.Context, _ datasource.
 			"current_state_json": datasourceschema.StringAttribute{
 				Computed: true,
 				Description: "Redacted Invoke-DscResource -Method Get output as canonical JSON " +
-					"(credential-like values dropped, secret-sounding property values of every type " +
-					"at every nesting depth dropped by name heuristic — innocuous property names are " +
-					"not covered — nulls omitted, schema-declared properties only). Informational only.",
+					"(credential-like values dropped, other top-level secret-sounding types dropped, " +
+					"and secret-sounding string properties and nested entries replaced by a " +
+					"deterministic `<redacted:sha256:<hex>>` placeholder (SHA-256 of the canonical " +
+					"JSON of the value, issue #638) so a changed host value changes the placeholder — " +
+					"innocuous property names are not covered by the name heuristic — nulls omitted, " +
+					"schema-declared properties only). Informational only.",
 			},
 			"resolved_module_version": datasourceschema.StringAttribute{
 				Computed:    true,

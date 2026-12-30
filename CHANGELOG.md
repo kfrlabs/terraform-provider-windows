@@ -70,6 +70,14 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_dsc_resource` (#638): heuristic-only secret-name hits in
+  `current_state_json` are now placeholder-redacted
+  (`<redacted:sha256:<hex>>` of the canonical JSON value) instead of
+  deleted, so a changed host value still surfaces as drift (for example
+  a non-secret `TokenEndpoint`) without leaking the value. True secrets
+  are unchanged: write-only `properties_wo*` values and
+  PSCredential-typed properties remain fully removed with no
+  placeholder, as do other top-level secret-sounding types (#689).
 - `windows_registry_value` (#637): import and the data source now
   apply the same registry path and hive validation as resource
   configuration. `terraform import` rejects IDs whose hive is not

@@ -683,6 +683,19 @@ func TestComposeDSCStdin(t *testing.T) {
 // Redaction
 // ---------------------------------------------------------------------------
 
+// dscRedactedPlaceholderForTest recomputes the issue #638 placeholder for a
+// value: "<redacted:sha256:<hex>>" over the value's canonical JSON encoding
+// (encoding/json sorts map keys). Test values always marshal, so the
+// fallback never matches production output on the first try.
+func dscRedactedPlaceholderForTest(v any) string {
+	canon, err := json.Marshal(v)
+	if err != nil {
+		return "<redacted:sha256:unmarshalable>"
+	}
+	sum := sha256.Sum256(canon)
+	return "<redacted:sha256:" + hex.EncodeToString(sum[:]) + ">"
+}
+
 func TestRedactDSCState(t *testing.T) {
 	schema := testDSCSchema()
 	raw := map[string]any{
@@ -766,14 +779,35 @@ func TestRedactDSCState_WOStringSecrets(t *testing.T) {
 	if strings.Contains(string(out), "s3cret-value") || strings.Contains(string(out), "nested-secret") {
 		t.Errorf("serialised redacted state leaks write-only secrets: %s", out)
 	}
-	// Without names the always-on heuristic still drops ApiKey (issue #567
-	// review): string-typed secret-sounding names redact unconditionally.
+	// True-secret contract (issue #638): a write-only-declared property is
+	// fully dropped — no key and no placeholder/hash anywhere in the output.
+	if strings.Contains(string(out), "<redacted") {
+		t.Errorf("serialised redacted state carries a placeholder for a write-only secret (true secrets must be fully dropped): %s", out)
+	}
+	// Without woNames the always-on heuristic placeholder-redacts ApiKey
+	// instead of deleting it (issue #638): the key stays with a
+	// deterministic <redacted:sha256:...> placeholder over the host value,
+	// so a changed host value still changes current_state_json (drift
+	// signal) without leaking the value.
 	kept := RedactDSCState(schema, raw, nil)
-	if _, ok := kept["ApiKey"]; ok {
-		t.Errorf("ApiKey retained without woNames (heuristic must drop): %v", kept)
+	if got, want := kept["ApiKey"], dscRedactedPlaceholderForTest("s3cret-value"); got != want {
+		t.Errorf("ApiKey without woNames = %v, want placeholder %v (heuristic must placeholder-redact, issue #638)", got, want)
+	}
+	keptNested, ok := kept["DependsOn"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested object lost its shape without woNames: %v", kept)
+	}
+	if got, want := keptNested["ApiKey"], dscRedactedPlaceholderForTest("nested-secret"); got != want {
+		t.Errorf("nested ApiKey without woNames = %v, want placeholder %v: %v", got, want, keptNested)
 	}
 	if kept["Value"] != "plain" {
 		t.Errorf("non-suspicious string lost without woNames: %v", kept)
+	}
+	keptOut, _ := json.Marshal(kept)
+	for _, leak := range []string{"s3cret-value", "nested-secret"} {
+		if strings.Contains(string(keptOut), leak) {
+			t.Errorf("serialised heuristic-redacted state leaks %q: %s", leak, keptOut)
+		}
 	}
 }
 
@@ -790,15 +824,18 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 			"Key":   "k",
 		},
 	}
-	// woNames names an unrelated property: the heuristic still drops every
-	// secret-sounding string property (data-source simulation: no names).
+	// woNames names an unrelated property: the heuristic still
+	// placeholder-redacts every secret-sounding string property
+	// (data-source simulation: no names; issue #638).
 	redacted := RedactDSCState(schema, raw, []string{"Unrelated"})
-	if _, ok := redacted["ApiKey"]; ok {
-		t.Errorf("suspicious string prop retained: %v", redacted)
+	if got, want := redacted["ApiKey"], dscRedactedPlaceholderForTest("plain-configured-secret"); got != want {
+		t.Errorf("ApiKey = %v, want placeholder %v (heuristic must placeholder-redact top-level strings, issue #638)", got, want)
 	}
-	// All-types heuristic (issue #689): bool/int secret-sounding names
-	// are dropped too — the former exact-string/string[] type gate that
-	// retained them was removed.
+	// Top-level non-string heuristic remains a full drop (issue #689,
+	// kept by #638): bool/int secret-sounding names stay absent — the
+	// former exact-string/string[] type gate that retained them was
+	// removed, but #638 placeholder treatment covers only top-level
+	// exact-string properties at this level.
 	if _, ok := redacted["PasswordNeverExpires"]; ok {
 		t.Errorf("bool PasswordNeverExpires retained (all-types heuristic): %v", redacted)
 	}
@@ -812,8 +849,8 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 	if !ok {
 		t.Fatalf("nested object lost its shape: %v", redacted)
 	}
-	if _, ok := nested["Token"]; ok {
-		t.Errorf("nested suspicious entry retained: %v", nested)
+	if got, want := nested["Token"], dscRedactedPlaceholderForTest("nested-secret"); got != want {
+		t.Errorf("nested Token = %v, want placeholder %v (nested heuristic must placeholder-redact, issue #638): %v", got, want, nested)
 	}
 	if nested["Key"] != "k" {
 		t.Errorf("nested plain entry lost: %v", nested)
@@ -822,18 +859,26 @@ func TestRedactDSCState_HeuristicAlwaysOn(t *testing.T) {
 	if strings.Contains(string(out), "plain-configured-secret") || strings.Contains(string(out), "nested-secret") {
 		t.Errorf("serialised redacted state leaks secrets: %s", out)
 	}
-	// Credential-typed drops are unchanged by the heuristic.
-	credRaw := map[string]any{"Name": "X", "Credential": map[string]any{"UserName": "u", "Password": "p"}}
-	if _, ok := RedactDSCState(schema, credRaw, nil)["Credential"]; ok {
-		t.Errorf("credential survived heuristic-era redaction")
+	// Credential-typed drops are unchanged by the heuristic and remain
+	// fully dropped with no placeholder (true-secret contract, #638).
+	credRaw := map[string]any{"Name": "X", "Credential": map[string]any{"UserName": "u", "Password": "cred-secret"}}
+	credOut := RedactDSCState(schema, credRaw, nil)
+	if _, ok := credOut["Credential"]; ok {
+		t.Errorf("credential survived heuristic-era redaction: %v", credOut)
+	}
+	credSerialised, _ := json.Marshal(credOut)
+	if strings.Contains(string(credSerialised), "<redacted") || strings.Contains(string(credSerialised), "cred-secret") {
+		t.Errorf("serialised credential redaction carries a placeholder or the value (true secrets fully dropped): %s", credSerialised)
 	}
 }
 
 // TestRedactDSCState_WidenedHeuristic covers issue #660 as widened by
-// #689: the heuristic drops secret-sounding string[] properties and the
-// widened name substrings (privatekey, connectionstring, ...), and since
-// #689 drops secret-sounding properties of EVERY type (bool/int
-// included); exact-name woNames drops stay type-independent.
+// #689 and amended by #638: the heuristic placeholder-redacts
+// secret-sounding top-level string properties (PrivateKey) and nested
+// entries, still fully drops secret-sounding top-level properties of
+// every other schema type (string[], bool/int included, per #689), and
+// exact-name woNames drops stay type-independent and fully dropped with
+// no placeholder (true-secret contract, #638).
 func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 	schema := &DSCResourceSchema{
 		ModuleName: "M", ResourceName: "R",
@@ -862,7 +907,12 @@ func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 		},
 	}
 	redacted := RedactDSCState(schema, raw, nil)
-	for _, dropped := range []string{"PrivateKey", "ConnectionStrings", "AuthKeys"} {
+	// Top-level exact-string heuristic hit: placeholder-redacted, present
+	// (issue #638) — the host value itself must not appear anywhere.
+	if got, want := redacted["PrivateKey"], dscRedactedPlaceholderForTest("pem-blob"); got != want {
+		t.Errorf("PrivateKey = %v, want placeholder %v (top-level string heuristic must placeholder-redact, issue #638)", got, want)
+	}
+	for _, dropped := range []string{"ConnectionStrings", "AuthKeys"} {
 		if _, ok := redacted[dropped]; ok {
 			t.Errorf("widened-heuristic property %q retained: %v", dropped, redacted)
 		}
@@ -882,8 +932,8 @@ func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 	if !ok {
 		t.Fatalf("nested object lost its shape: %v", redacted)
 	}
-	if _, ok := nested["SigningKey"]; ok {
-		t.Errorf("nested widened-name secret retained: %v", nested)
+	if got, want := nested["SigningKey"], dscRedactedPlaceholderForTest("nested-secret"); got != want {
+		t.Errorf("nested SigningKey = %v, want placeholder %v (nested heuristic must placeholder-redact, issue #638): %v", got, want, nested)
 	}
 	if nested["Key"] != "k" {
 		t.Errorf("nested benign entry lost: %v", nested)
@@ -902,6 +952,186 @@ func TestRedactDSCState_WidenedHeuristic(t *testing.T) {
 		if _, ok := byName[dropped]; ok {
 			t.Errorf("woNames property %q retained (exact-name drop must be type-independent): %v", dropped, byName)
 		}
+	}
+}
+
+// TestRedactDSCState_HeuristicPlaceholderDrift638 (issue #638, C1): a
+// heuristic-only string property (TokenEndpoint: secret-sounding name,
+// neither write-only nor PSCredential-typed) is placeholder-redacted —
+// present, never the host value — and the placeholder is deterministic in
+// the value alone, so two different endpoint values produce different
+// current_state_json content while the same value reproduces identically.
+func TestRedactDSCState_HeuristicPlaceholderDrift638(t *testing.T) {
+	schema := &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "TokenEndpoint", PropertyType: "string"},
+		},
+	}
+	render := func(endpoint string) (map[string]any, string) {
+		out := RedactDSCState(schema, map[string]any{"Name": "X", "TokenEndpoint": endpoint}, nil)
+		serialised, _ := json.Marshal(out)
+		return out, string(serialised)
+	}
+	alpha, alphaJSON := render("https://alpha.example/token")
+	beta, betaJSON := render("https://beta.example/token")
+	alphaAgain, alphaAgainJSON := render("https://alpha.example/token")
+
+	if got, want := alpha["TokenEndpoint"], dscRedactedPlaceholderForTest("https://alpha.example/token"); got != want {
+		t.Errorf("TokenEndpoint = %v, want placeholder %v (C1: present as placeholder, not the value, not absent)", got, want)
+	}
+	if got, want := beta["TokenEndpoint"], dscRedactedPlaceholderForTest("https://beta.example/token"); got != want {
+		t.Errorf("TokenEndpoint = %v, want placeholder %v", got, want)
+	}
+	if alpha["TokenEndpoint"] == beta["TokenEndpoint"] {
+		t.Errorf("different endpoint values produced the same placeholder: %v", alpha["TokenEndpoint"])
+	}
+	if alphaJSON == betaJSON {
+		t.Errorf("different endpoint values produced identical current_state_json (no drift signal): %s", alphaJSON)
+	}
+	if got, want := alphaAgain["TokenEndpoint"], alpha["TokenEndpoint"]; got != want {
+		t.Errorf("same endpoint value reproduced a different placeholder: %v vs %v", got, want)
+	}
+	if alphaAgainJSON != alphaJSON {
+		t.Errorf("same endpoint value reproduced different current_state_json: %s vs %s", alphaAgainJSON, alphaJSON)
+	}
+	for _, leak := range []string{"https://alpha.example/token", "https://beta.example/token"} {
+		if strings.Contains(alphaJSON, leak) || strings.Contains(betaJSON, leak) {
+			t.Errorf("serialised redacted state leaks host value %q: %s / %s", leak, alphaJSON, betaJSON)
+		}
+	}
+	if alpha["Name"] != "X" {
+		t.Errorf("benign Name lost: %v", alpha)
+	}
+}
+
+// TestRedactDSCState_TrueSecretsFullyDropped638 (issue #638, C2): true
+// secrets stay fully redacted exactly as after #567 — a write-only-declared
+// string property and a PSCredential-typed property are ABSENT entirely
+// (no key, and no <redacted...> placeholder/hash for them), and a
+// write-only parent is dropped before recursion so everything nested under
+// it, benign entries included, is fully gone.
+func TestRedactDSCState_TrueSecretsFullyDropped638(t *testing.T) {
+	schema := &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "ApiKey", PropertyType: "string"},
+			{Name: "Credential", PropertyType: "pscredential"},
+			{Name: "Vault", PropertyType: "msft_vaultvalue"},
+		},
+	}
+	raw := map[string]any{
+		"Name":   "X",
+		"ApiKey": "wo-top-level-secret",
+		"Credential": map[string]any{
+			"UserName": "u",
+			"Password": "cred-secret-value",
+		},
+		"Vault": map[string]any{
+			"PrivateKey": "wo-nested-secret",
+			"Endpoint":   "wo-benign-endpoint",
+		},
+	}
+	redacted := RedactDSCState(schema, raw, []string{"ApiKey", "Vault"})
+	for _, dropped := range []string{"ApiKey", "Credential", "Vault"} {
+		if _, ok := redacted[dropped]; ok {
+			t.Errorf("true-secret property %q retained (must be fully absent, no placeholder — issue #638 C2): %v", dropped, redacted)
+		}
+	}
+	if redacted["Name"] != "X" {
+		t.Errorf("benign Name lost: %v", redacted)
+	}
+	out, _ := json.Marshal(redacted)
+	// No placeholder anywhere: every secret-sounding hit in this document
+	// is a true secret (write-only or PSCredential), so none may surface
+	// as a <redacted:sha256:...> hash either.
+	for _, leak := range []string{"wo-top-level-secret", "cred-secret-value", "wo-nested-secret", "wo-benign-endpoint", "<redacted"} {
+		if strings.Contains(string(out), leak) {
+			t.Errorf("serialised true-secret redaction leaks %q (fully dropped means no value and no placeholder): %s", leak, out)
+		}
+	}
+}
+
+// TestRedactDSCState_NestedNonStringPlaceholder638 (issue #638, C3):
+// nested bool/integer entries with secret-sounding names under a benign
+// parent are placeholder-redacted (any JSON type — nested entries carry
+// no schema type), never silently deleted, and the placeholder varies
+// with the value. A nested credential-like map under a secret-sounding
+// key, by contrast, stays fully absent with no placeholder.
+func TestRedactDSCState_NestedNonStringPlaceholder638(t *testing.T) {
+	schema := &DSCResourceSchema{
+		ModuleName: "M", ResourceName: "R",
+		Properties: []DSCPropertySchema{
+			{Name: "Name", PropertyType: "string", Mandatory: true, IsKey: true},
+			{Name: "DependsOn", PropertyType: "string[]"},
+		},
+	}
+	render := func(extra map[string]any) map[string]any {
+		dep := map[string]any{"Key": "k"}
+		for k, v := range extra {
+			dep[k] = v
+		}
+		return RedactDSCState(schema, map[string]any{"Name": "X", "DependsOn": dep}, nil)
+	}
+	nestedOf := func(t *testing.T, out map[string]any) map[string]any {
+		t.Helper()
+		nested, ok := out["DependsOn"].(map[string]any)
+		if !ok {
+			t.Fatalf("nested object lost its shape: %v", out)
+		}
+		return nested
+	}
+
+	first := nestedOf(t, render(map[string]any{
+		"TokenEnabled":     true,
+		"TokenExpiryHours": float64(24),
+		"TokenCredential":  map[string]any{"UserName": "u2", "Password": "nested-cred-secret"},
+	}))
+	if got, want := first["TokenEnabled"], dscRedactedPlaceholderForTest(true); got != want {
+		t.Errorf("nested TokenEnabled = %v, want placeholder %v (present, not deleted — issue #638 C3): %v", got, want, first)
+	}
+	if got, want := first["TokenExpiryHours"], dscRedactedPlaceholderForTest(float64(24)); got != want {
+		t.Errorf("nested TokenExpiryHours = %v, want placeholder %v (present, not deleted — issue #638 C3): %v", got, want, first)
+	}
+	if _, ok := first["TokenCredential"]; ok {
+		t.Errorf("nested credential-like map under secret-sounding key retained (must be fully absent, no placeholder): %v", first)
+	}
+	if first["Key"] != "k" {
+		t.Errorf("nested benign Key lost: %v", first)
+	}
+	firstSerialised, _ := json.Marshal(render(map[string]any{
+		"TokenEnabled":     true,
+		"TokenExpiryHours": float64(24),
+		"TokenCredential":  map[string]any{"UserName": "u2", "Password": "nested-cred-secret"},
+	}))
+	for _, leak := range []string{`"TokenEnabled":true`, `"TokenExpiryHours":24`, "nested-cred-secret"} {
+		if strings.Contains(string(firstSerialised), leak) {
+			t.Errorf("serialised nested redaction leaks %q: %s", leak, firstSerialised)
+		}
+	}
+
+	second := nestedOf(t, render(map[string]any{
+		"TokenEnabled":     false,
+		"TokenExpiryHours": float64(48),
+	}))
+	if second["TokenExpiryHours"] == first["TokenExpiryHours"] {
+		t.Errorf("different nested int values produced the same placeholder (no drift signal): %v", second["TokenExpiryHours"])
+	}
+	if got, want := second["TokenExpiryHours"], dscRedactedPlaceholderForTest(float64(48)); got != want {
+		t.Errorf("nested TokenExpiryHours(48) = %v, want placeholder %v", got, want)
+	}
+	if second["TokenEnabled"] == first["TokenEnabled"] {
+		t.Errorf("different nested bool values produced the same placeholder (no drift signal): %v", second["TokenEnabled"])
+	}
+
+	again := nestedOf(t, render(map[string]any{
+		"TokenEnabled":     true,
+		"TokenExpiryHours": float64(24),
+	}))
+	if again["TokenExpiryHours"] != first["TokenExpiryHours"] || again["TokenEnabled"] != first["TokenEnabled"] {
+		t.Errorf("same nested values reproduced different placeholders: %v vs %v", again, first)
 	}
 }
 
@@ -2143,12 +2373,14 @@ func TestDSCEnsure_WOTypedChannelsTravelOnStdinAndRedacted(t *testing.T) {
 	}
 }
 
-// TestDSCRead_RedactsTypedSecrets689 (issue #689, C1/C5) proves the twin
-// read path — shared verbatim by the windows_dsc_resource data source,
-// which carries no write-only values or recorded names — drops
-// secret-sounding properties of every type from Get output by heuristic,
-// and that the resource refresh path additionally drops innocuous-named
-// properties recorded in SecretPropertyNames.
+// TestDSCRead_RedactsTypedSecrets689 (issue #689, C1/C5; amended by
+// issue #638) proves the twin read path — shared verbatim by the
+// windows_dsc_resource data source, which carries no write-only values or
+// recorded names — placeholder-redacts secret-sounding top-level string
+// properties and nested entries of any type from Get output by heuristic,
+// still fully drops top-level secret-sounding properties of every other
+// type (#689), and that the resource refresh path additionally drops
+// innocuous-named properties recorded in SecretPropertyNames.
 func TestDSCRead_RedactsTypedSecrets689(t *testing.T) {
 	run := func(t *testing.T, names []string) map[string]any {
 		t.Helper()
@@ -2167,24 +2399,38 @@ func TestDSCRead_RedactsTypedSecrets689(t *testing.T) {
 		return res.CurrentState
 	}
 
-	t.Run("data source conditions: heuristic drops every secret-sounding type", func(t *testing.T) {
+	t.Run("data source conditions: heuristic drops top-level non-strings, placeholder-redacts strings and nested entries", func(t *testing.T) {
 		state := run(t, nil)
+		// Top-level secret-sounding non-string types stay fully dropped
+		// (#689, kept by #638).
 		for _, dropped := range []string{"TokenExpiryHours", "PasswordNeverExpires", "TokenEnabled"} {
 			if _, ok := state[dropped]; ok {
-				t.Errorf("Read CurrentState retains secret-sounding %q (data source heuristic): %v", dropped, state)
+				t.Errorf("Read CurrentState retains secret-sounding %q (data source heuristic, top-level non-string must drop): %v", dropped, state)
 			}
 		}
 		// Nested secret-sounding keys inside an innocuous embedded
-		// property are dropped by the same heuristic.
+		// property are placeholder-redacted by the same heuristic (#638):
+		// present as <redacted:sha256:...>, never the host value.
 		vault, ok := state["Vault"].(map[string]any)
 		if !ok {
 			t.Fatalf("Vault lost its shape: %v", state)
 		}
-		if _, ok := vault["PrivateKey"]; ok {
-			t.Errorf("nested PrivateKey retained in Vault: %v", vault)
+		if got, want := vault["PrivateKey"], dscRedactedPlaceholderForTest("host-echo-vault"); got != want {
+			t.Errorf("nested PrivateKey = %v, want placeholder %v (must be present as placeholder, host value absent — issue #638): %v", got, want, vault)
 		}
 		if vault["Endpoint"] != "https://example.invalid" {
 			t.Errorf("benign nested Endpoint lost: %v", vault)
+		}
+		entries, ok := state["VaultEntries"].([]any)
+		if !ok || len(entries) != 1 {
+			t.Fatalf("VaultEntries lost its shape: %v", state)
+		}
+		entry, ok := entries[0].(map[string]any)
+		if !ok {
+			t.Fatalf("VaultEntries[0] lost its shape: %v", state)
+		}
+		if got, want := entry["Token"], dscRedactedPlaceholderForTest("host-echo-entry"); got != want {
+			t.Errorf("nested VaultEntries Token = %v, want placeholder %v (must be present as placeholder, host value absent — issue #638): %v", got, want, entry)
 		}
 		serialised, _ := json.Marshal(state)
 		for _, leak := range []string{"host-echo-vault", "host-echo-entry"} {

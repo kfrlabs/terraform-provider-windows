@@ -143,9 +143,14 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 			"(integers), `properties_wo_bool` / `properties_wo_bool_list` (bools) and " +
 			"`properties_wo_object` (embedded instances), all guarded by the shared " +
 			"`properties_wo_version` counter and never persisted in state or plan. Secret-sounding " +
-			"names in plain `properties` warn at plan (any nesting depth, any type) and are dropped " +
-			"from `current_state_json` for every schema type. There is no write-only channel at " +
-			"destroy time: secret-sounding keys in `destroy_properties` are refused at plan.\n\n" +
+			"names in plain `properties` warn at plan (any nesting depth, any type); in " +
+			"`current_state_json`, secret-sounding string properties and secret-sounding nested " +
+			"entries are replaced by a deterministic `<redacted:sha256:...>` placeholder (issue #638), " +
+			"so a changed host value changes the placeholder — drift surfaces as a diff — without " +
+			"leaking the value, while true secrets (write-only `properties_wo*` values and " +
+			"PSCredential-typed properties) and other top-level secret-sounding types are fully " +
+			"removed with no placeholder. There is no write-only channel at destroy time: " +
+			"secret-sounding keys in `destroy_properties` are refused at plan.\n\n" +
 			"Import is not supported: a generic gateway cannot reconstruct the original property " +
 			"authorship from live state. Write configuration matching the live state and let the first " +
 			"apply adopt it (no-op when already in the desired state).\n\n" +
@@ -461,11 +466,14 @@ func windowsDSCResourceSchemaDefinition(ctx context.Context) schema.Schema {
 			"current_state_json": schema.StringAttribute{
 				Computed: true,
 				Description: "Redacted `Invoke-DscResource -Method Get` output as canonical JSON " +
-					"(credential, write-only `properties_wo*`, and secret-sounding property values of " +
-					"every type at every nesting depth dropped — the name-based heuristic does not " +
-					"cover innocuous property names, which rely on recorded write-only names — " +
-					"nulls omitted, schema-declared properties only). " +
-					"Informational only: never produces drift.",
+					"(PSCredential and write-only `properties_wo*` values fully removed — no " +
+					"placeholder — and other top-level secret-sounding types dropped; secret-sounding " +
+					"string properties and secret-sounding nested entries replaced by a deterministic " +
+					"`<redacted:sha256:<hex>>` placeholder (SHA-256 of the canonical JSON of the value, " +
+					"issue #638) so a changed host value changes the placeholder and drift surfaces as " +
+					"a diff in this attribute without leaking the value — the name-based heuristic does " +
+					"not cover innocuous property names, which rely on recorded write-only names — " +
+					"nulls omitted, schema-declared properties only).",
 				PlanModifiers: []planmodifier.String{
 					dscCurrentStateUnknownOnUpdateModifier{},
 				},
@@ -1532,8 +1540,9 @@ func dscStoreWOPropNames(ctx context.Context, setKey func(context.Context, strin
 // dscWOPropNamesFromPrivate reads the properties_wo names recorded at the
 // last apply. A nil getKey, a missing key, or undecodable bytes yield no
 // names: exact-name redaction is then unavailable until the next apply
-// records them, but the winclient heuristic in RedactDSCState still drops
-// secret-sounding string-typed properties (issue #567 review).
+// records them, but the winclient heuristic in RedactDSCState still
+// placeholder-redacts secret-sounding string-typed properties (issues
+// #567 review, #638).
 func dscWOPropNamesFromPrivate(ctx context.Context, getKey func(context.Context, string) ([]byte, diag.Diagnostics)) []string {
 	if getKey == nil {
 		return nil
