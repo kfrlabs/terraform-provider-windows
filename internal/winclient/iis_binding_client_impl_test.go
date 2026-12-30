@@ -894,8 +894,9 @@ func TestIISBindingScripts_IPv6BindingPartsParsesFromRight(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
-	// F09: detaching via explicit null ($Thumb empty while $OldThumb is
-	// set) must clear the HTTP.sys SslBinding before Remove-WebBinding —
+	// F09: detaching via explicit "" ($ThumbMode 'detach' while $OldThumb
+	// is set; #690 threaded the tri-state, so a nil keep no longer reaches
+	// this clear) must clear the HTTP.sys SslBinding before Remove-WebBinding —
 	// Remove-WebBinding alone leaves the entry behind and the re-added
 	// binding would silently re-inherit the old certificate. #661: the
 	// fixture is retargeted to the certless hostile-SNI shape (the only
@@ -933,7 +934,7 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 		"detach-clear-get",
 		"detach-clear-remove",
 		"$detachHungPhase",
-		"$Thumb -eq ''",
+		"$ThumbMode -eq 'detach'",
 		"$OldThumb -ne ''",
 		"RemoveSslCertificate",
 		"$djTarget.RemoveSslCertificate()",
@@ -953,6 +954,1199 @@ func TestIISBindingUpdate_DetachClearsSslCertificate(t *testing.T) {
 	// Remove-WebBinding by name).
 	if strings.Index(gotScript, "$djTarget.RemoveSslCertificate()") > strings.Index(gotScript, "Remove-WebBinding -Name") {
 		t.Error("detach update must clear the SSL certificate before Remove-WebBinding (re-added binding would re-inherit it)")
+	}
+}
+
+// #690: the certificate tri-state is threaded into the Update script as
+// $ThumbMode beside $Thumb. nil -> keep (no SslBinding mutation: the
+// detach-clear gate requires 'detach', the cert/SSL checks and the bind
+// block require 'bind', and the XML read-back fallback projects
+// $OldThumb/$OldStore), pointer to "" -> detach (the detach-clear gate is
+// armable), pointer to a thumbprint -> bind (cert-check, SSL-check and
+// bind gates). These are script-text pins captured through the fake
+// runner: they prove the dispatch contract, never host behaviour — the
+// HTTP.sys entry surviving a keep-mode update needs the lab trace (C1).
+func TestIISBindingUpdate_ThumbModeTriState(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	thumbA := strings.Repeat("A", 40)
+	thumbB := strings.Repeat("B", 40)
+	noSNI := false
+	empty := ""
+	bt := "back" + "`" + "tick.example.com"
+
+	// captureUpdate dispatches one Update through the fake runner and
+	// returns the script plus the parsed state. The payload thumbprint
+	// simulates the host read-back: keep mode must surface the observed
+	// bound thumbprint (thumbB), never a blanked one.
+	captureUpdate := func(in IISBindingInput, payloadThumb string) (string, *IISBindingState, error) {
+		payload := testIISBindingState()
+		payload["certificate_thumbprint"] = payloadThumb
+		var gotScript string
+		restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+			gotScript = script
+			return iisBindingOK(t, payload), "", nil
+		})
+		defer restore()
+		st, err := c.Update(context.Background(), in)
+		return gotScript, st, err
+	}
+
+	httpsInput := func(thumb *string) IISBindingInput {
+		in := iisBindingCreateInput()
+		in.CertificateThumbprint = thumb
+		return in
+	}
+	httpInput := func(thumb *string) IISBindingInput {
+		return IISBindingInput{
+			SiteName: "web", Protocol: "http", IPAddress: "*",
+			Port: 80, HostHeader: "example.com", RequireSNI: &noSNI,
+			CertificateThumbprint: thumb,
+		}
+	}
+	// The only https detach the Go guard lets dispatch is the certless
+	// hostile-SNI shape (#661), so the armable-detach pin uses it.
+	hostileDetach := httpsInput(&empty)
+	hostileDetach.HostHeader = bt
+
+	const detachGate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'detach' -and $OldThumb -ne '') {"
+	const keepFallback = "elseif ($ThumbMode -eq 'keep') {\n        $vThumbOut = $OldThumb; $vStoreOut = $OldStore"
+	const bindFallback = "if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }"
+
+	for _, tc := range []struct {
+		name           string
+		in             IISBindingInput
+		protocol       string
+		wantMode       string
+		wantThumb      string // script $Thumb literal ("" when empty)
+		payloadThumb   string
+		wantStateThumb string
+	}{
+		{name: "https nil keeps", in: httpsInput(nil), protocol: "https", wantMode: "keep", wantThumb: "", payloadThumb: thumbB, wantStateThumb: thumbB},
+		{name: "https hostile-SNI empty detaches", in: hostileDetach, protocol: "https", wantMode: "detach", wantThumb: "", payloadThumb: "", wantStateThumb: ""},
+		{name: "https thumbprint binds", in: httpsInput(&thumbA), protocol: "https", wantMode: "bind", wantThumb: thumbA, payloadThumb: thumbA, wantStateThumb: thumbA},
+		{name: "http nil keeps", in: httpInput(nil), protocol: "http", wantMode: "keep", wantThumb: "", payloadThumb: thumbB, wantStateThumb: thumbB},
+		{name: "http empty detaches", in: httpInput(&empty), protocol: "http", wantMode: "detach", wantThumb: "", payloadThumb: "", wantStateThumb: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, st, err := captureUpdate(tc.in, tc.payloadThumb)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if st == nil || st.CertificateThumbprint != tc.wantStateThumb {
+				t.Errorf("returned thumbprint = %+v, want observed %q", st, tc.wantStateThumb)
+			}
+			for _, want := range []string{
+				"$Protocol = '" + tc.protocol + "'",
+				"$ThumbMode = '" + tc.wantMode + "'",
+				"$Thumb = '" + tc.wantThumb + "'",
+				// Shared gates: detach-clear requires detach mode, the
+				// XML fallback projects OldThumb only in keep mode and
+				// $Thumb only in bind mode. With $ThumbMode = 'keep'
+				// the detach-clear block below is unreachable at
+				// runtime — the HTTP.sys entry is left intact.
+				detachGate,
+				keepFallback,
+				bindFallback,
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("update script (%s) missing %q", tc.name, want)
+				}
+			}
+			// The detach-clear job must sit inside the detach gate and
+			// before Remove-WebBinding for every mode (only the mode
+			// assignment decides whether it runs).
+			gateIdx := strings.Index(script, detachGate)
+			jobIdx := strings.Index(script, "$djTarget.RemoveSslCertificate()")
+			removeIdx := strings.Index(script, "Remove-WebBinding -Name 'web'")
+			if gateIdx < 0 || jobIdx <= gateIdx || removeIdx <= jobIdx {
+				t.Errorf("detach-clear must be gated before Remove-WebBinding (gate=%d job=%d remove=%d)", gateIdx, jobIdx, removeIdx)
+			}
+			// Cert-check, SSL-check and the bind block gate on the
+			// effective bind (#690 review loop 1: $EffBind covers bind
+			// mode and the keep-mode SNI migration; the fragments and
+			// the bind block use $EffThumb/$EffStore), while the XML
+			// fallback still gates on $ThumbMode 'bind'. Keep/detach
+			// assignments leave the effective-bind gates inert ($EffBind
+			// seeds from $ThumbMode in bindingScriptVars).
+			if n := strings.Count(script, "if ($EffBind) {"); n < 3 {
+				t.Errorf("effective-bind gates = %d, want at least 3 (cert-check, ssl-check, bind block)", n)
+			}
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 1 {
+				t.Errorf("bind-mode fallback gate = %d, want at least 1", n)
+			}
+			if tc.wantMode == "bind" {
+				bindIdx := strings.Index(script, "if ($EffBind) {")
+				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($EffThumb, $EffStore)")
+				if bindIdx < 0 || freshIdx <= bindIdx {
+					t.Errorf("bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
+				}
+			}
+			for _, other := range []string{"keep", "detach", "bind"} {
+				if other != tc.wantMode && strings.Contains(script, "$ThumbMode = '"+other+"'") {
+					t.Errorf("update script must emit exactly one mode ($ThumbMode = %q), found %q too", tc.wantMode, other)
+				}
+			}
+		})
+	}
+
+	// Bind on http is illegal input at the client layer (thumbprints
+	// need https): validation refuses before any script is built, so
+	// the http+bind script shape is pinned at the bindingScriptVars
+	// level in TestBindingScriptVars_ThumbModeTriState instead.
+	t.Run("http thumbprint refused before dispatch", func(t *testing.T) {
+		script, _, err := captureUpdate(httpInput(&thumbA), thumbA)
+		if !IsIISBindingError(err, IISBindingErrorUnknown) || !strings.Contains(err.Error(), "certificate_thumbprint needs protocol https") {
+			t.Fatalf("http bind must fail validation, got %v", err)
+		}
+		if script != "" {
+			t.Error("http bind refusal must happen before any script runs")
+		}
+	})
+}
+
+// #690 script-vars level: bindingScriptVars derives $ThumbMode from the
+// thumbprint pointer for both nil contracts. Update passes keep (nil
+// means "no certificate change"), Create passes detach (a fresh binding
+// has nothing to keep); pointer to "" or whitespace is always detach and
+// a thumbprint is always bind, on http and https inputs alike.
+func TestBindingScriptVars_ThumbModeTriState(t *testing.T) {
+	thumb := strings.Repeat("a", 40) // lower-case: $Thumb must normalise
+	empty := ""
+	spaces := "   "
+	thumbPtr := &thumb
+	for _, proto := range []string{"http", "https"} {
+		port := int64(80)
+		if proto == "https" {
+			port = 443
+		}
+		for _, nilMode := range []string{iisBindingThumbModeKeep, iisBindingThumbModeDetach} {
+			for _, tc := range []struct {
+				name     string
+				thumb    *string
+				wantMode string
+				wantLit  string
+			}{
+				{"nil uses caller contract", nil, nilMode, ""},
+				{"explicit empty detaches", &empty, iisBindingThumbModeDetach, ""},
+				{"whitespace-only detaches", &spaces, iisBindingThumbModeDetach, ""},
+				{"thumbprint binds normalised", thumbPtr, iisBindingThumbModeBind, strings.Repeat("A", 40)},
+			} {
+				in := IISBindingInput{
+					SiteName: "web", Protocol: proto, IPAddress: "*", Port: port,
+					HostHeader: "example.com", CertificateThumbprint: tc.thumb,
+					CertificateStoreName: "My",
+				}
+				out := bindingScriptVars(in, true, nilMode, true)
+				if !strings.Contains(out, "$ThumbMode = '"+tc.wantMode+"'") {
+					t.Errorf("%s nilMode=%s %s: missing $ThumbMode = %q in:\n%s", proto, nilMode, tc.name, tc.wantMode, out)
+				}
+				if !strings.Contains(out, "$Thumb = '"+tc.wantLit+"'") {
+					t.Errorf("%s nilMode=%s %s: missing $Thumb = %q in:\n%s", proto, nilMode, tc.name, tc.wantLit, out)
+				}
+			}
+		}
+	}
+	// The two production contracts, spelled out: Create nil -> detach
+	// (binds nothing), Update nil -> keep.
+	createIn := IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80}
+	if out := bindingScriptVars(createIn, false, iisBindingThumbModeDetach, false); !strings.Contains(out, "$ThumbMode = 'detach'") {
+		t.Errorf("Create nil thumbprint must emit detach mode, got:\n%s", out)
+	}
+	if out := bindingScriptVars(createIn, true, iisBindingThumbModeKeep, true); !strings.Contains(out, "$ThumbMode = 'keep'") {
+		t.Errorf("Update nil thumbprint must emit keep mode, got:\n%s", out)
+	}
+}
+
+// #690 Create path: nil thumbprint emits detach mode (a fresh binding
+// has no certificate to keep, and the bind block gates on 'bind', so
+// nothing is bound); a thumbprint emits bind. Plain https with a
+// nil/empty thumbprint never reaches the script at all — the Go guard
+// refuses it first (pinned by TestIISBindingCreate_HTTPSNeedsCertificate,
+// #571/#661).
+func TestIISBindingCreate_ThumbMode(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	thumbA := strings.Repeat("A", 40)
+	empty := ""
+	noSNI := false
+	sni := true
+	bt := "back" + "`" + "tick.example.com"
+
+	captureCreate := func(in IISBindingInput) (string, error) {
+		var gotScript string
+		restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+			gotScript = script
+			return iisBindingOK(t, testIISBindingState()), "", nil
+		})
+		defer restore()
+		_, err := c.Create(context.Background(), in)
+		return gotScript, err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		in        IISBindingInput
+		wantMode  string
+		wantThumb string
+	}{
+		{"http nil emits detach and binds nothing", IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, HostHeader: "example.com", RequireSNI: &noSNI}, iisBindingThumbModeDetach, ""},
+		{"http explicit empty emits detach", IISBindingInput{SiteName: "web", Protocol: "http", IPAddress: "*", Port: 80, HostHeader: "example.com", RequireSNI: &noSNI, CertificateThumbprint: &empty}, iisBindingThumbModeDetach, ""},
+		{"https hostile-SNI nil emits detach", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: bt, RequireSNI: &sni}, iisBindingThumbModeDetach, ""},
+		{"https thumbprint emits bind", IISBindingInput{SiteName: "web", Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: &sni, CertificateThumbprint: &thumbA, CertificateStoreName: "My"}, iisBindingThumbModeBind, thumbA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, err := captureCreate(tc.in)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !strings.Contains(script, "$ThumbMode = '"+tc.wantMode+"'") {
+				t.Errorf("create script missing $ThumbMode = %q", tc.wantMode)
+			}
+			if !strings.Contains(script, "$Thumb = '"+tc.wantThumb+"'") {
+				t.Errorf("create script missing $Thumb = %q", tc.wantThumb)
+			}
+			for _, other := range []string{iisBindingThumbModeKeep, iisBindingThumbModeDetach, iisBindingThumbModeBind} {
+				if other != tc.wantMode && strings.Contains(script, "$ThumbMode = '"+other+"'") {
+					t.Errorf("create script must emit exactly one mode (%q), found %q too", tc.wantMode, other)
+				}
+			}
+			// Cert-check and SSL-check gate on the effective bind
+			// ($EffBind, seeded from $ThumbMode in bindingScriptVars;
+			// #690 review loop 1), the bind block and the XML read-back
+			// fallback on $ThumbMode 'bind' — a detach-mode create
+			// therefore binds nothing either way.
+			if n := strings.Count(script, "if ($EffBind) {"); n < 2 {
+				t.Errorf("create effective-bind gates = %d, want at least 2 (cert-check, ssl-check)", n)
+			}
+			if n := strings.Count(script, "if ($ThumbMode -eq 'bind') {"); n < 2 {
+				t.Errorf("create bind gates = %d, want at least 2 (bind block, fallback)", n)
+			}
+			if tc.wantMode == iisBindingThumbModeBind {
+				bindIdx := strings.Index(script, "if ($ThumbMode -eq 'bind') {")
+				freshIdx := strings.Index(script, "$fresh.AddSslCertificate($Thumb, $Store)")
+				if bindIdx < 0 || freshIdx <= bindIdx {
+					t.Errorf("create bind block must gate AddSslCertificate (bind=%d add=%d)", bindIdx, freshIdx)
+				}
+			}
+		})
+	}
+}
+
+// captureIISBindingUpdateScript dispatches one Update through the fake
+// runner and returns the generated PowerShell script (#690 review loop 1
+// pins). Like the other script pins it proves the script text and its
+// dispatch contract, never host behaviour: that the HTTP.sys entry really
+// migrates / survives on a Windows host still needs the lab trace (C1,
+// Tier A — see test_report.yaml proof_gaps).
+func captureIISBindingUpdateScript(t *testing.T, c *IISBindingClient, in IISBindingInput) string {
+	t.Helper()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+	if _, err := c.Update(context.Background(), in); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if gotScript == "" {
+		t.Fatal("fake runner captured no Update script")
+	}
+	return gotScript
+}
+
+// iisBindingKeepUpdateInput builds an https keep-mode Update input (nil
+// thumbprint = no certificate change, #690) with the given new SNI value.
+func iisBindingKeepUpdateInput(sni bool) IISBindingInput {
+	in := iisBindingCreateInput()
+	in.CertificateThumbprint = nil
+	in.RequireSNI = &sni
+	return in
+}
+
+// #690 review loop 1, Finding 1 (keep-mode SNI-key migration): flipping
+// require_sni changes the HTTP.sys sslcert key (ipport <-> hostnameport), so
+// pure-skip keep would strand the entry under the old key while the re-added
+// binding sits certless under the new one. The script must compute
+// $KeepMigrate gated on keep + non-empty $OldThumb + SNI-bit change, flip
+// $EffThumb/$EffStore/$EffBind to the observed old pair BEFORE the cert-check
+// and SSL-check fragments, and route the bind block (B1 hostile gate
+// included) through $EffBind/$EffThumb. The computation is symmetric — one
+// ($OldSni -ne $NewSni) comparison covers both flip directions — so both new
+// SNI values are pinned against the same unchanged migration text.
+func TestIISBindingUpdate_KeepModeSNIMigration(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+
+	const keepMigrateLine = "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"
+	const migrateIfLine = "if ($KeepMigrate) { $EffThumb = $OldThumb; $EffStore = $OldStore; $EffBind = $true }"
+
+	for _, tc := range []struct {
+		name      string
+		sni       bool
+		wantFlags string
+	}{
+		{"SNI on to off binds old pair under ipport key", false, "$SslFlags = 0"},
+		{"SNI off to on binds old pair under hostnameport key", true, "$SslFlags = 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(tc.sni))
+
+			for _, want := range []string{
+				"$ThumbMode = 'keep'",
+				"$Thumb = ''",
+				tc.wantFlags,
+				keepMigrateLine,
+				migrateIfLine,
+				"$OldThumb = [string]$mine.cert_hash",
+				"$OldSni = (([int]$OldFlags -band 1) -ne 0)",
+				"$NewSni = (([int]$SslFlags -band 1) -ne 0)",
+				// Cert-check fragment parameterised on the effective pair.
+				"$certPath = ('Cert:\\LocalMachine\\' + $EffStore)",
+				"$_.Thumbprint -eq $EffThumb",
+				// SSL-check fragment clashes compared against $EffThumb.
+				"$sThumb -ne $EffThumb",
+				// B1 hostile gate, key-aware (#690 review loop 1): a
+				// hostnameport entry (host exposed) does not prove the
+				// non-SNI ipport key; SNI still requires the hostname match.
+				"if (-not $sniWantedUpdate) { if ($sHost -eq '') { $boundOk = $true; break } else { continue } }",
+				"if ($sHost -ne '' -and $sHost -eq $WantedHost) { $boundOk = $true; break }",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("keep-mode update script (%s) missing %q", tc.name, want)
+				}
+			}
+			if strings.Contains(script, "$fresh.AddSslCertificate($Thumb, $Store)") {
+				t.Error("update bind block must bind the effective pair ($EffThumb/$EffStore), never the raw keep $Thumb/$Store")
+			}
+
+			// Ordering: the migration flip lands after the old pair and both
+			// SNI bits are observed, but before the cert-check and SSL-check
+			// fragments consume $EffThumb/$EffStore/$EffBind.
+			oldThumbIdx := strings.Index(script, "$OldThumb = [string]$mine.cert_hash")
+			oldSniIdx := strings.Index(script, "$OldSni = (([int]$OldFlags -band 1) -ne 0)")
+			newSniIdx := strings.Index(script, "$NewSni = (([int]$SslFlags -band 1) -ne 0)")
+			migrateIdx := strings.Index(script, keepMigrateLine)
+			migrateIfIdx := strings.Index(script, migrateIfLine)
+			certFragIdx := strings.Index(script, "$certPath = ('Cert:\\LocalMachine\\' + $EffStore)")
+			sslFragIdx := strings.Index(script, "$sniWanted = (($SslFlags -band 1) -ne 0)")
+			if oldThumbIdx < 0 || oldSniIdx <= oldThumbIdx || newSniIdx <= oldSniIdx || migrateIdx <= newSniIdx || migrateIfIdx <= migrateIdx || certFragIdx <= migrateIfIdx || sslFragIdx <= migrateIfIdx {
+				t.Errorf("migration must flip $Eff* after observing old pair/SNI bits and before cert/SSL fragments (oldThumb=%d oldSni=%d newSni=%d migrate=%d migrateIf=%d cert=%d ssl=%d)",
+					oldThumbIdx, oldSniIdx, newSniIdx, migrateIdx, migrateIfIdx, certFragIdx, sslFragIdx)
+			}
+
+			// Bind block: gated on $EffBind, binds $EffThumb under the new
+			// key, and the B1 key-aware gate sits inside the block before
+			// the loud unproven throw.
+			phaseIdx := strings.Index(script, "$updatePhase = 'bind'")
+			bindGateRel := strings.Index(script[max(phaseIdx, 0):], "if ($EffBind) {")
+			bindGateIdx := -1
+			if phaseIdx >= 0 && bindGateRel >= 0 {
+				bindGateIdx = phaseIdx + bindGateRel
+			}
+			freshIdx := strings.Index(script, "$fresh.AddSslCertificate($EffThumb, $EffStore)")
+			b1NonSNIRel := strings.Index(script[max(bindGateIdx, 0):], "if (-not $sniWantedUpdate)")
+			b1Idx := -1
+			if bindGateIdx >= 0 && b1NonSNIRel >= 0 {
+				b1Idx = bindGateIdx + b1NonSNIRel
+			}
+			throwIdx := -1
+			if b1Idx >= 0 {
+				if rel := strings.Index(script[b1Idx:], "no matching HTTP.sys SSL binding was found"); rel >= 0 {
+					throwIdx = b1Idx + rel
+				}
+			}
+			if phaseIdx < 0 || bindGateIdx <= phaseIdx || freshIdx <= bindGateIdx || b1Idx <= freshIdx || throwIdx <= b1Idx {
+				t.Errorf("bind block must gate AddSslCertificate($EffThumb) and the key-aware B1 verdict before the loud throw (phase=%d gate=%d add=%d b1=%d throw=%d)",
+					phaseIdx, bindGateIdx, freshIdx, b1Idx, throwIdx)
+			}
+		})
+	}
+}
+
+// #690 review loop 1, Finding 1 (pure-skip keep): with keep mode and no
+// migration $EffBind must stay false so the cert-check, SSL-check and bind
+// fragments stay inert and the untouched HTTP.sys entry is re-inherited.
+// Script structure proves it by construction: $EffBind is seeded from bind
+// mode only ($ThumbMode -eq 'bind' is false for keep), and the single
+// $EffBind = $true assignment in the whole script sits inside the
+// conditional $KeepMigrate flip, which itself requires the SNI bit to change.
+func TestIISBindingUpdate_KeepPureSkipWhenSNIUnchanged(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	for _, want := range []string{
+		"$ThumbMode = 'keep'",
+		"$EffThumb = $Thumb",
+		"$EffStore = $Store",
+		"$EffBind = ($ThumbMode -eq 'bind')",
+		"$KeepMigrate = $false",
+		"$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))",
+		"if ($KeepMigrate) { $EffThumb = $OldThumb; $EffStore = $OldStore; $EffBind = $true }",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("keep update script missing %q", want)
+		}
+	}
+	// Exactly one unconditional-looking flip exists and it is the
+	// conditional migration assignment: no other path can raise $EffBind,
+	// so keep with an unchanged SNI bit (or empty $OldThumb) never rebinds.
+	if n := strings.Count(script, "$EffBind = $true"); n != 1 {
+		t.Errorf("$EffBind = $true occurrences = %d, want exactly 1 (the conditional migration flip)", n)
+	}
+	if n := strings.Count(script, "$EffThumb = $OldThumb"); n != 1 {
+		t.Errorf("$EffThumb = $OldThumb occurrences = %d, want exactly 1 (the conditional migration flip)", n)
+	}
+	migLineIdx := strings.Index(script, "if ($KeepMigrate) { $EffThumb = $OldThumb; $EffStore = $OldStore; $EffBind = $true }")
+	effTrueIdx := strings.Index(script, "$EffBind = $true")
+	if migLineIdx < 0 || effTrueIdx <= migLineIdx || effTrueIdx > migLineIdx+len("if ($KeepMigrate) { $EffThumb = $OldThumb; $EffStore = $OldStore; $EffBind = $true }") {
+		t.Errorf("the sole $EffBind = $true must be inside the conditional migration line (mig=%d flip=%d)", migLineIdx, effTrueIdx)
+	}
+	seedIdx := strings.Index(script, "$EffBind = ($ThumbMode -eq 'bind')")
+	seedMigIdx := strings.Index(script, "$KeepMigrate = $false")
+	if seedIdx < 0 || seedMigIdx <= seedIdx || migLineIdx <= seedMigIdx {
+		t.Errorf("effective-bind seeding must precede the migration flip (seed=%d seedMigrate=%d mig=%d)", seedIdx, seedMigIdx, migLineIdx)
+	}
+}
+
+// #690 review loop 1, Finding 1 (fail-loud post-condition): on https keep
+// with a previously bound certificate — migration or not — an empty final
+// verified thumbprint must Emit-Err 'unknown' naming the update-readback
+// phase before Emit-OK, never succeed certless. The ($OldThumb -ne ” -or
+// $KeepMigrate) disjunction is the point: the gate is NOT limited to the
+// migration case, so a pure-skip keep whose entry vanished also fails loud.
+// #690 review loop 2 extends the disjunction with ($KeepFlipPlanned -and
+// -not $OldPairProven) so an unverified old pair on https keep+flip fails
+// loud here too (flip shapes are normally resolved or failed loud
+// pre-mutation by keep-old-pair-resolution; scan-defaulted values never
+// decide this gate).
+func TestIISBindingUpdate_KeepFailLoudOnEmptyReadback(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const gate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '') {"
+	gateIdx := strings.Index(script, gate)
+	if gateIdx < 0 {
+		t.Fatalf("keep fail-loud gate missing: %q", gate)
+	}
+	if !strings.Contains(gate, "($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven))") {
+		t.Fatalf("fail-loud gate must cover any bound keep, not migration only: %q", gate)
+	}
+	rest := script[gateIdx:]
+	emitErrIdx := gateIdx + strings.Index(rest, "Emit-Err 'unknown'")
+	retIdx := gateIdx + strings.Index(rest, "return")
+	emitOKIdx := gateIdx + strings.Index(rest, "Emit-OK ($readBack)")
+	fallbackIdx := strings.Index(script, "certificate_thumbprint = $vThumbOut")
+	bindAddIdx := strings.Index(script, "$fresh.AddSslCertificate($EffThumb, $EffStore)")
+	if fallbackIdx < 0 || gateIdx <= fallbackIdx || emitErrIdx <= gateIdx || emitOKIdx <= emitErrIdx || retIdx < emitErrIdx || retIdx > emitOKIdx {
+		t.Errorf("fail-loud Emit-Err must follow the read-back construction and precede Emit-OK with a return (fallback=%d gate=%d emitErr=%d ret=%d emitOK=%d)",
+			fallbackIdx, gateIdx, emitErrIdx, retIdx, emitOKIdx)
+	}
+	if bindAddIdx < 0 || gateIdx <= bindAddIdx {
+		t.Errorf("fail-loud gate must follow the bind block (bind=%d gate=%d)", bindAddIdx, gateIdx)
+	}
+	region := script[gateIdx:emitOKIdx]
+	for _, want := range []string{
+		"phase update-readback, keep verification",
+		"step = 'update-readback'",
+		"verified no certificate thumbprint although a certificate was bound before the update",
+	} {
+		if !strings.Contains(region, want) {
+			t.Errorf("fail-loud region missing %q", want)
+		}
+	}
+}
+
+// #690 review loop 1, Finding 3 (hostile keep XML-fallback verification):
+// on a hostile https binding the scan certificate getter throws and
+// defaults $OldThumb to ”, so the XML read-back fallback must never
+// project that ” as observed. In the https-keep-$OldThumb=” branch the
+// script scrapes netsh http show sslcert endpoint-aware for the NEW key:
+// an empty scrape fails loud ('unknown', update-readback), a nonempty
+// scrape with no matching endpoint block proves ” through the scrape.
+func TestIISBindingUpdate_KeepHostileScrapeVerification(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const scrapeGate = "if ($Protocol -eq 'https' -and $OldThumb -eq '') {"
+	keepFallbackIdx := strings.Index(script, "elseif ($ThumbMode -eq 'keep') {")
+	gateRel := -1
+	if keepFallbackIdx >= 0 {
+		gateRel = strings.Index(script[keepFallbackIdx:], scrapeGate)
+	}
+	gateIdx := -1
+	if keepFallbackIdx >= 0 && gateRel >= 0 {
+		gateIdx = keepFallbackIdx + gateRel
+	}
+	if gateIdx < 0 {
+		t.Fatalf("https keep $OldThumb='' scrape branch missing (keepFallback=%d)", keepFallbackIdx)
+	}
+	for _, want := range []string{
+		"$vThumbOut = $OldThumb; $vStoreOut = $OldStore",
+		"$keepSniOut = (([int]$vFlags -band 1) -ne 0)",
+		"if ($keepSslIp -eq '' -or $keepSslIp -eq '*') { $keepSslIp = '0.0.0.0' }",
+		"if ($keepSniOut) { $keepEp = ($WantedHost + ':' + $Port) } else { $keepEp = ($keepSslIp + ':' + $Port) }",
+		"try { $keepShowText = (netsh http show sslcert | Out-String) } catch {}",
+		"if ($keepBlock -notmatch ('(?m):\\s*' + $keepEpRe + '\\s*$')) { continue }",
+		"$keepThumbMatch = [regex]::Match($keepCompact, '[0-9A-Fa-f]{40}')",
+		"$keepFoundThumb = ''",
+		"if ($keepFoundThumb -ne '') {",
+		"$vThumbOut = $keepFoundThumb",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("hostile keep scrape script missing %q", want)
+		}
+	}
+	// The scrape branch sits inside the keep XML fallback, before $readBack
+	// is assembled from the verified values.
+	readBackIdx := strings.Index(script, "$readBack = [ordered]@{")
+	scrapeIdx := strings.Index(script, "try { $keepShowText = (netsh http show sslcert | Out-String) } catch {}")
+	if keepFallbackIdx < 0 || gateIdx <= keepFallbackIdx || scrapeIdx <= gateIdx || readBackIdx <= scrapeIdx {
+		t.Errorf("scrape must run inside the keep fallback before $readBack assembly (keep=%d gate=%d scrape=%d readBack=%d)",
+			keepFallbackIdx, gateIdx, scrapeIdx, readBackIdx)
+	}
+	// Empty scrape fails loud: Emit-Err 'unknown' + return inside the
+	// IsNullOrWhiteSpace branch, before any thumbprint is extracted.
+	emptyRel := strings.Index(script, "if ([string]::IsNullOrWhiteSpace([string]$keepShowText)) {")
+	foundSeedRel := -1
+	if emptyRel >= 0 {
+		foundSeedRel = strings.Index(script[emptyRel:], "$keepFoundThumb = ''")
+	}
+	if emptyRel < 0 || foundSeedRel < 0 {
+		t.Fatalf("empty-scrape branch not found (empty=%d foundSeed=%d)", emptyRel, foundSeedRel)
+	}
+	emptyRegion := script[emptyRel : emptyRel+foundSeedRel]
+	for _, want := range []string{
+		"Emit-Err 'unknown'",
+		"netsh http show sslcert scrape returned no output",
+		"step = 'update-readback'",
+		"return",
+	} {
+		if !strings.Contains(emptyRegion, want) {
+			t.Errorf("empty-scrape loud branch missing %q", want)
+		}
+	}
+	// Nonempty scrape without an endpoint block proves '' by construction:
+	// $keepFoundThumb is seeded '' and only a block matching the endpoint
+	// (with a 40-hex thumbprint) replaces it, guarded before projection.
+	foundSeedIdx := strings.Index(script, "$keepFoundThumb = ''")
+	foundGuardIdx := strings.Index(script, "if ($keepFoundThumb -ne '') {")
+	assignIdx := -1
+	if foundGuardIdx >= 0 {
+		if rel := strings.Index(script[foundGuardIdx:], "$vThumbOut = $keepFoundThumb"); rel >= 0 {
+			assignIdx = foundGuardIdx + rel
+		}
+	}
+	if foundSeedIdx < 0 || foundGuardIdx <= foundSeedIdx || assignIdx <= foundGuardIdx {
+		t.Errorf("scrape thumbprint must be seeded empty and guarded before projection (seed=%d guard=%d assign=%d)",
+			foundSeedIdx, foundGuardIdx, assignIdx)
+	}
+}
+
+// #690 review loop 1, Finding 4 (restore tolerance): the XML restore's
+// AddSslCertificate sits in try/catch; a throw is tolerated only when a
+// verified already-bound entry exists under the OLD key ($SslBindings
+// ip/port/thumb plus the old-key shape — hostname match for an SNI old
+// entry, no exposed host for an ipport old entry). Anything unproven
+// rethrows into $restoreFailed so the failure stays loud.
+func TestIISBindingUpdate_RestoreToleratesVerifiedAlreadyBound(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	addIdx := strings.Index(script, "$rsRestored.AddSslCertificate($OldThumb, $OldStore)")
+	if addIdx < 0 {
+		t.Fatal("restore AddSslCertificate($OldThumb, $OldStore) missing")
+	}
+	catchRel := strings.Index(script[addIdx:], "} catch {")
+	seedRel := strings.Index(script[addIdx:], "$rsAddVerified = $false")
+	if catchRel < 0 || seedRel <= catchRel {
+		t.Fatalf("restore verification must live in the catch after AddSslCertificate (catch=%d seed=%d)", catchRel, seedRel)
+	}
+	seedIdx := addIdx + seedRel
+	tail := script[seedIdx:]
+	for _, want := range []string{
+		"$rsOldSni = (([int]$OldFlags -band 1) -ne 0)",
+		"Get-ChildItem 'IIS:\\SslBindings' -ErrorAction SilentlyContinue",
+		"if ($rsSThumb -eq '' -or $rsSThumb -ne $OldThumb) { continue }",
+		"if ($rsSHost -ne '' -and $rsSHost -eq $WantedHost) { $rsAddVerified = $true; break }",
+		"elseif ($rsSHost -eq '') { $rsAddVerified = $true; break }",
+		"if (-not $rsAddVerified) { throw }",
+	} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("restore verification region missing %q", want)
+		}
+	}
+	// Ordering: seed -> old-key SNI derivation -> SslBindings lookup ->
+	// thumbprint compare -> SNI/ipport verdicts -> rethrow -> only then
+	// may $restoreFailed be set (by the rethrown failure).
+	chain := []struct {
+		name string
+		idx  int
+	}{
+		{"seed", strings.Index(tail, "$rsAddVerified = $false")},
+		{"oldSni", strings.Index(tail, "$rsOldSni = (([int]$OldFlags -band 1) -ne 0)")},
+		{"lookup", strings.Index(tail, "Get-ChildItem 'IIS:\\SslBindings'")},
+		{"thumbCmp", strings.Index(tail, "if ($rsSThumb -eq '' -or $rsSThumb -ne $OldThumb) { continue }")},
+		{"sniVerdict", strings.Index(tail, "if ($rsSHost -ne '' -and $rsSHost -eq $WantedHost) { $rsAddVerified = $true; break }")},
+		{"ipportVerdict", strings.Index(tail, "elseif ($rsSHost -eq '') { $rsAddVerified = $true; break }")},
+		{"rethrow", strings.Index(tail, "if (-not $rsAddVerified) { throw }")},
+	}
+	for i, step := range chain {
+		if step.idx < 0 {
+			t.Fatalf("restore verification step %q missing", step.name)
+		}
+		if i > 0 && step.idx <= chain[i-1].idx {
+			t.Errorf("restore verification steps out of order: %q (%d) must follow %q (%d)", step.name, step.idx, chain[i-1].name, chain[i-1].idx)
+		}
+	}
+	afterAdd := script[addIdx:]
+	rethrowAbs := addIdx + strings.Index(afterAdd, "if (-not $rsAddVerified) { throw }")
+	restoreFailedRel := strings.Index(script[rethrowAbs:], "$restoreFailed = $true")
+	if restoreFailedRel < 0 {
+		t.Error("no $restoreFailed = $true may follow the tolerated-restore verification")
+	}
+	if addIdx >= seedIdx {
+		t.Errorf("AddSslCertificate (%d) must precede the catch verification seed (%d)", addIdx, seedIdx)
+	}
+}
+
+// captureIISBindingCreateScript dispatches one Create through the fake
+// runner and returns the generated PowerShell script (#690 review loop 2
+// pins). Like the Update capture helper it proves script text only.
+func captureIISBindingCreateScript(t *testing.T, c *IISBindingClient, in IISBindingInput) string {
+	t.Helper()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+	if _, err := c.Create(context.Background(), in); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if gotScript == "" {
+		t.Fatal("fake runner captured no Create script")
+	}
+	return gotScript
+}
+
+// #690 review loop 2, item 1 (scan provenance markers): the shared scan
+// fragment records a getter-threw marker beside every defaulted value
+// (ssl_flags_threw / cert_hash_threw / cert_store_threw), Update reads
+// them from $mine into $OldFlagsThrew/$OldHashThrew/$OldStoreThrew, seeds
+// $OldPairProven only from the flags+hash getters NOT throwing, and seeds
+// $KeepFlipPlanned only from a PROVEN old SNI bit guard (-not
+// $OldFlagsThrew) — the initial flip computation must never run on the
+// defaulted flags 0. Script-text pins through the fake runner; host
+// behaviour still needs the lab trace (Tier A, see test_report.yaml).
+func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	for _, want := range []string{
+		"$scFlagsThrew = $false",
+		// Merged #632/#690 scan catch: any throw raises *_threw, and the
+		// hostile Value-range family additionally raises *_hostile.
+		"try { $flags = [int]$b.sslFlags } catch {\n      $scFlagsThrew = $true",
+		"$scHashThrew = $false",
+		"try { $scHash = [string]$b.certificateHash } catch {\n      $scHashThrew = $true",
+		"$scStoreThrew = $false",
+		"try { $scStore = [string]$b.certificateStoreName } catch { $scStoreThrew = $true }",
+		"ssl_flags_threw     = $scFlagsThrew",
+		"cert_hash_threw     = $scHashThrew",
+		"cert_store_threw    = $scStoreThrew",
+		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
+		"$OldHashThrew = [bool]$mine.cert_hash_threw",
+		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
+		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("keep old-pair provenance script missing %q", want)
+		}
+	}
+	// The seeds are unique: exactly one initial $OldPairProven seed and
+	// exactly one initial (proven-bit-gated) $KeepFlipPlanned seed.
+	if n := strings.Count(script, "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"); n != 1 {
+		t.Errorf("initial $OldPairProven seed occurrences = %d, want exactly 1", n)
+	}
+	if n := strings.Count(script, "$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))"); n != 1 {
+		t.Errorf("initial proven-gated $KeepFlipPlanned seed occurrences = %d, want exactly 1", n)
+	}
+	// No flip computation from defaulted flags: the unguarded seed shape
+	// (keep+https straight into the SNI comparison) must be absent.
+	if strings.Contains(script, "$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldSni -ne $NewSni))") {
+		t.Error("initial $KeepFlipPlanned must be gated on (-not $OldFlagsThrew); found an unguarded flip computation from defaulted flags")
+	}
+	// Ordering: scan catch/entry markers -> $mine provenance reads ->
+	// $OldPairProven seed -> proven-gated $KeepFlipPlanned seed -> trigger.
+	chain := []string{
+		"try { $flags = [int]$b.sslFlags } catch {\n      $scFlagsThrew = $true",
+		"ssl_flags_threw     = $scFlagsThrew",
+		"cert_hash_threw     = $scHashThrew",
+		"cert_store_threw    = $scStoreThrew",
+		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
+		"$OldHashThrew = [bool]$mine.cert_hash_threw",
+		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
+		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
+		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))",
+	}
+	prev := -1
+	for _, step := range chain {
+		idx := strings.Index(script, step)
+		if idx < 0 {
+			t.Fatalf("provenance chain step missing %q", step)
+		}
+		if idx <= prev {
+			t.Errorf("provenance chain out of order at %q (idx=%d prev=%d)", step, idx, prev)
+		}
+		prev = idx
+	}
+}
+
+// #690 review loop 2, item 2 (resolution trigger): pre-mutation old-pair
+// resolution runs only for https keep when flip detection is unreliable
+// ($OldFlagsThrew) or a PROVEN flip is planned while the hash getter threw
+// ($OldHashThrew -and $KeepFlipPlanned). A proven-no-flip keep with only
+// the hash getter thrown therefore does NOT enter resolution by
+// construction: $KeepFlipPlanned is false without a proven flip, and the
+// hash disjunct is conjoined with it (never a standalone disjunct).
+func TestIISBindingUpdate_KeepOldPairResolutionTrigger(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	if n := strings.Count(script, trigger); n != 1 {
+		t.Fatalf("resolution trigger occurrences = %d, want exactly 1 (%q)", n, trigger)
+	}
+	for _, want := range []string{
+		"($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
+		"($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
+		"if ($ResolveOldPair) {",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("resolution trigger script missing %q", want)
+		}
+	}
+	if n := strings.Count(script, "if ($ResolveOldPair) {"); n != 1 {
+		t.Errorf("resolution block guard occurrences = %d, want exactly 1", n)
+	}
+	// Structure: the hash-threw leg is conjoined with the proven-flip
+	// verdict, never a standalone disjunct, and the trigger never reads
+	// the (possibly defaulted) $OldSni bit directly.
+	if strings.Contains(trigger, "($OldHashThrew -or") || strings.Contains(trigger, "-or $OldHashThrew)") {
+		t.Errorf("hash-threw must not be a standalone trigger disjunct: %q", trigger)
+	}
+	if strings.Contains(trigger, "$OldSni") {
+		t.Errorf("trigger must not decide from the raw $OldSni bit (defaulted when flags threw): %q", trigger)
+	}
+	if !strings.Contains(trigger, "($OldHashThrew -and $KeepFlipPlanned)") {
+		t.Errorf("trigger must conjoin hash-threw with the proven-flip verdict: %q", trigger)
+	}
+	// The proven-flip seed that feeds the hash leg precedes the trigger:
+	// no proven flip -> $KeepFlipPlanned false -> hash-threw alone cannot
+	// enter resolution (pure-skip read-back scrape verifies that shape).
+	seedIdx := strings.Index(script, "$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))")
+	triggerIdx := strings.Index(script, trigger)
+	blockIdx := strings.Index(script, "if ($ResolveOldPair) {")
+	if seedIdx < 0 || triggerIdx <= seedIdx || blockIdx <= triggerIdx {
+		t.Errorf("proven-flip seed must precede trigger and block (seed=%d trigger=%d block=%d)", seedIdx, triggerIdx, blockIdx)
+	}
+}
+
+// #690 review loop 2, item 3 (resolution algorithm): inside
+// if ($ResolveOldPair) the script scrapes netsh http show sslcert matched
+// endpoint-aware against BOTH old keys (ipport with wildcard -> 0.0.0.0
+// and IPv6 bracketing, hostnameport only when a host header exists);
+// exactly one key proves $OldThumb/$OldSni/$OldFlags(1/0) and recomputes
+// $KeepFlipPlanned before $KeepMigrate; both-keys / duplicate-conflicting
+// / no-readable-thumb / incomplete-scrape and proven-value conflicts all
+// Emit-Err 'unknown' step 'keep-old-pair-resolution' before $KeepMigrate
+// and before Remove-WebBinding; a complete scrape with no entry proves
+// certless (”, $OldPairProven=$true, $KeepFlipPlanned=$false).
+func TestIISBindingUpdate_KeepOldPairResolutionAlgorithm(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const keepMigrate = "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"
+	triggerIdx := strings.Index(script, trigger)
+	keepMigrateIdx := strings.Index(script, keepMigrate)
+	removeIdx := strings.Index(script, "Remove-WebBinding -Name 'web'")
+	if triggerIdx < 0 || keepMigrateIdx <= triggerIdx || removeIdx <= keepMigrateIdx {
+		t.Fatalf("resolution ordering anchors missing (trigger=%d keepMigrate=%d remove=%d)", triggerIdx, keepMigrateIdx, removeIdx)
+	}
+	region := script[triggerIdx:keepMigrateIdx]
+
+	for _, want := range []string{
+		// Both old keys, ipport normalisation + IPv6 bracketing,
+		// hostnameport conditional on a host header.
+		"$rpSslIp = $WantedIP",
+		"if ($rpSslIp -eq '' -or $rpSslIp -eq '*') { $rpSslIp = '0.0.0.0' }",
+		"elseif ($rpSslIp.Contains(':')) { $rpSslIp = '[' + $rpSslIp + ']' }",
+		"$rpIpPortEp = ($rpSslIp + ':' + $Port)",
+		"$rpIpPortRe = [regex]::Escape($rpIpPortEp)",
+		"if ($WantedHost -ne '') { $rpHostPortEp = ($WantedHost + ':' + $Port) }",
+		"if ($rpHostPortEp -ne '') { $rpHostPortRe = [regex]::Escape($rpHostPortEp) }",
+		"$rpShowText = (netsh http show sslcert | Out-String)",
+		"if ($LASTEXITCODE -ne 0) { $rpShowOk = $false }",
+		"} catch { $rpShowOk = $false }",
+		"$rpIsIp = ($rpBlock -match ('(?m):\\s*' + $rpIpPortRe + '\\s*$'))",
+		"if ($rpHostPortRe -ne '') { $rpIsHost = ($rpBlock -match ('(?m):\\s*' + $rpHostPortRe + '\\s*$')) }",
+		"if ($rpIsIp -and $rpIsHost) { $rpBothMatch = $true; continue }",
+		"if (-not $rpIsIp -and -not $rpIsHost) { continue }",
+		"$rpCompact = ([string]$rpBlock -replace '\\s', '')",
+		"$rpThumbMatch = [regex]::Match($rpCompact, '[0-9A-Fa-f]{40}')",
+		"if (-not $rpThumbMatch.Success) { $rpUnprovenBlock = $true; continue }",
+		"$rpThumb = $rpThumbMatch.Value.ToUpper()",
+		"$rpIpportBlocks += 1",
+		"$rpHostBlocks += 1",
+		// Incomplete scrape guard.
+		"if (-not $rpShowOk -or [string]::IsNullOrWhiteSpace([string]$rpShowText)) {",
+		// Ambiguous guard: both keys, no-readable-thumb, duplicates.
+		"if ($rpBothMatch -or $rpUnprovenBlock -or $rpIpportThumbs.Count -gt 1 -or $rpHostThumbs.Count -gt 1 -or ($rpIpportBlocks -gt 0 -and $rpHostBlocks -gt 0)) {",
+		// None-in-complete-scrape branch.
+		"if ($rpIpportBlocks -eq 0 -and $rpHostBlocks -eq 0) {",
+		"$OldThumb = ''",
+		"$KeepFlipPlanned = $false",
+		// Exactly-one-key resolution.
+		"$rpResolvedSni = ($rpHostBlocks -gt 0)",
+		"if ($rpResolvedSni) { $rpResolvedThumb = $rpHostThumbs[0] } else { $rpResolvedThumb = $rpIpportThumbs[0] }",
+		"$OldThumb = $rpResolvedThumb",
+		"$OldSni = $rpResolvedSni",
+		"if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }",
+		"$KeepFlipPlanned = ($OldSni -ne $NewSni)",
+		// Proven-value conflicts fail loud.
+		"if ((-not $OldFlagsThrew) -and ($rpResolvedSni -ne $OldSni)) { $rpConflict = $true }",
+		"if (-not $OldHashThrew) {",
+		"if ($rpScanThumb -ne $rpResolvedThumb) { $rpConflict = $true }",
+		"if ($rpConflict) {",
+	} {
+		if !strings.Contains(region, want) {
+			t.Errorf("resolution region missing %q", want)
+		}
+	}
+	if n := strings.Count(script, "step = 'keep-old-pair-resolution'"); n != 3 {
+		t.Errorf("keep-old-pair-resolution Emit-Err steps = %d, want exactly 3 (incomplete, ambiguous, conflict)", n)
+	}
+	if n := strings.Count(region, "$OldPairProven = $true"); n != 2 {
+		t.Errorf("resolution $OldPairProven = $true occurrences = %d, want 2 (none branch + resolved branch)", n)
+	}
+	// Every resolution Emit-Err sits before $KeepMigrate and before
+	// Remove-WebBinding (pre-mutation by ordering).
+	stepIdxs := []int{}
+	for from := 0; ; {
+		rel := strings.Index(script[from:], "step = 'keep-old-pair-resolution'")
+		if rel < 0 {
+			break
+		}
+		idx := from + rel
+		stepIdxs = append(stepIdxs, idx)
+		from = idx + 1
+	}
+	if len(stepIdxs) != 3 {
+		t.Fatalf("resolution step indexes = %v, want 3", stepIdxs)
+	}
+	for _, idx := range stepIdxs {
+		if idx <= triggerIdx || idx >= keepMigrateIdx || idx >= removeIdx {
+			t.Errorf("resolution Emit-Err (idx=%d) must sit after the trigger and before $KeepMigrate (%d) and Remove-WebBinding (%d)", idx, keepMigrateIdx, removeIdx)
+		}
+		emitRel := strings.LastIndex(script[triggerIdx:idx], "Emit-Err 'unknown'")
+		if emitRel < 0 {
+			t.Errorf("resolution step at %d lacks a preceding Emit-Err 'unknown' in the resolution region", idx)
+		}
+	}
+	// Guard order inside the region: incomplete -> ambiguous -> none ->
+	// exactly-one assignment -> flags reset -> proven+recompute -> migrate.
+	chain := []string{
+		"if (-not $rpShowOk -or [string]::IsNullOrWhiteSpace([string]$rpShowText)) {",
+		"if ($rpBothMatch -or $rpUnprovenBlock",
+		"if ($rpIpportBlocks -eq 0 -and $rpHostBlocks -eq 0) {",
+		"$OldThumb = ''",
+		"$rpResolvedSni = ($rpHostBlocks -gt 0)",
+		"$OldThumb = $rpResolvedThumb",
+		"$OldSni = $rpResolvedSni",
+		"if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }",
+		"$KeepFlipPlanned = ($OldSni -ne $NewSni)",
+	}
+	prev := -1
+	for _, step := range chain {
+		rel := strings.Index(region, step)
+		if rel < 0 {
+			t.Fatalf("resolution chain step missing %q", step)
+		}
+		if prev >= 0 && rel <= prev {
+			t.Errorf("resolution chain out of order at %q (rel=%d prev=%d)", step, rel, prev)
+		}
+		prev = rel
+	}
+	// None branch proves certless: '' thumb, proven pair, no flip planned.
+	noneRel := strings.Index(region, "if ($rpIpportBlocks -eq 0 -and $rpHostBlocks -eq 0) {")
+	noneRegion := region[noneRel : noneRel+strings.Index(region[noneRel:], "$rpResolvedSni = ($rpHostBlocks -gt 0)")]
+	for _, want := range []string{"$OldThumb = ''", "$OldPairProven = $true", "$KeepFlipPlanned = $false"} {
+		if !strings.Contains(noneRegion, want) {
+			t.Errorf("none-in-complete-scrape branch missing %q in %q", want, noneRegion)
+		}
+	}
+	// Conflict Emit-Err follows its guard and precedes any assignment of
+	// the resolved thumbprint.
+	conflictGuardRel := strings.Index(region, "if ($rpConflict) {")
+	conflictEmitRel := strings.Index(region[conflictGuardRel:], "Emit-Err 'unknown'")
+	assignRel := strings.Index(region, "$OldThumb = $rpResolvedThumb")
+	if conflictGuardRel < 0 || conflictEmitRel <= 0 || assignRel <= conflictGuardRel+conflictEmitRel {
+		t.Errorf("conflict guard must Emit-Err before the resolved-thumb assignment (guard=%d emit=%d assign=%d)", conflictGuardRel, conflictEmitRel, assignRel)
+	}
+}
+
+// #690 review loop 2, item 4 (store adoption): in the resolution, a proven
+// scan store wins first; otherwise an IIS SslBindings entry may supply
+// the store only after the B1 key checks for the RESOLVED old key shape
+// (port, ip with wildcard equivalence, thumbprint, hostname verdict per
+// shape); otherwise an exact My/WebHosting value line in the resolved
+// netsh block; otherwise the pre-existing 'My' default stands (the
+// overwrite is conditional on a non-empty adopted store). The hostile
+// keep read-back scrape applies the same B1 checks for the NEW key shape
+// ($keepSniOut) before adopting a store spelling.
+func TestIISBindingUpdate_KeepOldPairStoreAdoption(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	triggerIdx := strings.Index(script, trigger)
+	if triggerIdx < 0 {
+		t.Fatal("resolution trigger missing")
+	}
+	resolution := script[triggerIdx:]
+
+	// --- Resolution store chain -------------------------------------
+	for _, want := range []string{
+		"$rpStore = ''",
+		"if ((-not $OldStoreThrew) -and $OldStore -ne '') { $rpStore = $OldStore }",
+		"if ($rpSPort -ne $Port) { continue }",
+		"$rpIpMatch = ($rpSIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($rpSIP -eq '*' -or $rpSIP -eq '0.0.0.0'))",
+		"if (-not $rpIpMatch) { continue }",
+		"if ($rpSThumb -eq '' -or $rpSThumb -ne $rpResolvedThumb) { continue }",
+		"if ($rpResolvedSni) {",
+		"if ($rpSHost -eq '' -or $rpSHost -ne $WantedHost) { continue }",
+		"} elseif ($rpSHost -ne '') { continue }",
+		"foreach ($rpLine in ([string]$rpResolvedBlock -split '\\r?\\n')) {",
+		"if ($rpVal -ieq 'WebHosting') { $rpStore = 'WebHosting'; break }",
+		"if ($rpVal -ieq 'My') { $rpStore = 'My'; break }",
+		"if ($rpStore -ne '') { $OldStore = $rpStore }",
+		"if ($OldStore -eq '') { $OldStore = 'My' }",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("resolution store adoption script missing %q", want)
+		}
+	}
+	// Proven scan store first, then the $rpStore -eq '' gated B1 lookup,
+	// then the $rpStore -eq '' gated exact netsh-line fallback, then the
+	// conditional overwrite (so the 'My' default is the last resort).
+	provenIdx := strings.Index(resolution, "if ((-not $OldStoreThrew) -and $OldStore -ne '') { $rpStore = $OldStore }")
+	b1GateRel := strings.Index(resolution[provenIdx:], "if ($rpStore -eq '') {")
+	b1LoopRel := strings.Index(resolution[provenIdx:], "foreach ($rpS in @(Get-ChildItem 'IIS:\\SslBindings' -ErrorAction SilentlyContinue)) {")
+	netshGateRel := -1
+	netshLoopRel := -1
+	if b1LoopRel >= 0 {
+		// The netsh-line fallback is the SECOND $rpStore -eq '' gate.
+		afterB1 := resolution[provenIdx+b1LoopRel:]
+		if rel := strings.Index(afterB1, "if ($rpStore -eq '') {"); rel >= 0 {
+			netshGateRel = provenIdx + b1LoopRel + rel
+		}
+		if rel := strings.Index(afterB1, "foreach ($rpLine in ([string]$rpResolvedBlock -split '\\r?\\n')) {"); rel >= 0 {
+			netshLoopRel = provenIdx + b1LoopRel + rel
+		}
+	}
+	assignRel := strings.Index(resolution, "if ($rpStore -ne '') { $OldStore = $rpStore }")
+	myDefaultIdx := strings.Index(script, "if ($OldStore -eq '') { $OldStore = 'My' }")
+	if provenIdx < 0 || b1GateRel < 0 || b1LoopRel <= b1GateRel || netshGateRel <= provenIdx+b1LoopRel || netshLoopRel <= netshGateRel || assignRel <= netshLoopRel {
+		t.Errorf("resolution store chain must order proven -> B1 adoption -> exact netsh-line fallback -> conditional overwrite (proven=%d b1Gate=%d b1Loop=%d netshGate=%d netshLoop=%d assign=%d)",
+			provenIdx, b1GateRel, b1LoopRel, netshGateRel, netshLoopRel, assignRel)
+	}
+	if myDefaultIdx < 0 || myDefaultIdx >= triggerIdx {
+		t.Errorf("the 'My' default seed (%d) must precede resolution (%d) and survive unless adoption overwrites it", myDefaultIdx, triggerIdx)
+	}
+	// B1 verdict order inside the adoption loop: port -> ip -> thumb ->
+	// hostname verdict for the resolved key shape.
+	b1Chain := []string{
+		"if ($rpSPort -ne $Port) { continue }",
+		"$rpIpMatch = ($rpSIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($rpSIP -eq '*' -or $rpSIP -eq '0.0.0.0'))",
+		"if (-not $rpIpMatch) { continue }",
+		"if ($rpSThumb -eq '' -or $rpSThumb -ne $rpResolvedThumb) { continue }",
+		"if ($rpResolvedSni) {",
+		"if ($rpSHost -eq '' -or $rpSHost -ne $WantedHost) { continue }",
+		"} elseif ($rpSHost -ne '') { continue }",
+	}
+	// Sequential search from the previous step: "if ($rpResolvedSni) {"
+	// also heads the earlier resolved-thumb selection, so a plain first
+	// Index would match that occurrence instead of the B1 verdict.
+	prev := -1
+	for _, step := range b1Chain {
+		start := prev + 1
+		if start < 0 {
+			start = 0
+		}
+		rel := strings.Index(resolution[start:], step)
+		if rel < 0 {
+			t.Fatalf("resolution B1 step missing %q after offset %d", step, start)
+		}
+		prev = start + rel
+	}
+
+	// --- Read-back scrape store adoption (NEW key shape) -------------
+	keepFallbackIdx := strings.Index(script, "elseif ($ThumbMode -eq 'keep') {")
+	foundRel := -1
+	if keepFallbackIdx >= 0 {
+		foundRel = strings.Index(script[keepFallbackIdx:], "$vThumbOut = $keepFoundThumb")
+	}
+	if foundRel < 0 {
+		t.Fatal("read-back scrape thumbprint projection missing")
+	}
+	foundIdx := keepFallbackIdx + foundRel
+	tail := script[foundIdx:]
+	for _, want := range []string{
+		"foreach ($ks in @(Get-ChildItem 'IIS:\\SslBindings' -ErrorAction SilentlyContinue)) {",
+		"if ($ksPort -ne $Port) { continue }",
+		"$ksIpMatch = ($ksIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($ksIP -eq '*' -or $ksIP -eq '0.0.0.0'))",
+		"if (-not $ksIpMatch) { continue }",
+		"if ($ksThumb -eq '' -or $ksThumb -ne $keepFoundThumb) { continue }",
+		"if ($keepSniOut) {",
+		"if ($ksHost -eq '' -or $ksHost -ne $WantedHost) { continue }",
+		"} elseif ($ksHost -ne '') { continue }",
+		"$vStoreOut = $ksStoreV",
+	} {
+		if !strings.Contains(tail, want) {
+			t.Errorf("read-back scrape store adoption missing %q", want)
+		}
+	}
+	ksChain := []string{
+		"foreach ($ks in @(Get-ChildItem 'IIS:\\SslBindings' -ErrorAction SilentlyContinue)) {",
+		"if ($ksPort -ne $Port) { continue }",
+		"$ksIpMatch = ($ksIP -eq $WantedIP) -or (($WantedIP -eq '*' -or $WantedIP -eq '') -and ($ksIP -eq '*' -or $ksIP -eq '0.0.0.0'))",
+		"if (-not $ksIpMatch) { continue }",
+		"if ($ksThumb -eq '' -or $ksThumb -ne $keepFoundThumb) { continue }",
+		"if ($keepSniOut) {",
+		"if ($ksHost -eq '' -or $ksHost -ne $WantedHost) { continue }",
+		"} elseif ($ksHost -ne '') { continue }",
+		"$vStoreOut = $ksStoreV",
+	}
+	prev = -1
+	for _, step := range ksChain {
+		idx := strings.Index(tail, step)
+		if idx < 0 {
+			t.Fatalf("read-back B1 step missing %q", step)
+		}
+		if prev >= 0 && idx <= prev {
+			t.Errorf("read-back B1 steps out of order at %q (%d <= %d)", step, idx, prev)
+		}
+		prev = idx
+	}
+	// The adopted store is projected only after the B1 verdicts and
+	// before the read-back hashtable is assembled.
+	assemblyRel := strings.Index(tail, "$readBack = [ordered]@{")
+	storeAssignRel := strings.Index(tail, "$vStoreOut = $ksStoreV")
+	if assemblyRel < 0 || storeAssignRel < 0 || storeAssignRel >= assemblyRel {
+		t.Errorf("read-back store adoption must precede $readBack assembly (assign=%d assembly=%d)", storeAssignRel, assemblyRel)
+	}
+}
+
+// #690 review loop 2, item 5 (fail-loud gate extension): the https keep
+// read-back gate gains the ($KeepFlipPlanned -and -not $OldPairProven)
+// disjunct, so a keep+SNI flip whose old pair reaches read-back
+// unverified fails loud even when $OldThumb defaulted to ” and
+// $KeepMigrate stayed false. The exact extended gate line is pinned here;
+// TestIISBindingUpdate_KeepFailLoudOnEmptyReadback pins its ordering
+// against Emit-OK.
+func TestIISBindingUpdate_KeepFailLoudGateExtensionReviewLoop2(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
+
+	const gate = "if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '') {"
+	if n := strings.Count(script, gate); n != 1 {
+		t.Fatalf("extended fail-loud gate occurrences = %d, want exactly 1 (%q)", n, gate)
+	}
+	if !strings.Contains(gate, "($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven))") {
+		t.Fatalf("gate must carry the review-loop-2 clause as a third disjunct: %q", gate)
+	}
+	// The clause stands alone: with $OldThumb '' and $KeepMigrate false
+	// the gate still arms on ($KeepFlipPlanned -and -not $OldPairProven).
+	if !strings.Contains(gate, "-or ($KeepFlipPlanned -and -not $OldPairProven))") {
+		t.Fatalf("gate extension clause %q missing from %q", "($KeepFlipPlanned -and -not $OldPairProven)", gate)
+	}
+	gateIdx := strings.Index(script, gate)
+	// Ordering: the gate follows the resolution recompute of
+	// $KeepFlipPlanned and the resolution Emit-Err steps, and its loud
+	// branch precedes Emit-OK ($readBack).
+	recomputeIdx := strings.Index(script, "$KeepFlipPlanned = ($OldSni -ne $NewSni)")
+	lastStepIdx := strings.LastIndex(script, "step = 'keep-old-pair-resolution'")
+	rest := script[gateIdx:]
+	emitErrRel := strings.Index(rest, "Emit-Err 'unknown'")
+	emitOKRel := strings.Index(rest, "Emit-OK ($readBack)")
+	if gateIdx <= recomputeIdx || gateIdx <= lastStepIdx || emitErrRel < 0 || emitOKRel <= emitErrRel {
+		t.Errorf("extended gate must follow resolution (recompute=%d lastStep=%d gate=%d emitErr=%d emitOK=%d)",
+			recomputeIdx, lastStepIdx, gateIdx, emitErrRel, emitOKRel)
+	}
+	region := rest[:emitOKRel]
+	for _, want := range []string{
+		"phase update-readback, keep verification",
+		"step = 'update-readback'",
+	} {
+		if !strings.Contains(region, want) {
+			t.Errorf("extended gate loud branch missing %q", want)
+		}
+	}
+}
+
+// #690 review loop 2, item 6 (Create non-regression): Create shares the
+// scan fragment (the *_threw markers are present there), but it must
+// never run provenance-driven old-pair resolution: no
+// keep-old-pair-resolution step, no $mine marker reads into $Old*Threw,
+// no $OldPairProven/$KeepFlipPlanned/$ResolveOldPair machinery.
+func TestIISBindingCreate_NoKeepOldPairResolution(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingCreateScript(t, c, iisBindingCreateInput())
+
+	// Sanity: this captured the intended bind-mode Create script, and
+	// the shared scan fragment markers are present (allowed).
+	for _, want := range []string{
+		"$ThumbMode = 'bind'",
+		"ssl_flags_threw     = $scFlagsThrew",
+		"cert_hash_threw     = $scHashThrew",
+		"cert_store_threw    = $scStoreThrew",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("create script missing %q", want)
+		}
+	}
+	for _, absent := range []string{
+		"keep-old-pair-resolution",
+		"$mine.ssl_flags_threw",
+		"$mine.cert_hash_threw",
+		"$mine.cert_store_threw",
+		"$OldFlagsThrew",
+		"$OldHashThrew",
+		"$OldStoreThrew",
+		"$OldPairProven",
+		"$KeepFlipPlanned",
+		"$ResolveOldPair",
+		"$rpShowText",
+		"$rpResolvedThumb",
+	} {
+		if strings.Contains(script, absent) {
+			t.Errorf("create script must not carry keep old-pair resolution machinery, found %q", absent)
+		}
 	}
 }
 
@@ -1738,7 +2932,7 @@ func TestIISBindingUpdate_HostilePathAvoidsThrowingGetters(t *testing.T) {
 		"Get-BindingData $Name $Protocol $BindingInfo",
 		"$freshHostile",
 		"$boundOk",
-		"$sThumb -ne $Thumb",
+		"$sThumb -ne $EffThumb",
 		"$sniWantedUpdate",
 		"$sHost -eq $WantedHost",
 		"$detachErr",
