@@ -1,0 +1,80 @@
+issue: 639
+resource: windows_service
+tier: B
+tested_commit: 9cb920f2b64bc41499ed9901f4e30e21fbb1a980
+branch: fix/issue-639-2612302151
+run_id: "2612302236"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-c3-case-only-empty-plan, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-c1guard-case-plus-description-replaces, criterion: C1-guard, status: pass, verified_on_203: true}
+  - {id: 03-lifecycle-idempotence-guard, criterion: guard-lifecycle-idempotence, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: 'Unit tests (ModifyPlan): service name "myagent" vs state "MyAgent" plans "MyAgent" (no replacement); "OtherAgent" still RequiresReplace. Task name and path case-only changes fold the same way, independently and together.'
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      windows_service arm only (scheduled_task arm is verified separately in its
+      own evidence file and is not claimed here). TestServiceModifyPlan_CaseOnlyName_Issue639
+      and TestServiceModifyPlan_CaseOnlyGuardExhaustive_Issue639 (9/9 guarded attributes
+      in changed+unknown form) in internal/provider/resource_windows_service_test.go,
+      passing in test_report.yaml (attempts 1+2 PASS, full -short PASS); service
+      production/test code is unchanged between the unit-tested commit d6b71b1 and
+      tested_commit 9cb920f (only docs and scheduled_task tests changed after it).
+      The criterion text itself specifies this unit test and its core is deterministic
+      provider-side ModifyPlan logic (EqualFold over plan/state values, production
+      handler called directly, not a script substring pin), so proven_unit applies
+      despite the Tier-B label (evidence-622/626 precedent); the genuine-rename
+      ("OtherAgent" untouched, RequiresReplace downstream) leg is unit-level only
+      and is not upgraded. Lab corroboration, not relied on for the verdict:
+      01-c3-case-only-empty-plan (case-only fold, empty plan) and
+      02-c1guard-case-plus-description-replaces (case+description plan exits
+      detailed 2, actions [delete,create], replace_paths [["name"]], never applied).
+  - id: C2
+    text: "Unit test: Read with host casing differing only by case from prior state preserves the prior spelling in name/path and puts host casing in id."
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      windows_service arm only (scheduled_task arm is verified separately in its
+      own evidence file and is not claimed here). TestServiceModelFromState_NameCasingPreserved_Issue639
+      in internal/provider/resource_windows_service_test.go, passing in test_report.yaml:
+      production modelFromState called with host name MyAgent preserves prior
+      lowercase/uppercase/canonical spellings in name and puts host casing MyAgent
+      in id, with null/unknown/empty/different priors falling back to the host
+      spelling. The criterion text itself specifies this unit test and its core is
+      the deterministic provider-side modelFromState EqualFold projection, so
+      proven_unit applies despite the Tier-B label (evidence-622/626 precedent).
+      Lab scenario 01 corroborates the live interplay (outputs identical after
+      the case-only apply; CIM Win32_Service Name TfAcc-2612302236-SvcME equals
+      service_id) but does not create a divergent host-vs-prior casing pair, so
+      C2 is not upgraded to proven_lab.
+  - id: C3
+    text: "Acceptance test: create service/task, change only casing in config, plan is empty."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      windows_service arm only (scheduled_task arm is verified separately in its
+      own evidence file; no task lab proof is claimed here). Lab scenario
+      01-c3-case-only-empty-plan (pass, verified_on_203: true) in
+      acc/service/2612302236/run_report.yaml: fixture created as
+      TfAcc-2612302236-SvcME on LAB 203, config name changed only by case to
+      tfacc-2612302236-svcme (all other attributes byte-identical), plan exits
+      detailed-exitcode 0 with plan JSON actions ["no-op"], no replace_paths and
+      no "must be replaced"/"forces replacement"; the no-op apply exits 0 with
+      outputs identical to create (service_name/service_id
+      TfAcc-2612302236-SvcME), host tokens show the fixture present and unchanged
+      (HOST_EXISTS, Stopped/Manual) via both Get-Service and CIM (CIM_NAME
+      TfAcc-2612302236-SvcME == service_id; logs/host-verification.txt), and the
+      final plan is still empty before destroy (HOST_ABSENT after destroy).
+closes_allowed: true
+leftovers: []
+notes:
+  - Per-resource evidence for windows_service only; the windows_scheduled_task arm of C1/C2/C3 is covered by its own evidence file and lab run, not by this file.
+  - No findings.yaml exists for the service run (no failures; run_report.yaml summary total 3, pass 3, fail 0).
+  - No CI artifact exists (PR not created yet); no proven_ci is claimed.
+  - Cleanup done per run_report.yaml (cleanup.done true, remaining []); independent sweep found no tfacc-2612302236 services left on LAB 203.

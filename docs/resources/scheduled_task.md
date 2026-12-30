@@ -122,14 +122,14 @@ resource "windows_scheduled_task" "disk_alert" {
 ### Required
 
 - `actions` (Attributes List) One or more executable actions (1-32). Executed sequentially. (see [below for nested schema](#nestedatt--actions))
-- `name` (String) Task leaf name. No backslash; max 238 chars. **ForceNew**.
+- `name` (String) Task leaf name. No backslash; max 238 chars. **ForceNew**. Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.
 - `triggers` (Attributes Set) One or more triggers (1-48). `OnEvent` uses XML injection (ADR-ST-5). (see [below for nested schema](#nestedatt--triggers))
 
 ### Optional
 
 - `description` (String) Human-readable task description (max 2048 chars).
 - `enabled` (Boolean) Whether the task is enabled. Defaults to `true`.
-- `path` (String) Task folder path (starts and ends with "\"). Defaults to "\". **ForceNew**.
+- `path` (String) Task folder path (starts and ends with "\"). Defaults to "\". **ForceNew**. Case-insensitive matching host-side; `id` carries the canonical host casing, while `path` preserves the configured/state spelling when it matches the host path case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.
 - `principal` (Attributes) Security context. Omit for Windows default (SYSTEM/ServiceAccount). (see [below for nested schema](#nestedatt--principal))
 - `settings` (Attributes) Task-level execution settings (New-ScheduledTaskSettingsSet). (see [below for nested schema](#nestedatt--settings))
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))

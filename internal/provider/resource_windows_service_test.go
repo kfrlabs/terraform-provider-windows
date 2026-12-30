@@ -2988,3 +2988,238 @@ func TestUpdate_PasswordSentEmptyAccount_FailsClosed_Issue624(t *testing.T) {
 		})
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Issue #639: case-only name fold in ModifyPlan + spelling-preserving
+// modelFromState (windows_service, mirrors windows_capability #549).
+// -----------------------------------------------------------------------------
+
+// svc639Str / svc639Num / svc639DepList build raw tftypes values for the
+// #639 test objects below.
+func svc639Str(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+func svc639Num(n int) tftypes.Value    { return tftypes.NewValue(tftypes.Number, n) }
+func svc639DepList(names ...string) tftypes.Value {
+	vals := make([]tftypes.Value, len(names))
+	for i, n := range names {
+		vals[i] = svc639Str(n)
+	}
+	return tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, vals)
+}
+
+// svc639FullObj builds a full-schema windows_service object for #639. When
+// computedUnknown is set, the pure-Computed attributes (id, current_status)
+// are blanked to unknown, mimicking what core does to a plan whose
+// RequiresReplace name "changed" only by case. The Optional+Computed /
+// configured attributes stay known (the fold guard requires them known and
+// equal; an unknown configured attribute is a separate no-fold case).
+func svc639FullObj(name string, computedUnknown bool, extra map[string]tftypes.Value) tftypes.Value {
+	vals := map[string]tftypes.Value{
+		"id":                          svc639Str("MyAgent"),
+		"name":                        svc639Str(name),
+		"display_name":                svc639Str("My Agent"),
+		"description":                 svc639Str("test service"),
+		"binary_path":                 svc639Str(`C:\MyAgent\agent.exe`),
+		"start_type":                  svc639Str("Automatic"),
+		"status":                      svc639Str("Running"),
+		"current_status":              svc639Str("Running"),
+		"service_account":             svc639Str("LocalSystem"),
+		"service_password":            tftypes.NewValue(tftypes.String, nil),
+		"service_password_wo":         tftypes.NewValue(tftypes.String, nil),
+		"service_password_wo_version": svc639Num(1),
+		"dependencies":                svc639DepList("Tcpip"),
+	}
+	if computedUnknown {
+		vals["id"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+		vals["current_status"] = tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	}
+	for k, v := range extra {
+		vals[k] = v
+	}
+	return svcObj(vals)
+}
+
+// svc639RunModifyPlan drives windowsServiceResource.ModifyPlan through raw
+// tftypes plan/state objects built from the live schema shape (svcObj /
+// serviceObjectType), mirroring TestCapabilityModifyPlan_CaseOnlyName. A null
+// planRaw yields the zero model (nothing to decode); null-plan/state no-op
+// assertions check the name of the untouched plan or a clean diagnostic set.
+func svc639RunModifyPlan(t *testing.T, planRaw, stateRaw tftypes.Value) windowsServiceModel {
+	t.Helper()
+	ctx := context.Background()
+	schemaDef := windowsServiceSchemaDefinition(ctx)
+	r := &windowsServiceResource{}
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: schemaDef, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: schemaDef, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+	}
+	if planRaw.IsNull() {
+		return windowsServiceModel{}
+	}
+	var m windowsServiceModel
+	if d := resp.Plan.Get(ctx, &m); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	return m
+}
+
+// TestServiceModifyPlan_CaseOnlyName_Issue639 (C1): a case-only planned name
+// ("myagent" vs state "MyAgent") folds to the state spelling and the full
+// fold restores the pure-Computed attributes (id, current_status) core
+// blanked. A genuinely different name ("OtherAgent") is left untouched in
+// the ModifyPlan output (RequiresReplace still applies to it downstream).
+// Null plan/state (destroy/create) is a no-op.
+func TestServiceModifyPlan_CaseOnlyName_Issue639(t *testing.T) {
+	// Full fold: computed attrs unknown in plan are restored from state.
+	got := svc639RunModifyPlan(t,
+		svc639FullObj("myagent", true, nil),
+		svc639FullObj("MyAgent", false, nil))
+	if got.Name.ValueString() != "MyAgent" {
+		t.Errorf("case-only planned name must fold to state spelling, got %q", got.Name.ValueString())
+	}
+	if got.ID.IsUnknown() || got.ID.ValueString() != "MyAgent" {
+		t.Errorf("full fold must restore id from state, got %v", got.ID)
+	}
+	if got.CurrentStatus.IsUnknown() || got.CurrentStatus.ValueString() != "Running" {
+		t.Errorf("full fold must restore current_status from state, got %v", got.CurrentStatus)
+	}
+	if got.DisplayName.IsUnknown() || got.DisplayName.ValueString() != "My Agent" ||
+		got.Description.IsUnknown() || got.Description.ValueString() != "test service" ||
+		got.Status.IsUnknown() || got.Status.ValueString() != "Running" {
+		t.Errorf("full fold must keep/restore display_name/description/status, got %+v", got)
+	}
+	if got.Dependencies.IsUnknown() || got.Dependencies.IsNull() || len(got.Dependencies.Elements()) != 1 {
+		t.Errorf("full fold must keep dependencies, got %v", got.Dependencies)
+	}
+
+	// Genuine rename: plan flows through untouched (still RequiresReplace).
+	got = svc639RunModifyPlan(t,
+		svc639FullObj("OtherAgent", true, nil),
+		svc639FullObj("MyAgent", false, nil))
+	if got.Name.ValueString() != "OtherAgent" {
+		t.Errorf("genuine rename must be left untouched in ModifyPlan output, got %q", got.Name.ValueString())
+	}
+	if !got.ID.IsUnknown() || !got.CurrentStatus.IsUnknown() {
+		t.Errorf("genuine rename must not restore computed attrs, got id=%v current_status=%v", got.ID, got.CurrentStatus)
+	}
+
+	// Null plan (destroy) and null state (create) are no-ops.
+	nullRaw := tftypes.NewValue(serviceObjectType(), nil)
+	if got := svc639RunModifyPlan(t, nullRaw, svc639FullObj("MyAgent", false, nil)); !got.Name.IsNull() && got.Name.ValueString() != "" {
+		t.Errorf("null plan must be a no-op, got name %q", got.Name.ValueString())
+	}
+	if got := svc639RunModifyPlan(t, svc639FullObj("myagent", true, nil), nullRaw); got.Name.ValueString() != "myagent" {
+		t.Errorf("null state must leave the plan untouched, got %q", got.Name.ValueString())
+	}
+}
+
+// TestServiceModifyPlan_CaseOnlyGuardExhaustive_Issue639 (C1 guard proof):
+// the fold fires ONLY when every other configured attribute is known and
+// equal. Enumerated from windowsServiceModel / the schema (14 attributes):
+// configured = display_name, description, binary_path, start_type, status,
+// service_account, service_password, service_password_wo_version,
+// dependencies (9, all looped below in both changed and unknown form);
+// identity = name; pure-Computed = id, current_status (restored);
+// deliberately excluded = service_password_wo (WriteOnly: rotation intent
+// rides on the guarded wo_version) and timeouts (capability precedent).
+func TestServiceModifyPlan_CaseOnlyGuardExhaustive_Issue639(t *testing.T) {
+	unkStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	unkNum := tftypes.NewValue(tftypes.Number, tftypes.UnknownValue)
+	unkList := tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, tftypes.UnknownValue)
+	timeoutsObj := tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"create": tftypes.String, "read": tftypes.String, "update": tftypes.String, "delete": tftypes.String,
+	}}, map[string]tftypes.Value{
+		"create": tftypes.NewValue(tftypes.String, nil),
+		"read":   svc639Str("5m"),
+		"update": tftypes.NewValue(tftypes.String, nil),
+		"delete": tftypes.NewValue(tftypes.String, nil),
+	})
+
+	cases := []struct {
+		name     string
+		extra    map[string]tftypes.Value
+		wantFold bool
+	}{
+		{"display_name changed", map[string]tftypes.Value{"display_name": svc639Str("Other Display")}, false},
+		{"description changed", map[string]tftypes.Value{"description": svc639Str("other")}, false},
+		{"binary_path changed", map[string]tftypes.Value{"binary_path": svc639Str(`C:\Other\other.exe`)}, false},
+		{"start_type changed", map[string]tftypes.Value{"start_type": svc639Str("Manual")}, false},
+		{"status changed", map[string]tftypes.Value{"status": svc639Str("Stopped")}, false},
+		{"service_account changed", map[string]tftypes.Value{"service_account": svc639Str(`NT AUTHORITY\NetworkService`)}, false},
+		{"service_password changed", map[string]tftypes.Value{"service_password": svc639Str("plan-secret")}, false},
+		{"service_password_wo_version changed", map[string]tftypes.Value{"service_password_wo_version": svc639Num(2)}, false},
+		{"dependencies changed", map[string]tftypes.Value{"dependencies": svc639DepList("Dnscache")}, false},
+		{"display_name unknown", map[string]tftypes.Value{"display_name": unkStr}, false},
+		{"description unknown", map[string]tftypes.Value{"description": unkStr}, false},
+		{"binary_path unknown", map[string]tftypes.Value{"binary_path": unkStr}, false},
+		{"start_type unknown", map[string]tftypes.Value{"start_type": unkStr}, false},
+		{"status unknown", map[string]tftypes.Value{"status": unkStr}, false},
+		{"service_account unknown", map[string]tftypes.Value{"service_account": unkStr}, false},
+		{"service_password unknown", map[string]tftypes.Value{"service_password": unkStr}, false},
+		{"service_password_wo_version unknown", map[string]tftypes.Value{"service_password_wo_version": unkNum}, false},
+		{"dependencies unknown", map[string]tftypes.Value{"dependencies": unkList}, false},
+		// Deliberately excluded from the guard: the WriteOnly secret itself
+		// (rotation is carried by the guarded wo_version above) and timeouts.
+		{"service_password_wo set (excluded)", map[string]tftypes.Value{"service_password_wo": svc639Str("rotated-secret")}, true},
+		{"timeouts changed (excluded)", map[string]tftypes.Value{"timeouts": timeoutsObj}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := svc639RunModifyPlan(t,
+				svc639FullObj("myagent", true, tc.extra),
+				svc639FullObj("MyAgent", false, nil))
+			if tc.wantFold {
+				if got.Name.ValueString() != "MyAgent" || got.ID.IsUnknown() || got.ID.ValueString() != "MyAgent" {
+					t.Errorf("excluded-attr case must fold: name=%q id=%v", got.Name.ValueString(), got.ID)
+				}
+				return
+			}
+			if got.Name.ValueString() != "myagent" {
+				t.Errorf("guarded change/unknown must block the fold: name=%q, want config spelling myagent", got.Name.ValueString())
+			}
+			if !got.ID.IsUnknown() || !got.CurrentStatus.IsUnknown() {
+				t.Errorf("no-fold case must leave computed attrs untouched (unknown), got id=%v current_status=%v", got.ID, got.CurrentStatus)
+			}
+		})
+	}
+}
+
+// TestServiceModelFromState_NameCasingPreserved_Issue639 (C2): the prior
+// (config/state) name spelling wins for name when it EqualFolds the host
+// name; canonical host casing lands in id only. Null/unknown/empty/different
+// prior spellings fall back to the host spelling.
+func TestServiceModelFromState_NameCasingPreserved_Issue639(t *testing.T) {
+	host := &winclient.ServiceState{
+		Name: "MyAgent", DisplayName: "My Agent", Description: "test service",
+		BinaryPath: `C:\MyAgent\agent.exe`, StartType: "Automatic",
+		CurrentStatus: "Running", ServiceAccount: "LocalSystem",
+		Dependencies: []string{"Tcpip"},
+	}
+	for _, tc := range []struct {
+		name      string
+		priorName types.String
+		wantName  string
+	}{
+		{"lowercase prior preserved", types.StringValue("myagent"), "myagent"},
+		{"uppercase prior preserved", types.StringValue("MYAGENT"), "MYAGENT"},
+		{"canonical prior preserved", types.StringValue("MyAgent"), "MyAgent"},
+		{"null prior falls back to host", types.StringNull(), "MyAgent"},
+		{"unknown prior falls back to host", types.StringUnknown(), "MyAgent"},
+		{"empty prior falls back to host", types.StringValue(""), "MyAgent"},
+		{"different prior falls back to host", types.StringValue("OtherAgent"), "MyAgent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := windowsServiceModel{Name: tc.priorName}
+			got := modelFromState(host, prior)
+			if got.Name.ValueString() != tc.wantName {
+				t.Errorf("name = %q, want %q", got.Name.ValueString(), tc.wantName)
+			}
+			if got.ID.ValueString() != "MyAgent" {
+				t.Errorf("id must carry canonical host casing, got %q", got.ID.ValueString())
+			}
+		})
+	}
+}

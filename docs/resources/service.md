@@ -101,7 +101,7 @@ resource "windows_service" "app" {
 ### Required
 
 - `binary_path` (String) Full path to the service executable including any arguments. ForceNew.
-- `name` (String) Short name of the Windows service. Immutable after creation (ForceNew).
+- `name` (String) Short name of the Windows service. Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.
 
 ### Optional
 
