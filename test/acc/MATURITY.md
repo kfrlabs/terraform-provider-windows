@@ -34,9 +34,9 @@ branch `feat/windows-ad_user-2612262207`).
 
 `docs/` is generated (`make docs`, blocking drift gate): this matrix lives here, not in `docs/`.
 
-## Overview (42 resources)
+## Overview (43 resources)
 
-Mature: 41 · Partial: 1 · Standard CI: 0.
+Mature: 41 · Partial: 1 · Standard CI: 1.
 
 ### Mature (41)
 
@@ -90,10 +90,11 @@ Mature: 41 · Partial: 1 · Standard CI: 0.
 |---|---|
 | `iis_binding` | 6 aggressive cycles TS `2612121819` (F19 FIXED + `regress-F19`, F34 mitigated + `regress-F34`, PR pending, STOP_WHEN_CLEAN=2: cycles 5–6 clean) + 10 cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR #481 merged) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F19 (medium) fixed: `protocol`/`certificate_store_name` OneOf strict vs case-insensitive Canonicalize → case-insensitive validators + plan-spelling preservation (`StateToModel`, `InPlaceChanged` canonical) + unit test, verified live (HTTP→http, double empty plan, `regress-F19`); F34 (medium) mitigated: 5-parallel burst starves on global IIS write lock (3/5 timeouts under defaults) → actionable lock-wait diagnostic (`-parallelism=1`, `timeouts = { }`), message captured 3× live, 0 corruption, `regress-F34`. OPEN with no fix: F14 timeouts (transient SSH stalls + 1 apply hang >600 s, retries green, no repro), F15 read-retry (refresh→re-import→destroy green but dedicated destroy-refresh coverage still thin), F18 session-leak (repeated apply/plan cycles, 0 orphans observed, no close hook). Stays Partial (F14/F15/F18 open). |
 
-### Standard CI (0) — acc tests + lanes, no live campaign
+### Standard CI (1) — acc tests + lanes, no live campaign
 
 | Resource | Note |
 |---|---|
+| `ad_organizational_unit` | Resource + twin datasource (same type name) delivered together (issue #532). Unit suites (winclient script builders/phases, provider schema/handlers) + probe-gated acceptance suites (`*_acc_test.go`, AD-host Ping probe skip on non-AD CI runners); **no dedicated multi-cycle live campaign yet** (full 13-test acc suite run live green against LAB-AD-01 during #532 development), hence Standard CI, not Mature. Protection-aware lifecycle (unprotect-for-move/re-protect, rename-without-lift) and non-recursive guarded destroy are unit-pinned; the live street LDAP clear and protected/non-empty destroy refusals are exercised by the acc scenarios. |
 
 Collection data sources (`os_info`, `installed_software`, `local_users`, `local_groups`,
 `network_adapters`): Standard CI only. (`domain_membership` DS promoted to Mature with its resource — see cycles 2612251818 above.)
