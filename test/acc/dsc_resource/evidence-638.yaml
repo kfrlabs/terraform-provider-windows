@@ -1,0 +1,50 @@
+issue: 638
+resource: windows_dsc_resource
+tier: A
+tested_commit: 60cc2cc4c90b905921dd0274925fd2f2826379a1
+branch: fix/issue-638-2612302056
+run_id: "2612302120"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-c2-wo-secret-fully-absent, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 02-lifecycle-guard, criterion: guard-lifecycle, status: pass, verified_on_203: true}
+  - {id: 03-idempotence-guard, criterion: guard-idempotence, status: pass, verified_on_203: true}
+  - {id: 04-c1-string-placeholder, criterion: C1, status: skipped, verified_on_203: false}
+  - {id: 05-c3-nested-placeholder, criterion: C3, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: >-
+      Unit test: RedactDSCState on a schema with string property TokenEndpoint returns a redacted placeholder (not the value, not absent), and two different endpoint values produce different current_state_json content.
+    tier: A
+    verdict: proven_unit
+    proof: >-
+      TestRedactDSCState_HeuristicPlaceholderDrift638 in internal/winclient/dsc_resource_test.go, passing in test_report.yaml (attempt 1, focused redaction 8/8, broader DSC and full -short PASS): TokenEndpoint (string, heuristic-only) is present and exactly equal to the independently recomputed <redacted:sha256:<hex of canonical JSON>> placeholder of the host value, two different endpoint values give different placeholders and different serialised current_state_json, the same value reproduces the identical placeholder and serialised output, and neither endpoint value appears in the serialised output. Justification for proven_unit despite the Tier-A label: the criterion text itself defines the proof as this unit test, and its core is the pure Go transform RedactDSCState over schema plus decoded Get map (production function called directly, not a PowerShell script substring pin and not a waived assertion); no Windows/PowerShell/CIM behaviour is asserted beyond the decoded-Get-map input shape, which the lab C2 scenario exercised live through the same RedactDSCState path (real Registry Get echo recorded, ValueName control present). This follows the evidence-610/evidence-619 precedent for Tier-A criteria whose own text defines unit-test proof of a deterministic provider-side core. Lab scenario 04-c1-string-placeholder is skipped risk=forbidden (2026-12-30 probe: zero secret-sounding [string] properties among all 25 DSC resources on LAB 203) and is NOT relied on; verified_on_203=false above. No CI_RUN exists at verdict time, so no proven_ci is claimed.
+  - id: C2
+    text: >-
+      Unit test: write-only-declared and PSCredential-typed properties remain fully redacted exactly as after #567 (no value, and no placeholder if that is the chosen contract for true secrets — state the choice in the test).
+    tier: A
+    verdict: proven_lab
+    proof: >-
+      Lab scenario 01-c2-wo-secret-fully-absent in run_report.yaml (run 2612302120, tested_commit 60cc2cc4c90b905921dd0274925fd2f2826379a1): status pass on rerun (attempt 4, findings_ref F01 scenario_error on the original step5 expectation, corrected and rerun pass, provider_bugs_open=[]), verified_on_203=true, 16/16 assertions ok — the write-only Registry.ValueData marker is absent from state, planned_values and logs; the "ValueData" key and any "<redacted:sha256:" placeholder are absent from current_state_json after apply, after out-of-band drift plus refresh-only, and after properties_wo_version rotation, with the plain "ValueName" control key present (proving the Get echo was recorded and ValueData absence is redaction, not empty state). The PSCredential arm, which has no lab carrier on 203, is asserted by the passing unit test TestRedactDSCState_TrueSecretsFullyDropped638 in internal/winclient/dsc_resource_test.go (test_report.yaml): write-only-declared ApiKey, PSCredential-typed Credential and write-only-named Vault parent are absent as keys with no "<redacted" substring and no secret values anywhere in the serialised output, stating the true-secret contract (fully dropped, no placeholder/hash) in the test.
+  - id: C3
+    text: >-
+      Unit test: nested boolean/integer entries with secret-sounding names are either retained or placeholder-redacted, not silently deleted; existing dsc_resource_test.go redaction tests updated/pass.
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      TestRedactDSCState_NestedNonStringPlaceholder638 in internal/winclient/dsc_resource_test.go, passing in test_report.yaml (attempt 1, 8/8 focused): nested TokenEnabled (bool) and TokenExpiryHours (int, as float64 from decoded JSON) under the benign DependsOn parent are present as exact independently recomputed placeholders (not deleted), int 24 vs 48 and bool true vs false give different placeholders, identical values reproduce identically, no raw bool/int or nested credential secret leaks in the serialised output, and a nested credential-like map under the secret-sounding TokenCredential key is fully absent. Existing redaction tests were updated and pass in the same report (TestRedactDSCState_WOStringSecrets, TestRedactDSCState_HeuristicAlwaysOn, TestRedactDSCState_WidenedHeuristic, TestDSCRead_RedactsTypedSecrets689). Justification for proven_unit despite the Tier-B label: the criterion text itself defines the proof as this unit test, and its core is the pure Go recursion redactDSCValue over decoded JSON values (production function called via RedactDSCState, not a script substring pin); no Windows behaviour is asserted beyond the decoded-Get-map shape. Lab scenario 05-c3-nested-placeholder is skipped risk=forbidden (sole nested carrier PackageManagement.AdditionalParameters splat-rejects secret-sounding keys host-side, probe documented in scenarios.yaml and findings F02) and is NOT relied on; verified_on_203=false above. No CI_RUN exists at verdict time, so no proven_ci is claimed.
+  - id: C4
+    text: >-
+      Docs mention that secret-sounding property names are redacted from current_state_json and how drift on them is (now) surfaced.
+    tier: C
+    verdict: proven_unit
+    proof: >-
+      Tier C deterministic text, verified in the diff at tested_commit 60cc2cc4c90b905921dd0274925fd2f2826379a1: docs/resources/dsc_resource.md (resource summary and current_state_json description) states that secret-sounding string properties and secret-sounding nested entries are replaced by a deterministic <redacted:sha256:...> placeholder so a changed host value changes the placeholder and drift surfaces, while true secrets (write-only properties_wo* values and PSCredential-typed properties) and other top-level secret-sounding types are fully removed with no placeholder; docs/data-sources/dsc_resource.md current_state_json description carries the same placeholder/drift contract. The same wording is in the schema descriptions in internal/provider/resource_windows_dsc_resource.go and internal/provider/datasource_windows_dsc_resource.go (diff 39fcdc6..HEAD), and the provider schema tests pass in test_report.yaml (broader DSC provider run and full -short PASS).
+closes_allowed: true
+leftovers: []
+notes: >-
+  No CI_RUN exists at verdict time (PR not yet created); no proven_ci is claimed for any criterion. Skipped forbidden scenarios 04/05 prove nothing and are listed verbatim with verified_on_203=false; C1/C3 verdicts rest solely on the criterion-defined unit-test proofs stated above plus the live Get-shape corroboration of the same RedactDSCState path in scenario 01. Findings F01 (scenario_error, corrected, rerun pass) and F02 (expected limitation, forbidden-skip confirmed) are recorded in findings.yaml with provider_bugs_open=[]. Lab cleanup done, leftovers [] per run_report.yaml.
