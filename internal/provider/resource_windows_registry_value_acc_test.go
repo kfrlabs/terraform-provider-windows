@@ -98,6 +98,51 @@ resource "windows_registry_value" "dword" {
 	})
 }
 
+// TestAccWindowsRegistryValue_DwordQwordCanonicalEmptyPlan — #636 C2:
+// canonical REG_DWORD "1" and REG_QWORD "42" apply cleanly and the
+// follow-up plan is empty (no perpetual diff). The PlanOnly step fails on
+// a non-empty plan, mirroring TestAccWindowsRegistryValue_EmptyString.
+func TestAccWindowsRegistryValue_DwordQwordCanonicalEmptyPlan(t *testing.T) {
+	testAccRegistryValuePreCheck(t)
+
+	cfg := `
+resource "windows_registry_value" "dword636" {
+  hive         = "HKLM"
+  path         = "` + regTestPath + `"
+  name         = "TestDword636"
+  type         = "REG_DWORD"
+  value_string = "1"
+}
+
+resource "windows_registry_value" "qword636" {
+  hive         = "HKLM"
+  path         = "` + regTestPath + `"
+  name         = "TestQword636"
+  type         = "REG_QWORD"
+  value_string = "42"
+}
+`
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_registry_value.dword636", "type", "REG_DWORD"),
+					resource.TestCheckResourceAttr("windows_registry_value.dword636", "value_string", "1"),
+					resource.TestCheckResourceAttr("windows_registry_value.qword636", "type", "REG_QWORD"),
+					resource.TestCheckResourceAttr("windows_registry_value.qword636", "value_string", "42"),
+				),
+			},
+			{
+				// #636 C2: refresh-only follow-up plan must be empty.
+				Config:   cfg,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
 // TestAccWindowsRegistryValue_MultiString — REG_MULTI_SZ list ordering preserved.
 func TestAccWindowsRegistryValue_MultiString(t *testing.T) {
 	testAccRegistryValuePreCheck(t)

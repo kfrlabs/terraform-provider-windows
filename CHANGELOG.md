@@ -70,6 +70,19 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_registry_value` (#636): `value_string` for `REG_DWORD`/`REG_QWORD`
+  must now use the canonical decimal form (no leading `+`, no leading
+  zeros unless the value is exactly `"0"`), and the plan-time diagnostic
+  names the canonical spelling to use. Previously spellings such as
+  `"001"`, `"+1"` or `"00042"` passed validation but were canonicalised
+  on write and read-back, so every plan showed a perpetual diff against
+  state. Configurations using a non-canonical spelling now fail
+  validation at plan time — rewrite the value in the canonical form the
+  diagnostic names. Out-of-range values (including signed spellings such
+  as `"+4294967296"` for `REG_DWORD`) still produce the range diagnostic.
+  `value_string_wo` is exempt (it is never persisted to state, so
+  canonicalisation cannot diff), and `REG_SZ`/`REG_EXPAND_SZ` handling is
+  unchanged.
 - `windows_file` (#635): a local `source` file is now read in a bounded way
   at plan time instead of being hashed unbounded into memory. The source
   must be a regular file of at most 10485760 bytes (10 MiB): it is Stat'ed
