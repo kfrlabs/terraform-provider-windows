@@ -100,6 +100,51 @@ All notable changes to this project will be documented in this file.
   echoes the raw (possibly secret) value into the parse error. No new
   winclient error kind; the new config-validation diagnostics are
   documented in the schema descriptions.
+- `windows_iis_binding` (#690): the certificate tri-state is now
+  threaded into the Update script as `$ThumbMode`
+  (`keep` / `detach` / `bind`) alongside `$Thumb`, instead of
+  collapsing a nil thumbprint and an explicit empty thumbprint into
+  the same empty `$Thumb`. Behaviour change: an Update dispatched
+  with no thumbprint (nil, keep mode) now leaves any certificate
+  bound on the host in place — it skips the HTTP.sys SslBinding
+  detach-clear and reports the observed bound thumbprint/store —
+  where previously it could silently detach the certificate by
+  accident. Keep is pure-skip only while the SNI bit is unchanged:
+  an SNI flip changes the HTTP.sys sslcert key (`ipport` <->
+  `hostnameport`), so keep then re-binds the observed old
+  certificate under the new key and fails loud at read-back if an
+  https binding that had a certificate verifies certless, instead
+  of succeeding without one. On the hostile-header https read-back
+  path a scan-defaulted empty thumbprint is never reported as
+  observed: the bound pair is verified through a
+  `netsh http show sslcert` scrape or the update fails loud. When
+  the scan getters threw (non-hostile-family errors; the hostile
+  Value-range family still aborts at the #632 guard below), so the
+  old pair is unproven, an https keep resolves the old pair under the old
+  endpoint before any mutation (scraping both old keys); ambiguous,
+  incomplete or conflicting evidence fails loud with no change
+  made. At the Terraform layer a known hostile header's in-place
+  `require_sni`/certificate changes go through replacement (delete
+  plus create); a hostile keep-mode SNI flip that reaches an
+  in-place update anyway (for example with an unknown plan header)
+  and whose old pair cannot be verified fails loud before any
+  change, rather than deciding from defaulted scan values. An
+  explicit empty thumbprint still detaches where that is legal
+  (the certless hostile-SNI https shape), and detaching the last
+  certificate from a plain https binding is still refused before
+  dispatch (#661). No configuration or state migration is
+  required: at the Terraform layer an omitted
+  `certificate_thumbprint` with a thumbprint in prior state still
+  reconciles as an explicit detach (and is refused on plain https),
+  so existing configurations are unaffected. Known limit: `http`
+  bindings do not observe HTTP.sys-only certificates, so an
+  out-of-band certificate present only in HTTP.sys on an `http`
+  binding may not surface as drift in plan.
+  An https update whose scan getters threw the hostile-header
+  Value-range family still fails loud at the earlier #632 guard
+  (never deriving SslFlags from fabricated values), and keep-mode
+  SNI-flip migration preserves unmanaged SslFlags bits above bit 0
+  exactly like bind/detach updates.
 - `windows_firewall_rule` (#633): a rule created (or updated) on the host is
   no longer orphaned when the follow-up read-back fails. When the
   `New-`/`Set-NetFirewallRule` script succeeds but the read fails or reports

@@ -1339,6 +1339,99 @@ func TestModelToIISBindingUpdateInput_RequireSNINilContract(t *testing.T) {
 	}
 }
 
+// #690: the provider mapping into the winclient tri-state. The pointer
+// itself is the contract — nil means "no certificate change" (keep,
+// script-side), a pointer to "" means explicit detach, a pointer to a
+// thumbprint means (re)bind — so nil vs pointer-to-"" must never be
+// conflated here. Unknown-plan cases complement
+// TestModelToIISBindingUpdateInput_UnknownThumbprintPrior.
+func TestModelToIISBindingUpdateInput_CertificateTriState(t *testing.T) {
+	thumb := strings.Repeat("A", 40)
+	lower := strings.Repeat("a", 40)
+	model := func(thumbVal types.String) windowsIISBindingModel {
+		return windowsIISBindingModel{
+			SiteName:              types.StringValue("web"),
+			RequireSNI:            types.BoolValue(false),
+			CertificateThumbprint: thumbVal,
+			CertificateStoreName:  types.StringValue("My"),
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		plan    types.String
+		prior   types.String
+		wantNil bool
+		wantVal string // meaningful only when wantNil is false
+	}{
+		{"plan null prior null stays nil", types.StringNull(), types.StringNull(), true, ""},
+		{"plan null prior empty stays nil", types.StringNull(), types.StringValue(""), true, ""},
+		{"plan null prior whitespace stays nil", types.StringNull(), types.StringValue("   "), true, ""},
+		{"plan null prior thumbprint detaches", types.StringNull(), types.StringValue(thumb), false, ""},
+		{"plan null prior lower-case thumbprint detaches", types.StringNull(), types.StringValue(lower), false, ""},
+		{"plan empty prior thumbprint detaches", types.StringValue(""), types.StringValue(thumb), false, ""},
+		{"plan empty prior empty detaches", types.StringValue(""), types.StringValue(""), false, ""},
+		{"plan unknown prior null stays nil", types.StringUnknown(), types.StringNull(), true, ""},
+		{"plan unknown prior empty stays nil", types.StringUnknown(), types.StringValue(""), true, ""},
+		{"plan unknown prior thumbprint round-trips canonical", types.StringUnknown(), types.StringValue(lower), false, thumb},
+		{"plan thumbprint binds canonical", types.StringValue(lower), types.StringNull(), false, thumb},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := modelToIISBindingUpdateInput(model(tc.plan), model(tc.prior), "https", "*", "example.com", 443)
+			if tc.wantNil {
+				if in.CertificateThumbprint != nil {
+					t.Errorf("thumbprint pointer = %q, want nil (keep)", *in.CertificateThumbprint)
+				}
+				return
+			}
+			if in.CertificateThumbprint == nil {
+				t.Fatalf("thumbprint pointer = nil, want pointer to %q", tc.wantVal)
+			}
+			if *in.CertificateThumbprint != tc.wantVal {
+				t.Errorf("thumbprint pointer = %q, want %q", *in.CertificateThumbprint, tc.wantVal)
+			}
+		})
+	}
+}
+
+// #661 companion to TestWindowsIISBindingResource_Update_HTTPSDetachGuard
+// (which pins the known-null plan): an explicitly configured empty
+// thumbprint ("") against a prior certificate is the same detach of the
+// last https certificate and must be refused at the provider layer
+// before the client Update call. The winclient guard is the second
+// line (pinned in TestIISBindingUpdate_HTTPSNeedsCertificate).
+func TestWindowsIISBindingResource_Update_HTTPSExplicitEmptyDetachGuard(t *testing.T) {
+	fc := &fakeIISBindingClient{updateOut: okIISBindingState()}
+	r := &windowsIISBindingResource{binding: fc}
+	prior := bindingState(t, nil) // prior thumbprint A*40 (bindingObjBase)
+	plan := tfsdk.Plan{
+		Raw: bindingObj(map[string]tftypes.Value{
+			"certificate_thumbprint": tftypes.NewValue(tftypes.String, ""),
+		}),
+		Schema: windowsIISBindingSchemaDefinition(context.Background()),
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("explicit empty detach of the last https certificate must error, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	found := false
+	for _, e := range resp.Diagnostics.Errors() {
+		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
+			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("https explicit-empty detach error must land on certificate_thumbprint with the validator detail, got %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if fc.updateCalled {
+		t.Error("the guard must refuse before the client Update call for an explicit empty thumbprint")
+	}
+	if fc.updateIn.SiteName != "" {
+		t.Errorf("updateIn must stay untouched on guard refusal, got %+v", fc.updateIn)
+	}
+}
+
 func TestWindowsIISBindingResource_Delete_HappyPath(t *testing.T) {
 	fc := &fakeIISBindingClient{}
 	r := &windowsIISBindingResource{binding: fc}
