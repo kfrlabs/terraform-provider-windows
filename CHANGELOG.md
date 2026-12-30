@@ -30,6 +30,19 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_ad_organizational_unit` resource: manages an Active
+  Directory organizational unit via the RSAT ActiveDirectory module
+  in Windows PowerShell 5.1 (ADR-0015) — `name`, parent `path`
+  (domain root when omitted), description, display name, managed-by
+  DN, address attributes, and `protected_from_accidental_deletion`
+  (default true). Nothing forces replacement: a name change renames
+  in place, a path change moves in place (briefly lifting then
+  restoring accidental-deletion protection on a protected OU), and
+  emptying a plain-string attribute clears it. Destroying a
+  protected or non-empty OU fails with a typed, actionable error —
+  the provider never deletes recursively. The Terraform ID is the
+  objectGUID, stable across rename/move; import by objectGUID or DN.
+
 - `windows_ad_user` resource: manages an Active Directory user object
   via the RSAT ActiveDirectory module in Windows PowerShell 5.1
   (ADR-0015) — identity (`name`, `sam_account_name`, UPN, `path`),
@@ -42,6 +55,12 @@ All notable changes to this project will be documented in this file.
 ### Data Sources
 
 #### Added
+
+- `windows_ad_organizational_unit` data source: reads an existing
+  Active Directory organizational unit by `distinguished_name` or
+  `object_guid` (exactly one required) without managing the object,
+  exposing the same attributes as the resource; the Terraform ID is
+  the objectGUID.
 
 - `windows_ad_user` data source: reads an existing Active Directory
   user by `sam_account_name`, `distinguished_name` or `object_guid`
