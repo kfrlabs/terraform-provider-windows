@@ -1,0 +1,34 @@
+issue: 636
+resource: windows_registry_value
+tier: B
+tested_commit: 0f849c16e3f71ca7bb512309462041c0ef3f632d
+branch: fix/issue-636-2612302005
+run_id: "2612302020"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-c2-canonical-apply-empty-plan, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 02-c1-plan-rejects-noncanonical, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 03-lifecycle-guard-dword-update-destroy, criterion: null, status: pass, verified_on_203: true}
+  - {id: 04-c3-regsz-numeric-and-empty, criterion: C3, status: pass, verified_on_203: true}
+criteria:
+  - id: C1
+    text: 'Unit test: REG_DWORD value_string "001", "+1", "00" and REG_QWORD "00042", "+42" each produce a plan-time validation error naming the canonical form; "0", "1", "4294967295", "18446744073709551615" still validate.'
+    tier: B
+    verdict: proven_lab
+    proof: "Scenario 02-c1-plan-rejects-noncanonical in run_report.yaml (status pass, verified_on_203 true): terraform validate and plan exit 1 naming canonical form \"1\" got \"001\" for REG_DWORD (CV-2) and canonical form \"42\" got \"00042\" for REG_QWORD (CV-3), and step 6 on LAB 203 shows HOST_KEY_ABSENT=True (no host write). The step 7 destroy exit 1 under the intentionally invalid active config is documented in run_report.yaml, including status_basis and design_flaw, as a scenario-design flaw with no effect on the C1 core assertions in steps 2-6. Full enumeration is supplied by passing unit tests in test_report.yaml (19/19): TestCV2_REG_DWORD_NonCanonical_636 (001, +1, 00), TestCV3_REG_QWORD_NonCanonical_636 (00042, +42), TestCV2_REG_DWORD_ValidCanonical_636 (0, 1, 4294967295) and TestCV3_REG_QWORD_ValidCanonical_636 (0, 1, 4294967295, 18446744073709551615) in internal/provider/resource_windows_registry_value_test.go."
+  - id: C2
+    text: "Acceptance test: apply REG_DWORD \"1\" and REG_QWORD \"42\", then a refresh-only / empty plan shows no diff (existing behaviour preserved)."
+    tier: B
+    verdict: proven_lab
+    proof: "Scenario 01-c2-canonical-apply-empty-plan in run_report.yaml (status pass, verified_on_203 true): apply of REG_DWORD \"1\" and REG_QWORD \"42\" succeeded, external host read-back on LAB 203 shows HOST_DWORD_1=True and HOST_QWORD_42=True, the regular plan with -detailed-exitcode exits 0 (empty, No changes), the refresh-only plan with -detailed-exitcode exits 0, a repeated apply is a no-op (0 added, 0 changed, 0 destroyed), the final plan remains empty, and after destroy HOST_DWORD_ABSENT=True and HOST_QWORD_ABSENT=True."
+  - id: C3
+    text: "No change to REG_SZ/REG_EXPAND_SZ handling: empty string and strings that merely look numeric remain valid there."
+    tier: C
+    verdict: proven_unit
+    proof: "TestCV1_REG_SZ_EXPAND_SZ_EmptyAndNumericLike_636 in internal/provider/resource_windows_registry_value_test.go passes in test_report.yaml (19/19) for both REG_SZ and REG_EXPAND_SZ with value_string \"\" and \"001\" producing no error from registryValueTypeDataValidator; corroborated live by scenario 04-c3-regsz-numeric-and-empty in run_report.yaml (status pass, verified_on_203 true) where REG_SZ \"001\" and \"\" apply verbatim (HOST_SZ001_MATCH=True, HOST_SZEMPTY_MATCH=True) with an empty follow-up plan."
+closes_allowed: true
+leftovers: []
