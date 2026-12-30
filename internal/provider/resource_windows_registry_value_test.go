@@ -584,6 +584,27 @@ func TestCV1_REG_EXPAND_SZ_Valid(t *testing.T) {
 	}
 }
 
+// #636 C3: REG_SZ / REG_EXPAND_SZ keep their string handling — an empty
+// string and strings that merely look non-canonical-as-a-number ("001")
+// are valid Windows state and must not gain a canonical/range error from
+// the CV-2/CV-3 decimal checks.
+func TestCV1_REG_SZ_EXPAND_SZ_EmptyAndNumericLike_636(t *testing.T) {
+	for _, typ := range []string{"REG_SZ", "REG_EXPAND_SZ"} {
+		for _, val := range []string{"", "001"} {
+			v := registryValueTypeDataValidator{}
+			req := buildRVValidateReq(t, map[string]tftypes.Value{
+				"type":         tftypes.NewValue(tftypes.String, typ),
+				"value_string": tftypes.NewValue(tftypes.String, val),
+			})
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Errorf("type=%s value_string=%q should be valid (C3, #636): %v", typ, val, rvDiagSummaries(resp.Diagnostics))
+			}
+		}
+	}
+}
+
 // CV-2: REG_DWORD
 func TestCV2_REG_DWORD_Valid(t *testing.T) {
 	v := registryValueTypeDataValidator{}
@@ -640,6 +661,93 @@ func TestCV2_REG_DWORD_ForbiddenValueStrings(t *testing.T) {
 	}
 }
 
+// #636 C1 (CV-2): non-canonical REG_DWORD spellings are numerically in
+// range but would perpetual-diff against the canonicalised read-back, so
+// they must fail at plan time with a diagnostic naming the canonical form.
+func TestCV2_REG_DWORD_NonCanonical_636(t *testing.T) {
+	for _, tc := range []struct{ value, canonical string }{
+		{"001", "1"},
+		{"+1", "1"},
+		{"00", "0"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			v := registryValueTypeDataValidator{}
+			req := buildRVValidateReq(t, map[string]tftypes.Value{
+				"type":         tftypes.NewValue(tftypes.String, "REG_DWORD"),
+				"value_string": tftypes.NewValue(tftypes.String, tc.value),
+			})
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), req, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("REG_DWORD value_string=%q should fail CV-2 canonical check (#636)", tc.value)
+			}
+			found := false
+			for _, d := range resp.Diagnostics {
+				dp, ok := d.(diag.DiagnosticWithPath)
+				if !ok || !dp.Path().Equal(path.Root("value_string")) {
+					continue
+				}
+				if strings.Contains(d.Detail(), `canonical decimal form "`+tc.canonical+`"`) &&
+					strings.Contains(d.Detail(), `got "`+tc.value+`"`) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("REG_DWORD value_string=%q: expected value_string diagnostic naming canonical %q, got: %v",
+					tc.value, tc.canonical, rvDiagSummaries(resp.Diagnostics))
+			}
+		})
+	}
+}
+
+// #636 guard (CV-2): a signed out-of-range spelling is a range failure,
+// not a canonical-spelling failure — "+4294967296" must keep the generic
+// range diagnostic and must not gain a canonical-form diagnostic.
+func TestCV2_REG_DWORD_SignedOverflow_636(t *testing.T) {
+	v := registryValueTypeDataValidator{}
+	req := buildRVValidateReq(t, map[string]tftypes.Value{
+		"type":         tftypes.NewValue(tftypes.String, "REG_DWORD"),
+		"value_string": tftypes.NewValue(tftypes.String, "+4294967296"),
+	})
+	resp := &resource.ValidateConfigResponse{}
+	v.ValidateResource(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("REG_DWORD value_string=\"+4294967296\" should fail CV-2 range check (#636)")
+	}
+	foundRange := false
+	for _, d := range resp.Diagnostics {
+		dp, ok := d.(diag.DiagnosticWithPath)
+		if !ok || !dp.Path().Equal(path.Root("value_string")) {
+			continue
+		}
+		if strings.Contains(d.Detail(), "canonical decimal form") {
+			t.Errorf("REG_DWORD signed overflow must not produce a canonical-form diagnostic, got: %v", rvDiagSummaries(resp.Diagnostics))
+		}
+		if strings.Contains(d.Detail(), `must be a decimal integer in [0,4294967295]; got "+4294967296"`) {
+			foundRange = true
+		}
+	}
+	if !foundRange {
+		t.Errorf("REG_DWORD signed overflow: expected value_string range diagnostic, got: %v", rvDiagSummaries(resp.Diagnostics))
+	}
+}
+
+// #636 C1 (CV-2): canonical REG_DWORD spellings still validate.
+func TestCV2_REG_DWORD_ValidCanonical_636(t *testing.T) {
+	for _, val := range []string{"0", "1", "4294967295"} {
+		v := registryValueTypeDataValidator{}
+		req := buildRVValidateReq(t, map[string]tftypes.Value{
+			"type":         tftypes.NewValue(tftypes.String, "REG_DWORD"),
+			"value_string": tftypes.NewValue(tftypes.String, val),
+		})
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("REG_DWORD canonical value_string=%q should be valid (#636): %v", val, rvDiagSummaries(resp.Diagnostics))
+		}
+	}
+}
+
 // CV-3: REG_QWORD
 func TestCV3_REG_QWORD_Valid(t *testing.T) {
 	v := registryValueTypeDataValidator{}
@@ -678,6 +786,59 @@ func TestCV3_REG_QWORD_ForbiddenValueBinary(t *testing.T) {
 	v.ValidateResource(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Error("REG_QWORD with value_binary should fail CV-3")
+	}
+}
+
+// #636 C1 (CV-3): non-canonical REG_QWORD spellings must fail at plan
+// time with a diagnostic naming the canonical form (see CV-2 above).
+func TestCV3_REG_QWORD_NonCanonical_636(t *testing.T) {
+	for _, tc := range []struct{ value, canonical string }{
+		{"00042", "42"},
+		{"+42", "42"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			v := registryValueTypeDataValidator{}
+			req := buildRVValidateReq(t, map[string]tftypes.Value{
+				"type":         tftypes.NewValue(tftypes.String, "REG_QWORD"),
+				"value_string": tftypes.NewValue(tftypes.String, tc.value),
+			})
+			resp := &resource.ValidateConfigResponse{}
+			v.ValidateResource(context.Background(), req, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("REG_QWORD value_string=%q should fail CV-3 canonical check (#636)", tc.value)
+			}
+			found := false
+			for _, d := range resp.Diagnostics {
+				dp, ok := d.(diag.DiagnosticWithPath)
+				if !ok || !dp.Path().Equal(path.Root("value_string")) {
+					continue
+				}
+				if strings.Contains(d.Detail(), `canonical decimal form "`+tc.canonical+`"`) &&
+					strings.Contains(d.Detail(), `got "`+tc.value+`"`) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("REG_QWORD value_string=%q: expected value_string diagnostic naming canonical %q, got: %v",
+					tc.value, tc.canonical, rvDiagSummaries(resp.Diagnostics))
+			}
+		})
+	}
+}
+
+// #636 C1 (CV-3): canonical REG_QWORD spellings still validate.
+func TestCV3_REG_QWORD_ValidCanonical_636(t *testing.T) {
+	for _, val := range []string{"0", "1", "4294967295", "18446744073709551615"} {
+		v := registryValueTypeDataValidator{}
+		req := buildRVValidateReq(t, map[string]tftypes.Value{
+			"type":         tftypes.NewValue(tftypes.String, "REG_QWORD"),
+			"value_string": tftypes.NewValue(tftypes.String, val),
+		})
+		resp := &resource.ValidateConfigResponse{}
+		v.ValidateResource(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("REG_QWORD canonical value_string=%q should be valid (#636): %v", val, rvDiagSummaries(resp.Diagnostics))
+		}
 	}
 }
 
