@@ -2886,3 +2886,348 @@ func TestSTResource_Read_ErrorPreservesState_Issue626(t *testing.T) {
 		t.Errorf("preserved state id = %q, want %q", got.ID.ValueString(), priorModel.ID.ValueString())
 	}
 }
+
+// -----------------------------------------------------------------------------
+// Issue #639: case-only name/path fold in ModifyPlan (independent per
+// identity attribute) + spelling-preserving stateToModel
+// (windows_scheduled_task, mirrors windows_capability #549).
+// -----------------------------------------------------------------------------
+
+// st639BaseModel returns a valid scheduled-task model (via stBaseTestModel)
+// with the given identity and distinctive known computed values, for #639.
+func st639BaseModel(t *testing.T, name, path string) *windowsScheduledTaskModel {
+	t.Helper()
+	m := stBaseTestModel(t)
+	m.Name = types.StringValue(name)
+	m.Path = types.StringValue(path)
+	m.ID = types.StringValue(path + name)
+	m.Description = types.StringValue("test task")
+	m.Enabled = types.BoolValue(true)
+	m.State = types.StringValue("Ready")
+	m.LastRunTime = types.StringValue("2026-01-01T00:00:00Z")
+	m.LastTaskResult = types.Int64Value(42)
+	m.NextRunTime = types.StringValue("2026-01-02T00:00:00Z")
+	return m
+}
+
+// st639BlankComputed mimics core blanking the pure-Computed runtime
+// attributes to unknown on a RequiresReplace-triggered plan.
+func st639BlankComputed(m *windowsScheduledTaskModel) {
+	m.ID = types.StringUnknown()
+	m.State = types.StringUnknown()
+	m.LastRunTime = types.StringUnknown()
+	m.LastTaskResult = types.Int64Unknown()
+	m.NextRunTime = types.StringUnknown()
+}
+
+// st639RunModifyPlanRaw drives ModifyPlan from raw plan/state objects built
+// through the live schema types (stRawFromModel), mirroring the capability
+// #549 raw-object construction.
+func st639RunModifyPlanRaw(t *testing.T, planRaw, stateRaw tftypes.Value) windowsScheduledTaskModel {
+	t.Helper()
+	ctx := context.Background()
+	def := stTestSchema(t)
+	r := &windowsScheduledTaskResource{}
+	resp := &resource.ModifyPlanResponse{Plan: tfsdk.Plan{Schema: def, Raw: planRaw.Copy()}}
+	r.ModifyPlan(ctx, resource.ModifyPlanRequest{
+		Plan:  tfsdk.Plan{Schema: def, Raw: planRaw.Copy()},
+		State: tfsdk.State{Schema: def, Raw: stateRaw.Copy()},
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+	}
+	if planRaw.IsNull() {
+		return windowsScheduledTaskModel{}
+	}
+	var m windowsScheduledTaskModel
+	if d := resp.Plan.Get(ctx, &m); d.HasError() {
+		t.Fatalf("plan Get: %v", d)
+	}
+	return m
+}
+
+func st639RunModifyPlan(t *testing.T, plan, state *windowsScheduledTaskModel) windowsScheduledTaskModel {
+	t.Helper()
+	def := stTestSchema(t)
+	return st639RunModifyPlanRaw(t, stRawFromModel(t, def, plan), stRawFromModel(t, def, state))
+}
+
+// st639ChangeTriggerStart rewrites the single trigger's start_boundary so
+// the triggers set differs from prior state.
+func st639ChangeTriggerStart(t *testing.T, m *windowsScheduledTaskModel) {
+	t.Helper()
+	ctx := context.Background()
+	var trigs []windowsScheduledTaskTriggerModel
+	if d := m.Triggers.ElementsAs(ctx, &trigs, false); d.HasError() {
+		t.Fatalf("Triggers.ElementsAs: %v", d)
+	}
+	if len(trigs) != 1 {
+		t.Fatalf("expected 1 trigger in base model, got %d", len(trigs))
+	}
+	trigs[0].StartBoundary = types.StringValue("2026-02-01T00:00:00Z")
+	obj, d := types.ObjectValueFrom(ctx, scheduledTaskTriggerAttrTypes, trigs[0])
+	if d.HasError() {
+		t.Fatalf("trigger ObjectValueFrom: %v", d)
+	}
+	set, d := types.SetValue(types.ObjectType{AttrTypes: scheduledTaskTriggerAttrTypes}, []attr.Value{obj})
+	if d.HasError() {
+		t.Fatalf("triggers SetValue: %v", d)
+	}
+	m.Triggers = set
+}
+
+// TestScheduledTaskModifyPlan_CaseOnlyNamePath_Issue639 (C1): name and path
+// case-only folds are independent (name-only, path-only, both); the full
+// fold restores the computed runtime values only when neither identity
+// genuinely changes. A genuine rename/move flows through untouched. A
+// case-only identity plus a triggers change does not fold, and the existing
+// volatile marking still fires (next_run_time/state/last_run_time/
+// last_task_result unknown). Null plan/state is a no-op.
+func TestScheduledTaskModifyPlan_CaseOnlyNamePath_Issue639(t *testing.T) {
+	const priorName = "MyTask"
+	const priorPath = `\Folder\`
+	const priorID = `\Folder\MyTask`
+
+	mkPlan := func(name, path string, blank bool) *windowsScheduledTaskModel {
+		m := st639BaseModel(t, name, path)
+		if blank {
+			st639BlankComputed(m)
+		}
+		return m
+	}
+	assertComputedRestored := func(t *testing.T, got windowsScheduledTaskModel) {
+		t.Helper()
+		if got.ID.IsUnknown() || got.ID.ValueString() != priorID ||
+			got.State.IsUnknown() || got.State.ValueString() != "Ready" ||
+			got.LastRunTime.IsUnknown() || got.LastRunTime.ValueString() != "2026-01-01T00:00:00Z" ||
+			got.LastTaskResult.IsUnknown() || got.LastTaskResult.ValueInt64() != 42 ||
+			got.NextRunTime.IsUnknown() || got.NextRunTime.ValueString() != "2026-01-02T00:00:00Z" {
+			t.Errorf("full fold must restore computed runtime values from state, got id=%v state=%v last_run=%v last_result=%v next_run=%v",
+				got.ID, got.State, got.LastRunTime, got.LastTaskResult, got.NextRunTime)
+		}
+	}
+	assertComputedUntouched := func(t *testing.T, got windowsScheduledTaskModel) {
+		t.Helper()
+		if !got.ID.IsUnknown() || !got.State.IsUnknown() || !got.LastRunTime.IsUnknown() ||
+			!got.LastTaskResult.IsUnknown() || !got.NextRunTime.IsUnknown() {
+			t.Errorf("plan must flow through untouched (computed still unknown), got id=%v state=%v last_run=%v last_result=%v next_run=%v",
+				got.ID, got.State, got.LastRunTime, got.LastTaskResult, got.NextRunTime)
+		}
+	}
+
+	// Name-only fold.
+	got := st639RunModifyPlan(t, mkPlan("mytask", priorPath, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != priorName || got.Path.ValueString() != priorPath {
+		t.Errorf("name-only fold: name=%q path=%q, want %q/%q", got.Name.ValueString(), got.Path.ValueString(), priorName, priorPath)
+	}
+	assertComputedRestored(t, got)
+
+	// Path-only fold.
+	got = st639RunModifyPlan(t, mkPlan(priorName, `\folder\`, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != priorName || got.Path.ValueString() != priorPath {
+		t.Errorf("path-only fold: name=%q path=%q, want %q/%q", got.Name.ValueString(), got.Path.ValueString(), priorName, priorPath)
+	}
+	assertComputedRestored(t, got)
+
+	// Both fold together.
+	got = st639RunModifyPlan(t, mkPlan("mytask", `\folder\`, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != priorName || got.Path.ValueString() != priorPath {
+		t.Errorf("both fold: name=%q path=%q, want %q/%q", got.Name.ValueString(), got.Path.ValueString(), priorName, priorPath)
+	}
+	assertComputedRestored(t, got)
+
+	// Genuine rename: untouched (RequiresReplace still applies downstream).
+	got = st639RunModifyPlan(t, mkPlan("OtherTask", priorPath, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != "OtherTask" || got.Path.ValueString() != priorPath {
+		t.Errorf("genuine rename must be left untouched, got name=%q path=%q", got.Name.ValueString(), got.Path.ValueString())
+	}
+	assertComputedUntouched(t, got)
+
+	// Genuine move: untouched.
+	got = st639RunModifyPlan(t, mkPlan(priorName, `\Other\`, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != priorName || got.Path.ValueString() != `\Other\` {
+		t.Errorf("genuine move must be left untouched, got name=%q path=%q", got.Name.ValueString(), got.Path.ValueString())
+	}
+	assertComputedUntouched(t, got)
+
+	// Mixed: case-only name folds independently, genuine path move stays,
+	// and computed values are NOT restored (an identity genuinely changed).
+	got = st639RunModifyPlan(t, mkPlan("mytask", `\Other\`, true), st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != priorName || got.Path.ValueString() != `\Other\` {
+		t.Errorf("mixed fold: name must fold independently, path untouched, got name=%q path=%q", got.Name.ValueString(), got.Path.ValueString())
+	}
+	assertComputedUntouched(t, got)
+
+	// Case-only name + triggers change: no fold, and the pre-existing
+	// volatile marking fires (computed runtime attrs become unknown) while
+	// id and the changed triggers are preserved.
+	plan := mkPlan("mytask", priorPath, false)
+	plan.ID = types.StringValue(priorID)
+	st639ChangeTriggerStart(t, plan)
+	got = st639RunModifyPlan(t, plan, st639BaseModel(t, priorName, priorPath))
+	if got.Name.ValueString() != "mytask" {
+		t.Errorf("case+triggers-change must not fold, got name=%q", got.Name.ValueString())
+	}
+	if !got.NextRunTime.IsUnknown() || !got.State.IsUnknown() || !got.LastRunTime.IsUnknown() || !got.LastTaskResult.IsUnknown() {
+		t.Errorf("triggers change must mark volatile attrs unknown, got next_run=%v state=%v last_run=%v last_result=%v",
+			got.NextRunTime, got.State, got.LastRunTime, got.LastTaskResult)
+	}
+	if got.ID.IsUnknown() || got.ID.ValueString() != priorID {
+		t.Errorf("volatile marking must not touch id, got %v", got.ID)
+	}
+	var outTrigs []windowsScheduledTaskTriggerModel
+	if d := got.Triggers.ElementsAs(context.Background(), &outTrigs, false); d.HasError() || len(outTrigs) != 1 ||
+		outTrigs[0].StartBoundary.ValueString() != "2026-02-01T00:00:00Z" {
+		t.Errorf("changed triggers must be preserved in plan, got %+v (diags %v)", outTrigs, d)
+	}
+
+	// Null plan (destroy) and null state (create) are no-ops.
+	def := stTestSchema(t)
+	nullRaw := stNullRaw(t, def)
+	if got := st639RunModifyPlanRaw(t, nullRaw, stRawFromModel(t, def, st639BaseModel(t, priorName, priorPath))); !got.Name.IsNull() && got.Name.ValueString() != "" {
+		t.Errorf("null plan must be a no-op, got name %q", got.Name.ValueString())
+	}
+	if got := st639RunModifyPlanRaw(t, stRawFromModel(t, def, mkPlan("mytask", priorPath, true)), nullRaw); got.Name.ValueString() != "mytask" {
+		t.Errorf("null state must leave the plan untouched, got %q", got.Name.ValueString())
+	}
+}
+
+// TestScheduledTaskModifyPlan_CaseOnlyGuardExhaustive_Issue639 (C1 guard
+// proof): the fold fires only when every other configured attribute is
+// unchanged. Enumerated from windowsScheduledTaskModel / the schema (14
+// top-level attributes): configured non-identity = description, enabled,
+// principal, actions, triggers, settings (all looped below; settings/
+// principal/actions are whole objects, so their nested configured attrs are
+// covered); identity = name, path; pure-Computed = id, state, last_run_time,
+// last_task_result, next_run_time (restored); deliberately excluded =
+// timeouts (capability precedent).
+func TestScheduledTaskModifyPlan_CaseOnlyGuardExhaustive_Issue639(t *testing.T) {
+	const priorName = "MyTask"
+	const priorPath = `\Folder\`
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, m *windowsScheduledTaskModel)
+	}{
+		{"description changed", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Description = types.StringValue("other desc")
+		}},
+		{"description unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Description = types.StringUnknown()
+		}},
+		{"enabled changed", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Enabled = types.BoolValue(false)
+		}},
+		{"principal changed", func(t *testing.T, m *windowsScheduledTaskModel) {
+			t.Helper()
+			ctx := context.Background()
+			pm := stPrincipalOf(t, m)
+			pm.UserID = types.StringValue("OTHERUSER")
+			obj, d := types.ObjectValueFrom(ctx, scheduledTaskPrincipalAttrTypes, pm)
+			if d.HasError() {
+				t.Fatalf("principal ObjectValueFrom: %v", d)
+			}
+			m.Principal = obj
+		}},
+		{"actions changed", func(t *testing.T, m *windowsScheduledTaskModel) {
+			t.Helper()
+			ctx := context.Background()
+			var acts []windowsScheduledTaskActionModel
+			if d := m.Actions.ElementsAs(ctx, &acts, false); d.HasError() {
+				t.Fatalf("Actions.ElementsAs: %v", d)
+			}
+			if len(acts) != 1 {
+				t.Fatalf("expected 1 action in base model, got %d", len(acts))
+			}
+			acts[0].Execute = types.StringValue(`C:\other.exe`)
+			obj, d := types.ObjectValueFrom(ctx, scheduledTaskActionAttrTypes, acts[0])
+			if d.HasError() {
+				t.Fatalf("action ObjectValueFrom: %v", d)
+			}
+			list, d := types.ListValue(types.ObjectType{AttrTypes: scheduledTaskActionAttrTypes}, []attr.Value{obj})
+			if d.HasError() {
+				t.Fatalf("actions ListValue: %v", d)
+			}
+			m.Actions = list
+		}},
+		{"triggers changed", func(t *testing.T, m *windowsScheduledTaskModel) {
+			t.Helper()
+			st639ChangeTriggerStart(t, m)
+		}},
+		{"settings changed", func(t *testing.T, m *windowsScheduledTaskModel) {
+			t.Helper()
+			ctx := context.Background()
+			var sm windowsScheduledTaskSettingsModel
+			if d := m.Settings.As(ctx, &sm, basetypes.ObjectAsOptions{UnhandledNullAsEmpty: true}); d.HasError() {
+				t.Fatalf("Settings.As: %v", d)
+			}
+			sm.AllowDemandStart = types.BoolValue(false)
+			obj, d := types.ObjectValueFrom(ctx, scheduledTaskSettingsAttrTypes, sm)
+			if d.HasError() {
+				t.Fatalf("settings ObjectValueFrom: %v", d)
+			}
+			m.Settings = obj
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := st639BaseModel(t, "mytask", priorPath)
+			st639BlankComputed(plan)
+			tc.mutate(t, plan)
+			got := st639RunModifyPlan(t, plan, st639BaseModel(t, priorName, priorPath))
+			if got.Name.ValueString() != "mytask" {
+				t.Errorf("guarded change/unknown must block the fold: name=%q, want config spelling mytask", got.Name.ValueString())
+			}
+		})
+	}
+}
+
+// TestScheduledTaskStateToModel_CasingPreserved_Issue639 (C2): host
+// TaskName/TaskPath canonical casing wins for id only (`<path><name>`);
+// prior name/path spellings are preserved independently when each
+// EqualFolds its host value. A nil prior model (import) and
+// null/unknown/empty/different prior values fall back to host spelling.
+func TestScheduledTaskStateToModel_CasingPreserved_Issue639(t *testing.T) {
+	host := minimalSTState("MyTask", `\Folder\`)
+	const hostID = `\Folder\MyTask`
+
+	for _, tc := range []struct {
+		name     string
+		prior    *windowsScheduledTaskModel
+		wantName string
+		wantPath string
+	}{
+		{"both preserved", &windowsScheduledTaskModel{
+			Name: types.StringValue("mytask"), Path: types.StringValue(`\folder\`),
+		}, "mytask", `\folder\`},
+		{"name-only preserved (path genuinely different)", &windowsScheduledTaskModel{
+			Name: types.StringValue("mytask"), Path: types.StringValue(`\Other\`),
+		}, "mytask", `\Folder\`},
+		{"path-only preserved (name genuinely different)", &windowsScheduledTaskModel{
+			Name: types.StringValue("OtherTask"), Path: types.StringValue(`\folder\`),
+		}, "MyTask", `\folder\`},
+		{"null prior fields fall back to host", &windowsScheduledTaskModel{
+			Name: types.StringNull(), Path: types.StringNull(),
+		}, "MyTask", `\Folder\`},
+		{"unknown prior fields fall back to host", &windowsScheduledTaskModel{
+			Name: types.StringUnknown(), Path: types.StringUnknown(),
+		}, "MyTask", `\Folder\`},
+		{"empty prior fields fall back to host", &windowsScheduledTaskModel{
+			Name: types.StringValue(""), Path: types.StringValue(""),
+		}, "MyTask", `\Folder\`},
+		{"nil prior falls back to host", nil, "MyTask", `\Folder\`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, diags := stateToModel(context.Background(), host, tc.prior)
+			if diags.HasError() {
+				t.Fatalf("stateToModel diags: %v", diags)
+			}
+			if got.Name.ValueString() != tc.wantName || got.Path.ValueString() != tc.wantPath {
+				t.Errorf("name/path = %q/%q, want %q/%q", got.Name.ValueString(), got.Path.ValueString(), tc.wantName, tc.wantPath)
+			}
+			if got.ID.ValueString() != hostID {
+				t.Errorf("id must carry canonical host composite, got %q", got.ID.ValueString())
+			}
+		})
+	}
+}
