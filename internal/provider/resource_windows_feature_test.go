@@ -2038,10 +2038,19 @@ func TestFeatureSchema687_ComputedListsAndLimitationText(t *testing.T) {
 		"`include_management_tools = true`, `include_sub_features = false` and empty `management_tools`",
 		"has no persisted identity set to compare against `observed_subfeatures`",
 		"it does not drift on the management-tools axis until an install-ing apply (or replacement) repopulates the identity set",
+		// F04 (#687 follow-up): RSAT-separate tools ARE installed by
+		// -IncludeManagementTools (verified on LAB 203 with DNS /
+		// RSAT-DNS-Server); only the identity verification and drift
+		// detection do not cover them. The old "not installed by"
+		// parenthetical must not return.
+		"even when `-IncludeManagementTools` installs them for the parent itself",
 	} {
 		if !strings.Contains(top, want) {
 			t.Errorf("top-level description must mention %q (F1/F2/F4 text), got: %.400q", want, top)
 		}
+	}
+	if strings.Contains(top, "not installed by `-IncludeManagementTools`") {
+		t.Errorf("top-level description must not claim RSAT-separate tools are not installed by -IncludeManagementTools (F04, falsified on LAB 203), got: %.400q", top)
 	}
 	mgmtAttr, ok := s.Attributes["include_management_tools"].(rschema.BoolAttribute)
 	if !ok {

@@ -113,8 +113,8 @@ func windowsFeatureSchemaDefinition(ctx context.Context) schema.Schema {
 			"names such as `Web-Mgmt-Compat` can legitimately remain `Available`).\n\n" +
 			"**Limitation — management tools outside the feature tree:** management tools " +
 			"that live outside the parent's `SubFeatures` tree (separate RSAT-style " +
-			"features/capabilities not installed by `-IncludeManagementTools` on the " +
-			"parent) are not covered by the identity verification or by drift detection; " +
+			"features/capabilities, even when `-IncludeManagementTools` installs them " +
+			"for the parent itself) are not covered by the identity verification or by drift detection; " +
 			"`include_management_tools` known true at plan time therefore warns at plan " +
 			"time (a value unknown at plan time that resolves true at apply does not warn " +
 			"that plan; the flag is ForceNew, so replacement re-plans and can warn then). " +
@@ -374,9 +374,9 @@ func (r *windowsFeatureResource) ModifyPlan(ctx context.Context, req resource.Mo
 // whenever the planned config requests management tools. Justification:
 // the verified identity set is restricted to nodes reachable in the
 // parent's SubFeatures tree, so RSAT-separate tools (capabilities or
-// features outside that tree, not installed by -IncludeManagementTools
-// on the parent) cannot be covered by identity verification or drift
-// detection. The warning fires on create plans too (state null, handled
+// features outside that tree, even when -IncludeManagementTools
+// installs them on the parent) cannot be covered by identity
+// verification or drift detection. The warning fires on create plans too (state null, handled
 // at the top of ModifyPlan) and on every update/replace plan with a
 // known-true planned flag; it never fires on destroy (null plan) and
 // never blocks the plan. Unknown planned flags do not warn (the config
@@ -387,7 +387,7 @@ func addFeatureManagementToolsWarning(diags *diag.Diagnostics, plan windowsFeatu
 	}
 	diags.AddWarning(
 		"Management tools outside the feature tree are not verified",
-		"include_management_tools = true installs Windows-resolved management tools, and the tools reachable in this feature's SubFeatures tree are verified by identity and monitored for drift. Management tools outside that tree (separate RSAT-style features or capabilities not installed by -IncludeManagementTools on this parent) are not covered by the identity verification or drift detection (#687). Manage such tools as their own windows_feature resources if they must be verified.")
+		"include_management_tools = true installs Windows-resolved management tools, and the tools reachable in this feature's SubFeatures tree are verified by identity and monitored for drift. Management tools outside that tree (separate RSAT-style features or capabilities, even when -IncludeManagementTools installs them for this parent) are not covered by the identity verification or drift detection (#687). Manage such tools as their own windows_feature resources if they must be verified.")
 }
 
 // featureKnownTrue reports whether b is known true (not null/unknown).

@@ -414,8 +414,15 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   if ($needsWork -and -not (Assert-WCFreeDiskSpace)) { return }
   # Management-tools identity probe (#687 C1), captured PRE-install:
   # Install-WindowsFeature -IncludeManagementTools -WhatIf reports the
-  # Windows-resolved set the real install would apply (result Feature
-  # names, minus the parent itself). Verifying exactly that resolved
+  # Windows-resolved set the real install would apply (result
+  # FeatureResult names, minus the parent itself; verified on LAB 203:
+  # FeatureOperationResult carries FeatureResult[], and the legacy
+  # .Feature property is absent/empty under -WhatIf. Under pwsh 7 (the
+  # persistent-REPL host) FeatureResult items stringify to DisplayName
+  # strings instead of Name objects, so the intersect below also
+  # resolves probe strings through the tree walk's DisplayName map;
+  # under powershell.exe 5.1 the items are objects whose Name is the
+  # technical name). Verifying exactly that resolved
   # set — intersected below with the reachable SubFeatures tree —
   # replaces the old name-pattern scope, which could never cover
   # management tools whose names do not match *Mgmt*/*Management* and
@@ -425,18 +432,24 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   # Feature list, empty/NoChangeNeeded on an already-converged install)
   # leaves $mgmtProbeNames empty and the post-check falls back to the
   # depth-1 pattern scope only (see fallback below) — an install must
-  # never fail solely because this probe is empty or unreliable. Lab
-  # verification of -WhatIf payload shape is pending orchestrator
-  # acceptance (#687 tier B); the capture tolerates feature objects
-  # (Name property), bare strings, and a missing Feature property.
+  # never fail solely because this probe is empty or unreliable. The
+  # -WhatIf payload shape is lab-verified (#687 tier B); the capture
+  # tolerates feature objects (Name property), bare strings, and falls
+  # back to the legacy Feature property when FeatureResult is absent.
   $mgmtProbeNames = @()
   if ($IncludeMgmt) {
     try {
       $probeParams = @{ Name = $Name; ErrorAction = 'Stop'; IncludeManagementTools = $true; WhatIf = $true }
       if (-not [string]::IsNullOrEmpty($Source)) { $probeParams['Source'] = $Source }
       $probe = Install-WindowsFeature @probeParams
-      if ($probe -and $probe.PSObject.Properties['Feature'] -and $probe.Feature) {
-        foreach ($pf in @($probe.Feature)) {
+      $probeItems = @()
+      if ($probe -and $probe.PSObject.Properties['FeatureResult'] -and $probe.FeatureResult) {
+        $probeItems = @($probe.FeatureResult)
+      } elseif ($probe -and $probe.PSObject.Properties['Feature'] -and $probe.Feature) {
+        $probeItems = @($probe.Feature)
+      }
+      if ($probeItems.Count -gt 0) {
+        foreach ($pf in $probeItems) {
           $pn = ''
           if ($pf -is [string]) { $pn = [string]$pf }
           elseif ($pf.PSObject.Properties['Name']) { $pn = [string]$pf.Name }
@@ -503,8 +516,8 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   #     already-converged installs converging without an install ever
   #     failing solely because the probe is empty/unreliable.
   # RSAT-separate tools (capabilities/features outside this SubFeatures
-  # tree, not installed by -IncludeManagementTools on the parent) are
-  # outside the intersected identity set and NOT covered here — a
+  # tree, even when -IncludeManagementTools installs them for the
+  # parent) are outside the intersected identity set and NOT covered here — a
   # documented limitation surfaced as a plan-time warning in the
   # provider (#687 C1); -IncludeManagementTools still installs what
   # Windows resolves for the parent. Converged means
@@ -518,6 +531,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   $observedSubfeatures = @()
   $observedStates = @{}
   $observedCanon = @{}
+  $observedDisplayCanon = @{}
   $mgmtVerified = @()
   $mgmtFallback = @()
   $mgmtIdentityVerified = @()
@@ -571,6 +585,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
     $observedSubfeatures += ([ordered]@{ name = $observedName; install_state = $sfState })
     $observedStates[$observedName.ToLowerInvariant()] = $sfState
     $observedCanon[$observedName.ToLowerInvariant()] = $observedName
+    if ($sf.PSObject.Properties['DisplayName'] -and -not [string]::IsNullOrEmpty([string]$sf.DisplayName)) { $observedDisplayCanon[([string]$sf.DisplayName).ToLowerInvariant()] = $observedName }
     if ($postDepth -eq 1 -and (($observedName -like '*Mgmt*') -or ($observedName -like '*Management*'))) { $mgmtFallback += $observedName }
   }
   if ($IncludeMgmt) {
@@ -578,6 +593,7 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
       foreach ($pn in $mgmtProbeNames) {
         $pkey = ([string]$pn).ToLowerInvariant()
         if ($observedCanon.Contains($pkey)) { $mgmtVerified += $observedCanon[$pkey] }
+        elseif ($observedDisplayCanon.Contains($pkey)) { $mgmtVerified += $observedDisplayCanon[$pkey] }
       }
     }
     if ($mgmtVerified.Count -gt 0) {
@@ -611,10 +627,12 @@ function Run-Install([string]$Name, [bool]$IncludeSub, [bool]$IncludeMgmt, [stri
   # install_failed/phase=postcheck (before the deferred reboot).
   # Out-of-scope failures (parent-only observed walk) are skipped
   # consistently: not observed, not missing, never fatal.
+  $mgmtResolvedKeys = @{}
+  foreach ($verifiedName in $mgmtIdentityVerified) { $mgmtResolvedKeys[([string]$verifiedName).ToLowerInvariant()] = $true }
   foreach ($failure in $resolutionFailures) {
     $failureInScope = $false
     if ($IncludeSub) { $failureInScope = $true }
-    elseif ($IncludeMgmt -and ($failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }
+    elseif ($IncludeMgmt -and ($mgmtResolvedKeys.Contains(([string]$failure['name']).ToLowerInvariant()) -or $failure['probe_match'] -or ((-not $mgmtScopeIsIdentity) -and $failure['fallback_match']))) { $failureInScope = $true }
     if ($failureInScope) { $missing += [string]$failure['name'] }
   }
   if ($missing.Count -gt 0) {
