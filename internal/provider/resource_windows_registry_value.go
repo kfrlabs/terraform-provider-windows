@@ -488,8 +488,26 @@ func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req 
 			// value_string_wo is exempt: it is never persisted to state,
 			// so canonicalisation cannot cause a diff there.
 			if parsed, err := strconv.ParseUint(valueString.ValueString(), 10, 32); err != nil {
-				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
-					fmt.Sprintf("value_string for REG_DWORD must be a decimal integer in [0,4294967295]; got %q (CV-2).", valueString.ValueString()))
+				// ParseUint rejects a leading '+', so on failure retry
+				// with a single leading '+' stripped: if the remainder is
+				// a valid in-range decimal, the input is merely spelled
+				// non-canonically and must name the canonical form (#636).
+				// Anything else ("++1", "+ 1", "+", out-of-range like
+				// "+4294967296") keeps the generic range error below.
+				raw := valueString.ValueString()
+				signedCanonical := ""
+				if strings.HasPrefix(raw, "+") && len(raw) > 1 && raw[1] >= '0' && raw[1] <= '9' {
+					if signedParsed, serr := strconv.ParseUint(raw[1:], 10, 32); serr == nil {
+						signedCanonical = strconv.FormatUint(signedParsed, 10)
+					}
+				}
+				if signedCanonical != "" {
+					resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
+						fmt.Sprintf("value_string for REG_DWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-2).", signedCanonical, raw))
+				} else {
+					resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
+						fmt.Sprintf("value_string for REG_DWORD must be a decimal integer in [0,4294967295]; got %q (CV-2).", raw))
+				}
 			} else if canonical := strconv.FormatUint(parsed, 10); canonical != valueString.ValueString() {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
 					fmt.Sprintf("value_string for REG_DWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-2).", canonical, valueString.ValueString()))
@@ -512,8 +530,23 @@ func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req 
 			// #636: see REG_DWORD above — plain value_string must already
 			// be in the canonical decimal form the read-back returns.
 			if parsed, err := strconv.ParseUint(valueString.ValueString(), 10, 64); err != nil {
-				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
-					fmt.Sprintf("value_string for REG_QWORD must be a decimal integer in [0,18446744073709551615]; got %q (CV-3).", valueString.ValueString()))
+				// #636: see REG_DWORD above — a single leading '+' on an
+				// otherwise valid in-range decimal names the canonical
+				// form; all other failures keep the range error.
+				raw := valueString.ValueString()
+				signedCanonical := ""
+				if strings.HasPrefix(raw, "+") && len(raw) > 1 && raw[1] >= '0' && raw[1] <= '9' {
+					if signedParsed, serr := strconv.ParseUint(raw[1:], 10, 64); serr == nil {
+						signedCanonical = strconv.FormatUint(signedParsed, 10)
+					}
+				}
+				if signedCanonical != "" {
+					resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
+						fmt.Sprintf("value_string for REG_QWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-3).", signedCanonical, raw))
+				} else {
+					resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
+						fmt.Sprintf("value_string for REG_QWORD must be a decimal integer in [0,18446744073709551615]; got %q (CV-3).", raw))
+				}
 			} else if canonical := strconv.FormatUint(parsed, 10); canonical != valueString.ValueString() {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
 					fmt.Sprintf("value_string for REG_QWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-3).", canonical, valueString.ValueString()))
