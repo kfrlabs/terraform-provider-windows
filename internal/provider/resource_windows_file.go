@@ -636,6 +636,14 @@ func (r *windowsFileResource) ImportState(ctx context.Context, req resource.Impo
 		return
 	}
 
+	// #634 review: the imported content is seeded into the plain
+	// content/content_base64 attribute, which persists in state (Sensitive
+	// only masks display) until the first apply with content_wo /
+	// content_base64_wo config clears it — warn at import time.
+	resp.Diagnostics.AddWarning("Imported content stored in state",
+		fmt.Sprintf("The imported content of %q (below the %d byte import ceiling) was stored in the plain content/content_base64 state attribute, where it persists in state (Sensitive only masks display) until the first apply with content_wo/content_base64_wo configuration clears it from state.",
+			id, winclient.FileImportMaxBytes))
+
 	if utf8.Valid(raw) {
 		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("content"), string(raw))...)
 	} else {
