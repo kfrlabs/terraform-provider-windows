@@ -70,6 +70,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_service`, `windows_scheduled_task` (#639): a configured
+  `name` whose casing differs only by case from the prior state
+  spelling (and, for `windows_scheduled_task`, a `path` differing
+  only by case) no longer forces replacement. `id` keeps the
+  canonical host casing, while `name` and `path` preserve the
+  configured/state spelling when they match the host values
+  case-insensitively, and a case-only spelling change folds back
+  to the state spelling at plan time when nothing else changes
+  (mirrors `windows_capability` / `windows_feature`, #549).
+  Existing state converges on the next apply without recreation.
 - `windows_dsc_resource` (#638): heuristic-only secret-name hits in
   `current_state_json` are now placeholder-redacted
   (`<redacted:sha256:<hex>>` of the canonical JSON value) instead of
