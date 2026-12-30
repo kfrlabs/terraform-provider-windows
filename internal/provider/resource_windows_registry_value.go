@@ -481,9 +481,18 @@ func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req 
 		exactlyOneOf("value_string", "value_string_wo", valueStringSet, valueStringWOSet,
 			"exactly one of value_string / value_string_wo is required for REG_DWORD (decimal uint32 in [0,4294967295]) (CV-2).")
 		if valueStringSet && !valueString.IsUnknown() {
-			if _, err := strconv.ParseUint(valueString.ValueString(), 10, 32); err != nil {
+			// #636: the stored plain value_string is compared against the
+			// read-back value, which the host/winclient canonicalise
+			// (e.g. "001" -> "1"). Non-canonical spellings would therefore
+			// produce a perpetual diff, so reject them at plan time.
+			// value_string_wo is exempt: it is never persisted to state,
+			// so canonicalisation cannot cause a diff there.
+			if parsed, err := strconv.ParseUint(valueString.ValueString(), 10, 32); err != nil {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
 					fmt.Sprintf("value_string for REG_DWORD must be a decimal integer in [0,4294967295]; got %q (CV-2).", valueString.ValueString()))
+			} else if canonical := strconv.FormatUint(parsed, 10); canonical != valueString.ValueString() {
+				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
+					fmt.Sprintf("value_string for REG_DWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-2).", canonical, valueString.ValueString()))
 			}
 		}
 		if valueStringWOSet && !valueStringWO.IsUnknown() {
@@ -500,9 +509,14 @@ func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req 
 		exactlyOneOf("value_string", "value_string_wo", valueStringSet, valueStringWOSet,
 			"exactly one of value_string / value_string_wo is required for REG_QWORD (decimal uint64 in [0,18446744073709551615]) (CV-3).")
 		if valueStringSet && !valueString.IsUnknown() {
-			if _, err := strconv.ParseUint(valueString.ValueString(), 10, 64); err != nil {
+			// #636: see REG_DWORD above — plain value_string must already
+			// be in the canonical decimal form the read-back returns.
+			if parsed, err := strconv.ParseUint(valueString.ValueString(), 10, 64); err != nil {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
 					fmt.Sprintf("value_string for REG_QWORD must be a decimal integer in [0,18446744073709551615]; got %q (CV-3).", valueString.ValueString()))
+			} else if canonical := strconv.FormatUint(parsed, 10); canonical != valueString.ValueString() {
+				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
+					fmt.Sprintf("value_string for REG_QWORD must use the canonical decimal form %q (no sign and no leading zeros unless the value is exactly \"0\"); got %q (CV-3).", canonical, valueString.ValueString()))
 			}
 		}
 		if valueStringWOSet && !valueStringWO.IsUnknown() {
