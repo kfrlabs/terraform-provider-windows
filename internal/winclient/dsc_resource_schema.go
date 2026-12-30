@@ -1108,8 +1108,10 @@ func ComposeDSCStdin(propertiesJSON string, creds map[string]DSCredential) (stri
 // Get redaction
 // ---------------------------------------------------------------------------
 
-// Redacted credential values become null and null-valued keys are dropped
-// from current_state_json, so secrets never reach Terraform state.
+// True-secret (PSCredential/write-only) values are fully dropped from
+// current_state_json, heuristic-only hits are placeholder-redacted
+// (issue #638, see dscRedactedPlaceholder), and null-valued keys are
+// dropped, so secret values never reach Terraform state.
 
 // isDSCCredentialLike reports whether a nested Get-output object looks like
 // a serialised PSCredential ({UserName, Password} in any casing).
@@ -1192,13 +1194,44 @@ func dscSecretPathsWalk(v any, prefix string, found map[string]bool) {
 	}
 }
 
+// dscRedactedPlaceholder returns the deterministic, non-reversible
+// placeholder that replaces a heuristic-redacted value (issue #638):
+// `<redacted:sha256:<hex>>`, the SHA-256 of the value's canonical JSON
+// encoding (encoding/json sorts map keys, so equal documents hash
+// identically). The hash input is the value alone — the property name is
+// deliberately not mixed in, so identical values hash identically across
+// properties; the placeholder therefore reveals equality of values, never
+// the value itself (for a high-entropy value). The same value always
+// yields the same placeholder and a different value a different one, so a
+// changed host value changes current_state_json (drift signal) without
+// leaking the value. There is no pre-existing `<redacted...>` format in
+// this repository, so this format is defined here. Values that fail JSON
+// marshalling (impossible for decoded Get output, defensive only) fall
+// back to their %v rendering as the hash input — the placeholder still
+// never contains the value.
+func dscRedactedPlaceholder(v any) string {
+	canon, err := json.Marshal(v)
+	if err != nil {
+		canon = []byte(fmt.Sprintf("%v", v))
+	}
+	sum := sha256.Sum256(canon)
+	return "<redacted:sha256:" + hex.EncodeToString(sum[:]) + ">"
+}
+
 // redactDSCValue recursively redacts a Get-output value: credential-like
 // maps are dropped (reported as not kept), map entries whose key is in
-// dropNames (lower-cased write-only string secret names, issue #567) or
-// whose key is secret-sounding (nested entries carry no schema type, so
-// the name-only heuristic applies to them) are dropped at every level,
-// null map values are omitted at every level, null array elements are
-// skipped, and nested maps and arrays are walked to any depth.
+// dropNames (lower-cased write-only secret names, issue #567) are dropped
+// fully — no placeholder (true-secret contract, issue #638) — at every
+// level, map entries whose key is secret-sounding by the name-only
+// heuristic alone (nested entries carry no schema type, so the heuristic
+// applies to them regardless of JSON type) are replaced by a
+// dscRedactedPlaceholder of the entry value at every level, except that a
+// credential-like map value is dropped fully even under a secret-sounding
+// key, null map values are omitted at every level, null array elements
+// are skipped, and nested maps and arrays are walked to any depth. A
+// write-only or PSCredential parent never reaches this function (see
+// RedactDSCState), so entries nested under such a parent are fully
+// deleted along with the parent.
 func redactDSCValue(v any, dropNames map[string]bool) (any, bool) {
 	if v == nil {
 		return nil, false
@@ -1212,7 +1245,19 @@ func redactDSCValue(v any, dropNames map[string]bool) (any, bool) {
 			if nv == nil {
 				continue
 			}
-			if dropNames[strings.ToLower(k)] || DSCSecretLikeName(k) {
+			if dropNames[strings.ToLower(k)] {
+				// Exact write-only name (true secret): fully dropped,
+				// no placeholder/hash (issue #638 contract).
+				continue
+			}
+			if DSCSecretLikeName(k) {
+				// Heuristic-only hit: placeholder-redact any JSON type
+				// so value changes still surface as drift, except a
+				// credential-like map, which stays fully dropped.
+				if m, ok := nv.(map[string]any); ok && isDSCCredentialLike(m) {
+					continue
+				}
+				out[k] = dscRedactedPlaceholder(nv)
 				continue
 			}
 			if rv, ok := redactDSCValue(nv, dropNames); ok {
@@ -1237,23 +1282,30 @@ func redactDSCValue(v any, dropNames map[string]bool) (any, bool) {
 }
 
 // RedactDSCState returns a copy of the Invoke-DscResource -Method Get output
-// safe to persist. Three drop rules (issue #567): (1) PSCredential-typed
-// values (including nested credential-like maps) are dropped; (2)
-// write-only secret values of any shape named in woNames (case-insensitive exact
-// key match, top level and inside nested embedded maps alike) are dropped;
-// (3) heuristic, always on: any property whose name is secret-sounding
-// (DSCSecretLikeName) is dropped even when not named in woNames — this
-// covers plain-configured secrets of every type, the
-// windows_dsc_resource data source (which carries no
-// write-only names), and refreshes before any post-#567 apply recorded
-// names. The heuristic is NOT type-gated (issue #689): it drops secret-sounding
-// properties of every schema type (string, string[], bool, integer,
-// integer[]/bool[], embedded instances and arrays thereof), so a plain
-// integer or embedded secret can never persist through Get output;
-// nested embedded entries carry no schema type, so there the name-only
-// heuristic likewise applies at every depth. Null-valued keys are
-// omitted. Keys keep the schema canonical casing when known, otherwise
-// the host casing.
+// safe to persist. Three rules (issues #567/#689/#638): (1) true secrets —
+// PSCredential-typed values (including nested credential-like maps) —
+// are fully dropped, with no value and no placeholder/hash; (2) true
+// secrets — write-only secret values of any shape named in woNames
+// (case-insensitive exact key match, top level and inside nested
+// embedded maps alike) — are fully dropped the same way, and a
+// write-only/PSCredential parent is never recursed into, so everything
+// nested under it is fully deleted at every depth; (3) heuristic, always
+// on: a property whose name is secret-sounding (DSCSecretLikeName) but
+// which is neither write-only nor PSCredential-typed is placeholder-
+// redacted (dscRedactedPlaceholder) instead of deleted when it is a
+// top-level exact-string property or a nested entry of any JSON type, so
+// a changed host value changes current_state_json (drift signal) without
+// leaking the value — this covers plain-configured values, the
+// windows_dsc_resource data source (which carries no write-only names),
+// and refreshes before any post-#567 apply recorded names. Top-level
+// secret-sounding properties of every other schema type (string[], bool,
+// integer, integer[]/bool[], embedded instances and arrays thereof)
+// remain fully dropped per issue #689, so a plain integer or embedded
+// secret can never persist through Get output at that level; nested
+// embedded entries carry no schema type, so there the name-only
+// heuristic placeholder-redacts at every depth (credential-like maps
+// excepted, rule 1). Null-valued keys are omitted. Keys keep the schema
+// canonical casing when known, otherwise the host casing.
 func RedactDSCState(schema *DSCResourceSchema, state map[string]any, woNames []string) map[string]any {
 	dropNames := make(map[string]bool, len(woNames))
 	for _, n := range woNames {
@@ -1283,12 +1335,17 @@ func RedactDSCState(schema *DSCResourceSchema, state map[string]any, woNames []s
 			continue
 		}
 		if DSCSecretLikeName(sp.Name) {
-			// Always-on heuristic (issues #567/#660/#689): secret-sounding
-			// properties of EVERY schema type are dropped even without a
-			// recorded write-only name (data source path, plain-configured
-			// secrets of any shape, pre-first-apply refreshes). The type
-			// gate that kept bool/integer/embedded secret-sounding values
-			// in state was removed by issue #689.
+			// Always-on heuristic (issues #567/#660/#689/#638): this
+			// property is neither PSCredential-typed nor named
+			// write-only (both handled above, fully dropped with no
+			// placeholder). A top-level exact-string property is
+			// placeholder-redacted so a changed value still surfaces
+			// in current_state_json; every other schema type stays
+			// fully dropped per issue #689 (data source path,
+			// plain-configured secrets, pre-first-apply refreshes).
+			if sp.PropertyType == "string" {
+				out[sp.Name] = dscRedactedPlaceholder(v)
+			}
 			continue
 		}
 		name := sp.Name
