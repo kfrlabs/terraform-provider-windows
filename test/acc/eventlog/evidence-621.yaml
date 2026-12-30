@@ -1,0 +1,98 @@
+issue: 621
+resource: windows_eventlog
+tier: B
+tested_commit: 5e2283c1d1b6a5d238600b5447040093bd4d8c23
+branch: fix/issue-621-2612290216
+run_id: "2612290254"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: Windows Server 2025 Standard (build 26100), PowerShell 5.1.26100.33438
+  terraform_version: 1.16.5
+  target_note: "Target was LAB 202 (LAB-WIN-01, 172.18.122.202) only via LAB 201; LAB 203 untouched (run_report.yaml target field and preflight_report.md). run_report.yaml's per-scenario verified_on_203=true is the runner's legacy designated-target flag; actual host verification is verified_on_202=true below, verified_on_203=false."
+scenarios:
+  - {id: 01-lifecycle-restore-happy, criterion: C1, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 02-restore-rounded-floor-matching, criterion: C1, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 03-inputs-below-floor-fail-closed, criterion: C4, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 04-datasource-fixture-guard, criterion: C1, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 05-idempotence-second-cycle, criterion: C1, status: pass, verified_on_203: false, verified_on_202: true}
+  - {id: 06-forbidden-gpo-policy-override-mismatch, criterion: C3, status: skipped, verified_on_203: false, verified_on_202: false}
+  - {id: 07-forbidden-restore-mismatch-race-loop, criterion: C3, status: skipped, verified_on_203: false, verified_on_202: false}
+  - {id: 08-forbidden-channel-deleted-before-destroy, criterion: C3, status: skipped, verified_on_203: false, verified_on_202: false}
+  - {id: 09-forbidden-restore-savechanges-blockers, criterion: C3, status: skipped, verified_on_203: false, verified_on_202: false}
+criteria:
+  - id: C1
+    text: "Unit test: stubbed Restore readback differing from snapshot (size beyond granularity, LogMode, IsEnabled, or LogFilePath) returns an error naming requested vs reported values; matching readback (including host-rounded size and %SystemRoot% vs expanded path) succeeds."
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      Criterion text explicitly specifies a stubbed-Restore unit test, and its core is the deterministic Go
+      verifyEventLogRestore comparison/error naming over stubbed read-backs: TestEventLogRestore_VerifyMismatch621
+      (size beyond granularity 20971520 vs 1048576 and one full valid step 1048576 vs 1114112, known LogMode
+      Circular vs Retain, unknown LogMode FutureMode vs Circular plus genuinely-different-word guard,
+      IsEnabled mismatch, LogFilePath mismatch %SystemRoot% vs C:\Other\..., each asserting nil returned state,
+      unknown *EventLogError and requested-vs-reported substrings) and TestEventLogRestore_VerifyMatchingSucceeds621
+      (host-rounded size both directions, %SystemRoot% vs expanded path both directions, unknown LogMode matching
+      plus round-2 TrimSpace/EqualFold case variants), passing in test_report.yaml attempt 2 (full short
+      winclient+provider exit 0), file internal/winclient/eventlog_client_impl_test.go. Lab corroboration covers
+      the matching branch live on LAB 202 only: 01-lifecycle-restore-happy (exact 20971520/Circular/enabled/
+      %SystemRoot% path restored after destroy, policy key absent), 02-restore-rounded-floor-matching
+      (host-rounded snapshot 1052672 normalized to 1048576 for re-apply, host reports 1052672 exactly),
+      05-idempotence-second-cycle. Mismatch branches and %SystemRoot%-vs-expanded equivalence remain stub-only:
+      no live mismatch trigger exists in bounds (06-09 forbidden/skipped, never executed) and the LAB 202 happy
+      path exercised the literal %SystemRoot% spelling on both sides; live mismatch behaviour is NOT claimed
+      proven_lab.
+  - id: C2
+    text: "Unit test: policy_override=true in readback is surfaced in the error context, mirroring Apply."
+    tier: B
+    verdict: proven_unit
+    proof: >-
+      Criterion text explicitly specifies a unit test, and its core is Go error-context propagation from a
+      policy_override=true read-back: TestEventLogRestore_VerifyMismatchPolicyOverrideContext621 in
+      internal/winclient/eventlog_client_impl_test.go asserts (*EventLogError).Context["policy_override"]=="true"
+      (and log=="Application") on both the delegated verifyEventLogState known-mode branch and the direct
+      unknown-LogMode branch; TestEventLogRestore_VerifyMismatch621 rows assert policy_override=="false" context
+      on non-policy read-backs. Passing in test_report.yaml attempt 2. Lab corroboration is happy-absence only:
+      01-lifecycle-restore-happy verify shows the HKLM policy key absent after Restore, and
+      04-datasource-fixture-guard shows the data source policy_override=false after restore. The
+      policy_override=true live branch remains stub-only (creating GPO/policy state is prohibited, scenario
+      06-forbidden-gpo-policy-override-mismatch skipped/never executed); live GPO behaviour is NOT claimed
+      proven_lab.
+  - id: C3
+    text: "Destroy with restore_on_destroy against a non-converging host fails and keeps the resource (and snapshot) in state for retry."
+    tier: B
+    verdict: not_proven
+    proof: >-
+      Missing: an executed non-converging-host destroy through terraform/framework showing destroy fails and the
+      resource plus private snapshot remain in state for retry. Scenarios 06-09 were forbidden/skipped and never
+      executed, so they prove nothing (06 GPO creation prohibited, 07 race-loop outcome nondeterministic,
+      08 channel-deleted traced to Read RemoveResource before Delete — the opposite of C3, 09 SaveChanges
+      blockers unpredictable). The only retention evidence is handler-level:
+      TestWindowsEventLogResource_Delete_RestoreVerifyFailureKeepsStateForRetry621 in
+      internal/provider/resource_windows_eventlog_test.go (passing) proves the Delete handler raises the error
+      diagnostic, does not RemoveResource/mutate the pre-seeded response state, leaves the private snapshot
+      byte-identical, and a second direct Delete call with a converging Restore succeeds — but it explicitly
+      documents that the framework server's retention of prior state/private on a Delete error diagnostic is NOT
+      exercised (handler called directly, no framework server), and no real non-converging host was involved.
+      Lab 01/02/05 prove only the converse happy path (matching Restore, destroy exits 0 only after the host
+      independently shows the baseline). Required to prove C3: a lab (or CI TF_ACC) destroy against a
+      non-converging host, or a framework-server-level test, asserting non-zero destroy exit, resource+snapshot
+      retained in state, and successful retry.
+  - id: C4
+    text: "Existing Restore tests (size normalization, below-floor fail-closed) still pass."
+    tier: C
+    verdict: proven_unit
+    proof: >-
+      Tier C, so proven_unit is admissible: TestEventLogRestore_HappyPath,
+      TestEventLogRestore_RoundedSnapshotNormalized, TestEventLogRestore_InvalidSizeShortCircuits and
+      TestEventLogRestore_NotFound pass in test_report.yaml attempt 2 (full go test -short winclient+provider
+      exit 0, 5092 passed / 0 failed / 3 skipped), files internal/winclient/eventlog_client_impl_test.go.
+      Lab corroboration: 03-inputs-below-floor-fail-closed shows maximum_size_bytes=512 rejected before any host
+      mutation (fixture asserted unchanged at 20971520/Circular — plan-side floor live) and
+      02-restore-rounded-floor-matching exercises size normalization live on LAB 202 (snapshot 1052672
+      normalized to 1048576 re-apply, host reports 1052672). Restore-side below-floor fail-closed remains
+      unit-only (a real host snapshot below 1048576 cannot be manufactured; host floor is 1048576) and is not
+      claimed proven_lab.
+closes_allowed: false
+leftovers: []
+notes: "Cleanup deviation recorded in run_report.yaml cleanup_deviation: per-scenario cleanup_ps did not meet its want-line on LAB 202 (cached wevtutil gl config exit 0 + locked fixture .evtx after Remove-EventLog) in 01-05; the runner restarted the EventLog service on LAB 202 in the cleanup phase only, after all TF steps and verify_ps proof were captured, deleted the fixture .evtx, and verified gl exit 15007 with Application/System identical to the preflight baseline. Final cleanup re-verification (fresh read-only on LAB 202, no service restart) confirmed no remnant; leftovers []. This deviation does not affect the captured scenario proof but is not hidden. PR must use Refs #621, never Closes #621, because C3 is not_proven."

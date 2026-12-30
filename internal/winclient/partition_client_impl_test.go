@@ -684,8 +684,28 @@ func TestPartitionScripts_GuardFailClosed(t *testing.T) {
 	if !strings.Contains(psPartitionFunctions, "pagefile placement could not be determined") {
 		t.Error("guard must fail closed when pagefile placement cannot be determined")
 	}
-	if !strings.Contains(psPartitionFunctions, "if ($dl -eq '')") {
-		t.Error("guard must skip the pagefile probe for letterless partitions")
+	// Letterless partitions (NUL char DriveLetter, no bare root in
+	// AccessPaths) skip the probe: the NUL char is not stripped by Trim,
+	// so the old `if ($dl -eq '')` check never fired for them (#610
+	// sibling alignment). Only bare roots ("X:\") count as letters.
+	start := strings.Index(psPartitionFunctions, "function Test-PartitionProtected")
+	end := strings.Index(psPartitionFunctions, "function ConvertTo-PartitionJson")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("cannot slice Test-PartitionProtected (start=%d end=%d)", start, end)
+	}
+	guard := psPartitionFunctions[start:end]
+	for _, want := range []string{
+		"$dl -ne ([string][char]0)",
+		"[char]::IsLetter($dl[0])",
+		"$a.Length -le 3",
+		"if ($letters.Count -eq 0)",
+	} {
+		if !strings.Contains(guard, want) {
+			t.Errorf("Test-PartitionProtected must keep %q", want)
+		}
+	}
+	if strings.Contains(guard, "([string]$P.DriveLetter).Trim().ToUpperInvariant()") {
+		t.Error("Test-PartitionProtected must not treat the NUL drive letter of a letterless partition as a letter")
 	}
 	// Delete (and every other op body) must consult the guard.
 	for name, s := range partitionTestScripts(t) {

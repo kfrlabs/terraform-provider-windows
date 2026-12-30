@@ -32,6 +32,8 @@
 //	Update (happy)           — forwards delta, keeps snapshot intent
 //	Delete (default)         — no remote change
 //	Delete (restore)         — re-applies snapshot; missing snapshot warns
+//	Delete (restore fail #621) — verification error diagnostics, state and
+//	                           private snapshot untouched, retry possible
 //	ImportState (happy)      — snapshot captured, by exact name incl. "/"
 //	ImportState (invalid)    — empty ID diagnostic error
 package provider
@@ -1488,6 +1490,104 @@ func TestWindowsEventLogResource_Delete_CorruptSnapshotWarns(t *testing.T) {
 	}
 	if !foundWarn {
 		t.Error("corrupt snapshot with restore_on_destroy must warn")
+	}
+}
+
+// TestWindowsEventLogResource_Delete_RestoreVerifyFailureKeepsStateForRetry621
+// covers C3 at handler level: with restore_on_destroy, a Restore that fails
+// verification (the new #621 unknown error) must surface an error diagnostic
+// and leave state and the private snapshot untouched so a retry is possible.
+//
+// Limitation (honest scope): this harness calls the Delete handler directly,
+// without the framework server, so it cannot observe the framework's own
+// decision to retain prior state/private on an error diagnostic. What it
+// proves is the handler-level contract the framework retention builds on:
+// the error diagnostic is raised, the handler does not remove or mutate the
+// (pre-seeded) response state, the request private snapshot is byte-identical
+// afterwards, and a second Delete with the same request snapshot succeeds
+// once Restore converges. Live-host/framework retention remains lab proof.
+func TestWindowsEventLogResource_Delete_RestoreVerifyFailureKeepsStateForRetry621(t *testing.T) {
+	ctx := context.Background()
+	verifyErr := winclient.NewEventLogError(
+		winclient.EventLogErrorUnknown,
+		"event log change did not take effect: requested maximum_size_bytes 20971520, host reports 1048576",
+		nil,
+		map[string]string{"log": "Application", "policy_override": "true"},
+	)
+	fc := &fakeEventLogClient{restoreErr: verifyErr}
+	r := &windowsEventLogResource{el: fc}
+
+	wantSnap := okEventLogState("Application")
+	snapRaw, _ := json.Marshal(wantSnap)
+
+	state := elState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.DeleteRequest{State: state}
+	allocEventLogPrivate(t, &req)
+	if diags := req.Private.SetKey(ctx, eventLogPrivateKey, snapRaw); diags.HasError() {
+		t.Fatalf("seed snapshot: %v", diags)
+	}
+	// Pre-seed the response state with the prior state so a handler-level
+	// RemoveResource (or any mutation) would be observable.
+	resp := &resource.DeleteResponse{State: state}
+	beforeRaw := state.Raw
+
+	r.Delete(ctx, req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("Restore verification failure must error Delete, got diagnostics: %v", elDiagSummaries(resp.Diagnostics))
+	}
+	joined := strings.Join(elDiagSummaries(resp.Diagnostics), "\n")
+	for _, want := range []string{
+		"Error restoring Windows event log",
+		"unknown",
+		"did not take effect",
+		"requested maximum_size_bytes 20971520",
+		"host reports 1048576",
+		"policy_override=true",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic missing %q, got:\n%s", want, joined)
+		}
+	}
+	if fc.restoreIn.Name != "Application" || fc.restoreIn.MaximumSizeBytes != wantSnap.MaximumSizeBytes ||
+		fc.restoreIn.LogMode != wantSnap.LogMode {
+		t.Errorf("Restore must be attempted with the captured snapshot, got %+v", fc.restoreIn)
+	}
+	// Handler must not have removed/mutated state: pre-seeded response state
+	// is still the non-null prior state, unchanged.
+	if resp.State.Raw.IsNull() {
+		t.Error("handler removed state on Restore failure (RemoveResource effect)")
+	}
+	if !resp.State.Raw.Equal(beforeRaw) {
+		t.Error("handler mutated response state on Restore failure")
+	}
+	// Request private snapshot untouched, byte-for-byte and semantically.
+	rawAfter, diags := req.Private.GetKey(ctx, eventLogPrivateKey)
+	if diags.HasError() {
+		t.Fatalf("GetKey after failed Delete: %v", diags)
+	}
+	if string(rawAfter) != string(snapRaw) {
+		t.Errorf("private snapshot changed after failed Delete:\n got %s\nwant %s", rawAfter, snapRaw)
+	}
+	snapAfter, ok := getEventLogSnapshot(ctx, req.Private.GetKey)
+	if !ok || snapAfter == nil || snapAfter.MaximumSizeBytes != wantSnap.MaximumSizeBytes || snapAfter.LogMode != wantSnap.LogMode {
+		t.Errorf("snapshot after failed Delete = %+v (ok=%v), want the seeded snapshot", snapAfter, ok)
+	}
+
+	// Retry possible: with the same request (state + private snapshot) and a
+	// now-converging Restore, a second Delete succeeds and re-applies the
+	// snapshot.
+	fc.restoreErr = nil
+	fc.restoreOut = okEventLogState("Application")
+	respRetry := &resource.DeleteResponse{State: state}
+	r.Delete(ctx, req, respRetry)
+	if respRetry.Diagnostics.HasError() {
+		t.Fatalf("retry with converging Restore must succeed: %v", elDiagSummaries(respRetry.Diagnostics))
+	}
+	if fc.restoreIn.Name != "Application" || fc.restoreIn.MaximumSizeBytes != wantSnap.MaximumSizeBytes {
+		t.Errorf("retry must re-apply the retained snapshot, got %+v", fc.restoreIn)
 	}
 }
 

@@ -60,6 +60,25 @@ func TestLocalGroupMemberDSSchema_AllAttributes(t *testing.T) {
 	}
 }
 
+// #631 attempt 2 (audit HIGH, mirrored): the data source schema
+// MarkdownDescription must document the invalid_input kind for a
+// malformed resolved group SID.
+func TestLocalGroupMemberDSSchema_MalformedSIDInvalidInput631(t *testing.T) {
+	d := &windowsLocalGroupMemberDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	for _, want := range []string{
+		"Malformed SIDs",
+		"`invalid_input`",
+		"before any member enumeration",
+		"Supply a valid group name or SID",
+	} {
+		if !strings.Contains(resp.Schema.MarkdownDescription, want) {
+			t.Errorf("data source schema MarkdownDescription missing %q (audit HIGH #631 attempt 2)", want)
+		}
+	}
+}
+
 func TestLocalGroupMemberDSSchema_LookupKeysRequired(t *testing.T) {
 	d := &windowsLocalGroupMemberDataSource{}
 	resp := &datasource.SchemaResponse{}

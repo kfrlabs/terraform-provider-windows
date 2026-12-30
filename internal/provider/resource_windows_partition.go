@@ -126,6 +126,9 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"`lifecycle { prevent_destroy = true }` for partitions holding data. Protected partitions " +
 			"(boot, system, EFI, MSR, recovery, or holding the active pagefile — or whose placement cannot " +
 			"be determined, fail closed) are refused with `protected_storage`.\n\n" +
+			"If a step after creation fails before state is saved (for example applying `is_hidden`/`is_active`), " +
+			"the just-created partition is deleted again; if that rollback fails, the error identifies the orphaned " +
+			"partition so it can be removed manually or re-imported.\n\n" +
 			"Typical layering is `windows_disk` → `windows_partition` → `windows_volume` (#292): adopt and " +
 			"initialize the disk, carve the partition, then format it.",
 		Attributes: map[string]schema.Attribute{
@@ -536,6 +539,10 @@ func partitionNullTimeouts() timeouts.Value {
 // a perpetual diff against the RequiresReplace pair.
 func partitionModelFromInfo(ctx context.Context, info *winclient.PartitionInfo, keep windowsPartitionModel, tm timeouts.Value) (windowsPartitionModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	if info == nil {
+		diags.AddError("Invalid partition identity", "the host returned no partition information")
+		return windowsPartitionModel{}, diags
+	}
 	m := windowsPartitionModel{
 		DiskUniqueID:      types.StringValue(info.DiskUniqueID),
 		SizeBytes:         types.Int64Value(info.SizeBytes),
@@ -781,7 +788,11 @@ func partitionCreateOptionsFromPlan(plan windowsPartitionModel) (winclient.Parti
 // Create carves the partition on the hosting disk (refusing protected,
 // offline, read-only or RAW disks fail-closed), checks the free extent,
 // assigns the configured letter explicitly, applies the configured
-// hidden/active flags, and persists the observed state.
+// hidden/active flags, and persists the observed state. If any
+// post-Create step fails before state is persisted, the just-created
+// partition is rolled back via Delete; if the rollback also fails, the
+// diagnostic names the orphaned partition so it can be removed or
+// re-imported manually (issue #619).
 func (r *windowsPartitionResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan windowsPartitionModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -809,6 +820,48 @@ func (r *windowsPartitionResource) Create(ctx context.Context, req resource.Crea
 		addPartitionDiag(&resp.Diagnostics, "Create windows_partition failed", err)
 		return
 	}
+	if info == nil {
+		// A (nil, nil) return breaks the client contract (Create re-reads
+		// and returns the observed state); without an identity there is
+		// nothing safe to roll back, so fail without touching the host.
+		resp.Diagnostics.AddError("Create windows_partition failed", "partition creation returned no partition information; the created partition could not be identified for rollback")
+		return
+	}
+
+	// Compensation contract (issue #619): from here on a real partition
+	// exists on the host but Terraform state has not been persisted yet, so
+	// any failure before resp.State.Set succeeds must roll the partition
+	// back instead of returning a bare diagnostic and orphaning it (an
+	// orphan consumes the letter/extent and blocks an immediate retry).
+	// Capture the created identity BEFORE SetFlags can reassign info (it
+	// returns nil on error): rollback must never dereference a possibly-nil
+	// info. Delete is safe here — it is the same guarded delete as destroy
+	// (winclient refuses protected partitions), and this partition was just
+	// created by us on a disk Create already validated non-protected. The
+	// rollback uses the create ctx as-is (no WithoutCancel plumbing): if the
+	// deadline caused the original failure the Delete may also fail, which
+	// the double-failure diagnostic reports rather than hiding either error.
+	createdDiskID := info.DiskUniqueID
+	createdKey := winclient.PartitionResourceKey(info)
+	createdLetter := info.DriveLetter
+	createdOffset := info.OffsetBytes
+	createdSize := info.SizeBytes
+	rollbackCreatedPartition := func(origErr error) {
+		identity := fmt.Sprintf("disk %q key %q letter %q offset %d size %d", createdDiskID, createdKey, createdLetter, createdOffset, createdSize)
+		if derr := r.partitions.Delete(ctx, createdDiskID, createdKey); derr != nil {
+			detail := fmt.Sprintf("rollback delete failed: %v; orphaned partition %s; it may be orphaned — remove it manually or re-import it with id %q", derr, identity, createdDiskID+"|"+createdKey)
+			if origErr != nil {
+				detail = fmt.Sprintf("%v (%s)", origErr, detail)
+			}
+			resp.Diagnostics.AddError("Create windows_partition failed", detail)
+			return
+		}
+		detail := fmt.Sprintf("rolled back: deleted the partially created partition %s", identity)
+		if origErr != nil {
+			detail = fmt.Sprintf("%v (%s)", origErr, detail)
+		}
+		resp.Diagnostics.AddError("Create windows_partition failed", detail)
+	}
 
 	// New-Partition carries no hidden/active switches, so configured flags
 	// that differ from the observed state need an explicit Set-Partition
@@ -823,16 +876,27 @@ func (r *windowsPartitionResource) Create(ctx context.Context, req resource.Crea
 		wantActive = &v
 	}
 	if wantHidden != nil || wantActive != nil {
-		info, err = r.partitions.SetFlags(ctx, info.DiskUniqueID, winclient.PartitionResourceKey(info), wantHidden, wantActive)
+		info, err = r.partitions.SetFlags(ctx, createdDiskID, createdKey, wantHidden, wantActive)
 		if err != nil {
-			addPartitionDiag(&resp.Diagnostics, "Create windows_partition failed", err)
+			rollbackCreatedPartition(err)
 			return
 		}
+	}
+	// Refresh the captured identity from the latest observed info when
+	// available (identity is stable across SetFlags, but rollback below
+	// must prefer the freshest non-nil info and never a nil one).
+	if info != nil {
+		createdDiskID = info.DiskUniqueID
+		createdKey = winclient.PartitionResourceKey(info)
+		createdLetter = info.DriveLetter
+		createdOffset = info.OffsetBytes
+		createdSize = info.SizeBytes
 	}
 
 	m, diags := partitionModelFromInfo(ctx, info, plan, plan.Timeouts)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		rollbackCreatedPartition(nil)
 		return
 	}
 	// The state keeps the normalized letter (upper-cased D-Z). Partition
@@ -850,7 +914,12 @@ func (r *windowsPartitionResource) Create(ctx context.Context, req resource.Crea
 	if !plan.MbrType.IsNull() && !plan.MbrType.IsUnknown() {
 		m.MbrType = plan.MbrType
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
+	stateDiags := resp.State.Set(ctx, m)
+	resp.Diagnostics.Append(stateDiags...)
+	if stateDiags.HasError() {
+		rollbackCreatedPartition(nil)
+		return
+	}
 }
 
 // ---------------------------------------------------------------------------

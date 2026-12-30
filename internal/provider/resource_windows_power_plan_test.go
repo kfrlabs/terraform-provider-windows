@@ -37,6 +37,8 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -2171,4 +2173,468 @@ func TestWindowsPowerPlanRestoreSnapshot658(t *testing.T) {
 			t.Errorf("legacy Delete: diags=%q, want no origin line", diagJoined(resp2.Diagnostics))
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// #620: Apply error carrying duplicated_plan_guid — best-effort backstop.
+// On Update (prior state exists) the helper makes a Go-side deletion
+// attempt and records a surviving GUID in the response private-state
+// store, subject to the prior-owned-plan survival rule. These are
+// store-level tests against a fake store: they prove the helper writes
+// to the store it is given, NOT that Terraform Core persists private
+// data — on a failed first Create Core discards private data (the
+// response state is null), so Create uses Go-side deletion only (see
+// TestWindowsPowerPlanResource_Create620_* below). Live-host cleanup
+// remains lab proof (C2/C3-lab).
+// ---------------------------------------------------------------------------
+
+// ppDupGUID620 is the duplicated-plan GUID used across the #620 tests.
+const ppDupGUID620 = "a1b2c3d4-e5f6-47a8-9b0c-d1e2f3a4b5c6"
+
+// ppPriorGUID620 is a stale previously-owned duplicated-plan GUID (X in the
+// F2 prior-owned survival cases below, where the Apply error carries the new
+// duplicated GUID Y = ppDupGUID620).
+const ppPriorGUID620 = "12345678-9abc-4def-8abc-123456789abc"
+
+func TestPowerPlanRecordDuplicatedGUIDFromError620(t *testing.T) {
+	ctx := context.Background()
+	validErr := func() error {
+		return winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue,
+			"powercfg /setacvalueindex failed (exit 87): Invalid Parameters", nil,
+			map[string]string{"step": "set", "duplicated_plan_guid": ppDupGUID620})
+	}
+	for _, tc := range []struct {
+		name       string
+		err        error
+		seed       *winclient.PowerPlanSnapshot // nil: empty store
+		listOut    *winclient.PowerPlanListState
+		listErr    error
+		deleteErr  error
+		wantOwned  string // "" when nothing must be recorded
+		wantPlan   string // snapshot PlanGUID preserved from seed
+		wantSet    int    // snapshot settings preserved from seed
+		wantDelete []string
+	}{
+		{name: "valid GUID recorded", err: validErr(), wantOwned: ppDupGUID620},
+		{name: "upper-case padded GUID recorded lower-cased", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorUnknown, "verify failed", nil,
+			map[string]string{"duplicated_plan_guid": "  " + strings.ToUpper(ppDupGUID620) + "  "}), wantOwned: ppDupGUID620},
+		{name: "wrapped PowerPlanError recorded", err: fmt.Errorf("apply failed: %w", validErr()), wantOwned: ppDupGUID620},
+		{name: "existing snapshot preserved", err: validErr(),
+			seed:      &winclient.PowerPlanSnapshot{PlanGUID: winclient.PowerPlanBalancedGUID, Settings: okPowerPlanState().Settings},
+			wantOwned: ppDupGUID620, wantPlan: winclient.PowerPlanBalancedGUID, wantSet: 1},
+		// The fake List returns no plans, so the stale owned plan is
+		// confirmed gone by absence (no Delete call needed) and may be
+		// overwritten. The F2 prior-owned survival rule (a surviving stale
+		// plan keeps the prior GUID; the new GUID is not recorded) is
+		// covered by the seeded cases immediately below.
+		{name: "stale owned confirmed gone then overwritten", err: validErr(),
+			seed:      &winclient.PowerPlanSnapshot{OwnedPlanGUID: "11111111-2222-3333-4444-555555555555"},
+			wantOwned: ppDupGUID620},
+		// F2: prior owned X still present and ACTIVE. The helper first
+		// tries to delete the new GUID Y (present and inactive here, so Y
+		// is deleted), then fails to remove X, so Owned stays X and Y is
+		// recorded nowhere (it survives only in the Apply diagnostic).
+		{name: "prior owned active survives, new GUID not recorded", err: validErr(),
+			seed: &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620},
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: ppPriorGUID620,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: ppPriorGUID620, IsActive: true},
+					{GUID: ppDupGUID620},
+				},
+			},
+			wantOwned:  ppPriorGUID620,
+			wantDelete: []string{ppDupGUID620}},
+		// F2 complement: prior owned X present but inactive is deleted
+		// (after the new GUID Y attempt, hence delete order [Y, X]) and
+		// only then may Owned be overwritten with Y.
+		{name: "prior owned inactive deleted then overwritten", err: validErr(),
+			seed: &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620},
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+					{GUID: ppPriorGUID620},
+					{GUID: ppDupGUID620},
+				},
+			},
+			wantOwned:  ppDupGUID620,
+			wantDelete: []string{ppDupGUID620, ppPriorGUID620}},
+		// F2 complement: prior owned X absent from List is confirmed gone
+		// (no Delete call for X) and Owned becomes Y. Y itself is present
+		// and inactive, so the Go-side attempt deletes it first; the
+		// recorded Y then names an already-deleted plan (idempotent
+		// no-op at destroy time).
+		{name: "prior owned absent confirmed gone then overwritten", err: validErr(),
+			seed: &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620},
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+					{GUID: ppDupGUID620},
+				},
+			},
+			wantOwned:  ppDupGUID620,
+			wantDelete: []string{ppDupGUID620}},
+		// F2: prior owned X unconfirmable (List fails) is kept, and no
+		// plan is deleted (neither the new GUID nor the prior one).
+		{name: "prior owned unconfirmable on List error kept", err: validErr(),
+			seed:      &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620},
+			listErr:   errors.New("list boom"),
+			wantOwned: ppPriorGUID620},
+		// F2: prior owned X delete fails (both delete attempts are made
+		// and recorded, neither succeeds), so Owned stays X.
+		{name: "prior owned delete failure kept", err: validErr(),
+			seed: &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620},
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+					{GUID: ppPriorGUID620},
+					{GUID: ppDupGUID620},
+				},
+			},
+			deleteErr:  errors.New("delete boom"),
+			wantOwned:  ppPriorGUID620,
+			wantDelete: []string{ppDupGUID620, ppPriorGUID620}},
+		{name: "no GUID key ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"step": "set"})},
+		{name: "empty GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": ""})},
+		{name: "whitespace GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": "   "})},
+		{name: "malformed GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": "not-a-guid"})},
+		{name: "braced GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": "{" + ppDupGUID620 + "}"})},
+		{name: "truncated GUID ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": "a1b2c3d4-e5f6-47a8-9b0c"})},
+		{name: "nil context ignored", err: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil, nil)},
+		{name: "plain error ignored", err: errors.New("duplicated_plan_guid=" + ppDupGUID620)},
+		{name: "nil error ignored", err: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := map[string][]byte{}
+			setKey := func(_ context.Context, k string, v []byte) diag.Diagnostics {
+				store[k] = v
+				return nil
+			}
+			getKey := func(_ context.Context, k string) ([]byte, diag.Diagnostics) {
+				return store[k], nil
+			}
+			if tc.seed != nil {
+				if err := setPowerPlanSnapshot(ctx, setKey, tc.seed); err != nil {
+					t.Fatalf("seed snapshot: %v", err)
+				}
+			}
+			fc := &fakePowerPlanClient{readOut: okPowerPlanState(), listOut: tc.listOut, listErr: tc.listErr, deleteErr: tc.deleteErr}
+			recordPowerPlanDuplicatedGUIDFromError(ctx, fc, getKey, setKey, tc.err)
+			if tc.wantOwned == "" {
+				if tc.seed == nil && len(store) != 0 {
+					t.Errorf("nothing must be recorded, store = %v", store)
+				}
+				if snap, ok := getPowerPlanSnapshot(ctx, getKey); ok && snap != nil && snap.OwnedPlanGUID != "" {
+					t.Errorf("no owned GUID must be recorded, got %+v", snap)
+				}
+				if len(fc.deleted) != 0 {
+					t.Errorf("ignored errors must not delete plans, got %v", fc.deleted)
+				}
+				return
+			}
+			snap, ok := getPowerPlanSnapshot(ctx, getKey)
+			if !ok || snap == nil {
+				t.Fatalf("expected a recorded snapshot, got (%+v, %v)", snap, ok)
+			}
+			if snap.OwnedPlanGUID != tc.wantOwned {
+				t.Errorf("OwnedPlanGUID = %q, want %q", snap.OwnedPlanGUID, tc.wantOwned)
+			}
+			if snap.PlanGUID != tc.wantPlan {
+				t.Errorf("snapshot PlanGUID = %q, want preserved %q", snap.PlanGUID, tc.wantPlan)
+			}
+			if len(snap.Settings) != tc.wantSet {
+				t.Errorf("snapshot settings = %d, want preserved %d", len(snap.Settings), tc.wantSet)
+			}
+			if len(fc.deleted) != len(tc.wantDelete) {
+				t.Errorf("deleted = %v, want %v", fc.deleted, tc.wantDelete)
+			}
+			for i, g := range tc.wantDelete {
+				if i < len(fc.deleted) && fc.deleted[i] != g {
+					t.Errorf("deleted[%d] = %q, want %q", i, fc.deleted[i], g)
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsPowerPlanResource_Create620_ApplyErrorCleansUpDuplicatedGUID(t *testing.T) {
+	// restore_on_destroy=true: the snapshot captured before Apply stays
+	// in the (test) private store, but the error-path GUID must NOT be
+	// recorded as owned: Terraform Core discards private data on a
+	// failed first Create (no state), so Create instead deletes the
+	// duplicated plan best-effort from Go (List confirms it exists and
+	// is inactive, then Delete). The store-level Owned assertion below
+	// proves only that no recording is attempted — persistence on
+	// Create is impossible by design, not proven here.
+	fc := &fakePowerPlanClient{
+		readOut: okPowerPlanState(),
+		listOut: &winclient.PowerPlanListState{
+			ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+			Plans: []winclient.PowerPlanInfo{
+				{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+				{GUID: ppDupGUID620},
+			},
+		},
+		applyErr: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue,
+			"powercfg /setacvalueindex failed (exit 87): Invalid Parameters", nil,
+			map[string]string{"step": "set", "duplicated_plan_guid": strings.ToUpper(ppDupGUID620)}),
+	}
+	r := &windowsPowerPlanResource{pp: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Create(context.Background(), resource.CreateRequest{Plan: ppPlan(t, map[string]tftypes.Value{
+		"plan":               tftypes.NewValue(tftypes.String, "ultimate_performance"),
+		"create_if_missing":  tftypes.NewValue(tftypes.Bool, true),
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+			ppSettingVal("SUB_DISK", "DISKIDLE", 0, 0),
+		}),
+	})}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("the Apply error must still surface as a diagnostic")
+	}
+	if joined := strings.Join(ppDiagSummaries(resp.Diagnostics), "\n"); !strings.Contains(joined, "invalid_value") {
+		t.Errorf("diagnostic must name the kind, got:\n%s", joined)
+	}
+	if fc.applyCalls != 1 {
+		t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+	}
+	snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatalf("expected snapshot in private state after Apply error, got (%+v, %v)", snap, ok)
+	}
+	if len(fc.deleted) != 1 || fc.deleted[0] != ppDupGUID620 {
+		t.Errorf("Go-side cleanup deleted = %v, want [%s] (lower-cased error GUID deleted when inactive)", fc.deleted, ppDupGUID620)
+	}
+	if snap.OwnedPlanGUID != "" {
+		t.Errorf("OwnedPlanGUID = %q, want empty: Create must not record private-state ownership on error (Core would discard it)", snap.OwnedPlanGUID)
+	}
+	if snap.PlanGUID != winclient.PowerPlanHighPerformanceGUID || len(snap.Settings) == 0 {
+		t.Errorf("pre-Apply restore snapshot must be preserved, got %+v", snap)
+	}
+}
+
+// TestWindowsPowerPlanResource_Create620_ApplyErrorGoSideDeleteGating
+// covers the F1 gating matrix of the Create-path Go-side deletion
+// (cleanupPowerPlanDuplicatedGUIDFromError -> tryDeleteInactivePowerPlan)
+// beyond the present-and-inactive case above: a duplicated plan that is
+// still active must NOT be deleted, a List failure must not delete
+// anything, and an already-absent plan needs no delete. In every case the
+// original Apply error is preserved verbatim in the diagnostic (kind,
+// message and duplicated_plan_guid context) and no private-state ownership
+// is recorded.
+func TestWindowsPowerPlanResource_Create620_ApplyErrorGoSideDeleteGating(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		listOut    *winclient.PowerPlanListState
+		listErr    error
+		wantDelete []string
+	}{
+		{
+			name: "duplicated plan active is not deleted",
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: ppDupGUID620,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: winclient.PowerPlanHighPerformanceGUID},
+					{GUID: ppDupGUID620, IsActive: true},
+				},
+			},
+		},
+		{
+			name:    "List failure deletes nothing",
+			listErr: errors.New("list boom"),
+		},
+		{
+			name: "duplicated plan absent needs no delete",
+			listOut: &winclient.PowerPlanListState{
+				ActivePlanGUID: winclient.PowerPlanHighPerformanceGUID,
+				Plans: []winclient.PowerPlanInfo{
+					{GUID: winclient.PowerPlanHighPerformanceGUID, IsActive: true},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakePowerPlanClient{
+				readOut: okPowerPlanState(),
+				listOut: tc.listOut,
+				listErr: tc.listErr,
+				applyErr: winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue,
+					"powercfg /setacvalueindex failed (exit 87): Invalid Parameters", nil,
+					map[string]string{"step": "set", "duplicated_plan_guid": strings.ToUpper(ppDupGUID620)}),
+			}
+			r := &windowsPowerPlanResource{pp: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+			allocPowerPlanPrivate(t, resp)
+			r.Create(context.Background(), resource.CreateRequest{Plan: ppPlan(t, map[string]tftypes.Value{
+				"plan":               tftypes.NewValue(tftypes.String, "ultimate_performance"),
+				"create_if_missing":  tftypes.NewValue(tftypes.Bool, true),
+				"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+				"settings": tftypes.NewValue(tftypes.List{ElementType: ppSettingObjType()}, []tftypes.Value{
+					ppSettingVal("SUB_DISK", "DISKIDLE", 0, 0),
+				}),
+			})}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("the original Apply error must still surface as a diagnostic")
+			}
+			joined := strings.Join(ppDiagSummaries(resp.Diagnostics), "\n")
+			for _, want := range []string{
+				"invalid_value",
+				"powercfg /setacvalueindex failed (exit 87): Invalid Parameters",
+				"duplicated_plan_guid=" + strings.ToUpper(ppDupGUID620),
+			} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("original Apply diagnostic must be preserved (%q missing) in:\n%s", want, joined)
+				}
+			}
+			if fc.applyCalls != 1 {
+				t.Fatalf("Apply calls = %d, want 1", fc.applyCalls)
+			}
+			if len(fc.deleted) != len(tc.wantDelete) {
+				t.Errorf("Go-side deleted = %v, want %v", fc.deleted, tc.wantDelete)
+			}
+			for i, g := range tc.wantDelete {
+				if i < len(fc.deleted) && fc.deleted[i] != g {
+					t.Errorf("deleted[%d] = %q, want %q", i, fc.deleted[i], g)
+				}
+			}
+			snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+			if !ok || snap == nil {
+				t.Fatalf("expected the pre-Apply restore snapshot, got (%+v, %v)", snap, ok)
+			}
+			if snap.OwnedPlanGUID != "" {
+				t.Errorf("OwnedPlanGUID = %q, want empty: Create must not record ownership on error", snap.OwnedPlanGUID)
+			}
+		})
+	}
+}
+
+func TestWindowsPowerPlanResource_Create620_ApplyErrorWithoutGUIDLeavesPrivateEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"no GUID in context", winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"step": "set"})},
+		{"malformed GUID in context", winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil,
+			map[string]string{"duplicated_plan_guid": "not-a-guid"})},
+		{"nil context", winclient.NewPowerPlanError(winclient.PowerPlanErrorInvalidValue, "boom", nil, nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakePowerPlanClient{applyErr: tc.err}
+			r := &windowsPowerPlanResource{pp: fc}
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+			allocPowerPlanPrivate(t, resp)
+			r.Create(context.Background(), resource.CreateRequest{Plan: ppPlan(t, map[string]tftypes.Value{
+				"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+				"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+			})}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("the Apply error must still surface as a diagnostic")
+			}
+			if raw, _ := resp.Private.GetKey(context.Background(), powerPlanPrivateKey); len(raw) != 0 {
+				t.Errorf("error without a valid GUID must leave private state unchanged, got %s", raw)
+			}
+		})
+	}
+}
+
+func TestWindowsPowerPlanResource_Update620_ApplyErrorRecordsDuplicatedGUID(t *testing.T) {
+	fc := &fakePowerPlanClient{
+		readOut: okPowerPlanState(),
+		applyErr: winclient.NewPowerPlanError(winclient.PowerPlanErrorUnknown,
+			"power plan change did not take effect", nil,
+			map[string]string{"step": "verify", "duplicated_plan_guid": ppDupGUID620}),
+	}
+	r := &windowsPowerPlanResource{pp: fc}
+	req := resource.UpdateRequest{
+		Plan: ppPlan(t, map[string]tftypes.Value{
+			"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+			"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ppState(t, nil),
+	}
+	allocPowerPlanPrivate(t, &req)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("the Apply error must still surface as a diagnostic")
+	}
+	snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatalf("expected snapshot in private state after Apply error, got (%+v, %v)", snap, ok)
+	}
+	if snap.OwnedPlanGUID != ppDupGUID620 {
+		t.Errorf("OwnedPlanGUID = %q, want %q from the error context", snap.OwnedPlanGUID, ppDupGUID620)
+	}
+	if snap.PlanGUID != "" {
+		t.Errorf("no prior snapshot: PlanGUID must stay empty, got %+v", snap)
+	}
+}
+
+// TestWindowsPowerPlanResource_Update620_PriorOwnedActiveSurvives is the
+// Update-wiring half of F2: with a prior owned GUID X seeded in the request
+// private state and still present+active on the host (per the fake List),
+// an Apply error carrying a new duplicated GUID Y must leave OwnedPlanGUID
+// at X in the response private state; Y appears only in the error
+// diagnostic (for manual cleanup). The helper first attempts the Go-side
+// deletion of Y (present and inactive, so Y is deleted) and then fails to
+// remove X, so no surviving plan is forgotten.
+func TestWindowsPowerPlanResource_Update620_PriorOwnedActiveSurvives(t *testing.T) {
+	ctx := context.Background()
+	fc := &fakePowerPlanClient{
+		readOut: okPowerPlanState(),
+		listOut: &winclient.PowerPlanListState{
+			ActivePlanGUID: ppPriorGUID620,
+			Plans: []winclient.PowerPlanInfo{
+				{GUID: ppPriorGUID620, IsActive: true},
+				{GUID: ppDupGUID620},
+			},
+		},
+		applyErr: winclient.NewPowerPlanError(winclient.PowerPlanErrorUnknown,
+			"power plan change did not take effect", nil,
+			map[string]string{"step": "verify", "duplicated_plan_guid": ppDupGUID620}),
+	}
+	r := &windowsPowerPlanResource{pp: fc}
+	req := resource.UpdateRequest{
+		Plan: ppPlan(t, map[string]tftypes.Value{
+			"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+			"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+		}),
+		State: ppState(t, nil),
+	}
+	allocPowerPlanPrivate(t, &req)
+	if err := setPowerPlanSnapshot(ctx, req.Private.SetKey, &winclient.PowerPlanSnapshot{OwnedPlanGUID: ppPriorGUID620}); err != nil {
+		t.Fatalf("seed prior owned snapshot: %v", err)
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Update(ctx, req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("the Apply error must still surface as a diagnostic")
+	}
+	joined := strings.Join(ppDiagSummaries(resp.Diagnostics), "\n")
+	if !strings.Contains(joined, "duplicated_plan_guid="+ppDupGUID620) {
+		t.Errorf("the new GUID must remain in the diagnostic for manual cleanup, got:\n%s", joined)
+	}
+	if len(fc.deleted) != 1 || fc.deleted[0] != ppDupGUID620 {
+		t.Errorf("Go-side deleted = %v, want [%s] (new GUID attempted first; prior active plan untouched)", fc.deleted, ppDupGUID620)
+	}
+	snap, ok := getPowerPlanSnapshot(ctx, resp.Private.GetKey)
+	if !ok || snap == nil {
+		t.Fatalf("expected snapshot in private state after Apply error, got (%+v, %v)", snap, ok)
+	}
+	if snap.OwnedPlanGUID != ppPriorGUID620 {
+		t.Errorf("OwnedPlanGUID = %q, want prior surviving %q (new GUID stays diagnostic-only)", snap.OwnedPlanGUID, ppPriorGUID620)
+	}
 }

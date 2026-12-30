@@ -505,3 +505,107 @@ func TestDirectoryDelete_EmptyPath_InvalidInput(t *testing.T) {
 		t.Errorf("expected invalid_input, got %v", err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// #618 script-text pins (C1)
+//
+// These pins prove the generated PowerShell TEXT only. They are regression
+// guards against reintroducing the pre-#618 shapes (unmasked SetAttributes
+// rebuild in Set-DirAttrs, full GetFileSystemInfos() materialisation in
+// Build-DirectoryData and the delete body). They do NOT prove Windows host
+// behaviour: that unmanaged bits survive and that large-directory reads stay
+// bounded is lab proof (criteria C2/C3 in work/fix-618/criteria.yaml), and
+// no fake-transport unit test can execute PowerShell logic. Do not cite
+// these pins as host-behaviour proof.
+// -----------------------------------------------------------------------------
+
+// extractPSFunction returns the source of one PowerShell function from a
+// script fragment: from its "function <name>" line up to the next function
+// definition (or the end of the fragment).
+func extractPSFunction(t *testing.T, script, name string) string {
+	t.Helper()
+	start := strings.Index(script, "function "+name)
+	if start < 0 {
+		t.Fatalf("function %s not found in script fragment:\n%s", name, script)
+	}
+	rest := script[start:]
+	if next := strings.Index(rest[len("function "+name):], "\nfunction "); next >= 0 {
+		rest = rest[:len("function "+name)+next]
+	}
+	return rest
+}
+
+func assertContainsAll(t *testing.T, what, body string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if !strings.Contains(body, n) {
+			t.Errorf("%s missing %q\ngot:\n%s", what, n, body)
+		}
+	}
+}
+
+// C1: no directory script (header + every CRUD body) may materialise the
+// full child array via GetFileSystemInfos() any more.
+func TestDirectoryScripts_NoGetFileSystemInfos_618(t *testing.T) {
+	all := psDirectoryHeader + "\n" + psDirectoryCreateBody + "\n" + psDirectoryReadBody +
+		"\n" + psDirectoryUpdateBody + "\n" + psDirectoryDeleteBody
+	if strings.Contains(all, "GetFileSystemInfos") {
+		t.Errorf("directory scripts must not contain GetFileSystemInfos (full materialisation, #618):\n%s", all)
+	}
+}
+
+// C1: Set-DirAttrs is a masked read-modify-write: it reads the current
+// attributes, keeps every unmanaged bit (-bnot $managed over
+// Hidden|ReadOnly|System), re-asserts Directory, applies the wanted managed
+// bits, and skips SetAttributes entirely when nothing changes.
+func TestDirectorySetDirAttrs_MaskedRMW_618(t *testing.T) {
+	fn := extractPSFunction(t, psDirectoryHeader, "Set-DirAttrs")
+	assertContainsAll(t, "Set-DirAttrs", fn,
+		"$cur = [System.IO.File]::GetAttributes($P)",
+		"$managed = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::System",
+		"$val = ($cur -band (-bnot $managed)) -bor [System.IO.FileAttributes]::Directory",
+		"'hidden'   { $val = $val -bor [System.IO.FileAttributes]::Hidden }",
+		"'readonly' { $val = $val -bor [System.IO.FileAttributes]::ReadOnly }",
+		"'system'   { $val = $val -bor [System.IO.FileAttributes]::System }",
+		"if ($val -ne $cur) {",
+		"[System.IO.File]::SetAttributes($P, $val)",
+	)
+	// The SetAttributes call must be guarded by the $val -ne $cur check,
+	// not unconditional.
+	guard := strings.Index(fn, "if ($val -ne $cur) {")
+	set := strings.Index(fn, "[System.IO.File]::SetAttributes($P, $val)")
+	if guard < 0 || set < guard {
+		t.Errorf("SetAttributes must sit inside the $val -ne $cur guard:\n%s", fn)
+	}
+}
+
+// C1: Build-DirectoryData counts children by streaming
+// EnumerateFileSystemInfos() with an O(1) counter instead of materialising
+// the child array. The JSON shape it returns is unchanged (the fake-response
+// parsing tests above, e.g. TestDirectoryRead_HappyPath, pin that shape).
+func TestDirectoryBuildData_StreamingEnumerate_618(t *testing.T) {
+	fn := extractPSFunction(t, psDirectoryHeader, "Build-DirectoryData")
+	assertContainsAll(t, "Build-DirectoryData", fn,
+		"$count = [int64]0",
+		"foreach ($child in $di.EnumerateFileSystemInfos()) { $count++ }",
+		"exists_children  = ($count -gt 0)",
+		"item_count       = [int64]$count",
+	)
+	if strings.Contains(fn, "GetFileSystemInfos(") {
+		t.Errorf("Build-DirectoryData must not materialise via GetFileSystemInfos:\n%s", fn)
+	}
+}
+
+// C1: the delete body probes for a first child on the lazy enumeration and
+// breaks immediately, instead of enumerating every child.
+func TestDirectoryDelete_FirstEntryBreakProbe_618(t *testing.T) {
+	fn := extractPSFunction(t, psDirectoryDeleteBody, "Remove-Directory")
+	assertContainsAll(t, "Remove-Directory", fn,
+		"$hasChildren = $false",
+		"foreach ($__child in $di.EnumerateFileSystemInfos()) { $hasChildren = $true; break }",
+		"if ($hasChildren -and -not $Recursive) {",
+	)
+	if strings.Contains(fn, "GetFileSystemInfos") {
+		t.Errorf("delete body must not materialise via GetFileSystemInfos:\n%s", fn)
+	}
+}

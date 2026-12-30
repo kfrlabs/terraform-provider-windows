@@ -1,0 +1,31 @@
+issue: 616
+resource: windows_net_ip_address
+tier: A
+tested_commit: c353ffc255f2cd79d2960700ec2a2e27e55d158b
+branch: fix/issue-616-2612282136
+run_id: null
+lab:
+  controller: null
+  target: null
+  target_os: null
+  terraform_version: null
+scenarios: []
+criteria:
+  - id: C1
+    text: "Unit (pure guard): candidate prefix covering ClientIP and more specific than current route on different interface refused; same for equal-specificity on different interface and widening via Update; prefix not covering client, less-specific prefix, and exact current on-link prefix on same interface allowed; unsafe_skip bypasses; unknown/unparsable current route fails closed"
+    tier: A
+    verdict: proven_unit
+    proof: "TestCheckNetIPAddressConnectedRouteHijack_Issue616Matrix in internal/winclient/net_ip_address_client_impl_test.go, passing in test_report.yaml (5044 passed, 0 failed): behavioural pure-guard assertions on subtests a_more_specific_different_iface, b_equal_specificity_different_iface, c_equal_same_iface_current_routed, d_more_specific_same_iface_default_gw, e_update_op_same_as_a, f_not_covering_allow, g_less_specific_covering_allow, h_exact_onlink_*_allow (empty/0.0.0.0/::/invalid-IP and IPv6 spellings), i_unsafe_skip_nil_mp_allow, j_unparsable_current_route_unknown, j_invalid_client_ip_unknown, k_cross_family_v6_candidate_allow, l_exact_server_ip_touches_still_refuses, m_4in6_current_prefix_covering_v4_unknown, n_current_prefix_not_containing_client_unknown, o_ipv6_more_specific_than_default_different_iface, p_ipv6_equal_specificity_different_iface, q_ipv4_slash32_exactly_client_more_specific, r_ipv6_slash128_exactly_client_more_specific; refusals assert typed *NetIPAddressError Kind via errors.As/errors.Is/IsNetIPAddressError and client-IP/candidate-prefix message substrings (core asserted by construction, not a script-text pin)"
+  - id: C2
+    text: "Unit: Create and Update both invoke extended guard before any mutating script runs (fake transport asserts no create/set script sent on refusal)"
+    tier: A
+    verdict: proven_unit
+    proof: "TestNetIPAddressCreate_HijackRefusesBeforeMutation_Issue616 and TestNetIPAddressUpdate_HijackRefusesBeforeMutation_Issue616 in internal/winclient/net_ip_address_client_impl_test.go, passing in test_report.yaml: fake transport (niStubRun) records every script reaching the envelope seam; Create refusal returns typed management_path_at_risk with nil info after exactly 1 recorded read-only resolve script and no New-NetIPAddress/Set-NetIPAddress/Remove-NetIPAddress/Dhcp marker, Update refusal after exactly 2 recorded scripts (resolve + pre-flight Get-NetIPAddress read) and no mutating marker; non-vacuous allowed controls TestNetIPAddressCreate_NonCoveringReachesMutation_Issue616, TestNetIPAddressCreate_HijackUnsafeSkipReachesMutation_Issue616, TestNetIPAddressUpdate_HijackUnsafeSkipReachesMutation_Issue616 reach the mutating script, and TestNetIPAddressCreate_SkipAsSourceHijackRefusesBeforeMutation_Issue616 refuses before mutation"
+  - id: C3
+    text: "Lab: with SSH arriving via default route, applying scenario above refused with management-at-risk error and host stays reachable; non-covering secondary address on same interface applies cleanly"
+    tier: A
+    verdict: not_proven
+    proof: "Missing: no lab scenario was executed and no run_report.yaml exists (scenarios []); test_report.yaml proof_gaps[C3] states the lab scenario was NOT run and NOT proven, and acceptance_tests.skipped_reason records no lab/terraform/ssh run permitted for this lockout-class fix. Missing-proof reason (not lab proof): LAB 202 and LAB 203 each have a single management NIC (Ethernet 2 is the mgmt/SSH path, no TEST interface) and the conductor brief forbids applying any address/prefix change on the sole management NIC, so neither the hijack-shaped refusal-on-host nor the non-covering secondary apply can be lab-proven there"
+closes_allowed: false
+leftovers: []
+notes: "tested_commit c353ffc255f2cd79d2960700ec2a2e27e55d158b verified via git rev-parse HEAD on branch fix/issue-616-2612282136. No CI_RUN was supplied. C1/C2 are tier A overall but are pure/provider-side guard logic whose core is asserted by the cited behavioural unit/fake-transport tests; C3 requires real lab behaviour and remains not_proven, so closes_allowed is false and the PR must use Refs #616, not Closes #616."

@@ -87,11 +87,20 @@ const adModuleMissingMarker = "__AD_MODULE_MISSING__"
 //     of values", F10) lives in this row for the same reason: it
 //     is generic ADMS text and must not claim a message that an
 //     earlier, more specific row already describes.
+//   - Numeric Win32 codes are boundary-anchored (#630): `\b1326\b`
+//     (mirroring domain_membership.go) matches only a standalone
+//     1326 token — "Win32 error 1326", "error 1326" and "(1326)"
+//     still match, but 1326 embedded in a longer digit string
+//     (13260, 21326), an identity (CN=svc-13260) or a host name
+//     (dc1326) must not shadow not_found / server_unreachable.
+//     Likewise `error 1355\b` / `error 1753\b` require a trailing
+//     boundary so 13550 / 17530 do not claim server_unreachable.
+//     The 0x8007052e hex form is kept verbatim.
 const psActiveDirectoryClassify = `function Classify-ActiveDirectory([string]$Msg) {
   return (Classify-ByPatterns $Msg @(
     @('__AD_MODULE_MISSING__', 'module_missing'),
-    @('logon failure|bad password|invalid password|password.*(incorrect|invalid|expired)|credentials?.*(invalid|incorrect)|rejected the client credentials|account.*(disabled|locked)|Win32 error 1326|error 1326|1326|0x8007052e', 'authentication_failed'),
-    @('server is not operational|not operational|unable to contact|RPC server is unavailable|no such host|network path was not found|domain controller.*not.*found|cannot find.*domain controller|server.*unreachable|name resolution|0x8007054b|error 1355|error 1753', 'server_unreachable'),
+    @('logon failure|bad password|invalid password|password.*(incorrect|invalid|expired)|credentials?.*(invalid|incorrect)|rejected the client credentials|account.*(disabled|locked)|\b1326\b|0x8007052e', 'authentication_failed'),
+    @('server is not operational|not operational|unable to contact|RPC server is unavailable|no such host|network path was not found|domain controller.*not.*found|cannot find.*domain controller|server.*unreachable|name resolution|0x8007054b|error 1355\b|error 1753\b', 'server_unreachable'),
     @('already exists|already in use|duplicate', 'already_exists'),
     @('access is denied|access denied|not authorized|insufficient.*(permission|rights)|permission denied|Win32 error 5\b|error 5\b', 'permission_denied'),
     @('cannot find an object|does not exist|not found|unable to find|no such object|object.*not.*(found|exist)', 'not_found'),

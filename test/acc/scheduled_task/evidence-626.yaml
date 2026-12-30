@@ -1,0 +1,38 @@
+issue: 626
+resource: windows_scheduled_task
+tier: B
+tested_commit: f259cca07853d50fc659cf1282499e3f906275ac
+branch: fix/issue-626-2612290812
+run_id: "2612290821"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: 'Windows Server 2025 Standard build 26100 (10.0.26100), PowerShell 5.1.26100.33438 (LAB-WIN-01)'
+  terraform_version: 1.16.5
+scenarios:
+  - {id: task-01-create, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: task-02-corrupt-xml-probe, criterion: C4, status: skipped, verified_on_202: true, verified_on_203: false}
+  - {id: task-03-plan-after-restore, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: task-04-oob-unregister-plan, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+criteria:
+  - id: C1
+    text: 'Unit/script tests: simulated Get-ScheduledTask failure with a non-not-found message yields Emit-Err (not $null); genuine not-found still yields $null and state removal.'
+    tier: B
+    verdict: proven_unit
+    proof: 'Criterion as written is a unit/script test: TestReadTaskStateClassification_Issue626 pins the catch (ObjectNotFound/message -> Emit-OK $null first, permission_denied next, Emit-Err unknown last; exactly two $null emits remain) and TestScheduledTaskRead_ErrEnvelopeNotAbsence_Issue626 proves a non-not-found envelope surfaces as ScheduledTaskErrorUnknown rather than (nil,nil), in internal/winclient/scheduled_task_client_impl_test.go. The not-found signatures were probed live on LAB 202 (Category ObjectNotFound, CmdletizationQuery_NotFound, "No matching MSFT_ScheduledTask objects found by CIM query") and the genuine-absence leg ran live (task-04: out-of-band unregister -> plan exit 2 recreate proposal). The live non-not-found error leg was NOT produced (see C4), so this is not claimed as proven_lab.'
+  - id: C3
+    text: 'Provider tests: Read error preserves prior state (no RemoveResource) for both resources.'
+    tier: B
+    verdict: proven_unit
+    proof: 'TestSTResource_Read_ErrorPreservesState_Issue626 (scheduled_task) and TestRead_Handler_ErrorPreservesState_Issue626 (service; the pre-existing ClientError test only asserted the diagnostic, the new test asserts decoded state survives with identity intact) in internal/provider/. Criterion as written is a provider test.'
+  - id: C4
+    text: 'Acceptance/manual: stopping/erroring the Task Scheduler or SCM query path during plan produces a diagnostic and an unchanged state file, not a recreate plan.'
+    tier: B
+    verdict: not_proven
+    proof: 'Missing: a live non-not-found read failure during terraform plan. Attempted scoped simulation on LAB 202 (fixture task XML overwritten with garbage, backup taken): Get-ScheduledTask still returned the complete cached task from the Task Scheduler service, so no error is producible that way without stopping the Schedule service, which the conductor rules forbid ("simulate host errors only in ways that cannot damage the lab host or its services"). Backup restored and plan returned to exit 0. Re-proving this needs either a versioned regression scenario that stops the (fixture-host) Schedule service between refresh steps under explicit authorization, or accepting the unit/script proof.'
+closes_allowed: false
+leftovers: []
+notes:
+  - 'Sibling file test/acc/service/evidence-626.yaml covers the windows_service side (C2, shared C3/C4). Target LAB 202 via LAB 201 per conductor; LAB 203 untouched. Fixtures were disposable only (task tfacc626-2612290815, service tfacc626svc0815 created and never started); cleanup re-probed absent on both hosts, task XML backup deleted with the run dir.'
+
+  - 'Correction loop (attempt 2): after the first lab run (2612290815 at bd8e334), the reviewer asked for the CmdletizationQuery_NotFound FQID fallback in the task classification and CI flagged QF1001 lint in the new tests. Both fixed (d9e663b, f259cca) and the abbreviated lab sequence was re-run end-to-end on the rebuilt binary (run 2612290821, cited here): create exit 0, clean plan exit 0, out-of-band unregister, plan exit 2. The corrupt-XML probe of attempt 1 is not repeated in run 2 and is recorded only as a failed simulation, not as proof.'

@@ -137,8 +137,14 @@ func windowsSmbShareSchemaDefinition(ctx context.Context) schema.Schema {
 			"default `Everyone:Read` grant remains. `observed_access` (computed) always reports the host access " +
 			"list as `<Name>:<Level>` entries; in unmanaged mode a broad observed entry warns on apply and " +
 			"refresh until an access set is configured. When at least one is configured, all four become authoritative: " +
-			"an empty set revokes every entry at that level, and any out-of-band entry (including the " +
-			"`Everyone:Read` entry `New-SmbShare` creates by default) is revoked as stale. A principal may belong to at " +
+			"an empty set revokes every entry at that level, and any out-of-band entry is revoked as stale. Managed " +
+			"creation never passes through `New-SmbShare`'s default `Everyone:Read` grant (#613): trustees are resolved " +
+			"before the share exists (an unresolvable principal fails with `principal_not_found` and leaves no share), the " +
+			"share is born with the desired ACL, and a failed post-create sync removes the just-created share before " +
+			"reporting the error. An effectively-empty managed configuration (every set empty or omitted) ends with the Windows zero-access floor: SMB cannot " +
+			"carry a zero-ACE ACL, so the share is created with a restrictive `Everyone` deny placeholder and keeps that " +
+			"lone deny ACE (visible as `Everyone:No` in `observed_access`); `no_access` state stays empty and the share " +
+			"never carries `Everyone:Read`. A principal may belong to at " +
 			"most one set.\n\n" +
 			"`encrypt_data` defaults to `false`, matching the Windows default; enabling it (`true`) is recommended " +
 			"whenever the share carries sensitive data, so traffic cannot be read off the wire.\n\n" +
@@ -947,6 +953,39 @@ func smbShareObservedAccess(st *winclient.SmbShareInfo) (entries []string, broad
 	return entries, broad
 }
 
+// smbShareAllSetsDeclaredEmpty reports whether the configuration is
+// effectively empty (#613): every access set is null (omitted — in
+// managed mode a null set is authoritative-empty) or a known set with
+// zero elements, with no unknown set and no unknown elements. This is
+// the same effective-empty shape the winclient placeholder keys on
+// (all desired lists empty), so e.g. read_access = [] alone qualifies.
+func smbShareAllSetsDeclaredEmpty(m *windowsSmbShareModel) bool {
+	for _, s := range []types.Set{m.FullAccess, m.ChangeAccess, m.ReadAccess, m.NoAccess} {
+		if s.IsUnknown() {
+			return false
+		}
+		if !s.IsNull() && len(s.Elements()) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// smbShareIsLoneEveryoneDeny reports whether the observed deny list is
+// exactly the Windows zero-access floor entry: one Everyone trustee
+// (SID S-1-1-0, or the unauthenticated fallback spelling "Everyone"
+// when the host payload carried no SID).
+func smbShareIsLoneEveryoneDeny(trustees []winclient.SmbShareTrustee) bool {
+	if len(trustees) != 1 {
+		return false
+	}
+	t := trustees[0]
+	if strings.EqualFold(t.SID, "S-1-1-0") {
+		return true
+	}
+	return t.SID == "" && strings.EqualFold(t.Name, "Everyone")
+}
+
 // applySmbShareInfo folds the observed host state into the model. Declared
 // access entries that still match are kept verbatim (no spurious diffs);
 // the timeouts block is never touched here.
@@ -1004,7 +1043,19 @@ func applySmbShareInfo(ctx context.Context, m *windowsSmbShareModel, st *winclie
 	m.FullAccess = reconcileSmbShareSet(ctx, m.FullAccess, st.FullAccess, managed, diags)
 	m.ChangeAccess = reconcileSmbShareSet(ctx, m.ChangeAccess, st.ChangeAccess, managed, diags)
 	m.ReadAccess = reconcileSmbShareSet(ctx, m.ReadAccess, st.ReadAccess, managed, diags)
-	m.NoAccess = reconcileSmbShareSet(ctx, m.NoAccess, st.NoAccess, managed, diags)
+	observedNoAccess := st.NoAccess
+	if managed && smbShareAllSetsDeclaredEmpty(m) && len(st.FullAccess) == 0 && len(st.ChangeAccess) == 0 && len(st.ReadAccess) == 0 && smbShareIsLoneEveryoneDeny(observedNoAccess) {
+		// Windows zero-access floor (#613, lab-verified on LAB 202): an
+		// SMB share cannot carry a zero-ACE ACL — revoking the last ACE
+		// leaves an Everyone deny ACE. Map that lone floor entry back
+		// to an empty no_access so an all-empty managed configuration
+		// converges instead of failing with an inconsistent result;
+		// observed_access below still reports the host truth
+		// (Everyone:No). An explicit no_access = ["Everyone"] config is
+		// unaffected (its declared set is non-empty).
+		observedNoAccess = nil
+	}
+	m.NoAccess = reconcileSmbShareSet(ctx, m.NoAccess, observedNoAccess, managed, diags)
 
 	// observed_access always mirrors the host access list, in both modes:
 	// an empty (but non-null) set when the host carries no entries, never

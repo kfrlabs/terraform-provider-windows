@@ -416,3 +416,120 @@ func TestValidateFileACLInput_ForcesPreserveOffWhenAuthoritative(t *testing.T) {
 		t.Error("an unprotected target must keep the flag untouched")
 	}
 }
+
+// TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629 pins the
+// Go-side canonicalisation layer: well-known trustee spellings that
+// resolve to one SID collide in ValidateFileACLInput. Spellings outside
+// the well-known table deliberately pass Go-side: account-specific
+// pairs (bare name vs its SID) are rejected host-side after SID
+// resolution -- see TestFileACLSetScript_ResolveThenDedupe -- while
+// genuinely different trustees (DOMAIN\Users vs BUILTIN\Users) pass
+// both layers.
+func TestValidateFileACLInput_DuplicateAlternateSpellings_Issue629(t *testing.T) {
+	mk := func(rules ...FileACLAccessRule) FileACLInput {
+		return FileACLInput{
+			Path:               `C:\data\app.conf`,
+			Mode:               FileACLModeAuthoritative,
+			InheritanceEnabled: true,
+			AccessRules:        rules,
+		}
+	}
+	dup := []struct {
+		name  string
+		rules []FileACLAccessRule
+	}{
+		{"qualified vs SID", []FileACLAccessRule{
+			{Identity: `BUILTIN\Administrators`, Rights: []string{"Read"}},
+			{Identity: "S-1-5-32-544", Rights: []string{"Write"}},
+		}},
+		{"bare vs qualified", []FileACLAccessRule{
+			{Identity: "Administrators", Rights: []string{"Read"}},
+			{Identity: `BUILTIN\Administrators`, Rights: []string{"Write"}},
+		}},
+		{"lowercase SID vs qualified", []FileACLAccessRule{
+			{Identity: "s-1-5-32-544", Rights: []string{"Read"}},
+			{Identity: `builtin\administrators`, Rights: []string{"Write"}},
+		}},
+		{"SYSTEM vs SID", []FileACLAccessRule{
+			{Identity: "SYSTEM", Rights: []string{"Read"}},
+			{Identity: `NT AUTHORITY\SYSTEM`, Rights: []string{"Write"}},
+		}},
+		{"everyone vs world SID", []FileACLAccessRule{
+			{Identity: "Everyone", Rights: []string{"Read"}},
+			{Identity: "S-1-1-0", Rights: []string{"Write"}},
+		}},
+		{"Users group spellings", []FileACLAccessRule{
+			{Identity: "Users", Rights: []string{"Read"}},
+			{Identity: "S-1-5-32-545", Rights: []string{"Write"}},
+		}},
+	}
+	for _, tc := range dup {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			in := mk(tc.rules...)
+			err := ValidateFileACLInput(&in)
+			if !IsFileACLError(err, FileACLErrorInvalidInput) {
+				t.Fatalf("got %v, want invalid_input", err)
+			}
+			if !strings.Contains(err.Error(), "duplicate access_rule") {
+				t.Errorf("message must name the duplicate, got %q", err.Error())
+			}
+		})
+	}
+
+	ok := []struct {
+		name  string
+		rules []FileACLAccessRule
+	}{
+		{"same trustee allow vs deny is legitimate", []FileACLAccessRule{
+			{Identity: `BUILTIN\Administrators`, Rights: []string{"Read"}, Type: FileACLTypeAllow},
+			{Identity: "S-1-5-32-544", Rights: []string{"Write"}, Type: FileACLTypeDeny},
+		}},
+		{"same trustee differing inheritance is legitimate", []FileACLAccessRule{
+			{Identity: `BUILTIN\Administrators`, Rights: []string{"Read"}, Inheritance: FileACLInheritanceNone},
+			{Identity: "S-1-5-32-544", Rights: []string{"Write"}, Inheritance: FileACLInheritanceContainerObject},
+		}},
+		{"DOMAIN Users is not BUILTIN Users at Go layer", []FileACLAccessRule{
+			{Identity: `DOMAIN\Users`, Rights: []string{"Read"}},
+			{Identity: `BUILTIN\Users`, Rights: []string{"Write"}},
+		}},
+		{"account SID vs bare name passes Go layer (host dedupes)", []FileACLAccessRule{
+			{Identity: "tfaccuser", Rights: []string{"Read"}},
+			{Identity: "S-1-5-21-1-2-3-1001", Rights: []string{"Write"}},
+		}},
+	}
+	for _, tc := range ok {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			in := mk(tc.rules...)
+			if err := ValidateFileACLInput(&in); err != nil {
+				t.Errorf("got %v, want nil (host-side layer owns this pair)", err)
+			}
+		})
+	}
+}
+
+// TestFileACLSetScript_ResolveThenDedupe_Issue629 pins the authoritative
+// host-side layer: the Set script resolves every identity to its SID and
+// rejects duplicates on the SID key BEFORE protection/purge/AddAccessRule
+// mutate anything, so a duplicate-spelling config can never union rights.
+func TestFileACLSetScript_ResolveThenDedupe_Issue629(t *testing.T) {
+	body := psFileACLSetBody
+	for _, needle := range []string{
+		"Resolve-FileACLIdentity ([string]$ar.identity)",
+		"$sid.Value + '|' + $typ + '|' + $inh + '|' + $prop",
+		"duplicate access_rule for identity ",
+		"Emit-Err 'invalid_input'",
+	} {
+		if !strings.Contains(body, needle) {
+			t.Errorf("set script must contain %q", needle)
+		}
+	}
+	iDedupe := strings.Index(body, "$seenSid = @{}")
+	iProtect := strings.Index(body, "SetAccessRuleProtection")
+	iAdd := strings.Index(body, "$acl.AddAccessRule")
+	if iDedupe < 0 || iProtect < 0 || iAdd < 0 {
+		t.Fatalf("script anchors missing: dedupe@%d protect@%d add@%d", iDedupe, iProtect, iAdd)
+	}
+	if iDedupe > iProtect || iDedupe > iAdd {
+		t.Error("resolve-then-dedupe must run before protection and before any AddAccessRule")
+	}
+}

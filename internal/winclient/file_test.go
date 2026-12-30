@@ -349,3 +349,44 @@ func TestNormaliseFileAttributes(t *testing.T) {
 		t.Errorf("system + temporary must be rejected, got %v", err)
 	}
 }
+
+// -----------------------------------------------------------------------------
+// #618 sibling script-text pin (C4, windows_file)
+//
+// Same honesty boundary as the directory pins in
+// directory_client_impl_test.go: this proves the generated PowerShell TEXT
+// of Set-FileAttrs only (masked read-modify-write over the five managed
+// bits, Normal-alone strip, $val -ne $cur skip guard). It does NOT prove
+// that unmanaged bits (e.g. NotContentIndexed) survive on a real Windows
+// host; that behaviour needs lab proof (criterion C4). No fake-transport
+// unit test can execute PowerShell logic, so none is faked here.
+// -----------------------------------------------------------------------------
+
+func TestFileSetFileAttrs_MaskedRMW_618(t *testing.T) {
+	fn := extractPSFunction(t, psFileHeader, "Set-FileAttrs")
+	assertContainsAll(t, "Set-FileAttrs", fn,
+		"$cur = [System.IO.File]::GetAttributes($P)",
+		"$managed = [System.IO.FileAttributes]::Archive -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::System -bor [System.IO.FileAttributes]::Temporary",
+		"$val = $cur -band (-bnot $managed)",
+		"'archive'   { $val = $val -bor [System.IO.FileAttributes]::Archive }",
+		"'hidden'    { $val = $val -bor [System.IO.FileAttributes]::Hidden }",
+		"'readonly'  { $val = $val -bor [System.IO.FileAttributes]::ReadOnly }",
+		"'system'    { $val = $val -bor [System.IO.FileAttributes]::System }",
+		"'temporary' { $val = $val -bor [System.IO.FileAttributes]::Temporary }",
+		// Normal is only valid on its own: strip it when combined with
+		// any other (wanted or preserved unmanaged) bit.
+		"if (($val -band [System.IO.FileAttributes]::Normal) -and ($val -ne [System.IO.FileAttributes]::Normal)) {",
+		"$val = $val -band (-bnot [System.IO.FileAttributes]::Normal)",
+		"if ($val -ne $cur) {",
+		"[System.IO.File]::SetAttributes($P, $val)",
+	)
+	// The SetAttributes call must be guarded by the $val -ne $cur check,
+	// not unconditional. (Clear-FileReadOnly also calls SetAttributes, but
+	// it is a separate function before Set-FileAttrs, so it cannot leak
+	// into this extracted fragment.)
+	guard := strings.Index(fn, "if ($val -ne $cur) {")
+	set := strings.Index(fn, "[System.IO.File]::SetAttributes($P, $val)")
+	if guard < 0 || set < guard {
+		t.Errorf("SetAttributes must sit inside the $val -ne $cur guard:\n%s", fn)
+	}
+}

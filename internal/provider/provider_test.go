@@ -1338,6 +1338,31 @@ func TestProvider_Configure_ActiveDirectoryFromEnv(t *testing.T) {
 	}
 }
 
+// TestProvider_Configure_ActiveDirectoryEnvNewlinePassword_Issue627: a
+// WINDOWS_AD_PASSWORD carrying a line break (e.g. an untrimmed secret
+// file) must be rejected at Configure time, before any dial, and the
+// diagnostic must not echo the secret.
+func TestProvider_Configure_ActiveDirectoryEnvNewlinePassword_Issue627(t *testing.T) {
+	clearProviderEnv(t)
+	t.Setenv(winclient.EnvActiveDirectoryUsername, "EXAMPLE\\svc-env")
+	t.Setenv(winclient.EnvActiveDirectoryPassword, "a\nb")
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+	})
+	if !configureHasAttributeError(resp, "active_directory") {
+		t.Fatalf("expected active_directory error for newline AD password, got: %v", resp.Diagnostics)
+	}
+	for _, d := range resp.Diagnostics.Errors() {
+		if strings.Contains(d.Summary()+d.Detail(), "a\nb") {
+			t.Errorf("diagnostic must not contain the secret, got: %s: %s", d.Summary(), d.Detail())
+		}
+	}
+}
+
 func TestProvider_Configure_ActiveDirectoryExplicitEmptyServerBlocksEnv(t *testing.T) {
 	clearProviderEnv(t)
 	t.Setenv(winclient.EnvActiveDirectoryServer, "dc-env.example.test")
@@ -1354,6 +1379,164 @@ func TestProvider_Configure_ActiveDirectoryExplicitEmptyServerBlocksEnv(t *testi
 	ad := configuredAD(t, resp)
 	if ad.Server != "" {
 		t.Errorf("explicit empty server inherited env value %q", ad.Server)
+	}
+}
+
+// TestProvider_Schema_ActiveDirectoryEmptyOptOut (#611) pins the
+// ADR-0015 empty-string opt-out at the schema layer: server = "" and
+// username = "" must validate (they block the WINDOWS_AD_* fallback in
+// Configure), exactly like password = "" already could. The old
+// LengthAtLeast(1) validators rejected "" before Configure ever saw it.
+func TestProvider_Schema_ActiveDirectoryEmptyOptOut(t *testing.T) {
+	p := &windowsProvider{}
+	schemaResp := &provider.SchemaResponse{}
+	p.Schema(context.Background(), provider.SchemaRequest{}, schemaResp)
+
+	block, ok := schemaResp.Schema.Blocks["active_directory"]
+	if !ok {
+		t.Fatal("provider schema missing active_directory block")
+	}
+	adBlock, ok := block.(schema.SingleNestedBlock)
+	if !ok {
+		t.Fatalf("active_directory block is %T, want schema.SingleNestedBlock", block)
+	}
+	for _, tc := range []struct {
+		name  string
+		attr  string
+		value types.String
+	}{
+		{"server empty string accepted (opt-out)", "server", types.StringValue("")},
+		{"server null accepted (env fallback)", "server", types.StringNull()},
+		{"server value accepted", "server", types.StringValue("dc01.example.test")},
+		{"username empty string accepted (opt-out)", "username", types.StringValue("")},
+		{"username null accepted (env fallback)", "username", types.StringNull()},
+		{"username value accepted", "username", types.StringValue(`EXAMPLE\svc-terraform`)},
+		{"password empty string accepted (opt-out)", "password", types.StringValue("")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attr, ok := adBlock.Attributes[tc.attr]
+			if !ok {
+				t.Fatalf("active_directory block missing %q attribute", tc.attr)
+			}
+			strAttr, ok := attr.(schema.StringAttribute)
+			if !ok {
+				t.Fatalf("active_directory.%s is %T, want schema.StringAttribute", tc.attr, attr)
+			}
+			var diagsResp validator.StringResponse
+			for _, v := range strAttr.Validators {
+				v.ValidateString(context.Background(), validator.StringRequest{
+					Path:        path.Root("active_directory").AtName(tc.attr),
+					ConfigValue: tc.value,
+				}, &diagsResp)
+			}
+			if diagsResp.Diagnostics.HasError() {
+				t.Errorf("active_directory.%s = %v must validate, got: %v", tc.attr, tc.value, diagsResp.Diagnostics)
+			}
+		})
+	}
+}
+
+// setADEnv sets the full WINDOWS_AD_* environment for the Configure
+// matrix below.
+func setADEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(winclient.EnvActiveDirectoryServer, "dc-env.example.test")
+	t.Setenv(winclient.EnvActiveDirectoryUsername, "EXAMPLE\\svc-env")
+	t.Setenv(winclient.EnvActiveDirectoryPassword, "env-secret")
+}
+
+// TestProvider_Configure_ActiveDirectoryAllEmptyOptOut (#611): a block
+// with all three attributes explicitly \"\" resolves to no server and
+// no credential even when WINDOWS_AD_* is fully set, and does not trip
+// the username/password pairing check.
+func TestProvider_Configure_ActiveDirectoryAllEmptyOptOut(t *testing.T) {
+	clearProviderEnv(t)
+	setADEnv(t)
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			server:   strPtr(""),
+			username: strPtr(""),
+			password: strPtr(""),
+		},
+	})
+	ad := configuredAD(t, resp)
+	if ad.Server != "" || ad.Username != "" || ad.Password != "" {
+		t.Errorf("all-empty block must opt out of every WINDOWS_AD_* fallback, got %+v", ad)
+	}
+}
+
+// TestProvider_Configure_ActiveDirectoryServerOnlyWithEmptyCredential
+// (#611): an explicit server paired with username = \"\"/password = \"\"
+// inherits no credential from the environment (previously the env
+// credential was silently paired with the explicit DC).
+func TestProvider_Configure_ActiveDirectoryServerOnlyWithEmptyCredential(t *testing.T) {
+	clearProviderEnv(t)
+	setADEnv(t)
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			server:   strPtr("dc-lab.example.test"),
+			username: strPtr(""),
+			password: strPtr(""),
+		},
+	})
+	ad := configuredAD(t, resp)
+	if ad.Server != "dc-lab.example.test" || ad.Username != "" || ad.Password != "" {
+		t.Errorf("server-only block with empty credential must inherit no credential, got %+v", ad)
+	}
+}
+
+// TestProvider_Configure_ActiveDirectoryEmptyBlockInheritsEnv (#611):
+// an empty block {} (all attributes null) keeps today's documented
+// environment inheritance.
+func TestProvider_Configure_ActiveDirectoryEmptyBlockInheritsEnv(t *testing.T) {
+	clearProviderEnv(t)
+	setADEnv(t)
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:            strPtr("10.0.0.1"),
+		username:        strPtr("admin"),
+		password:        strPtr("secret"),
+		hostKey:         strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{},
+	})
+	ad := configuredAD(t, resp)
+	want := winclient.ActiveDirectoryConfig{
+		Server: "dc-env.example.test", Username: "EXAMPLE\\svc-env", Password: "env-secret",
+	}
+	if ad != want {
+		t.Errorf("empty block must inherit WINDOWS_AD_* env, got %+v want %+v", ad, want)
+	}
+}
+
+// TestProvider_Configure_ActiveDirectoryEmptyUsernameWithPassword (#611):
+// the pairing rule still applies to resolved values — an explicit empty
+// username with a real password is genuinely half-set and must fail,
+// unlike the \"\"/\"\" pair which is a valid no-credential opt-out.
+func TestProvider_Configure_ActiveDirectoryEmptyUsernameWithPassword(t *testing.T) {
+	clearProviderEnv(t)
+
+	resp := configureProvider(t, providerCfgOptions{
+		host:     strPtr("10.0.0.1"),
+		username: strPtr("admin"),
+		password: strPtr("secret"),
+		hostKey:  strPtr(testHostKey(t)),
+		activeDirectory: &activeDirectoryCfgOptions{
+			username: strPtr(""),
+			password: strPtr("ad-secret"),
+		},
+	})
+	if !configureHasAttributeError(resp, "active_directory") {
+		t.Errorf("expected pairing error on active_directory, got: %v", resp.Diagnostics)
 	}
 }
 

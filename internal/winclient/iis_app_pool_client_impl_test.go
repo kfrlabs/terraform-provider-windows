@@ -14,6 +14,10 @@
 //     in_use refusal on delete, already_exists import hint
 //   - Retry: file-has-changed-on-disk and transient NullReference (F08)
 //     retried 3x then config_locked; other errors not retried
+//   - #615: global IIS write lock — behavioural concurrency tests against a
+//     fake transport (same-host app-pool/site writes never overlap inside
+//     the transport, different hosts overlap, cancelled lock-wait returns
+//     typed config_locked, reads complete while a write holds the lock)
 //   - parseIISAppPoolState: null, happy path, bad JSON, schedule quirks
 //   - CRUD happy paths + validation short-circuit
 package winclient
@@ -23,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -941,5 +946,440 @@ func TestBuildIISAppPoolRestartStabilization(t *testing.T) {
 	onlyMem := buildIISAppPoolRestartStabilization(IISAppPoolSettings{RecyclingPrivateMemoryKB: &memory})
 	if !strings.Contains(onlyMem, "$expectedRestartMinutes = $null") {
 		t.Errorf("expected null minutes guard, got %q", onlyMem)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #615: global IIS write lock — behavioural concurrency tests (C1/C2)
+//
+// These tests drive the REAL write/read runners (runAppPoolWrite,
+// runSiteWrite, Read) against a fake transport installed at the
+// runIISPowerShell seam (stubIISRun). The fake records, per normalised
+// host, how many calls are simultaneously inside the transport and the
+// maximum ever observed, and can park marker-tagged write calls on a
+// release channel so the test controls overlap deterministically.
+// Assertions are on observed transport concurrency and returned errors —
+// never on script text — so they prove the lock is actually held across
+// the transport call, not merely mentioned in the code.
+// ---------------------------------------------------------------------------
+
+// iis615WriteMarker tags the synthetic scripts used by the #615 write jobs;
+// the fake transport parks only calls whose script carries it (reads and
+// any un-tagged call pass straight through).
+const iis615WriteMarker = "iis615-write-marker"
+
+// iis615Transport is a race-safe fake runIISPowerShell transport.
+type iis615Transport struct {
+	okResponse  string
+	release     chan struct{}
+	releaseOnce sync.Once
+	entered     chan string // normalised host of every transport entry
+
+	mu            sync.Mutex
+	activeByHost  map[string]int
+	maxByHost     map[string]int
+	entriesByHost map[string]int
+	activeGlobal  int
+	maxGlobal     int
+}
+
+func newIIS615Transport(okResponse string, release chan struct{}) *iis615Transport {
+	return &iis615Transport{
+		okResponse:    okResponse,
+		release:       release,
+		entered:       make(chan string, 64),
+		activeByHost:  map[string]int{},
+		maxByHost:     map[string]int{},
+		entriesByHost: map[string]int{},
+	}
+}
+
+// releaseWrites unblocks every parked write (idempotent).
+func (f *iis615Transport) releaseWrites() {
+	if f.release == nil {
+		return
+	}
+	f.releaseOnce.Do(func() { close(f.release) })
+}
+
+// run implements the stubIISRun signature.
+func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (string, string, error) {
+	host := ""
+	if c != nil {
+		host = strings.ToLower(strings.TrimSpace(c.cfg.Host))
+	}
+	f.mu.Lock()
+	f.activeByHost[host]++
+	if f.activeByHost[host] > f.maxByHost[host] {
+		f.maxByHost[host] = f.activeByHost[host]
+	}
+	f.activeGlobal++
+	if f.activeGlobal > f.maxGlobal {
+		f.maxGlobal = f.activeGlobal
+	}
+	f.entriesByHost[host]++
+	f.mu.Unlock()
+
+	f.entered <- host
+	if f.release != nil && strings.Contains(script, iis615WriteMarker) {
+		<-f.release
+	}
+
+	f.mu.Lock()
+	f.activeByHost[host]--
+	f.activeGlobal--
+	f.mu.Unlock()
+	return f.okResponse, "", nil
+}
+
+// snapshot returns (entries, maxConcurrentForHost, maxConcurrentGlobal).
+func (f *iis615Transport) snapshot(host string) (int, int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.entriesByHost[host], f.maxByHost[host], f.maxGlobal
+}
+
+func iis615NewAppPoolClient(t *testing.T, host string) *IISAppPoolClient {
+	t.Helper()
+	c, err := New(Config{Host: host, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return NewIISAppPoolClient(c)
+}
+
+func iis615NewSiteClient(t *testing.T, host string) *IISSiteClient {
+	t.Helper()
+	c, err := New(Config{Host: host, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return NewIISSiteClient(c)
+}
+
+// iis615AppPoolWriteJob adapts runAppPoolWrite to a plain error func.
+func iis615AppPoolWriteJob(c *IISAppPoolClient, label string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := c.runAppPoolWrite(ctx, "update", "api", iis615WriteMarker+"-"+label, "")
+		return err
+	}
+}
+
+// iis615SiteWriteJob adapts runSiteWrite to a plain error func.
+func iis615SiteWriteJob(c *IISSiteClient, label string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := c.runSiteWrite(ctx, "update", "web", iis615WriteMarker+"-"+label)
+		return err
+	}
+}
+
+// iis615WaitEntered consumes one transport-entry signal for wantHost.
+func iis615WaitEntered(t *testing.T, f *iis615Transport, wantHost, what string) {
+	t.Helper()
+	select {
+	case h := <-f.entered:
+		if h != wantHost {
+			t.Fatalf("%s entered transport for host %q, want %q", what, h, wantHost)
+		}
+	case <-time.After(5 * time.Second):
+		f.releaseWrites()
+		t.Fatalf("timeout waiting for %s to enter the fake transport", what)
+	}
+}
+
+// iis615WaitErr receives one job result, failing loudly on timeout.
+func iis615WaitErr(t *testing.T, what string, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout waiting for %s to return", what)
+		return nil
+	}
+}
+
+// iis615AssertWritesSerialised proves the C1 core: first parks inside the
+// transport holding the host lock; second (launched meanwhile) must not
+// enter the transport at all until first is released, and the observed
+// per-host (and global) transport concurrency must stay at 1.
+func iis615AssertWritesSerialised(t *testing.T, host, firstName string, first func(context.Context) error, secondName string, second func(context.Context) error) {
+	t.Helper()
+	hostKey := strings.ToLower(strings.TrimSpace(host))
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- first(context.Background()) }()
+	iis615WaitEntered(t, fake, hostKey, firstName)
+
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- second(context.Background()) }()
+	select {
+	case h := <-fake.entered:
+		fake.releaseWrites()
+		<-firstDone
+		<-secondDone
+		t.Fatalf("%s entered the fake transport (host %q) while %s was still parked inside it: same-host writes overlapped", secondName, h, firstName)
+	case <-time.After(500 * time.Millisecond):
+		// Expected: second is blocked acquiring the global write lock,
+		// before ever reaching the transport.
+	}
+
+	fake.releaseWrites()
+	iis615WaitEntered(t, fake, hostKey, secondName)
+	if err := iis615WaitErr(t, firstName, firstDone); err != nil {
+		t.Errorf("%s: unexpected error: %v", firstName, err)
+	}
+	if err := iis615WaitErr(t, secondName, secondDone); err != nil {
+		t.Errorf("%s: unexpected error: %v", secondName, err)
+	}
+	entries, maxHost, maxGlobal := fake.snapshot(hostKey)
+	if entries != 2 {
+		t.Errorf("transport entries for host %q = %d, want 2 (both writes eventually ran)", hostKey, entries)
+	}
+	if maxHost != 1 {
+		t.Errorf("max concurrent transport calls for host %q = %d, want 1 (same-host writes must never overlap)", hostKey, maxHost)
+	}
+	if maxGlobal != 1 {
+		t.Errorf("max concurrent transport calls overall = %d, want 1", maxGlobal)
+	}
+}
+
+func TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite(t *testing.T) {
+	// C1: runAppPoolWrite and runSiteWrite share the one host-keyed global
+	// mutex — whichever starts first, the other cannot reach the transport
+	// until the first releases.
+	t.Run("AppPoolFirstSiteWaits", func(t *testing.T) {
+		host := "iis615-xhost-poolfirst"
+		pool := iis615NewAppPoolClient(t, host)
+		site := iis615NewSiteClient(t, host)
+		iis615AssertWritesSerialised(t, host,
+			"runAppPoolWrite", iis615AppPoolWriteJob(pool, "pool-first"),
+			"runSiteWrite", iis615SiteWriteJob(site, "site-second"))
+	})
+	t.Run("SiteFirstAppPoolWaits", func(t *testing.T) {
+		host := "iis615-xhost-sitefirst"
+		pool := iis615NewAppPoolClient(t, host)
+		site := iis615NewSiteClient(t, host)
+		iis615AssertWritesSerialised(t, host,
+			"runSiteWrite", iis615SiteWriteJob(site, "site-first"),
+			"runAppPoolWrite", iis615AppPoolWriteJob(pool, "pool-second"))
+	})
+}
+
+func TestIISAppPoolWrite_GlobalLockSerialisesTwoAppPoolWrites(t *testing.T) {
+	// C1: two runAppPoolWrite calls (distinct clients, same host — the
+	// lock is keyed by host, not by client instance) never overlap inside
+	// the transport.
+	host := "iis615-host-two-pools"
+	poolA := iis615NewAppPoolClient(t, host)
+	poolB := iis615NewAppPoolClient(t, host)
+	iis615AssertWritesSerialised(t, host,
+		"runAppPoolWrite#A", iis615AppPoolWriteJob(poolA, "pool-a"),
+		"runAppPoolWrite#B", iis615AppPoolWriteJob(poolB, "pool-b"))
+}
+
+func TestIISAppPoolWrite_GlobalLockDifferentHostsRunInParallel(t *testing.T) {
+	// C1: the lock is host-keyed — writes to two different hosts must be
+	// inside the transport at the same time. Both park on the release
+	// channel, so observing both entries before release is positive proof
+	// of overlap (a process-global lock would deadlock this scenario and
+	// trip the entry timeout).
+	hostA := "iis615-host-parallel-a"
+	hostB := "iis615-host-parallel-b"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	poolA := iis615NewAppPoolClient(t, hostA)
+	poolB := iis615NewAppPoolClient(t, hostB)
+	doneA := make(chan error, 1)
+	doneB := make(chan error, 1)
+	go func() { doneA <- iis615AppPoolWriteJob(poolA, "host-a")(context.Background()) }()
+	go func() { doneB <- iis615AppPoolWriteJob(poolB, "host-b")(context.Background()) }()
+
+	seen := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case h := <-fake.entered:
+			seen[h] = true
+		case <-time.After(5 * time.Second):
+			fake.releaseWrites()
+			<-doneA
+			<-doneB
+			t.Fatalf("writes to different hosts did not overlap inside the transport (seen=%v): lock must be host-keyed, not process-global", seen)
+		}
+	}
+	if !seen[hostA] || !seen[hostB] {
+		fake.releaseWrites()
+		<-doneA
+		<-doneB
+		t.Fatalf("both hosts must enter the transport before either is released, seen=%v", seen)
+	}
+	// Neither write can have returned (both parked on release), so both
+	// are concurrently inside the transport right now.
+	entriesA, maxA, maxGlobal := fake.snapshot(hostA)
+	entriesB, maxB, _ := fake.snapshot(hostB)
+	if entriesA != 1 || entriesB != 1 {
+		t.Errorf("transport entries: hostA=%d hostB=%d, want 1 each", entriesA, entriesB)
+	}
+	if maxGlobal != 2 {
+		t.Errorf("max concurrent transport calls overall = %d, want 2 (different hosts must run in parallel)", maxGlobal)
+	}
+	if maxA != 1 || maxB != 1 {
+		t.Errorf("per-host max concurrency: hostA=%d hostB=%d, want 1 each", maxA, maxB)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "hostA write", doneA); err != nil {
+		t.Errorf("hostA write: unexpected error: %v", err)
+	}
+	if err := iis615WaitErr(t, "hostB write", doneB); err != nil {
+		t.Errorf("hostB write: unexpected error: %v", err)
+	}
+}
+
+func TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting(t *testing.T) {
+	// C1: a write whose context is cancelled while it waits for the global
+	// lock returns promptly (the 20 ms TryLock poll) with a typed
+	// IISAppPoolError of kind config_locked (errors.As + IsIISAppPoolError
+	// + sentinel), never reaches the transport, and leaks no lock.
+	host := "iis615-host-cancel"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "holder")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "holder runAppPoolWrite")
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := waiter.runAppPoolWrite(waitCtx, "update", "api", iis615WriteMarker+"-waiter", "")
+		waiterDone <- err
+	}()
+	// Let the waiter reach the lock wait (several 20 ms polls), then cancel.
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		fake.releaseWrites()
+		<-holderDone
+		<-waiterDone // drain before the deferred stub restore runs
+		t.Fatal("cancelled lock waiter did not return within 5s")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cancelled lock waiter took %v to return after cancel, want prompt (<2s)", elapsed)
+	}
+	if werr == nil {
+		t.Fatal("cancelled lock waiter must return an error, got nil")
+	}
+	var ae *IISAppPoolError
+	if !errors.As(werr, &ae) {
+		t.Errorf("cancelled waiter error must unwrap to *IISAppPoolError via errors.As, got %T: %v", werr, werr)
+	} else {
+		if ae.Kind != string(IISAppPoolErrorConfigLocked) {
+			t.Errorf("cancelled waiter kind = %q, want %q", ae.Kind, IISAppPoolErrorConfigLocked)
+		}
+		if ae.Context["host"] != host {
+			t.Errorf("cancelled waiter context host = %q, want %q (context: %v)", ae.Context["host"], host, ae.Context)
+		}
+	}
+	if !IsIISAppPoolError(werr, IISAppPoolErrorConfigLocked) {
+		t.Errorf("IsIISAppPoolError(err, config_locked) = false for %v", werr)
+	}
+	if !errors.Is(werr, ErrIISAppPoolConfigLocked) {
+		t.Errorf("errors.Is(err, ErrIISAppPoolConfigLocked) = false for %v", werr)
+	}
+	if !strings.Contains(werr.Error(), "global IIS write lock") {
+		t.Errorf("cancelled waiter error must explain the lock wait, got %q", werr.Error())
+	}
+	// The waiter never entered the transport: only the holder has.
+	if entries, _, _ := fake.snapshot(host); entries != 1 {
+		t.Errorf("transport entries while waiter cancelled = %d, want 1 (holder only)", entries)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "holder runAppPoolWrite", holderDone); err != nil {
+		t.Errorf("holder: unexpected error: %v", err)
+	}
+	// Lock is reusable after the cancelled wait: a fresh write (transport
+	// release already closed, so it passes straight through) succeeds.
+	if _, err := waiter.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-cancel", ""); err != nil {
+		t.Errorf("write after cancelled waiter must succeed (no leaked lock): %v", err)
+	}
+}
+
+func TestIISAppPoolRead_DoesNotTakeGlobalWriteLock(t *testing.T) {
+	// C2: a read completes while a write holds the global mutex parked
+	// inside the transport. The read's transport entry overlapping the
+	// parked write (max global concurrency 2 on the same host) is the
+	// direct observation; the read returns BEFORE the write is released.
+	host := "iis615-host-read"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	client := iis615NewAppPoolClient(t, host)
+	writerDone := make(chan error, 1)
+	go func() { writerDone <- iis615AppPoolWriteJob(client, "writer")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "writer runAppPoolWrite")
+
+	type readResult struct {
+		st  *IISAppPoolState
+		err error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		st, err := client.Read(context.Background(), "api")
+		readDone <- readResult{st: st, err: err}
+	}()
+
+	var res readResult
+	select {
+	case res = <-readDone:
+	case <-time.After(3 * time.Second):
+		fake.releaseWrites()
+		<-writerDone
+		<-readDone
+		t.Fatal("app-pool Read blocked behind the global write lock: reads must stay lock-free")
+	}
+	if res.err != nil {
+		t.Errorf("Read while write holds lock: unexpected error: %v", res.err)
+	}
+	if res.st == nil || res.st.Name != "api" {
+		t.Errorf("Read while write holds lock: state = %+v, want pool api", res.st)
+	}
+	// The write is STILL parked (release not closed yet), yet the read
+	// entered and returned: both were inside the transport concurrently.
+	entries, maxHost, maxGlobal := fake.snapshot(host)
+	if entries != 2 {
+		t.Errorf("transport entries = %d, want 2 (parked write + completed read)", entries)
+	}
+	if maxGlobal != 2 || maxHost != 2 {
+		t.Errorf("max concurrent transport calls = %d global / %d host, want 2/2 (read overlapped the parked write on the same host)", maxGlobal, maxHost)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "writer runAppPoolWrite", writerDone); err != nil {
+		t.Errorf("writer: unexpected error: %v", err)
 	}
 }

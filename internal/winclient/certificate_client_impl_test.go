@@ -1061,6 +1061,79 @@ func TestCertificateRemovePrivateKey_StructuredOutcome(t *testing.T) {
 	}
 }
 
+// #612: the destroy path must scan for other keyed certificates sharing
+// the target's persisted key container BEFORE any
+// Remove-CertificatePrivateKey call, skip key deletion (store entry
+// still removed) and surface the survivors via the shared_key payload;
+// a scan failure fails closed (step=shared_key_scan) before anything is
+// deleted. The survivor scan mirrors the #686 create-side identity
+// semantics: same public key + same/unknown container identity protects,
+// a known distinct container does not.
+func TestCertificateDelete_SharedKeyGuard(t *testing.T) {
+	s := buildCertificateRemoveScript("LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", true)
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("remove script missing body")
+	}
+	body := s[bodyIdx:]
+	scanIdx := strings.Index(body, "Get-CertificateSharedKeySurvivors $cert[0] $thumbprint $storeLocation $storeName")
+	removeIdx := strings.Index(body, "$keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation")
+	if scanIdx < 0 {
+		t.Fatalf("remove body must scan for shared-key survivors before key deletion:\n%s", body)
+	}
+	if removeIdx < 0 || removeIdx <= scanIdx {
+		t.Fatalf("shared-key scan (idx %d) must precede Remove-CertificatePrivateKey (idx %d)", scanIdx, removeIdx)
+	}
+	for _, want := range []string{
+		"step = 'shared_key_scan'",
+		"$skipKeyDelete = $true",
+		"$sharedKey = ($thumbprint + '=' + ($survivors -join ','))",
+		"$deleteOut['shared_key'] = $sharedKey",
+		"if ($deleteKey -and $cert[0].HasPrivateKey -and -not $skipKeyDelete)",
+		// The helper itself: Cert: discovery in both locations, target
+		// thumbprint excluded, keyless certs never protect, identity
+		// semantics (known-distinct container does not protect).
+		"function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetThumbprint, [string]$TargetLocation, [string]$TargetName)",
+		"Get-ChildItem -Path ('Cert:\\' + $loc)",
+		"if ($loc -eq $TargetLocation -and $name -eq $TargetName -and $thumb -eq $TargetThumbprint) { continue }",
+		"if (-not $hasKey) { continue }",
+		"if ($pk -ne $targetPubKey) { continue }",
+		"if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and $targetIdentity.StartsWith('cng|') -and $otherIdentity.StartsWith('cng|')) { continue }",
+		"$survivors += ($thumb + '|' + $loc + '|' + $name)",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("remove script must contain %q", want)
+		}
+	}
+	// delete_private_key=false renders the same guarded script but the
+	// scan/skip branch stays inert ($deleteKey gate).
+	sNoKey := buildCertificateRemoveScript("LocalMachine", "My", "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678", false)
+	if !strings.Contains(sNoKey, "$deleteKey = $false") {
+		t.Error("delete_private_key=false must render $deleteKey = $false")
+	}
+}
+
+// #612: the shared_key payload ("<thumbprint>=THUMB|Location|Store,...")
+// parses onto CertificateDeleteResult.SharedKeySurvivors, normalising
+// the thumbprint side like unsupported_key, and coexists with it.
+func TestParseCertificateDeleteResult_SharedKey(t *testing.T) {
+	raw := json.RawMessage(`{"removed":true,"shared_key":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678=B2C3D4E5F60718293A4B5C6D7E8F9012345678A1|LocalMachine|My,C3D4E5F60718293A4B5C6D7E8F9012345678A1B2|LocalMachine|WebHosting"}`)
+	res := parseCertificateDeleteResult(raw, "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678")
+	if res.Thumbprint != "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678" {
+		t.Errorf("Thumbprint = %q, want normalised requested thumbprint", res.Thumbprint)
+	}
+	if res.SharedKeySurvivors != "B2C3D4E5F60718293A4B5C6D7E8F9012345678A1|LocalMachine|My,C3D4E5F60718293A4B5C6D7E8F9012345678A1B2|LocalMachine|WebHosting" {
+		t.Errorf("SharedKeySurvivors = %q", res.SharedKeySurvivors)
+	}
+	if res.UnsupportedKeyType != "" {
+		t.Errorf("UnsupportedKeyType = %q, want empty", res.UnsupportedKeyType)
+	}
+	clean := parseCertificateDeleteResult(json.RawMessage(`{"removed":true}`), "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678")
+	if clean.SharedKeySurvivors != "" || clean.UnsupportedKeyType != "" {
+		t.Errorf("clean payload must leave both outcomes empty, got %+v", clean)
+	}
+}
+
 // #686 (C2): the sharing guard must cover every enumerable store in
 // both locations (not just the target store), protect a candidate only
 // when a KEYED certificate anywhere shares its public key, fail closed

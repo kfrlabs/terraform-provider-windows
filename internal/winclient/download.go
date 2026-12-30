@@ -31,6 +31,7 @@ package winclient
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -54,6 +55,21 @@ const targetDownloadMaxBytes int64 = 1 << 30
 // hard-capped at targetDownloadMaxBytes. The PowerShell literal in
 // psWinclientFreeDiskGuard must match this value (pinned by test).
 const targetFreeSpaceMinBytes int64 = 1 << 30
+
+// RedactSourceURL returns a log-safe rendering of a source_url for use in
+// diagnostics and error contexts (#617): scheme, host (including port) and
+// the escaped path only. Userinfo, query and fragment — which can carry
+// credentials or signed-URL tokens — are stripped. An input that does not
+// parse as an absolute URL with a scheme and a host yields
+// "[invalid source_url]" rather than echoing the raw value, so the result
+// is always safe to embed in an error message.
+func RedactSourceURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid source_url]"
+	}
+	return u.Scheme + "://" + u.Host + u.EscapedPath()
+}
 
 // psWinclientFreeDiskGuard defines Assert-WCFreeDiskSpace, shared by the
 // five tool-managed install resources (#662). It returns $true when the
@@ -95,6 +111,14 @@ function Assert-WCFreeDiskSpace {
 // Callers embed the fragment inside their own try/catch: download failures
 // surface as terminating errors for the caller's catch to translate into
 // an Emit-Err envelope.
+//
+// Redirects are followed manually (#617): the handler's automatic redirects
+// are disabled and each hop is a fresh HttpRequestMessage carrying the
+// configured headers per-request (never DefaultRequestHeaders, which would
+// replay them to every origin). Configured headers are stripped — and the
+// default PowerShell User-Agent sent instead when the user supplied one —
+// as soon as a redirect changes hostname or downgrades https to http;
+// same-hostname redirects keep them. At most 5 redirects are followed.
 func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, maxBytes int64) string {
 	maxLit := strconv.FormatInt(maxBytes, 10)
 	var sb strings.Builder
@@ -102,7 +126,7 @@ func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, 
 	sb.WriteString("$__wcPrevCB = [System.Net.ServicePointManager]::ServerCertificateValidationCallback\n")
 	sb.WriteString("$__wcSkipTlsVerify = (" + skipVerifyExpr + ")\n")
 	sb.WriteString("$__wcIsCore = $PSVersionTable.PSEdition -eq 'Core'\n")
-	sb.WriteString("$__wcHandler = $null; $__wcClient = $null; $__wcResp = $null; $__wcStream = $null; $__wcFs = $null\n")
+	sb.WriteString("$__wcHandler = $null; $__wcClient = $null; $__wcResp = $null; $__wcStream = $null; $__wcFs = $null; $__wcReq = $null\n")
 	sb.WriteString("try {\n")
 	sb.WriteString("  if (-not $__wcIsCore) {\n")
 	sb.WriteString("    [System.Net.ServicePointManager]::SecurityProtocol = $__wcPrevProto -bor [System.Net.SecurityProtocolType]::Tls12\n")
@@ -113,6 +137,11 @@ func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, 
 	sb.WriteString("    Add-Type -AssemblyName System.Net.Http\n")
 	sb.WriteString("  }\n")
 	sb.WriteString("  $__wcHandler = New-Object System.Net.Http.HttpClientHandler\n")
+	// Manual redirects (#617): automatic following would replay
+	// DefaultRequestHeaders to any origin. MaxAutomaticRedirections is
+	// kept (harmless while AllowAutoRedirect is false) for parity with
+	// the manual loop's 5-redirect cap below.
+	sb.WriteString("  $__wcHandler.AllowAutoRedirect = $false\n")
 	sb.WriteString("  $__wcHandler.MaxAutomaticRedirections = 5\n")
 	sb.WriteString("  $__wcHandler.AutomaticDecompression = [System.Net.DecompressionMethods]::GZip -bor [System.Net.DecompressionMethods]::Deflate\n")
 	// Core: the native DangerousAcceptAnyServerCertificateValidator
@@ -132,17 +161,62 @@ func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, 
 	sb.WriteString("  $__wcClient = New-Object System.Net.Http.HttpClient($__wcHandler)\n")
 	sb.WriteString("  $__wcClient.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan\n")
 	sb.WriteString("  $__wcHasUA = $false\n")
+	sb.WriteString("  $__wcStripHeaders = $false\n")
+	// Reset $__wcHeaders so a previous call in the persistent REPL cannot
+	// leak its headers into this one — except when headersExpr IS
+	// $__wcHeaders (windows_file: the hashtable was just materialised
+	// from stdin by psFileAcquireStdinHeaders), where nulling it first
+	// would wipe the headers the assignment below is meant to keep.
+	if strings.TrimSpace(headersExpr) != "$__wcHeaders" {
+		sb.WriteString("  $__wcHeaders = $null\n")
+	}
 	if headersExpr != "" {
 		sb.WriteString("  $__wcHeaders = " + headersExpr + "\n")
+		// Only record whether the user configured a User-Agent here;
+		// headers are validated (TryAddWithoutValidation) per request
+		// in the redirect loop below, so an invalid header throws on
+		// the first hop exactly as DefaultRequestHeaders did before.
 		sb.WriteString("  foreach ($__wcKey in @($__wcHeaders.Keys)) {\n")
 		sb.WriteString("    if ($__wcKey -ieq 'User-Agent') { $__wcHasUA = $true }\n")
-		sb.WriteString("    if (-not $__wcClient.DefaultRequestHeaders.TryAddWithoutValidation([string]$__wcKey, [string]$__wcHeaders[$__wcKey])) { throw ('invalid HTTP header: ' + $__wcKey) }\n")
 		sb.WriteString("  }\n")
 	}
+	// Manual redirect loop (#617): a fresh HttpRequestMessage per hop so
+	// configured headers are only replayed while the origin (hostname)
+	// is unchanged and the scheme did not downgrade https -> http.
+	sb.WriteString("  try { $__wcCurrentUrl = [System.Uri](" + urlExpr + ") } catch { throw 'invalid source_url' }\n")
+	sb.WriteString("  for ($__wcRedirects = 0; $true; $__wcRedirects++) {\n")
+	sb.WriteString("    $__wcReq = New-Object System.Net.Http.HttpRequestMessage -ArgumentList @([System.Net.Http.HttpMethod]::Get, $__wcCurrentUrl)\n")
+	sb.WriteString("    if (-not $__wcStripHeaders -and $null -ne $__wcHeaders) {\n")
+	sb.WriteString("      foreach ($__wcKey in @($__wcHeaders.Keys)) {\n")
+	sb.WriteString("        if (-not $__wcReq.Headers.TryAddWithoutValidation([string]$__wcKey, [string]$__wcHeaders[$__wcKey])) { throw ('invalid HTTP header: ' + $__wcKey) }\n")
+	sb.WriteString("      }\n")
+	sb.WriteString("    }\n")
 	// Invoke-WebRequest sent a PowerShell User-Agent; endpoints that
-	// filter on UA must keep working (#572 review).
-	sb.WriteString("  if (-not $__wcHasUA) { $__wcClient.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'PowerShell') | Out-Null }\n")
-	fmt.Fprintf(&sb, "  $__wcResp = $__wcClient.GetAsync(%s, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()\n", urlExpr)
+	// filter on UA must keep working (#572 review). Sent when the user
+	// configured none, and also after a strip (the user's UA may itself
+	// be identifying; the generic default is not a secret). The two
+	// conditions are disjoint, so at most one fires per request.
+	sb.WriteString("    if (-not $__wcHasUA) { $__wcReq.Headers.TryAddWithoutValidation('User-Agent', 'PowerShell') | Out-Null }\n")
+	sb.WriteString("    if ($__wcStripHeaders -and $__wcHasUA) { $__wcReq.Headers.TryAddWithoutValidation('User-Agent', 'PowerShell') | Out-Null }\n")
+	sb.WriteString("    $__wcResp = $__wcClient.SendAsync($__wcReq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()\n")
+	sb.WriteString("    try { $__wcReq.Dispose() } catch {}\n")
+	sb.WriteString("    $__wcReq = $null\n")
+	sb.WriteString("    $__wcCode = [int]$__wcResp.StatusCode\n")
+	sb.WriteString("    if ($__wcCode -in 301,302,303,307,308) {\n")
+	sb.WriteString("      $__wcLoc = $__wcResp.Headers.Location\n")
+	sb.WriteString("      if ($null -eq $__wcLoc) { break }\n")
+	sb.WriteString("      if ($__wcRedirects -ge 5) { try { $__wcResp.Dispose() } catch {}; $__wcResp = $null; throw 'download exceeded maximum redirections (5)' }\n")
+	sb.WriteString("      $__wcNextUrl = [System.Uri]::new($__wcCurrentUrl, $__wcLoc)\n")
+	// PowerShell string comparison is case-insensitive, so the Host
+	// check folds case; Scheme is normalised lowercase by System.Uri.
+	sb.WriteString("      if ($__wcNextUrl.Host -ne $__wcCurrentUrl.Host -or ($__wcCurrentUrl.Scheme -eq 'https' -and $__wcNextUrl.Scheme -eq 'http')) { $__wcStripHeaders = $true }\n")
+	sb.WriteString("      try { $__wcResp.Dispose() } catch {}\n")
+	sb.WriteString("      $__wcResp = $null\n")
+	sb.WriteString("      $__wcCurrentUrl = $__wcNextUrl\n")
+	sb.WriteString("      continue\n")
+	sb.WriteString("    }\n")
+	sb.WriteString("    break\n")
+	sb.WriteString("  }\n")
 	sb.WriteString("  try {\n")
 	sb.WriteString("    if (-not $__wcResp.IsSuccessStatusCode) { throw ('download failed with HTTP ' + [int]$__wcResp.StatusCode + ' (' + $__wcResp.ReasonPhrase + ')') }\n")
 	sb.WriteString("    $__wcStream = $__wcResp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()\n")
@@ -171,6 +245,7 @@ func psInvokeDownload(urlExpr, headersExpr, skipVerifyExpr, outFileExpr string, 
 	// protocol set into the shared persistent process.
 	sb.WriteString("  [System.Net.ServicePointManager]::SecurityProtocol = $__wcPrevProto\n")
 	sb.WriteString("  [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $__wcPrevCB\n")
+	sb.WriteString("  if ($__wcReq) { try { $__wcReq.Dispose() } catch {} }\n")
 	sb.WriteString("  if ($__wcClient) { try { $__wcClient.Dispose() } catch {} }\n")
 	sb.WriteString("  if ($__wcHandler) { try { $__wcHandler.Dispose() } catch {} }\n")
 	sb.WriteString("}")

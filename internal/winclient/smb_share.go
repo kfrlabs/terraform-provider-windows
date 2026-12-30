@@ -203,6 +203,11 @@ function Get-SmbShareData([string]$Name) {
 #   so the share never passes through a state with no access.
 #   Phase 2 revokes every observed trustee that is not desired, including the
 #   Everyone:Read entry New-SmbShare creates by default.
+# Observed state tracks Allow and Deny ACEs independently per trustee
+# (#614): Windows allows both for the same account at once, and
+# collapsing them to one level silently dropped whichever ACE enumerated
+# first — Revoke/Unblock each cover only one type, so the hidden ACE
+# survived every apply while the plan showed converged.
 function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, [string[]]$Read, [string[]]$No) {
   $desired = @{}
   foreach ($p in @($Full)) {
@@ -232,42 +237,58 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
     $sid = ''
     try { $sid = Resolve-SmbShareSID $acct } catch { $sid = '' }
     if ([string]::IsNullOrEmpty($sid)) { $sid = 'NAME:' + $acct }
+    if (-not $observed.ContainsKey($sid)) {
+      $observed[$sid] = @{ name = $acct; allow = $null; deny = $false }
+    }
     $level = [string]$a.AccessRight
-    if ([string]$a.AccessControlType -eq 'Deny' -or $level -eq 'No') { $level = 'No' }
-    elseif ($level -ne 'Full' -and $level -ne 'Change' -and $level -ne 'Read') { $level = 'Custom' }
-    $observed[$sid] = @{ level = $level; name = $acct }
+    if ([string]$a.AccessControlType -eq 'Deny' -or $level -eq 'No') {
+      $observed[$sid].deny = $true
+    } elseif ($level -ne 'Full' -and $level -ne 'Change' -and $level -ne 'Read') {
+      $observed[$sid].allow = 'Custom'
+    } else {
+      $observed[$sid].allow = $level
+    }
   }
 
-  # Phase 1: grant-new-first.
+  # Phase 1: grant-new-first. A trustee whose correct-type ACE already
+  # matches is left alone only when the other type is also absent/correct
+  # (#614): a hidden Deny behind a correct Allow (or a hidden Allow
+  # behind a correct Deny) must be removed explicitly — Unblock for the
+  # Deny side, Revoke for the Allow side (F12) — before the matching
+  # grant/block is skipped.
   foreach ($sid in @($desired.Keys)) {
     $want = $desired[$sid]
-    if ($observed.ContainsKey($sid) -and $observed[$sid].level -eq $want.level) { continue }
-    if ($observed.ContainsKey($sid)) {
-      # Revoke follows the OBSERVED level, not the desired one: a level
-      # change is revoke-then-grant, and Revoke-SmbShareAccess silently
-      # ignores Deny ACEs (F12), so an observed Deny/No entry needs
-      # Unblock-SmbShareAccess while Allow entries keep Revoke.
-      if ($observed[$sid].level -eq 'No') {
-        Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
-      } else {
-        Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    $obs = $null
+    if ($observed.ContainsKey($sid)) { $obs = $observed[$sid] }
+    $allowOk = ($null -ne $obs -and $obs.allow -eq $want.level -and $want.level -ne 'No')
+    $denyOk = ($null -ne $obs -and $obs.deny -and $want.level -eq 'No')
+    if ($null -ne $obs) {
+      if ($obs.deny -and $want.level -ne 'No') {
+        Unblock-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
+      }
+      if ($null -ne $obs.allow -and -not $allowOk) {
+        Revoke-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
       }
     }
     if ($want.level -eq 'No') {
-      Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
-    } else {
+      if (-not $denyOk) {
+        Block-SmbShareAccess -Name $Name -AccountName $want.name -Force -ErrorAction Stop
+      }
+    } elseif (-not $allowOk) {
       Grant-SmbShareAccess -Name $Name -AccountName $want.name -AccessRight $want.level -Force -ErrorAction Stop
     }
   }
 
-  # Phase 2: revoke-stale. Revoke follows the observed level for the
-  # same reason as Phase 1 (F12): stale Deny/No entries need Unblock.
+  # Phase 2: revoke-stale. Both ACE types are removed where present
+  # (#614): Revoke covers the Allow side, Unblock the Deny side (F12).
   foreach ($sid in @($observed.Keys)) {
     if ($desired.ContainsKey($sid)) { continue }
-    if ($observed[$sid].level -eq 'No') {
-      Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
-    } else {
-      Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name -Force -ErrorAction Stop
+    $obs = $observed[$sid]
+    if ($null -ne $obs.allow) {
+      Revoke-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
+    }
+    if ($obs.deny) {
+      Unblock-SmbShareAccess -Name $Name -AccountName $obs.name -Force -ErrorAction Stop
     }
   }
 }
@@ -275,7 +296,12 @@ function Sync-SmbShareAccess([string]$Name, [string[]]$Full, [string[]]$Change, 
 
 // psSmbShareCreateBody pre-flights with Get-SmbShare (AlreadyExists carries
 // an import hint), refuses a missing share path, creates the share, then
-// converges the access list when it is managed.
+// converges the access list when it is managed. Managed creates never
+// pass through New-SmbShare's default Everyone:Read ACL (#613): desired
+// trustees are resolved before creation, the desired ACL (or the
+// restrictive -NoAccess Everyone placeholder for the all-empty managed
+// case) is passed to New-SmbShare itself, and a post-create sync failure
+// removes the just-created share before the error surfaces.
 // Placeholders: @@NAME@@, @@PATH@@, @@DESCRIPTION@@,
 // @@FOLDER_ENUMERATION_MODE@@, @@CACHING_MODE@@, @@CONCURRENT_USER_LIMIT@@,
 // @@ENCRYPT_DATA@@, @@FULL@@, @@CHANGE@@, @@READ@@, @@NO@@, @@MANAGE_ACCESS@@.
@@ -298,9 +324,85 @@ const psSmbShareCreateBody = `
       Emit-Err 'path_not_found' ('share path ' + $Path + ' does not exist on the target host or is not a directory') @{ name = $Name; path = $Path }
       return
     }
-    New-SmbShare -Name $Name -Path $Path -Description @@DESCRIPTION@@ -FolderEnumerationMode @@FOLDER_ENUMERATION_MODE@@ -CachingMode @@CACHING_MODE@@ -ConcurrentUserLimit @@CONCURRENT_USER_LIMIT@@ -EncryptData:$@@ENCRYPT_DATA@@ -ErrorAction Stop | Out-Null
+    $newShareParams = @{
+      Name = $Name
+      Path = $Path
+      Description = @@DESCRIPTION@@
+      FolderEnumerationMode = @@FOLDER_ENUMERATION_MODE@@
+      CachingMode = @@CACHING_MODE@@
+      ConcurrentUserLimit = @@CONCURRENT_USER_LIMIT@@
+      EncryptData = $@@ENCRYPT_DATA@@
+      ErrorAction = 'Stop'
+    }
     if ($@@MANAGE_ACCESS@@) {
-      Sync-SmbShareAccess -Name $Name -Full @@FULL@@ -Change @@CHANGE@@ -Read @@READ@@ -No @@NO@@
+      # Managed access (#613): resolve every desired trustee BEFORE the
+      # share exists, so an unresolvable principal (or a duplicate) fails
+      # the create with principal_not_found and nothing left behind.
+      # Resolution used to happen inside Sync, after New-SmbShare had
+      # already created the share with its default Everyone:Read ACL.
+      $seenSids = @{}
+      $fullList = @()
+      foreach ($p in @(@@FULL@@)) {
+        $sid = Resolve-SmbShareSID $p
+        if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
+        $seenSids[$sid] = $true
+        $fullList += Resolve-SmbShareDisplayName $sid $p
+      }
+      $changeList = @()
+      foreach ($p in @(@@CHANGE@@)) {
+        $sid = Resolve-SmbShareSID $p
+        if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
+        $seenSids[$sid] = $true
+        $changeList += Resolve-SmbShareDisplayName $sid $p
+      }
+      $readList = @()
+      foreach ($p in @(@@READ@@)) {
+        $sid = Resolve-SmbShareSID $p
+        if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
+        $seenSids[$sid] = $true
+        $readList += Resolve-SmbShareDisplayName $sid $p
+      }
+      $noList = @()
+      foreach ($p in @(@@NO@@)) {
+        $sid = Resolve-SmbShareSID $p
+        if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }
+        $seenSids[$sid] = $true
+        $noList += Resolve-SmbShareDisplayName $sid $p
+      }
+      # Born with the desired ACL: pass the managed sets to New-SmbShare
+      # itself so the share never carries the default Everyone:Read (not
+      # even transiently while Sync grants-first/revokes-last). The
+      # splat lists carry display names (SmbShare cmdlets reject raw SID
+      # spellings, F04 — the same conversion Sync applies before
+      # Grant/Block). Empty sets are omitted; the all-empty managed case
+      # gets an explicit restrictive placeholder (-NoAccess Everyone —
+      # a deny, never a read grant). Windows keeps that deny as the
+      # zero-access floor (revoking the last ACE leaves Everyone:Deny;
+      # lab-verified on LAB 202), so the sync's unblock is a no-op for
+      # it and the provider maps the lone floor deny back to an empty
+      # no_access state.
+      if ($fullList.Count -gt 0) { $newShareParams['FullAccess'] = $fullList }
+      if ($changeList.Count -gt 0) { $newShareParams['ChangeAccess'] = $changeList }
+      if ($readList.Count -gt 0) { $newShareParams['ReadAccess'] = $readList }
+      if ($noList.Count -gt 0) { $newShareParams['NoAccess'] = $noList }
+      if ($fullList.Count -eq 0 -and $changeList.Count -eq 0 -and $readList.Count -eq 0 -and $noList.Count -eq 0) {
+        $newShareParams['NoAccess'] = @((Resolve-SmbShareDisplayName 'S-1-1-0' 'Everyone'))
+      }
+    }
+    New-SmbShare @newShareParams | Out-Null
+    if ($@@MANAGE_ACCESS@@) {
+      try {
+        Sync-SmbShareAccess -Name $Name -Full @@FULL@@ -Change @@CHANGE@@ -Read @@READ@@ -No @@NO@@
+      } catch {
+        # Defence in depth (#613): a failed post-create sync must not
+        # leave the just-created share (with any partial ACL) behind as
+        # an exposed, untracked share that blocks the retry with
+        # already_exists — remove it, then surface the original error.
+        # (If the removal itself fails, the Go ADR-0012 partial-state
+        # re-read still finds and persists the share, tainted.)
+        try { Remove-SmbShare -Name $Name -Force -ErrorAction Stop } catch { }
+        throw
+      }
     }
     Emit-OK (Get-SmbShareData $Name)
   } catch {

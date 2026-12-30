@@ -469,7 +469,12 @@ type IISBindingState struct {
 // SiteName, Protocol, IPAddress, Port and HostHeader identify the binding
 // (all ForceNew on the provider side): Update never changes them and only
 // applies RequireSNI plus the certificate pair in place. A nil
-// RequireSNI means "unmanaged" (leave SslFlags untouched); a nil
+// RequireSNI means "unmanaged" on Update — on https the observed
+// SslFlags are kept bit-for-bit, unmanaged bits above bit 0 included
+// (#632, via the script-side sentinel in bindingScriptVars; on http
+// Update writes exactly the managed bit instead, nil -> 0); on Create
+// there is no observed binding to preserve from, so nil maps to 0 (no
+// SNI) and new bindings always get exactly 0/1. A nil
 // CertificateThumbprint means "no certificate change" on Update and "no
 // certificate" on Create. CertificateStoreName is honoured only alongside
 // a thumbprint (default "My").
@@ -574,6 +579,29 @@ type WindowsIISBindingClient interface {
 	// Update applies only the in-place fields (RequireSNI plus the
 	// certificate pair) to the named binding and returns the read-back
 	// state. A missing site or binding yields site_not_found/not_found.
+	// On https, unmanaged SslFlags bits above bit 0 are preserved
+	// from the observed binding (#632) and a nil RequireSNI leaves
+	// SslFlags bit-for-bit unchanged; on http exactly the managed bit
+	// is written (nil -> 0); keep-mode SNI-flip migration likewise
+	// re-binds under the derived flags. Certificate tri-state
+	// contract (#690): in.CertificateThumbprint nil means keep on
+	// Update (no certificate change: the bound SslBinding is left
+	// intact, except that an SNI-bit flip re-binds the observed old
+	// pair under the new sslcert key and verifies it fail-loud) and
+	// detach-equivalent on Create (a fresh binding binds nothing); a
+	// pointer to "" (or whitespace only) means explicit detach, which
+	// clears the HTTP.sys entry before the re-add and is refused on
+	// https (#661, except the certless hostile-SNI shape); a pointer
+	// to a thumbprint means bind ((re-)bind the configured pair).
+	// Hostile scan provenance: the #632 guard still aborts an https
+	// update before any change when the $mine sslFlags/certificateHash
+	// getters threw the hostile Value-range family; for the remaining
+	// (non-hostile-family) getter throws, a keep-mode update whose old
+	// pair is unproven resolves it under the OLD endpoint shape before
+	// any mutation and fails loud (unknown, keep-old-pair-resolution)
+	// when it cannot be verified (#690 review loop 2) — such flips go
+	// through replacement (delete plus create); scan-defaulted values
+	// never drive migration, pure-skip or the read-back fail-loud gate.
 	Update(ctx context.Context, in IISBindingInput) (*IISBindingState, error)
 
 	// Delete removes the certificate binding (when https) and then the

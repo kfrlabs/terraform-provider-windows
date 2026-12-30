@@ -146,11 +146,11 @@ func (r *windowsCapabilityResource) Schema(ctx context.Context, _ resource.Schem
 				// must surface as a Read-time error diagnostic, never as
 				// plan-time schema rejection.
 				Computed:    true,
-				Description: "Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending.",
+				Description: "Observed State from Get-WindowsCapability: Installed, NotPresent, Staged, InstallPending or UninstallPending. When the prior state is a known non-Installed state with `restart_pending=false`, the next plan forces an in-place update that re-attempts the idempotent install (the status attributes are planned unknown), so the plan stays non-empty until the capability reaches Installed or the update fails retryably; no update is forced while `restart_pending=true` (reboot the host out-of-band to clear the flag) or when the prior status is null/unknown. Forcing keys off the prior state, so `terraform plan -refresh=false` does not trigger forcing for host-side changes not yet refreshed; if the persisted prior state already qualifies, forcing still applies.",
 			},
 			"restart_pending": schema.BoolAttribute{
 				Computed:    true,
-				Description: "True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). The provider never reboots automatically.",
+				Description: "True when the last Add/Remove result reported RestartNeeded or the OS exposes a pending-reboot flag (Component Based Servicing RebootPending, WindowsUpdate RebootRequired, or PendingFileRenameOperations probe). These probes are host-global, not per-capability: an unrelated or persistent host reboot flag keeps this true for every capability on the host. The provider never reboots automatically. While `restart_pending=true` no convergence update is forced (the plan can stay empty until the reboot is cleared); once it clears to false on a non-Installed capability, the next refreshed plan forces the re-attempt described under `install_state` (`terraform plan -refresh=false` does not trigger forcing for host-side changes not yet refreshed; if the persisted prior state already qualifies, forcing still applies). A config change still plans an update, and a taint/`-replace` still forces replacement, regardless of this flag — the apply path does not gate on `restart_pending` — so forcing such a change is the operator escape hatch when the host flag will not clear.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -218,6 +218,55 @@ func (r *windowsCapabilityResource) ConfigValidators(_ context.Context) []resour
 	return []resource.ConfigValidator{capabilityConfigValidator{}}
 }
 
+// capabilityNeedsConvergence reports whether the prior (post-refresh)
+// state is a non-Installed state that no reboot is pending for (#622).
+// Create may legitimately persist Staged paired with restart_pending=true
+// (DISM awaiting a reboot to finish the install, plus the reboot warning);
+// that state must NOT force an update — re-running Add while the restart
+// is still pending can only conflict with CBS, and the empty plan is
+// correct until the operator reboots. Once the restart clears, Read
+// refreshes the same Staged state with restart_pending=false and the
+// first plan must re-attempt the idempotent install instead of reporting
+// "No changes" forever. The same applies to any transitional state
+// persisted without a pending restart (InstallPending/UninstallPending
+// kept by Read while CBS settles): forcing Update makes the winclient
+// either finish the install or fail retryably (its apply path already
+// refuses pending states and errors on a Staged result with no restart
+// pending), never a silent empty plan. NotPresent should not persist
+// (Read removes the resource), but forcing convergence for it is the
+// correct behaviour under -refresh=false. Null/unknown guards neither
+// force nor suppress: an unobserved status (e.g. a freshly imported
+// state not yet refreshed) carries no evidence of non-convergence.
+func capabilityNeedsConvergence(state windowsCapabilityModel) bool {
+	if state.InstallState.IsNull() || state.InstallState.IsUnknown() {
+		return false
+	}
+	if state.RestartPending.IsNull() || state.RestartPending.IsUnknown() ||
+		state.RestartPending.ValueBool() {
+		return false
+	}
+	switch winclient.CapabilityInstallState(state.InstallState.ValueString()) {
+	case winclient.CapabilityInstallStateStaged,
+		winclient.CapabilityInstallStateInstallPending,
+		winclient.CapabilityInstallStateUninstallPending,
+		winclient.CapabilityInstallStateNotPresent:
+		return true
+	}
+	return false
+}
+
+// markCapabilityStatusUnknown blanks the host-observed computed attributes
+// that Update recomputes to (known after apply). A computed attribute
+// planned unknown against a known prior state makes the plan non-empty,
+// so Update re-runs; Update then persists the observed values (mirrors
+// windows_winget_package ModifyPlan).
+func markCapabilityStatusUnknown(plan *windowsCapabilityModel) {
+	plan.DisplayName = types.StringUnknown()
+	plan.Installed = types.BoolUnknown()
+	plan.InstallState = types.StringUnknown()
+	plan.RestartPending = types.BoolUnknown()
+}
+
 // ModifyPlan folds a planned name that differs from the state name only by
 // case back to the state spelling: name is RequiresReplace, so a case-only
 // config spelling ("openssh.server~~~~0.0.1.0" vs state
@@ -231,6 +280,26 @@ func (r *windowsCapabilityResource) ConfigValidators(_ context.Context) []resour
 // folded plan equal the prior state and the plan empty — but ONLY when no
 // other configured attribute changes; otherwise the plan flows through
 // untouched so Update persists the config spelling.
+//
+// ModifyPlan also forces convergence for a persisted non-Installed state
+// with no restart pending (#622, see capabilityNeedsConvergence): the
+// status attributes are pure Computed and nothing else in the plan can
+// differ for an unchanged config, so without this the accepted
+// Staged+restart_pending state is a fixed point — after the reboot clears
+// restart_pending, every plan stays empty with installed=false forever.
+// Marking the recomputed status attributes unknown (mirrors
+// windows_winget_package) makes the next plan a non-empty update whose
+// Update re-runs the idempotent winclient install (a pre-check Staged
+// re-runs Add; it neither skips nor spuriously errors). Installed state,
+// and non-Installed state still awaiting its reboot
+// (restart_pending=true), force nothing and keep the empty plan. The
+// check keys off the prior state however it was obtained, so an imported
+// capability whose first Read reports Staged/restart_pending=false gets
+// the same forced update. The convergence check runs independently of
+// the name-fold guards (an unknown planned name must not suppress it)
+// and composes with the fold: a case-only name on a converging resource
+// still folds to the state spelling, so the forced plan is an update,
+// not a replacement.
 func (r *windowsCapabilityResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return // create / destroy
@@ -241,33 +310,46 @@ func (r *windowsCapabilityResource) ModifyPlan(ctx context.Context, req resource
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if plan.Name.IsNull() || plan.Name.IsUnknown() ||
-		state.Name.IsNull() || state.Name.IsUnknown() {
+	converge := capabilityNeedsConvergence(state)
+
+	// Case-only fold eligibility: both names known, differing only by
+	// case, and no other configured attribute changing (unknown counts
+	// as changing — a pending real change must keep the config-spelled
+	// name in the plan so Update persists it into state).
+	foldCaseOnlyName := !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!state.Name.IsNull() && !state.Name.IsUnknown() &&
+		plan.Name.ValueString() != state.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) &&
+		!plan.Source.IsUnknown() && !state.Source.IsUnknown() &&
+		plan.Source.Equal(state.Source) &&
+		!plan.LimitAccess.IsUnknown() && !state.LimitAccess.IsUnknown() &&
+		plan.LimitAccess.Equal(state.LimitAccess)
+	if foldCaseOnlyName {
+		// Full fold: restore the name AND the pure-Computed values from
+		// state (core blanked them on the RequiresReplace trigger); the
+		// folded plan then equals the prior state and is empty — unless
+		// the prior state itself has not converged, in which case the
+		// status attributes are marked unknown so the folded plan is a
+		// (non-replacing) update instead.
+		plan.Name = state.Name
+		plan.DisplayName = state.DisplayName
+		plan.Installed = state.Installed
+		plan.InstallState = state.InstallState
+		plan.RestartPending = state.RestartPending
+		plan.ID = state.ID
+		if converge {
+			markCapabilityStatusUnknown(&plan)
+		}
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 		return
 	}
-	if plan.Name.ValueString() == state.Name.ValueString() ||
-		!strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) {
-		return // identical or genuine rename: flows through untouched
+	if converge {
+		markCapabilityStatusUnknown(&plan)
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 	}
-	// Case-only difference. Fold ONLY when no other configured attribute
-	// changes (unknown counts as changing): a pending real change must keep
-	// the config-spelled name in the plan so Update persists it into state.
-	if plan.Source.IsUnknown() || state.Source.IsUnknown() ||
-		!plan.Source.Equal(state.Source) ||
-		plan.LimitAccess.IsUnknown() || state.LimitAccess.IsUnknown() ||
-		!plan.LimitAccess.Equal(state.LimitAccess) {
-		return
-	}
-	// Full fold: restore the name AND the pure-Computed values from state
-	// (core blanked them on the RequiresReplace trigger); the folded plan
-	// then equals the prior state and is empty.
-	plan.Name = state.Name
-	plan.DisplayName = state.DisplayName
-	plan.Installed = state.Installed
-	plan.InstallState = state.InstallState
-	plan.RestartPending = state.RestartPending
-	plan.ID = state.ID
-	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+	// Otherwise (identical name, genuine rename, pending config change,
+	// unobserved status, Installed, or restart still pending) the plan
+	// flows through untouched.
 }
 
 // ImportState lets `terraform import windows_capability.foo OpenSSH.Server~~~~0.0.1.0`
@@ -344,7 +426,9 @@ func (r *windowsCapabilityResource) Create(ctx context.Context, req resource.Cre
 // persisting a fabricated NotPresent state under the configured name,
 // while a real-Name NotPresent is ordinary drift. Transitional states
 // (Staged/InstallPending/UninstallPending) keep the resource with
-// installed=false so a settling CBS operation stays visible.
+// installed=false so a settling CBS operation stays visible; ModifyPlan
+// forces a fresh update for such a kept state once restart_pending
+// clears (#622), so keeping it here cannot trap an empty plan.
 func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsCapabilityModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -397,9 +481,12 @@ func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadR
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
-// Update applies in-place convergence. Name is ForceNew, so only
-// source/limit_access changes reach Update; the winclient re-runs the
-// idempotent install (a no-op when the capability is already installed).
+// Update applies in-place convergence. Name is ForceNew, so
+// source/limit_access changes reach Update — as does a ModifyPlan-forced
+// convergence update (#622) for a persisted non-Installed state with no
+// restart pending, even though the config is unchanged. The winclient
+// re-runs the idempotent install either way (a no-op when the capability
+// is already installed, a fresh Add when it is merely Staged).
 func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, prior windowsCapabilityModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)

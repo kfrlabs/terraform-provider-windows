@@ -51,6 +51,365 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_iis_binding` (#690): the certificate tri-state is now
+  threaded into the Update script as `$ThumbMode`
+  (`keep` / `detach` / `bind`) alongside `$Thumb`, instead of
+  collapsing a nil thumbprint and an explicit empty thumbprint into
+  the same empty `$Thumb`. Behaviour change: an Update dispatched
+  with no thumbprint (nil, keep mode) now leaves any certificate
+  bound on the host in place — it skips the HTTP.sys SslBinding
+  detach-clear and reports the observed bound thumbprint/store —
+  where previously it could silently detach the certificate by
+  accident. Keep is pure-skip only while the SNI bit is unchanged:
+  an SNI flip changes the HTTP.sys sslcert key (`ipport` <->
+  `hostnameport`), so keep then re-binds the observed old
+  certificate under the new key and fails loud at read-back if an
+  https binding that had a certificate verifies certless, instead
+  of succeeding without one. On the hostile-header https read-back
+  path a scan-defaulted empty thumbprint is never reported as
+  observed: the bound pair is verified through a
+  `netsh http show sslcert` scrape or the update fails loud. When
+  the scan getters threw (non-hostile-family errors; the hostile
+  Value-range family still aborts at the #632 guard below), so the
+  old pair is unproven, an https keep resolves the old pair under the old
+  endpoint before any mutation (scraping both old keys); ambiguous,
+  incomplete or conflicting evidence fails loud with no change
+  made. At the Terraform layer a known hostile header's in-place
+  `require_sni`/certificate changes go through replacement (delete
+  plus create); a hostile keep-mode SNI flip that reaches an
+  in-place update anyway (for example with an unknown plan header)
+  and whose old pair cannot be verified fails loud before any
+  change, rather than deciding from defaulted scan values. An
+  explicit empty thumbprint still detaches where that is legal
+  (the certless hostile-SNI https shape), and detaching the last
+  certificate from a plain https binding is still refused before
+  dispatch (#661). No configuration or state migration is
+  required: at the Terraform layer an omitted
+  `certificate_thumbprint` with a thumbprint in prior state still
+  reconciles as an explicit detach (and is refused on plain https),
+  so existing configurations are unaffected. Known limit: `http`
+  bindings do not observe HTTP.sys-only certificates, so an
+  out-of-band certificate present only in HTTP.sys on an `http`
+  binding may not surface as drift in plan.
+  An https update whose scan getters threw the hostile-header
+  Value-range family still fails loud at the earlier #632 guard
+  (never deriving SslFlags from fabricated values), and keep-mode
+  SNI-flip migration preserves unmanaged SslFlags bits above bit 0
+  exactly like bind/detach updates.
+- `windows_firewall_rule` (#633): a rule created (or updated) on the host is
+  no longer orphaned when the follow-up read-back fails. When the
+  `New-`/`Set-NetFirewallRule` script succeeds but the read fails or reports
+  the rule absent, Create/Update now return a synthetic state projected from
+  the desired input together with a wrapped read-back error (the original
+  error kind preserved and reachable via the cause chain), so the provider's
+  ADR-0012 partial-failure branch persists it — tainted on create, partial
+  state on update — instead of dropping it from state. The projection fills
+  unset fields with the host defaults the read pipeline normalises to
+  (`[Any]` lists, `Any` protocol/program/service/interface type, `Block`
+  edge traversal, `enabled = true`); the next refresh Read reconciles the
+  observed values. A read-back reporting the rule absent is now an explicit
+  `not_found` read-back error, never a `(nil, nil)` success, and the provider
+  handlers guard a `(nil, nil)` client result with an error diagnostic
+  instead of panicking. Failures before the mutating script succeeds
+  (validation, read-only policy store, management-path guard,
+  `already_exists`, script errors) still return no state and persist nothing.
+  No new error kind and no attribute schema change; the resource
+  documentation now spells out this partial-failure behaviour (projected
+  synthetic state on post-script read-back failure, no state on
+  pre-script/mutation-script failures).
+- `windows_iis_binding` (#632): an in-place https update (certificate
+  rotation or `require_sni` toggle) no longer rewrites `SslFlags` from
+  `require_sni` alone. The re-added binding derives its flags from the
+  observed value — only bit 0 (`require_sni`) is replaced, unmanaged
+  bits above it (e.g. the central-certificate-store bit) are preserved,
+  so `sslFlags=3` stays `3` and toggling `require_sni` off yields `2`,
+  not `0`; a nil (unknown-at-plan) `require_sni` on https leaves the
+  flags bit-for-bit unchanged. Preservation is https-only: an in-place
+  http update writes exactly the managed bit (nil maps to `0`) rather
+  than preserving out-of-band http bits. If the `sslFlags` or
+  certificate getters of an https binding fail with the hostile
+  Value-range family, the update now fails loud before mutating
+  anything instead of deriving the re-add flags from a fabricated `0`.
+  A hostile host header still forces delete+create replacement, which
+  recreates the binding with exactly the managed bit and therefore
+  resets unmanaged bits (disclosed in the plan warning). Create still
+  writes exactly `0`/`1`. The resource deliberately exposes no
+  computed `ssl_flags` attribute: the full observed `sslFlags` value
+  remains available read-only via the `windows_iis_binding` data
+  source (`ssl_flags`).
+- `windows_local_group_member` (#631): the group SID is no longer
+  interpolated raw into the WQL `-Filter "SID='…'"` strings of the
+  tier-2 (CIM) and tier-3 (`net localgroup`) member-enumeration
+  fallbacks. The SID is WQL-escaped host-side (backslash, then single
+  quote) and, defence in depth, List/Get/Add/Remove now syntax-validate
+  their SID arguments Go-side with the shared member-SID validator,
+  rejecting a malformed or quote-bearing SID derived from state or an
+  import ID as `invalid_input` before any dial. Valid SIDs (including
+  well-known, capability, hex-authority and lowercase forms) are
+  unaffected.
+- Provider `active_directory` block (#630): the shared AD error
+  classifier no longer treats a bare `1326` digit sequence as a logon
+  failure. `\b1326\b` (mirroring the domain-membership classifier)
+  matches only a standalone Win32 1326 token, so messages embedding
+  the digits in an identity (`CN=svc-13260`), a longer number
+  (`21326`) or a host name (`dc1326`) now fall through to their correct
+  kind (e.g. `not_found`) instead of claiming `authentication_failed`;
+  `error 1355` / `error 1753` gained the same trailing word boundary.
+  Genuine logon-failure wording, a standalone `1326` and `0x8007052e`
+  still classify as `authentication_failed`.
+- `windows_file_acl` (#629): duplicate `access_rule` detection no
+  longer keys on the raw identity spelling. Well-known trustee
+  spellings (`BUILTIN\Administrators`, `Administrators`,
+  `S-1-5-32-544`, `SYSTEM`, `Everyone`, ...) canonicalise to one SID
+  key Go-side at plan time, and the Set script additionally resolves
+  every identity to its SID host-side and rejects same-SID duplicates
+  (same type/inheritance/propagation) before mutating the DACL — so
+  two spellings of one trustee can no longer silently union their
+  rights via `AddAccessRule`. Rules for the same trustee that differ
+  in type, inheritance or propagation remain legitimate distinct ACEs.
+- `windows_hostname` (#628): the casing contract is now explicit —
+  name comparison stays case-insensitive (EC-2) and the exact casing
+  of the host name is not managed, because Windows canonicalizes
+  NetBIOS names and the provider cannot distinguish that from an
+  out-of-band case-only rename. A case-only rename is accepted drift
+  (state keeps the prior spelling, `pending_name` carries the
+  live spelling while `current_name` keeps the active one until a
+  reboot, no corrective rename is planned), but
+  refresh now emits a warning when the live pending spelling differs
+  from state only by case and is not Windows' canonical uppercase
+  form, so the divergence is observable. The normal F01 path
+  (lowercase config, uppercase host read-back) remains warning-free
+  with an empty plan.
+- Provider `active_directory` block (#627): the AD service password is
+  now rejected at plan time (and at Configure for the
+  `WINDOWS_AD_PASSWORD` fallback) when it contains carriage return or
+  line feed characters. The password is streamed on stdin and read
+  host-side with `ReadLine()`, so a line break — typically a trailing
+  newline from an untrimmed secret file — used to silently truncate
+  it and surface later as an opaque AD `authentication_failed`. The
+  diagnostic suggests `trimspace()` for `file()`-sourced values and
+  never echoes the secret; clean passwords (spaces and punctuation
+  included) are accepted unchanged.
+- `windows_scheduled_task` / `windows_service` (#626): refresh no
+  longer treats a failed host read as "does not exist". The scheduled
+  task read only maps a genuine not-found (`ObjectNotFound` CIM query)
+  to absence, and the service read now runs `Get-Service
+  -ErrorAction Stop`, mapping only the genuine not-found signatures to
+  absence and erroring on anything else. A transient Task Scheduler,
+  SCM or RPC failure during plan now returns an error diagnostic
+  and preserves prior state instead of silently dropping the resource
+  and proposing a recreate. Genuine deletions are still detected as
+  absence and removed from state (EC-2).
+- `windows_scheduled_task` (#625): changing `principal.user_id` (or
+  switching `principal.logon_type` to `Password`) without bumping
+  `password_wo_version` used to re-register the task passwordlessly
+  when the resulting logon type is `Password`, silently dropping the
+  stored credential bound to the prior identity. Such identity changes
+  now fail closed before any host change, asking
+  for a `password_wo_version` bump with the new principal's password.
+  Unrelated updates with an unchanged principal still succeed without
+  resending the password, and a case-only respelling of `user_id` is
+  the same identity and needs no bump.
+- `windows_service` (#624): every update used to re-apply the service
+  account with `sc.exe config obj=` and no password for non-built-in
+  accounts, which could clear the stored credential. An unchanged
+  `service_account` is now omitted from updates that send no password,
+  so unrelated changes (for example a description-only update) leave
+  the stored account and credential untouched. Changing
+  `service_account` to a non-built-in account without sending a
+  password (`service_password_wo` with a `service_password_wo_version`
+  bump, or a changed legacy `service_password`) now fails closed
+  before any host change, and the winclient refuses to apply a
+  non-built-in account passwordlessly on create and update
+  (`invalid_parameter`) before any service is created or mutated.
+  Changing the account to a built-in account (`LocalSystem`,
+  `NT AUTHORITY\*`) still needs no password. Configurations that
+  change `service_account` to a non-built-in account must now supply
+  its password on the same apply.
+- `windows_legacy_package` (#623): a user-supplied `log_path` that
+  already exists on the host (for `exe`, a `.out`/`.err` sibling too,
+  or a directory at `log_path`) now fails closed with
+  `invalid_parameter` before the installer runs and is left untouched,
+  instead of being overwritten (MSI `/l*v`, the EXE stdout/stderr
+  redirects and the merge write) and deleted after a successful run.
+  Remove or rename the existing path (for example a log retained by a
+  previous failed run) or choose a different `log_path`, then re-apply.
+  Auto-generated log paths under `$env:TEMP\windows_legacy_package`
+  are unchanged, including deletion of the verbose — potentially
+  secret-bearing — log after a successful run unless `keep_log` is
+  set.
+- `windows_capability` (#622): a capability accepted as `Staged` with
+  `restart_pending=true` (DISM awaiting a reboot to finish the install)
+  no longer traps Terraform in a permanent empty plan with
+  `installed=false` once the reboot clears the flag. The status
+  attributes are pure Computed and nothing else could differ for an
+  unchanged configuration, so every subsequent plan reported
+  "No changes". ModifyPlan now forces convergence: when the prior
+  state is a known non-Installed state (`Staged`, `InstallPending`,
+  `UninstallPending` or `NotPresent`) with `restart_pending=false`,
+  the host-observed status attributes (`display_name`, `installed`,
+  `install_state`, `restart_pending`) are planned unknown, making the
+  next plan a non-empty in-place update whose Update re-runs the
+  idempotent install — reaching Installed or failing retryably
+  (for example `transitional_state` while CBS is still busy, or
+  `install_failed` for a Staged result with no restart pending),
+  never a silent empty plan while `installed=false`. Installed
+  state, and any state still awaiting its reboot
+  (`restart_pending=true`), force nothing, so no perpetual diff is
+  manufactured while a restart is pending; a null/unknown or
+  unenumerated prior status likewise never forces. A case-only
+  `name` spelling still folds to the state spelling, so a forced
+  convergence plan is an update, not a replacement. The provider
+  still never reboots the host automatically. No configuration
+  change is required.
+- `windows_eventlog` (#621): destroy with `restore_on_destroy` now
+  verifies the restore read-back against the captured snapshot —
+  maximum size (tolerating host rounding), retention/`LogMode`,
+  enabled and log file path (tolerating `%SystemRoot%` expansion) —
+  mirroring the apply verification, instead of reporting success on
+  write+readback alone. If the host does not reflect the captured
+  values (for example a Group Policy refresh races `SaveChanges`),
+  destroy fails with an `unknown` error carrying `policy_override`
+  in its context and the resource and its snapshot remain in state
+  for a retry, instead of silently discarding the snapshot. No
+  configuration change is required.
+- `windows_power_plan` (#620): when `create_if_missing` duplicated a
+  plan and a later apply step failed (writing setting values,
+  activation or verification), the duplicated plan was orphaned on
+  the host and repeated failing applies accumulated copies. Settings
+  are now resolved before duplication, and any script-reported
+  failure after duplication deletes the duplicated plan again —
+  restoring the previously active plan first when the duplicate was
+  already activated. If that cleanup fails, the error reports
+  `duplicated_plan_guid` and the provider makes a further best-effort
+  attempt to delete the plan when inactive; on an update the GUID is
+  also recorded in private state so destroy can delete it when
+  inactive, unless a previously recorded duplicated plan still
+  exists and could not be confirmed gone, in which case the earlier
+  GUID stays recorded and the new GUID remains only in the error
+  for manual removal. On a first create the GUID cannot persist in
+  private state (no state exists yet), so it can be removed manually with
+  `powercfg /delete <guid>` once inactive. A transport timeout or
+  cancellation mid-script cannot be cleaned up by the script; check
+  `powercfg /list` afterwards and delete any orphaned duplicate
+  manually. No configuration change is required.
+- `windows_partition` (#619): a Create that fails after the partition
+  was created (for example applying `is_hidden`/`is_active`) now
+  deletes the just-created partition again instead of orphaning it
+  untracked, so an immediate retry is not blocked by a consumed
+  letter/extent. If the rollback also fails, the error reports both
+  failures and identifies the orphaned partition (disk, key, letter,
+  offset, size) for manual removal or re-import. No configuration
+  change is required.
+- `windows_directory` (#618): attribute handling is now a masked
+  read-modify-write over the managed bits (hidden/readonly/system)
+  instead of rebuilding the attribute set from scratch, so unmanaged
+  attributes (e.g. archive, not-content-indexed) set outside Terraform
+  are no longer silently cleared on every create/adopt/update;
+  `SetAttributes` is skipped entirely when the managed bits already
+  match. Reads also no longer materialise the full child array just
+  to count it: `item_count`/`exists_children` now stream
+  `EnumerateFileSystemInfos()` with an O(1) counter, and the delete
+  path probes only the first entry before rejecting a non-empty
+  directory.
+- `windows_file` (#618, sibling of the `windows_directory` fix above):
+  `Set-FileAttrs` applies the same masked read-modify-write over its
+  five managed bits (archive/hidden/readonly/system/temporary),
+  preserving unmanaged bits (e.g. not-content-indexed) that the old
+  from-scratch rebuild cleared on every write; `Normal` is stripped
+  when combined with any other bit, as it is only valid on its own.
+- `windows_file` (#617): `source_url` userinfo is now rejected at plan
+  time (credentials belong in `source_url_headers`), and download errors
+  are redacted to scheme+host+path in both `download_on` modes — including
+  wrapped `*url.Error` and third-URL (`Location`-parse) scrubbing.
+  Configured `source_url_headers` are stripped monotonically on
+  cross-hostname or https->http downgrade redirects in both modes (a
+  redirect that only changes the port on the same hostname keeps them);
+  target-side downloads now follow redirects manually per-request.
+  Sibling `windows_legacy_package` likewise rejects `source_url`
+  userinfo and redacts its download error context.
+- `windows_net_ip_address` (#616): Create/Update now refuse a new or
+  widened address whose connected prefix would cover the SSH client IP
+  and win route selection over the current management route
+  (`management_path_at_risk`), diverting the return path onto the wrong
+  interface (or on-link delivery where a gateway route carried it). An
+  unparsable current route (or invalid client IP) with a covering
+  candidate fails closed as `management_path_unknown`.
+  `unsafe_skip_management_check = true` bypasses the guard. Delete is
+  deliberately unchanged in #616: the exact-address check still
+  protects the management address itself, but deleting the sole owner
+  of a connected route that `Find-NetRoute` selected could drop the
+  SSH session mid-delete (recoverable — the server IP is untouched,
+  reconnect works, and deleting a gone address is a no-op success); a
+  route-owner delete guard mirroring `windows_net_route` is a
+  follow-up outside #616 scope.
+- `windows_iis_app_pool` (#615): app-pool create/update/delete now hold
+  the global IIS write lock like site/binding writes, so parallel applies
+  no longer race on applicationHost.config; lock-wait timeout surfaces as
+  `config_locked`. The lock is in-process only — external writers
+  (appcmd, IIS Manager, other provider processes) can still race, and the
+  existing flake retry is retained for that case.
+- `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
+  and Deny ACEs independently per trustee. Windows allows both for the
+  same account at once; the old SID → single-level observed map kept
+  only the last ACE enumerated, so convergence could declare the ACL
+  correct while a hidden ACE survived forever — a blocked user still
+  allowed (residual Allow behind the Deny) or an allowed user still
+  denied. Phase 1 now removes the wrong-type ACE explicitly (Unblock
+  for a Deny that should not be there, Revoke for an Allow that should
+  not be there) without disturbing a correct ACE of the other type,
+  and phase 2 removes both types for stale trustees.
+- `windows_smb_share` (#613): a managed share is no longer exposed with
+  `New-SmbShare`'s default `Everyone:Read` grant during creation.
+  Desired trustees are resolved before the share exists (an
+  unresolvable principal fails with `principal_not_found` and leaves
+  nothing behind), the share is born with the desired ACL passed to
+  `New-SmbShare` itself, and a failed post-create sync removes the
+  just-created share instead of leaving an exposed, untracked share
+  that blocks retries with `already_exists`. The effectively-empty
+  managed case (every set empty or omitted) is created with a
+  restrictive `Everyone` deny placeholder and ends with that lone deny
+  ACE — Windows cannot carry a zero-ACE ACL (revoking the last ACE
+  leaves `Everyone:Deny`, lab-verified), so the provider maps the
+  floor entry to an empty `no_access` state while `observed_access`
+  still shows `Everyone:No`. Unmanaged mode is unchanged (documented
+  `Everyone:Read` default with its plan warning).
+- `windows_certificate` (#612): destroy no longer deletes a private key
+  that another certificate still uses. With `delete_private_key = true`
+  (default), the remove path now scans every enumerable store in both
+  locations for a keyed certificate sharing the target's persisted key
+  container (same public key and container identity, or an unobservable
+  identity — the #686 create-side semantics, restricted to CNG
+  identities for the distinct-container exemption because legacy-CSP
+  deletion is modulus-global; a same-key certificate backed by a
+  distinct CNG container does not block deletion). When a
+  survivor exists the store entry is still removed, the shared key
+  container is kept, and destroy warns naming the surviving
+  certificate(s) so the second certificate is not silently left
+  keyless. A scan failure fails destroy before anything is deleted.
+  Previously the key container was deleted unconditionally whenever the
+  target certificate had a private key.
+- Provider `active_directory` block (#611): the ADR-0015 empty-string
+  opt-out is now reachable for `server` and `username`. Their
+  `LengthAtLeast(1)` schema validators rejected `""` at plan time, so an
+  aliased provider could not drop the inherited `WINDOWS_AD_SERVER` /
+  `WINDOWS_AD_USERNAME` fallback (and `password = ""` alone only turned
+  inheritance into a credential-pairing error). Both validators are
+  removed, mirroring `password` (#552 precedent): setting any attribute
+  to `""` blocks its environment fallback; `""`/`""` runs without a
+  second-hop credential, while a genuinely half-set credential still
+  fails the pairing check. No configuration change is required unless
+  you adopt the opt-out.
+- `windows_disk` / `windows_partition` / `windows_volume` (#610): the pagefile/crash-dump
+  placement guard (`Test-DiskProtected`) now fails closed as documented.
+  Drive letters are read from the `Get-Partition` object itself
+  (`DriveLetter` / `AccessPaths`) instead of a per-partition `Get-Volume`
+  call whose empty catch swallowed real storage failures as "partition
+  has no drive letter", which could let a mutation proceed against a disk
+  hosting the active pagefile or crash-dump target. Letter-less
+  partitions (EFI/MSR/RAW) contribute no letter; any genuine probe
+  failure propagates to the guard's fail-closed path. No configuration
+  change is required.
 - `windows_dsc_resource` (#689): the write-only secret channel is now
   generalised by value shape. New `properties_wo_int`,
   `properties_wo_int_list`, `properties_wo_bool`, `properties_wo_bool_list`

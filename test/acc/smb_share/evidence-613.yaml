@@ -1,0 +1,44 @@
+issue: 613
+resource: windows_smb_share
+tier: A
+tested_commit: 9ed55e8ccc5a0f3741b84da8cf8401b19034ab52
+branch: fix/issue-613-2612282017
+run_id: "2612282015"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: Windows Server 2025 Standard (LAB-WIN-01), PowerShell 5.1
+  terraform_version: not recorded in run wrapper (dev_overrides binary built from tested_commit)
+  setup_note: "LAB 202 verified read-only 2026-12-28 evening (sshd Running, disk repaired 40.6GB free, no reboot pending); provider handshake from LAB 201 proven by the run itself. Own run folders on 201 only (acc\\smb_share\\2612282015); no reaper run (shared controller with #687 session)."
+  scenario: test/acc/smb_share/regress-613-managed-create-never-everyone/ (lab copies per leg)
+  host_diagnostics: "Born-ACL shapes probed host-side on LAB 202: bare New-SmbShare = {Everyone:Read Allow}; -FullAccess BUILTIN\\Administrators = {Administrators:Full Allow} only; only -NoAccess BUILTIN\\Users = {Users:Deny Full} only (no Everyone:Read); revoking the last ACE leaves {Everyone:Deny Full} (zero-ACE floor — Unblock/Revoke cannot remove it)."
+scenarios:
+  - {id: good-managed-born-acl-polling, criterion: C2, status: pass, verified_on_202: true}
+  - {id: bad-trustee-no-share-left, criterion: C3, status: pass, verified_on_202: true}
+  - {id: bad-trustee-fixed-reapply, criterion: C3, status: pass, verified_on_202: true}
+  - {id: empty-all-sets-managed, criterion: C4, status: pass, verified_on_202: true}
+  - {id: effempty-read-only-empty-set, criterion: C4, status: pass, verified_on_202: true}
+  - {id: unmanaged-default-kept, criterion: C4, status: pass, verified_on_202: true}
+criteria:
+  - id: C1
+    text: "Unit/script test: the managed create body passes explicit access parameters to New-SmbShare (no bare-default ACL) and resolves desired trustees before creation; the unmanaged create body is unchanged."
+    tier: A
+    verdict: proven_unit
+    proof: "TestSmbShareCreate_ManagedBornWithDesiredACL (pre-resolve + duplicate throw before New-SmbShare @newShareParams, per-bucket FullAccess/ChangeAccess/ReadAccess/NoAccess splat assignments, display-name placeholder, sync rollback ordering, unmanaged if ($false) inert blocks) in internal/winclient/smb_share_client_impl_test.go; SID->display-name born-ACL conversion additionally lab-proven under C2."
+  - id: C2
+    text: "Lab: create a managed share while polling Get-SmbShareAccess in a tight loop from another session — Everyone:Read is never observed unless configured; final ACL equals the desired sets exactly."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202 via LAB 201 Terraform: managed create with full_access=[S-1-5-32-544] (SID) + read_access=[BUILTIN\\Users]; concurrent 150ms poll on the target recorded 335 samples, every sample exactly {BUILTIN\\Administrators:Full/Allow; BUILTIN\\Users:Read/Allow} from first observation, everyoneAllowHits=0; final host ACL identical; re-plan exit 0. Poll sampling is post-birth by construction (born ACL is the asserted mechanism, unit-pinned in C1)."
+  - id: C3
+    text: "Lab: create a managed share with one unresolvable trustee — apply fails with principal_not_found, Get-SmbShare shows no share left behind, and fixing the trustee and re-applying succeeds without an import/manual cleanup."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202: read_access=[tfacc613nonexistent] apply exit 1 (principal_not_found, provider renders 'unknown trustee': cannot resolve identity tfacc613nonexistent); Get-SmbShare tfacc613-bad absent afterwards; trustee fixed to BUILTIN\\Users and re-apply exit 0 (Creation complete, no already_exists/import)."
+  - id: C4
+    text: "Lab: managed share with all four sets empty ends with no Everyone:Read (per the documented empty-ACL decision), and unmanaged mode still yields Everyone:Read with the existing plan warning."
+    tier: A
+    verdict: proven_lab
+    proof: "LAB 202: all-four-empty managed apply exit 0 + re-plan exit 0; host ACL exactly {Everyone:Deny Full} (Windows zero-access floor — host diagnostics proved the deny ACE unremovable by Unblock/Revoke and unavoidable as last-ACE state; never Everyone:Read), provider state no_access empty with observed_access Everyone:No (unit-pinned TestApplySmbShareInfo_ZeroAccessFloorNormalisesToEmpty incl. read_access=[]-only effective-empty shape, also lab-applied exit 0/plan 0/destroy 0). Unmanaged apply exit 0 with Everyone:Read warning and host ACL {Everyone:Read Allow}."
+closes_allowed: true
+leftovers: ["LAB 201: own run folder acc\\smb_share\\2612282015 (logs + scenario copies)"]

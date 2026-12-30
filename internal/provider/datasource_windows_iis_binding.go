@@ -115,7 +115,7 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 			},
 			"ssl_flags": datasourceschema.Int64Attribute{
 				Computed:            true,
-				MarkdownDescription: "Valeur SslFlags observee (bit 0 = SNI).",
+				MarkdownDescription: "Valeur SslFlags complete observee sur l'hote (bit 0 = SNI via `require_sni` sur la ressource). La ressource ne gere que le bit 0 et preserve les bits superieurs non geres lors des mises a jour en place ; les derives de ces bits superieurs sont invisibles sur la ressource et ne sont observables que via cette valeur `ssl_flags` du data source.",
 			},
 			"timeouts": dsTimeoutsAttribute(ctx),
 		},

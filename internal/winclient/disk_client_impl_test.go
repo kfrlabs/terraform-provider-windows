@@ -249,6 +249,62 @@ func TestDiskScripts_ProtectedGuardOrder(t *testing.T) {
 	}
 }
 
+// TestDiskScripts_ProtectedGuardReadsPartitionLetters (#610) pins the
+// fail-closed contract of Test-DiskProtected: drive letters are resolved
+// from the Get-Partition object itself (DriveLetter / AccessPaths), never
+// via a per-partition Get-Volume call wrapped in a catch that swallows the
+// failure. The old empty catch turned every Get-Volume error — including
+// real storage failures on a disk hosting the pagefile — into "partition
+// has no drive letter", so the pagefile/crash-dump comparison passed
+// vacuously. With no per-partition volume lookup there is no failure to
+// swallow: letter-less partitions (EFI/MSR/RAW) simply contribute no
+// letter, and any genuine probe error propagates to the outer catch,
+// which returns the undeterminable-placement reason.
+func TestDiskScripts_ProtectedGuardReadsPartitionLetters(t *testing.T) {
+	start := strings.Index(psDiskFunctions, "function Test-DiskProtected")
+	end := strings.Index(psDiskFunctions, "function ConvertTo-DiskJson")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("cannot slice Test-DiskProtected out of psDiskFunctions (start=%d end=%d)", start, end)
+	}
+	guard := psDiskFunctions[start:end]
+	if strings.Contains(guard, "| Get-Volume") || strings.Contains(guard, "Get-Volume -ErrorAction") {
+		t.Errorf("Test-DiskProtected must not resolve letters via a Get-Volume invocation (its no-volume error is indistinguishable from a real failure once caught):\n%s", guard)
+	}
+	if !strings.Contains(guard, "$part.DriveLetter") {
+		t.Error("Test-DiskProtected must read the drive letter from the partition object ($part.DriveLetter)")
+	}
+	if !strings.Contains(guard, "$part.AccessPaths") {
+		t.Error("Test-DiskProtected must also read AccessPaths from the partition object")
+	}
+	emptyCatch := regexp.MustCompile(`catch\s*\{\s*\}`)
+	if m := emptyCatch.FindString(guard); m != "" {
+		t.Errorf("Test-DiskProtected must contain no empty catch (found %q); a swallowed probe failure is fail-open", m)
+	}
+	if !strings.Contains(guard, "pagefile/crash-dump placement could not be determined: ") {
+		t.Error("the outer fail-closed catch must stay: probe failures return the undeterminable-placement reason")
+	}
+	// The pagefile / crash-dump comparisons must keep consuming the
+	// collected letters, so a normal lettered data disk with no pagefile
+	// or crash-dump target still returns '' (safe) and a letter-less
+	// partition is skipped without protecting the disk.
+	for _, want := range []string{
+		"if ($letters -contains $pd)",
+		"if ($letters -contains $dl)",
+		"$letters += $dl.ToUpperInvariant()",
+		// Letter-less partitions carry a NUL char drive letter: it must be
+		// excluded explicitly (Trim does not strip NUL), and only bare
+		// drive roots in AccessPaths count — a folder mount such as
+		// "C:\Mount\" must never credit this partition with letter C.
+		"$dl -ne ([string][char]0)",
+		"[char]::IsLetter($dl[0])",
+		"$a.Length -le 3",
+	} {
+		if !strings.Contains(guard, want) {
+			t.Errorf("Test-DiskProtected must keep %q", want)
+		}
+	}
+}
+
 func TestDiskScripts_QuoteSelector(t *testing.T) {
 	var captured string
 	restore := stubDiskRun(func(ctx context.Context, c *Client, script string) (string, string, error) {

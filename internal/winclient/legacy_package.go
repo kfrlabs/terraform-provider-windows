@@ -101,6 +101,12 @@ type LegacyPackageInput struct {
 	TimeoutSeconds int64 `json:"timeout_seconds,omitempty"`
 
 	// LogPath is the path to the MSI /l*v log or EXE stdout/stderr capture.
+	// A user-supplied path that already exists on the host (including a
+	// directory, or a .out/.err sibling for EXE) fails closed with
+	// invalid_parameter before the installer runs (#623), evaluated at
+	// Create time on the resolved (absolutized) path; an empty or
+	// whitespace-only value generates a provider-owned path under
+	// $env:TEMP\windows_legacy_package (exempt from that guard).
 	LogPath string `json:"log_path,omitempty"`
 
 	// KeepLog preserves the installer log file after a successful run.
@@ -567,9 +573,14 @@ func lpCreateScript() string {
 		targetDownloadMaxBytes,
 	)
 	indented := "    " + strings.ReplaceAll(fragment, "\n", "\n    ")
-	download := "  try {\n" + indented + "\n" +
+	// Redacted URL for the error context only (#617): Authority excludes
+	// userinfo, AbsolutePath excludes query/fragment. Computed before the
+	// try so the catch can use it even when the download itself failed
+	// while parsing the URL.
+	redacted := "  try { $__lpU = [System.Uri][string]$cfg.source_url; $__lpRedacted = $__lpU.Scheme + '://' + $__lpU.Authority + $__lpU.AbsolutePath } catch { $__lpRedacted = '[invalid source_url]' }\n"
+	download := redacted + "  try {\n" + indented + "\n" +
 		"  } catch {\n" +
-		`    Emit-Err 'download_failed' ("download error: " + $_.Exception.Message) @{ url = [string]$cfg.source_url }` + "\n" +
+		`    Emit-Err 'download_failed' ("download error: " + $_.Exception.Message) @{ url = $__lpRedacted }` + "\n" +
 		"    if ($downloaded) { Remove-LpDownload $installerPath }\n" +
 		"    return\n" +
 		"  }"
@@ -688,10 +699,85 @@ if ($installerType -eq 'msi') {
 $logDir = Join-Path $env:TEMP 'windows_legacy_package'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logPath = [string]$cfg.log_path
-if ([string]::IsNullOrEmpty($logPath)) {
+# Whitespace-only counts as omitted (#623 review): a " " log_path is not
+# a usable user path, so it takes the generated branch below instead of
+# creating stray " .out"/" .err" files. Non-whitespace-only values
+# (spaces inside a legitimate name included) stay user-supplied.
+$lpUserLogPath = -not [string]::IsNullOrWhiteSpace($logPath)
+if (-not $lpUserLogPath) {
   $stamp = (Get-Date).ToString('yyyyMMddHHmmss')
   $safeName = (([string]$cfg.name) -replace '[^A-Za-z0-9._-]', '_')
   $logPath = Join-Path $logDir ($safeName + '_install_' + $stamp + '.log')
+}
+# Absolutize once, after the user/generated branches converge and before
+# the step-4b guard: Test-Path probes resolve a relative path against
+# this PowerShell session's location, while the msiexec child (whose
+# WorkingDirectory is the installer directory or working_directory) and
+# the EXE stdout/stderr redirects resolve a relative path against the
+# child's working directory. Without this, "install.log" could pass the
+# guard for the session-location file while msiexec overwrites (and the
+# success cleanup then deletes) a different file in the installer
+# directory. After absolutization the guard, the MSI /l*v argument, the
+# EXE .out/.err redirects (.out/.err are derived from $logPath below),
+# the merge and the cleanup all name the same absolute file regardless
+# of any process working directory. GetUnresolvedProviderPathFromPSPath
+# keeps provider-qualified spellings (UNC shares, extended-length
+# \\?\ paths) on the FileSystem provider path; generated paths are
+# already absolute, so this is a no-op for them. The call is wrapped:
+# a log_path naming a nonexistent PSDrive (e.g. "Foo:\install.log")
+# throws DriveNotFoundException, and a bare call under
+# $ErrorActionPreference='Stop' would escape this script without an
+# Emit-Err envelope (degraded unknown/no_envelope diagnostics) and skip
+# the downloaded-installer cleanup below. The catch mirrors the step-4b
+# guard failure: invalid_parameter naming the pre-absolutize value,
+# downloaded-installer removal, return. $logPath is only assigned on
+# success, so the absolutization still happens exactly once.
+$lpPreAbsLogPath = $logPath
+try {
+  $logPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($logPath)
+} catch {
+  Emit-Err 'invalid_parameter' ("log_path cannot be resolved to an absolute provider path: " + $lpPreAbsLogPath + ": " + $_.Exception.Message) @{ log_path = $lpPreAbsLogPath }
+  if ($downloaded) { Remove-LpDownload $installerPath }
+  return
+}
+
+# 4b) Log ownership guard (#623): a user-supplied log_path is provider-
+# created scratch space only when nothing is there yet. If the path (or,
+# for EXE, its .out/.err redirect siblings) already exists on the host --
+# a pre-existing user file, a directory, or a log retained by a previous
+# failed run -- fail closed with invalid_parameter BEFORE the installer
+# runs, leaving the existing path byte-identical: msiexec /l*v, the EXE
+# stdout/stderr redirects and the merge Set-Content would otherwise
+# overwrite it, and the success cleanup would then delete it. A retry
+# after a failed run therefore fails here until the operator removes or
+# renames the retained log (or picks a different log_path); the error
+# message says so. Auto-generated paths keep the historical behaviour:
+# they live in the provider-owned $env:TEMP\windows_legacy_package
+# directory under a provider-chosen name, so a stale collision there is
+# the provider overwriting its own scratch file, and a retry (new
+# stamp) never collides with a log retained by a failed run.
+# The guard is evaluated here, at Create time, on the resolved
+# (absolutized) path; a file created at log_path between this check
+# and the installer run by a same-trust actor is not covered (TOCTOU).
+# $lpLogOwned records this run's ownership verdict and gates every
+# later deletion of the log / EXE siblings (defence in depth): it only
+# becomes true for a user-supplied path once the candidates are known
+# absent, and is always true for a provider-generated path.
+$lpLogOwned = -not $lpUserLogPath
+if ($lpUserLogPath) {
+  $lpLogCandidates = @($logPath)
+  if ($installerType -eq 'exe') {
+    $lpLogCandidates += @(($logPath + '.out'), ($logPath + '.err'))
+  }
+  foreach ($lpLogCandidate in $lpLogCandidates) {
+    if (Test-Path -LiteralPath $lpLogCandidate) {
+      $lpLogKind = if (Test-Path -LiteralPath $lpLogCandidate -PathType Container) { 'directory' } else { 'file' }
+      Emit-Err 'invalid_parameter' ("log_path already exists on the host as a " + $lpLogKind + " and will not be overwritten or deleted: " + $lpLogCandidate + "; remove or rename the existing path (for example a log retained by a previous failed run) or choose a different log_path, then re-apply") @{ log_path = $lpLogCandidate }
+      if ($downloaded) { Remove-LpDownload $installerPath }
+      return
+    }
+  }
+  $lpLogOwned = $true
 }
 
 # 5) Build argument list (install_args_wo travels in the stdin payload
@@ -810,9 +896,15 @@ if ($installerType -eq 'exe') {
       [void]$sb.AppendLine('--- stderr ---')
       [void]$sb.AppendLine((Get-Content -LiteralPath ($logPath + '.err') -Raw -ErrorAction SilentlyContinue))
     }
-    Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue
+    # The merge write and the .out/.err redirects are provider-created
+    # this run (the step 4b ownership guard rejected pre-existing
+    # siblings for a user-supplied log_path); only write the merged log
+    # and delete them when this run owns them (#623).
+    if ($lpLogOwned) {
+      Set-Content -LiteralPath $logPath -Value $sb.ToString() -Encoding UTF8 -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath ($logPath + '.out') -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath ($logPath + '.err') -Force -ErrorAction SilentlyContinue
+    }
   } catch {}
 }
 
@@ -879,12 +971,17 @@ if ($installerType -eq 'exe' -and $entries.Count -gt 1) {
 # 8) Cleanup on success. Unless keep_log is set, the installer log is
 # deleted too: a verbose MSI log records public property values, so it
 # would otherwise persist any secrets passed via install arguments in
-# clear text on the host.
+# clear text on the host. Deletion is gated on $lpLogOwned (step 4b,
+# #623): only a log created by this run is removed -- a path that
+# pre-existed for a user-supplied log_path fails closed before exec and
+# never reaches here, and the gate keeps it that way.
 if ($downloaded -and (Test-Path -LiteralPath $installerPath)) {
   Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
 }
 if (-not $cfg.keep_log) {
-  Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+  if ($lpLogOwned) {
+    Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $e = $entries[0]

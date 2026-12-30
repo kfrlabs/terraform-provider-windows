@@ -237,8 +237,8 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				Description:         "When true, duplicate the plan template on the host (powercfg /duplicatescheme) when the desired plan is absent. Only well-known template GUIDs (balanced, high_performance, power_saver, ultimate_performance aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with plan_not_found. Defaults to false: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.",
-				MarkdownDescription: "When `true`, duplicate the plan template on the host (`powercfg /duplicatescheme`) when the desired plan is absent. Only well-known template GUIDs (`balanced`, `high_performance`, `power_saver`, `ultimate_performance` aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with `plan_not_found`. Defaults to `false`: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive.",
+				Description:         "When true, duplicate the plan template on the host (powercfg /duplicatescheme) when the desired plan is absent. Only well-known template GUIDs (balanced, high_performance, power_saver, ultimate_performance aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with plan_not_found. Defaults to false: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive. If applying settings or activating the plan fails after duplication (a failure reported by the apply script), the duplicated plan is deleted again (restoring the previously active plan first when it was already activated), and the provider makes a further best-effort attempt to delete it when inactive. If that cleanup also fails, the error reports duplicated_plan_guid: on an update the GUID is recorded in private state so destroy can delete it when inactive, unless a previously recorded duplicated plan still exists and could not be confirmed gone — then that earlier GUID stays recorded instead and the new GUID is only in the error. On a first create there is no state for it to persist in, so remove it manually with powercfg /delete <guid> once it is inactive; on an update where a prior duplicated plan survives, remove the new GUID manually the same way. A transport timeout or cancellation mid-script cannot be cleaned up by the script; check powercfg /list afterwards and delete any orphaned duplicate manually.",
+				MarkdownDescription: "When `true`, duplicate the plan template on the host (`powercfg /duplicatescheme`) when the desired plan is absent. Only well-known template GUIDs (`balanced`, `high_performance`, `power_saver`, `ultimate_performance` aliases) can be duplicated; arbitrary custom plan GUIDs have no template source and still fail with `plan_not_found`. Defaults to `false`: a missing plan is an error. The duplicated plan is deleted on destroy whenever it is inactive. If applying settings or activating the plan fails after duplication (a failure reported by the apply script), the duplicated plan is deleted again (restoring the previously active plan first when it was already activated), and the provider makes a further best-effort attempt to delete it when inactive. If that cleanup also fails, the error reports `duplicated_plan_guid`: on an update the GUID is recorded in private state so destroy can delete it when inactive, unless a previously recorded duplicated plan still exists and could not be confirmed gone — then that earlier GUID stays recorded instead and the new GUID is only in the error. On a first create there is no state for it to persist in, so remove it manually with `powercfg /delete <guid>` once it is inactive; on an update where a prior duplicated plan survives, remove the new GUID manually the same way. A transport timeout or cancellation mid-script cannot be cleaned up by the script; check `powercfg /list` afterwards and delete any orphaned duplicate manually.",
 			},
 			"restore_snapshot_captured": schema.BoolAttribute{
 				Computed:            true,
@@ -373,7 +373,9 @@ func (r *windowsPowerPlanResource) Configure(_ context.Context, req resource.Con
 // restore_on_destroy is set, the pre-existing values are captured into
 // private state first so Delete can re-apply them. A plan duplicated via
 // create_if_missing is recorded in private state so Delete can remove it
-// when inactive.
+// when inactive. On an Apply error no partial state is set; a duplicated
+// plan the script cleanup could not remove is deleted best-effort from Go
+// (see cleanupPowerPlanDuplicatedGUIDFromError).
 func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan windowsPowerPlanModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -435,6 +437,14 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 
 	state, err := r.pp.Apply(ctx, in)
 	if err != nil {
+		// Best-effort Go-side deletion of a just-duplicated plan the
+		// script-side cleanup could not remove. Private state cannot
+		// backstop a first Create: with no prior state there is no
+		// state for Terraform Core to persist private data alongside
+		// (the Create response state is null on error), so the error
+		// diagnostic carrying duplicated_plan_guid is the residual
+		// manual-cleanup record. Never set partial state on error.
+		cleanupPowerPlanDuplicatedGUIDFromError(ctx, r.pp, err)
 		addPowerPlanDiag(&resp.Diagnostics, "Error creating Windows power plan", err)
 		return
 	}
@@ -628,6 +638,12 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 
 	live, err := r.pp.Apply(ctx, in)
 	if err != nil {
+		// Unlike Create, an Update has prior state, so private data
+		// written to the response persists alongside it: the helper
+		// first makes a best-effort Go-side deletion attempt and then
+		// records a surviving duplicated GUID (subject to the prior
+		// owned-plan survival rule) for destroy-time cleanup.
+		recordPowerPlanDuplicatedGUIDFromError(ctx, r.pp, resp.Private.GetKey, resp.Private.SetKey, err)
 		addPowerPlanDiag(&resp.Diagnostics, "Error updating Windows power plan", err)
 		return
 	}
@@ -1133,6 +1149,127 @@ func updatePowerPlanOwnedPlan(ctx context.Context, client winclient.WindowsPower
 	}
 	snap.OwnedPlanGUID = owned
 	return setPowerPlanSnapshot(ctx, setKey, snap)
+}
+
+// duplicatedPlanGUIDFromError extracts the duplicated_plan_guid the
+// apply script reports in its Emit-Err context (surfaced on the typed
+// PowerPlanError by the winclient envelope plumbing), lower-cased. It
+// returns "" for any error that is not a *PowerPlanError carrying a
+// valid bare GUID.
+func duplicatedPlanGUIDFromError(err error) string {
+	var pe *winclient.PowerPlanError
+	if !errors.As(err, &pe) || pe == nil {
+		return ""
+	}
+	guid := strings.TrimSpace(pe.Context["duplicated_plan_guid"])
+	if !winclient.IsPowerPlanGUID(guid) {
+		return ""
+	}
+	return strings.ToLower(guid)
+}
+
+// tryDeleteInactivePowerPlan makes a best-effort attempt to remove the
+// plan with the given GUID: it Lists the host plans first and only
+// Deletes when the plan exists and is NOT active (deleting the active
+// plan would fail and leave the host plan-less). It reports true only
+// when the plan is confirmed gone afterwards: absent from the list, or
+// successfully deleted (a typed plan_not_found from DeletePlan also
+// counts as gone). Any failure — nil client, List error, active plan,
+// Delete error — reports false (the plan may survive) and is swallowed
+// by callers so the original Apply diagnostic is never masked.
+func tryDeleteInactivePowerPlan(ctx context.Context, client winclient.WindowsPowerPlanClient, guid string) bool {
+	if client == nil || guid == "" {
+		return false
+	}
+	list, err := client.List(ctx)
+	if err != nil {
+		return false
+	}
+	found := false
+	active := list != nil && strings.EqualFold(strings.TrimSpace(list.ActivePlanGUID), guid)
+	if list != nil {
+		for _, p := range list.Plans {
+			if strings.EqualFold(strings.TrimSpace(p.GUID), guid) {
+				found = true
+				if p.IsActive {
+					active = true
+				}
+			}
+		}
+	}
+	if active {
+		return false
+	}
+	if !found {
+		return true
+	}
+	if err := client.DeletePlan(ctx, guid); err != nil {
+		return winclient.IsPowerPlanError(err, winclient.PowerPlanErrorPlanNotFound)
+	}
+	return true
+}
+
+// cleanupPowerPlanDuplicatedGUIDFromError is the #620 Go-side backstop
+// for a failed Apply: the apply script deletes a just-duplicated plan
+// itself and reports its GUID in the Emit-Err context. When that
+// script-side cleanup failed, this best-effort attempt deletes the plan
+// when it exists and is inactive (see tryDeleteInactivePowerPlan); all
+// failures are swallowed so the original Apply diagnostic — which
+// already carries duplicated_plan_guid for manual
+// `powercfg /delete <guid>` once inactive — is never masked. This is
+// the only backstop available on Create: private state recorded on a
+// failed first Create is discarded by Terraform Core (the response
+// state is null), so no destroy can ever consume it.
+func cleanupPowerPlanDuplicatedGUIDFromError(ctx context.Context, client winclient.WindowsPowerPlanClient, err error) {
+	guid := duplicatedPlanGUIDFromError(err)
+	if guid == "" {
+		return
+	}
+	_ = tryDeleteInactivePowerPlan(ctx, client, guid)
+}
+
+// recordPowerPlanDuplicatedGUIDFromError is the #620 backstop for a
+// failed Update Apply (an Update has prior state, so private data
+// written to the response persists alongside it — unlike Create, see
+// cleanupPowerPlanDuplicatedGUIDFromError). It first makes the same
+// best-effort Go-side deletion attempt, then records the GUID in the
+// response private-state snapshot (preserving any snapshot already
+// written there) so a later Delete can remove a surviving duplicate
+// when inactive; a recorded GUID naming an already-deleted plan stays
+// an idempotent no-op at destroy time.
+//
+// Overwrite rule: a prior OwnedPlanGUID is only overwritten after the
+// stale owned plan is confirmed gone (absent from List) or successfully
+// deleted via tryDeleteInactivePowerPlan. When the prior owned plan
+// survives — still active, or its deletion could not be confirmed — it
+// is kept and the new GUID is not recorded (it remains in the Apply
+// error diagnostic for manual cleanup), so a surviving plan is never
+// forgotten. The recording is best-effort: failures never mask the
+// original Apply error.
+func recordPowerPlanDuplicatedGUIDFromError(ctx context.Context, client winclient.WindowsPowerPlanClient, getKey func(context.Context, string) ([]byte, diag.Diagnostics), setKey func(context.Context, string, []byte) diag.Diagnostics, err error) {
+	guid := duplicatedPlanGUIDFromError(err)
+	if guid == "" {
+		return
+	}
+	_ = tryDeleteInactivePowerPlan(ctx, client, guid)
+	snap, ok := getPowerPlanSnapshot(ctx, getKey)
+	if !ok {
+		return
+	}
+	if snap == nil {
+		snap = &winclient.PowerPlanSnapshot{}
+	}
+	if prior := strings.TrimSpace(snap.OwnedPlanGUID); prior != "" && !strings.EqualFold(prior, guid) {
+		if !tryDeleteInactivePowerPlan(ctx, client, prior) {
+			// The prior owned plan survives: keep it recorded and
+			// write the snapshot back unchanged (the new GUID stays
+			// only in the diagnostic).
+			_ = setPowerPlanSnapshot(ctx, setKey, snap)
+			return
+		}
+	}
+	snap.OwnedPlanGUID = guid
+	_ = setPowerPlanSnapshot(ctx, setKey, snap)
 }
 
 // powerPlanSnapshotEntryKey identifies one snapshot entry by its

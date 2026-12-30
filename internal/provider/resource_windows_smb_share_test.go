@@ -882,6 +882,97 @@ func TestApplySmbShareInfo_ObservedAccessBroadDenyDoesNotWarn(t *testing.T) {
 	}
 }
 
+// #613: Windows cannot carry a zero-ACE ACL — an all-empty managed
+// configuration ends with the lone Everyone deny floor ACE. The
+// provider maps that floor entry to an empty no_access state (so the
+// apply converges instead of failing inconsistent-result) while
+// observed_access still reports Everyone:No. An explicit
+// no_access = ["Everyone"] configuration is unaffected.
+func TestApplySmbShareInfo_ZeroAccessFloorNormalisesToEmpty(t *testing.T) {
+	ctx := context.Background()
+	empty, d := types.SetValue(types.StringType, []attr.Value{})
+	if d.HasError() {
+		t.Fatalf("SetValue: %v", d)
+	}
+	m := &windowsSmbShareModel{
+		Path:         types.StringValue(`D:\Shares\Finance`),
+		FullAccess:   empty,
+		ChangeAccess: empty,
+		ReadAccess:   empty,
+		NoAccess:     empty,
+	}
+	st := okSmbState("Finance")
+	st.FullAccess, st.ChangeAccess, st.ReadAccess = nil, nil, nil
+	st.NoAccess = []winclient.SmbShareTrustee{{Name: "Everyone", SID: "S-1-1-0"}}
+	var diags diag.Diagnostics
+	applySmbShareInfo(ctx, m, st, &diags)
+	if diags.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", smbDiagSummaries(diags))
+	}
+	if got := smbSetStrings(t, m.NoAccess); len(got) != 0 {
+		t.Errorf("all-empty managed config must converge to empty no_access state, got %v", got)
+	}
+	observed := smbSetStrings(t, m.ObservedAccess)
+	if len(observed) != 1 || observed[0] != "Everyone:No" {
+		t.Errorf("observed_access = %v, want [Everyone:No] (floor deny still mirrored)", observed)
+	}
+
+	// Explicit lone-Everyone deny config: declared non-empty, so the
+	// floor entry stays in state verbatim.
+	everyoneSet, d := types.SetValue(types.StringType, []attr.Value{types.StringValue("Everyone")})
+	if d.HasError() {
+		t.Fatalf("SetValue everyone: %v", d)
+	}
+	m2 := &windowsSmbShareModel{
+		Path:         types.StringValue(`D:\Shares\Finance`),
+		FullAccess:   types.SetNull(types.StringType),
+		ChangeAccess: types.SetNull(types.StringType),
+		ReadAccess:   types.SetNull(types.StringType),
+		NoAccess:     everyoneSet,
+	}
+	var diags2 diag.Diagnostics
+	applySmbShareInfo(ctx, m2, st, &diags2)
+	if diags2.HasError() {
+		t.Fatalf("unexpected diagnostics (explicit): %v", smbDiagSummaries(diags2))
+	}
+	if got := smbSetStrings(t, m2.NoAccess); len(got) != 1 || got[0] != "Everyone" {
+		t.Errorf("explicit no_access=[Everyone] must stay in state, got %v", got)
+	}
+
+	// Effectively-empty shapes (review round 2): a single empty set with
+	// the other three omitted is managed-authoritative-empty — the
+	// lone floor deny must still map away (other sets stay null).
+	for name, mut := range map[string]func(*windowsSmbShareModel){
+		"read_access=[] only": func(mm *windowsSmbShareModel) {
+			mm.ReadAccess = empty
+		},
+		"no_access=[] only": func(mm *windowsSmbShareModel) {},
+	} {
+		mm := &windowsSmbShareModel{
+			Path:         types.StringValue(`D:\Shares\Finance`),
+			FullAccess:   types.SetNull(types.StringType),
+			ChangeAccess: types.SetNull(types.StringType),
+			ReadAccess:   types.SetNull(types.StringType),
+			NoAccess:     empty,
+		}
+		mut(mm)
+		var d3 diag.Diagnostics
+		applySmbShareInfo(ctx, mm, st, &d3)
+		if d3.HasError() {
+			t.Fatalf("%s: unexpected diagnostics: %v", name, smbDiagSummaries(d3))
+		}
+		if got := smbSetStrings(t, mm.NoAccess); len(got) != 0 {
+			t.Errorf("%s: lone floor deny must map to empty no_access, got %v", name, got)
+		}
+		if !mm.FullAccess.IsNull() || !mm.ChangeAccess.IsNull() {
+			t.Errorf("%s: omitted sets must stay null, got full=%v change=%v", name, mm.FullAccess, mm.ChangeAccess)
+		}
+		if obs := smbSetStrings(t, mm.ObservedAccess); len(obs) != 1 || obs[0] != "Everyone:No" {
+			t.Errorf("%s: observed_access = %v, want [Everyone:No]", name, obs)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // ModifyPlan (#653): conditional warning for undecided access sets
 // ---------------------------------------------------------------------------

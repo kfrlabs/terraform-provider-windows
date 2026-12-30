@@ -2,6 +2,9 @@
 // ClientLocalGroupMember.
 //
 // Security invariants:
+//   - SID-typed arguments are syntax-validated Go-side before any dial
+//     (#631, invalid_input), and the group SID is additionally
+//     WQL-escaped host-side for the tier 2/3 -Filter literals.
 //   - All user-supplied strings are escaped via psQuote before interpolation
 //     into PowerShell scripts; no raw string concatenation with user input.
 //   - All scripts run via -EncodedCommand (UTF-16LE base64) through the
@@ -72,6 +75,8 @@ func mapLGMKind(k string) LocalGroupMemberErrorKind {
 		return LocalGroupMemberErrorEnumerationFailed
 	case "unsupported_on_domain_controller":
 		return LocalGroupMemberErrorUnsupportedOnDC
+	case "invalid_input":
+		return LocalGroupMemberErrorInvalidInput
 	default:
 		return LocalGroupMemberErrorUnknown
 	}
@@ -147,6 +152,14 @@ func (mc *LocalGroupMemberClient) runLGMEnvelope(ctx context.Context, op, key, s
 // either and report ObjectClass 'Unknown' with a best-effort Name.
 const lgmMembersPsFunction = `
 function Get-LgmMembers([string]$GroupSID) {
+    # WQL-escape the group SID for the single-quoted -Filter literals in
+    # tiers 2/3 (#631): backslash first (it is the WQL escape character),
+    # then the single quote, mirroring the Domain/Name escaping below.
+    # A valid SID contains neither character, so this is a no-op for
+    # legitimate SIDs; it keeps a malformed value a literal string even
+    # if a future caller reaches these tiers unvalidated (the
+    # windows_local_groups inventory feeds host SIDs here).
+    $escGroupSID = ([string]$GroupSID).Replace('\','\\').Replace("'", "\'")
     # ─── Tier 1: Get-LocalGroupMember ───────────────────────────────────────
     $t1Err = $null
     try {
@@ -184,7 +197,7 @@ function Get-LgmMembers([string]$GroupSID) {
     # proven by string pins; CI/lab verification remains pending.
     $t2Err = $null
     try {
-        $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'" -ErrorAction Stop)
+        $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$escGroupSID'" -ErrorAction Stop)
         if ($grpCIM.Count -eq 0) { throw "SID $GroupSID not found in Win32_Group" }
         $grp      = $grpCIM[0]
         if ([string]::IsNullOrEmpty($grp.Domain) -or [string]::IsNullOrEmpty($grp.Name)) { throw "Win32_Group key property empty for SID $GroupSID" }
@@ -253,7 +266,7 @@ function Get-LgmMembers([string]$GroupSID) {
             $grpName = (Get-LocalGroup -SID $GroupSID -ErrorAction Stop).Name
         } catch {}
         if ($grpName -eq '') {
-            $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$GroupSID'" -ErrorAction Stop)
+            $grpCIM = @(Get-CimInstance -ClassName Win32_Group -Filter "SID='$escGroupSID'" -ErrorAction Stop)
             if ($grpCIM.Count -gt 0) { $grpName = $grpCIM[0].Name }
         }
         if ($grpName -eq '') { throw "Cannot resolve group name for SID $GroupSID" }
@@ -357,8 +370,16 @@ type lgmListData struct {
 // Returns (nil, ErrLocalGroupMemberGroupNotFound) when the group itself is
 // absent (EC-5). Returns (nil, ErrLocalGroupMemberEnumerationFailed) when
 // every tier fails (#561). Returns (nil, ErrLocalGroupMemberPermission) on
-// AccessDenied.
+// AccessDenied. A malformed group SID is rejected Go-side with
+// ErrLocalGroupMemberInvalidInput before any dial (#631): state- and
+// import-derived SIDs land here, and tiers 2/3 interpolate the SID into
+// WQL -Filter literals.
 func (mc *LocalGroupMemberClient) List(ctx context.Context, groupSID string) ([]*LocalGroupMemberState, error) {
+	if err := mc.validateLGMSIDArg("list", "group SID", groupSID,
+		map[string]string{"group_sid": groupSID}); err != nil {
+		return nil, err
+	}
+
 	qSID := psQuote(groupSID)
 
 	script := fmt.Sprintf(`
@@ -459,7 +480,19 @@ Emit-OK @{ tier = $res.tier; members = $res.members }
 //	(nil, nil)                    — membership absent; group exists (EC-4 drift).
 //	(nil, *LocalGroupMemberError{GroupNotFound}) — group absent (EC-5 drift).
 //	(nil, *LocalGroupMemberError{EnumerationFailed}) — total read failure (#561).
+//	(nil, *LocalGroupMemberError{InvalidInput}) — malformed group or
+//	member SID, rejected before any dial (#631). Both SIDs arrive from
+//	state/import here, so neither may reach the WQL tiers unvalidated.
 func (mc *LocalGroupMemberClient) Get(ctx context.Context, groupSID string, memberSID string) (*LocalGroupMemberState, error) {
+	if err := mc.validateLGMSIDArg("get", "group SID", groupSID,
+		map[string]string{"group_sid": groupSID, "member_sid": memberSID}); err != nil {
+		return nil, err
+	}
+	if err := mc.validateLGMSIDArg("get", "member SID", memberSID,
+		map[string]string{"group_sid": groupSID, "member_sid": memberSID}); err != nil {
+		return nil, err
+	}
+
 	members, err := mc.List(ctx, groupSID)
 	if err != nil {
 		return nil, err
@@ -485,6 +518,34 @@ const maxSIDSubAuthority uint64 = 4294967295
 
 // maxSIDIdentifierAuthority is the maximum SID identifier authority (2^48-1).
 const maxSIDIdentifierAuthority uint64 = 281474976710655
+
+// validateLGMSIDArg validates one SID-typed argument (the group SID on
+// every operation; the member SID on Get/Remove) against
+// validateMemberSIDSyntax before any dial (#631). Reusing that helper
+// keeps the accepted forms identical to the member-SID path: decimal
+// SIDs of every authority (well-known, domain, service, capability),
+// the hex identifier-authority form, either case for the "S" prefix,
+// and DWORD-max subauthorities — while rejecting empty fields,
+// non-numeric parts, over-range values, and anything carrying quotes
+// or backslashes. errCtx carries the operation's diagnostic entries;
+// host and operation are added here.
+func (mc *LocalGroupMemberClient) validateLGMSIDArg(operation, param, sid string, errCtx map[string]string) error {
+	if err := validateMemberSIDSyntax(sid); err != nil {
+		ctx := make(map[string]string, len(errCtx)+2)
+		for k, v := range errCtx {
+			ctx[k] = v
+		}
+		ctx["operation"] = operation
+		if mc.c != nil {
+			ctx["host"] = mc.c.cfg.Host
+		}
+		return NewLocalGroupMemberError(
+			LocalGroupMemberErrorInvalidInput,
+			fmt.Sprintf("%s: %s %q is not a valid SID: %s", operation, param, sid, err),
+			nil, ctx)
+	}
+	return nil
+}
 
 // validateMemberSIDSyntax reports whether sid is a structurally valid SID
 // string: S-<revision>-<identifierAuthority>-<subAuthority>... with each
@@ -701,6 +762,8 @@ try {
 // Add adds a single member to the group identified by input.GroupSID.
 //
 // Pre-conditions (in order, per spec §operations.create):
+//  0. Group SID syntax validation Go-side (#631): malformed →
+//     ErrLocalGroupMemberInvalidInput, before any dial.
 //  1. SID resolution: non-SID identities are resolved via NTAccount.Translate;
 //     SID strings are syntax/range-validated Go-side and probed for existence
 //     on the target.  On failure → ErrLocalGroupMemberUnresolvable.
@@ -714,6 +777,17 @@ try {
 // Create must never persist an unverified membership) instead of falling
 // back to a minimal state.
 func (mc *LocalGroupMemberClient) Add(ctx context.Context, input LocalGroupMemberInput) (*LocalGroupMemberState, error) {
+	// Step 0 — Validate the group SID Go-side before any dial (#631), so
+	// a malformed group SID is rejected even though member resolution
+	// (next step) dials first for non-SID members. The member identity
+	// itself is not validated as a SID here: names/UPNs are legitimate
+	// input, and S-form members keep the resolveMemberSID syntax check
+	// (member_unresolvable, F01).
+	if err := mc.validateLGMSIDArg("add", "group SID", input.GroupSID,
+		map[string]string{"group_sid": input.GroupSID, "member": input.Member}); err != nil {
+		return nil, err
+	}
+
 	// Step 1 — Resolve member SID for pre-flight (SID input: syntax/range
 	// validation + existence probe; names: NTAccount translation).
 	resolvedSID, err := mc.resolveMemberSID(ctx, input.Member)
@@ -808,8 +882,21 @@ func (mc *LocalGroupMemberClient) Add(ctx context.Context, input LocalGroupMembe
 //   - "Member not found" from Windows → treat as success (EC-4).
 //   - GroupNotFound → treat as success; log occurs at resource layer (EC-5).
 //
-// Returns ErrLocalGroupMemberPermission on AccessDenied (EC-8).
+// Returns ErrLocalGroupMemberPermission on AccessDenied (EC-8). A
+// malformed group or member SID is rejected Go-side with
+// ErrLocalGroupMemberInvalidInput before any dial (#631) instead of
+// reaching Remove-LocalGroupMember psQuote-escaped but semantically
+// bogus — both SIDs normally arrive from state here.
 func (mc *LocalGroupMemberClient) Remove(ctx context.Context, groupSID string, memberSID string) error {
+	if err := mc.validateLGMSIDArg("remove", "group SID", groupSID,
+		map[string]string{"group_sid": groupSID, "member_sid": memberSID}); err != nil {
+		return err
+	}
+	if err := mc.validateLGMSIDArg("remove", "member SID", memberSID,
+		map[string]string{"group_sid": groupSID, "member_sid": memberSID}); err != nil {
+		return err
+	}
+
 	qSID := psQuote(groupSID)
 	qMemberSID := psQuote(memberSID)
 

@@ -137,7 +137,8 @@ func windowsDirectorySchemaDefinition(ctx context.Context) schema.Schema {
 				},
 				Description: "Directory attributes to enforce: hidden, readonly, system. " +
 					"Values must be unique and in canonical order: hidden, readonly, system " +
-					"(subsets allowed, e.g. [hidden, system]). Unknown keywords fail at apply time.",
+					"(subsets allowed, e.g. [hidden, system]). Unknown keywords fail at apply time. " +
+					"Attributes not listed here (e.g. archive/not-content-indexed on directories) are left untouched.",
 			},
 
 			"exists_children": schema.BoolAttribute{

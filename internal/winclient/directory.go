@@ -69,7 +69,15 @@ function Get-DirAttrList($A) {
 }
 
 function Set-DirAttrs([string]$P, [string[]]$Wanted) {
-  $val = [System.IO.FileAttributes]::Directory
+  # Read-modify-write masked to the managed bits (hidden/readonly/system).
+  # Bits we do not manage (Archive, NotContentIndexed, Temporary,
+  # Compressed, Encrypted, ReparsePoint, ...) are never changed by us: they
+  # round-trip exactly as currently set, and SetAttributes is skipped
+  # entirely when the managed bits already match, so they are not touched
+  # at all in that case.
+  $cur = [System.IO.File]::GetAttributes($P)
+  $managed = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::System
+  $val = ($cur -band (-bnot $managed)) -bor [System.IO.FileAttributes]::Directory
   foreach ($w in $Wanted) {
     switch ($w) {
       'hidden'   { $val = $val -bor [System.IO.FileAttributes]::Hidden }
@@ -77,17 +85,23 @@ function Set-DirAttrs([string]$P, [string[]]$Wanted) {
       'system'   { $val = $val -bor [System.IO.FileAttributes]::System }
     }
   }
-  [System.IO.File]::SetAttributes($P, $val)
+  if ($val -ne $cur) {
+    [System.IO.File]::SetAttributes($P, $val)
+  }
 }
 
 function Build-DirectoryData([string]$P) {
   $di = New-Object System.IO.DirectoryInfo $P
   $di.Refresh()
-  $children = $di.GetFileSystemInfos()
+  # Stream the enumeration with an O(1)-memory counter instead of
+  # materialising the full child array: a directory may hold very many
+  # entries and every read must stay bounded.
+  $count = [int64]0
+  foreach ($child in $di.EnumerateFileSystemInfos()) { $count++ }
   return [ordered]@{
     found            = $true
-    exists_children  = ($children.Count -gt 0)
-    item_count       = [int64]$children.Count
+    exists_children  = ($count -gt 0)
+    item_count       = [int64]$count
     last_write_time  = $di.LastWriteTimeUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
     attributes       = (Get-DirAttrList $di.Attributes)
   }
@@ -177,7 +191,10 @@ function Remove-Directory([string]$P, [bool]$Recursive) {
     return
   }
   $di = New-Object System.IO.DirectoryInfo $P
-  $hasChildren = ($di.GetFileSystemInfos().Count -gt 0)
+  # First-entry probe on the lazy enumeration: break stops at the first
+  # child, so a non-empty directory is detected without enumerating all.
+  $hasChildren = $false
+  foreach ($__child in $di.EnumerateFileSystemInfos()) { $hasChildren = $true; break }
   if ($hasChildren -and -not $Recursive) {
     Emit-Err 'not_empty' ("Directory '" + $P + "' is not empty; set recursive_delete=true to delete its content.") @{ path = $P }
     return

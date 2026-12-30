@@ -122,6 +122,14 @@ func (r *windowsIISBindingResource) Schema(ctx context.Context, _ resource.Schem
 // ip_address, port, host_header) are ForceNew; require_sni,
 // certificate_thumbprint and certificate_store_name are updated in place;
 // binding_information is Computed (the canonical "IP:port:hostheader").
+//
+// #632 decision — no computed ssl_flags attribute on this resource: only
+// bit 0 is managed (require_sni), unmanaged bits above it are preserved
+// silently on Update by the winclient derivation, and the full observed
+// value is already exposed read-only by the windows_iis_binding data
+// source (ssl_flags). Adding a Computed attribute here would change the
+// state shape and require a docs regeneration for no managed meaning,
+// so the resource deliberately keeps modelling bit 0 only.
 func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 	return schema.Schema{
 		MarkdownDescription: "Manages one IIS binding on a site on a remote Windows host via SSH and PowerShell " +
@@ -222,12 +230,13 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 				Optional:    true,
 				Computed:    true,
 				Default:     booldefault.StaticBool(false),
-				Description: "Whether the binding requires Server Name Indication (`SslFlags` bit 0). Needs `protocol = \"https\"` and a non-empty `host_header`. Updated in place. Defaults to `false`.",
+				Description: "Whether the binding requires Server Name Indication (`SslFlags` bit 0). Needs `protocol = \"https\"` and a non-empty `host_header`. Updated in place. Defaults to `false`. Only bit 0 is managed: in-place updates preserve any unmanaged `SslFlags` bits above bit 0 (e.g. the central certificate store bit), so drift in those upper bits is invisible to this resource — read the full observed `ssl_flags` value through the `windows_iis_binding` data source to observe it.",
 			},
 
 			"certificate_thumbprint": schema.StringAttribute{
-				Optional:    true,
-				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces).",
+				Optional: true,
+				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces). " +
+					"On an in-place update that dispatches no new thumbprint (keep mode: a null or unknown plan thumbprint with no thumbprint in prior state to reconcile), the bound certificate is left unchanged, except that an SNI flip (`require_sni` change) re-binds the same certificate under the new HTTP.sys key and fails loud if that cannot be verified. For a hostile-header binding (a `host_header` the WebAdministration cmdlets cannot match internally), an in-place `require_sni`/certificate change with the header known at plan time goes through replacement (delete plus create) at the Terraform layer; a keep-mode SNI flip that reaches an in-place update anyway (for example with an unknown plan header) and whose previously bound certificate pair cannot be verified fails loud before any change is made, rather than deciding from unverifiable scan values. Removing `certificate_thumbprint` from config while prior state holds a thumbprint still reconciles as an explicit detach, and an explicit `\"\"` detaches where legal; both are refused on `https` except the certless hostile-SNI shape. Known limit: `http` bindings do not observe HTTP.sys-only certificates, so an out-of-band certificate on an `http` binding may not surface as drift.",
 				Validators: []validator.String{
 					iisBindingThumbprintValidator{},
 				},
@@ -533,6 +542,9 @@ func (r *windowsIISBindingResource) ConfigValidators(_ context.Context) []resour
 // certificate lost). Replacement deletes then recreates the same identity
 // through the Delete/Create paths, which both tolerate hostile headers via
 // the applicationHost.config fallback (Delete: F06/F11; Create: F20).
+// Replacement recreates the binding through Create, which writes exactly
+// the managed SslFlags bit (0/1 from require_sni), so unmanaged bits
+// above bit 0 are reset — the warning below states this.
 // Deletion runs first (the framework default): the identical listener
 // cannot be created twice, so create-before-destroy would always collide
 // with already_exists/conflict. Plain-header updates are untouched and
@@ -561,7 +573,7 @@ func (r *windowsIISBindingResource) ModifyPlan(ctx context.Context, req resource
 	}
 	resp.Diagnostics.AddWarning(
 		"Hostile host header forces replacement",
-		fmt.Sprintf("The host header %q contains a sequence the WebAdministration cmdlets cannot match internally (backtick, '$()', '${}' or brackets), so the planned in-place change (require_sni/certificate) cannot be applied natively and would fail. Terraform will delete and recreate the binding with the same identity instead; both paths tolerate hostile headers via the applicationHost.config fallback. Deletion runs first because the identical listener cannot be created twice.", hostile),
+		fmt.Sprintf("The host header %q contains a sequence the WebAdministration cmdlets cannot match internally (backtick, '$()', '${}' or brackets), so the planned in-place change (require_sni/certificate) cannot be applied natively and would fail. Terraform will delete and recreate the binding with the same identity instead; both paths tolerate hostile headers via the applicationHost.config fallback. Replacement recreates the binding with exactly the managed SslFlags bit (0 or 1 from require_sni), so any unmanaged SslFlags bits above bit 0 on the existing binding are reset. Deletion runs first because the identical listener cannot be created twice.", hostile),
 	)
 }
 

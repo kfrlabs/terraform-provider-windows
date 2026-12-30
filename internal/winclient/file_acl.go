@@ -261,6 +261,35 @@ const psFileACLSetBody = `
       return
     }
 
+    # Resolve-then-dedupe (#629): identities resolve to SIDs only on this
+    # host, so two spellings of one trustee (BUILTIN\Administrators vs
+    # S-1-5-32-544, bare name vs qualified name) are invisible to any
+    # spelling-based check. Resolve every rule first and
+    # reject duplicates -- with the effective (target-type-defaulted)
+    # inheritance -- before any mutation: AddAccessRule would otherwise
+    # silently union the rights into a single ACE. Prior rules are not
+    # deduped: they are removal specs, and a prior/new pair for the same
+    # SID is the normal update path (strip, then re-add).
+    $seenSid = @{}
+    foreach ($ar in @($spec.access_rules)) {
+      if ($null -eq $ar) { continue }
+      $sid = Resolve-FileACLIdentity ([string]$ar.identity)
+      $inh = [string]$ar.inheritance
+      if ([string]::IsNullOrEmpty($inh)) {
+        if ($t -eq 'directory') { $inh = 'container_object' } else { $inh = 'none' }
+      }
+      $prop = [string]$ar.propagation
+      if ([string]::IsNullOrEmpty($prop)) { $prop = 'none' }
+      $typ = [string]$ar.type
+      if ([string]::IsNullOrEmpty($typ)) { $typ = 'allow' }
+      $key = $sid.Value + '|' + $typ + '|' + $inh + '|' + $prop
+      if ($seenSid.ContainsKey($key)) {
+        Emit-Err 'invalid_input' ('duplicate access_rule for identity ' + [string]$ar.identity + ' (resolved SID ' + $sid.Value + '; type "' + $typ + '", inheritance "' + $inh + '", propagation "' + $prop + '"): merge the rights into a single rule') @{ path = $target }
+        return
+      }
+      $seenSid[$key] = $true
+    }
+
     $acl = Get-Acl -LiteralPath $target
 
     # Protection first: see the ordering invariant at the top of file_acl.go.

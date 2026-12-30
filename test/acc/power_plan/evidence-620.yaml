@@ -1,0 +1,101 @@
+issue: 620
+resource: windows_power_plan
+tier: B
+tested_commit: 14ce19886e023bd71b70c48373987d49e401ea38
+branch: fix/issue-620-2612290107
+run_id: "2612290156"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: Windows Server 2025 Standard, PowerShell 5.1.26100.33438
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-idempotence-balanced-guard, criterion: null, status: pass, verified_on_202: true}
+  - {id: 02-datasource-baseline-guard, criterion: null, status: pass, verified_on_202: true}
+  - {id: 03-negative-resolve-fail-repeat-x3, criterion: C2, status: pass, verified_on_202: true}
+  - {id: 04-negative-custom-guid-duplicatescheme-fail, criterion: C1, status: pass, verified_on_202: true}
+  - {id: 05-adversarial-postdup-huge-ac-repeat-x3, criterion: C1, status: pass, verified_on_202: true}
+  - {id: 06-negative-postdup-mismatched-pair-x2, criterion: C1, status: pass, verified_on_202: true}
+  - {id: 07-adversarial-c3-dc-huge-conditional, criterion: C3, status: pass, verified_on_202: true}
+  - {id: 08-lifecycle-c4-ultimate-success-restore-destroy, criterion: C4, status: fail, verified_on_202: true}
+  - {id: 09-lifecycle-c4-destroy-when-inactive, criterion: C4, status: fail, verified_on_202: true}
+  - {id: 10-forbidden-post-setactive-failure-no-trigger, criterion: C3, status: skipped, verified_on_202: false}
+criteria:
+  - id: C1
+    text: "Script/unit test: apply script with create_if_missing and a failing setting contains a /delete of the duplicated GUID on the error path (or error context carries duplicated_plan_guid and provider persists it)."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      05-adversarial-postdup-huge-ac-repeat-x3 (pass, verified_on_202): 3 post-duplication
+      step=verify failures, each error context carries duplicated_plan_guid
+      (6ddf9726-5b14-4884-84c9-dcf50b2f7dd5 / 4baadd9b-c6a1-443f-8d43-97253614d038 /
+      6eebaa9b-0329-4c07-8cb5-51d58c4ee511) and the independent powercfg intermediate
+      probe after EVERY attempt shows count=3 with Balanced active, i.e. each transient
+      duplicate was removed; corroborated by 06-negative-postdup-mismatched-pair-x2
+      (step=set x2, GUIDs bbbf4694-9b74-4481-9a74-885629460b03 /
+      58703760-33de-47a1-b0f7-0964162830ab, intermediates count=3) and
+      04-negative-custom-guid-duplicatescheme-fail (step=duplicate, duplicated_plan_guid
+      empty after recovery, count=3). The lab proves the net removal and the GUID in the
+      error context, not the literal /delete invocation; the script /delete shape and
+      provider GUID plumbing are unit-pinned in test_report.yaml attempt 2
+      (TestPowerPlanApply_CreateIfMissing620_ScriptCleanupOrderAndContexts,
+      TestPowerPlanRecordDuplicatedGUIDFromError620, Create/Update620 behavioural tests).
+      Tier B verdict rests on the lab scenarios, not on the substring pins alone.
+  - id: C2
+    text: "Acceptance/manual: apply with an invalid setting on a host missing the template fails and powercfg /list shows no new plan; repeating the failing apply N times adds zero plans."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Primary: 05-adversarial-postdup-huge-ac-repeat-x3 (pass) — Ultimate template absent
+      from the 3-plan baseline, DISKIDLE ac_value=5000000000 fails after duplication at
+      step=verify on all 3 attempts, and the independent /list intermediate probe after
+      each attempt shows exactly the baseline count=3 with Balanced active (zero net new
+      plans across repeats). Also 03-negative-resolve-fail-repeat-x3 (pass): resolve-stage
+      failure x3 with INTERMEDIATE_OK count=3 after every attempt (proves the
+      pre-duplication path trivially allocates nothing) and 06-...-x2 (pass) for the
+      set-stage branch. Scenario 05 is the non-trivial post-duplication proof.
+  - id: C3
+    text: "Failure after /setactive restores the previously active plan before deleting the duplicate (host not left on a deleted/orphan plan)."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      07-adversarial-c3-dc-huge-conditional (pass, verified_on_202), verify-branch:
+      verbatim error 'power setting change did not take effect ... duplicated_plan_guid=
+      3557f0f6-93c0-4d24-ad22-bb30b02ae9c9, step=verify' — per the apply order in the diff
+      ($duplicatedActivated=$true before /setactive, verify after activation) the
+      duplicate was already active when the failure fired; the follow-up verify_ps probe
+      (run after the failed apply, before any runner cleanup, which in fact failed on
+      transport) shows the duplicate absent and Balanced
+      381b4222-f694-41f0-9685-ff5bb260df2e active. The Go-side backstop refuses to delete
+      an active plan, so this net effect is only reachable via the script restoring the
+      previous active plan before /delete — the pre-registered conditional design in
+      scenarios.yaml. Corroborated by scenario 05's three identical verify-stage
+      failures. Scope limit: this proves the post-activation verify-stage branch; a
+      failure of /setactive itself was not lab-triggered (scenario 10 forbidden, skipped,
+      not relied upon).
+  - id: C4
+    text: "Successful create_if_missing flow unchanged: duplicated GUID recorded in private state and removed on destroy when inactive."
+    tier: B
+    verdict: not_proven
+    proof: >-
+      Missing: a passing lab run of the absolute success flow. Scenarios
+      08-lifecycle-c4-ultimate-success-restore-destroy and
+      09-lifecycle-c4-destroy-when-inactive both status=fail: apply#1 exits 1 with
+      'Provider produced inconsistent result after apply' (.plan was
+      "ultimate_performance", now the fresh duplicated GUID), so apply#2 and both destroy
+      legs never executed; the duplicates (7b2fd161-6153-49c1-8444-f3ad6aaad6de,
+      20af1253-6b97-4fb7-b2ba-c582ed19e87c) were removed only by runner external cleanup,
+      not by provider destroy. The relative reading IS proven: findings.yaml F04 +
+      diff origin/main...HEAD verified — the provider file has exactly five hunks
+      (create_if_missing description, Create comment, Create/Update error branches,
+      new helpers) and none touches the plan schema, Create/Update success paths,
+      powerPlanStateToModel, Delete, or the winclient success envelope, so the fault is
+      pre-existing (byte-identical on origin/main) and #620 did not change this flow;
+      lab tainted private state also shows OwnedPlanGUID recorded for both GUIDs above.
+      But 'flow unchanged' paired with a destroy-when-inactive leg that has no passing
+      lab execution cannot be marked proven_* under the tier-B rule — a unit recording
+      test with an unrealistic fake shape (findings F04) is not lab proof. C4 stays
+      not_proven until F04 is fixed and 08/09 (or regress-F04) run green; the PR must
+      use Refs #620, not Closes.
+closes_allowed: false
+leftovers: []

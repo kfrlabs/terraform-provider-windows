@@ -6,6 +6,7 @@ description: |-
   Manages one partition on a data disk on a remote Windows host via SSH and PowerShell (New-Partition / Get-Partition / Resize-Partition / Set-Partition / Remove-Partition), including its drive letter.
   Identity is <disk_unique_id>|<guid> on GPT disks and <disk_unique_id>|<offset> on MBR disks (partitions have no GUID there): the scan-time partition number is informational only and never used to find the partition.
   Deleting the resource destroys the partition and its data (Remove-Partition): consider lifecycle { prevent_destroy = true } for partitions holding data. Protected partitions (boot, system, EFI, MSR, recovery, or holding the active pagefile — or whose placement cannot be determined, fail closed) are refused with protected_storage.
+  If a step after creation fails before state is saved (for example applying is_hidden/is_active), the just-created partition is deleted again; if that rollback fails, the error identifies the orphaned partition so it can be removed manually or re-imported.
   Typical layering is windows_disk → windows_partition → windows_volume (#292): adopt and initialize the disk, carve the partition, then format it.
 ---
 
@@ -16,6 +17,8 @@ Manages one partition on a data disk on a remote Windows host via SSH and PowerS
 Identity is `<disk_unique_id>|<guid>` on GPT disks and `<disk_unique_id>|<offset>` on MBR disks (partitions have no GUID there): the scan-time partition number is informational only and never used to find the partition.
 
 Deleting the resource **destroys the partition and its data** (`Remove-Partition`): consider `lifecycle { prevent_destroy = true }` for partitions holding data. Protected partitions (boot, system, EFI, MSR, recovery, or holding the active pagefile — or whose placement cannot be determined, fail closed) are refused with `protected_storage`.
+
+If a step after creation fails before state is saved (for example applying `is_hidden`/`is_active`), the just-created partition is deleted again; if that rollback fails, the error identifies the orphaned partition so it can be removed manually or re-imported.
 
 Typical layering is `windows_disk` → `windows_partition` → `windows_volume` (#292): adopt and initialize the disk, carve the partition, then format it.
 

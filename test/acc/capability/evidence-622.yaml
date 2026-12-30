@@ -1,0 +1,42 @@
+issue: 622
+resource: windows_capability
+tier: B
+tested_commit: cf6da55c9b8bb5c120665caf4a8d698a5d77c521
+branch: fix/issue-622-2612290314
+run_id: "2612290347"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 202 (172.18.122.202)
+  target_os: "Windows Server 2025 build 26100, PowerShell 5.1.26100.33438 (LAB-WIN-01)"
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-lifecycle-guard, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 02-idempotence-guard, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 03-c1-crafted-refreshed-control, criterion: C1, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 04-c1-crafted-savedplan-update, criterion: "C1 (+ C3 proxy mechanics only)", status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 05-datasource-guard, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 06-c4-catalogabsent-removal, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
+  - {id: 07-c3-real-staged-postreboot, criterion: C3, status: skipped, verified_on_202: false, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit test: ModifyPlan/Read with prior install_state=Staged, restart_pending=false yields a non-empty plan (update or recreate), not an empty one."
+    tier: B
+    verdict: proven_lab
+    proof: "Lab scenarios 03-c1-crafted-refreshed-control and 04-c1-crafted-savedplan-update (pass, verified_on_202): crafted prior Staged/false/false on LAB 201 state copy -> plan -refresh=false TF_EXIT=2 'will be updated in-place' with install_state/installed/restart_pending (known after apply); 04 saved-plan apply ran real Update (1 changed, never 'No changes', reboot warning, converged Installed/true/true, following refreshed plan empty). Caveat: prior was crafted, not a refreshed genuine host-Staged/false (unmanufacturable on LAB 202: host-global PFRO=24 keeps restart_pending=true; clearing+reboot forbidden) — that refreshed-genuine path remains stub-only and is judged under C3, not upgraded here. Unit corroboration: TestCapabilityModifyPlan_622ConvergenceMatrix/Staged/false_forces_update and TestCapabilityNeedsConvergence_622Matrix/Staged/false_forces in internal/provider/resource_windows_capability_test.go (test_report attempt 2, pass)."
+  - id: C2
+    text: "Unit test: Staged with restart_pending=true immediately after Create still succeeds with the reboot warning (no regression), and Installed state yields an empty plan."
+    tier: B
+    verdict: proven_unit
+    proof: "Unit tests as specified by the criterion text (deterministic provider handler/plan logic): TestCapabilityCreate_Handler_StagedWithRestartPendingSucceedsWithWarning, TestCapabilityUpdate_Handler_StagedWithRestartPendingSucceedsWithWarning, and TestCapabilityModifyPlan_622ConvergenceMatrix Staged/true + Installed/false + Installed/true does_not_force cases in internal/provider/resource_windows_capability_test.go (test_report attempt 2, pass). Lab corroboration only, not upgraded to proven_lab: scenarios 01-lifecycle-guard, 02-idempotence-guard, 05-datasource-guard prove Installed => empty refreshed plans (detailed-exit 0), restart_pending=true live (host-global PFRO=24) in resource and data source, and Create/Update exit 0 with 'Reboot required' warning — but on an already-Installed capability (no Add issued), so the Staged-after-real-Create leg remains unit/fake-runner level only."
+  - id: C3
+    text: "Acceptance/manual: capability stuck in Staged after reboot is re-attempted on next apply and either reaches Installed or fails with a diagnostic — never 'No changes' while installed=false."
+    tier: B
+    verdict: not_proven
+    proof: "Missing: scenario 07-c3-real-staged-postreboot was forbidden and never executed (status skipped; needs real Add-WindowsCapability + reboot + PFRO clearing, all conductor-forbidden). Scenario 04 is proxy mechanics only (crafted Staged/false prior on an already-Installed host; winclient precheck saw Installed and skipped Add) and does not prove a genuinely CBS-Staged capability completing or failing on re-attempt after reboot. No lab or CI artifact asserts this core."
+  - id: C4
+    text: "NotPresent drift behaviour (remove from state, reinstall on next plan) unchanged."
+    tier: C
+    verdict: proven_lab
+    proof: "Lab scenario 06-c4-catalogabsent-removal (pass, verified_on_202): catalog-absent bogus name -> import-refresh Read removal fired ('Cannot import non-existent remote object', TF_EXIT=1, designer-anticipated branch), refreshed plan TF_EXIT=2 'will be created' (1 to add, never 'No changes'/fabricated NotPresent state); state-rm tolerant branch recorded. Unit corroboration for the catalog-known NotPresent arm (real Remove+Add cycle not run): TestCapabilityRead_Handler_DriftNotPresentRemovesResource, TestCapabilityRead_Handler_DriftNilRemovesResource, TestCapabilityRead_Handler_EmptyHostNameRemovesResource and NotPresent/false forcing pins in internal/provider/resource_windows_capability_test.go (test_report attempt 2, pass)."
+closes_allowed: false
+leftovers: []

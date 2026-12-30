@@ -1,0 +1,35 @@
+issue: 632
+resource: windows_iis_binding
+tier: B
+tested_commit: b3ea67c710ef83f28814da41189edb756acf9a08
+branch: fix/issue-632-2612291316
+run_id: "2612291407"
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: "LAB 202 (172.18.122.202, LAB-WIN-01) attempted; none used (acceptance did not run); LAB 203 (172.18.122.203) not targeted and not touched"
+  target_os: Windows Server 2025 Standard, PowerShell 5.1.26100.33438
+  terraform_version: 1.16.5
+scenarios: []
+criteria:
+  - id: C1
+    text: "Unit/script-pin test: the Update script derives the re-add flags from $OldFlags preserving bits above bit 0, in both the cmdlet and XML-fallback paths."
+    tier: C
+    verdict: proven_unit
+    proof: "TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits (internal/winclient/iis_binding_client_impl_test.go), passed per test_report.yaml (5159 passed, 0 failed); pins the ($OldFlags -band (-bnot 1)) -bor $SslFlags derivation and all three consumers (cmdlet -SslFlags $NewFlags, XML fallback SetAttribute sslFlags $NewFlags, verification $vFlags = $NewFlags), with managed-bit-only forms absent and strict capture-derive-fold ordering"
+  - id: C2
+    text: "Acceptance or scripted test: a binding with sslFlags=3 updated for a certificate change still has sslFlags=3 afterwards (require_sni=true); toggling require_sni off yields sslFlags=2, not 0."
+    tier: B
+    verdict: not_proven
+    proof: "missing live-host execution: TestAccWindowsIISBinding_PreservesUnmanagedSslFlags (internal/provider/resource_windows_iis_binding_acc_test.go) compiles but was NOT executed (test_report.yaml skipped_reason); run_report.yaml acceptance_run=false, scenarios=[], preflight BLOCKED on LAB 202 (Web-Server Available/not installed, W3SVC not_found, WebAdministration not_found, installing forbidden; LAB 203 forbidden/degraded and not touched). The fake-runner TestIISBindingRead_PreservesUnmanagedSslFlagsProjection proves only the read projection, and no Go mirror helper remains in production (removed per test_report.yaml), so neither proves the host write half (sslFlags=3 stays 3 after cert change; require_sni off yields 2)"
+  - id: C3
+    text: "Update with nil RequireSNI at the winclient level leaves SslFlags bit-for-bit unchanged."
+    tier: B
+    verdict: not_proven
+    proof: "missing live-host execution: unit/script pins pass (TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched, TestIISBindingUpdate_HTTPGateWritesManagedBitOnly in internal/winclient/iis_binding_client_impl_test.go; TestModelToIISBindingUpdateInput_RequireSNINilContract in internal/provider) but no scripted winclient-level Update with nil RequireSNI ran against a live sslFlags=3 binding; run_report.yaml acceptance_run=false, scenarios=[] (LAB 202 preflight blocked, IIS not installed; LAB 203 not touched), so host bit-for-bit behaviour is unproven per test_report.yaml proof_gaps"
+  - id: C4
+    text: "Create behaviour is unchanged (new bindings still get exactly 0/1), and existing iis_binding tests pass."
+    tier: B
+    verdict: not_proven
+    proof: "unit/suite half proven (TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne and TestIISBindingCreate_ScriptDecisions in internal/winclient/iis_binding_client_impl_test.go; full suite 5159 passed, 0 failed per test_report.yaml) but tier B host half missing: a new binding getting exactly 0/1 on a real IIS host is asserted only by unexecuted acceptance tests (TestAccWindowsIISBinding_PreservesUnmanagedSslFlags step 1, TestAccWindowsIISBinding_HTTPSRotation); run_report.yaml acceptance_run=false, scenarios=[], no CI_RUN supplied, so no proven_lab/proven_ci artifact exists (test_report.yaml proof_gaps C4)"
+closes_allowed: false
+leftovers: []

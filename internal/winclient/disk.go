@@ -71,7 +71,10 @@ var runDiskPowerShell = func(ctx context.Context, c *Client, script string) (str
 // Test-DiskProtected implements the protected-storage guard and returns ""
 // when the disk is safe or a human-readable reason otherwise. Boot, system
 // and clustered disks are refused outright. Pagefile/crash-dump placement is
-// resolved from Get-Partition/Get-Volume drive letters against
+// resolved from the Get-Partition drive letters (DriveLetter / AccessPaths
+// on the partition object itself — deliberately no per-partition Get-Volume
+// call, whose "no volume" error for EFI/MSR/RAW partitions cannot be told
+// apart from a real lookup failure without swallowing both, #610) against
 // Win32_PageFileUsage and Win32_OSRecoveryConfiguration; when that
 // placement cannot be determined the disk fails closed (protected). An
 // offline disk hosts no active pagefile, so placement checks are skipped
@@ -122,13 +125,31 @@ function Test-DiskProtected([object]$D) {
   try {
     $letters = @()
     $parts = @(Get-Partition -DiskNumber ([int]$D.Number) -ErrorAction Stop)
+    # Drive letters come from the partition object itself (DriveLetter /
+    # AccessPaths); do NOT resolve them via a per-partition Get-Volume call:
+    # its "no MSFT_Volume objects found" error for volume-less partitions
+    # (EFI/MSR/RAW) is indistinguishable, once caught, from a real storage
+    # failure, and swallowing it silently dropped the letter of exactly the
+    # disks the pagefile/crash-dump comparison below must protect (#610).
+    # Reading the properties cannot throw for letter-less partitions (the
+    # char drive letter is then NUL and their access paths carry no drive
+    # root: only the volume GUID path, or a folder mount, which is not a
+    # root and must not credit this partition with the host folder's
+    # letter), and any genuine probe failure propagates to the outer
+    # catch, which fails closed. Only bare drive roots ("X:\", length at
+    # most 3) in AccessPaths count as letters, never folder mounts such
+    # as "C:\Mount\".
     foreach ($part in $parts) {
-      try {
-        $vol = $part | Get-Volume -ErrorAction Stop
-        if ($null -ne $vol.DriveLetter -and ([string]$vol.DriveLetter).Trim() -ne '') {
-          $letters += ([string]$vol.DriveLetter).Trim().ToUpperInvariant()
+      $dl = ([string]$part.DriveLetter).Trim()
+      if ($dl.Length -eq 1 -and $dl -ne ([string][char]0) -and [char]::IsLetter($dl[0])) {
+        $letters += $dl.ToUpperInvariant()
+      }
+      foreach ($ap in @($part.AccessPaths)) {
+        $a = [string]$ap
+        if ($a.Length -ge 2 -and $a.Length -le 3 -and $a[1] -eq ':' -and [char]::IsLetter($a[0])) {
+          $letters += $a.Substring(0, 1).ToUpperInvariant()
         }
-      } catch { }
+      }
     }
     $pfDrives = @()
     foreach ($pf in @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction Stop)) {

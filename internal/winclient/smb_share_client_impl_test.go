@@ -494,9 +494,69 @@ func TestSmbShareCreate_HappyPath(t *testing.T) {
 	if !strings.Contains(gotScript, "Grant-SmbShareAccess") || !strings.Contains(gotScript, "Revoke-SmbShareAccess") {
 		t.Errorf("sync script must use Grant/Block/Revoke-SmbShareAccess -Force")
 	}
-	// Create converges with New-SmbShare; only the delete path removes.
-	if !strings.Contains(gotScript, "New-SmbShare") || strings.Contains(gotScript, "Remove-SmbShare") {
-		t.Errorf("create script must create (not remove) the share")
+	// Create converges with New-SmbShare. Since #613 the only
+	// Remove-SmbShare in a create script is the post-create-sync rollback
+	// (remove the just-created share when the sync fails) — exactly one.
+	if !strings.Contains(gotScript, "New-SmbShare @newShareParams") {
+		t.Errorf("create script must create via the splatted New-SmbShare params")
+	}
+	if n := strings.Count(gotScript, "Remove-SmbShare -Name $Name -Force"); n != 1 {
+		t.Errorf("create script must contain exactly the #613 sync-rollback removal, found %d", n)
+	}
+}
+
+// #613: a managed create must never pass through New-SmbShare's default
+// Everyone:Read ACL. Desired trustees are resolved (with the duplicate
+// check) BEFORE New-SmbShare runs, the desired sets are splatted into
+// New-SmbShare itself (empty sets omitted; all-empty managed gets the
+// restrictive -NoAccess Everyone placeholder), and a post-create sync
+// failure removes the just-created share before surfacing the error.
+// Unmanaged mode keeps the bare default (no splat access keys execute).
+func TestSmbShareCreate_ManagedBornWithDesiredACL(t *testing.T) {
+	render := func(manage bool) string {
+		body := buildSmbShareScript(psSmbShareCreateBody, "Finance", `D:\Shares\Finance`, SmbShareSettings{
+			Description:           "Finance share",
+			FolderEnumerationMode: SmbShareFolderEnumerationAccessBased,
+			CachingMode:           SmbShareCachingNone,
+			FullAccess:            []string{"S-1-5-32-544"},
+			ReadAccess:            []string{"S-1-5-32-545"},
+			ManageAccess:          manage,
+		})
+		return psSmbShareHeader + "\n" + body
+	}
+	s := render(true)
+	resolveIdx := strings.Index(s, "$sid = Resolve-SmbShareSID $p")
+	createIdx := strings.Index(s, "New-SmbShare @newShareParams")
+	if resolveIdx < 0 || createIdx < 0 || resolveIdx > createIdx {
+		t.Fatalf("desired trustees must be resolved before New-SmbShare (resolve=%d create=%d)", resolveIdx, createIdx)
+	}
+	for _, want := range []string{
+		"if ($seenSids.ContainsKey($sid)) { throw ('duplicate trustee in desired access list: ' + $p) }",
+		"$newShareParams['FullAccess'] = $fullList",
+		"$newShareParams['ChangeAccess'] = $changeList",
+		"$newShareParams['ReadAccess'] = $readList",
+		"$newShareParams['NoAccess'] = $noList",
+		"$newShareParams['NoAccess'] = @((Resolve-SmbShareDisplayName 'S-1-1-0' 'Everyone'))",
+		"if ($true) {",
+		"Remove-SmbShare -Name $Name -Force -ErrorAction Stop",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("managed create script must contain %q", want)
+		}
+	}
+	// The rollback removal must sit AFTER the post-create sync call:
+	// it fires only when that sync throws.
+	syncIdx := strings.Index(s, "Sync-SmbShareAccess -Name $Name -Full")
+	rollbackIdx := strings.Index(s, "Remove-SmbShare -Name $Name -Force")
+	if syncIdx < 0 || rollbackIdx < 0 || rollbackIdx <= syncIdx {
+		t.Fatalf("sync rollback (idx %d) must follow the sync call (idx %d)", rollbackIdx, syncIdx)
+	}
+	u := render(false)
+	if !strings.Contains(u, "if ($false) {") {
+		t.Error("unmanaged create must keep every managed ACL block inert (if ($false))")
+	}
+	if !strings.Contains(u, "New-SmbShare @newShareParams") {
+		t.Error("unmanaged create must still create via New-SmbShare (default ACL)")
 	}
 }
 
@@ -1045,7 +1105,7 @@ func TestSyncSmbShareAccess_ResolvesSIDToDisplayName(t *testing.T) {
 		}
 	}
 	// Revoke paths already use observed host names and must be untouched.
-	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name") {
+	if !strings.Contains(gotScript, "Revoke-SmbShareAccess -Name $Name -AccountName $obs.name") {
 		t.Errorf("revoke paths must keep using observed host names, got:\n%s", gotScript)
 	}
 }
@@ -1078,17 +1138,81 @@ func TestSyncSmbShareAccess_RevokesObservedDenyWithUnblock(t *testing.T) {
 	}
 	// Both revoke paths must use the observed host names.
 	for _, want := range []string{
-		"Revoke-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
-		"Unblock-SmbShareAccess -Name $Name -AccountName $observed[$sid].name",
+		"Revoke-SmbShareAccess -Name $Name -AccountName $obs.name",
+		"Unblock-SmbShareAccess -Name $Name -AccountName $obs.name",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("sync script must revoke via observed host names, missing %q", want)
 		}
 	}
-	// Both phases (level-change revoke and revoke-stale) must branch on the
-	// observed level so Deny/No entries take Unblock and Allow entries keep
-	// Revoke.
-	if got := strings.Count(gotScript, "if ($observed[$sid].level -eq 'No')"); got != 2 {
-		t.Errorf("both sync phases must branch revoke on the observed level, got %d Unblock guards", got)
+	// #614: both phases must act on the independently-tracked Allow and
+	// Deny sides (Unblock for the Deny side, Revoke for the Allow side)
+	// instead of branching on a single collapsed observed level.
+	for _, want := range []string{
+		"if ($obs.deny -and $want.level -ne 'No')",
+		"if ($null -ne $obs.allow -and -not $allowOk)",
+	} {
+		if got := strings.Count(gotScript, want); got != 1 {
+			t.Errorf("phase 1 must gate %q exactly once, got %d", want, got)
+		}
+	}
+	phase2Idx := strings.Index(gotScript, "# Phase 2")
+	if phase2Idx < 0 {
+		t.Fatal("sync script missing Phase 2")
+	}
+	phase2 := gotScript[phase2Idx:]
+	for _, want := range []string{
+		"if ($null -ne $obs.allow)",
+		"if ($obs.deny)",
+	} {
+		if !strings.Contains(phase2, want) {
+			t.Errorf("phase 2 must remove both ACE types where present, missing %q in:\n%s", want, phase2)
+		}
+	}
+}
+
+// #614: observed state must retain BOTH ACE types per trustee — the old
+// SID -> single-level map overwrote the first ACE enumerated, so a
+// trustee holding Allow+Deny kept only the survivor and the hidden ACE
+// (a residual Allow behind a Deny, or a hidden Deny behind the correct
+// Allow) survived every apply.
+func TestSyncSmbShareAccess_TracksAllowAndDenyIndependently(t *testing.T) {
+	var gotScript string
+	restore := stubSmbRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		gotScript = script
+		return smbOK(t, fakeSmbData()), "", nil
+	})
+	defer restore()
+
+	s := NewSmbShareClient(newSmbTestClient(t))
+	if _, err := s.Create(context.Background(), SmbShareInput{
+		Name: "Finance",
+		Path: `D:\Shares\Finance`,
+		SmbShareSettings: SmbShareSettings{
+			ReadAccess:   []string{"S-1-5-32-545"},
+			ManageAccess: true,
+		},
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		// Entry created once per SID, then both sides accumulated.
+		"$observed[$sid] = @{ name = $acct; allow = $null; deny = $false }",
+		"$observed[$sid].deny = $true",
+		"$observed[$sid].allow = 'Custom'",
+		"$observed[$sid].allow = $level",
+		// Phase 1 correctness is per-side, not level equality.
+		"$allowOk = ($null -ne $obs -and $obs.allow -eq $want.level -and $want.level -ne 'No')",
+		"$denyOk = ($null -ne $obs -and $obs.deny -and $want.level -eq 'No')",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("sync script must contain %q", want)
+		}
+	}
+	if strings.Contains(gotScript, "$observed[$sid] = @{ level") {
+		t.Error("observed state must not collapse to a single level per trustee (#614)")
+	}
+	if strings.Contains(gotScript, "$observed[$sid].level") {
+		t.Error("no single-level observed model may remain (#614)")
 	}
 }
