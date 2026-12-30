@@ -330,8 +330,9 @@ func (v registryPathValidator) MarkdownDescription(ctx context.Context) string {
 
 // validateRegistryPathString enforces the shared path rules (EC-6) plus
 // traversal-segment rejection. It is used by registryPathValidator (both
-// registry resources) and by the key resource ImportState handler so config
-// validation and import accept the same paths.
+// registry resources, including the value data source) and by the key and
+// value ImportState handlers so config validation and import accept the
+// same paths.
 //
 // A whitespace-only path (or segment) is rejected plan-time, mirroring the
 // server-side validateRegistryKeyPath defence (winclient/registry_key.go)
@@ -882,15 +883,18 @@ func (r *windowsRegistryValueResource) ImportState(ctx context.Context, req reso
 			fmt.Sprintf("import ID %q must be of the form HIVE\\PATH\\NAME (e.g. HKLM\\SOFTWARE\\MyApp\\Version)", id))
 		return
 	}
-	hive := strings.ToUpper(id[:firstBS])
+	hive := id[:firstBS]
 	rest := id[firstBS+1:]
 
-	// Validate hive.
+	// Validate hive with the same case-sensitive rule as configuration
+	// (hiveEnumValidator, EC-6a): a lowercase or mixed-case hive is
+	// rejected rather than silently upper-cased, so import accepts
+	// exactly the hives config accepts (#637).
 	switch hive {
 	case "HKLM", "HKCU", "HKCR", "HKU", "HKCC":
 	default:
 		resp.Diagnostics.AddError("Invalid import ID",
-			fmt.Sprintf("unknown hive %q in import ID %q; must be one of HKLM, HKCU, HKCR, HKU, HKCC", hive, id))
+			fmt.Sprintf("invalid hive in import ID %q: hive must be uppercase, e.g. \"HKCU\"; got %q. Must be one of HKLM, HKCU, HKCR, HKU, HKCC (EC-6a).", id, hive))
 		return
 	}
 
@@ -908,6 +912,25 @@ func (r *windowsRegistryValueResource) ImportState(ctx context.Context, req reso
 	if regPath == "" {
 		resp.Diagnostics.AddError("Invalid import ID",
 			fmt.Sprintf("path is empty in import ID %q", id))
+		return
+	}
+
+	// Validate the path with the same rules as configuration (EC-6 plus
+	// traversal rejection, #637): no hive prefix, no leading/trailing
+	// backslash, no empty / whitespace-only / "." / ".." segments, no NUL
+	// bytes. The trailing-backslash Default-value form is unaffected:
+	// splitting on the last backslash leaves name == "" and regPath
+	// without the trailing separator, which passes this check.
+	if err := validateRegistryPathString(regPath); err != nil {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("invalid path in import ID %q: %s", id, err.Error()))
+		return
+	}
+
+	// Same NUL rule as the name attribute's config validator.
+	if strings.ContainsRune(name, '\x00') {
+		resp.Diagnostics.AddError("Invalid import ID",
+			fmt.Sprintf("invalid value name in import ID %q: value name must not contain NUL bytes", id))
 		return
 	}
 

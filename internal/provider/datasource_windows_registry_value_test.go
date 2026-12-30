@@ -282,6 +282,112 @@ func TestRegistryValueDSSchema_NameValidatorAllowsEmptyDefault(t *testing.T) {
 	}
 }
 
+// #637 C2: the data source path attribute now carries the shared
+// registryPathValidator (replacing the old LengthAtLeast(1)), so paths
+// the resource config validator rejects are also rejected here.
+func TestRegistryValueDSSchema_PathValidator_637(t *testing.T) {
+	d := &windowsRegistryValueDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+	pathAttr, ok := resp.Schema.Attributes["path"].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("path must be a StringAttribute, got %T", resp.Schema.Attributes["path"])
+	}
+	if len(pathAttr.Validators) == 0 {
+		t.Fatal("path must carry validators (#637)")
+	}
+
+	pathDiags := func(val string) (diagErr bool, details string) {
+		for _, v := range pathAttr.Validators {
+			r := &validator.StringResponse{}
+			v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("path"), ConfigValue: types.StringValue(val)}, r)
+			if r.Diagnostics.HasError() {
+				diagErr = true
+				for _, diag := range r.Diagnostics {
+					details += diag.Summary() + ": " + diag.Detail() + "\n"
+				}
+			}
+		}
+		return diagErr, details
+	}
+
+	rejected := []struct {
+		path string
+		want string // substring that must appear in a diagnostic
+	}{
+		{`\SOFTWARE`, "no leading/trailing backslash"},
+		{`SOFTWARE\`, "no leading/trailing backslash"},
+		{`HKLM\SOFTWARE`, "must not include the hive prefix (EC-6b)"},
+		{"   ", "must not be empty or whitespace-only (EC-6c/d/e)"},
+	}
+	for _, tc := range rejected {
+		isErr, details := pathDiags(tc.path)
+		if !isErr {
+			t.Errorf("data source path %q should be rejected (#637 C2)", tc.path)
+			continue
+		}
+		if !strings.Contains(details, tc.want) {
+			t.Errorf("data source path %q: expected diagnostic to contain %q, got: %s", tc.path, tc.want, details)
+		}
+	}
+
+	if isErr, details := pathDiags(`SOFTWARE\MyApp`); isErr {
+		t.Errorf("data source path %q should be accepted (#637 C2), got: %s", `SOFTWARE\MyApp`, details)
+	}
+}
+
+// #637 C3 (data source leg): the data source hive uses the same
+// hiveEnumValidator as the resource config, so a lowercase or mixed-case
+// hive is rejected with the EC-6a diagnostic.
+func TestRegistryValueDSSchema_HiveValidatorLowercase_637(t *testing.T) {
+	d := &windowsRegistryValueDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+	hiveAttr, ok := resp.Schema.Attributes["hive"].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("hive must be a StringAttribute, got %T", resp.Schema.Attributes["hive"])
+	}
+	if len(hiveAttr.Validators) == 0 {
+		t.Fatal("hive must carry validators (#637)")
+	}
+
+	hiveDiags := func(val string) (diagErr bool, details string) {
+		for _, v := range hiveAttr.Validators {
+			r := &validator.StringResponse{}
+			v.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("hive"), ConfigValue: types.StringValue(val)}, r)
+			if r.Diagnostics.HasError() {
+				diagErr = true
+				for _, diag := range r.Diagnostics {
+					details += diag.Summary() + ": " + diag.Detail() + "\n"
+				}
+			}
+		}
+		return diagErr, details
+	}
+
+	for _, hive := range []string{"hklm", "HkLm"} {
+		isErr, details := hiveDiags(hive)
+		if !isErr {
+			t.Errorf("data source hive %q should be rejected (#637 C3)", hive)
+			continue
+		}
+		for _, want := range []string{"hive must be uppercase", "(EC-6a)", `got "` + hive + `"`} {
+			if !strings.Contains(details, want) {
+				t.Errorf("data source hive %q: expected diagnostic to contain %q, got: %s", hive, want, details)
+			}
+		}
+	}
+	if isErr, details := hiveDiags("HKLM"); isErr {
+		t.Errorf("data source hive \"HKLM\" should be accepted, got: %s", details)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------

@@ -321,6 +321,31 @@ func TestHiveEnumValidator_LowercaseDiagnosticMentionsUppercase(t *testing.T) {
 	}
 }
 
+// #637 C3 (config leg): lowercase and mixed-case hives are rejected with
+// the EC-6a wording that ImportState now mirrors, so config, import and
+// the data source behave identically.
+func TestHiveEnumValidator_LowercaseMixedCase_637(t *testing.T) {
+	v := hiveEnumValidator{}
+	for _, hive := range []string{"hklm", "HkLm"} {
+		req := validator.StringRequest{
+			Path:        path.Root("hive"),
+			ConfigValue: types.StringValue(hive),
+		}
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), req, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("config hive %q should be rejected (#637 C3)", hive)
+			continue
+		}
+		detail := resp.Diagnostics[0].Detail()
+		for _, want := range []string{"hive must be uppercase", "(EC-6a)", `got "` + hive + `"`} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("config hive %q: expected diagnostic to contain %q, got: %q", hive, want, detail)
+			}
+		}
+	}
+}
+
 func TestHiveEnumValidator_NullUnknown(t *testing.T) {
 	v := hiveEnumValidator{}
 	// Null — no error
@@ -1554,19 +1579,33 @@ func TestImportState_ValidDefaultValue(t *testing.T) {
 	}
 }
 
-func TestImportState_LowercaseHiveNormalized(t *testing.T) {
-	r := &windowsRegistryValueResource{}
-	s := windowsRegistryValueSchemaDefinition(context.Background())
-	req := resource.ImportStateRequest{ID: `hklm\SOFTWARE\Test\Val`}
-	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(registryValueObjectType(), nil)}}
-	r.ImportState(context.Background(), req, resp)
-	if resp.Diagnostics.HasError() {
-		t.Fatalf("ImportState lowercase hive: %v", rvDiagSummaries(resp.Diagnostics))
-	}
-	var m windowsRegistryValueModel
-	resp.State.Get(context.Background(), &m)
-	if m.Hive.ValueString() != "HKLM" {
-		t.Errorf("Hive should be normalised to HKLM, got %q", m.Hive.ValueString())
+// #637 C3: the hive is case-sensitive everywhere. Import must reject a
+// lowercase or mixed-case hive with the same EC-6a diagnostic as the
+// config hive validator instead of silently upper-casing it (the old
+// TestImportState_LowercaseHiveNormalized expectation).
+func TestImportState_LowercaseHiveRejected_637(t *testing.T) {
+	for _, hive := range []string{"hklm", "HkLm"} {
+		t.Run(hive, func(t *testing.T) {
+			r := &windowsRegistryValueResource{}
+			s := windowsRegistryValueSchemaDefinition(context.Background())
+			req := resource.ImportStateRequest{ID: hive + `\SOFTWARE\Test\Val`}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(registryValueObjectType(), nil)}}
+			r.ImportState(context.Background(), req, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("ImportState hive %q should be rejected (#637 C3), got state: %v", hive, rvDiagSummaries(resp.Diagnostics))
+			}
+			found := false
+			for _, d := range resp.Diagnostics {
+				if strings.Contains(d.Detail(), "hive must be uppercase") &&
+					strings.Contains(d.Detail(), "(EC-6a)") &&
+					strings.Contains(d.Detail(), `got "`+hive+`"`) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("ImportState hive %q: expected EC-6a uppercase diagnostic matching the config validator, got: %v", hive, rvDiagSummaries(resp.Diagnostics))
+			}
+		})
 	}
 }
 
@@ -1614,6 +1653,125 @@ func TestImportState_EC13_EmptyPath(t *testing.T) {
 	r.ImportState(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Error("expected error for empty path (EC-13)")
+	}
+}
+
+// #637 C1: ImportState validates the path part with the same shared
+// validateRegistryPathString rules as configuration (EC-6) and rejects a
+// NUL byte in the value name, so import accepts exactly the paths config
+// accepts. Diagnostics must carry the config validator's wording.
+func TestImportState_RejectsInvalidPaths_637(t *testing.T) {
+	cases := []struct {
+		name string
+		id   string
+		want []string // substrings that must appear in a diagnostic detail
+	}{
+		{
+			name: "hive_prefixed_path_HKLM",
+			id:   `HKLM\HKLM\SOFTWARE\Version`,
+			want: []string{"must not include the hive prefix (EC-6b)"},
+		},
+		{
+			name: "hive_prefixed_path_HKEY_LOCAL_MACHINE",
+			id:   `HKLM\HKEY_LOCAL_MACHINE\SOFTWARE\Version`,
+			want: []string{"must not include the hive prefix (EC-6b)"},
+		},
+		{
+			// Double backslash before the name: splitting on the last
+			// backslash leaves a trailing-backslash path, which the
+			// EC-6c/d/e regex rejects.
+			name: "double_backslash_empty_segment",
+			id:   `HKLM\SOFTWARE\\Version`,
+			want: []string{"no leading/trailing backslash", "(EC-6c/d/e)"},
+		},
+		{
+			name: "double_backslash_inside_path",
+			id:   `HKLM\SOFTWARE\\MyApp\Version`,
+			want: []string{"no leading/trailing backslash", "(EC-6c/d/e)"},
+		},
+		{
+			name: "dot_segment",
+			id:   `HKLM\SOFTWARE\.\Version`,
+			want: []string{"path segments must not be empty, whitespace-only", "(path traversal)"},
+		},
+		{
+			name: "dotdot_segment",
+			id:   `HKLM\SOFTWARE\..\Version`,
+			want: []string{"path segments must not be empty, whitespace-only", "(path traversal)"},
+		},
+		{
+			name: "whitespace_only_segment",
+			id:   `HKLM\SOFTWARE\   \Version`,
+			want: []string{"path segments must not be empty, whitespace-only", "(path traversal)"},
+		},
+		{
+			name: "whitespace_only_path",
+			id:   `HKLM\   \Version`,
+			want: []string{"must not be empty or whitespace-only (EC-6c/d/e)"},
+		},
+		{
+			name: "nul_in_name",
+			id:   "HKLM\\SOFTWARE\\MyApp\\Ver\x00sion",
+			want: []string{"value name must not contain NUL bytes"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &windowsRegistryValueResource{}
+			s := windowsRegistryValueSchemaDefinition(context.Background())
+			req := resource.ImportStateRequest{ID: tc.id}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s}}
+			r.ImportState(context.Background(), req, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("ImportState ID %q should be rejected (#637 C1), got: %v", tc.id, rvDiagSummaries(resp.Diagnostics))
+			}
+			for _, d := range resp.Diagnostics {
+				if d.Severity() != diag.SeverityError {
+					continue
+				}
+				if d.Summary() != "Invalid import ID" {
+					t.Errorf("ImportState ID %q: diagnostic summary = %q, want \"Invalid import ID\"", tc.id, d.Summary())
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(d.Detail(), want) {
+						t.Errorf("ImportState ID %q: expected diagnostic detail to contain %q, got: %q", tc.id, want, d.Detail())
+					}
+				}
+			}
+		})
+	}
+}
+
+// #637 C1 (valid side): the stricter import validation still accepts the
+// canonical IDs, including the trailing-backslash Default-value form.
+func TestImportState_ValidIDsStillImport_637(t *testing.T) {
+	cases := []struct {
+		id                           string
+		wantHive, wantPath, wantName string
+	}{
+		{`HKLM\SOFTWARE\MyApp\Version`, "HKLM", `SOFTWARE\MyApp`, "Version"},
+		{`HKLM\SOFTWARE\MyApp\`, "HKLM", `SOFTWARE\MyApp`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			r := &windowsRegistryValueResource{}
+			s := windowsRegistryValueSchemaDefinition(context.Background())
+			req := resource.ImportStateRequest{ID: tc.id}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(registryValueObjectType(), nil)}}
+			r.ImportState(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("ImportState valid ID %q: %v", tc.id, rvDiagSummaries(resp.Diagnostics))
+			}
+			var m windowsRegistryValueModel
+			resp.State.Get(context.Background(), &m)
+			if m.Hive.ValueString() != tc.wantHive || m.Path.ValueString() != tc.wantPath || m.Name.ValueString() != tc.wantName {
+				t.Errorf("ImportState ID %q: got hive=%q path=%q name=%q, want hive=%q path=%q name=%q",
+					tc.id, m.Hive.ValueString(), m.Path.ValueString(), m.Name.ValueString(), tc.wantHive, tc.wantPath, tc.wantName)
+			}
+			if m.ID.ValueString() != tc.id {
+				t.Errorf("ImportState ID %q: state id = %q", tc.id, m.ID.ValueString())
+			}
+		})
 	}
 }
 

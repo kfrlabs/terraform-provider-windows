@@ -70,6 +70,18 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_registry_value` (#637): import and the data source now
+  apply the same registry path and hive validation as resource
+  configuration. `terraform import` rejects IDs whose hive is not
+  uppercase (a lowercase hive is no longer silently upper-cased),
+  whose path includes the hive prefix or an empty, whitespace-only,
+  `.` or `..` segment, or whose value name contains a NUL byte,
+  with the same diagnostics configuration produces; valid IDs —
+  including the trailing-backslash Default-value form — import as
+  before. The data source `path` attribute is likewise validated
+  with the shared path validator at plan time (leading/trailing
+  backslash, hive prefix and traversal segments included) instead
+  of a length-only check.
 - `windows_registry_value` (#636): `value_string` for `REG_DWORD`/`REG_QWORD`
   must now use the canonical decimal form (no leading `+`, no leading
   zeros unless the value is exactly `"0"`), and the plan-time diagnostic

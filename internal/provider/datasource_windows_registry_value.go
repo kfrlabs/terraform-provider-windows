@@ -90,7 +90,7 @@ func (d *windowsRegistryValueDataSource) Schema(ctx context.Context, _ datasourc
 			"path": schema.StringAttribute{
 				Required: true,
 				Validators: []validator.String{
-					stringvalidator.LengthAtLeast(1),
+					registryPathValidator{},
 				},
 				Description: "Subkey path under the hive (backslash-separated, no leading/trailing backslash).",
 			},
