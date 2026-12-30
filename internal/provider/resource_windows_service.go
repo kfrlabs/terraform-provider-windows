@@ -43,6 +43,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsServiceResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsServiceResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsServiceResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsServiceResource)(nil)
 )
 
 // NewWindowsServiceResource is the constructor registered in provider.go.
@@ -346,6 +347,80 @@ func (r *windowsServiceResource) ConfigValidators(_ context.Context) []resource.
 			path.MatchRoot("service_password_wo"),
 		),
 	}
+}
+
+// ModifyPlan folds a planned name that differs from the state name only by
+// case back to the state spelling: name is RequiresReplace, so a case-only
+// config spelling ("myagent" vs state "MyAgent") would otherwise force a
+// perpetual replacement even though Windows service identity matching is
+// case-insensitive (mirrors windows_capability / windows_feature, #549,
+// #639). The fold is a *full* fold (windows_hostname attempt-2 residual):
+// core blanks the pure-Computed attributes to (known after apply) when the
+// RequiresReplace name "change" triggers, so restoring the state name alone
+// still leaves a non-empty update plan. Restoring the computed values from
+// state as well makes the folded plan equal the prior state and the plan
+// empty — but ONLY when no other configured attribute changes; otherwise
+// the plan flows through untouched so Update persists the config spelling.
+// Genuinely different names flow through untouched and still replace via
+// RequiresReplace. service_password_wo is excluded from the change guard:
+// it is WriteOnly (always null in state, never diffable), so including it
+// would block the fold for every WriteOnly user; rotation intent is carried
+// by service_password_wo_version, which IS guarded. timeouts are excluded
+// on the windows_capability / windows_feature precedent.
+func (r *windowsServiceResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return // create / destroy
+	}
+	var plan, state windowsServiceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Case-only fold eligibility: both names known, differing only by
+	// case, and no other configured attribute changing (unknown counts
+	// as changing — a pending real change must keep the config-spelled
+	// name in the plan so Update persists it into state).
+	foldCaseOnlyName := !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!state.Name.IsNull() && !state.Name.IsUnknown() &&
+		plan.Name.ValueString() != state.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), state.Name.ValueString()) &&
+		!plan.DisplayName.IsUnknown() && !state.DisplayName.IsUnknown() &&
+		plan.DisplayName.Equal(state.DisplayName) &&
+		!plan.Description.IsUnknown() && !state.Description.IsUnknown() &&
+		plan.Description.Equal(state.Description) &&
+		!plan.BinaryPath.IsUnknown() && !state.BinaryPath.IsUnknown() &&
+		plan.BinaryPath.Equal(state.BinaryPath) &&
+		!plan.StartType.IsUnknown() && !state.StartType.IsUnknown() &&
+		plan.StartType.Equal(state.StartType) &&
+		!plan.Status.IsUnknown() && !state.Status.IsUnknown() &&
+		plan.Status.Equal(state.Status) &&
+		!plan.ServiceAccount.IsUnknown() && !state.ServiceAccount.IsUnknown() &&
+		plan.ServiceAccount.Equal(state.ServiceAccount) &&
+		!plan.ServicePassword.IsUnknown() && !state.ServicePassword.IsUnknown() &&
+		plan.ServicePassword.Equal(state.ServicePassword) &&
+		!plan.ServicePasswordWOVersion.IsUnknown() && !state.ServicePasswordWOVersion.IsUnknown() &&
+		plan.ServicePasswordWOVersion.Equal(state.ServicePasswordWOVersion) &&
+		!plan.Dependencies.IsUnknown() && !state.Dependencies.IsUnknown() &&
+		plan.Dependencies.Equal(state.Dependencies)
+	if !foldCaseOnlyName {
+		// Identical name, genuine rename, pending config change or
+		// create/destroy (handled above): the plan flows through untouched.
+		return
+	}
+	// Full fold: restore the name AND the pure-Computed values from
+	// state (core blanked them on the RequiresReplace trigger); the
+	// folded plan then equals the prior state and is empty. The
+	// Optional+Computed values are already equal under the guard above,
+	// so restoring them is a no-op that also covers any blanking.
+	plan.Name = state.Name
+	plan.ID = state.ID
+	plan.CurrentStatus = state.CurrentStatus
+	plan.DisplayName = state.DisplayName
+	plan.Description = state.Description
+	plan.Status = state.Status
+	plan.Dependencies = state.Dependencies
+	resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
 }
 
 // -----------------------------------------------------------------------------
@@ -748,11 +823,29 @@ type diagsType = diag.Diagnostics
 // modelFromState projects an observed ServiceState onto a windowsServiceModel,
 // preserving service_password from prior. status is written back from the
 // observed CurrentStatus so out-of-band drift surfaces as a plan diff
-// (issue #551; windows_iis_app_pool state precedent).
+// (issue #551; windows_iis_app_pool state precedent). The canonical host
+// Name wins for id only: when the prior (config/state) spelling matches
+// the host name case-insensitively (strings.EqualFold), name preserves
+// that prior spelling — name is RequiresReplace, so overwriting it with
+// canonical host casing would force a perpetual replacement on the next
+// plan for any config whose casing differs from the host's (mirrors
+// windows_capability / windows_feature, #549/#639). A prior name that is
+// null/unknown/empty (or denotes a different service) falls back to the
+// canonical host spelling; on import the seeded state carries the import
+// spelling, which is preserved the same way.
 func modelFromState(s *winclient.ServiceState, prior windowsServiceModel) windowsServiceModel {
+	name := s.Name
+	// Preserve the config/state spelling of name when it denotes the same
+	// service modulo case; canonical host casing lives only in id. A
+	// prior name that is null/unknown/empty (or denotes a different
+	// service) falls back to the canonical host spelling.
+	if priorName := prior.Name.ValueString(); !prior.Name.IsNull() && !prior.Name.IsUnknown() &&
+		priorName != "" && strings.EqualFold(priorName, s.Name) {
+		name = priorName
+	}
 	out := windowsServiceModel{
 		ID:             types.StringValue(s.Name),
-		Name:           types.StringValue(s.Name),
+		Name:           types.StringValue(name),
 		DisplayName:    types.StringValue(s.DisplayName),
 		BinaryPath:     types.StringValue(s.BinaryPath),
 		StartType:      types.StringValue(s.StartType),

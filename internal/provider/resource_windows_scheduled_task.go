@@ -142,6 +142,23 @@ func (r *windowsScheduledTaskResource) Create(ctx context.Context, req resource.
 // "inconsistent result after apply" on every such update. Unknown planned
 // values accept whatever the host reports after apply; no-op plans keep the
 // stable UseStateForUnknown behaviour and stay diff-free.
+//
+// It also folds a planned name and/or path that differs from the state
+// value only by case back to the state spelling: name and path are
+// RequiresReplace, so a case-only config spelling ("mytask" vs state
+// "MyTask", or "\folder\" vs "\Folder\") would otherwise force a
+// perpetual replacement even though Windows task identity matching is
+// case-insensitive (mirrors windows_capability / windows_feature, #549,
+// #639). Name and path fold INDEPENDENTLY — each only when its planned
+// and state values are both known/non-null and EqualFold — and both may
+// fold in the same plan; genuinely different names/paths flow through
+// untouched and still replace via RequiresReplace. The fold is a *full*
+// fold guarded like windows_capability's: the computed runtime values
+// are restored from state only when no other configured attribute
+// changes (unknown counts as changing), so the folded plan equals the
+// prior state and is empty. With a pending config change the identity
+// spelling is left in the plan so Update persists the config spelling;
+// the schedule-affecting marking below still runs for such plans.
 func (r *windowsScheduledTaskResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
 		return
@@ -155,6 +172,68 @@ func (r *windowsScheduledTaskResource) ModifyPlan(ctx context.Context, req resou
 	scheduleChanged := !plan.Triggers.Equal(prior.Triggers) ||
 		!plan.Settings.Equal(prior.Settings) ||
 		!plan.Enabled.Equal(prior.Enabled)
+
+	// Case-only fold eligibility, per identity attribute: both values
+	// known/non-null, differing only by case, and no other configured
+	// attribute changing (unknown counts as changing — a pending real
+	// change must keep the config-spelled identity in the plan so
+	// Update persists it into state).
+	foldCaseOnlyName := !plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+		!prior.Name.IsNull() && !prior.Name.IsUnknown() &&
+		plan.Name.ValueString() != prior.Name.ValueString() &&
+		strings.EqualFold(plan.Name.ValueString(), prior.Name.ValueString())
+	foldCaseOnlyPath := !plan.Path.IsNull() && !plan.Path.IsUnknown() &&
+		!prior.Path.IsNull() && !prior.Path.IsUnknown() &&
+		plan.Path.ValueString() != prior.Path.ValueString() &&
+		strings.EqualFold(plan.Path.ValueString(), prior.Path.ValueString())
+	otherConfiguredUnchanged :=
+		!plan.Description.IsUnknown() && !prior.Description.IsUnknown() &&
+			plan.Description.Equal(prior.Description) &&
+			!plan.Enabled.IsUnknown() && !prior.Enabled.IsUnknown() &&
+			plan.Enabled.Equal(prior.Enabled) &&
+			!plan.Principal.IsUnknown() && !prior.Principal.IsUnknown() &&
+			plan.Principal.Equal(prior.Principal) &&
+			!plan.Actions.IsUnknown() && !prior.Actions.IsUnknown() &&
+			plan.Actions.Equal(prior.Actions) &&
+			!plan.Triggers.IsUnknown() && !prior.Triggers.IsUnknown() &&
+			plan.Triggers.Equal(prior.Triggers) &&
+			!plan.Settings.IsUnknown() && !prior.Settings.IsUnknown() &&
+			plan.Settings.Equal(prior.Settings)
+	if (foldCaseOnlyName || foldCaseOnlyPath) && otherConfiguredUnchanged {
+		// Each identity attribute folds independently of the other.
+		if foldCaseOnlyName {
+			plan.Name = prior.Name
+		}
+		if foldCaseOnlyPath {
+			plan.Path = prior.Path
+		}
+		// Full fold: restore the computed runtime values from state
+		// (core blanked them on the RequiresReplace trigger) — but only
+		// when neither identity attribute is a genuine rename/move, so
+		// the folded plan equals the prior state and is empty instead
+		// of pinning replacement-plan computed values to prior state.
+		identityUnchanged :=
+			(plan.Name.IsNull() || plan.Name.IsUnknown() ||
+				prior.Name.IsNull() || prior.Name.IsUnknown() ||
+				strings.EqualFold(plan.Name.ValueString(), prior.Name.ValueString())) &&
+				(plan.Path.IsNull() || plan.Path.IsUnknown() ||
+					prior.Path.IsNull() || prior.Path.IsUnknown() ||
+					strings.EqualFold(plan.Path.ValueString(), prior.Path.ValueString()))
+		if identityUnchanged {
+			plan.ID = prior.ID
+			plan.State = prior.State
+			plan.LastRunTime = prior.LastRunTime
+			plan.LastTaskResult = prior.LastTaskResult
+			plan.NextRunTime = prior.NextRunTime
+		}
+		resp.Diagnostics.Append(resp.Plan.Set(ctx, &plan)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		// scheduleChanged is false under otherConfiguredUnchanged
+		// (triggers/settings/enabled are guarded), so the volatile
+		// marking below cannot fire for a folded plan.
+	}
 	if !scheduleChanged {
 		return
 	}
@@ -732,13 +811,39 @@ func scheduledTaskPasswordDiagPath(ctx context.Context, plan, config *windowsSch
 
 // stateToModel converts a ScheduledTaskState from Windows to a Terraform model.
 // priorModel is the previous state/plan (used to preserve write-only fields).
-// Pass nil for priorModel on import.
+// Pass nil for priorModel on import. The canonical host TaskPath/TaskName
+// win for id only (`<TaskPath><TaskName>`): when the prior (config/state)
+// spelling of name and/or path matches the host value case-insensitively
+// (strings.EqualFold), each preserves its prior spelling independently —
+// name and path are RequiresReplace, so overwriting them with canonical
+// host casing would force a perpetual replacement on the next plan for
+// any config whose casing differs from the host's (mirrors
+// windows_capability / windows_feature, #549/#639). A prior value that
+// is null/unknown/empty (or denotes a different task) falls back to the
+// canonical host spelling; on import priorModel is nil, so the seeded
+// state carries the host spelling for every field including id.
 func stateToModel(ctx context.Context, s *winclient.ScheduledTaskState, priorModel *windowsScheduledTaskModel) (*windowsScheduledTaskModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
+	name := s.Name
+	pathValue := s.Path
+	// Preserve the config/state spelling of name and path independently
+	// when each denotes the same task modulo case; canonical host casing
+	// lives only in id. A prior value that is null/unknown/empty (or
+	// denotes a different task) falls back to the canonical host spelling.
+	if priorModel != nil {
+		if priorName := priorModel.Name.ValueString(); !priorModel.Name.IsNull() && !priorModel.Name.IsUnknown() &&
+			priorName != "" && strings.EqualFold(priorName, s.Name) {
+			name = priorName
+		}
+		if priorPath := priorModel.Path.ValueString(); !priorModel.Path.IsNull() && !priorModel.Path.IsUnknown() &&
+			priorPath != "" && strings.EqualFold(priorPath, s.Path) {
+			pathValue = priorPath
+		}
+	}
 	m := &windowsScheduledTaskModel{
 		ID:             types.StringValue(s.Path + s.Name),
-		Name:           types.StringValue(s.Name),
-		Path:           types.StringValue(s.Path),
+		Name:           types.StringValue(name),
+		Path:           types.StringValue(pathValue),
 		Enabled:        types.BoolValue(s.Enabled),
 		State:          types.StringValue(s.State),
 		LastRunTime:    types.StringValue(s.LastRunTime),
