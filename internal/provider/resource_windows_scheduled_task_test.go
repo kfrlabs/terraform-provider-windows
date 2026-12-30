@@ -3096,9 +3096,10 @@ func TestScheduledTaskModifyPlan_CaseOnlyNamePath_Issue639(t *testing.T) {
 // proof): the fold fires only when every other configured attribute is
 // unchanged. Enumerated from windowsScheduledTaskModel / the schema (14
 // top-level attributes): configured non-identity = description, enabled,
-// principal, actions, triggers, settings (all looped below; settings/
-// principal/actions are whole objects, so their nested configured attrs are
-// covered); identity = name, path; pure-Computed = id, state, last_run_time,
+// principal, actions, triggers, settings (all looped below in changed and
+// unknown form; settings/principal/actions are whole objects, so their
+// nested configured attrs are covered); identity = name, path;
+// pure-Computed = id, state, last_run_time,
 // last_task_result, next_run_time (restored); deliberately excluded =
 // timeouts (capability precedent).
 func TestScheduledTaskModifyPlan_CaseOnlyGuardExhaustive_Issue639(t *testing.T) {
@@ -3168,6 +3169,23 @@ func TestScheduledTaskModifyPlan_CaseOnlyGuardExhaustive_Issue639(t *testing.T) 
 			}
 			m.Settings = obj
 		}},
+		// Attempt 2: unknown form of every remaining guarded attribute
+		// (description unknown already covered above) must also block.
+		{"enabled unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Enabled = types.BoolUnknown()
+		}},
+		{"principal unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Principal = types.ObjectUnknown(scheduledTaskPrincipalAttrTypes)
+		}},
+		{"actions unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Actions = types.ListUnknown(types.ObjectType{AttrTypes: scheduledTaskActionAttrTypes})
+		}},
+		{"triggers unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Triggers = types.SetUnknown(types.ObjectType{AttrTypes: scheduledTaskTriggerAttrTypes})
+		}},
+		{"settings unknown", func(_ *testing.T, m *windowsScheduledTaskModel) {
+			m.Settings = types.ObjectUnknown(scheduledTaskSettingsAttrTypes)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3229,5 +3247,195 @@ func TestScheduledTaskStateToModel_CasingPreserved_Issue639(t *testing.T) {
 				t.Errorf("id must carry canonical host composite, got %q", got.ID.ValueString())
 			}
 		})
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Issue #639 attempt 2 (reviewer Medium + fix d6b71b1): the computed restore
+// in ModifyPlan requires BOTH identity attributes to be known, non-null and
+// EqualFold between plan and prior state. The spelling fold itself is still
+// applied per identity attribute, but when either identity is
+// null/unknown (or genuinely different, covered in attempt 1) the computed
+// runtime values must stay exactly as core planned them (unknown) instead
+// of being restored to the prior task's known values.
+// -----------------------------------------------------------------------------
+
+// st639AssertComputedUnknown639 fails unless every pure-Computed runtime
+// attribute is still unknown in the plan (i.e. NOT restored from prior).
+func st639AssertComputedUnknown639(t *testing.T, got windowsScheduledTaskModel) {
+	t.Helper()
+	if !got.ID.IsUnknown() {
+		t.Errorf("id must remain unknown (not restored), got %v", got.ID)
+	}
+	if !got.State.IsUnknown() {
+		t.Errorf("state must remain unknown (not restored), got %v", got.State)
+	}
+	if !got.LastRunTime.IsUnknown() {
+		t.Errorf("last_run_time must remain unknown (not restored), got %v", got.LastRunTime)
+	}
+	if !got.LastTaskResult.IsUnknown() {
+		t.Errorf("last_task_result must remain unknown (not restored), got %v", got.LastTaskResult)
+	}
+	if !got.NextRunTime.IsUnknown() {
+		t.Errorf("next_run_time must remain unknown (not restored), got %v", got.NextRunTime)
+	}
+}
+
+// TestScheduledTaskModifyPlan_IdentityUnknownBlocksRestore_Issue639
+// (attempt 2, cases 1a/1b/1c): a case-only identity spelling still folds,
+// but when the OTHER identity attribute is unknown or null in the plan (or
+// null in prior state), the computed runtime values are NOT restored.
+// Shape note for 1c: the null is built in the PLAN path (prior path stays
+// known), plus one prior-null subcase; both are synthetic framework-level
+// shapes (a real plan gets the "\" default / UseStateForUnknown), used
+// here to pin the null branch of the d6b71b1 identityUnchanged check.
+// The both-known+EqualFold restore case is covered in attempt 1
+// (TestScheduledTaskModifyPlan_CaseOnlyNamePath_Issue639).
+func TestScheduledTaskModifyPlan_IdentityUnknownBlocksRestore_Issue639(t *testing.T) {
+	const priorName = "MyTask"
+	const priorPath = `\Folder\`
+
+	// 1a: name case-only + path UNKNOWN in plan -> name folds, computed stay unknown.
+	t.Run("name case-only + path unknown in plan", func(t *testing.T) {
+		plan := st639BaseModel(t, "mytask", priorPath)
+		plan.Path = types.StringUnknown()
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, st639BaseModel(t, priorName, priorPath))
+		if got.Name.ValueString() != priorName {
+			t.Errorf("name must fold independently to prior spelling, got %q", got.Name.ValueString())
+		}
+		if !got.Path.IsUnknown() {
+			t.Errorf("path must remain unknown, got %v", got.Path)
+		}
+		st639AssertComputedUnknown639(t, got)
+	})
+
+	// 1b: path case-only + name UNKNOWN in plan -> path folds, computed stay unknown.
+	t.Run("path case-only + name unknown in plan", func(t *testing.T) {
+		plan := st639BaseModel(t, priorName, `\folder\`)
+		plan.Name = types.StringUnknown()
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, st639BaseModel(t, priorName, priorPath))
+		if got.Path.ValueString() != priorPath {
+			t.Errorf("path must fold independently to prior spelling, got %q", got.Path.ValueString())
+		}
+		if !got.Name.IsUnknown() {
+			t.Errorf("name must remain unknown, got %v", got.Name)
+		}
+		st639AssertComputedUnknown639(t, got)
+	})
+
+	// 1c (plan-null shape): name case-only + path NULL in plan.
+	t.Run("name case-only + path null in plan", func(t *testing.T) {
+		plan := st639BaseModel(t, "mytask", priorPath)
+		plan.Path = types.StringNull()
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, st639BaseModel(t, priorName, priorPath))
+		if got.Name.ValueString() != priorName {
+			t.Errorf("name must fold independently to prior spelling, got %q", got.Name.ValueString())
+		}
+		if !got.Path.IsNull() {
+			t.Errorf("path must remain null, got %v", got.Path)
+		}
+		st639AssertComputedUnknown639(t, got)
+	})
+
+	// 1c (prior-null shape): name case-only + path NULL in prior state.
+	t.Run("name case-only + path null in prior", func(t *testing.T) {
+		prior := st639BaseModel(t, priorName, priorPath)
+		prior.Path = types.StringNull()
+		plan := st639BaseModel(t, "mytask", priorPath)
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, prior)
+		if got.Name.ValueString() != priorName {
+			t.Errorf("name must fold independently to prior spelling, got %q", got.Name.ValueString())
+		}
+		if got.Path.ValueString() != priorPath {
+			t.Errorf("known plan path must pass through untouched, got %q", got.Path.ValueString())
+		}
+		st639AssertComputedUnknown639(t, got)
+	})
+}
+
+// TestScheduledTaskModifyPlan_WOPrincipal_Issue639 (attempt 2, reviewer Low):
+// the principal object participates in the guard as a whole. With the
+// framework planned-state shape (nested password_wo null in both plan and
+// prior, since WriteOnly values never persist), an unchanged
+// password_wo_version lets the case-only name fold proceed (with computed
+// restore, both identities known); a version bump makes the principal
+// objects unequal and blocks the fold.
+func TestScheduledTaskModifyPlan_WOPrincipal_Issue639(t *testing.T) {
+	const priorName = "MyTask"
+	const priorPath = `\Folder\`
+
+	// password_wo null + version unchanged -> folds, computed restored.
+	t.Run("password_wo null + version unchanged folds", func(t *testing.T) {
+		prior := st639BaseModel(t, priorName, priorPath)
+		prior.Principal = stPrincipalForTest(t, prior.Principal, "", "", 1)
+		plan := st639BaseModel(t, "mytask", priorPath)
+		plan.Principal = stPrincipalForTest(t, plan.Principal, "", "", 1)
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, prior)
+		if got.Name.ValueString() != priorName {
+			t.Errorf("WO principal with unchanged version must not block the fold, got name=%q", got.Name.ValueString())
+		}
+		if got.ID.IsUnknown() || got.ID.ValueString() != `\Folder\MyTask` ||
+			got.State.IsUnknown() || got.NextRunTime.IsUnknown() || got.LastTaskResult.IsUnknown() {
+			t.Errorf("both identities known: computed must be restored, got id=%v state=%v next_run=%v last_result=%v",
+				got.ID, got.State, got.NextRunTime, got.LastTaskResult)
+		}
+		pm := stPrincipalOf(t, &got)
+		if !pm.PasswordWO.IsNull() {
+			t.Errorf("planned-state shape: password_wo must be null, got %v", pm.PasswordWO)
+		}
+		if pm.PasswordWoVersion.IsNull() || pm.PasswordWoVersion.IsUnknown() || pm.PasswordWoVersion.ValueInt64() != 1 {
+			t.Errorf("password_wo_version must stay 1, got %v", pm.PasswordWoVersion)
+		}
+	})
+
+	// password_wo null + version bumped -> principal differs -> fold blocked.
+	t.Run("password_wo null + version bumped blocks fold", func(t *testing.T) {
+		prior := st639BaseModel(t, priorName, priorPath)
+		prior.Principal = stPrincipalForTest(t, prior.Principal, "", "", 1)
+		plan := st639BaseModel(t, "mytask", priorPath)
+		plan.Principal = stPrincipalForTest(t, plan.Principal, "", "", 2)
+		st639BlankComputed(plan)
+		got := st639RunModifyPlan(t, plan, prior)
+		if got.Name.ValueString() != "mytask" {
+			t.Errorf("version bump must block the fold (config spelling kept), got name=%q", got.Name.ValueString())
+		}
+		st639AssertComputedUnknown639(t, got)
+		pm := stPrincipalOf(t, &got)
+		if !pm.PasswordWO.IsNull() || pm.PasswordWoVersion.ValueInt64() != 2 {
+			t.Errorf("planned principal must be preserved (password_wo null, version 2), got wo=%v version=%v", pm.PasswordWO, pm.PasswordWoVersion)
+		}
+	})
+}
+
+// TestScheduledTaskModifyPlan_TimeoutsExcluded_Issue639 (attempt 2): a
+// timeouts-only difference does not block the case-only name fold (and the
+// planned timeouts value survives the fold), mirroring the service timeouts
+// case. Built via the existing stTimeoutsWithRead harness helper.
+func TestScheduledTaskModifyPlan_TimeoutsExcluded_Issue639(t *testing.T) {
+	const priorName = "MyTask"
+	const priorPath = `\Folder\`
+
+	prior := st639BaseModel(t, priorName, priorPath)
+	plan := st639BaseModel(t, "mytask", priorPath)
+	plan.Timeouts = stTimeoutsWithRead(t, "5m")
+	st639BlankComputed(plan)
+	got := st639RunModifyPlan(t, plan, prior)
+	if got.Name.ValueString() != priorName {
+		t.Errorf("timeouts-only difference must not block the fold, got name=%q", got.Name.ValueString())
+	}
+	if got.ID.IsUnknown() || got.ID.ValueString() != `\Folder\MyTask` || got.State.IsUnknown() {
+		t.Errorf("both identities known: computed must be restored, got id=%v state=%v", got.ID, got.State)
+	}
+	readTimeout, diags := got.Timeouts.Read(context.Background(), stDefaultTimeout)
+	if diags.HasError() {
+		t.Fatalf("Timeouts.Read: %v", diags)
+	}
+	if readTimeout != 5*time.Minute {
+		t.Errorf("planned timeouts.read must survive the fold, got %v want 5m", readTimeout)
 	}
 }
