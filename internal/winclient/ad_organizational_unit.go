@@ -542,15 +542,15 @@ func (a *ADOrganizationalUnitClientImpl) readByIdentity(ctx context.Context, ide
 // observedOrErr is the ADR-0012 partial-failure fetch: after a
 // failed phase it re-reads the object by GUID and returns the
 // observed state alongside the original classified error. When the
-// fetch itself fails it falls back to the pre-failure observation
-// (which may be nil for Update, where the provider then stays
-// error-only on the prior state).
-func (a *ADOrganizationalUnitClientImpl) observedOrErr(ctx context.Context, identity string, fallback *ADOrganizationalUnitState, cause *ADOrganizationalUnitError) (*ADOrganizationalUnitState, error) {
+// fetch itself fails it returns nil state with the original error
+// (the provider then stays error-only on the prior state). Unlike
+// the windows_ad_user phased Create, there is no pre-failure
+// observation to fall back to here: Create is a single script whose
+// success payload is the observation, and Update's prior state
+// lives in the provider layer, so no fallback parameter is carried.
+func (a *ADOrganizationalUnitClientImpl) observedOrErr(ctx context.Context, identity string, cause *ADOrganizationalUnitError) (*ADOrganizationalUnitState, error) {
 	if observed, rerr := a.readByIdentity(ctx, identity); rerr == nil && observed != nil {
 		return observed, cause
-	}
-	if fallback != nil {
-		return fallback, cause
 	}
 	return nil, cause
 }
@@ -580,7 +580,7 @@ func (a *ADOrganizationalUnitClientImpl) Create(ctx context.Context, input ADOrg
 		// failure stays error-only documented as such; a failed
 		// readback likewise falls back to error-only.
 		if dn, ok := adOUConstructDN(input.Name, input.Path); ok {
-			return a.observedOrErr(ctx, dn, nil, aerr)
+			return a.observedOrErr(ctx, dn, aerr)
 		}
 		return nil, aerr
 	}
@@ -591,7 +591,7 @@ func (a *ADOrganizationalUnitClientImpl) Create(ctx context.Context, input ADOrg
 		// caller from orphaning a live OU when a DN is
 		// constructible.
 		if dn, ok := adOUConstructDN(input.Name, input.Path); ok {
-			return a.observedOrErr(ctx, dn, nil, asADOUError(err))
+			return a.observedOrErr(ctx, dn, asADOUError(err))
 		}
 		return nil, asADOUError(err)
 	}
@@ -659,14 +659,14 @@ func (a *ADOrganizationalUnitClientImpl) Update(ctx context.Context, id string, 
 		if unprotected && input.ProtectedFromAccidentalDeletion {
 			_, _ = a.runADOUEnvelope(ctx, "reprotect", buildADOUProtectedBody(guid, true))
 		}
-		return a.observedOrErr(ctx, guid, nil, cause)
+		return a.observedOrErr(ctx, guid, cause)
 	}
 
 	// (1) Unprotect-for-move (B1): only a move of a protected OU
 	// needs the protection lifted first.
 	if moveNeeded && prior.Protected {
 		if _, uerr := a.runADOUEnvelope(ctx, "unprotect_for_move", buildADOUProtectedBody(guid, false)); uerr != nil {
-			return a.observedOrErr(ctx, guid, nil, uerr)
+			return a.observedOrErr(ctx, guid, uerr)
 		}
 		unprotected = true
 	}
@@ -718,13 +718,13 @@ func (a *ADOrganizationalUnitClientImpl) Update(ctx context.Context, id string, 
 	}
 	if needProtect {
 		if _, perr := a.runADOUEnvelope(ctx, op, buildADOUProtectedBody(guid, protectValue)); perr != nil {
-			return a.observedOrErr(ctx, guid, nil, perr)
+			return a.observedOrErr(ctx, guid, perr)
 		}
 	}
 
 	final, rerr := a.readByIdentity(ctx, guid)
 	if rerr != nil {
-		return a.observedOrErr(ctx, guid, nil, asADOUError(rerr))
+		return a.observedOrErr(ctx, guid, asADOUError(rerr))
 	}
 	return final, nil
 }
