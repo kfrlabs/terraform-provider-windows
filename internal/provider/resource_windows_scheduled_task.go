@@ -155,8 +155,9 @@ func (r *windowsScheduledTaskResource) Create(ctx context.Context, req resource.
 // untouched and still replace via RequiresReplace. The fold is a *full*
 // fold guarded like windows_capability's: the computed runtime values
 // are restored from state only when no other configured attribute
-// changes (unknown counts as changing), so the folded plan equals the
-// prior state and is empty. With a pending config change the identity
+// changes and both identity attributes are known and EqualFold between
+// plan and prior state (unknown counts as changing), so the folded plan
+// equals the prior state and is empty. With a pending config change the identity
 // spelling is left in the plan so Update persists the config spelling;
 // the schedule-affecting marking below still runs for such plans.
 func (r *windowsScheduledTaskResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
@@ -209,16 +210,22 @@ func (r *windowsScheduledTaskResource) ModifyPlan(ctx context.Context, req resou
 		}
 		// Full fold: restore the computed runtime values from state
 		// (core blanked them on the RequiresReplace trigger) — but only
-		// when neither identity attribute is a genuine rename/move, so
-		// the folded plan equals the prior state and is empty instead
-		// of pinning replacement-plan computed values to prior state.
+		// when BOTH identity attributes are known, non-null and
+		// EqualFold between plan and prior state. If either identity
+		// attribute is null/unknown (unknown counts as changing) or a
+		// genuine rename/move, the computed values stay exactly as core
+		// planned them (unknown), so a replacement plan never carries
+		// the prior task's known computed values; the spelling fold
+		// above is still applied via Plan.Set below regardless. Only
+		// with both identities known-equal does the folded plan equal
+		// the prior state and become empty.
 		identityUnchanged :=
-			(plan.Name.IsNull() || plan.Name.IsUnknown() ||
-				prior.Name.IsNull() || prior.Name.IsUnknown() ||
-				strings.EqualFold(plan.Name.ValueString(), prior.Name.ValueString())) &&
-				(plan.Path.IsNull() || plan.Path.IsUnknown() ||
-					prior.Path.IsNull() || prior.Path.IsUnknown() ||
-					strings.EqualFold(plan.Path.ValueString(), prior.Path.ValueString()))
+			!plan.Name.IsNull() && !plan.Name.IsUnknown() &&
+				!prior.Name.IsNull() && !prior.Name.IsUnknown() &&
+				strings.EqualFold(plan.Name.ValueString(), prior.Name.ValueString()) &&
+				!plan.Path.IsNull() && !plan.Path.IsUnknown() &&
+				!prior.Path.IsNull() && !prior.Path.IsUnknown() &&
+				strings.EqualFold(plan.Path.ValueString(), prior.Path.ValueString())
 		if identityUnchanged {
 			plan.ID = prior.ID
 			plan.State = prior.State

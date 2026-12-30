@@ -140,7 +140,7 @@ func windowsServiceSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
-				Description: "Short name of the Windows service. Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling never forces replacement.",
+				Description: "Short name of the Windows service. Immutable after creation (ForceNew). Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
