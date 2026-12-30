@@ -76,12 +76,18 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 			},
 
 			"content": schema.StringAttribute{
-				Optional:    true,
-				Description: "Inline text content, written using `encoding`. Stored in state.",
+				Optional:  true,
+				Sensitive: true,
+				Description: "Inline text content, written using `encoding`. Stored in state. " +
+					"Sensitive: masked in plan/apply output, but the plain value still persists in state — " +
+					"for secrets use `content_wo` with `content_wo_version`, which is never persisted to state or plan.",
 			},
 			"content_base64": schema.StringAttribute{
-				Optional:    true,
-				Description: "Base64-encoded binary content. Stored in state.",
+				Optional:  true,
+				Sensitive: true,
+				Description: "Base64-encoded binary content. Stored in state. " +
+					"Sensitive: masked in plan/apply output, but the plain value still persists in state — " +
+					"for secrets use `content_base64_wo` with `content_wo_version`, which is never persisted to state or plan.",
 			},
 			"content_wo": schema.StringAttribute{
 				Optional:  true,
@@ -113,7 +119,10 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 			"source": schema.StringAttribute{
 				Optional: true,
 				Description: "Path to a local file on the machine running Terraform. It is read and hashed at plan time, " +
-					"so editing the local file produces a diff.",
+					"so editing the local file produces a diff. The source must be a regular file of at most " +
+					"10485760 bytes (10 MiB); an oversized source fails at plan time with an \"is larger than the " +
+					"10485760 byte limit\" diagnostic, and a non-regular source (directory, FIFO, device) fails at " +
+					"plan time as \"not a regular file\".",
 			},
 
 			"source_url": schema.StringAttribute{

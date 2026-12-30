@@ -51,6 +51,92 @@ func TestLPCreate_MergesInstallArgsWOFromStdin(t *testing.T) {
 	}
 }
 
+// #634: environment_wo travels in the stdin payload and is merged OVER the
+// plain environment at exec time; the secret never appears in the script body.
+func TestLPCreate_ForwardsEnvironmentWO(t *testing.T) {
+	lp := lpNewClient(t)
+	defer stubLPInput(func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(stdin), &payload); err != nil {
+			t.Fatalf("stdin is not JSON: %v", err)
+		}
+		wo, ok := payload["environment_wo"].(map[string]any)
+		if !ok || wo["SECRET"] != "s3cret-env" || wo["SHARED"] != "wo-wins" {
+			t.Errorf("stdin environment_wo = %v, want SECRET=s3cret-env SHARED=wo-wins", payload["environment_wo"])
+		}
+		env, ok := payload["environment"].(map[string]any)
+		if !ok || env["SHARED"] != "plain-loses" {
+			t.Errorf("stdin environment = %v, want the plain map forwarded separately", payload["environment"])
+		}
+		if strings.Contains(script, "s3cret-env") {
+			t.Error("script body must not contain the WriteOnly environment secret")
+		}
+		return lpOK(t, lpStateMap("{01234567-89AB-CDEF-0123-456789ABCDEF}", "1.0")), "", nil
+	})()
+
+	_, err := lp.Create(context.Background(), LegacyPackageInput{
+		Name:          "pkg",
+		InstallerType: "msi",
+		SourcePath:    `C:\pkg.msi`,
+		Environment:   map[string]string{"SHARED": "plain-loses"},
+		EnvironmentWO: map[string]string{"SECRET": "s3cret-env", "SHARED": "wo-wins"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+}
+
+func TestLPCreateScript_EnvironmentWOMergedOverPlain(t *testing.T) {
+	body := lpCreateScript()
+	plainIdx := strings.Index(body, "if ($cfg.environment) {")
+	woIdx := strings.Index(body, "if ($cfg.environment_wo) {")
+	if plainIdx < 0 || woIdx < 0 {
+		t.Fatalf("create script must read both environment and environment_wo (plain idx %d, wo idx %d)", plainIdx, woIdx)
+	}
+	if woIdx < plainIdx {
+		t.Error("environment_wo must be merged AFTER environment so write-only values win per key (#634)")
+	}
+	for _, want := range []string{
+		"$lpEnvVars[$prop.Name] = [string]$prop.Value",
+		"[Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("create script is missing %q", want)
+		}
+	}
+}
+
+// #634 review (Medium): the environment set loop must sit inside a
+// try/catch that restores the snapshot before Emit-Err, so a key that makes
+// [Environment]::SetEnvironmentVariable throw (empty or containing '=')
+// cannot leak already-set variables into the persistent PS session (#81).
+func TestLPCreateScript_EnvironmentSetLoopRestoresOnFailure(t *testing.T) {
+	body := lpCreateScript()
+	envIdx := strings.Index(body, "# Environment overrides")
+	tryIdx := strings.Index(body, "try {\n  foreach ($lpEnvName in $lpEnvVars.Keys) {")
+	setIdx := strings.Index(body, "[Environment]::SetEnvironmentVariable($lpEnvName, $lpEnvVars[$lpEnvName], 'Process')")
+	catchIdx := strings.Index(body, "failed to set installer environment variable")
+	execIdx := strings.Index(body, "# 6) Execute")
+	if envIdx < 0 || tryIdx < 0 || setIdx < 0 || catchIdx < 0 || execIdx < 0 {
+		t.Fatalf("create script missing env try/catch shape (env=%d try=%d set=%d err=%d exec=%d)", envIdx, tryIdx, setIdx, catchIdx, execIdx)
+	}
+	if envIdx >= tryIdx || tryIdx >= setIdx || setIdx >= catchIdx || catchIdx >= execIdx {
+		t.Errorf("env set loop must be wrapped in try/catch before Emit-Err and before installer exec (env=%d try=%d set=%d err=%d exec=%d)", envIdx, tryIdx, setIdx, catchIdx, execIdx)
+	}
+	// Between the set loop and the exec marker, the catch must restore the
+	// snapshot before emitting the error envelope, then return.
+	region := body[tryIdx:execIdx]
+	restoreIdx := strings.Index(region, "foreach ($k in $envSnapshot.Keys) { [Environment]::SetEnvironmentVariable($k, $envSnapshot[$k], 'Process') }")
+	emitIdx := strings.Index(region, "Emit-Err 'invalid_parameter' (\"failed to set installer environment variable: \"")
+	returnIdx := strings.Index(region[emitIdx:], "return")
+	if restoreIdx < 0 || emitIdx < 0 || restoreIdx > emitIdx || returnIdx < 0 {
+		t.Errorf("catch must restore snapshot before Emit-Err 'invalid_parameter' and return, got:\n%s", region)
+	}
+	if !strings.Contains(region, "$envSnapshot[$lpEnvName] = [Environment]::GetEnvironmentVariable($lpEnvName, 'Process')") {
+		t.Errorf("set loop must snapshot each variable before setting it, got:\n%s", region)
+	}
+}
+
 func TestLPCreate_ForwardsKeepLog(t *testing.T) {
 	lp := lpNewClient(t)
 	defer stubLPInput(func(_ context.Context, _ *Client, _, stdin string) (string, string, error) {

@@ -130,10 +130,54 @@ func sha256Hex(b []byte) string {
 
 // readLocalSource reads a file from the machine running Terraform (`source`).
 // Failures surface at plan time rather than mid-apply.
+//
+// The read is bounded at winclient.FileMaxContentBytes (#635): an oversized
+// source fails fast with the limit error instead of being loaded fully into
+// memory first (both the plan-time hash and the apply-time read go through
+// resolveInlineBytes). The path is Stat'ed before it is opened so that a
+// non-regular file (device, FIFO, directory) is rejected without blocking
+// on Open, and an oversized regular file is rejected without reading it;
+// the LimitReader cap then also bounds a file that grows between Stat and
+// read, mirroring readDownloadBody.
 func readLocalSource(path string) ([]byte, error) {
-	b, err := os.ReadFile(path) // #nosec G304 -- the path is operator-supplied Terraform configuration by design
+	info, err := os.Stat(path) // #nosec G304 -- the path is operator-supplied Terraform configuration by design
 	if err != nil {
 		return nil, fmt.Errorf("cannot read source file %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("cannot read source file %q: not a regular file", path)
+	}
+	if info.Size() > winclient.FileMaxContentBytes {
+		return nil, fmt.Errorf("%q is larger than the %d byte limit of windows_file", path, winclient.FileMaxContentBytes)
+	}
+
+	f, err := os.Open(path) // #nosec G304 -- the path is operator-supplied Terraform configuration by design
+	if err != nil {
+		return nil, fmt.Errorf("cannot read source file %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	// Re-validate the opened file, which may have grown or been swapped
+	// between Stat and Open.
+	info, err = f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("cannot read source file %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("cannot read source file %q: not a regular file", path)
+	}
+	if info.Size() > winclient.FileMaxContentBytes {
+		return nil, fmt.Errorf("%q is larger than the %d byte limit of windows_file", path, winclient.FileMaxContentBytes)
+	}
+
+	// Cap the read one byte above the limit so an oversized file is detected
+	// without buffering the whole thing.
+	b, err := io.ReadAll(io.LimitReader(f, winclient.FileMaxContentBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read source file %q: %w", path, err)
+	}
+	if int64(len(b)) > winclient.FileMaxContentBytes {
+		return nil, fmt.Errorf("%q is larger than the %d byte limit of windows_file", path, winclient.FileMaxContentBytes)
 	}
 	return b, nil
 }

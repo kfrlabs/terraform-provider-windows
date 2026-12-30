@@ -495,7 +495,9 @@ func parseMultiStringPayload(raw json.RawMessage) ([]string, error) {
 	if err := json.Unmarshal(raw, &s); err == nil {
 		return []string{s}, nil
 	}
-	return nil, fmt.Errorf("cannot parse value_strings from JSON: %s", string(raw))
+	// Generic message only: the raw payload may carry a REG_MULTI_SZ
+	// secret, so it must never be echoed into an error/diagnostic (#634).
+	return nil, fmt.Errorf("cannot parse value_strings from JSON")
 }
 
 // parseDataPayload converts the JSON data blob from a Set/Read PS script into

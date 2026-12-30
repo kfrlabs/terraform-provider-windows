@@ -83,6 +83,31 @@ func TestWindowsFileResource_SchemaShape(t *testing.T) {
 		}
 	}
 
+	// #634: plain content attributes are Sensitive (masked in plan output)
+	// but still persist in state; descriptions steer secrets to content_wo.
+	for k, woName := range map[string]string{"content": "content_wo", "content_base64": "content_base64_wo"} {
+		a, ok := s.Attributes[k].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s is not a StringAttribute", k)
+		}
+		if !a.Sensitive {
+			t.Errorf("%s must be Sensitive (#634: plan output must mask file content)", k)
+		}
+		if a.WriteOnly {
+			t.Errorf("%s must not be WriteOnly (plain variant persists in state by design)", k)
+		}
+		if !a.Optional {
+			t.Errorf("%s must stay Optional", k)
+		}
+		desc := a.GetDescription()
+		if !strings.Contains(desc, "persists in state") && !strings.Contains(desc, "Stored in state") {
+			t.Errorf("%s description must state the value persists in state, got: %q", k, desc)
+		}
+		if !strings.Contains(desc, woName) {
+			t.Errorf("%s description must point secrets to %s (#634 C5), got: %q", k, woName, desc)
+		}
+	}
+
 	// Ownership/ACL are out of scope: they belong to windows_file_acl.
 	for _, k := range []string{"owner", "permissions", "acl", "access_rule"} {
 		if _, ok := s.Attributes[k]; ok {
@@ -1018,6 +1043,63 @@ func (f *fakeFileResourceClient) ReadContent(_ context.Context, _ string, _ int6
 }
 
 func (f *fakeFileResourceClient) Delete(_ context.Context, _ string) error { return nil }
+
+// fakeFileImportClient overrides ReadContent (the embedded fake panics on
+// it) so ImportState tests can drive the content-seeding path (#634 review).
+type fakeFileImportClient struct {
+	fakeFileResourceClient
+	content    *winclient.FileContent
+	contentErr error
+}
+
+func (f *fakeFileImportClient) ReadContent(_ context.Context, _ string, _ int64) (*winclient.FileContent, error) {
+	return f.content, f.contentErr
+}
+
+// #634 review (Low5): a non-truncated import seeds the plain
+// content/content_base64 state attribute and must warn that the imported
+// content persists in state until a content_wo apply clears it.
+func TestWindowsFileImportState_ContentSeedingWarnsStatePersistence(t *testing.T) {
+	raw := []byte("hello import")
+	fake := &fakeFileImportClient{content: &winclient.FileContent{
+		ContentBase64: pspUnitB64For(raw),
+		SizeBytes:     int64(len(raw)),
+	}}
+	r := &windowsFileResource{client: fake}
+	s := fileSchema(t)
+	typ := s.Type().TerraformType(context.Background())
+	objTyp, ok := typ.(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema terraform type = %T, want tftypes.Object", typ)
+	}
+	vals := make(map[string]tftypes.Value, len(objTyp.AttributeTypes))
+	for name, at := range objTyp.AttributeTypes {
+		vals[name] = tftypes.NewValue(at, nil)
+	}
+	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(objTyp, vals)}}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: `C:\acc\adopt.txt`}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("import diags: %v", resp.Diagnostics)
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Warnings() {
+		if strings.Contains(d.Summary(), "Imported content stored in state") &&
+			strings.Contains(d.Detail(), "persists in state") && strings.Contains(d.Detail(), "content_wo") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected imported-content state-persistence warning (#634), got %v", resp.Diagnostics)
+	}
+	var content types.String
+	resp.Diagnostics.Append(resp.State.GetAttribute(context.Background(), path.Root("content"), &content)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("GetAttribute content: %v", resp.Diagnostics)
+	}
+	if content.ValueString() != "hello import" {
+		t.Errorf("imported content must still be seeded into state, got %q", content.ValueString())
+	}
+}
 
 // fileUpdateObjType mirrors the windows_file resource schema for the F03
 // Update tests.

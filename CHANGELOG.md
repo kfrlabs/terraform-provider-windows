@@ -30,6 +30,19 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_ad_organizational_unit` resource: manages an Active
+  Directory organizational unit via the RSAT ActiveDirectory module
+  in Windows PowerShell 5.1 (ADR-0015) — `name`, parent `path`
+  (domain root when omitted), description, display name, managed-by
+  DN, address attributes, and `protected_from_accidental_deletion`
+  (default true). Nothing forces replacement: a name change renames
+  in place, a path change moves in place (briefly lifting then
+  restoring accidental-deletion protection on a protected OU), and
+  emptying a plain-string attribute clears it. Destroying a
+  protected or non-empty OU fails with a typed, actionable error —
+  the provider never deletes recursively. The Terraform ID is the
+  objectGUID, stable across rename/move; import by objectGUID or DN.
+
 - `windows_ad_user` resource: manages an Active Directory user object
   via the RSAT ActiveDirectory module in Windows PowerShell 5.1
   (ADR-0015) — identity (`name`, `sam_account_name`, UPN, `path`),
@@ -43,6 +56,12 @@ All notable changes to this project will be documented in this file.
 
 #### Added
 
+- `windows_ad_organizational_unit` data source: reads an existing
+  Active Directory organizational unit by `distinguished_name` or
+  `object_guid` (exactly one required) without managing the object,
+  exposing the same attributes as the resource; the Terraform ID is
+  the objectGUID.
+
 - `windows_ad_user` data source: reads an existing Active Directory
   user by `sam_account_name`, `distinguished_name` or `object_guid`
   (exactly one required) without managing the object, exposing the
@@ -51,6 +70,66 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_file` (#635): a local `source` file is now read in a bounded way
+  at plan time instead of being hashed unbounded into memory. The source
+  must be a regular file of at most 10485760 bytes (10 MiB): it is Stat'ed
+  before it is opened, so a directory, FIFO or device is rejected with a
+  "not a regular file" diagnostic without blocking, an oversized file fails
+  at plan time with `"<path>" is larger than the 10485760 byte limit of
+  windows_file` instead of only failing downstream at apply, and the read
+  itself is capped at the limit so a file that grows after the Stat is
+  still rejected. The same shared-helper bound applies to the
+  `windows_powershell_profile` `source` attribute. No configuration change
+  is required for sources within the limit.
+- `windows_registry_value` / `windows_legacy_package` / `windows_file` /
+  `windows_powershell_profile` (#634): secret-bearing surfaces that had no
+  write-only option, or were not masked, now keep secrets out of state.
+  `windows_registry_value` gains per-family write-only companions
+  (`value_string_wo`, `value_strings_wo`, `value_binary_wo`) plus the
+  `value_wo_version` rotation token: exactly one plain/`_wo` attribute per
+  type family is validated (including DWORD/QWORD parsing of the `_wo`
+  form), a `_wo` attribute requires the version and vice versa, and in
+  `_wo` mode Read keeps every plain value attribute — including the
+  computed `value_string_expanded` — null in state. Bumping
+  `value_wo_version` rotates the value in place via Update; changing only
+  the `_wo` value without bumping the version is a documented no-op.
+  `terraform import` no longer persists the observed (possibly secret)
+  value: state carries the state-only sentinel `value_wo_version = 0` and
+  the first apply (plain value, or `_wo` with a version >= 1) reconciles
+  the value in place. The `windows_registry_value` data source value
+  descriptions likewise warn that `Sensitive` only masks display and the
+  returned value still persists in state. `windows_legacy_package` gains
+  `environment_wo` plus `environment_wo_version`, merged **over** the
+  plain `environment` map at installer exec time (write-only wins per
+  key) via the stdin
+  payload only, so the secret never enters state; setting both maps is
+  allowed (merge-over), while a `_wo` attribute without its version (or
+  vice versa) is rejected. Environment variable names in either map must
+  be non-empty and contain no `=`: config validation rejects such keys up
+  front, and the installer script additionally restores the process
+  environment snapshot and fails with `invalid_parameter` if a name
+  still throws on the host, so no partially-set variables leak into the
+  shared PowerShell session. Unlike the plain map (recorded in place for
+  the next run), bumping `environment_wo_version` forces replacement so
+  the installer actually reruns with the rotated variables — changing
+  only the `_wo` values without a bump is a no-op, and setting the
+  version for the first time (including the first apply after import,
+  which seeds no version) or removing it also plans a replacement. The
+  installer process receives `environment_wo` values in its environment
+  and may expose them (for example in the installer log, kept on failure
+  or with `keep_log`), which the schema descriptions now state. On
+  `windows_file` and `windows_powershell_profile`, `content` and
+  `content_base64` are now `Sensitive` (masked in plan/apply output);
+  their descriptions state that `Sensitive` is display-only and the
+  plain value still persists in state, steering secrets to the existing
+  write-only attributes (`content_wo` / `content_base64_wo` on
+  `windows_file`, `content_wo` on `windows_powershell_profile`);
+  importing either resource now also warns that the imported content was
+  stored in plain state until the first apply with write-only
+  configuration clears it. A malformed `REG_MULTI_SZ` payload no longer
+  echoes the raw (possibly secret) value into the parse error. No new
+  winclient error kind; the new config-validation diagnostics are
+  documented in the schema descriptions.
 - `windows_iis_binding` (#690): the certificate tri-state is now
   threaded into the Update script as `$ThumbMode`
   (`keep` / `detach` / `bind`) alongside `$Thumb`, instead of

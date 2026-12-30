@@ -224,6 +224,32 @@ func TestRegistryValueDSSchema_ValueAttrsSensitive(t *testing.T) {
 	}
 }
 
+// #634 review (Low2): the DS value descriptions must carry the
+// Sensitive-persists-in-state warning (the DS returns the plain value into
+// state, unlike the resource's write-only mode).
+func TestRegistryValueDSSchema_ValueDescriptionsWarnPersistInState(t *testing.T) {
+	d := &windowsRegistryValueDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+	for _, name := range []string{"value_string", "value_strings", "value_binary"} {
+		var desc string
+		switch a := resp.Schema.Attributes[name].(type) {
+		case dsschema.StringAttribute:
+			desc = a.GetDescription()
+		case dsschema.ListAttribute:
+			desc = a.GetDescription()
+		default:
+			t.Fatalf("attribute %q has unexpected type %T", name, resp.Schema.Attributes[name])
+		}
+		if !strings.Contains(desc, "only masks display") || !strings.Contains(desc, "persists in state") {
+			t.Errorf("data source %q description must warn Sensitive only masks display and the value persists in state (#634), got: %q", name, desc)
+		}
+	}
+}
+
 // #560: name="" (the Default value) is accepted — the old LengthAtLeast(1)
 // validator wrongly rejected it. The mirrored resource NUL regex still
 // rejects names containing NUL bytes, and name stays Required.

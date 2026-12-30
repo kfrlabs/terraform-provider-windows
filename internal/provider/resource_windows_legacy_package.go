@@ -27,6 +27,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -37,6 +38,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/mapplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -217,6 +219,8 @@ type windowsLegacyPackageModel struct {
 	LogPath              types.String   `tfsdk:"log_path"`
 	KeepLog              types.Bool     `tfsdk:"keep_log"`
 	Environment          types.Map      `tfsdk:"environment"`
+	EnvironmentWO        types.Map      `tfsdk:"environment_wo"`
+	EnvironmentWOVersion types.Int64    `tfsdk:"environment_wo_version"`
 	InstalledVersion     types.String   `tfsdk:"installed_version"`
 	Installed            types.Bool     `tfsdk:"installed"`
 	InstallDate          types.String   `tfsdk:"install_date"`
@@ -488,11 +492,42 @@ func (r *windowsLegacyPackageResource) Schema(ctx context.Context, _ resource.Sc
 			},
 
 			"environment": schema.MapAttribute{
-				ElementType:         types.StringType,
-				Optional:            true,
-				Sensitive:           true,
-				Description:         "Extra environment variables injected into the installer process. Updatable in place; marked sensitive (may carry license keys / proxy creds).",
-				MarkdownDescription: "Extra environment variables injected into the installer process. **Updatable in place**; marked **sensitive** (may carry license keys / proxy credentials).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Sensitive:   true,
+				Description: "Extra environment variables injected into the installer process. Updatable in place (recorded for the next installer run; changing it does not rerun the installer). Keys must be non-empty and must not contain '='. " +
+					"**Warning:** `Sensitive` only masks display — values persist in state. For secrets (license keys, proxy credentials) use `environment_wo` with `environment_wo_version`, which is merged over this map at installer exec time and never persisted in state.",
+				MarkdownDescription: "Extra environment variables injected into the installer process. **Updatable in place** (recorded for the next installer run; changing it does not rerun the installer). Keys must be non-empty and must not contain `=`.\n\n" +
+					"**Warning:** `Sensitive` only masks display — values persist in state. For secrets (license keys, proxy credentials) use `environment_wo` with `environment_wo_version`: it is merged **over** this map at installer exec time and never persisted in state.",
+			},
+
+			"environment_wo": schema.MapAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Description: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged OVER `environment` at installer exec time (write-only wins per key); never persisted in state. Requires environment_wo_version. Bumping the version replaces the package (see environment_wo_version). The installer process receives these values in its environment and may expose them (for example by logging its environment); the installer log kept on failure — or after success when `keep_log` is true — may therefore contain them. Keys must be non-empty and must not contain '='.",
+				MarkdownDescription: "Write-only extra environment variables for secrets (license keys, proxy credentials). Merged **over** `environment` at installer exec time (write-only wins per key); never persisted in state. Requires `environment_wo_version`.\n\n" +
+					"**Rotation semantics (#634):** bumping `environment_wo_version` forces replacement, mirroring `install_args_wo_version` — unlike the plain `environment` map, which records in place for the next run. The environment is only consumed while the installer process runs, and this resource's Update never reruns the installer (it only refreshes the Uninstall-registry state), so an in-place version bump could not apply the new secret anywhere; replacement is what actually delivers the rotated variables to a fresh installer run. Changing only the write-only values without bumping the version is a no-op.\n\n" +
+					"**Exposure:** the installer process receives these values in its environment and may expose them (for example by logging its environment). The installer log — kept on failure, and after success when `keep_log` is `true` — may therefore contain values passed via `environment_wo`. Keys must be non-empty and must not contain `=`.",
+				PlanModifiers: []planmodifier.Map{mapplanmodifier.RequiresReplace()},
+				Validators: []validator.Map{
+					mapvalidator.AlsoRequires(path.MatchRoot("environment_wo_version")),
+				},
+			},
+
+			"environment_wo_version": schema.Int64Attribute{
+				Optional:    true,
+				Description: "Version counter for environment_wo rotation. Bump the version (and change environment_wo) to replace the package so the installer reruns with the new secret variables. Conventionally starts at 1. Immutable (ForceNew). Setting it for the first time — including the first apply after import, which seeds no version — and removing it also plan a replacement.",
+				MarkdownDescription: "Version counter for `environment_wo` rotation. Bump the version and re-apply with the new values to replace the package, so the installer reruns with the new secret variables. Conventionally starts at `1`. **Immutable (ForceNew)** — see `environment_wo` for why rotation replaces instead of updating in place like the plain `environment` map.\n\n" +
+					"**First set, import and removal:** because the modifier is the built-in `RequiresReplace` on a known prior state value, setting the version for the first time also plans a replacement — including the first apply after `terraform import`, which seeds no `environment_wo_version` — and removing it plans a replacement too.",
+				PlanModifiers: []planmodifier.Int64{
+					int64planmodifier.RequiresReplace(),
+				},
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+					int64validator.AlsoRequires(path.MatchRoot("environment_wo")),
+				},
 			},
 
 			"installed_version": schema.StringAttribute{
@@ -552,6 +587,7 @@ func (r *windowsLegacyPackageResource) Configure(_ context.Context, req resource
 //   - For installer_type=exe, at least one of display_name_pattern or
 //     uninstall_command must be set (plan-time validator below; Create
 //     re-checks as defence in depth).
+//   - environment/environment_wo keys must be non-empty with no '='.
 func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []resource.ConfigValidator {
 	return []resource.ConfigValidator{
 		resourcevalidator.ExactlyOneOf(
@@ -563,6 +599,7 @@ func (r *windowsLegacyPackageResource) ConfigValidators(_ context.Context) []res
 		legacyPackageSourceValidator{},
 		legacyPackageDisplayNameMatchValidator{},
 		legacyPackageExeDiscoveryValidator{},
+		legacyPackageEnvironmentKeyValidator{},
 	}
 }
 
@@ -764,6 +801,56 @@ func (v legacyPackageExeDiscoveryValidator) ValidateResource(ctx context.Context
 	}
 }
 
+// legacyPackageEnvironmentKeyValidator rejects invalid environment
+// variable names in `environment` and `environment_wo` at config-validation
+// time (#634 review): an empty key, or a key containing '=', makes
+// [Environment]::SetEnvironmentVariable throw on the host mid-loop. The
+// host script also guards this (try/catch + snapshot restore before
+// Emit-Err) so every caller — including state/import paths that bypass
+// config validation — stays safe; this validator fails fast with a clear
+// provider-side diagnostic. Unknown/null maps skip validation. Only the
+// key (a variable name, never a value) is named in the diagnostic.
+type legacyPackageEnvironmentKeyValidator struct{}
+
+func (v legacyPackageEnvironmentKeyValidator) Description(_ context.Context) string {
+	return "validates environment/environment_wo keys are non-empty and contain no '='"
+}
+
+func (v legacyPackageEnvironmentKeyValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v legacyPackageEnvironmentKeyValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	for _, attrName := range []string{"environment", "environment_wo"} {
+		var m types.Map
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root(attrName), &m)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if m.IsNull() || m.IsUnknown() {
+			continue
+		}
+		keys := make([]string, 0, len(m.Elements()))
+		for k := range m.Elements() {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if k == "" {
+				resp.Diagnostics.AddAttributeError(path.Root(attrName),
+					"Invalid environment variable name",
+					"Environment variable names in `"+attrName+"` must not be empty: [Environment]::SetEnvironmentVariable rejects an empty name on the host.")
+				continue
+			}
+			if strings.Contains(k, "=") {
+				resp.Diagnostics.AddAttributeError(path.Root(attrName),
+					"Invalid environment variable name",
+					"Environment variable name "+fmt.Sprintf("%q", k)+" in `"+attrName+"` must not contain '=': [Environment]::SetEnvironmentVariable rejects such a name on the host.")
+			}
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // State upgrade (issue #405: display_name_match added, defaults to legacy)
 // ---------------------------------------------------------------------------
@@ -798,7 +885,9 @@ type windowsLegacyPackageModelV0 struct {
 }
 
 // windowsLegacyPackagePriorSchemaV0 returns the v0 schema: the current
-// schema without the display_name_match attribute.
+// schema without the display_name_match attribute (added in v1) and
+// without the #634 environment_wo attributes (added after v1; v1 state
+// gains them as null without a version bump, like install_args_wo).
 func windowsLegacyPackagePriorSchemaV0(ctx context.Context) *schema.Schema {
 	r := &windowsLegacyPackageResource{}
 	resp := &resource.SchemaResponse{}
@@ -806,6 +895,8 @@ func windowsLegacyPackagePriorSchemaV0(ctx context.Context) *schema.Schema {
 	s := resp.Schema
 	s.Version = 0
 	delete(s.Attributes, "display_name_match")
+	delete(s.Attributes, "environment_wo")
+	delete(s.Attributes, "environment_wo_version")
 	return &s
 }
 
@@ -851,6 +942,8 @@ func upgradeWindowsLegacyPackageStateV0ToV1(ctx context.Context, req resource.Up
 		LogPath:              prior.LogPath,
 		KeepLog:              prior.KeepLog,
 		Environment:          prior.Environment,
+		EnvironmentWO:        types.MapNull(types.StringType),
+		EnvironmentWOVersion: types.Int64Null(),
 		InstalledVersion:     prior.InstalledVersion,
 		Installed:            prior.Installed,
 		InstallDate:          prior.InstallDate,
@@ -907,6 +1000,15 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 	}
 	input.InstallArgsWO = woArgs
 
+	// #634: same config-first overlay for the write-only environment; the
+	// winclient merges it OVER the plain environment map at exec time.
+	woEnv, wd := effectiveLegacyPackageEnvironmentWO(ctx, plan, cfgModel)
+	resp.Diagnostics.Append(wd...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	input.EnvironmentWO = woEnv
+
 	// log_path discrimination (#623 review): modelToInput copies the plan
 	// value verbatim, and UseStateForUnknown fills an omitted log_path
 	// with the prior state value in the plan — on a replacement Create
@@ -956,6 +1058,7 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 		// than dropped from state. A nil state stays error-only.
 		if state != nil {
 			r.applyState(&plan, state)
+			plan.EnvironmentWO = types.MapNull(types.StringType)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		}
 		addLPDiag(&resp.Diagnostics, err, "Create")
@@ -970,6 +1073,9 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 	}
 
 	r.applyState(&plan, state)
+	// #634: the write-only environment must never reach state (it is null
+	// in a real plan; nullify defensively for plan-driven callers).
+	plan.EnvironmentWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -1013,6 +1119,8 @@ func (r *windowsLegacyPackageResource) Read(ctx context.Context, req resource.Re
 	})
 
 	r.applyState(&state, remote)
+	// #634: write-only values are never read back into state.
+	state.EnvironmentWO = types.MapNull(types.StringType)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -1083,6 +1191,7 @@ func (r *windowsLegacyPackageResource) Update(ctx context.Context, req resource.
 			plan.ValidExitCodes = prior.ValidExitCodes
 			plan.TimeoutSeconds = prior.TimeoutSeconds
 			plan.Environment = prior.Environment
+			plan.EnvironmentWO = types.MapNull(types.StringType)
 			plan.LogPath = prior.LogPath
 			plan.KeepLog = prior.KeepLog
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -1113,6 +1222,9 @@ func (r *windowsLegacyPackageResource) Update(ctx context.Context, req resource.
 	if plan.LogPath.IsUnknown() {
 		plan.LogPath = prior.LogPath
 	}
+
+	// #634: write-only values never reach state.
+	plan.EnvironmentWO = types.MapNull(types.StringType)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
@@ -1204,12 +1316,36 @@ func effectiveLegacyPackageInstallArgsWO(ctx context.Context, plan, config windo
 	return nil, diags
 }
 
+// effectiveLegacyPackageEnvironmentWO resolves the WriteOnly environment_wo
+// values for Create from the already-decoded plan and config models (#634,
+// effectiveLegacyPackageInstallArgsWO precedent): config wins (WriteOnly
+// values are null in the plan handed to ApplyResourceChange); the plan
+// value is a fallback for callers that bypass Config (unit tests driving
+// Plan only). The returned map is nil when unset. The winclient merges it
+// OVER the plain environment map at installer exec time.
+func effectiveLegacyPackageEnvironmentWO(ctx context.Context, plan, config windowsLegacyPackageModel) (map[string]string, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	for _, m := range []windowsLegacyPackageModel{config, plan} {
+		if m.EnvironmentWO.IsNull() || m.EnvironmentWO.IsUnknown() {
+			continue
+		}
+		v := map[string]string{}
+		diags.Append(m.EnvironmentWO.ElementsAs(ctx, &v, false)...)
+		if diags.HasError() {
+			return nil, diags
+		}
+		return v, diags
+	}
+	return nil, diags
+}
+
 // modelToInput converts the Terraform plan/state model into the LegacyPackageInput
 // consumed by the winclient. List/map values are unmarshalled element-by-element
 // to preserve typed semantics; null and unknown collections are flattened to
 // empty slices/maps so the JSON payload is stable. WriteOnly install_args_wo
-// is NOT read here: it is null in the plan handed to ApplyResourceChange and
-// is overlaid from req.Config by effectiveLegacyPackageInstallArgsWO.
+// and environment_wo are NOT read here: they are null in the plan handed to
+// ApplyResourceChange and are overlaid from req.Config by
+// effectiveLegacyPackageInstallArgsWO / effectiveLegacyPackageEnvironmentWO.
 func (r *windowsLegacyPackageResource) modelToInput(ctx context.Context, m windowsLegacyPackageModel) (winclient.LegacyPackageInput, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	in := winclient.LegacyPackageInput{

@@ -113,8 +113,8 @@ variable "license" { sensitive = true }
 > **NOTE**: [Write-only arguments](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments) are supported in Terraform 1.11 and later.
 
 - `attributes` (Set of String) File attributes to enforce: hidden, readonly, archive, system, temporary. Attributes not listed here (e.g. not-content-indexed) are left untouched.
-- `content` (String) Inline text content, written using `encoding`. Stored in state.
-- `content_base64` (String) Base64-encoded binary content. Stored in state.
+- `content` (String, Sensitive) Inline text content, written using `encoding`. Stored in state. Sensitive: masked in plan/apply output, but the plain value still persists in state — for secrets use `content_wo` with `content_wo_version`, which is never persisted to state or plan.
+- `content_base64` (String, Sensitive) Base64-encoded binary content. Stored in state. Sensitive: masked in plan/apply output, but the plain value still persists in state — for secrets use `content_base64_wo` with `content_wo_version`, which is never persisted to state or plan.
 - `content_base64_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only base64 content: never persisted to state or plan. Requires `content_wo_version`.
 - `content_wo` (String, Sensitive, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) Write-only inline text content: never persisted to state or plan. Requires `content_wo_version`.
 - `content_wo_version` (String) Arbitrary version token for write-only content. Terraform cannot diff a write-only value, so bumping this token is what triggers a rewrite.
@@ -122,7 +122,7 @@ variable "license" { sensitive = true }
 - `download_on` (String) `terraform` (default): the provider downloads and streams the bytes over SSH. `target`: the Windows host downloads the URL itself (requires `source_url_sha256`); target-side downloads are capped at 1 GiB and abort cleanly past it.
 - `encoding` (String) Text encoding used for `content` / `content_wo`. Content is written verbatim: no line-ending translation is performed.
 - `overwrite` (Boolean) When false, creating the resource fails if the file already exists.
-- `source` (String) Path to a local file on the machine running Terraform. It is read and hashed at plan time, so editing the local file produces a diff.
+- `source` (String) Path to a local file on the machine running Terraform. It is read and hashed at plan time, so editing the local file produces a diff. The source must be a regular file of at most 10485760 bytes (10 MiB); an oversized source fails at plan time with an "is larger than the 10485760 byte limit" diagnostic, and a non-regular source (directory, FIFO, device) fails at plan time as "not a regular file".
 - `source_url` (String) HTTP(S) URL of the content to deploy.
 
 **Threat model:** an `http://` URL **requires** `source_url_sha256`: without integrity verification anyone on the network path can substitute the payload before it is written to the host. Even over HTTPS, always pin `source_url_sha256` so a compromised mirror or account cannot ship a trojaned payload unnoticed. Credentials in the URL (userinfo) are rejected — use `source_url_headers` instead; errors only ever show the redacted URL (scheme, host and path). Configured headers are forwarded only while the hostname is unchanged and the scheme has not downgraded from https to http (in both `download_on` modes): a redirect that only changes the port on the same hostname keeps them, and once stripped in a redirect chain they stay stripped for that chain.

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -62,15 +64,31 @@ const registryValueDefaultTimeout = 10 * time.Minute
 
 // windowsRegistryValueModel is the Terraform state/plan model for windows_registry_value.
 type windowsRegistryValueModel struct {
-	ID                         types.String   `tfsdk:"id"`
-	Hive                       types.String   `tfsdk:"hive"`
-	Path                       types.String   `tfsdk:"path"`
-	Name                       types.String   `tfsdk:"name"`
-	Type                       types.String   `tfsdk:"type"`
-	ValueString                types.String   `tfsdk:"value_string"`
-	ValueStringExpanded        types.String   `tfsdk:"value_string_expanded"`
-	ValueStrings               types.List     `tfsdk:"value_strings"`
-	ValueBinary                types.String   `tfsdk:"value_binary"`
+	ID                  types.String `tfsdk:"id"`
+	Hive                types.String `tfsdk:"hive"`
+	Path                types.String `tfsdk:"path"`
+	Name                types.String `tfsdk:"name"`
+	Type                types.String `tfsdk:"type"`
+	ValueString         types.String `tfsdk:"value_string"`
+	ValueStringExpanded types.String `tfsdk:"value_string_expanded"`
+	ValueStrings        types.List   `tfsdk:"value_strings"`
+	ValueBinary         types.String `tfsdk:"value_binary"`
+	// Write-only companions (#634), one per plain value family so each
+	// registry kind keeps its native shape (string / list / hex). They are
+	// null in plan and state and are read from config at apply time only
+	// (windows_environment_variable value_wo precedent, #574). In
+	// write-only mode every plain value attribute (including the computed
+	// value_string_expanded) stays null in state so the secret is never
+	// persisted. ValueWOVersion is the rotation token stored in state:
+	// bumping it is what produces the plan diff that drives Update;
+	// changing only a _wo value without bumping the version is invisible
+	// at plan time and therefore a no-op. After `terraform import` it
+	// holds the state-only sentinel 0 (never a valid configured value,
+	// which must be at least 1), so the first apply always reconciles.
+	ValueStringWO              types.String   `tfsdk:"value_string_wo"`
+	ValueStringsWO             types.List     `tfsdk:"value_strings_wo"`
+	ValueBinaryWO              types.String   `tfsdk:"value_binary_wo"`
+	ValueWOVersion             types.Int64    `tfsdk:"value_wo_version"`
 	ExpandEnvironmentVariables types.Bool     `tfsdk:"expand_environment_variables"`
 	Timeouts                   timeouts.Value `tfsdk:"timeouts"`
 }
@@ -169,20 +187,26 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 				Description: "Registry value type (case-sensitive). ForceNew.",
 			},
 			"value_string": schema.StringAttribute{
-				Optional:    true,
-				Sensitive:   true,
-				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Always the raw (unexpanded) value. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Optional:  true,
+				Sensitive: true,
+				Description: "String value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32), REG_QWORD (decimal uint64). Always the raw (unexpanded) value. " +
+					"Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. " +
+					"**Warning:** `Sensitive` only masks display — the value still persists in state. For secrets use `value_string_wo` with `value_wo_version` so the value never enters state. " +
+					"Exactly one of `value_string` / `value_string_wo` must be set for these types.",
 			},
 			"value_string_expanded": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
-				Description: "Expanded form of value_string when expand_environment_variables=true (host environment expansion); null otherwise. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "Expanded form of value_string when expand_environment_variables=true (host environment expansion); null otherwise, and always null in write-only mode so the expanded secret is never persisted in state. Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
 			},
 			"value_strings": schema.ListAttribute{
 				ElementType: types.StringType,
 				Optional:    true,
 				Sensitive:   true,
-				Description: "Multi-string value for REG_MULTI_SZ. Empty list [] is valid (EC-10). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "Multi-string value for REG_MULTI_SZ. Empty list [] is valid (EC-10). " +
+					"Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. " +
+					"**Warning:** `Sensitive` only masks display — the value still persists in state. For secrets use `value_strings_wo` with `value_wo_version` so the value never enters state. " +
+					"Exactly one of `value_strings` / `value_strings_wo` must be set for REG_MULTI_SZ.",
 			},
 			"value_binary": schema.StringAttribute{
 				Optional:  true,
@@ -194,7 +218,63 @@ func windowsRegistryValueSchemaDefinition(ctx context.Context) schema.Schema {
 					),
 					hexEvenLengthValidator{},
 				},
-				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string (e.g. \"deadbeef\", \"\" for zero bytes). Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked.",
+				Description: "Binary value for REG_BINARY/REG_NONE as a lowercase hex string (e.g. \"deadbeef\", \"\" for zero bytes). " +
+					"Sensitive: registry values may carry secrets and Terraform displays/plans this attribute masked. " +
+					"**Warning:** `Sensitive` only masks display — the value still persists in state. For secrets use `value_binary_wo` with `value_wo_version` so the value never enters state. " +
+					"Exactly one of `value_binary` / `value_binary_wo` must be set for REG_BINARY.",
+			},
+			"value_string_wo": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("value_wo_version")),
+				},
+				Description: "Write-only string value for REG_SZ, REG_EXPAND_SZ, REG_DWORD (decimal uint32) and REG_QWORD (decimal uint64), mirroring `value_string`. " +
+					"The plaintext is never persisted in state — state keeps every plain value attribute (including `value_string_expanded`) null in this mode. " +
+					"Exactly one of `value_string` / `value_string_wo` must be set, and `value_string_wo` requires `value_wo_version`. " +
+					"Rotation requires bumping `value_wo_version`: a changed value alone produces no plan diff (WriteOnly values are undetectable state-side), while bumping the version rotates the value in place via Update. " +
+					"Changing only the write-only value without bumping the version is a no-op.",
+			},
+			"value_strings_wo": schema.ListAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				Validators: []validator.List{
+					listvalidator.AlsoRequires(path.MatchRoot("value_wo_version")),
+				},
+				Description: "Write-only multi-string value for REG_MULTI_SZ, mirroring `value_strings` (empty list [] is valid). " +
+					"The plaintext is never persisted in state — state keeps `value_strings` null in this mode. " +
+					"Exactly one of `value_strings` / `value_strings_wo` must be set, and `value_strings_wo` requires `value_wo_version`. " +
+					"Rotation requires bumping `value_wo_version`; changing only the write-only value without bumping the version is a no-op.",
+			},
+			"value_binary_wo": schema.StringAttribute{
+				Optional:  true,
+				Sensitive: true,
+				WriteOnly: true,
+				Validators: []validator.String{
+					stringvalidator.RegexMatches(
+						regexp.MustCompile("^[0-9a-f]*$"),
+						"value_binary_wo must be a lowercase hexadecimal string without separators",
+					),
+					hexEvenLengthValidator{},
+					stringvalidator.AlsoRequires(path.MatchRoot("value_wo_version")),
+				},
+				Description: "Write-only binary value for REG_BINARY/REG_NONE as a lowercase hex string, mirroring `value_binary`. " +
+					"The plaintext is never persisted in state — state keeps `value_binary` null in this mode. " +
+					"Exactly one of `value_binary` / `value_binary_wo` must be set for REG_BINARY, and `value_binary_wo` requires `value_wo_version`. " +
+					"Rotation requires bumping `value_wo_version`; changing only the write-only value without bumping the version is a no-op.",
+			},
+			"value_wo_version": schema.Int64Attribute{
+				Optional: true,
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+				},
+				Description: "Version counter for the write-only value rotation (`value_string_wo` / `value_strings_wo` / `value_binary_wo`). " +
+					"Bump to rotate the value in place via Update. Conventionally starts at `1`. Changing only a write-only value without bumping the version leaves the stored value untouched: a changed WriteOnly value alone produces no plan diff. " +
+					"After `terraform import` this holds the state-only sentinel `0` (never a valid configured value, which must be at least `1`); " +
+					"setting the plain value attribute — or a `_wo` attribute with a version of at least `1` — before the first apply reconciles the imported value in place.",
 			},
 			"expand_environment_variables": schema.BoolAttribute{
 				Optional:    true,
@@ -324,105 +404,142 @@ func (v registryValueTypeDataValidator) MarkdownDescription(ctx context.Context)
 func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var typeVal types.String
 	var valueString types.String
+	var valueStringWO types.String
 	var valueStrings types.List
+	var valueStringsWO types.List
 	var valueBinary types.String
+	var valueBinaryWO types.String
+	var valueWOVersion types.Int64
 
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("type"), &typeVal)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_string"), &valueString)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_string_wo"), &valueStringWO)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_strings"), &valueStrings)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_strings_wo"), &valueStringsWO)...)
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_binary"), &valueBinary)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_binary_wo"), &valueBinaryWO)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("value_wo_version"), &valueWOVersion)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+
+	// #634: the version token is meaningless without a write-only value to
+	// rotate (the per-attribute AlsoRequires validators enforce the reverse
+	// direction; a single AlsoRequires from the version cannot name all
+	// three _wo siblings). Unknown version defers to a later stage.
+	woAnySet := !valueStringWO.IsNull() || !valueStringsWO.IsNull() || !valueBinaryWO.IsNull()
+	if !valueWOVersion.IsNull() && !valueWOVersion.IsUnknown() && !woAnySet {
+		resp.Diagnostics.AddAttributeError(path.Root("value_wo_version"), "value_wo_version requires a write-only value",
+			"value_wo_version must not be set without one of value_string_wo, value_strings_wo or value_binary_wo: the version counter only rotates the corresponding write-only value (#634).")
+	}
+
 	if typeVal.IsNull() || typeVal.IsUnknown() {
 		return
 	}
 
 	t := typeVal.ValueString()
 	valueStringSet := !valueString.IsNull()
+	valueStringWOSet := !valueStringWO.IsNull()
 	valueStringsSet := !valueStrings.IsNull()
+	valueStringsWOSet := !valueStringsWO.IsNull()
 	valueBinarySet := !valueBinary.IsNull()
+	valueBinaryWOSet := !valueBinaryWO.IsNull()
+
+	// forbidden reports a plain or write-only attribute that the declared
+	// type cannot carry (CV-1..CV-6, #634 write-only companions included).
+	forbidden := func(attr string, set bool) {
+		if set {
+			resp.Diagnostics.AddAttributeError(path.Root(attr), "Forbidden attribute",
+				fmt.Sprintf("%s must not be set when type = %q.", attr, t))
+		}
+	}
+	// exactlyOneOf enforces the per-family plain XOR write-only rule (#634).
+	exactlyOneOf := func(plainRoot, woRoot string, plainSet, woSet bool, requiredDetail string) {
+		switch {
+		case plainSet && woSet:
+			resp.Diagnostics.AddAttributeError(path.Root(woRoot), "Conflicting attributes",
+				fmt.Sprintf("exactly one of %s / %s must be set when type = %q; both are set (#634).", plainRoot, woRoot, t))
+		case !plainSet && !woSet:
+			resp.Diagnostics.AddAttributeError(path.Root(plainRoot), "Required attribute missing", requiredDetail)
+		}
+	}
 
 	switch t {
 	case "REG_SZ", "REG_EXPAND_SZ":
 		// Empty string is legitimate Windows state (e.g. an application
 		// clearing a value without deleting it), so only a missing (null)
-		// value_string is rejected here. Unknown values are validated once
-		// known. DWORD/QWORD keep the non-empty rule because "" is never a
-		// valid decimal encoding (their parse check reports it clearly).
-		if valueString.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Required attribute missing",
-				fmt.Sprintf("value_string is required when type = %q (CV-1).", t))
-		}
-		if valueStringsSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Forbidden attribute for this type",
-				fmt.Sprintf("value_strings must not be set when type = %q (CV-1).", t))
-		}
-		if valueBinarySet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_binary"), "Forbidden attribute for this type",
-				fmt.Sprintf("value_binary must not be set when type = %q (CV-1).", t))
-		}
+		// value is rejected here. Unknown values are validated once known.
+		// DWORD/QWORD keep the non-empty rule because "" is never a valid
+		// decimal encoding (their parse check reports it clearly).
+		exactlyOneOf("value_string", "value_string_wo", valueStringSet, valueStringWOSet,
+			fmt.Sprintf("exactly one of value_string / value_string_wo is required when type = %q (CV-1).", t))
+		forbidden("value_strings", valueStringsSet)
+		forbidden("value_strings_wo", valueStringsWOSet)
+		forbidden("value_binary", valueBinarySet)
+		forbidden("value_binary_wo", valueBinaryWOSet)
 	case "REG_DWORD":
-		if valueString.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Required attribute missing",
-				"value_string is required for REG_DWORD (decimal uint32 in [0,4294967295]) (CV-2).")
-		} else if !valueString.IsUnknown() {
+		exactlyOneOf("value_string", "value_string_wo", valueStringSet, valueStringWOSet,
+			"exactly one of value_string / value_string_wo is required for REG_DWORD (decimal uint32 in [0,4294967295]) (CV-2).")
+		if valueStringSet && !valueString.IsUnknown() {
 			if _, err := strconv.ParseUint(valueString.ValueString(), 10, 32); err != nil {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_DWORD value",
 					fmt.Sprintf("value_string for REG_DWORD must be a decimal integer in [0,4294967295]; got %q (CV-2).", valueString.ValueString()))
 			}
 		}
-		if valueStringsSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Forbidden attribute", "value_strings must not be set when type = \"REG_DWORD\" (CV-2).")
+		if valueStringWOSet && !valueStringWO.IsUnknown() {
+			if _, err := strconv.ParseUint(valueStringWO.ValueString(), 10, 32); err != nil {
+				resp.Diagnostics.AddAttributeError(path.Root("value_string_wo"), "Invalid REG_DWORD value",
+					"value_string_wo for REG_DWORD must be a decimal integer in [0,4294967295] (CV-2).")
+			}
 		}
-		if valueBinarySet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_binary"), "Forbidden attribute", "value_binary must not be set when type = \"REG_DWORD\" (CV-2).")
-		}
+		forbidden("value_strings", valueStringsSet)
+		forbidden("value_strings_wo", valueStringsWOSet)
+		forbidden("value_binary", valueBinarySet)
+		forbidden("value_binary_wo", valueBinaryWOSet)
 	case "REG_QWORD":
-		if valueString.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Required attribute missing",
-				"value_string is required for REG_QWORD (decimal uint64 in [0,18446744073709551615]) (CV-3).")
-		} else if !valueString.IsUnknown() {
+		exactlyOneOf("value_string", "value_string_wo", valueStringSet, valueStringWOSet,
+			"exactly one of value_string / value_string_wo is required for REG_QWORD (decimal uint64 in [0,18446744073709551615]) (CV-3).")
+		if valueStringSet && !valueString.IsUnknown() {
 			if _, err := strconv.ParseUint(valueString.ValueString(), 10, 64); err != nil {
 				resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Invalid REG_QWORD value",
 					fmt.Sprintf("value_string for REG_QWORD must be a decimal integer in [0,18446744073709551615]; got %q (CV-3).", valueString.ValueString()))
 			}
 		}
-		if valueStringsSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Forbidden attribute", "value_strings must not be set when type = \"REG_QWORD\" (CV-3).")
+		if valueStringWOSet && !valueStringWO.IsUnknown() {
+			if _, err := strconv.ParseUint(valueStringWO.ValueString(), 10, 64); err != nil {
+				resp.Diagnostics.AddAttributeError(path.Root("value_string_wo"), "Invalid REG_QWORD value",
+					"value_string_wo for REG_QWORD must be a decimal integer in [0,18446744073709551615] (CV-3).")
+			}
 		}
-		if valueBinarySet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_binary"), "Forbidden attribute", "value_binary must not be set when type = \"REG_QWORD\" (CV-3).")
-		}
+		forbidden("value_strings", valueStringsSet)
+		forbidden("value_strings_wo", valueStringsWOSet)
+		forbidden("value_binary", valueBinarySet)
+		forbidden("value_binary_wo", valueBinaryWOSet)
 	case "REG_MULTI_SZ":
-		if valueStrings.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Required attribute missing",
-				"value_strings is required for REG_MULTI_SZ (use [] for empty) (CV-4).")
-		}
-		if valueStringSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Forbidden attribute", "value_string must not be set when type = \"REG_MULTI_SZ\" (CV-4).")
-		}
-		if valueBinarySet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_binary"), "Forbidden attribute", "value_binary must not be set when type = \"REG_MULTI_SZ\" (CV-4).")
-		}
+		exactlyOneOf("value_strings", "value_strings_wo", valueStringsSet, valueStringsWOSet,
+			"exactly one of value_strings / value_strings_wo is required for REG_MULTI_SZ (use [] for empty) (CV-4).")
+		forbidden("value_string", valueStringSet)
+		forbidden("value_string_wo", valueStringWOSet)
+		forbidden("value_binary", valueBinarySet)
+		forbidden("value_binary_wo", valueBinaryWOSet)
 	case "REG_BINARY":
-		if valueBinary.IsNull() {
-			resp.Diagnostics.AddAttributeError(path.Root("value_binary"), "Required attribute missing",
-				"value_binary is required for REG_BINARY (CV-5).")
-		}
-		if valueStringSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Forbidden attribute", "value_string must not be set when type = \"REG_BINARY\" (CV-5).")
-		}
-		if valueStringsSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Forbidden attribute", "value_strings must not be set when type = \"REG_BINARY\" (CV-5).")
-		}
+		exactlyOneOf("value_binary", "value_binary_wo", valueBinarySet, valueBinaryWOSet,
+			"exactly one of value_binary / value_binary_wo is required for REG_BINARY (CV-5).")
+		forbidden("value_string", valueStringSet)
+		forbidden("value_string_wo", valueStringWOSet)
+		forbidden("value_strings", valueStringsSet)
+		forbidden("value_strings_wo", valueStringsWOSet)
 	case "REG_NONE":
-		if valueStringSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_string"), "Forbidden attribute", "value_string must not be set when type = \"REG_NONE\" (CV-6).")
+		// REG_NONE carries no payload; an explicit zero-byte binary (plain
+		// or write-only, never both) stays permitted, mirroring CV-6.
+		if valueBinarySet && valueBinaryWOSet {
+			resp.Diagnostics.AddAttributeError(path.Root("value_binary_wo"), "Conflicting attributes",
+				"exactly one of value_binary / value_binary_wo may be set when type = \"REG_NONE\" (#634).")
 		}
-		if valueStringsSet {
-			resp.Diagnostics.AddAttributeError(path.Root("value_strings"), "Forbidden attribute", "value_strings must not be set when type = \"REG_NONE\" (CV-6).")
-		}
+		forbidden("value_string", valueStringSet)
+		forbidden("value_string_wo", valueStringWOSet)
+		forbidden("value_strings", valueStringsSet)
+		forbidden("value_strings_wo", valueStringsWOSet)
 	}
 }
 
@@ -484,6 +601,15 @@ func (r *windowsRegistryValueResource) Configure(_ context.Context, req resource
 func (r *windowsRegistryValueResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan windowsRegistryValueModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	// #634: WriteOnly values are null in the plan handed to
+	// ApplyResourceChange, so they must come from req.Config (the
+	// windows_environment_variable effectiveEnvVarValue precedent); the
+	// plan value is still consulted as a fallback for callers that bypass
+	// Config (unit tests driving Plan only).
+	var config windowsRegistryValueModel
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -503,7 +629,8 @@ func (r *windowsRegistryValueResource) Create(ctx context.Context, req resource.
 		"type": plan.Type.ValueString(),
 	})
 
-	input, err := rvModelToInput(&plan)
+	effective, isWO := effectiveRegistryValueModel(plan, config)
+	input, err := rvModelToInput(&effective)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid registry value input", err.Error())
 		return
@@ -520,6 +647,11 @@ func (r *windowsRegistryValueResource) Create(ctx context.Context, req resource.
 	}
 
 	plan.ID = types.StringValue(rvID(plan.Hive.ValueString(), plan.Path.ValueString(), plan.Name.ValueString()))
+	if isWO {
+		plan.ValueWOVersion = effective.ValueWOVersion
+	} else {
+		plan.ValueWOVersion = types.Int64Null()
+	}
 	applyRVState(&plan, rv, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -575,11 +707,20 @@ func (r *windowsRegistryValueResource) Read(ctx context.Context, req resource.Re
 }
 
 // Update implements resource.Resource.
-// Only value_string / value_strings / value_binary / expand_environment_variables may change.
-// type / hive / path / name are all ForceNew.
+// Only value_string / value_strings / value_binary (plain or _wo),
+// value_wo_version and expand_environment_variables may change.
+// type / hive / path / name are all ForceNew. A value_wo_version bump
+// rotates the write-only secret in place here: Update re-Sets the host
+// value from the configured _wo secret and state keeps every plain
+// value attribute null (#634).
 func (r *windowsRegistryValueResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan windowsRegistryValueModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	// #634: see Create — write-only values come from config.
+	var config windowsRegistryValueModel
+	if !req.Config.Raw.IsNull() {
+		resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -607,7 +748,8 @@ func (r *windowsRegistryValueResource) Update(ctx context.Context, req resource.
 		"type": plan.Type.ValueString(),
 	})
 
-	input, err := rvModelToInput(&plan)
+	effective, isWO := effectiveRegistryValueModel(plan, config)
+	input, err := rvModelToInput(&effective)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid registry value input", err.Error())
 		return
@@ -623,6 +765,13 @@ func (r *windowsRegistryValueResource) Update(ctx context.Context, req resource.
 		return
 	}
 
+	if isWO {
+		plan.ValueWOVersion = effective.ValueWOVersion
+	} else {
+		// Plain mode (including plain adoption after an import): clear
+		// any recorded version so the next Read takes the plain branch.
+		plan.ValueWOVersion = types.Int64Null()
+	}
 	applyRVState(&plan, rv, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
@@ -668,6 +817,14 @@ func (r *windowsRegistryValueResource) Delete(ctx context.Context, req resource.
 // For the Default value (name=""), the ID ends with a trailing backslash: HIVE\PATH\
 //
 // After ImportState, Terraform will call Read to populate all computed attributes.
+//
+// #634 (windows_environment_variable #664 precedent): the observed value
+// is NOT persisted in imported state (it may be a secret). State instead
+// carries value_wo_version=0 — the state-only sentinel below the
+// configured AtLeast(1) floor — and the Read gate (version non-null,
+// including the 0 sentinel) keeps every plain value attribute null until
+// the operator configures the plain value, or a _wo value with a version,
+// which the first apply then reconciles in place via Update.
 func (r *windowsRegistryValueResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	id := req.ID
 
@@ -713,6 +870,21 @@ func (r *windowsRegistryValueResource) ImportState(ctx context.Context, req reso
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), name)...)
 	// Defaults for computed/optional fields so Read can populate them.
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("expand_environment_variables"), false)...)
+	// #634: never persist the observed (possibly secret) value via the
+	// following Read. value_wo_version carries the state-only sentinel 0
+	// (below the configured AtLeast(1) floor); the first apply — with the
+	// plain value, or a _wo value plus a version >= 1 — always diffs and
+	// reconciles the registry value in place.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("value_wo_version"), int64(0))...)
+	resp.Diagnostics.AddWarning(
+		"Imported registry value not stored in state",
+		fmt.Sprintf(
+			"The observed value of %q was NOT stored in state, so an imported secret is not persisted by this import. "+
+				"Before the next apply, set the plain value attribute for its type, or set the matching _wo attribute together with `value_wo_version` (>= 1). "+
+				"The first apply reconciles the value in place (no delete, blanking, or replacement).",
+			id,
+		),
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -781,10 +953,77 @@ func rvModelToInput(m *windowsRegistryValueModel) (winclient.RegistryValueInput,
 	return input, nil
 }
 
+// rvIsWriteOnlyMode reports whether the model is in write-only mode: a
+// recorded value_wo_version (a configured version >= 1, or the import
+// sentinel 0) gates the state projection in applyRVState — the observed
+// value must never be written back into state in that mode (#634,
+// windows_environment_variable Read gate precedent). A null or unknown
+// version (plain mode, including state written before #634) projects the
+// observed value normally.
+func rvIsWriteOnlyMode(m *windowsRegistryValueModel) bool {
+	return !m.ValueWOVersion.IsNull() && !m.ValueWOVersion.IsUnknown()
+}
+
+// effectiveRegistryValueModel resolves the value to write on Create/Update
+// (#634): each write-only companion (config first, then plan — the plan
+// handed to ApplyResourceChange carries null for WriteOnly attributes, the
+// windows_environment_variable effectiveEnvVarValue precedent) wins over
+// its plain sibling in the returned copy, and isWO reports write-only
+// mode, in which state must keep every plain value attribute null. The
+// returned copy also carries the resolved value_wo_version (config first,
+// then plan) so callers can record the rotation token in state; in plain
+// mode callers clear it.
+func effectiveRegistryValueModel(plan, config windowsRegistryValueModel) (windowsRegistryValueModel, bool) {
+	effective := plan
+	isWO := false
+	for _, m := range []windowsRegistryValueModel{config, plan} {
+		if !m.ValueStringWO.IsNull() && !m.ValueStringWO.IsUnknown() {
+			effective.ValueString = m.ValueStringWO
+			isWO = true
+		}
+		if !m.ValueStringsWO.IsNull() && !m.ValueStringsWO.IsUnknown() {
+			effective.ValueStrings = m.ValueStringsWO
+			isWO = true
+		}
+		if !m.ValueBinaryWO.IsNull() && !m.ValueBinaryWO.IsUnknown() {
+			effective.ValueBinary = m.ValueBinaryWO
+			isWO = true
+		}
+		if isWO && !m.ValueWOVersion.IsNull() && !m.ValueWOVersion.IsUnknown() {
+			effective.ValueWOVersion = m.ValueWOVersion
+		}
+		if isWO {
+			break
+		}
+	}
+	return effective, isWO
+}
+
+// nullifyRVWriteOnly guarantees no write-only value ever reaches state.
+func nullifyRVWriteOnly(m *windowsRegistryValueModel) {
+	m.ValueStringWO = types.StringNull()
+	m.ValueStringsWO = types.ListNull(types.StringType)
+	m.ValueBinaryWO = types.StringNull()
+}
+
 // applyRVState updates the model fields that come from the live registry state.
 // It does NOT touch id, hive, path, name, or expand_environment_variables.
+//
+// In write-only mode (rvIsWriteOnlyMode, #634) the observed type is still
+// recorded but every plain value attribute — including the computed
+// value_string_expanded, whose expanded form is the same secret — stays
+// null, and the _wo attributes are nullified.
 func applyRVState(m *windowsRegistryValueModel, rv *winclient.RegistryValueState, diags *diag.Diagnostics) {
 	m.Type = types.StringValue(string(rv.Kind))
+	nullifyRVWriteOnly(m)
+
+	if rvIsWriteOnlyMode(m) {
+		m.ValueString = types.StringNull()
+		m.ValueStringExpanded = types.StringNull()
+		m.ValueStrings = types.ListNull(types.StringType)
+		m.ValueBinary = types.StringNull()
+		return
+	}
 
 	// Whether value_binary was explicitly tracked (non-null) before the
 	// reset below. Only REG_NONE consults this: a null plan/state value
