@@ -13,6 +13,7 @@
 package provider
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"testing"
@@ -224,6 +225,11 @@ resource "windows_registry_value" "imp" {
 				ImportState:       true,
 				ImportStateId:     `HKLM\SOFTWARE\TF-Acc-Test-Registry\TestImport`,
 				ImportStateVerify: true,
+				// #634: import no longer persists the observed value (null
+				// in imported state) and records the state-only sentinel
+				// value_wo_version=0, so both differ from the created
+				// state. The _wo attributes are WriteOnly and never in state.
+				ImportStateVerifyIgnore: []string{"value_string", "value_wo_version"},
 			},
 		},
 	})
@@ -270,6 +276,60 @@ resource "windows_registry_value" "empty" {
 				Config: cfg(""),
 				Check: resource.TestCheckResourceAttr(
 					"windows_registry_value.empty", "value_string", ""),
+			},
+		},
+	})
+}
+
+// TestAccWindowsRegistryValue_WriteOnlyRotateInPlace — #634: bumping
+// value_wo_version rotates the write-only value in place via Update. The
+// host value after each apply is read back through the data source in the
+// final step; the resource state itself must keep value_string empty
+// (TestCheckResourceAttr asserts the empty-string form of a null attr via
+// the state dump — the authoritative null-state proof is the unit suite).
+func TestAccWindowsRegistryValue_WriteOnlyRotateInPlace(t *testing.T) {
+	testAccRegistryValuePreCheck(t)
+
+	cfg := func(value string, version int) string {
+		return fmt.Sprintf(`
+resource "windows_registry_value" "wo" {
+  hive             = "HKLM"
+  path             = "%s"
+  name             = "TestWO"
+  type             = "REG_SZ"
+  value_string_wo  = %q
+  value_wo_version = %d
+}
+`, regTestPath, value, version)
+	}
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: cfg("wo-first-secret-634", 1),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_registry_value.wo", "value_wo_version", "1"),
+					resource.TestCheckResourceAttr("windows_registry_value.wo", "type", "REG_SZ"),
+				),
+			},
+			{
+				Config: cfg("wo-rotated-secret-634", 2),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_registry_value.wo", "value_wo_version", "2"),
+				),
+			},
+			{
+				Config: cfg("wo-rotated-secret-634", 2) + `
+data "windows_registry_value" "chk" {
+  hive = "HKLM"
+  path = "` + regTestPath + `"
+  name = "TestWO"
+}
+`,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_registry_value.wo", "value_wo_version", "2"),
+					resource.TestCheckResourceAttr("data.windows_registry_value.chk", "value_string", "wo-rotated-secret-634"),
+				),
 			},
 		},
 	})

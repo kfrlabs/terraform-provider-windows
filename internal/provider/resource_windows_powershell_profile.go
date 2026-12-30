@@ -219,16 +219,23 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 			// ---- Content sources (exactly one, CV-1) ----
 
 			"content": schema.StringAttribute{
-				Optional: true,
+				Optional:  true,
+				Sensitive: true,
 				Description: "Inline profile script, encoded with `encoding` and written verbatim (no " +
-					"line-ending translation). Stored in state. Exactly one content source required.",
+					"line-ending translation). Stored in state. Sensitive: masked in plan/apply output, " +
+					"but the plain value still persists in state — for profiles embedding secrets use " +
+					"`content_wo` with `content_wo_version`, which is never persisted. " +
+					"Exactly one content source required.",
 			},
 
 			"content_base64": schema.StringAttribute{
-				Optional: true,
+				Optional:  true,
+				Sensitive: true,
 				Description: "Base64-encoded profile bytes, written verbatim (`encoding` does not apply). " +
-					"Stored in state. Exactly one content source required. Standard base64; whitespace " +
-					"(wrapping) is tolerated.",
+					"Stored in state. Sensitive: masked in plan/apply output, but the plain value still " +
+					"persists in state — for profiles embedding secrets use `content_wo` with " +
+					"`content_wo_version`, which is never persisted. Exactly one content source required. " +
+					"Standard base64; whitespace (wrapping) is tolerated.",
 			},
 
 			"content_wo": schema.StringAttribute{
@@ -1013,6 +1020,14 @@ func (r *windowsPowershellProfileResource) ImportState(ctx context.Context, req 
 		resp.Diagnostics.AddError("Cannot decode imported content", derr.Error())
 		return
 	}
+
+	// #634 review: the imported content is seeded into the plain
+	// content/content_base64 attribute, which persists in state (Sensitive
+	// only masks display) until the first apply with content_wo config
+	// clears it — warn at import time.
+	resp.Diagnostics.AddWarning("Imported content stored in state",
+		fmt.Sprintf("The imported content of %q (below the %d byte import ceiling) was stored in the plain content/content_base64 state attribute, where it persists in state (Sensitive only masks display) until the first apply with content_wo configuration clears it from state.",
+			id, winclient.FileImportMaxBytes))
 
 	// Encoding is seeded from the detected BOM so the imported content
 	// round-trips byte-identically through `content` (windows_file import

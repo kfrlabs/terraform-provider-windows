@@ -97,6 +97,10 @@ func registryValueObjectType() tftypes.Object {
 		"value_string_expanded":        tftypes.String,
 		"value_strings":                tftypes.List{ElementType: tftypes.String},
 		"value_binary":                 tftypes.String,
+		"value_string_wo":              tftypes.String,
+		"value_strings_wo":             tftypes.List{ElementType: tftypes.String},
+		"value_binary_wo":              tftypes.String,
+		"value_wo_version":             tftypes.Number,
 		"expand_environment_variables": tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
@@ -119,6 +123,10 @@ func rvObjBase() map[string]tftypes.Value {
 		"value_string_expanded":        tftypes.NewValue(tftypes.String, nil),
 		"value_strings":                tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
 		"value_binary":                 tftypes.NewValue(tftypes.String, nil),
+		"value_string_wo":              tftypes.NewValue(tftypes.String, nil),
+		"value_strings_wo":             tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, nil),
+		"value_binary_wo":              tftypes.NewValue(tftypes.String, nil),
+		"value_wo_version":             tftypes.NewValue(tftypes.Number, nil),
 		"expand_environment_variables": tftypes.NewValue(tftypes.Bool, false),
 		"timeouts": tftypes.NewValue(tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
@@ -185,6 +193,7 @@ func TestRegistryValueSchema_HasRequiredAttributes(t *testing.T) {
 	for _, k := range []string{
 		"id", "hive", "path", "name", "type",
 		"value_string", "value_string_expanded", "value_strings", "value_binary",
+		"value_string_wo", "value_strings_wo", "value_binary_wo", "value_wo_version",
 		"expand_environment_variables", "timeouts",
 	} {
 		if _, ok := s.Attributes[k]; !ok {

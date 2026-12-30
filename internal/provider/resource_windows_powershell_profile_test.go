@@ -397,6 +397,21 @@ func TestPowershellProfileSchema_AttributeShapes(t *testing.T) {
 			t.Errorf("%s must be optional only", k)
 		}
 	}
+	// #634: plain content attributes are Sensitive (masked in plan output)
+	// but still persist in state; descriptions steer secrets to content_wo.
+	// Same treatment as windows_file (identical content shape).
+	for _, k := range []string{"content", "content_base64"} {
+		a := strAttr(k)
+		if !a.Sensitive {
+			t.Errorf("%s must be Sensitive (#634)", k)
+		}
+		if a.WriteOnly {
+			t.Errorf("%s must not be WriteOnly (plain variant)", k)
+		}
+		if desc := a.GetDescription(); !strings.Contains(desc, "persists in state") || !strings.Contains(desc, "content_wo") {
+			t.Errorf("%s description must state it persists in state and point to content_wo (#634 C5), got: %q", k, desc)
+		}
+	}
 	if a := strAttr("encoding"); !a.Optional || !a.Computed || a.Required {
 		t.Error("encoding must be Optional+Computed (defaults to utf8bom)")
 	}
@@ -2372,6 +2387,50 @@ func TestPowershellProfileImportState_ContentSeeding(t *testing.T) {
 			}
 			if got := pspUnitImportAttr(t, resp, "id"); got.ValueString() != "pwsh:all_users_all_hosts" {
 				t.Errorf("id = %q", got.ValueString())
+			}
+		})
+	}
+}
+
+// #634 review (Low5): a non-truncated import seeds the plain
+// content/content_base64 state attribute and must warn that the imported
+// content persists in state until a content_wo apply clears it. Covered
+// on both the direct-return (UTF-16LE BOM) and fall-through branches.
+func TestPowershellProfileImportState_ContentSeedingWarnsStatePersistence(t *testing.T) {
+	utf16, err := encodeFileContent("hi profile", fileEncodingUTF16LEBOM)
+	if err != nil {
+		t.Fatalf("encode fixture: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"plain utf8", []byte("Write-Host hi")},
+		{"utf16le bom early return", utf16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePowershellProfileClient{
+				readContentOut: &winclient.PowershellProfileContent{
+					ContentBase64: pspUnitB64For(tc.raw),
+					SizeBytes:     int64(len(tc.raw)),
+					ContentSHA256: sha256Hex(tc.raw),
+				},
+			}
+			r := &windowsPowershellProfileResource{client: fake}
+			resp := pspUnitImportResponse(t)
+			r.ImportState(context.Background(), resource.ImportStateRequest{ID: "pwsh:all_users_all_hosts"}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("import diags: %v", pspUnitJoinedDiags(resp.Diagnostics))
+			}
+			found := false
+			for _, d := range resp.Diagnostics.Warnings() {
+				if strings.Contains(d.Summary(), "Imported content stored in state") &&
+					strings.Contains(d.Detail(), "persists in state") && strings.Contains(d.Detail(), "content_wo") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("expected imported-content state-persistence warning (#634), got %v", resp.Diagnostics)
 			}
 		})
 	}
