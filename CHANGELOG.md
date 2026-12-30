@@ -70,6 +70,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_file` (#635): a local `source` file is now read in a bounded way
+  at plan time instead of being hashed unbounded into memory. The source
+  must be a regular file of at most 10485760 bytes (10 MiB): it is Stat'ed
+  before it is opened, so a directory, FIFO or device is rejected with a
+  "not a regular file" diagnostic without blocking, an oversized file fails
+  at plan time with `"<path>" is larger than the 10485760 byte limit of
+  windows_file` instead of only failing downstream at apply, and the read
+  itself is capped at the limit so a file that grows after the Stat is
+  still rejected. The same shared-helper bound applies to the
+  `windows_powershell_profile` `source` attribute. No configuration change
+  is required for sources within the limit.
 - `windows_registry_value` / `windows_legacy_package` / `windows_file` /
   `windows_powershell_profile` (#634): secret-bearing surfaces that had no
   write-only option, or were not masked, now keep secrets out of state.

@@ -262,7 +262,10 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 			"source": schema.StringAttribute{
 				Optional: true,
 				Description: "Path to a local file on the machine running Terraform; read and hashed at " +
-					"plan time so editing it produces a diff. Bytes written verbatim (`encoding` does not " +
+					"plan time so editing it produces a diff. The source must be a regular file of at most " +
+					"10485760 bytes (10 MiB); an oversized source fails at plan time with an \"is larger than the " +
+					"10485760 byte limit\" diagnostic, and a non-regular source (directory, FIFO, device) fails at " +
+					"plan time as \"not a regular file\". Bytes written verbatim (`encoding` does not " +
 					"apply). Exactly one content source required.",
 			},
 

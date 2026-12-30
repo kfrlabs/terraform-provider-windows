@@ -119,7 +119,10 @@ func windowsFileSchemaDefinition(ctx context.Context) schema.Schema {
 			"source": schema.StringAttribute{
 				Optional: true,
 				Description: "Path to a local file on the machine running Terraform. It is read and hashed at plan time, " +
-					"so editing the local file produces a diff.",
+					"so editing the local file produces a diff. The source must be a regular file of at most " +
+					"10485760 bytes (10 MiB); an oversized source fails at plan time with an \"is larger than the " +
+					"10485760 byte limit\" diagnostic, and a non-regular source (directory, FIFO, device) fails at " +
+					"plan time as \"not a regular file\".",
 			},
 
 			"source_url": schema.StringAttribute{
