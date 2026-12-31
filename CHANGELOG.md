@@ -650,6 +650,25 @@ All notable changes to this project will be documented in this file.
   `config_locked`. The lock is in-process only — external writers
   (appcmd, IIS Manager, other provider processes) can still race, and the
   existing flake retry is retained for that case.
+- `windows_iis_app_pool`, `windows_iis_site` and `windows_iis_binding`
+  (#615, F01/F02 follow-up): IIS operations now abort with a timeout
+  diagnostic (including `bytes_before_stall` / time-to-first-byte
+  context) after 60 seconds without a single byte of output on stdout
+  or stderr, so a stalled PowerShell call no longer parks until the
+  `timeouts {}` deadline while holding the global IIS write lock — a
+  legitimate operation silent longer than 60 seconds now fails instead
+  of running to the configured timeout. The `timeouts {}` value now
+  budgets lock wait and execution separately, so worst-case wall time
+  queued behind other IIS writers can reach about 2x the configured
+  value (the lock-wait timeout error still suggests retrying with
+  `-parallelism=1`); site/binding writes can additionally spend up to
+  the existing <=30s in-lock heartbeat probe. After lock acquisition,
+  execution runs on a fresh budget of the configured value
+  (`WithoutCancel`-derived) rather than the time remaining on the
+  original deadline, so cancelling the Terraform operation during
+  execution does not interrupt it — execution remains bounded by that
+  fresh budget and, for IIS envelope calls, by the 60-second
+  no-output watchdog.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept

@@ -153,6 +153,18 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			"creation returns an error; fix the cause and re-apply (replace) to retry.\n\n" +
 			"Requires IIS on the target host: install it with the `windows_feature` resource (`Web-Server`; " +
 			"add `Web-Mgmt-Console` / `Web-Scripting-Tools` for the `WebAdministration` module on Server Core).\n\n" +
+			"**Timeouts, IIS write locking and the stall watchdog:** IIS operations (reads and writes) are " +
+			"aborted with a timeout diagnostic (including `bytes_before_stall` / time-to-first-byte " +
+			"context) after 60 seconds without a single byte of output on stdout or stderr, so a " +
+			"legitimate operation that stays silent longer than 60 seconds now fails instead of " +
+			"running until `timeouts {}` expires. Write operations wait for the global IIS write lock " +
+			"before executing; `timeouts {}` budgets that lock wait and the execution separately, so " +
+			"worst-case wall time queued behind other IIS writers can reach about 2x the configured " +
+			"value; the lock-wait timeout error suggests retrying with `-parallelism=1`. Once the " +
+			"lock is acquired, execution runs on a fresh budget of the configured " +
+			"value rather than the time remaining on the original deadline, and cancelling the " +
+			"Terraform operation during execution does not interrupt it — execution remains bounded " +
+			"by that fresh budget and, for IIS envelope calls, by the 60-second no-output watchdog.\n\n" +
 			"Import format: `<site>|<protocol>|<bindingInformation>` (e.g. `web|https|*:443:example.com`).",
 
 		Attributes: map[string]schema.Attribute{

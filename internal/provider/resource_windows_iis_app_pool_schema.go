@@ -81,6 +81,18 @@ func windowsIISAppPoolSchemaDefinition(ctx context.Context) schema.Schema {
 			"A nil state on error does not guarantee nothing was created: a failure that returns no state " +
 			"leaves an orphaned pool that must be removed with `Remove-WebAppPool` or re-adopted " +
 			"with `terraform import`.\n\n" +
+			"**Timeouts, IIS write locking and the stall watchdog:** IIS operations (reads and writes) are " +
+			"aborted with a timeout diagnostic (including `bytes_before_stall` / time-to-first-byte " +
+			"context) after 60 seconds without a single byte of output on stdout or stderr, so a " +
+			"legitimate operation that stays silent longer than 60 seconds now fails instead of " +
+			"running until `timeouts {}` expires. Write operations wait for the global IIS write lock " +
+			"before executing; `timeouts {}` budgets that lock wait and the execution separately, so " +
+			"worst-case wall time queued behind other IIS writers can reach about 2x the configured " +
+			"value; the lock-wait timeout error suggests retrying with `-parallelism=1`. Once the " +
+			"lock is acquired, execution runs on a fresh budget of the configured " +
+			"value rather than the time remaining on the original deadline, and cancelling the " +
+			"Terraform operation during execution does not interrupt it — execution remains bounded " +
+			"by that fresh budget and, for IIS envelope calls, by the 60-second no-output watchdog.\n\n" +
 			"Import format: `<pool name>`.",
 
 		Attributes: map[string]schema.Attribute{
