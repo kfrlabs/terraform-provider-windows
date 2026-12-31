@@ -2371,6 +2371,17 @@ func TestPartitionObservedTypeHelpers_Issue641(t *testing.T) {
 	if got := partitionGptTypeFromObserved("  not-a-guid  "); got.IsNull() || got.ValueString() != "not-a-guid" {
 		t.Errorf("malformed GPT observed = %v, want raw trimmed not-a-guid", got)
 	}
+	// R1 (#641 review): a well-formed all-zero GUID observed value is the
+	// host's no-type sentinel for the inapplicable style, in braced or bare
+	// spelling, and must project null just like empty observed.
+	for _, zeroGPT := range []string{
+		"{00000000-0000-0000-0000-000000000000}",
+		"00000000-0000-0000-0000-000000000000",
+	} {
+		if got := partitionGptTypeFromObserved(zeroGPT); !got.IsNull() {
+			t.Errorf("partitionGptTypeFromObserved(%q) = %v, want null (zero GUID is no-type)", zeroGPT, got)
+		}
+	}
 
 	if got := partitionMbrTypeFromObserved(""); !got.IsNull() {
 		t.Errorf("partitionMbrTypeFromObserved(\"\") = %v, want null", got)
@@ -2383,6 +2394,152 @@ func TestPartitionObservedTypeHelpers_Issue641(t *testing.T) {
 	}
 	if got := partitionMbrTypeFromObserved("  garbage-type  "); got.IsNull() || got.ValueString() != "garbage-type" {
 		t.Errorf("malformed MBR observed = %v, want raw trimmed garbage-type", got)
+	}
+	// R1 (#641 review): canonical 0x00 is the MBR no-type sentinel by
+	// symmetry with the zero GUID. Both the hex spelling and the decimal
+	// spelling "0" (which CanonicalizeMBRType demonstrably maps to 0x00,
+	// pinned by the sanity check below) must project null.
+	if got := partition641CanonMBR(t, "0"); got != "0x00" {
+		t.Fatalf("canonicaliser sanity: CanonicalizeMBRType(%q) = %q, want 0x00", "0", got)
+	}
+	for _, zeroMBR := range []string{"0x00", "0"} {
+		if got := partitionMbrTypeFromObserved(zeroMBR); !got.IsNull() {
+			t.Errorf("partitionMbrTypeFromObserved(%q) = %v, want null (zero byte is no-type)", zeroMBR, got)
+		}
+	}
+}
+
+// R1 (#641 review): a zero observed type (all-zero GUID / canonical 0x00)
+// is treated as empty in partitionModelFromInfo. With a null keep it
+// projects null and never seeds the zero sentinel into state; with a set
+// keep it falls through to the canonicalised-keep fallback (the same
+// semantics as an empty observed value), preserving the configured type
+// instead of overwriting it with zero.
+func TestPartitionModelFromInfo_Issue641_ZeroObservedTreatedAsEmpty(t *testing.T) {
+	const zeroGPTBraced = "{00000000-0000-0000-0000-000000000000}"
+	const zeroGPTBare = "00000000-0000-0000-0000-000000000000"
+	keepNull := windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()}
+
+	t.Run("gpt zero GUID braced keep null projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo(zeroGPTBraced), keepNull)
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type with zero-GUID observed and null keep must project null, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must stay null (unaffected by the zero GPT observed), got %v", m.MbrType)
+		}
+	})
+
+	t.Run("gpt zero GUID bare keep null projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo(zeroGPTBare), keepNull)
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type with bare zero-GUID observed and null keep must project null, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must stay null (unaffected by the zero GPT observed), got %v", m.MbrType)
+		}
+	})
+
+	t.Run("gpt zero GUID preserves canonicalised keep", func(t *testing.T) {
+		const basicDataGUID = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+		if basicDataGUID != winclient.GPTBasicDataPartitionGUID {
+			t.Fatalf("fixture sanity: literal %q must be the well-known basic-data GUID %q", basicDataGUID, winclient.GPTBasicDataPartitionGUID)
+		}
+		m := partition641Model(t, partition641GPTInfo(zeroGPTBraced),
+			windowsPartitionModel{GptType: types.StringValue(basicDataGUID), MbrType: types.StringNull()})
+		if !m.GptType.Equal(types.StringValue(basicDataGUID)) {
+			t.Errorf("gpt_type = %v, want preserved canonicalised keep %q over zero observed", m.GptType, basicDataGUID)
+		}
+	})
+
+	t.Run("mbr 0x00 keep null projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("0x00"), keepNull)
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type with 0x00 observed and null keep must project null, got %v", m.MbrType)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must stay null on an MBR disk, got %v", m.GptType)
+		}
+	})
+
+	t.Run("mbr decimal 0 keep null projects null", func(t *testing.T) {
+		// CanonicalizeMBRType demonstrably accepts the decimal spelling
+		// and maps it to 0x00; pin that before relying on it as a fixture.
+		if got := partition641CanonMBR(t, "0"); got != "0x00" {
+			t.Fatalf("canonicaliser sanity: CanonicalizeMBRType(%q) = %q, want 0x00", "0", got)
+		}
+		m := partition641Model(t, partition641MBRInfo("0"), keepNull)
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type with decimal-zero observed and null keep must project null, got %v", m.MbrType)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must stay null on an MBR disk, got %v", m.GptType)
+		}
+	})
+
+	t.Run("mbr 0x00 preserves canonicalised keep", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("0x00"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringValue("0xb")})
+		if !m.MbrType.Equal(types.StringValue("0x0B")) {
+			t.Errorf("mbr_type = %v, want preserved canonicalised keep %q over zero observed", m.MbrType, "0x0B")
+		}
+	})
+
+	// Style-mismatch cell (R3, optional): the R1 hypothetical host shape —
+	// an MBR partition whose inapplicable GPT type comes back as the zero
+	// GUID while its real MBR type is reported. The two styles project
+	// independently: the zero GPT observed follows the
+	// canonicalised-keep fallback while the real observed MBR type wins.
+	t.Run("mbr info with zero gpt observed projects mbr independently", func(t *testing.T) {
+		info := partition641MBRInfo("7")
+		info.GptType = zeroGPTBraced
+		m := partition641Model(t, info, windowsPartitionModel{
+			GptType: types.StringValue(winclient.GPTBasicDataPartitionGUID),
+			MbrType: types.StringNull(),
+		})
+		if !m.GptType.Equal(types.StringValue(winclient.GPTBasicDataPartitionGUID)) {
+			t.Errorf("gpt_type = %v, want preserved canonicalised keep %q (zero observed is empty)", m.GptType, winclient.GPTBasicDataPartitionGUID)
+		}
+		if want := partition641CanonMBR(t, "7"); !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want observed canonical %q (independent of the zero GPT observed)", m.MbrType, want)
+		}
+	})
+}
+
+// R3 (#641 review): literal exotic-GUID expectation, independent of the
+// canonicaliser under test. The expected value below is a hand-written
+// string literal (upper-case, brace-free), NOT computed via
+// CanonicalizeGPTType, so this cell pins the provider layer's
+// upper-casing of a well-formed GUID that is none of the well-known
+// constants or aliases.
+func TestPartitionModelFromInfo_Issue641_ExoticGUIDLiteralCanonicalForm(t *testing.T) {
+	const exoticObserved = "{12345678-9abc-def0-1122-334455667788}"
+	const exoticWant = "12345678-9ABC-DEF0-1122-334455667788"
+
+	for name, known := range map[string]string{
+		"GPTBasicDataPartitionGUID":     winclient.GPTBasicDataPartitionGUID,
+		"GPTEFIPartitionGUID":           winclient.GPTEFIPartitionGUID,
+		"GPTMicrosoftReservedGUID":      winclient.GPTMicrosoftReservedGUID,
+		"GPTRecoveryPartitionGUID":      winclient.GPTRecoveryPartitionGUID,
+		"GPTStorageSpacesPartitionGUID": winclient.GPTStorageSpacesPartitionGUID,
+	} {
+		if exoticWant == known {
+			t.Fatalf("fixture sanity: exotic GUID %q must not be the well-known %s", exoticWant, name)
+		}
+	}
+	for alias, guid := range winclient.PartitionGPTAliases {
+		if exoticWant == guid {
+			t.Fatalf("fixture sanity: exotic GUID %q must not be the %q alias target", exoticWant, alias)
+		}
+	}
+
+	m := partition641Model(t, partition641GPTInfo(exoticObserved),
+		windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
+	if m.GptType.IsNull() || m.GptType.ValueString() != exoticWant {
+		t.Errorf("gpt_type = %v, want literal canonical exotic GUID %q", m.GptType, exoticWant)
+	}
+	if !m.MbrType.IsNull() {
+		t.Errorf("mbr_type must stay null on a GPT disk, got %v", m.MbrType)
 	}
 }
 

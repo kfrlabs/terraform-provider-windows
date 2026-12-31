@@ -738,6 +738,41 @@ func TestPartitionDataSource_Read_Issue641_ObservedTypeProjection(t *testing.T) 
 			t.Errorf("mbr_type must be null for empty observed, got %v", m.MbrType)
 		}
 	})
+
+	// R1 (#641 review): zero observed values (all-zero GUID / canonical
+	// 0x00) are the no-type sentinel and project null in the data source
+	// too, exactly like empty observed.
+	t.Run("zero GUID observed projects null", func(t *testing.T) {
+		info := okPartitionInfo()
+		info.GptType = "{00000000-0000-0000-0000-000000000000}"
+		info.MbrType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"guid":           tftypes.NewValue(tftypes.String, info.GUID),
+		})
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null for zero-GUID observed, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null (unaffected by the zero GPT observed), got %v", m.MbrType)
+		}
+	})
+
+	t.Run("zero MBR byte observed projects null", func(t *testing.T) {
+		info := mbrPartitionInfo()
+		info.MbrType = "0x00"
+		info.GptType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"offset_bytes":   tftypes.NewValue(tftypes.Number, info.OffsetBytes),
+		})
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null for 0x00 observed, got %v", m.MbrType)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null on MBR, got %v", m.GptType)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
