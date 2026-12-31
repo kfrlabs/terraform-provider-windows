@@ -17,7 +17,9 @@
 //   - #615: global IIS write lock — behavioural concurrency tests against a
 //     fake transport (same-host app-pool/site writes never overlap inside
 //     the transport, different hosts overlap, cancelled lock-wait returns
-//     typed config_locked, reads complete while a write holds the lock)
+//     typed config_locked, reads complete while a write holds the lock, the
+//     lock is held across flake retries on the stdin variant, and the
+//     public Update path takes the lock)
 //   - parseIISAppPoolState: null, happy path, bad JSON, schedule quirks
 //   - CRUD happy paths + validation short-circuit
 package winclient
@@ -974,11 +976,17 @@ type iis615Transport struct {
 	release     chan struct{}
 	releaseOnce sync.Once
 	entered     chan string // normalised host of every transport entry
+	// decide, when set, overrides the response/parking for one transport
+	// call (call is the 1-based global entry sequence). handled=false
+	// keeps the default behaviour (okResponse, park on marker scripts).
+	decide func(call int, script, stdin string) (resp string, park bool, handled bool)
 
 	mu            sync.Mutex
+	calls         int
 	activeByHost  map[string]int
 	maxByHost     map[string]int
 	entriesByHost map[string]int
+	stdins        []string // stdin payload of every call, in entry order
 	activeGlobal  int
 	maxGlobal     int
 }
@@ -1003,12 +1011,15 @@ func (f *iis615Transport) releaseWrites() {
 }
 
 // run implements the stubIISRun signature.
-func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (string, string, error) {
+func (f *iis615Transport) run(_ context.Context, c *Client, script, stdin string) (string, string, error) {
 	host := ""
 	if c != nil {
 		host = strings.ToLower(strings.TrimSpace(c.cfg.Host))
 	}
 	f.mu.Lock()
+	f.calls++
+	call := f.calls
+	f.stdins = append(f.stdins, stdin)
 	f.activeByHost[host]++
 	if f.activeByHost[host] > f.maxByHost[host] {
 		f.maxByHost[host] = f.activeByHost[host]
@@ -1021,7 +1032,14 @@ func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (s
 	f.mu.Unlock()
 
 	f.entered <- host
-	if f.release != nil && strings.Contains(script, iis615WriteMarker) {
+	resp := f.okResponse
+	park := f.release != nil && strings.Contains(script, iis615WriteMarker)
+	if f.decide != nil {
+		if r, p, handled := f.decide(call, script, stdin); handled {
+			resp, park = r, p
+		}
+	}
+	if park && f.release != nil {
 		<-f.release
 	}
 
@@ -1029,7 +1047,7 @@ func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (s
 	f.activeByHost[host]--
 	f.activeGlobal--
 	f.mu.Unlock()
-	return f.okResponse, "", nil
+	return resp, "", nil
 }
 
 // snapshot returns (entries, maxConcurrentForHost, maxConcurrentGlobal).
@@ -1037,6 +1055,16 @@ func (f *iis615Transport) snapshot(host string) (int, int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.entriesByHost[host], f.maxByHost[host], f.maxGlobal
+}
+
+// stdinSnapshot returns the stdin payload of every transport call so far,
+// in entry order (empty string for calls on the non-stdin transport).
+func (f *iis615Transport) stdinSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.stdins))
+	copy(out, f.stdins)
+	return out
 }
 
 func iis615NewAppPoolClient(t *testing.T, host string) *IISAppPoolClient {
@@ -1105,9 +1133,20 @@ func iis615WaitErr(t *testing.T, what string, ch <-chan error) error {
 // per-host (and global) transport concurrency must stay at 1.
 func iis615AssertWritesSerialised(t *testing.T, host, firstName string, first func(context.Context) error, secondName string, second func(context.Context) error) {
 	t.Helper()
+	iis615AssertWritesSerialisedOpts(t, host, nil, firstName, first, secondName, second)
+}
+
+// iis615AssertWritesSerialisedOpts is iis615AssertWritesSerialised with an
+// optional transport hook (configure runs before the fake is installed and
+// before either job starts), for jobs whose scripts carry no write marker.
+func iis615AssertWritesSerialisedOpts(t *testing.T, host string, configure func(*iis615Transport), firstName string, first func(context.Context) error, secondName string, second func(context.Context) error) {
+	t.Helper()
 	hostKey := strings.ToLower(strings.TrimSpace(host))
 	release := make(chan struct{})
 	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	if configure != nil {
+		configure(fake)
+	}
 	restore := stubIISRun(fake.run)
 	defer restore()
 	defer fake.releaseWrites()
@@ -1381,5 +1420,139 @@ func TestIISAppPoolRead_DoesNotTakeGlobalWriteLock(t *testing.T) {
 	fake.releaseWrites()
 	if err := iis615WaitErr(t, "writer runAppPoolWrite", writerDone); err != nil {
 		t.Errorf("writer: unexpected error: %v", err)
+	}
+}
+
+func TestIISAppPoolUpdate_GlobalLockSerialisesAgainstSiteWrite(t *testing.T) {
+	// C1 (public entry point): IISAppPoolClient.Update must take the same
+	// global write lock as runAppPoolWrite — the direct-runner tests alone
+	// would keep passing if Update ever bypassed the runner (e.g. called
+	// the envelope helper directly). The generated Update script carries
+	// no write marker, so the transport parks the first call via decide:
+	// the Update is launched first and observed inside the transport
+	// before the site write starts, so call 1 is unambiguously the Update.
+	host := "iis615-host-update-path"
+	pool := iis615NewAppPoolClient(t, host)
+	site := iis615NewSiteClient(t, host)
+	mode := "Classic"
+	update := func(ctx context.Context) error {
+		_, err := pool.Update(ctx, IISAppPoolInput{
+			Name: "api", Settings: IISAppPoolSettings{ManagedPipelineMode: &mode},
+		})
+		return err
+	}
+	iis615AssertWritesSerialisedOpts(t, host, func(f *iis615Transport) {
+		ok := f.okResponse
+		f.decide = func(call int, _, _ string) (string, bool, bool) {
+			if call == 1 {
+				return ok, true, true
+			}
+			return "", false, false
+		}
+	},
+		"IISAppPoolClient.Update", update,
+		"runSiteWrite", iis615SiteWriteJob(site, "site-after-update"))
+}
+
+func TestIISAppPoolWrite_GlobalLockHeldAcrossRetriesWithStdin(t *testing.T) {
+	// C1 (retry loop + stdin variant): the global lock must be held for
+	// the WHOLE runAppPoolWrite operation — across the flake-retry backoff
+	// and every attempt — on the stdin transport too, not re-acquired per
+	// attempt. Attempt 1 returns the file-has-changed-on-disk flake; the
+	// writer then parks inside its backoff wait (stubbed backoff func) and
+	// attempt 2 parks inside the transport (marker script). A same-host
+	// site write launched during the backoff must not enter the transport
+	// at either point, and both attempts must carry the stdin payload.
+	// Releasing the lock between attempts (or skipping it on the stdin
+	// branch) lets the competitor in during the backoff and fails here.
+	host := "iis615-host-retry-lock"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	flake := iisErr(t, "unknown", "Cannot commit configuration changes because the file has changed on disk.")
+	fake.decide = func(call int, _, _ string) (string, bool, bool) {
+		if call == 1 {
+			return flake, false, true
+		}
+		return "", false, false
+	}
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	// Park the retrying writer inside its backoff wait (still holding the
+	// lock) until the test releases it, so the competitor launch below is
+	// deterministic rather than racing the production 200ms sleep.
+	backoffEntered := make(chan struct{})
+	allowRetryCh := make(chan struct{})
+	var allowRetryOnce, backoffEnteredOnce sync.Once
+	allowRetry := func() { allowRetryOnce.Do(func() { close(allowRetryCh) }) }
+	defer allowRetry()
+	oldBackoff := iisRetryBackoff
+	iisRetryBackoff = func(int) time.Duration {
+		backoffEnteredOnce.Do(func() { close(backoffEntered) })
+		<-allowRetryCh
+		return 0
+	}
+	defer func() { iisRetryBackoff = oldBackoff }()
+
+	pool := iis615NewAppPoolClient(t, host)
+	site := iis615NewSiteClient(t, host)
+
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := pool.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-retry", "s3cret\n")
+		writerDone <- err
+	}()
+	iis615WaitEntered(t, fake, host, "retrying runAppPoolWrite attempt 1")
+
+	select {
+	case <-backoffEntered:
+	case <-time.After(5 * time.Second):
+		allowRetry()
+		fake.releaseWrites()
+		<-writerDone
+		t.Fatal("retrying writer never reached its backoff wait after the flake")
+	}
+
+	competitorDone := make(chan error, 1)
+	go func() { competitorDone <- iis615SiteWriteJob(site, "site-during-retry")(context.Background()) }()
+
+	select {
+	case h := <-fake.entered:
+		allowRetry()
+		fake.releaseWrites()
+		<-writerDone
+		<-competitorDone
+		t.Fatalf("runSiteWrite entered the fake transport (host %q) while the retrying stdin writer was parked in its backoff wait: the lock must be held across retries, not released between attempts", h)
+	case <-time.After(400 * time.Millisecond):
+		// Expected: competitor blocked acquiring the global lock while
+		// the writer sits in its retry backoff.
+	}
+
+	allowRetry()
+	iis615WaitEntered(t, fake, host, "retrying runAppPoolWrite attempt 2")
+
+	// Both attempts have run on the stdin transport and the competitor is
+	// still locked out: 2 entries, observed per-host concurrency 1.
+	if entries, maxHost, _ := fake.snapshot(host); entries != 2 || maxHost != 1 {
+		t.Errorf("during retry: transport entries=%d maxHost=%d, want 2/1 (competitor still locked out)", entries, maxHost)
+	}
+	if stdins := fake.stdinSnapshot(); len(stdins) != 2 || stdins[0] != "s3cret\n" || stdins[1] != "s3cret\n" {
+		t.Errorf("both retry attempts must use the stdin transport, got stdins %q", stdins)
+	}
+
+	fake.releaseWrites()
+	iis615WaitEntered(t, fake, host, "runSiteWrite after retrying writer released the lock")
+	if err := iis615WaitErr(t, "retrying runAppPoolWrite", writerDone); err != nil {
+		t.Errorf("retrying writer: unexpected error: %v", err)
+	}
+	if err := iis615WaitErr(t, "runSiteWrite competitor", competitorDone); err != nil {
+		t.Errorf("competitor: unexpected error: %v", err)
+	}
+	if entries, maxHost, maxGlobal := fake.snapshot(host); entries != 3 || maxHost != 1 || maxGlobal != 1 {
+		t.Errorf("final: transport entries=%d maxHost=%d maxGlobal=%d, want 3/1/1 (no same-host overlap at any point of the retry loop)", entries, maxHost, maxGlobal)
+	}
+	if stdins := fake.stdinSnapshot(); len(stdins) != 3 || stdins[2] != "" {
+		t.Errorf("competitor site write must not use the stdin transport, got stdins %q", stdins)
 	}
 }
