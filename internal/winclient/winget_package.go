@@ -400,7 +400,7 @@ function Get-WPState([string]$Id, [string]$Src) {
   # winget truncates long cells with an ellipsis when its output is redirected
   if ($ver -eq '' -or $ver.Contains([string][char]0x2026)) { $ver = Get-VersionFromExport $Id $Src }
   if ($ver -eq '' -or $ver.Contains([string][char]0x2026)) {
-    Throw-WGParseFailure $r ('winget list exited 0 and a row was parsed for ' + $Id + ' from ' + $Src + ' but its installed version is empty after the winget export fallback: refusing to return an empty installed_version')
+    Throw-WGParseFailure $r ('winget list exited 0 and a row was parsed for ' + $Id + ' from ' + $Src + ' but its installed version is empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version')
   }
 
   # Availability probe (Q1 always-probe): degrades to '' inside

@@ -246,7 +246,12 @@ func (r *windowsWingetPackageResource) Schema(ctx context.Context, _ resource.Sc
 					"(reported by `winget list`). " +
 					"Populated on Create, Read, and Update. UseStateForUnknown; " +
 					"ModifyPlan marks it unknown to force a planned update " +
-					"(pinned mismatch and track_latest newer-available paths).",
+					"(pinned mismatch and track_latest newer-available paths). " +
+					"Unparseable `winget list` output, or an empty or " +
+					"ellipsis-truncated version remaining after the `winget export` " +
+					"fallback, fails the operation with an error instead of " +
+					"recording an empty version; fix the winget parse/export " +
+					"failure, uninstall the package, or remove from state to escape.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
