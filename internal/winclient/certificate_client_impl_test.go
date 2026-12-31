@@ -1171,7 +1171,7 @@ func TestCertificateDelete_SharedKeyScanFailClosed612(t *testing.T) {
 	if rel := strings.Index(body[scanErrIdx:], "return"); rel >= 0 {
 		returnIdx = scanErrIdx + rel
 	}
-	if !(scanCallIdx < scanErrIdx && scanErrIdx < returnIdx && returnIdx < keyRemoveIdx && keyRemoveIdx < storeRemoveIdx) {
+	if scanCallIdx >= scanErrIdx || scanErrIdx >= returnIdx || returnIdx >= keyRemoveIdx || keyRemoveIdx >= storeRemoveIdx {
 		t.Errorf("scan failure must Emit-Err+return before key deletion and store removal: scan=%d scanErr=%d return=%d key=%d store=%d",
 			scanCallIdx, scanErrIdx, returnIdx, keyRemoveIdx, storeRemoveIdx)
 	}
@@ -1191,10 +1191,10 @@ func TestCertificateDelete_SharedKeyScanFailClosed612(t *testing.T) {
 	if !strings.Contains(sNoKey, "$deleteKey = $false") {
 		t.Error("delete_private_key=false must render $deleteKey = $false")
 	}
-	if !(0 <= scanGuardIdx && scanGuardIdx < noKeyScanIdx) {
+	if scanGuardIdx < 0 || scanGuardIdx >= noKeyScanIdx {
 		t.Errorf("scan must sit inside the $deleteKey gate: guard=%d scan=%d", scanGuardIdx, noKeyScanIdx)
 	}
-	if !(0 <= keyGuardIdx && keyGuardIdx < noKeyRemoveIdx && noKeyRemoveIdx < noKeyStoreIdx) {
+	if keyGuardIdx < 0 || keyGuardIdx >= noKeyRemoveIdx || noKeyRemoveIdx >= noKeyStoreIdx {
 		t.Errorf("key deletion must sit inside its $deleteKey gate before store removal: guard=%d key=%d store=%d",
 			keyGuardIdx, noKeyRemoveIdx, noKeyStoreIdx)
 	}
