@@ -1,0 +1,175 @@
+issue: 643
+resource: windows_volume
+tier: A
+tested_commit: 2090e28efaac18d6b3c8f09301ec0d8994f0935a0
+branch: fix/issue-643-2612311000
+run_id: "2612311052"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-import-c-letter-refused, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 02-import-c-uniqueid-refused, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 03-import-e-letter-succeeds, criterion: 'C2 (+C1 unprotected leg)', status: pass, verified_on_203: true}
+  - {id: 04-import-e-uniqueid-succeeds, criterion: 'C2 (+C1 unprotected leg)', status: pass, verified_on_203: true}
+  - {id: 05-datasource-refusal-and-success, criterion: 'C1 (+C2)', status: pass, verified_on_203: true}
+  - {id: 06-forbidden-host-mutation, criterion: C2, status: skipped, verified_on_203: false}
+  - {id: 07-forbidden-protected-beyond-c-and-label, criterion: C2, status: skipped, verified_on_203: false}
+  - {id: 08-c3-read-leniency-documented-not-run, criterion: C3, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit test: lookup/import script for a protected volume (boot/system/EFI/MSR/recovery/pagefile fixtures) contains and honours the protected guards and returns protected_storage; unprotected volume lookup unchanged."
+    tier: A
+    verdict: not_proven
+    proof: >-
+      Tier-A unit-alone insufficiency for a conjunctive criterion (partial
+      cells lab-proven, remaining cells unit-only). Lab-proven cells:
+      boot-disk guard on a real host — 01-import-c-letter-refused
+      pass/verified_on_203:true (import 'C:' exit 1, Kind:
+      protected_storage, reason 'the disk is the boot disk', context
+      lookup=drive_letter "C"), 02-import-c-uniqueid-refused pass/
+      verified_on_203:true (same refusal by UniqueId, import id length
+      49), 05-datasource-refusal-and-success leg A pass/verified_on_203:
+      true (data source drive_letter "C" refused with the same message);
+      unprotected lookup unchanged — 03-import-e-letter-succeeds and
+      04-import-e-uniqueid-succeeds pass/verified_on_203:true (E: imports
+      by letter and by UniqueId succeed, empty mirror plans), 05 legs B/C
+      (data source E: by letter and by UniqueId succeed). Unit-only cells:
+      system, EFI, MSR, recovery, pagefile-as-firing-reason, and the
+      fail-closed hosting-partition/disk-undeterminable resolution.
+      TestVolumeLookup_ProtectedStorage
+      (internal/winclient/volume_client_impl_test.go:930) uses a fake
+      transport that emits canned protected_storage envelopes gated only
+      on the guard-call strings being present in the captured script
+      (letter-C disk-protected canned boot message, UniqueId
+      partition-protected canned 'the partition is the system partition'
+      message, label fail-closed hosting-partition, letter fail-closed
+      hosting-disk); TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK
+      (volume_client_impl_test.go:1022, hardened by review_feedback R2)
+      slices the psVolumeLookupBody const and pins guard calls, ordering
+      before the single Emit-OK, and a return after each of the 6
+      protected_storage Emit-Err sites. Those pins prove script
+      text/order and the Go envelope-to-VolumeErrorProtected mapping,
+      not Windows execution of the Test-DiskProtected /
+      Test-PartitionProtected branches. In the lab the asserted reason
+      was solely 'the disk is the boot disk' — the first check in
+      Test-DiskProtected (internal/winclient/disk.go:119), ahead of the
+      system, pagefile and crash-dump probes and ahead of the partition
+      guard in psVolumeLookupBody — so pagefile-on-C: hosting,
+      system-disk, partition-system/EFI/MSR/recovery branches were not
+      the lab-asserted trigger. 07-forbidden-protected-beyond-c-and-label
+      is skipped/verified_on_203:false (EFI/Recovery/by-label lookups
+      forbidden-documented, never executed; MSR has no volume object to
+      import), and a documented forbidden scenario proves nothing.
+      Missing proof: a lab or CI datum on a real Windows host executing
+      the lookup/guard where system, EFI, recovery, pagefile (as the
+      firing reason, e.g. pagefile on a non-boot disk), and
+      fail-closed undeterminable hosting placement are each the asserted
+      trigger, or a CI acceptance run covering those fixtures.
+  - id: C2
+    text: "Acceptance test: importing the system drive letter (C:) fails with protected_storage and leaves no state entry; importing a data volume by letter and by UniqueId still succeeds."
+    tier: A
+    verdict: proven_lab
+    proof: >-
+      01-import-c-letter-refused pass/verified_on_203:true: terraform
+      import windows_volume.data 'C:' exit 1, 'Refusing to manage
+      protected storage: the disk is the boot disk.', Kind:
+      protected_storage, context lookup=drive_letter "C" with C:
+      UniqueId; 'terraform state list' and 'state show' report 'No state
+      file was found!' (refused import created no tfstate, nothing
+      adopted); pre/post 203 oracles C-UNCHANGED / HOST-BASELINE-INTACT.
+      02-import-c-uniqueid-refused pass/verified_on_203:true: import by
+      C: UniqueId (single-quoted PS variable, length 49) exit 1, same
+      Kind/message/context (lookup=unique_id), again no state file/no
+      entry. 03-import-e-letter-succeeds pass/verified_on_203:true:
+      import 'E:' exit 0, state id \\?\Volume{4c3999b6-0bb8-4f15-8032-
+      e6242c267b7d}\, partition_id 'XENSRC  55862424-cb29-4940-96d8-
+      d2bf6b3e8bb3|4C3999B6-0BB8-4F15-8032-E6242C267B7D' (two spaces
+      after XENSRC, verbatim match to the step2 literal), NTFS / TFDATA /
+      drive E / size_bytes 21458038784, mirror plan
+      -detailed-exitcode 0, cleanup by state rm only.
+      04-import-e-uniqueid-succeeds pass/verified_on_203:true: same
+      success by UniqueId in fresh state, same state fields, mirror plan
+      detailed-exit 0, state rm only. Corroborated by
+      05-datasource-refusal-and-success pass/verified_on_203:true (DS C:
+      refused, DS E: by letter and by UniqueId succeed).
+      cleanup_final PASS: all scenario states empty, HOST-BASELINE-INTACT
+      on 203, leftovers [].
+  - id: C3
+    text: "Existing format/label guard tests (volume_client_impl_test.go) still pass; behaviour for Read of a pre-existing protected entry is pinned by a test matching the documented choice."
+    tier: A
+    verdict: not_proven
+    proof: >-
+      Tier-A unit-alone insufficiency for a conjunctive criterion
+      (unit cells pass, Read-leniency host cell lab-unproven).
+      test_report.yaml status pass (5437 passed / 0 failed, including
+      review-1 R1/R2 rounds; audit_report.yaml attempt 2 on the same
+      tested_commit) covers: pre-existing format guards
+      TestVolumeFormat_Protected and TestVolumeFormatScript_Guards
+      (internal/winclient/volume_client_impl_test.go:722 and :534), the
+      new label behavioural pin TestVolumeSetLabel_ProtectedStorage
+      (volume_client_impl_test.go:1221; fake transport gated on the
+      psVolumeLabelBody guard calls, asserts typed protected_storage
+      and reason context), and TestVolumeDSRead_Protected
+      (internal/provider/datasource_windows_volume_test.go:261).
+      Read-leniency pins are unit-only: TestVolumeReadBody_NoProtectedGuards
+      (volume_client_impl_test.go:1162) slices the psVolumeReadBody const
+      and asserts no Test-DiskProtected/Test-PartitionProtected calls, no
+      protected_storage, no Get-Partition/Get-Disk (contrast lookup/label
+      bodies); TestVolumeRead_ProtectedFixture_Lenient
+      (volume_client_impl_test.go:1194) asserts Go Read returns a canned
+      drive-C protected fixture envelope through a fake transport. Those
+      prove script-body text absence and Go-layer leniency against a
+      canned envelope, not execution of psVolumeReadBody on Windows for
+      a pre-existing protected entry. Lab datum is absent by design:
+      08-c3-read-leniency-documented-not-run skipped/verified_on_203:
+      false, run_report verified_note 'Documented-not-run by design
+      (would require successful protected import, now refused, or
+      out-of-scope state seeding). Nothing uploaded or run'; a
+      documented-not-executed forbidden scenario proves nothing, and
+      the criterion asks for pinned behaviour, not only documentation
+      (the documented choice itself is present in the diff: schema
+      descriptions, volume.go/volume_types.go Read contract, CHANGELOG).
+      Missing proof: an authorised state-seeded Read proof (explicitly
+      authorised seeding of a protected C: entry, e.g. reviewed seeded
+      tfstate/state push in a dedicated campaign, then refresh/plan-only
+      Read on LAB 203 asserting lenient refresh succeeds while mutation
+      guards still refuse), or a CI acceptance run exercising Read of a
+      pre-existing protected entry.
+closes_allowed: false
+leftovers: []
+not_proven: [C1, C3]
+findings: null
+ci_run: null
+notes: >-
+  findings.yaml absent in WORK_DIR/acc/volume/2612311052 (no bug-analyst
+  triage ran; 0 fail / 0 scenario_error in run_report.yaml, so none was
+  needed). No CI_RUN was supplied, so no proven_ci verdict is claimed.
+  Verdicts rest only on criteria.yaml, test_report.yaml (all rounds
+  including review-1 R1/R2), run_report.yaml including cleanup_final
+  (PASS, HOST-BASELINE-INTACT, states empty in 01-05), scenarios.yaml,
+  audit_report.yaml (2 attempts, HEAD 2090e28), review_feedback.yaml,
+  and the cited test files and diff (1667098..HEAD) inspected directly;
+  commit messages, PR prose and agent summaries claiming lab verification
+  were not used as proof. Scenario 06-forbidden-host-mutation and
+  07-forbidden-protected-beyond-c-and-label are skipped/forbidden and
+  prove nothing; 08 is documented-not-run. Tier-A rule applied
+  consistently with test/acc/partition/evidence-641.yaml precedent: a
+  conjunctive Tier-A criterion with any cell proven only by unit pins
+  (or a documented-not-run scenario) is not_proven as a whole, even when
+  its other cells are lab-proven. C: SizeRemaining churn across oracles
+  is recorded in run_report as a datum only (E: constant) and is not a
+  leftover; LAB_DIR on 201 is retained as evidence, host_objects_203 and
+  terraform_state_entries are [] per cleanup_final.
+pr_body_obligations:
+  link: "Refs #643 (never Closes #643)"
+  unproven:
+    - "C1 remaining guard cells: system, EFI, MSR, recovery, pagefile-as-firing-reason, and fail-closed hosting-partition/disk-undeterminable are unit-pinned only (TestVolumeLookup_ProtectedStorage canned envelopes gated on guard-call strings; TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK script-text/order/return pins). Lab asserted only the boot-disk reason on C: (01/02/05 leg A); 07-forbidden-protected-beyond-c-and-label was never executed. Needs a lab/CI datum where each remaining branch is the asserted trigger."
+    - "C3 Read-leniency cell: lenient Read of a pre-existing protected entry is unit-pinned only (TestVolumeReadBody_NoProtectedGuards, TestVolumeRead_ProtectedFixture_Lenient); 08-c3-read-leniency-documented-not-run was not executed (would need a successful protected import, now refused, or authorised state seeding). Needs an authorised state-seeded Read proof or a CI acceptance run."
+  known_limits:
+    - "Breaking data-source refusal: the twin windows_volume data source shares Lookup, so reading a protected volume through it (e.g. data.windows_volume with drive_letter = \"C\", allowed before #643) now fails with protected_storage (lab-proven in 05 leg A); there is no supported way to read protected-storage volume info through windows_volume anymore and such configurations must remove that lookup (documented in schemas, generated docs and CHANGELOG #643 entry)."
+    - "Read leniency rationale: plain resource Read deliberately carries no protected guard so a protected volume imported before Lookup refused them can still refresh and be destroyed via the state-only Delete (graceful state exit instead of bricking every plan until manual state surgery); Format and SetLabel still refuse any mutation host-side. Host behaviour of the lenient Read itself is documented-not-run in the lab (08) and rests on unit pins."
+    - "Fail-closed undeterminable-placement trade-off: if the hosting partition or disk cannot be determined, Lookup fails closed with protected_storage (mirroring the label body) rather than adopting a volume whose placement is unknown; this can refuse legitimate volumes on hosts where that resolution transiently fails (e.g. some Storage Spaces or clustered placements)."
+  proven_summary: "Proven on LAB 201 -> LAB 203, run 2612311052, tested_commit 2090e28efaac18d6b3c8f09301ec0d8994f0935a0: C2 in full — import of C: by letter and by UniqueId refused with Kind protected_storage ('the disk is the boot disk'), no tfstate created (01, 02); import of data volume E: by letter and by UniqueId succeeds with NTFS/TFDATA/21458038784 state and empty mirror plans (03, 04); data-source C: refused and E: by letter/UniqueId succeed (05). Partial lab cells also cover C1's boot-disk branch and unprotected lookup. Leftovers []."
