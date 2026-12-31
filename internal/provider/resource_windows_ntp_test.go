@@ -31,11 +31,19 @@
 //	                        snapshot warns; restore failure errors
 //	ImportState (happy)   — any ID accepted, snapshot captured
 //	ImportState (empty)   — diagnostic error
+//	Issue642              — reliable unconfigured (config null/unknown)
+//	                        omits the AnnounceFlags write even when the
+//	                        planned derived bool is false for a custom host
+//	                        value (13); configured false/true forwards
+//	                        Reliable; announce_flags projects the raw DWORD
+//	                        and warns only outside 5/10; old-state (null
+//	                        announce_flags) upgrade still omits
 package provider
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -128,6 +136,7 @@ func ntpObjType() tftypes.Object {
 		"servers":                          ntpServerListType(),
 		"special_poll_interval_seconds":    tftypes.Number,
 		"reliable":                         tftypes.Bool,
+		"announce_flags":                   tftypes.Number,
 		"ntp_server_enabled":               tftypes.Bool,
 		"max_pos_phase_correction_seconds": tftypes.Number,
 		"max_neg_phase_correction_seconds": tftypes.Number,
@@ -163,6 +172,7 @@ func ntpObjBase() map[string]tftypes.Value {
 		"servers":                          ntpServersTFTypesValue([2]string{"0.fr.pool.ntp.org", "0x9"}),
 		"special_poll_interval_seconds":    tftypes.NewValue(tftypes.Number, nil),
 		"reliable":                         tftypes.NewValue(tftypes.Bool, nil),
+		"announce_flags":                   tftypes.NewValue(tftypes.Number, nil),
 		"ntp_server_enabled":               tftypes.NewValue(tftypes.Bool, nil),
 		"max_pos_phase_correction_seconds": tftypes.NewValue(tftypes.Number, nil),
 		"max_neg_phase_correction_seconds": tftypes.NewValue(tftypes.Number, nil),
@@ -1122,7 +1132,7 @@ func TestNTPModelToInput_NullAndUnknownSkip(t *testing.T) {
 		ManageService:                types.BoolValue(false),
 		ResyncOnApply:                types.BoolValue(false),
 	}
-	in, diags := ntpModelToInput(context.Background(), m)
+	in, diags := ntpModelToInput(context.Background(), m, types.BoolNull())
 	if diags.HasError() {
 		t.Fatalf("diags: %v", diags)
 	}
@@ -1349,4 +1359,624 @@ func TestWindowsNTPRestoreSnapshot658(t *testing.T) {
 			t.Errorf("legacy Delete: setCalls=%d diags=%q", fc2.setCalls, diagJoined(resp2.Diagnostics))
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Issue #642: custom AnnounceFlags must not collapse to 5/10
+// ---------------------------------------------------------------------------
+//
+// A host carrying a custom AnnounceFlags DWORD (13, 1, 0, ...) observes as
+// reliable=false (AnnounceFlags==5 is the only true case). Because
+// `reliable` is Optional+Computed, that derived false lands in the plan
+// even when the user never configured `reliable`. The fix resolves
+// configured-ness from the *config* (ntpConfiguredReliable): null or
+// unknown config must omit the AnnounceFlags write entirely (both
+// NTPInput.Reliable and NTPInput.AnnounceFlags nil), while a configured
+// false/true forwards Reliable=&false/&true. The winclient-side mapping
+// Reliable=false->10 / true->5 and its inverse are already pinned by
+// TestNTPAnnounceFlagsMapping (internal/winclient) and are deliberately
+// not duplicated here; these tests assert the provider-layer input at
+// the seam the criteria name. Host behaviour (13 actually surviving an
+// unrelated update on a real Windows host) is tier B and needs the lab
+// acceptance scenario — see test_report.yaml proof_gaps (C2).
+
+func issue642LiveState(flags int64) *winclient.NTPState {
+	s := okNTPState()
+	s.AnnounceFlags = flags
+	s.Reliable = winclient.NTPReliableFromAnnounceFlags(flags)
+	return s
+}
+
+func issue642BoolPtr(b bool) *bool { return &b }
+
+// issue642AnnounceWarnings returns only the custom-AnnounceFlags warnings
+// (severity warning, attribute path announce_flags), ignoring any other
+// diagnostics a fixture may legitimately produce.
+func issue642AnnounceWarnings(diags diag.Diagnostics) []diag.Diagnostic {
+	var out []diag.Diagnostic
+	for _, d := range diags {
+		if d.Severity() != diag.SeverityWarning {
+			continue
+		}
+		if dp, ok := d.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("announce_flags")) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func issue642AssertAnnounceWarning(t *testing.T, diags diag.Diagnostics, flags int64, want bool) {
+	t.Helper()
+	warns := issue642AnnounceWarnings(diags)
+	if !want {
+		if len(warns) != 0 {
+			t.Errorf("AnnounceFlags %d must not warn, got %q: %q", flags, warns[0].Summary(), warns[0].Detail())
+		}
+		return
+	}
+	if len(warns) != 1 {
+		t.Fatalf("AnnounceFlags %d must emit exactly one announce_flags warning, got %d (%v)", flags, len(warns), fpDiagSummaries(diags))
+	}
+	if warns[0].Summary() != "Custom W32Time AnnounceFlags observed" {
+		t.Errorf("warning summary = %q, want %q", warns[0].Summary(), "Custom W32Time AnnounceFlags observed")
+	}
+	if wantDetail := fmt.Sprintf("AnnounceFlags is %d", flags); !strings.Contains(warns[0].Detail(), wantDetail) {
+		t.Errorf("warning detail %q must mention %q", warns[0].Detail(), wantDetail)
+	}
+	if !strings.Contains(warns[0].Detail(), "neither 5 (reliable) nor 10 (not reliable)") {
+		t.Errorf("warning detail %q must explain the 5/10 mapping", warns[0].Detail())
+	}
+}
+
+func issue642AssertInputOmitted(t *testing.T, in winclient.NTPInput) {
+	t.Helper()
+	if in.Reliable != nil {
+		t.Errorf("captured Reliable = %v, want nil (omit AnnounceFlags write, never a false that collapses custom flags to 10)", *in.Reliable)
+	}
+	if in.AnnounceFlags != nil {
+		t.Errorf("captured AnnounceFlags = %d, want nil (omit AnnounceFlags write)", *in.AnnounceFlags)
+	}
+}
+
+func issue642AssertInputReliable(t *testing.T, in winclient.NTPInput, want bool) {
+	t.Helper()
+	if in.Reliable == nil {
+		t.Fatalf("captured Reliable = nil, want &%v (configured reliable must be forwarded)", want)
+	}
+	if *in.Reliable != want {
+		t.Errorf("captured Reliable = %v, want %v", *in.Reliable, want)
+	}
+	if in.AnnounceFlags != nil {
+		t.Errorf("captured AnnounceFlags = %d, want nil (builder never writes the verbatim DWORD; only delete-restore does)", *in.AnnounceFlags)
+	}
+}
+
+func issue642ModelFromState(t *testing.T, s tfsdk.State) windowsNTPModel {
+	t.Helper()
+	var m windowsNTPModel
+	var diags diag.Diagnostics
+	diags.Append(s.Get(context.Background(), &m)...)
+	if diags.HasError() {
+		t.Fatalf("State.Get: %v", fpDiagSummaries(diags))
+	}
+	return m
+}
+
+func TestWindowsNTPResource_Issue642_ReliableConfig_CreateAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	nullBool := tftypes.NewValue(tftypes.Bool, nil)
+	unknownBool := tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)
+	falseBool := tftypes.NewValue(tftypes.Bool, false)
+	trueBool := tftypes.NewValue(tftypes.Bool, true)
+
+	// planReliable=false with a custom host 13 is the #642 trap: it is the
+	// derived bool (13==5 is false), not a user choice. liveFlags is the
+	// host state the fake Set returns (the post-apply readback).
+	for _, tc := range []struct {
+		name           string
+		update         bool
+		configReliable tftypes.Value
+		planReliable   tftypes.Value
+		liveFlags      int64
+		wantReliable   *bool // nil means omit
+		wantCustomWarn bool
+	}{
+		{"create config null with custom 13 omits despite derived false plan", false, nullBool, falseBool, 13, nil, true},
+		{"create config false forwards reliable=false", false, falseBool, falseBool, 10, issue642BoolPtr(false), false},
+		{"create config true forwards reliable=true", false, trueBool, trueBool, 5, issue642BoolPtr(true), false},
+		{"create config unknown omits despite derived false plan", false, unknownBool, falseBool, 13, nil, true},
+		{"update config null with custom 13 omits despite derived false plan", true, nullBool, falseBool, 13, nil, true},
+		{"update config false forwards reliable=false", true, falseBool, falseBool, 10, issue642BoolPtr(false), false},
+		{"update config true forwards reliable=true", true, trueBool, trueBool, 5, issue642BoolPtr(true), false},
+		{"update config unknown omits despite derived false plan", true, unknownBool, falseBool, 13, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeNTPClient{readOut: issue642LiveState(13), setOut: issue642LiveState(tc.liveFlags)}
+			r := &windowsNTPResource{ntp: fc}
+			planOver := map[string]tftypes.Value{"reliable": tc.planReliable}
+			configOver := map[string]tftypes.Value{"reliable": tc.configReliable}
+
+			check := func(diags diag.Diagnostics, state tfsdk.State) {
+				t.Helper()
+				if diags.HasError() {
+					t.Fatalf("handler diags: %v", fpDiagSummaries(diags))
+				}
+				if fc.setCalls != 1 {
+					t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+				}
+				if tc.wantReliable == nil {
+					issue642AssertInputOmitted(t, fc.setIn)
+				} else {
+					issue642AssertInputReliable(t, fc.setIn, *tc.wantReliable)
+				}
+				m := issue642ModelFromState(t, state)
+				if m.AnnounceFlags.ValueInt64() != tc.liveFlags {
+					t.Errorf("state announce_flags = %d, want raw readback %d", m.AnnounceFlags.ValueInt64(), tc.liveFlags)
+				}
+				if wantReliable := tc.liveFlags == winclient.NTPAnnounceFlagsReliable; m.Reliable.ValueBool() != wantReliable {
+					t.Errorf("state reliable = %v, want %v (derived as AnnounceFlags==5)", m.Reliable.ValueBool(), wantReliable)
+				}
+				issue642AssertAnnounceWarning(t, diags, tc.liveFlags, tc.wantCustomWarn)
+			}
+
+			if tc.update {
+				priorOver := map[string]tftypes.Value{
+					"id":             tftypes.NewValue(tftypes.String, "11111111-2222-3333-4444-555555555555"),
+					"reliable":       falseBool,
+					"announce_flags": tftypes.NewValue(tftypes.Number, 13),
+				}
+				req := resource.UpdateRequest{
+					Plan:   ntpPlan(t, planOver),
+					State:  ntpState(t, priorOver),
+					Config: ntpConfig(t, configOver),
+				}
+				resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+				allocPrivate(t, resp)
+				r.Update(ctx, req, resp)
+				check(resp.Diagnostics, resp.State)
+				return
+			}
+
+			req := resource.CreateRequest{
+				Plan:   ntpPlan(t, planOver),
+				Config: ntpConfig(t, configOver),
+			}
+			resp := &resource.CreateResponse{State: ntpState(t, nil)}
+			allocPrivate(t, resp)
+			r.Create(ctx, req, resp)
+			check(resp.Diagnostics, resp.State)
+		})
+	}
+}
+
+func TestWindowsNTPResource_Issue642_OldStateUpgrade_UpdateOmitsAndReadbackFillsAnnounceFlags(t *testing.T) {
+	// Pre-fix state has no announce_flags value: in the current schema
+	// shape that is a null announce_flags with the derived reliable=false
+	// (from custom 13) already persisted. An unrelated update (poll
+	// interval) with reliable still unconfigured must omit the
+	// AnnounceFlags write (not consult the prior flags) and the readback
+	// must fill announce_flags=13 from the fake host state.
+	ctx := context.Background()
+	live := issue642LiveState(13)
+	live.SpecialPollIntervalSeconds = 3600
+	fc := &fakeNTPClient{readOut: issue642LiveState(13), setOut: live}
+	r := &windowsNTPResource{ntp: fc}
+
+	priorOver := map[string]tftypes.Value{
+		"id":             tftypes.NewValue(tftypes.String, live.MachineID),
+		"reliable":       tftypes.NewValue(tftypes.Bool, false),
+		"announce_flags": tftypes.NewValue(tftypes.Number, nil),
+	}
+	planOver := map[string]tftypes.Value{
+		"reliable":                      tftypes.NewValue(tftypes.Bool, false),
+		"announce_flags":                tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+		"special_poll_interval_seconds": tftypes.NewValue(tftypes.Number, 3600),
+	}
+	configOver := map[string]tftypes.Value{
+		"reliable":                      tftypes.NewValue(tftypes.Bool, nil),
+		"special_poll_interval_seconds": tftypes.NewValue(tftypes.Number, 3600),
+	}
+	req := resource.UpdateRequest{
+		Plan:   ntpPlan(t, planOver),
+		State:  ntpState(t, priorOver),
+		Config: ntpConfig(t, configOver),
+	}
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(ctx, req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	issue642AssertInputOmitted(t, fc.setIn)
+	if fc.setIn.SpecialPollIntervalSeconds == nil || *fc.setIn.SpecialPollIntervalSeconds != 3600 {
+		t.Fatalf("unrelated poll update must still be forwarded, got %+v", fc.setIn.SpecialPollIntervalSeconds)
+	}
+	m := issue642ModelFromState(t, resp.State)
+	if m.AnnounceFlags.ValueInt64() != 13 {
+		t.Errorf("readback announce_flags = %d, want 13 filled from host state", m.AnnounceFlags.ValueInt64())
+	}
+	if m.Reliable.ValueBool() {
+		t.Error("readback reliable must be false for custom flags 13 (only 5 is reliable)")
+	}
+	issue642AssertAnnounceWarning(t, resp.Diagnostics, 13, true)
+}
+
+func TestWindowsNTPResource_Issue642_Read_AnnounceFlagsProjectionAndWarning(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		flags        int64
+		wantReliable bool
+		wantWarn     bool
+	}{
+		{0, false, true},
+		{1, false, true},
+		{5, true, false},
+		{10, false, false},
+		{13, false, true},
+	} {
+		t.Run(fmt.Sprintf("flags=%d", tc.flags), func(t *testing.T) {
+			fc := &fakeNTPClient{readOut: issue642LiveState(tc.flags)}
+			r := &windowsNTPResource{ntp: fc}
+			// Prior state carries null announce_flags/reliable (base
+			// fixture), so Read must fill both from the live host.
+			req := resource.ReadRequest{State: ntpState(t, nil)}
+			resp := &resource.ReadResponse{State: ntpState(t, nil)}
+			r.Read(ctx, req, resp)
+
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Read diags: %v", fpDiagSummaries(resp.Diagnostics))
+			}
+			m := issue642ModelFromState(t, resp.State)
+			if m.AnnounceFlags.ValueInt64() != tc.flags {
+				t.Errorf("state announce_flags = %d, want raw observed %d", m.AnnounceFlags.ValueInt64(), tc.flags)
+			}
+			if m.Reliable.ValueBool() != tc.wantReliable {
+				t.Errorf("state reliable = %v for flags %d, want %v (true only for 5)", m.Reliable.ValueBool(), tc.flags, tc.wantReliable)
+			}
+			issue642AssertAnnounceWarning(t, resp.Diagnostics, tc.flags, tc.wantWarn)
+		})
+	}
+}
+
+func TestNTPModelToInput_Issue642_ConfiguredReliableIsAuthoritative(t *testing.T) {
+	// Builder-level pin: ntpModelToInput must key off the configured
+	// reliable value, never the plan model value (which carries the
+	// prior-state derived bool). AnnounceFlags stays nil on every path;
+	// only delete-restore (ntpSnapshotToInput) writes it verbatim.
+	for _, tc := range []struct {
+		name          string
+		modelReliable types.Bool
+		configured    types.Bool
+		want          *bool // nil means omit
+	}{
+		{"null configured omits despite false plan", types.BoolValue(false), types.BoolNull(), nil},
+		{"unknown configured omits despite false plan", types.BoolValue(false), types.BoolUnknown(), nil},
+		{"false configured wins over true plan", types.BoolValue(true), types.BoolValue(false), issue642BoolPtr(false)},
+		{"true configured wins over false plan", types.BoolValue(false), types.BoolValue(true), issue642BoolPtr(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := windowsNTPModel{
+				Type:                         types.StringValue("NT5DS"),
+				Servers:                      types.ListNull(ntpServerElementObjectType()),
+				Reliable:                     tc.modelReliable,
+				SpecialPollIntervalSeconds:   types.Int64Null(),
+				NtpServerEnabled:             types.BoolNull(),
+				MaxPosPhaseCorrectionSeconds: types.Int64Null(),
+				MaxNegPhaseCorrectionSeconds: types.Int64Null(),
+				ManageService:                types.BoolValue(false),
+				ResyncOnApply:                types.BoolValue(false),
+			}
+			in, diags := ntpModelToInput(context.Background(), m, tc.configured)
+			if diags.HasError() {
+				t.Fatalf("diags: %v", fpDiagSummaries(diags))
+			}
+			if tc.want == nil {
+				issue642AssertInputOmitted(t, in)
+			} else {
+				issue642AssertInputReliable(t, in, *tc.want)
+			}
+		})
+	}
+}
+
+func TestNTPConfiguredReliable_Issue642_ConfigAuthoritativeWithPlanFallback(t *testing.T) {
+	ctx := context.Background()
+
+	withCfg := func(reliable tftypes.Value) tfsdk.Config {
+		return ntpConfig(t, map[string]tftypes.Value{"reliable": reliable})
+	}
+	for _, tc := range []struct {
+		name     string
+		config   tfsdk.Config
+		planned  types.Bool
+		wantKind string // "null", "unknown", "true", "false"
+	}{
+		{"config null stays null, plan not consulted", withCfg(tftypes.NewValue(tftypes.Bool, nil)), types.BoolValue(false), "null"},
+		{"config unknown stays unknown, plan not consulted", withCfg(tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue)), types.BoolValue(true), "unknown"},
+		{"config true wins over false plan", withCfg(tftypes.NewValue(tftypes.Bool, true)), types.BoolValue(false), "true"},
+		{"config false wins over true plan", withCfg(tftypes.NewValue(tftypes.Bool, false)), types.BoolValue(true), "false"},
+		{"bare config without schema falls back to planned true", tfsdk.Config{}, types.BoolValue(true), "true"},
+		{"bare config without schema falls back to planned false", tfsdk.Config{}, types.BoolValue(false), "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ntpConfiguredReliable(ctx, tc.config, tc.planned)
+			switch tc.wantKind {
+			case "null":
+				if !got.IsNull() {
+					t.Errorf("got %v, want null (unconfigured)", got)
+				}
+			case "unknown":
+				if !got.IsUnknown() {
+					t.Errorf("got %v, want unknown (treated unconfigured by the builder)", got)
+				}
+			case "true":
+				if got.IsNull() || got.IsUnknown() || !got.ValueBool() {
+					t.Errorf("got %v, want true", got)
+				}
+			case "false":
+				if got.IsNull() || got.IsUnknown() || got.ValueBool() {
+					t.Errorf("got %v, want false", got)
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsNTPResource_Issue642_Schema_ReliableAndAnnounceFlagsShape(t *testing.T) {
+	s := windowsNTPSchemaDefinition(context.Background())
+
+	rel, ok := s.Attributes["reliable"].(schema.BoolAttribute)
+	if !ok {
+		t.Fatalf("reliable must be schema.BoolAttribute, got %T", s.Attributes["reliable"])
+	}
+	if !rel.Optional || !rel.Computed {
+		t.Error("reliable must stay Optional+Computed (Option B): configured values are honoured, unconfigured ones report the observed bool")
+	}
+
+	ann, ok := s.Attributes["announce_flags"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("announce_flags must exist as schema.Int64Attribute, got %T", s.Attributes["announce_flags"])
+	}
+	if !ann.Computed || ann.Optional || ann.Required {
+		t.Error("announce_flags must be computed-only: it projects the raw observed DWORD and is never user-configured")
+	}
+}
+
+func TestWindowsNTPResource_Issue642_SteadyState_SecondApplyStillOmitsCustomFlags(t *testing.T) {
+	// Steady-state guard at the handler seam: with reliable
+	// unconfigured and a custom host value 13, a second apply (prior
+	// state taken from the first apply's readback) must again omit the
+	// AnnounceFlags write and reproduce identical state. A literal
+	// terraform-core plan-diff assertion needs the core harness (acc),
+	// which this package's unit fixtures cannot express; the handler
+	// property proven here (repeat omission + stable readback) is the
+	// condition that keeps the core plan empty when config is unchanged.
+	ctx := context.Background()
+	live := issue642LiveState(13)
+	fc := &fakeNTPClient{setOut: live}
+	r := &windowsNTPResource{ntp: fc}
+
+	runUpdate := func(prior tfsdk.State) (tfsdk.State, diag.Diagnostics) {
+		t.Helper()
+		fc.setIn = winclient.NTPInput{}
+		req := resource.UpdateRequest{
+			Plan: ntpPlan(t, map[string]tftypes.Value{
+				"reliable":       tftypes.NewValue(tftypes.Bool, false),
+				"announce_flags": tftypes.NewValue(tftypes.Number, tftypes.UnknownValue),
+			}),
+			State: prior,
+			Config: ntpConfig(t, map[string]tftypes.Value{
+				"reliable": tftypes.NewValue(tftypes.Bool, nil),
+			}),
+		}
+		resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+		allocPrivate(t, resp)
+		r.Update(ctx, req, resp)
+		return resp.State, resp.Diagnostics
+	}
+
+	prior := ntpState(t, map[string]tftypes.Value{
+		"id":             tftypes.NewValue(tftypes.String, live.MachineID),
+		"reliable":       tftypes.NewValue(tftypes.Bool, false),
+		"announce_flags": tftypes.NewValue(tftypes.Number, 13),
+	})
+
+	state1, diags1 := runUpdate(prior)
+	if diags1.HasError() {
+		t.Fatalf("first apply diags: %v", fpDiagSummaries(diags1))
+	}
+	issue642AssertInputOmitted(t, fc.setIn)
+	m1 := issue642ModelFromState(t, state1)
+
+	state2, diags2 := runUpdate(state1)
+	if diags2.HasError() {
+		t.Fatalf("second apply diags: %v", fpDiagSummaries(diags2))
+	}
+	issue642AssertInputOmitted(t, fc.setIn)
+	m2 := issue642ModelFromState(t, state2)
+
+	if fc.setCalls != 2 {
+		t.Errorf("Set calls = %d, want 2 (one per apply)", fc.setCalls)
+	}
+	if m1.AnnounceFlags.ValueInt64() != 13 || m2.AnnounceFlags.ValueInt64() != 13 {
+		t.Errorf("announce_flags must stay 13 across applies, got %d then %d", m1.AnnounceFlags.ValueInt64(), m2.AnnounceFlags.ValueInt64())
+	}
+	if m1.Reliable.ValueBool() || m2.Reliable.ValueBool() {
+		t.Errorf("reliable must stay false (derived) across applies, got %v then %v", m1.Reliable.ValueBool(), m2.Reliable.ValueBool())
+	}
+	issue642AssertAnnounceWarning(t, diags1, 13, true)
+	issue642AssertAnnounceWarning(t, diags2, 13, true)
+}
+
+// ---------------------------------------------------------------------------
+// Issue #642 review round (R1/R3): fail-safe reliable resolution and
+// Delete-restore warning suppression
+// ---------------------------------------------------------------------------
+
+// issue642BrokenReliableConfig builds a config that carries the real
+// schema (Schema != nil) but whose raw `reliable` attribute has the wrong
+// tftypes type (String instead of Bool), so GetAttribute("reliable")
+// demonstrably errors. This is the production-unreachable-but-hardened
+// branch of ntpConfiguredReliable: a schema-bearing config whose read
+// fails must fail safe to null (omit the AnnounceFlags write), never to
+// the planned derived bool (which would write 5/10, the #642 bug).
+func issue642BrokenReliableConfig(t *testing.T) tfsdk.Config {
+	t.Helper()
+	attrTypes := map[string]tftypes.Type{}
+	for name, typ := range ntpObjType().AttributeTypes {
+		attrTypes[name] = typ
+	}
+	attrTypes["reliable"] = tftypes.String
+	base := ntpObjBase()
+	base["reliable"] = tftypes.NewValue(tftypes.String, "true")
+	return tfsdk.Config{
+		Raw:    tftypes.NewValue(tftypes.Object{AttributeTypes: attrTypes}, base),
+		Schema: windowsNTPSchemaDefinition(context.Background()),
+	}
+}
+
+// issue642RequireReliableReadError verifies the premise of the R1 pins:
+// the broken config really carries a schema and GetAttribute("reliable")
+// really errors on it. Without this check a helper that silently stopped
+// erroring would make the pins pass for the wrong reason.
+func issue642RequireReliableReadError(t *testing.T, config tfsdk.Config) {
+	t.Helper()
+	if config.Schema == nil {
+		t.Fatal("broken config must carry a schema: a nil schema takes the planned-value fallback branch, not the read-error branch")
+	}
+	var probe types.Bool
+	diags := config.GetAttribute(context.Background(), path.Root("reliable"), &probe)
+	if !diags.HasError() {
+		t.Fatalf("premise failed: GetAttribute(reliable) on the broken config must error, got probe=%v diags=%v", probe, diags)
+	}
+}
+
+func TestNTPConfiguredReliable_Issue642_ConfigReadErrorFailsSafeToNull(t *testing.T) {
+	ctx := context.Background()
+	config := issue642BrokenReliableConfig(t)
+	issue642RequireReliableReadError(t, config)
+
+	planned := types.BoolValue(true)
+	got := ntpConfiguredReliable(ctx, config, planned)
+	// Result differs from the known planned bool (true): a schema-bearing
+	// read failure returns null, i.e. omit, instead of forwarding planned
+	// (which downstream would map to AnnounceFlags=5).
+	if !got.IsNull() || got.IsUnknown() {
+		t.Errorf("config-read error with schema present: got %v, want BoolNull (fail-safe omit)", got)
+	}
+	if got.IsNull() == planned.IsNull() {
+		t.Errorf("result %v must differ from planned %v (null vs known true)", got, planned)
+	}
+
+	// Contrast (already pinned in
+	// TestNTPConfiguredReliable_Issue642_ConfigAuthoritativeWithPlanFallback):
+	// only a bare request without a schema falls back to the planned value.
+	bare := ntpConfiguredReliable(ctx, tfsdk.Config{}, planned)
+	if bare.IsNull() || bare.IsUnknown() || !bare.ValueBool() {
+		t.Errorf("bare config (no schema) contrast: got %v, want planned true", bare)
+	}
+}
+
+func TestWindowsNTPResource_Issue642_Update_ConfigReadErrorOmitsReliable(t *testing.T) {
+	// Handler-level R1 pin: Update with the broken config and a planned
+	// reliable=true (derived) must capture an NTPInput with Reliable nil
+	// (and AnnounceFlags nil) — never a forwarded true that winclient
+	// would write as AnnounceFlags=5.
+	ctx := context.Background()
+	config := issue642BrokenReliableConfig(t)
+	issue642RequireReliableReadError(t, config)
+
+	fc := &fakeNTPClient{readOut: issue642LiveState(5), setOut: issue642LiveState(5)}
+	r := &windowsNTPResource{ntp: fc}
+	priorOver := map[string]tftypes.Value{
+		"id":             tftypes.NewValue(tftypes.String, "11111111-2222-3333-4444-555555555555"),
+		"reliable":       tftypes.NewValue(tftypes.Bool, true),
+		"announce_flags": tftypes.NewValue(tftypes.Number, 5),
+	}
+	planOver := map[string]tftypes.Value{
+		"reliable": tftypes.NewValue(tftypes.Bool, true),
+	}
+	req := resource.UpdateRequest{
+		Plan:   ntpPlan(t, planOver),
+		State:  ntpState(t, priorOver),
+		Config: config,
+	}
+	resp := &resource.UpdateResponse{State: ntpState(t, nil)}
+	allocPrivate(t, resp)
+	r.Update(ctx, req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Update diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("Set calls = %d, want 1", fc.setCalls)
+	}
+	issue642AssertInputOmitted(t, fc.setIn)
+	m := issue642ModelFromState(t, resp.State)
+	if m.AnnounceFlags.ValueInt64() != 5 || !m.Reliable.ValueBool() {
+		t.Errorf("readback announce_flags/reliable = %d/%v, want 5/true from host state", m.AnnounceFlags.ValueInt64(), m.Reliable.ValueBool())
+	}
+	issue642AssertAnnounceWarning(t, resp.Diagnostics, 5, false)
+}
+
+func TestWindowsNTPResource_Issue642_DeleteRestore_SuppressesCustomAnnounceFlagsWarning(t *testing.T) {
+	// R3 pin: Delete-restore deliberately reinstates the exact snapshot
+	// (including a custom AnnounceFlags DWORD) as the resource goes away,
+	// so the custom-flags warning — whose text speaks of applies and
+	// convergence — is suppressed at this call site only
+	// (addNTPStateWarnings includeAnnounceFlagsWarning=false). Contrast:
+	// Read warns for the same value 13 (see
+	// TestWindowsNTPResource_Issue642_Read_AnnounceFlagsProjectionAndWarning/flags=13),
+	// as do Create/Update/Import readbacks; that contrast pin already
+	// exists and is deliberately not duplicated here. The other state
+	// warnings in the same helper (domain/GPO/NTP-server) must still emit.
+	ctx := context.Background()
+	prior := issue642LiveState(13)
+	restored := issue642LiveState(13)
+	restored.DomainJoined = true
+	restored.PolicyOverride = true
+	restored.NtpServerEnabled = true
+	fc := &fakeNTPClient{setOut: restored}
+	r := &windowsNTPResource{ntp: fc}
+
+	req := resource.DeleteRequest{State: ntpState(t, map[string]tftypes.Value{
+		"restore_on_destroy": tftypes.NewValue(tftypes.Bool, true),
+		"reliable":           tftypes.NewValue(tftypes.Bool, false),
+		"announce_flags":     tftypes.NewValue(tftypes.Number, 13),
+	})}
+	allocPrivate(t, &req)
+	if diags := req.Private.SetKey(ctx, ntpPrivateKey, mustMarshalNTP(t, prior)); diags.HasError() {
+		t.Fatalf("SetKey: %v", diags)
+	}
+	resp := &resource.DeleteResponse{State: ntpState(t, nil)}
+	r.Delete(ctx, req, resp)
+
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diags: %v", fpDiagSummaries(resp.Diagnostics))
+	}
+	if fc.setCalls != 1 {
+		t.Fatalf("restore destroy must re-apply the snapshot, got %d Set calls", fc.setCalls)
+	}
+	if fc.setIn.AnnounceFlags == nil || *fc.setIn.AnnounceFlags != 13 {
+		t.Errorf("restore must carry the verbatim custom AnnounceFlags=13, got %+v", fc.setIn.AnnounceFlags)
+	}
+	// No diagnostic at path announce_flags, and none with the warning summary.
+	issue642AssertAnnounceWarning(t, resp.Diagnostics, 13, false)
+	for _, d := range resp.Diagnostics {
+		if d.Summary() == "Custom W32Time AnnounceFlags observed" {
+			t.Errorf("Delete-restore must suppress the custom-flags warning, got %q: %q", d.Summary(), d.Detail())
+		}
+	}
+	// Other state warnings from the same helper are unaffected by suppression.
+	joined := strings.Join(fpDiagSummaries(resp.Diagnostics), " ")
+	for _, want := range []string{
+		"Domain-joined host not using domain time hierarchy",
+		"Group Policy manages W32Time",
+		"NTP server role enabled",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("other state warning %q must still emit on Delete, got %v", want, fpDiagSummaries(resp.Diagnostics))
+		}
+	}
 }

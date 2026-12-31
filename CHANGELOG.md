@@ -85,6 +85,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_ntp` (#642): `reliable` stays optional+computed, but
+  when it is not configured the host `AnnounceFlags` value is now
+  left untouched on apply instead of being rewritten to the mapped
+  10 (or 5) derived from the observed bool — a custom DWORD such
+  as 13 (e.g. set by Group Policy or an administrator) now survives
+  unrelated updates. Configuring `reliable` still writes 5 (`true`)
+  or 10 (`false`) when an apply actually runs — if the plan is
+  empty (e.g. `reliable = false` already matches the derived
+  state for a custom value such as 13), the custom value stays
+  until another attribute changes or `reliable` is toggled. The
+  new computed-only `announce_flags` attribute reports the raw
+  observed DWORD, and a custom value outside 5/10 surfaces a
+  warning diagnostic at `announce_flags` on every refresh while
+  the value is custom (while `reliable` reports false, since it
+  is derived as `AnnounceFlags == 5`).
 - `windows_partition` (#641): `gpt_type`/`mbr_type` state now
   records the type observed on the host (canonical GUID / `0x..`
   byte) on refresh, update and import — and on create when the
