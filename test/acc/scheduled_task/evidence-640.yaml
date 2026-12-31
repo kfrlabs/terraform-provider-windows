@@ -1,0 +1,148 @@
+issue: 640
+resource: windows_scheduled_task
+tier: B
+tested_commit: 2893fca5a3ddc4f9e98777ce8084e9a0fd3d89fe
+branch: fix/issue-640-2612310633
+run_id: "2612310715"
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: LAB 203 (172.18.122.203, WIN-G6T8CUJDV62)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-lifecycle-valid-paths, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 02-idempotence, criterion: C1, status: pass, verified_on_203: true}
+  - id: 03-host-probe-get
+    criterion: C3
+    status: pass
+    verified_on_203: false
+    first_run_status: scenario_error
+    superseded_by_rerun: true
+    rerun_verified_on_203: true
+    rerun_attempt: 4
+  - {id: 04-host-probe-register, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 05-plan-reject-path, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 06-import-reject, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 07-datasource-twin, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 08-forbidden-wildcard-unregister, criterion: C3, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: 'Unit tests: paths "\Custom*\", "\?\", "\A:B\", "\A|B\", "\A<B>\" are rejected at validation; "\", "\Custom\", "\Custom Sub\", "\Tâches-2026.01\" still validate.'
+    tier: C
+    verdict: proven_lab
+    proof: >-
+      Lab 05-plan-reject-path (pass, verified_on_203=true): all five C1 bad paths
+      (\Custom*\, \?\, \A:B\, \A|B\, \A<B>\) failed both terraform validate and
+      plan (exit 1) on the real binary from tested_commit, with zero planprobe
+      tasks/folders left on 203 and total unchanged at 207. Lab
+      01-lifecycle-valid-paths (pass, verified_on_203=true) applied and verified
+      on 203 the valid fixtures including spaces and Unicode/dots
+      (\tfacc-2612310715 Sub\, \tfacc-2612310715 Tâches-2026.01\) with empty
+      follow-up plans and absent=4/4 after destroy; 02-idempotence (pass,
+      verified_on_203=true) empty plans. Unit corroboration asserting the same
+      core through the real validators (not substring-only): TestScheduledTaskPathValidator_ReservedChars_Issue640
+      (valid \, \Custom\, \Custom Sub\, \Tâches-2026.01\; invalid adds > " / and
+      nested-segment variants) in internal/provider/resource_windows_scheduled_task_test.go;
+      TestSTResource_ImportState_RejectsWildcardID_Issue640 (counting fake, zero
+      ImportByID calls) and TestValidateScheduledTaskIdentity_Issue640 /
+      TestSTRead_RejectsWildcardIdentityBeforeScript_Issue640 /
+      TestSTCreate_RejectsWildcardIdentityBeforeScript_Issue640 /
+      TestSTUpdateDeleteImport_RejectWildcardBeforeScript_Issue640 (counting
+      transport, zero scripts) in internal/provider/resource_windows_scheduled_task_test.go
+      and internal/winclient/scheduled_task_client_impl_test.go.
+  - id: C2
+    text: "Error message names the reserved characters, mirroring the name validator's wording."
+    tier: C
+    verdict: proven_lab
+    proof: >-
+      Lab 05-plan-reject-path logs (03-validate-step1.log:25 and every step):
+      'its segments must not contain any of: \ / : * ? " < > |'; lab
+      07-datasource-twin bad-name log (08-plan-step3-badname.log:24) carries the
+      same 'must not contain any of: \ / : * ? " < > |' phrase for the name
+      validator, and 06-import-reject logs carry the same reserved list for
+      import IDs. Unit pin asserting the mirror directly:
+      TestScheduledTaskPathValidator_ErrorMessageNamesReservedChars_Issue640
+      (path diagnostic detail and Description contain 'must not contain any of:
+      \ / : * ? " < > |', the same phrase asserted on the name-validator detail)
+      in internal/provider/resource_windows_scheduled_task_test.go, plus
+      full-message pins in TestValidateScheduledTaskIdentity_Issue640 in
+      internal/winclient/scheduled_task_client_impl_test.go. Tier C, so the unit
+      proof alone would suffice; lab wording is corroborating verified_on_203
+      evidence (scenarios 05/06/07 pass).
+  - id: C3
+    text: "If host verification shows a cmdlet accepting a wildcard path as a pattern, a regression test or documented host check is added; otherwise the plan-time rejection alone is covered by the unit tests."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Host verification (tier B, LAB 203) SHOWS a cmdlet accepting wildcard
+      -TaskPath as a pattern, so the first branch applies and is satisfied by
+      the documented-host-check disjunct (this evidence.yaml, versioned as
+      test/acc/scheduled_task/evidence-640.yaml by the orchestrator, plus the
+      mandatory PR-body known-limit sentences in pr_body_obligations below) and,
+      for * and ?, by added regression proof. Get side, scenario
+      03-host-probe-get RERUN (attempt 4, pass, rerun_verified_on_203=true, hard
+      exact-P0 gate passed; logs/03-host-probe-get/06-host-probes-get.log):
+      P0-exact-control matched [\tfacc-2612310715\::tfacc-2612310715-main] count=1;
+      P1-star-path-only '\tfacc-2612310715*\' matched BOTH fixtures count=2;
+      P1b-star-path-exact-name-a cross-folder count=1; P2-qmark-path-only '?'
+      matched the a-sibling count=1; P2b-qmark-path-exact-name no match
+      (CmdletizationQuery_NotFound, CIM LIKE '\\tfacc-2612310715_\\');
+      P3-bracket-path-exact-name-a '[a]' matched sibling-a count=1;
+      P3b-bracket-path-only '[a]' matched sibling-a count=1;
+      baseline/final 209=209, literal tfacc-2612310715* folder verified empty
+      (0 tasks/0 subfolders) pre/post probe. Register side, scenario
+      04-host-probe-register (pass, verified_on_203=true):
+      Register-ScheduledTask -TaskPath '\tfacc-2612310715*\' FAILED HRESULT
+      0x8007007b 'The filename, directory name, or volume label syntax is
+      incorrect.', name-only lookup count=0, total unchanged 207, one literal
+      empty folder tfacc-2612310715* left. Regression proof for the * ? axis:
+      lab 05-plan-reject-path, 06-import-reject (x3), 07-datasource-twin
+      (DS reject + valid read-back) all pass on the tested binary, plus the 11
+      Issue640 unit tests listed under C1/C2 (test_report.yaml status pass).
+      First-run history preserved: scenario 03 first run was scenario_error
+      (Probe() piped the scriptblock object, every probe ["::"], findings.yaml
+      F01); those first-run datums prove nothing and are superseded by the
+      corrected rerun above (wrapper '& $b', identical probe arguments, P0 gate).
+      Scenario 08-forbidden-wildcard-unregister was documented-only and skipped;
+      it is not relied on as proof (no wildcard Unregister/Set probe ran).
+      BRACKET LIMIT (not fixed, see known_limits): '[' and ']' are not in the
+      reserved set \ / : * ? " < > | mandated by C1/C2 and are allowed by the
+      provider path/name validators and winclient guard in the diff (segment
+      class [^\\/:*?"<>|]); P3/P3b now prove Get-ScheduledTask expands '[a]'
+      CIM-LIKE patterns. C3 as written is satisfied for this axis only via its
+      'documented host check' branch - the datums above, recorded here and
+      required verbatim in the PR body - NOT via any claim that the provider
+      rejects bracket patterns.
+closes_allowed: true
+leftovers:
+  - folder:tfacc-2612310715
+  - folder:tfacc-2612310715a
+  - 'folder:tfacc-2612310715 Sub'
+  - 'folder:tfacc-2612310715 Tâches-2026.01'
+  - 'folder:tfacc-2612310715*'
+known_limits:
+  - id: bracket-pattern-axis
+    text: >-
+      KNOWN LIMIT for #640: '[' and ']' are NOT rejected by
+      windows_scheduled_task path/name validation (they are valid literal
+      characters in Task Scheduler folder/task names and are outside the
+      Windows-reserved set \ / : * ? " < > | that C1/C2 mandate rejecting).
+      On LAB 203 (Windows Server 2025, PowerShell 5.1), Get-ScheduledTask was
+      verified to expand '[a]' in -TaskPath as a character-class pattern
+      (scenario 03 rerun P3/P3b, count=1 each): a path segment containing
+      brackets can therefore pattern-match a different folder than its literal
+      spelling. Register-ScheduledTask bracket behaviour and wildcard
+      Unregister-/Set-ScheduledTask behaviour were NOT probed in this campaign
+      (scenario 08 is risk:forbidden, documented-only, skipped). This limit is
+      documented here under C3's 'documented host check' branch; it must not
+      be described in the PR body, docs, or comments as fixed.
+pr_body_obligations:
+  - 'PR must use Closes #640 (closes_allowed=true), not Refs #640.'
+  - 'PR body must contain verbatim or substantively identical known-limit sentences: "Known limit (#640): [ and ] are not rejected by windows_scheduled_task path/name validation. On LAB 203, Get-ScheduledTask expands [a] in -TaskPath as a character-class pattern (scenario 03 rerun P3/P3b), even though * and ? in -TaskPath are now rejected at plan/import/winclient entry points and Register-ScheduledTask rejects * with HRESULT 0x8007007b. Bracket segments can therefore pattern-match a different folder than their literal spelling. Register bracket behaviour and wildcard Unregister/Set behaviour were not probed (forbidden scenario 08 skipped)."'
+  - 'PR body must not claim bracket patterns are rejected or fully fixed, and must not drop the known-limit sentences above; if the orchestrator omits them, closes_allowed must be downgraded to false and the PR must use Refs #640 instead.'
+  - 'PR body must list leftovers: five empty folders tfacc-2612310715, tfacc-2612310715a, tfacc-2612310715 Sub, tfacc-2612310715 Taches-2026.01 (U+00E2), tfacc-2612310715* on LAB 203; zero tfacc tasks remain, total back to baseline 207 (cleanup_final sweep).'
+notes:
+  - 'Evidence sources only: criteria.yaml, test_report.yaml (status pass, 11 new Issue640 tests; full short suites 5328 pass / 0 fail / 4 skip across provider+winclient), run_report.yaml incl. rerun attempt 4 and cleanup_final (2026-12-31T07:34:37Z), findings.yaml (F01 wrapper bug; pre-rerun C3 partial assessment superseded for Get by the rerun), audit_report.yaml, review_feedback.yaml, the diff (58e3457..2893fca), and lab log files spot-verified (logs/03-host-probe-get/06-host-probes-get.log, logs/04-host-probe-register/05-register-probe-wildcard-path.log, logs/05-plan-reject-path/03-validate-step1.log, logs/06-import-reject/04-import-star-path.log, logs/07-datasource-twin/08-plan-step3-badname.log). Commit messages and agent prose were not used as proof.'
+  - 'Scenario 03 first run (scenario_error, all probes ["::"]) is preserved in run_report/labs backup and proves nothing; the effective pass is the MODE=rerun attempt 4 with the & $b wrapper fix, identical probe arguments, hard P0 gate, and empty-literal-folder inventories. All other scenarios were not rerun.'
+  - 'Leftovers detail (cleanup_final): all five folders verified empty via COM GetTasks(1).Count=0 and GetFolders(1).Count=0 each; tfacc task count 0; total tasks 207 before and after; no folder deleted, no wildcard mutating cmdlet run, no process matching LAB_DIR remained on LAB 201.'
+  - 'tested_commit is the lab-binary commit 2893fca5a3ddc4f9e98777ce8084e9a0fd3d89fe (run_report commit); the commit that adds this evidence file (test/acc/scheduled_task/evidence-640.yaml) only adds YAML and is not itself lab-tested.'
