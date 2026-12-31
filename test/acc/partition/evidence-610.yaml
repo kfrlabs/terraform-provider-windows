@@ -1,0 +1,179 @@
+issue: 610
+resource: windows_partition
+tier: A
+tested_commit: 3514016f596f825e2e0c7e1db352a9963f4520b6
+branch: fix/issue-610-2612311334
+run_id: "2612311406"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: null
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-c1-fqid-predicate-premise, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 02-c2-datasource-lettered-safe-guid, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 03-c1-protected-disk0-read-refused, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 04-c1-volumeless-msr-partition-refused, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 05-c2-datasource-guid-offset-crosscheck, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 06-lifecycle-import-adoption-nodestroy, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 07-idempotence-repeat-datasource-offset, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 08-c2-external-partition-letter-enumeration, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 09-negative-nonexistent-disk-and-partition, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 10-negative-invalid-guid-format, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 11-c3-forbidden-pagefile-mutation-refusal, criterion: C3, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit/script test: the rendered psDiskFunctions fragment contains no empty catch around the volume/drive-letter resolution; a simulated Get-Volume failure (other than no-volume) yields a non-empty Test-DiskProtected reason mentioning that placement could not be determined."
+    tier: A
+    verdict: not_proven
+    proof: >-
+      Tier-A unit-alone insufficiency (not_proven, partial cells proven at
+      unit tier and as a lab premise). Passing unit cells in
+      test_report.yaml (status pass, failures []) in
+      internal/winclient/disk_client_impl_test.go:
+      TestDiskScripts_ProtectedGuardReadsPartitionLetters and
+      TestDiskScripts_ProtectedGuardEnumerationClassification610/read,
+      initialize, set_offline, set_read_only assert no empty catch and no
+      Get-Volume invocation in the Test-DiskProtected guard slice, letters
+      from DriveLetter/AccessPaths, the exact FQID-gated
+      CmdletizationQuery_NotFound* line with else-throw, and
+      enumerate<classify<letters<pagefile<crash-dump<outer-catch order;
+      TestDiskProtected_PwshBehaviour610/generic_enumeration_failure_fails_closed,
+      notfound_message_and_category_but_fqid_mismatch_fails_closed,
+      lettered_pagefile_detected_without_getvolume,
+      lettered_safe_disk_getvolume_trap_skipped and the RAW-NotFound cells
+      execute the real guard verbatim under pwsh 7.4.6 (Linux/arm64, per
+      test_report.yaml) with a throwing Get-Volume trap and assert a
+      non-empty "pagefile/crash-dump placement could not be determined"
+      reason; TestDiskInitialize_ProtectedPlacementUndetermined610 maps
+      that reason to protected_storage. Lab partial cells in the partition
+      run_report.yaml (all pass, verified_on_203: true):
+      01-c1-fqid-predicate-premise corroborates on the PS 5.1 host that a
+      nonexistent-disk Get-Partition error carries the
+      CmdletizationQuery_NotFound_DiskNumber FQID and a generic FQID does
+      not match that predicate, and that Disk0/Disk1 MSR partitions are
+      volume-less with EFI bareRoots=0 — but it is an external probe and
+      injects no simulated failure into the provider session (no
+      TF-configurable hook exists; scenarios.yaml states the
+      simulated-failure core remains the unit trap tests);
+      03-c1-protected-disk0-read-refused proves only the boot-disk refusal
+      surface (the boot check precedes enumeration in Test-DiskProtected,
+      so it does not assert the letter/failure logic, and a read refusal
+      is not a mutation refusal); 04-c1-volumeless-msr-partition-refused
+      proves the disk guard passes (letters={E}) before the MSR
+      partition-type refusal; 09-negative-nonexistent-disk-and-partition
+      proves clean not-found failures, not the placement-undetermined
+      branch. Missing Tier-A lab/CI datum: execution of the provider's
+      real Test-DiskProtected on a Windows host with a simulated generic
+      enumeration/Get-Volume failure (and the RAW/partitionless NotFound
+      branch on a real RAW disk) asserting the non-empty
+      placement-could-not-be-determined / protected_storage reason. No
+      CI_RUN was supplied, so no proven_ci is claimed. Script pins and a
+      pwsh-on-Linux harness prove script/unit behaviour, not Windows-host
+      behaviour, so under the Tier-A rule C1 is not_proven as a whole.
+  - id: C2
+    text: "Unit/script test: a partition with no volume (EFI/MSR-style fixture) is still skipped without making the disk protected, and a normal data disk with a lettered volume and no pagefile/crash-dump still returns '' (safe)."
+    tier: A
+    verdict: proven_lab
+    proof: >-
+      02-c2-datasource-lettered-safe-guid pass, verified_on_203: true:
+      data.windows_partition by GUID through the real provider partition
+      Read path (Resolve-Disk + Test-DiskProtected + Resolve-Partition +
+      Test-PartitionProtected) on the safe lettered Disk 1 E: partition
+      applies and re-plans cleanly, and verify_ps confirms the sibling
+      MSR partition is letter-less (DriveLetter code 0), guard letters
+      are exactly {E}, and pagefile drives are {C} only — i.e. the
+      volume-less MSR was skipped without making the disk protected and
+      the normal data disk returned '' (safe) on the real PS 5.1 host.
+      Corroborated through the same provider path by
+      05-c2-datasource-guid-offset-crosscheck pass, verified_on_203: true
+      (GUID and byte-offset keys resolve the identical E: partition, MSR
+      sibling still letter-less), 06-lifecycle-import-adoption-nodestroy
+      pass, verified_on_203: true (import of the existing E: partition
+      plus two empty plans only — no apply, no destroy, no write — so
+      relied on solely for the guarded Read-path safe return, never for
+      any mutation), 07-idempotence-repeat-datasource-offset pass,
+      verified_on_203: true (repeated offset-key reads stay safe), and
+      04-c1-volumeless-msr-partition-refused pass, verified_on_203: true
+      (the disk guard passes with letters={E} on Disk 1 before
+      Test-PartitionProtected refuses the MSR target itself).
+      08-c2-external-partition-letter-enumeration pass,
+      verified_on_203: true, adds the real-object EFI-style cell:
+      per-partition letters Disk0 EFI {}, MSR {}, C {C}, Recovery {};
+      Disk1 MSR {}, E {E}; pagefile {C}; both crash-dump fields
+      letter-less percent-SystemRoot paths; GUID access paths not
+      credited — then confirmed by a successful datasource read.
+      EFI/MSR contribute no letter through the same DriveLetter/
+      AccessPaths collection in the disk guard (no EFI/MSR type branch
+      in that collection): the MSR cell is exercised through the
+      provider on a safe disk above, and the EFI cell on the real
+      letter-less EFI object in 01/08. Passing unit cells in
+      test_report.yaml (TestDiskProtected_PwshBehaviour610/
+      volumeless_efi_msr_partitions_skipped_safe,
+      volumeless_folder_mount_not_credited_with_host_letter,
+      lettered_safe_disk_getvolume_trap_skipped, empty_enumeration_safe,
+      accesspaths_only_letter_pagefile_detected,
+      lettered_crashdump_detected) corroborate off-host, but the relied-on
+      proof is the lab scenarios cited above. No CI_RUN was supplied.
+  - id: C3
+    text: "Lab: on a host with the pagefile on a non-system disk, windows_disk/windows_partition mutations against that disk are refused with protected_storage both in the normal case and when the volume lookup is forced to fail; mutations against an unrelated data disk still succeed."
+    tier: A
+    verdict: not_proven
+    proof: >-
+      Missing: any executed lab mutation scenario. Scenario
+      11-c3-forbidden-pagefile-mutation-refusal in run_report.yaml is
+      status skipped, verified_on_203: false, steps [] — documented only,
+      never executed, because windows_partition writes are risk: forbidden
+      per acc-lab.md without explicit user authorization (not given in
+      this invocation); a documented forbidden scenario proves nothing.
+      The premise also does not exist on LAB 203: scenarios 03 and 08
+      confirm the pagefile is on C: (Disk 0, boot+system), not on a
+      non-system disk, and creating that premise would need pagefile
+      relocation plus reboot, itself a forbidden write. No executed
+      scenario attempted a windows_partition mutation (New/Resize/Set/
+      Remove-Partition) against a pagefile-hosting disk in either the
+      normal or the forced-lookup-failure case (the forced leg has no lab
+      injection hook), and no mutation against an unrelated data disk
+      succeeded in any executed scenario. Near-miss scenarios do not
+      assert the core: 03-c1-protected-disk0-read-refused is a
+      boot-disk-protected datasource read refusal (check precedes
+      enumeration; a read refusal is not a mutation refusal);
+      06-lifecycle-import-adoption-nodestroy is import plus empty plans
+      only, with state files deleted on LAB 201 instead of any destroy
+      and verify_ps confirming no write occurred. Missing proof: an
+      authorised lab run (or CI acceptance) on a host with the pagefile
+      on a non-system disk asserting windows_partition mutations against
+      that disk are refused with protected_storage in the normal case and
+      under forced volume-lookup failure with zero host change, while a
+      mutation against an unrelated data disk still succeeds. No CI_RUN
+      was supplied.
+closes_allowed: false
+leftovers: []
+not_proven: [C1, C3]
+findings: null
+ci_run: null
+notes: >-
+  findings.yaml is absent from WORK_DIR/acc/partition/2612311406 (no
+  bug-analyst triage was needed; run_report.yaml summary is 10 pass /
+  0 fail / 1 skipped_forbidden), so findings is null. No CI_RUN was
+  supplied, so no proven_ci verdict is claimed. The partition
+  run_report.yaml records commit '3514016' (short form of tested_commit
+  above) and records no target_os or preflight status file, so lab.
+  target_os is null rather than invented (the design-time PS 5.1 probe
+  described in scenarios.yaml is not relied on for any verdict);
+  terraform_version "1.16.5" is taken from the terraform show -json
+  steps recorded in run_report.yaml. Verdicts rest only on
+  criteria.yaml, test_report.yaml, the partition run_report.yaml /
+  scenarios.yaml, and the cited test file
+  internal/winclient/disk_client_impl_test.go inspected directly;
+  commit messages, PR prose and agent summaries claiming lab
+  verification were not used as proof, and no windows_disk lab scenario
+  was credited toward this windows_partition evidence. Scenario 06 is
+  adoption import+plan-only (verified_on_203: true for the Read path;
+  deliberately no apply and no destroy, because destroy would
+  Remove-Partition the pre-existing E: partition); it supports C2's
+  safe-return leg only and proves nothing about mutations for C3.
+  leftovers [] and cleanup remaining [] per run_report.yaml (host
+  inventory Disk0/Disk1 unchanged, tfacc scan TFACC_HITS=0).
+  closes_allowed is false because C1 and C3 are not_proven: the PR must
+  use Refs #610, never Closes #610.
