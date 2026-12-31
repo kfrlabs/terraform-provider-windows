@@ -1,0 +1,175 @@
+issue: 642
+resource: windows_ntp
+tier: B
+tested_commit: 2e89f5dbaa833a70211a92b8b9f72eaa0d204875
+branch: fix/issue-642-2612310845
+run_id: '2612310933'
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: LAB 203 (172.18.122.203, WIN-G6T8CUJDV62)
+  target_os: Microsoft Windows Server 2025 Standard 10.0.26100 Build 26100, PowerShell 5.1.26100.33438
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: s1-c2-custom13-survives, criterion: C2, status: fail, verified_on_203: true, phase: first_run}
+  - {id: s2-c1-explicit-true-writes-5, criterion: C1, status: skipped, verified_on_203: false, phase: first_run}
+  - {id: s3-c1-explicit-false-known-limit, criterion: C1, status: skipped, verified_on_203: false, phase: first_run}
+  - {id: s4-idempotence-guard, criterion: guard, status: skipped, verified_on_203: false, phase: first_run}
+  - {id: s1-c2-custom13-survives, criterion: C2, status: pass, verified_on_203: true, phase: rerun}
+  - {id: s2-c1-explicit-true-writes-5, criterion: C1, status: pass, verified_on_203: true, phase: rerun}
+  - {id: s3-c1-explicit-false-known-limit, criterion: C1, status: pass, verified_on_203: true, phase: rerun}
+  - {id: s4-idempotence-guard, criterion: guard, status: pass, verified_on_203: true, phase: rerun}
+criteria:
+  - id: C1
+    text: "Unit test: input building with reliable unconfigured and observed AnnounceFlags=13 produces a set block that either omits AnnounceFlags or writes 13 verbatim — never 10; with reliable explicitly false it writes 10, true writes 5."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Tier-B lab proof (clean rerun, LAB 203, verified_on_203:true):
+      s1-c2-custom13-survives pass — reliable unconfigured, unrelated poll
+      1024->2048 apply left the host registry at AnnounceFlags=13 (omission on
+      the host, never 10); s2-c1-explicit-true-writes-5 pass — explicit
+      reliable=true over fixture 13 wrote registry AnnounceFlags=5 (state
+      announce_flags=5/reliable=true); s3-c1-explicit-false-known-limit leg(b)
+      pass — explicit reliable=false forced apply (false+poll2048) wrote
+      registry AnnounceFlags=10 (state 10/false/2048). Corroborating unit pins
+      pass in test_report.yaml (initial round and review_round_r1_r3):
+      TestWindowsNTPResource_Issue642_ReliableConfig_CreateAndUpdate
+      (internal/provider/resource_windows_ntp_test.go — handler/fake-client
+      capture: config null and unknown with derived-false plan and host 13
+      give Reliable==nil && AnnounceFlags==nil on Create and Update; configured
+      false forwards &false, true forwards &true),
+      TestNTPModelToInput_Issue642_ConfiguredReliableIsAuthoritative,
+      TestNTPConfiguredReliable_Issue642_ConfigAuthoritativeWithPlanFallback,
+      TestWindowsNTPResource_Issue642_OldStateUpgrade_UpdateOmitsAndReadbackFillsAnnounceFlags,
+      and the R1 hardening pins
+      TestNTPConfiguredReliable_Issue642_ConfigReadErrorFailsSafeToNull /
+      TestWindowsNTPResource_Issue642_Update_ConfigReadErrorOmitsReliable
+      (schema-bearing config-read error fails safe to omit, never writes 5);
+      the false->10 / true->5 winclient mapping is pinned by pre-existing
+      TestNTPAnnounceFlagsMapping (internal/winclient/ntp_client_impl_test.go).
+      Leg(a) of S3 (explicit false with an empty plan leaving host 13) is the
+      documented R2 known limitation, not a C1 failure: C1's false->10 clause
+      is proven by the forced-apply leg(b) datum above.
+  - id: C2
+    text: "Unit/acceptance test: host AnnounceFlags=13, update an unrelated attribute (poll interval), AnnounceFlags remains 13 afterwards."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      s1-c2-custom13-survives rerun pass/verified_on_203:true (clean restart;
+      see history): fixture/oracle set host AnnounceFlags=13/poll=1024, step10
+      zero-action proof retained at
+      logs/s1-c2-custom13-survives/10-plan-at-13-plan.json
+      (resource_changes [{windows_ntp.this, [no-op]}], output_changes
+      announce_flags 10->13), step11 poll2048 apply with reliable unconfigured,
+      step12 state announce_flags=13/reliable=false/
+      special_poll_interval_seconds=2048, step13 independent host oracle
+      AnnounceFlags=13/SpecialPollInterval=2048 (logs/
+      s1-c2-custom13-survives/13-oracle-after-poll-13-2048.log). The first-run
+      S1 fail (step10 detailed_exit expectation, scenario_error F01) is
+      superseded by this corrected-assertion rerun; the first run never
+      reached the poll apply and proves nothing for C2 by itself. Unit seam
+      corroboration: TestWindowsNTPResource_Issue642_OldStateUpgrade_UpdateOmitsAndReadbackFillsAnnounceFlags
+      and TestWindowsNTPResource_Issue642_SteadyState_SecondApplyStillOmitsCustomFlags
+      (fake client, host 13) in test_report.yaml.
+  - id: C3
+    text: "Observed custom flags are visible somewhere (computed attribute or warning diagnostic) — covered by a test asserting the diagnostic/attribute for flags=13 and its absence for 5/10."
+    tier: B
+    verdict: proven_lab
+    proof: >-
+      Both visibility channels lab-proven on LAB 203 (rerun,
+      verified_on_203:true) and unit-pinned. Lab: s1-c2-custom13-survives —
+      custom warning ABSENT at flags=10 (post-apply plan step7, detailed_exit=0),
+      PRESENT quoting 'AnnounceFlags is 13' verbatim at 13 (step10 plan and
+      step14 post-poll plan), state announce_flags=13 after the poll apply;
+      s2-c1-explicit-true-writes-5 — warning present quoting 13 at step6,
+      ABSENT at flags=5 on the post-apply plan (step10); s3-c1-explicit-false-known-limit
+      leg(a) — warning present quoting 13 with the empty (no-op resource)
+      plan, leg(b) ABSENT at flags=10 (step12). Unit matrix:
+      TestWindowsNTPResource_Issue642_Read_AnnounceFlagsProjectionAndWarning/flags={0,1,5,10,13}
+      (internal/provider/resource_windows_ntp_test.go) asserts state
+      announce_flags projects the raw DWORD, reliable is true only for 5, and
+      the SeverityWarning diagnostic at path.Root("announce_flags") (summary
+      'Custom W32Time AnnounceFlags observed', detail quoting the value and the
+      5/10 mapping) is present for 13/1/0 and explicitly absent for 5 and 10;
+      TestWindowsNTPResource_Issue642_Schema_ReliableAndAnnounceFlagsShape pins
+      announce_flags as computed-only. Visibility is resource-only: the
+      windows_ntp data source has no announce_flags attribute (forbidden f2 not
+      run, proves nothing either way) and its reliable stays the derived
+      read-only bool — C3 asks for visibility 'somewhere', which the resource
+      computed attribute plus warning satisfies.
+closes_allowed: true
+leftovers: []
+not_proven: []
+findings: >-
+  findings.yaml (triage of the first run): F01 scenario_error (S1 step10
+  detailed_exit==0 expectation vs output-only 10->13 diff; corrected assertion
+  = plan -out + show -json asserting resource_changes [no-op]), F02
+  scenario_error (identical predicted defect at S3 step7), F03 infra_error
+  fixed (attempt-0 -EncodedCommand PS transport exceeded the Windows command
+  line; stdin Invoke-Expression transport kept thereafter). No provider bugs
+  open (provider_bugs_open: []). The rerun applied only the F01/F02 corrected
+  assertions; the tested commit/binary were unchanged
+  (2e89f5dbaa833a70211a92b8b9f72eaa0d204875, 37947392 bytes on LAB 201).
+ci_run: null
+history: >-
+  First run (run_report.yaml top level): attempt0 transport abort before any
+  terraform work (F03, host restored+verified pristine); attempt1 S1 steps
+  1-9 pass, step10 plan detailed_exit=2 vs yaml-expected 0 with zero resource
+  actions and the custom warning quoting 13 — recorded fail (diff_not_empty),
+  classified scenario_expectation_error_not_provider_bug, emergency
+  restore-original+verify-original ORACLE=PASS compared=56, campaign stopped
+  blocked; S2-S4 skipped (not started), core C2 steps 11-14 NOT reached.
+  Corrected rerun (run_report.yaml rerun section, supersedes first-run S1-S4
+  statuses): 4 pass / 0 fail / 0 infra / 3 skipped_forbidden (f1 reboot, f2
+  datasource announce_flags, f3 leave-custom-state — documented, never run,
+  never left custom). Two intermediate aborts inside the rerun, both
+  restored+verified (ORACLE=PASS compared=56) and both followed by clean
+  fresh restarts whose passes are the verdict-bearing datums above:
+  (1) rerun-S1-abort1-parser — new corrected-assertion parser misread
+  show-json output_changes and the one-line warning header; all provider
+  datums at step10 had already passed (no-op resource, output 10->13, warning
+  quoting 13); parser fixed and validated offline against the saved plan JSON,
+  S1 re-uploaded fresh and replayed clean (24 steps, all ok). (2)
+  rerun-S2-abort1-infra — steps 1-12 passed including registry=5, then the
+  read-only step13 verify died on an ssh ServerAlive transport drop (exit 255,
+  'server 172.18.122.203 not responding', 60.6s, not a timeout ceiling kill);
+  emergency restore+verify PASS, S2 re-uploaded fresh and replayed identically
+  clean (16 steps, all ok). No splicing/resume of aborted states. cleanup_final
+  (2026-12-31T09:52:06Z, verification only, no apply/destroy, no host writes):
+  independent verify-original ORACLE=PASS compared=56 vs
+  snapshot-203-original.json (55 registry values + w32time
+  Status/StartType/DisplayName; drifted compared keys []), all four scenario
+  states empty, zero matching processes on LAB 201, LocalUsers/LocalGroups
+  matching *2612310933* = 0/0 on LAB 203. Volatile exclusions documented as
+  non-failures: Config\\LastKnownGoodTime (unchanged), NtpClient\\
+  SpecialPollTimeRemaining (joined string identical), w32tm /query /status
+  text (identical), w32tm /query /peers runtime Time Remaining countdown
+  (runtime text drift, documented). LAB_DIR on LAB 201 retained as evidence
+  (not a target leftover).
+  Test evidence classes: test_report.yaml initial round (5351 top-level tests
+  incl. review_round_r1_r3 R1/R3 pins, all passing under -short) proves the
+  provider-side seams only and explicitly left C2 as a lab proof gap; the lab
+  rerun above closes that gap, which is why every criterion is proven_lab
+  rather than proven_unit (tier B). audit_report.yaml (pass at docs commit
+  2e89f5d) and review_feedback.yaml (R1 fail-safe fallback, R2 empty-plan
+  wording, R3 Delete-restore warning suppression) were read but not used as
+  proof. No CI_RUN was supplied, so no proven_ci verdict is claimed; forbidden
+  f1/f2/f3 were documented but not executed and prove nothing.
+pr_body_obligations:
+  link: "Closes #642"
+  limitations:
+    - "Explicit reliable=false does not converge a drifted custom host when the plan is empty: configuring `reliable` still writes 5 (`true`) or 10 (`false`) when an apply actually runs — if the plan is empty (e.g. `reliable = false` already matches the derived state for a custom value such as 13), the custom value stays until another attribute changes or `reliable` is toggled (documented R2 limitation in the warning text, both schema descriptions/generated docs and the CHANGELOG; lab datum s3-c1-explicit-false-known-limit leg(a))."
+    - "The data source `windows_ntp` has no `announce_flags` attribute: custom-flag visibility (computed attribute + warning) is resource-only, and the data source's `reliable` remains the derived read-only bool (AnnounceFlags == 5)."
+    - "The custom-flags warning repeats on every refresh while the value is custom, by design (suppressed only on Delete-restore, which reinstates the snapshot DWORD verbatim as the resource is removed)."
+  proven_summary: "Proven on LAB 201 -> LAB 203, run 2612310933, commit 2e89f5dbaa833a70211a92b8b9f72eaa0d204875, Terraform 1.16.5: host AnnounceFlags=13 survives an unrelated poll-interval update with reliable unconfigured (s1-c2-custom13-survives, registry oracle 13/2048 after apply); explicit reliable=true writes 5 and explicit reliable=false (forced apply) writes 10 (s2 / s3 leg(b)); custom flags are visible via the computed announce_flags attribute and a warning quoting the value, absent at 5/10 (s1/s2/s3 warning datums + unit Read matrix); every scenario restored and oracle-verified (compared=56), cleanup_final PASS, states empty, leftovers []."
+notes: >-
+  Verdicts rest only on run_report.yaml (first run + corrected rerun +
+  cleanup_final), findings.yaml, test_report.yaml (all rounds incl.
+  review_round_r1_r3), the cited unit test files inspected directly, the
+  retained lab plan JSONs, and the fix diff (97c64eb..2e89f5d: resource_windows_ntp.go
+  + tests + docs/CHANGELOG; announce_flags computed-only on the resource,
+  absent from datasource_windows_ntp.go). Commit messages, audit prose and
+  review prose were not used as proof. The intermediate parser/infra aborts
+  and the first-run blocked S1 are recorded above and in the scenarios list
+  (phase first_run) so the supersession is auditable; closes_allowed is judged
+  on the final clean rerun datums.
