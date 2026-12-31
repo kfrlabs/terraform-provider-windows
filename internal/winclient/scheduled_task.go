@@ -35,6 +35,43 @@ func NewScheduledTaskClient(c *Client) *ScheduledTaskClientImpl {
 	return &ScheduledTaskClientImpl{c: c}
 }
 
+// Reserved-character sets for task identity validation (#640). The
+// ScheduledTasks cmdlets (Get-/Register-/Set-/Unregister-ScheduledTask)
+// accept wildcard patterns in -TaskPath/-TaskName, so * and ? in
+// particular must never reach them as pattern syntax. The path set omits
+// the backslash — it is the segment delimiter, and a segment therefore
+// cannot contain one by construction — while the leaf name is a single
+// segment, so its set includes the backslash (a name is never a
+// multi-segment path). This mirrors the provider schema validators
+// (scheduledTaskPathRe / scheduledTaskNameRe).
+const (
+	scheduledTaskReservedPathChars = `/:*?"<>|`
+	scheduledTaskReservedNameChars = `\/:*?"<>|`
+)
+
+// validateScheduledTaskIdentity rejects a task path or leaf name carrying
+// any Windows-reserved character. It is defence in depth behind the
+// provider's plan-time validators: several entry points bypass them
+// entirely (terraform import IDs, data-source lookups, and state read
+// back from a pre-fix configuration), and all of them converge on the
+// -TaskPath/-TaskName arguments validated here, before any script is
+// built. Only the reserved set is checked — structural format (leading
+// backslash, empty segments) stays the validators' concern, so direct
+// callers passing an empty path keep their existing behaviour.
+func validateScheduledTaskIdentity(taskPath, taskName, id string) error {
+	if strings.ContainsAny(taskPath, scheduledTaskReservedPathChars) {
+		return NewScheduledTaskError(ScheduledTaskErrorInvalidPath,
+			`task path must not contain any of: / : * ? " < > | in any segment: the ScheduledTasks cmdlets treat * and ? in -TaskPath as wildcard patterns, not literal characters.`,
+			nil, map[string]string{"id": id, "path": taskPath})
+	}
+	if strings.ContainsAny(taskName, scheduledTaskReservedNameChars) {
+		return NewScheduledTaskError(ScheduledTaskErrorInvalidInput,
+			`task name must not contain any of: \ / : * ? " < > |`,
+			nil, map[string]string{"id": id, "name": taskName})
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // Read
 // ---------------------------------------------------------------------------
@@ -43,6 +80,9 @@ func NewScheduledTaskClient(c *Client) *ScheduledTaskClientImpl {
 // Returns (nil, nil) when the task is not found (EC-9 drift signal).
 func (c *ScheduledTaskClientImpl) Read(ctx context.Context, id string) (*ScheduledTaskState, error) {
 	taskPath, taskName := splitTaskID(id)
+	if err := validateScheduledTaskIdentity(taskPath, taskName, id); err != nil {
+		return nil, err
+	}
 	script := fmt.Sprintf("Read-TaskState %s %s\n", psQuote(taskName), psQuote(taskPath))
 	resp, err := c.runSTEnvelope(ctx, "read", id, script)
 	if err != nil {
@@ -66,6 +106,13 @@ func (c *ScheduledTaskClientImpl) Read(ctx context.Context, id string) (*Schedul
 // Create implements ScheduledTaskClient.Create.
 func (c *ScheduledTaskClientImpl) Create(ctx context.Context, input ScheduledTaskInput) (*ScheduledTaskState, error) {
 	id := input.Path + input.Name
+
+	// Reject wildcard/reserved identity characters before they reach the
+	// pre-flight Get-ScheduledTask or Register-ScheduledTask -TaskPath
+	// (see validateScheduledTaskIdentity).
+	if err := validateScheduledTaskIdentity(input.Path, input.Name, id); err != nil {
+		return nil, err
+	}
 
 	if input.Principal != nil && input.Principal.Password != nil && strings.ContainsAny(*input.Principal.Password, "\r\n") {
 		return nil, NewScheduledTaskError(ScheduledTaskErrorInvalidInput,
@@ -196,6 +243,12 @@ func (c *ScheduledTaskClientImpl) Update(ctx context.Context, id string, input S
 			nil, map[string]string{"id": id})
 	}
 	taskPath, taskName := splitTaskID(id)
+	// Update addresses the task by the split ID (input.Name/Path are not
+	// used to build the cmdlet calls), so the ID identity is the one to
+	// validate before Set-ScheduledTask -TaskPath.
+	if err := validateScheduledTaskIdentity(taskPath, taskName, id); err != nil {
+		return nil, err
+	}
 
 	var sb strings.Builder
 
@@ -310,6 +363,12 @@ try {
 func (c *ScheduledTaskClientImpl) Delete(ctx context.Context, id string) error {
 	taskPath, taskName := splitTaskID(id)
 
+	// Fail closed before Unregister-ScheduledTask -TaskPath: a wildcard
+	// identity must never be handed to the unregister cmdlet.
+	if err := validateScheduledTaskIdentity(taskPath, taskName, id); err != nil {
+		return err
+	}
+
 	// Builtin guard (ADR-ST-6 / EC-13)
 	if strings.HasPrefix(strings.ToLower(taskPath), `\microsoft\windows\`) {
 		return NewScheduledTaskError(ScheduledTaskErrorBuiltinTask,
@@ -381,6 +440,12 @@ Emit-OK 'deleted'
 // Returns ScheduledTaskErrorNotFound if the task does not exist (EC-11).
 func (c *ScheduledTaskClientImpl) ImportByID(ctx context.Context, id string) (*ScheduledTaskState, error) {
 	taskPath, taskName := splitTaskID(id)
+	// Import IDs are operator-supplied and bypass every schema validator;
+	// reject wildcard segments here so they cannot pattern-match an
+	// unrelated task through Get-ScheduledTask (#640).
+	if err := validateScheduledTaskIdentity(taskPath, taskName, id); err != nil {
+		return nil, err
+	}
 	script := fmt.Sprintf(`
 $_stTask = $null
 try { $_stTask = Get-ScheduledTask -TaskName %s -TaskPath %s -ErrorAction Stop } catch {}

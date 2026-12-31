@@ -61,12 +61,17 @@ func (d *windowsScheduledTaskDataSource) Schema(ctx context.Context, _ datasourc
 				Required: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					// Same leaf-name rules as the resource (#640): without
+					// them a wildcard name would reach Get-ScheduledTask
+					// -TaskName as a pattern instead of naming one task.
+					scheduledTaskNameValidator{},
 				},
 				MarkdownDescription: "Task leaf name.",
 			},
 			"path": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
+				Validators:          []validator.String{scheduledTaskPathValidator{}},
 				MarkdownDescription: `Task folder path. Defaults to "\\".`,
 			},
 			"description": schema.StringAttribute{

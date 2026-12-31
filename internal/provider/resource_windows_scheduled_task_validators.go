@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -49,16 +50,36 @@ func (v scheduledTaskNameValidator) ValidateString(_ context.Context, req valida
 // scheduledTaskPathRe validates the Task Scheduler folder path format.
 // A valid path starts with a backslash and every segment ends with a backslash,
 // e.g. "\" (root) or "\Custom\" or "\Custom\Sub\".
-// Segment content is any non-backslash sequence, allowing Unicode names, digits,
-// spaces, and punctuation — matching the actual Task Scheduler folder name rules.
-// Uses a double-quoted Go string: each `\\\\` produces one literal backslash in the
-// compiled regex pattern, keeping the escape intent transparent.
-var scheduledTaskPathRe = regexp.MustCompile(`^\\([^\\]+\\)*$`)
+// Segment content excludes the Windows-reserved characters the task-name
+// validator already rejects (\/:*?"<>|): the ScheduledTasks cmdlets treat
+// * and ? in -TaskPath as wildcard pattern syntax, so a segment such as
+// "Custom*" would pattern-match unrelated folders instead of naming one.
+// Other content — Unicode names, digits, spaces, and remaining
+// punctuation (e.g. "\Tâches-2026.01\") — is allowed.
+// Uses a raw Go string: each `\\` is one literal backslash in the compiled
+// regex pattern, and the segment class is `[^\\/:*?"<>|]`.
+var scheduledTaskPathRe = regexp.MustCompile(`^\\([^\\/:*?"<>|]+\\)*$`)
+
+// scheduledTaskImportIDValid reports whether an operator-supplied import ID
+// ("<TaskPath><TaskName>", split at the last backslash exactly like the
+// winclient splitTaskID helper) satisfies the same path-segment and
+// leaf-name rules the schema validators enforce on configuration. Import
+// bypasses those validators — the ID is a CLI argument, not config — so
+// ImportState checks it here before the ID can reach
+// Get-ScheduledTask as a wildcard pattern. An ID with no backslash is
+// tolerated as a root-path task name, mirroring splitTaskID.
+func scheduledTaskImportIDValid(id string) bool {
+	taskPath, taskName := "\\", id
+	if idx := strings.LastIndex(id, "\\"); idx >= 0 {
+		taskPath, taskName = id[:idx+1], id[idx+1:]
+	}
+	return scheduledTaskPathRe.MatchString(taskPath) && scheduledTaskNameRe.MatchString(taskName)
+}
 
 type scheduledTaskPathValidator struct{}
 
 func (v scheduledTaskPathValidator) Description(_ context.Context) string {
-	return `task path must start with a backslash and each folder segment must end with a backslash, e.g. "\" or "\Custom\" or "\Custom\Sub\"`
+	return `task path must start with a backslash and each folder segment must end with a backslash and must not contain \ / : * ? " < > | in any segment, e.g. "\" or "\Custom\" or "\Custom\Sub\"`
 }
 func (v scheduledTaskPathValidator) MarkdownDescription(ctx context.Context) string {
 	return v.Description(ctx)
@@ -71,7 +92,7 @@ func (v scheduledTaskPathValidator) ValidateString(_ context.Context, req valida
 	if val != "\\" && !scheduledTaskPathRe.MatchString(val) {
 		resp.Diagnostics.AddAttributeError(req.Path,
 			"Invalid task path",
-			`Task path must start and end with backslash (e.g. "\" or "\Custom\Sub\").`)
+			`Task path must start and end with backslash (e.g. "\" or "\Custom\Sub\") and its segments must not contain any of: \ / : * ? " < > |`)
 	}
 }
 
