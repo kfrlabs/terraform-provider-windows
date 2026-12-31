@@ -12,14 +12,18 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	datasourceschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
 )
@@ -107,15 +111,100 @@ func (d *windowsADGroupMembershipDataSource) Configure(_ context.Context, req da
 	d.client = winclient.NewWindowsADGroupMembershipClient(c)
 }
 
-// Read fetches the current direct members of the group identified by the
-// `group` lookup key from the remote Windows host.
+// Read fetches the current direct members of the group identified by
+// the `group` lookup key from the remote Windows host.
 //
-// STUB (schema-architect skeleton): the implementation lands in the next
-// generation step. It will perform a single Get-ADGroup @__AdCommon
-// -Identity <group> -Properties member,ObjectGUID lookup via the twin
-// client, set id to the group objectGUID (unbraced lowercase) and members
-// to the observed DNs (empty for a group with no direct members), and
-// surface a missing group as an error diagnostic naming the lookup key.
-func (d *windowsADGroupMembershipDataSource) Read(_ context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
-	resp.Diagnostics.AddError("not implemented", "windows_ad_group_membership data source Read is not implemented yet.")
+// The lookup goes through the twin client's Import — not Read: Import
+// performs a single Get-ADGroup @__AdCommon -Identity <group>
+// -Properties member,ObjectGUID lookup that resolves every accepted
+// identity form (DN, objectGUID braced or unbraced, SID,
+// sAMAccountName) and surfaces a missing group as a typed not_found
+// error, whereas the resource Read expects the objectGUID state id
+// and returns (nil, nil) for a missing group (resource refresh
+// semantics: remove from state). A data source must never silently
+// succeed or empty itself for a missing group, so a typed not_found
+// (or a nil state) becomes an error diagnostic naming the `group`
+// lookup key and its value; every other typed AD error
+// (module_missing, permission_denied, server_unreachable,
+// authentication_failed, ...) propagates through the same diagnostic
+// mapping the twin resource uses. Reading changes nothing in AD.
+//
+// The Terraform id is synthesized from the lookup result as the
+// group's objectGUID (unbraced lowercase, the winclient state ID
+// normalised defensively here) — stable across rename/move and
+// equal to the twin resource id for the same group. `members` are
+// the observed DNs exactly as stored in the member attribute (Import
+// returns them verbatim, with no configured forms to preserve); an
+// existing group with no direct members yields a known empty set,
+// never null. The required `group` attribute echoes the configured
+// lookup key verbatim (framework plan consistency for a
+// required-only attribute), and the configured timeouts are
+// preserved (AD cannot return them).
+func (d *windowsADGroupMembershipDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var config windowsADGroupMembershipDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	readTimeout, diags := config.Timeouts.Read(ctx, adGroupMembershipDSDefaultTimeout)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+
+	identity := strings.TrimSpace(config.Group.ValueString())
+	if identity == "" {
+		resp.Diagnostics.AddError(
+			"no lookup key configured",
+			"The group lookup key must be set (a distinguished name, objectGUID, SID or sAMAccountName) to read a windows_ad_group_membership data source.",
+		)
+		return
+	}
+
+	tflog.Debug(ctx, "windows_ad_group_membership data source Read start", map[string]interface{}{
+		"group": identity,
+	})
+
+	st, err := d.client.Import(ctx, identity)
+	if err != nil && !winclient.IsADGroupMembershipError(err, winclient.ADGroupMembershipErrorNotFound) {
+		addADGroupMembershipDiag(&resp.Diagnostics, "Read windows_ad_group_membership data source failed", err)
+		return
+	}
+	if err != nil || st == nil {
+		// Typed not_found from Import (or a nil state) means "no
+		// such group" here — an error diagnostic naming the lookup
+		// key, never a silent removal or an empty success.
+		resp.Diagnostics.AddError(
+			fmt.Sprintf("Data source not found: windows_ad_group_membership group %q", identity),
+			fmt.Sprintf("No Active Directory group found with group %q.", identity),
+		)
+		return
+	}
+
+	members := st.Members
+	if members == nil {
+		members = []string{}
+	}
+	membersSet, sdiags := types.SetValueFrom(ctx, types.StringType, members)
+	resp.Diagnostics.Append(sdiags...)
+	if sdiags.HasError() {
+		membersSet, _ = types.SetValue(types.StringType, []attr.Value{})
+	}
+
+	state := windowsADGroupMembershipDataSourceModel{
+		ID:       types.StringValue(adGroupMembershipNormalizeGUID(st.ID)),
+		Group:    config.Group,
+		Members:  membersSet,
+		Timeouts: config.Timeouts,
+	}
+
+	tflog.Debug(ctx, "windows_ad_group_membership data source Read end", map[string]interface{}{
+		"id":           state.ID.ValueString(),
+		"member_count": len(members),
+	})
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
