@@ -62,6 +62,17 @@ All notable changes to this project will be documented in this file.
   objectGUID, DN, sAMAccountName or SID. Group membership is not managed
   (future #535).
 
+- `windows_ad_group_membership` resource: manages the complete list of
+  direct members of one Active Directory group authoritatively via the
+  RSAT ActiveDirectory module in Windows PowerShell 5.1 (ADR-0015) —
+  `group` (DN/objectGUID/SID/sAMAccountName, ForceNew) and the
+  authoritative `members` set (empty set empties the group). The group
+  object itself is never touched; destroying the resource (or replacing
+  it onto another group) empties the managed group's members. Creating
+  it for a group that already has members fails with a `group_not_empty`
+  error carrying a `terraform import` hint. The Terraform ID is the
+  group objectGUID; import by objectGUID, DN, sAMAccountName or SID.
+
 ### Data Sources
 
 #### Added

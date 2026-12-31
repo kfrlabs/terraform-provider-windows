@@ -12,8 +12,10 @@
 //   - The Terraform ID is the group's objectGUID (unbraced lowercase),
 //     stable across group rename/move. `group` is ForceNew
 //     (RequiresReplace) so pointing the resource at another group
-//     replaces the resource (never deletes the old group's members);
-//     changing only the form/spelling denoting the same objectGUID
+//     replaces the resource (the destroy half empties the previous
+//     group's members, exactly like a destroy; the group object
+//     itself is untouched); changing only the form/spelling denoting
+//     the same objectGUID
 //     must NOT force replacement — ModifyPlan folds such planned
 //     values back to the prior-state value (GUID/DN string-local
 //     equality plus winclient identity resolution for SID/
@@ -130,16 +132,23 @@ func (r *windowsADGroupMembershipResource) Schema(
 			"object itself untouched.\n\n" +
 			"The Terraform resource ID is the managed group's **objectGUID** (unbraced lowercase), " +
 			"stable across group rename/move. `group` forces replacement: pointing the resource at " +
-			"another group replaces the resource (it never deletes the old group's members), while " +
-			"changing only the form/spelling denoting the same group object does not force " +
-			"replacement. `members` is the authoritative member list: out-of-band members are " +
-			"removed on the next apply, and this resource must not be declared twice for the same " +
-			"group.\n\n" +
-			"Creating the resource for a group that already has members fails with a typed error " +
-			"carrying a `terraform import` hint and persists no state, so pre-existing members are " +
-			"never silently adopted or destroyed without a reviewed plan. Destroying the resource " +
-			"removes all currently observed direct members, leaving the group empty; the group " +
-			"object, its SID and its other attributes are untouched.\n\n" +
+			"another group replaces the resource, and the destroy half of the replacement empties " +
+			"the previous group's members exactly like a destroy (the group object itself is " +
+			"untouched), while changing only the form/spelling denoting the same group object " +
+			"does not force replacement. `members` is the authoritative member list: out-of-band " +
+			"members are removed on the next apply, and this resource must not be declared twice " +
+			"for the same group.\n\n" +
+			"Creating the resource for a group that already has members fails with a typed " +
+			"`group_not_empty` error carrying a `terraform import` hint and persists no state, " +
+			"so pre-existing members are never silently adopted or destroyed without a reviewed " +
+			"plan. Destroying the resource removes all currently observed direct members, leaving " +
+			"the group empty; the group object, its SID and its other attributes are untouched. " +
+			"Members that cannot be resolved on the pinned domain controller (foreign security " +
+			"principals, deleted-object DNs) are kept verbatim as DN strings and compared by " +
+			"canonical DN; GUID/SID/sAMAccountName equivalence is not guaranteed for such " +
+			"principals. Time-limited memberships (`-MemberTimeToLive`) are not modelled: they " +
+			"appear as ordinary members (an unconfigured TTL membership is removed like any " +
+			"other out-of-band member) and expire on their own.\n\n" +
 			"**Partial failures:** if an add/remove batch partially applies or a readback fails, " +
 			"the observed member list is persisted with the error (resource tainted), and the next " +
 			"apply re-diffs to convergence (ADR-0012).\n\n" +
@@ -153,7 +162,7 @@ func (r *windowsADGroupMembershipResource) Schema(
 			// ---- Identity ----
 			"group": schema.StringAttribute{
 				Required:    true,
-				Description: "Identity of the managed AD group (-Identity on every cmdlet): distinguished name, objectGUID (braced or unbraced), SID or sAMAccountName, e.g. windows_ad_group.app_admins.id. Get-ADGroup -Identity resolves all four forms in a single lookup (windows_ad_group Import precedent). ForceNew: pointing the resource at another group replaces the resource (never deletes the old group's members). Changing only the form/spelling denoting the same objectGUID must not force replacement: planned values denoting the prior GUID fold back to the prior-state value, and the configured form is preserved in state across refresh.",
+				Description: "Identity of the managed AD group (-Identity on every cmdlet): distinguished name, objectGUID (braced or unbraced), SID or sAMAccountName, e.g. windows_ad_group.app_admins.id. Get-ADGroup -Identity resolves all four forms in a single lookup (windows_ad_group Import precedent). ForceNew: pointing the resource at another group replaces the resource, and the replacement's destroy empties the previous group's members exactly like a destroy (the group object itself is untouched). Changing only the form/spelling denoting the same objectGUID must not force replacement: planned values denoting the prior GUID fold back to the prior-state value, and the configured form is preserved in state across refresh.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -164,7 +173,7 @@ func (r *windowsADGroupMembershipResource) Schema(
 			"members": schema.SetAttribute{
 				Required:    true,
 				ElementType: types.StringType,
-				Description: "Authoritative set (unordered) of direct member identities (-Members): users, groups, computers and service accounts, each as DN, objectGUID (braced or unbraced), SID or sAMAccountName, e.g. windows_ad_user.jdoe.id or windows_ad_group.ops.id. May be empty: an empty set means the group must have no direct members. Identity equivalence is by objectGUID: the configured string is kept in state when it resolves to the same object AD reports, so a second plan is empty for every identity form. WARNING: out-of-band members are removed on the next apply, and this resource must not be declared twice for the same group. Managing privileged groups (e.g. Domain Admins) can lock out access, including the provider service account itself, if the apply removes its own membership or the last admin — adds run before removes, but keep the service account in the configured set for privileged groups. Primary-group membership never appears in the member attribute and is neither shown nor removed here.",
+				Description: "Authoritative set (unordered) of direct member identities (-Members): users, groups, computers and service accounts, each as DN, objectGUID (braced or unbraced), SID or sAMAccountName, e.g. windows_ad_user.jdoe.id or windows_ad_group.ops.id. May be empty: an empty set means the group must have no direct members. Identity equivalence is by objectGUID: the configured string is kept in state when it resolves to the same object AD reports, so a second plan is empty for every identity form. Listing the same object in several forms is de-duplicated by objectGUID before Add, and every configured string is preserved in state. Members that cannot be resolved on the pinned domain controller (foreign security principals, deleted-object DNs) are kept verbatim as DN strings and compared by canonical DN; GUID/SID/sAMAccountName equivalence is not guaranteed for such principals. WARNING: out-of-band members are removed on the next apply, and this resource must not be declared twice for the same group. Managing privileged groups (e.g. Domain Admins) can lock out access, including the provider service account itself, if the apply removes its own membership or the last admin — adds run before removes, but keep the service account in the configured set for privileged groups. Primary-group membership never appears in the member attribute and is neither shown nor removed here.",
 				Validators: []validator.Set{
 					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
 				},
@@ -314,7 +323,7 @@ func adGroupMembershipGUIDValue(s string) (string, bool) {
 				return "", false
 			}
 		default:
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 				return "", false
 			}
 		}
@@ -545,8 +554,7 @@ func (r *windowsADGroupMembershipResource) Update(
 // carries no plan/config, so the delete half of a group-change
 // replacement is indistinguishable from a destroy here and empties
 // the old group exactly like a destroy (spec operations.delete).
-// The "never deletes the old group's members" wording describes the
-// replacement's create side, which never touches the old group.
+// The schema descriptions state this replacement behaviour.
 func (r *windowsADGroupMembershipResource) Delete(
 	ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 ) {

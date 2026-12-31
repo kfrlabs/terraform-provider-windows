@@ -395,7 +395,8 @@ type adGroupMembershipObservedGroup struct {
 
 // parseADGroupMembershipGroupPayload deserialises a
 // Get-ADGroupMembershipData payload.
-func parseADGroupMembershipGroupPayload(op string, data json.RawMessage) (*adGroupMembershipObservedGroup, error) {
+func parseADGroupMembershipGroupPayload(data json.RawMessage) (*adGroupMembershipObservedGroup, error) {
+	op := "read"
 	var p adGroupMembershipGroupPayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return nil, NewADGroupMembershipError(ADGroupMembershipErrorUnknown,
@@ -426,7 +427,8 @@ type adGroupMembershipResolvePayload struct {
 
 // parseADGroupMembershipResolvePayload deserialises the resolution
 // payload. The DN is required; the GUID is normalised when present.
-func parseADGroupMembershipResolvePayload(op string, data json.RawMessage) (ADGroupMembershipResolvedIdentity, error) {
+func parseADGroupMembershipResolvePayload(data json.RawMessage) (ADGroupMembershipResolvedIdentity, error) {
+	op := "resolve_identity"
 	var p adGroupMembershipResolvePayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return ADGroupMembershipResolvedIdentity{}, NewADGroupMembershipError(ADGroupMembershipErrorUnknown,
@@ -534,9 +536,9 @@ func adGroupMembershipDiff(observed []string, desired []adGroupMembershipResolve
 	return missing, extras
 }
 
-// adGroupMembershipResolvedDNs projects resolved members to the DNs
-// handed to Add-ADGroupMember.
-func adGroupMembershipResolvedDNs(members []adGroupMembershipResolvedMember) []string {
+// adGroupMembershipResolvedMemberDNList projects resolved members to
+// the DNs handed to Add-ADGroupMember.
+func adGroupMembershipResolvedMemberDNList(members []adGroupMembershipResolvedMember) []string {
 	out := make([]string, 0, len(members))
 	for _, m := range members {
 		out = append(out, m.dn)
@@ -586,7 +588,7 @@ func adGroupMembershipReadbackMismatchError(groupID string, missing []adGroupMem
 		nil, map[string]string{
 			"phase":           "readback",
 			"group":           groupID,
-			"missing_members": strings.Join(adGroupMembershipResolvedDNs(missing), ","),
+			"missing_members": strings.Join(adGroupMembershipResolvedMemberDNList(missing), ","),
 			"extra_members":   strings.Join(extras, ","),
 		})
 }
@@ -621,7 +623,7 @@ func (a *ADGroupMembershipClientImpl) readGroupMembership(ctx context.Context, i
 	if aerr != nil {
 		return nil, aerr
 	}
-	return parseADGroupMembershipGroupPayload("read", resp.Data)
+	return parseADGroupMembershipGroupPayload(resp.Data)
 }
 
 // resolveIdentityRaw is the shared identity resolution: DN/GUID via
@@ -637,7 +639,7 @@ func (a *ADGroupMembershipClientImpl) resolveIdentityRaw(ctx context.Context, id
 	if aerr != nil {
 		return ADGroupMembershipResolvedIdentity{}, aerr
 	}
-	resolved, err := parseADGroupMembershipResolvePayload("resolve_identity", resp.Data)
+	resolved, err := parseADGroupMembershipResolvePayload(resp.Data)
 	if err != nil {
 		return ADGroupMembershipResolvedIdentity{}, asADGroupMembershipError(err)
 	}
@@ -756,12 +758,12 @@ func (a *ADGroupMembershipClientImpl) Create(ctx context.Context, input ADGroupM
 		return adGroupMembershipBuildState(observed, resolved, input.Group), nil
 	}
 
-	addDNs := adGroupMembershipResolvedDNs(deduped)
-	if _, aerr := a.runADGroupMembershipEnvelope(ctx, "add_members", buildADGroupMembershipAddBody(observed.id, addDNs)); aerr != nil {
+	addDNList := adGroupMembershipResolvedMemberDNList(deduped)
+	if _, aerr := a.runADGroupMembershipEnvelope(ctx, "add_members", buildADGroupMembershipAddBody(observed.id, addDNList)); aerr != nil {
 		cause := adGroupMembershipErrWithContext(aerr, map[string]string{
 			"phase":   "add",
 			"group":   observed.id,
-			"members": strings.Join(addDNs, ","),
+			"members": strings.Join(addDNList, ","),
 		})
 		return a.observedMembershipOrErr(ctx, observed.id, resolved, input.Group, cause)
 	}
@@ -841,12 +843,12 @@ func (a *ADGroupMembershipClientImpl) Update(ctx context.Context, id string, pri
 	mutated := false
 	if len(missing) > 0 {
 		mutated = true
-		addDNs := adGroupMembershipResolvedDNs(missing)
-		if _, aerr := a.runADGroupMembershipEnvelope(ctx, "add_members", buildADGroupMembershipAddBody(guid, addDNs)); aerr != nil {
+		addDNList := adGroupMembershipResolvedMemberDNList(missing)
+		if _, aerr := a.runADGroupMembershipEnvelope(ctx, "add_members", buildADGroupMembershipAddBody(guid, addDNList)); aerr != nil {
 			cause := adGroupMembershipErrWithContext(aerr, map[string]string{
 				"phase":   "add",
 				"group":   guid,
-				"members": strings.Join(addDNs, ","),
+				"members": strings.Join(addDNList, ","),
 			})
 			return a.observedMembershipOrErr(ctx, guid, resolved, groupForm, cause)
 		}

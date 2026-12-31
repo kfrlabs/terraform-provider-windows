@@ -139,7 +139,6 @@ const adGroupMembershipTestAliceDN = "CN=Alice,OU=People,DC=lab,DC=priv"
 const adGroupMembershipTestAliceGUID = "a1b2c3d4-4444-5555-6666-777788889999"
 const adGroupMembershipTestAliceSAM = "alice"
 const adGroupMembershipTestBobDN = "CN=Bob,OU=People,DC=lab,DC=priv"
-const adGroupMembershipTestBobSAM = "bob"
 
 func adGroupMembershipTestSchema(t *testing.T) rschema.Schema {
 	t.Helper()
@@ -247,17 +246,6 @@ func agmSortedMembers(t *testing.T, ctx context.Context, m windowsADGroupMembers
 	return out
 }
 
-func agmModelFromRaw(t *testing.T, raw tftypes.Value) windowsADGroupMembershipModel {
-	t.Helper()
-	s := adGroupMembershipTestSchema(t)
-	st := tfsdk.State{Schema: s, Raw: raw}
-	var m windowsADGroupMembershipModel
-	if diags := st.Get(context.Background(), &m); diags.HasError() {
-		t.Fatalf("Get model: %v", diags)
-	}
-	return m
-}
-
 // ---------------------------------------------------------------------------
 // Metadata + schema shape
 // ---------------------------------------------------------------------------
@@ -291,11 +279,17 @@ func TestADGroupMembershipSchema_HasAllAttributes(t *testing.T) {
 	}
 	// Spec hazard documentation: privileged-group lockout + primary group
 	// invisibility must be documented in the schema descriptions.
-	groupAttr := s.Attributes["group"].(rschema.StringAttribute)
+	groupAttr, ok := s.Attributes["group"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("group is %T, want StringAttribute", s.Attributes["group"])
+	}
 	if !strings.Contains(groupAttr.Description, "ForceNew") {
 		t.Error("group description must document ForceNew replacement semantics")
 	}
-	membersAttr := s.Attributes["members"].(rschema.SetAttribute)
+	membersAttr, ok := s.Attributes["members"].(rschema.SetAttribute)
+	if !ok {
+		t.Fatalf("members is %T, want SetAttribute", s.Attributes["members"])
+	}
 	for _, want := range []string{"Domain Admins", "lock out", "Primary-group"} {
 		if !strings.Contains(membersAttr.Description, want) {
 			t.Errorf("members description must document the hazard %q:\n%s", want, membersAttr.Description)
@@ -375,7 +369,10 @@ func TestADGroupMembershipSchema_Shape(t *testing.T) {
 
 func TestADGroupMembershipSchema_Validators(t *testing.T) {
 	s := adGroupMembershipTestSchema(t)
-	groupAttr := s.Attributes["group"].(rschema.StringAttribute)
+	groupAttr, ok := s.Attributes["group"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("group is %T, want StringAttribute", s.Attributes["group"])
+	}
 
 	runGroup := func(val types.String) diag.Diagnostics {
 		req := validator.StringRequest{
@@ -396,7 +393,10 @@ func TestADGroupMembershipSchema_Validators(t *testing.T) {
 		t.Errorf("non-empty group must pass: %v", d)
 	}
 
-	membersAttr := s.Attributes["members"].(rschema.SetAttribute)
+	membersAttr, ok := s.Attributes["members"].(rschema.SetAttribute)
+	if !ok {
+		t.Fatalf("members is %T, want SetAttribute", s.Attributes["members"])
+	}
 	runMembers := func(val types.Set) diag.Diagnostics {
 		req := validator.SetRequest{
 			Path:           path.Root("members"),

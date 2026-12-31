@@ -45,7 +45,6 @@ const adGroupMembershipTestAliceSAM = "alice"
 
 const adGroupMembershipTestBobDN = "CN=Bob,OU=People,DC=lab,DC=priv"
 const adGroupMembershipTestBobGUID = "c2d3e4f5-5555-6666-7777-888899990000"
-const adGroupMembershipTestBobSID = "S-1-5-21-111-222-333-1106"
 const adGroupMembershipTestBobSAM = "bob"
 
 const adGroupMembershipTestCarolDN = "CN=Carol,OU=People,DC=lab,DC=priv"
@@ -315,7 +314,7 @@ func TestParseADGroupMembershipMembersShapes(t *testing.T) {
 }
 
 func TestParseADGroupMembershipGroupPayload(t *testing.T) {
-	st, err := parseADGroupMembershipGroupPayload("read", json.RawMessage(
+	st, err := parseADGroupMembershipGroupPayload(json.RawMessage(
 		`{"object_guid":"{B2C3D4E5-1111-2222-3333-444455556677}","distinguished_name":"CN=AppAdmins,OU=Groups,DC=lab,DC=priv","members":["CN=Alice,DC=lab"]}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -330,21 +329,21 @@ func TestParseADGroupMembershipGroupPayload(t *testing.T) {
 		t.Errorf("members = %v", st.members)
 	}
 
-	if _, err := parseADGroupMembershipGroupPayload("read", json.RawMessage(`not json`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
+	if _, err := parseADGroupMembershipGroupPayload(json.RawMessage(`not json`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
 		t.Errorf("bad JSON err = %v, want unknown", err)
 	}
-	if _, err := parseADGroupMembershipGroupPayload("read", json.RawMessage(
+	if _, err := parseADGroupMembershipGroupPayload(json.RawMessage(
 		`{"object_guid":"","distinguished_name":"CN=X,DC=lab","members":[]}`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
 		t.Errorf("empty guid err = %v, want unknown", err)
 	}
-	if _, err := parseADGroupMembershipGroupPayload("read", json.RawMessage(
+	if _, err := parseADGroupMembershipGroupPayload(json.RawMessage(
 		`{"object_guid":"b2c3d4e5-1111-2222-3333-444455556677","distinguished_name":"CN=X,DC=lab","members":42}`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
 		t.Errorf("bad members err = %v, want unknown", err)
 	}
 }
 
 func TestParseADGroupMembershipResolvePayload(t *testing.T) {
-	got, err := parseADGroupMembershipResolvePayload("resolve_identity", json.RawMessage(
+	got, err := parseADGroupMembershipResolvePayload(json.RawMessage(
 		`{"distinguished_name":"CN=Alice,DC=lab","object_guid":"{A1B2C3D4-4444-5555-6666-777788889999}"}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
@@ -352,11 +351,11 @@ func TestParseADGroupMembershipResolvePayload(t *testing.T) {
 	if got.ObjectGUID != adGroupMembershipTestAliceGUID {
 		t.Errorf("ObjectGUID = %q, want normalized %q", got.ObjectGUID, adGroupMembershipTestAliceGUID)
 	}
-	if _, err := parseADGroupMembershipResolvePayload("resolve_identity", json.RawMessage(
+	if _, err := parseADGroupMembershipResolvePayload(json.RawMessage(
 		`{"distinguished_name":"","object_guid":"x"}`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
 		t.Errorf("empty DN err = %v, want unknown", err)
 	}
-	if _, err := parseADGroupMembershipResolvePayload("resolve_identity", json.RawMessage(`{`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
+	if _, err := parseADGroupMembershipResolvePayload(json.RawMessage(`{`)); !errors.Is(err, ErrADGroupMembershipUnknown) {
 		t.Errorf("bad JSON err = %v, want unknown", err)
 	}
 }
