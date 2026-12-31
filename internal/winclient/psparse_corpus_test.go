@@ -1264,8 +1264,12 @@ Emit-OK ($readBack)
 		{Name: "representative/iis_binding_update", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: BoolPtr(true)}
 			// #632 Update miniature: mirrors the real Update $mine capture,
-			// hostile-getter guard and https-gated $NewFlags derivation/fold
-			// (verbatim from the Update script), followed by the shared
+			// hostile-getter guard, the pre-recovery $OldFlagsThrewOrig
+			// capture and $ResolveOldPair trigger (#632 review F1:
+			// pre-recovery flags-threw leg plus hash/store-threw flip arms;
+			// the resolution block itself is omitted) and the https-gated
+			// $NewFlags derivation/fold (verbatim from the Update script),
+			// followed by the shared
 			// SSL pre-check and the three $NewFlags consumers (cmdlet
 			// re-add, XML fallback insert, verification default). The
 			// scan fragment is the real production const, so the
@@ -1289,6 +1293,9 @@ $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
 $OldFlagsThrew = [bool]$mine.ssl_flags_threw
+$OldHashThrew = [bool]$mine.cert_hash_threw
+$OldStoreThrew = [bool]$mine.cert_store_threw
+$OldFlagsThrewOrig = $OldFlagsThrew
 if ($Protocol -eq 'https' -and $OldFlagsThrew) {
   $ofFound = $false
   $ofValue = 0
@@ -1326,6 +1333,9 @@ if ($Protocol -eq 'https' -and $OldFlagsThrew) {
   if ($SslFlags -lt 0) { $NewSni = $OldSni }
   $OldFlagsThrew = $false
 }
+$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)
+$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))
+$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))
 if ($Protocol -ne 'https') {
   if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }
 } elseif ($SslFlags -lt 0) {
