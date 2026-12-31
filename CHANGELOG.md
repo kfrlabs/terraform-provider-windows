@@ -70,6 +70,24 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_scheduled_task` (#640): `path` segments now reject the
+  Windows-reserved characters `\ / : * ? " < > |` at plan time, and
+  the twin data source gains the same `path` and `name` validators
+  as the resource. Previously a segment such as `\Custom*\` passed
+  validation and reached the ScheduledTasks cmdlets, which treat
+  `*` and `?` in `-TaskPath`/`-TaskName` as wildcard patterns rather
+  than literal characters, so a lookup could match an unrelated
+  folder or task. The same reserved-character check now guards
+  `terraform import` IDs (which bypass schema validators) and, as
+  defence in depth, the winclient Read/Create/Update/Delete/
+  ImportByID entry points, before any PowerShell script runs.
+  One tightening for the data source: an explicit `path = ""` now
+  fails plan validation instead of coercing to `"\"`, while omitting
+  `path` or using `"\"` is unchanged. Other valid inputs are
+  unchanged — the root path `\`, nested folders,
+  and names/segments with spaces, dots or Unicode still validate,
+  and a real Task Scheduler folder or task name cannot contain
+  these characters, so no existing host object is affected.
 - `windows_service`, `windows_scheduled_task` (#639): a configured
   `name` whose casing differs only by case from the prior state
   spelling (and, for `windows_scheduled_task`, a `path` differing

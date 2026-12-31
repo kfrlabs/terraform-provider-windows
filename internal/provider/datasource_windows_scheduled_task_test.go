@@ -17,7 +17,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	dsschema "github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/kfrlabs/terraform-provider-windows/internal/winclient"
@@ -498,5 +501,108 @@ func TestSTDataSourceRead_BoundedByTimeouts(t *testing.T) {
 				t.Errorf("Read deadline in %v, want (0, %v]", remaining, tc.want)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Schema identity validators (issue #640): the twin data source must carry
+// the same path/name validators as the resource, so a wildcard lookup can
+// never reach Get-ScheduledTask -TaskPath/-TaskName as a pattern.
+// ---------------------------------------------------------------------------
+
+func stDSStringAttr(t *testing.T, name string) dsschema.StringAttribute {
+	t.Helper()
+	ds := &windowsScheduledTaskDataSource{}
+	resp := &datasource.SchemaResponse{}
+	ds.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	attr, ok := resp.Schema.Attributes[name].(dsschema.StringAttribute)
+	if !ok {
+		t.Fatalf("%s: expected dsschema.StringAttribute, got %T", name, resp.Schema.Attributes[name])
+	}
+	return attr
+}
+
+func stDSAttrAccepted(t *testing.T, a dsschema.StringAttribute, value string) bool {
+	t.Helper()
+	resp := &validator.StringResponse{}
+	for _, v := range a.Validators {
+		v.ValidateString(context.Background(), validator.StringRequest{
+			ConfigValue: types.StringValue(value),
+		}, resp)
+	}
+	return !resp.Diagnostics.HasError()
+}
+
+// TestSTDataSource_Schema_PathValidatorRejectsReservedChars_Issue640 is a
+// schema-level test: it pulls the validators off the data-source schema
+// itself (not the shared validator type directly), so removing the wiring
+// from datasource_windows_scheduled_task.go fails this test.
+func TestSTDataSource_Schema_PathValidatorRejectsReservedChars_Issue640(t *testing.T) {
+	pathAttr := stDSStringAttr(t, "path")
+
+	found := false
+	for _, v := range pathAttr.Validators {
+		if _, ok := v.(scheduledTaskPathValidator); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("data source path attribute must carry scheduledTaskPathValidator (issue #640)")
+	}
+
+	for _, p := range []string{`\`, `\Custom\`, `\Custom Sub\`, `\Tâches-2026.01\`} {
+		if !stDSAttrAccepted(t, pathAttr, p) {
+			t.Errorf("data source path %q should validate", p)
+		}
+	}
+	// O3 (review R2, #640): an explicitly known empty path is rejected
+	// by the schema validator; only null/unknown (omitted
+	// Optional+Computed path) skip validation — see below.
+	if stDSAttrAccepted(t, pathAttr, "") {
+		t.Error("data source path \"\" (explicitly known empty string) should be rejected (O3, issue #640)")
+	}
+	for _, p := range []string{`\Custom*\`, `\?\`, `\A:B\`, `\A|B\`, `\A<B>\`, `\A>B\`, `\A"B\`, `\A/B\`} {
+		if stDSAttrAccepted(t, pathAttr, p) {
+			t.Errorf("data source path %q with reserved character should be rejected", p)
+		}
+	}
+	// Null/unknown config values are unchanged: the shared
+	// scheduledTaskPathValidator early-returns on them, so an omitted
+	// Optional+Computed path is not rejected at plan time.
+	for _, cfg := range []types.String{types.StringNull(), types.StringUnknown()} {
+		resp := &validator.StringResponse{}
+		for _, v := range pathAttr.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				ConfigValue: cfg,
+			}, resp)
+		}
+		if resp.Diagnostics.HasError() {
+			t.Errorf("data source path with null/unknown config value should skip validation, got: %v", resp.Diagnostics)
+		}
+	}
+}
+
+func TestSTDataSource_Schema_NameValidatorRejectsReservedChars_Issue640(t *testing.T) {
+	nameAttr := stDSStringAttr(t, "name")
+
+	found := false
+	for _, v := range nameAttr.Validators {
+		if _, ok := v.(scheduledTaskNameValidator); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("data source name attribute must carry scheduledTaskNameValidator (issue #640)")
+	}
+
+	for _, n := range []string{"MyTask", "My Task.2026", "Tâches-2026.01"} {
+		if !stDSAttrAccepted(t, nameAttr, n) {
+			t.Errorf("data source name %q should validate", n)
+		}
+	}
+	for _, n := range []string{`My*Task`, `My?Task`, `A:B`, `A|B`, `A<B>`, `A"B`, `A/B`, `A\B`} {
+		if stDSAttrAccepted(t, nameAttr, n) {
+			t.Errorf("data source name %q with reserved character should be rejected", n)
+		}
 	}
 }

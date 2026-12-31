@@ -156,7 +156,7 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{scheduledTaskNameValidator{}},
-				MarkdownDescription: "Task leaf name. No backslash; max 238 chars. **ForceNew**. Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.",
+				MarkdownDescription: "Task leaf name (a single segment). Must not contain any of: \\ / : * ? \" < > |; max 238 chars. **ForceNew**. Case-insensitive matching host-side; `id` carries the canonical host casing, while `name` preserves the configured/state spelling when it matches the host name case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.",
 			},
 			"path": schema.StringAttribute{
 				Optional:            true,
@@ -164,7 +164,7 @@ func (r *windowsScheduledTaskResource) Schema(ctx context.Context, _ resource.Sc
 				Default:             stringdefault.StaticString("\\"),
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{scheduledTaskPathValidator{}},
-				MarkdownDescription: `Task folder path (starts and ends with "\"). Defaults to "\". **ForceNew**. Case-insensitive matching host-side; ` + "`id`" + ` carries the canonical host casing, while ` + "`path`" + ` preserves the configured/state spelling when it matches the host path case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.`,
+				MarkdownDescription: `Task folder path (starts and ends with "\"). Each folder segment must not contain any of: \ / : * ? " < > |. Defaults to "\". **ForceNew**. Case-insensitive matching host-side; ` + "`id`" + ` carries the canonical host casing, while ` + "`path`" + ` preserves the configured/state spelling when it matches the host path case-insensitively, so a case-only spelling on its own (with no other attribute changing) never forces replacement.`,
 			},
 			"description": schema.StringAttribute{
 				Optional:            true,

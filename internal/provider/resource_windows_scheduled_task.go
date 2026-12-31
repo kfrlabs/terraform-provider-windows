@@ -492,6 +492,20 @@ func (r *windowsScheduledTaskResource) Delete(ctx context.Context, req resource.
 func (r *windowsScheduledTaskResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	id := req.ID
 
+	// The import ID is an operator-supplied CLI argument, so it never
+	// passes the schema validators that guard plan-time `path`/`name`
+	// config (#640): without this check a wildcard segment such as
+	// "\Custom*\MyTask" would reach Get-ScheduledTask -TaskPath as a
+	// pattern and could adopt an unrelated task. Reject it here, before
+	// any host call; the winclient guard is the defence-in-depth backstop
+	// for callers that bypass the provider layer. The summary/detail
+	// wording mirrors the name/path validators.
+	if !scheduledTaskImportIDValid(id) {
+		resp.Diagnostics.AddError("Invalid scheduled task ID",
+			fmt.Sprintf("Import ID %q must be a composite ID <TaskPath><TaskName> (e.g. \\MyTask or \\Custom\\MyTask) whose path segments and task name must not contain any of: \\ / : * ? \" < > |", id))
+		return
+	}
+
 	if r.stClient == nil {
 		resp.Diagnostics.AddError("Provider not configured",
 			"ImportState needs a configured provider client. Configure the windows provider (or WINDOWS_* environment) and retry the import.")
