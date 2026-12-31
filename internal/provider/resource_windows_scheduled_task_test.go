@@ -63,6 +63,7 @@ type fakeSTClient struct {
 	deleteErr   error
 	importOut   *winclient.ScheduledTaskState
 	importErr   error
+	importCalls int
 }
 
 func (f *fakeSTClient) Create(_ context.Context, _ winclient.ScheduledTaskInput) (*winclient.ScheduledTaskState, error) {
@@ -78,6 +79,7 @@ func (f *fakeSTClient) Update(_ context.Context, _ string, in winclient.Schedule
 }
 func (f *fakeSTClient) Delete(_ context.Context, _ string) error { return f.deleteErr }
 func (f *fakeSTClient) ImportByID(_ context.Context, _ string) (*winclient.ScheduledTaskState, error) {
+	f.importCalls++
 	return f.importOut, f.importErr
 }
 
@@ -384,6 +386,200 @@ func TestScheduledTaskPathValidator_Null(t *testing.T) {
 	}, resp)
 	if resp.Diagnostics.HasError() {
 		t.Error("null value should not be rejected by path validator")
+	}
+}
+
+// TestScheduledTaskPathValidator_ReservedChars_Issue640 pins C1: every
+// Windows-reserved character (* ? : " < > | and / inside a segment) is
+// rejected in any path segment, because the ScheduledTasks cmdlets treat
+// -TaskPath values as wildcard patterns. Exercises the real validator
+// (ValidateString), not the regex literal alone.
+func TestScheduledTaskPathValidator_ReservedChars_Issue640(t *testing.T) {
+	valid := []string{
+		`\`,
+		`\Custom\`,
+		`\Custom Sub\`,
+		`\Tâches-2026.01\`,
+		`\Custom\Sub Folder\`,
+	}
+	invalid := []string{
+		`\Custom*\`,
+		`\?\`,
+		`\*\`,
+		`\A:B\`,
+		`\A|B\`,
+		`\A<B>\`,
+		`\A>B\`,
+		`\A"B\`,
+		`\A/B\`, // forward slash inside a segment is not a separator
+		`\Custom\Bad*\`,
+		`\Custom\?Sub\`,
+	}
+	v := scheduledTaskPathValidator{}
+	for _, p := range valid {
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{
+			ConfigValue: types.StringValue(p),
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("valid path %q rejected: %v", p, resp.Diagnostics)
+		}
+	}
+	for _, p := range invalid {
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{
+			ConfigValue: types.StringValue(p),
+		}, resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("path %q with reserved character should be rejected", p)
+		}
+	}
+}
+
+// TestScheduledTaskPathValidator_ErrorMessageNamesReservedChars_Issue640
+// pins C2: the rejection diagnostic (and the validator Description) names
+// the reserved characters, mirroring the name validator's wording.
+func TestScheduledTaskPathValidator_ErrorMessageNamesReservedChars_Issue640(t *testing.T) {
+	const reservedList = `\ / : * ? " < > |`
+	const mirrorPhrase = `must not contain any of: \ / : * ? " < > |`
+
+	v := scheduledTaskPathValidator{}
+	resp := &validator.StringResponse{}
+	v.ValidateString(context.Background(), validator.StringRequest{
+		ConfigValue: types.StringValue(`\Custom*\`),
+	}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("wildcard path should be rejected")
+	}
+	d := resp.Diagnostics[0]
+	if d.Summary() != "Invalid task path" {
+		t.Errorf("summary = %q, want %q", d.Summary(), "Invalid task path")
+	}
+	if !strings.Contains(d.Detail(), mirrorPhrase) {
+		t.Errorf("detail must mirror the name validator wording and name the reserved characters %q, got: %q", reservedList, d.Detail())
+	}
+	if desc := v.Description(context.Background()); !strings.Contains(desc, reservedList) {
+		t.Errorf("validator Description must name the reserved characters %q, got: %q", reservedList, desc)
+	}
+
+	// The name validator uses the same reserved-character phrase; assert
+	// both messages carry it so the two wordings cannot drift apart.
+	nv := scheduledTaskNameValidator{}
+	nresp := &validator.StringResponse{}
+	nv.ValidateString(context.Background(), validator.StringRequest{
+		ConfigValue: types.StringValue("Task*Name"),
+	}, nresp)
+	if !nresp.Diagnostics.HasError() {
+		t.Fatal("wildcard name should be rejected")
+	}
+	if !strings.Contains(nresp.Diagnostics[0].Detail(), mirrorPhrase) {
+		t.Errorf("name detail must contain %q, got: %q", mirrorPhrase, nresp.Diagnostics[0].Detail())
+	}
+}
+
+// TestScheduledTaskNameValidator_AllowsSpacesDotsUnicode_Issue640 is the
+// regression guard that tightening the path validator did not change
+// name-validator behaviour for legitimate names.
+func TestScheduledTaskNameValidator_AllowsSpacesDotsUnicode_Issue640(t *testing.T) {
+	valid := []string{
+		"My Task 2026.01",
+		"Backup Daily.2026",
+		"Tâches-2026.01",
+		"τάσκ backup.2026",
+	}
+	v := scheduledTaskNameValidator{}
+	for _, name := range valid {
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{
+			ConfigValue: types.StringValue(name),
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("valid name %q rejected: %v", name, resp.Diagnostics)
+		}
+	}
+}
+
+// TestSTResource_ImportState_RejectsWildcardID_Issue640 pins the
+// ImportState guard added by the #640 fix: an import ID carrying a
+// wildcard/reserved character in a path segment or the leaf name is
+// rejected before any host call (fake ImportByID must stay at zero calls).
+func TestSTResource_ImportState_RejectsWildcardID_Issue640(t *testing.T) {
+	ctx := context.Background()
+	r0 := &windowsScheduledTaskResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r0.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+
+	invalidIDs := []string{
+		`\Custom*\MyTask`,
+		`\?\MyTask`,
+		`\Custom\My*Task`,
+		`\Custom\My?Task`,
+		`\A:B\MyTask`,
+		`\Custom\My|Task`,
+		`\A<B>\MyTask`,
+		`\Custom\My"Task`,
+		`\A/B\MyTask`,
+		`My*Task`, // no separator: wildcard leaf at root
+	}
+	for _, id := range invalidIDs {
+		t.Run(id, func(t *testing.T) {
+			fake := &fakeSTClient{importOut: minimalSTState("MyTask", `\`)}
+			r := &windowsScheduledTaskResource{stClient: fake}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
+			r.ImportState(ctx, resource.ImportStateRequest{ID: id}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatalf("import ID %q should be rejected, got no error", id)
+			}
+			if fake.importCalls != 0 {
+				t.Errorf("ImportByID called %d times for rejected ID %q, want 0 (rejection must precede any host call)", fake.importCalls, id)
+			}
+			if !strings.Contains(resp.Diagnostics[0].Detail(), `\ / : * ? " < > |`) {
+				t.Errorf("import rejection must name the reserved characters, got: %q", resp.Diagnostics[0].Detail())
+			}
+		})
+	}
+}
+
+// TestSTResource_ImportState_AcceptsWellFormedID_Issue640 pins the other
+// half of the guard: well-formed IDs (root, nested, spaces/dots/Unicode,
+// and the separator-less root form splitTaskID tolerates) still import
+// through the fake client exactly once.
+func TestSTResource_ImportState_AcceptsWellFormedID_Issue640(t *testing.T) {
+	ctx := context.Background()
+	r0 := &windowsScheduledTaskResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r0.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+
+	cases := []struct {
+		id    string
+		state *winclient.ScheduledTaskState
+	}{
+		{`\MyTask`, minimalSTState("MyTask", `\`)},
+		{`\Custom\MyTask`, minimalSTState("MyTask", `\Custom\`)},
+		{`\Custom Sub\My Task.2026`, minimalSTState("My Task.2026", `\Custom Sub\`)},
+		{`\Tâches-2026.01\Tâches-2026.01`, minimalSTState("Tâches-2026.01", `\Tâches-2026.01\`)},
+		{`MyTask`, minimalSTState("MyTask", `\`)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			fake := &fakeSTClient{importOut: tc.state}
+			r := &windowsScheduledTaskResource{stClient: fake}
+			resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: schemaResp.Schema}}
+			r.ImportState(ctx, resource.ImportStateRequest{ID: tc.id}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("well-formed import ID %q rejected: %v", tc.id, resp.Diagnostics)
+			}
+			if fake.importCalls != 1 {
+				t.Errorf("ImportByID calls = %d, want 1", fake.importCalls)
+			}
+			var m windowsScheduledTaskModel
+			if d := resp.State.Get(ctx, &m); d.HasError() {
+				t.Fatalf("imported State.Get: %v", d)
+			}
+			if want := tc.state.Path + tc.state.Name; m.ID.ValueString() != want {
+				t.Errorf("imported id = %q, want %q", m.ID.ValueString(), want)
+			}
+		})
 	}
 }
 

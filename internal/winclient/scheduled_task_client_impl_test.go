@@ -2046,3 +2046,215 @@ func TestScheduledTaskRead_ErrEnvelopeNotAbsence_Issue626(t *testing.T) {
 		t.Errorf("error kind = %v, want unknown (%v)", err, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Identity guard (issue #640): validateScheduledTaskIdentity must reject
+// wildcard/reserved characters BEFORE any PowerShell script runs, on every
+// public entry point. The counting stub is the behavioural proof: a
+// rejection that still built/ran a script would increment calls.
+// ---------------------------------------------------------------------------
+
+func TestValidateScheduledTaskIdentity_Issue640(t *testing.T) {
+	for _, p := range []string{`\`, `\Custom\`, `\Custom Sub\`, `\Tâches-2026.01\`} {
+		if err := validateScheduledTaskIdentity(p, "MyTask", p+"MyTask"); err != nil {
+			t.Errorf("valid path %q rejected: %v", p, err)
+		}
+	}
+	for _, n := range []string{"MyTask", "My Task.2026", "Tâches-2026.01"} {
+		if err := validateScheduledTaskIdentity(`\`, n, `\`+n); err != nil {
+			t.Errorf("valid name %q rejected: %v", n, err)
+		}
+	}
+	for _, bad := range []string{`*`, `?`, `:`, `"`, `<`, `>`, `|`, `/`} {
+		p := `\A` + bad + `B\`
+		err := validateScheduledTaskIdentity(p, "MyTask", p+"MyTask")
+		if err == nil {
+			t.Errorf("path %q should be rejected", p)
+			continue
+		}
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidPath) {
+			t.Errorf("path %q: error kind = %v, want invalid_path", p, err)
+		}
+		if !strings.Contains(err.Error(), "must not contain any of") {
+			t.Errorf("path %q: error must name the reserved set, got: %v", p, err)
+		}
+	}
+	for _, bad := range []string{`\`, `/`, `:`, `*`, `?`, `"`, `<`, `>`, `|`} {
+		n := "A" + bad + "B"
+		err := validateScheduledTaskIdentity(`\`, n, `\`+n)
+		if err == nil {
+			t.Errorf("name %q should be rejected", n)
+			continue
+		}
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidInput) {
+			t.Errorf("name %q: error kind = %v, want invalid_input", n, err)
+		}
+	}
+}
+
+func TestSTRead_RejectsWildcardIdentityBeforeScript_Issue640(t *testing.T) {
+	cases := []struct {
+		id   string
+		kind ScheduledTaskErrorKind
+	}{
+		{`\Custom*\MyTask`, ScheduledTaskErrorInvalidPath},
+		{`\?\MyTask`, ScheduledTaskErrorInvalidPath},
+		{`\A:B\MyTask`, ScheduledTaskErrorInvalidPath},
+		{`\A/B\MyTask`, ScheduledTaskErrorInvalidPath},
+		{`\Custom\My*Task`, ScheduledTaskErrorInvalidInput},
+		{`\My?Task`, ScheduledTaskErrorInvalidInput},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			impl := newSTTestClient(t)
+			calls := 0
+			defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				calls++
+				return buildMinimalPayloadJSON(t, "MyTask", `\`), "", nil
+			})()
+			state, err := impl.Read(context.Background(), tc.id)
+			if err == nil {
+				t.Fatalf("Read(%q) should be rejected, got state %+v", tc.id, state)
+			}
+			if state != nil {
+				t.Errorf("state = %+v, want nil alongside the rejection", state)
+			}
+			if !IsScheduledTaskError(err, tc.kind) {
+				t.Errorf("Read(%q) error kind = %v, want %q", tc.id, err, tc.kind)
+			}
+			if calls != 0 {
+				t.Errorf("script ran %d times for rejected Read(%q), want 0 (guard must precede any script)", calls, tc.id)
+			}
+		})
+	}
+}
+
+func TestSTCreate_RejectsWildcardIdentityBeforeScript_Issue640(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		task string
+		kind ScheduledTaskErrorKind
+	}{
+		{"wildcard path", `\Custom*\`, "MyTask", ScheduledTaskErrorInvalidPath},
+		{"question path", `\?\`, "MyTask", ScheduledTaskErrorInvalidPath},
+		{"colon path", `\A:B\`, "MyTask", ScheduledTaskErrorInvalidPath},
+		{"wildcard name", `\`, "My*Task", ScheduledTaskErrorInvalidInput},
+		{"question name", `\Custom\`, "My?Task", ScheduledTaskErrorInvalidInput},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			impl := newSTTestClient(t)
+			calls := 0
+			defer stubSTBoth(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+				calls++
+				return buildMinimalPayloadJSON(t, "MyTask", `\`), "", nil
+			})()
+			input := ScheduledTaskInput{
+				Name: tc.task, Path: tc.path, Enabled: true,
+				Actions:  []ScheduledTaskActionInput{{Execute: "cmd.exe"}},
+				Triggers: []ScheduledTaskTriggerInput{{Type: "Daily", StartBoundary: "2026-01-01T00:00:00Z"}},
+			}
+			state, err := impl.Create(context.Background(), input)
+			if err == nil {
+				t.Fatalf("Create(path=%q, name=%q) should be rejected, got state %+v", tc.path, tc.task, state)
+			}
+			if !IsScheduledTaskError(err, tc.kind) {
+				t.Errorf("Create error kind = %v, want %q", err, tc.kind)
+			}
+			if calls != 0 {
+				t.Errorf("script ran %d times for rejected Create, want 0 (guard must precede any script)", calls)
+			}
+		})
+	}
+
+	// A legitimate Unicode/space/dot identity still reaches the host layer.
+	t.Run("valid unicode identity runs script", func(t *testing.T) {
+		impl := newSTTestClient(t)
+		calls := 0
+		defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			calls++
+			return buildMinimalPayloadJSON(t, "My Task.2026", `\Tâches-2026.01\`), "", nil
+		})()
+		input := ScheduledTaskInput{
+			Name: "My Task.2026", Path: `\Tâches-2026.01\`, Enabled: true,
+			Actions:  []ScheduledTaskActionInput{{Execute: "cmd.exe"}},
+			Triggers: []ScheduledTaskTriggerInput{{Type: "Daily", StartBoundary: "2026-01-01T00:00:00Z"}},
+		}
+		state, err := impl.Create(context.Background(), input)
+		if err != nil {
+			t.Fatalf("valid Create rejected: %v", err)
+		}
+		if state == nil {
+			t.Fatal("expected non-nil state for valid Create")
+		}
+		if calls != 1 {
+			t.Errorf("script calls = %d, want 1 for a valid Create", calls)
+		}
+	})
+}
+
+func TestSTUpdateDeleteImport_RejectWildcardBeforeScript_Issue640(t *testing.T) {
+	t.Run("Update wildcard path in ID", func(t *testing.T) {
+		impl := newSTTestClient(t)
+		calls := 0
+		defer stubSTBoth(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			calls++
+			return buildMinimalPayloadJSON(t, "MyTask", `\`), "", nil
+		})()
+		_, err := impl.Update(context.Background(), `\Custom*\MyTask`, ScheduledTaskInput{
+			Name: "MyTask", Path: `\Custom*\`, Actions: []ScheduledTaskActionInput{{Execute: "cmd.exe"}},
+		})
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidPath) {
+			t.Errorf("Update error kind = %v, want invalid_path", err)
+		}
+		if calls != 0 {
+			t.Errorf("script ran %d times for rejected Update, want 0", calls)
+		}
+	})
+	t.Run("Delete wildcard leaf in ID", func(t *testing.T) {
+		impl := newSTTestClient(t)
+		calls := 0
+		defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			calls++
+			return stOKEnvelope(t, "deleted"), "", nil
+		})()
+		err := impl.Delete(context.Background(), `\Custom\My?Task`)
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidInput) {
+			t.Errorf("Delete error kind = %v, want invalid_input", err)
+		}
+		if calls != 0 {
+			t.Errorf("script ran %d times for rejected Delete, want 0", calls)
+		}
+	})
+	t.Run("ImportByID wildcard path in ID", func(t *testing.T) {
+		impl := newSTTestClient(t)
+		calls := 0
+		defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			calls++
+			return buildMinimalPayloadJSON(t, "MyTask", `\`), "", nil
+		})()
+		_, err := impl.ImportByID(context.Background(), `\A|B\MyTask`)
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidPath) {
+			t.Errorf("ImportByID error kind = %v, want invalid_path", err)
+		}
+		if calls != 0 {
+			t.Errorf("script ran %d times for rejected ImportByID, want 0", calls)
+		}
+	})
+	t.Run("ImportByID wildcard leaf in ID", func(t *testing.T) {
+		impl := newSTTestClient(t)
+		calls := 0
+		defer stubSTRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+			calls++
+			return buildMinimalPayloadJSON(t, "MyTask", `\`), "", nil
+		})()
+		_, err := impl.ImportByID(context.Background(), `\My*Task`)
+		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidInput) {
+			t.Errorf("ImportByID error kind = %v, want invalid_input", err)
+		}
+		if calls != 0 {
+			t.Errorf("script ran %d times for rejected ImportByID, want 0", calls)
+		}
+	})
+}
