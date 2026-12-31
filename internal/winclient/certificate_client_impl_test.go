@@ -4115,7 +4115,7 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 	if cspBranchIdx < 0 || physComputeIdx < 0 || physEqualIdx < 0 {
 		t.Errorf("PFX cleanup body must pin the CSP-protects and physical-equality create-guard branches: csp=%d physCompute=%d physEqual=%d", cspBranchIdx, physComputeIdx, physEqualIdx)
 	}
-	if !(cspBranchIdx < physComputeIdx && physComputeIdx < physEqualIdx && physEqualIdx < skipIdx && skipIdx < removalIdx) {
+	if cspBranchIdx >= physComputeIdx || physComputeIdx >= physEqualIdx || physEqualIdx >= skipIdx || skipIdx >= removalIdx {
 		t.Errorf("create-guard CSP/physical branches must precede the recorded skip and removal: csp=%d physCompute=%d physEqual=%d skip=%d removal=%d", cspBranchIdx, physComputeIdx, physEqualIdx, skipIdx, removalIdx)
 	}
 
