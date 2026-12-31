@@ -2081,3 +2081,374 @@ func TestPartitionCreate_Handler_CreateReturnsNilInfo_619(t *testing.T) {
 	}
 	partition619AssertNoState(t, resp)
 }
+
+// ---------------------------------------------------------------------------
+// Issue #641: observed gpt_type/mbr_type projection
+// ---------------------------------------------------------------------------
+//
+// partitionModelFromInfo must project the host-observed partition type
+// (canonicalised) whenever the host reports one, regardless of the
+// preserved keep value, so imported/unset types land in state and an
+// out-of-band type change surfaces as drift at the next plan. Expected
+// canonical forms are computed through winclient.CanonicalizeGPTType /
+// CanonicalizeMBRType (the contract canonicalisers) rather than copied
+// literals; a few assertions additionally cross-check the exported
+// well-known constants. Criterion C3 (live import + empty plan) cannot
+// be proven by these unit tests and is recorded as a proof gap in
+// test_report.yaml.
+
+func partition641CanonGPT(t *testing.T, raw string) string {
+	t.Helper()
+	canon, err := winclient.CanonicalizeGPTType(raw)
+	if err != nil {
+		t.Fatalf("fixture %q must canonicalise as a GPT type: %v", raw, err)
+	}
+	if canon == "" {
+		t.Fatalf("fixture %q canonicalised to empty", raw)
+	}
+	return canon
+}
+
+func partition641CanonMBR(t *testing.T, raw string) string {
+	t.Helper()
+	canon, err := winclient.CanonicalizeMBRType(raw)
+	if err != nil {
+		t.Fatalf("fixture %q must canonicalise as an MBR type: %v", raw, err)
+	}
+	if canon == "" {
+		t.Fatalf("fixture %q canonicalised to empty", raw)
+	}
+	return canon
+}
+
+func partition641Model(t *testing.T, info *winclient.PartitionInfo, keep windowsPartitionModel) windowsPartitionModel {
+	t.Helper()
+	m, diags := partitionModelFromInfo(context.Background(), info, keep, timeouts.Value{})
+	if diags.HasError() {
+		t.Fatalf("partitionModelFromInfo diagnostics: %v", diags)
+	}
+	return m
+}
+
+func partition641GPTInfo(observedGPT, observedMBR string) *winclient.PartitionInfo {
+	info := okPartitionInfo()
+	info.GptType = observedGPT
+	info.MbrType = observedMBR
+	return info
+}
+
+func partition641MBRInfo(observedMBR string) *winclient.PartitionInfo {
+	info := okPartitionInfo()
+	info.GUID = ""
+	info.GptType = ""
+	info.MbrType = observedMBR
+	return info
+}
+
+// C1: keep null (imported/unset type) projects the observed host type in
+// canonical form; an empty observed type for the inapplicable disk style
+// stays null.
+func TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved(t *testing.T) {
+	keepNull := windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()}
+
+	t.Run("gpt braced lowercase observed", func(t *testing.T) {
+		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+		m := partition641Model(t, partition641GPTInfo(raw, ""), keepNull)
+		want := partition641CanonGPT(t, raw)
+		if want != winclient.GPTBasicDataPartitionGUID {
+			t.Fatalf("canonicaliser sanity: CanonicalizeGPTType(%q) = %q, want well-known %q", raw, want, winclient.GPTBasicDataPartitionGUID)
+		}
+		if !m.GptType.Equal(types.StringValue(want)) {
+			t.Errorf("gpt_type = %v, want canonical observed %q", m.GptType, want)
+		}
+		// Wrong-style mix on a GPT disk: MbrType observed empty stays null.
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must stay null on a GPT disk, got %v", m.MbrType)
+		}
+	})
+
+	t.Run("mbr decimal observed", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("7"), keepNull)
+		want := partition641CanonMBR(t, "7")
+		if want != "0x07" {
+			t.Fatalf("canonicaliser sanity: CanonicalizeMBRType(%q) = %q, want 0x07", "7", want)
+		}
+		if !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonical observed %q", m.MbrType, want)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must stay null on an MBR disk, got %v", m.GptType)
+		}
+	})
+
+	t.Run("mbr hex observed", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("0xb"), keepNull)
+		want := partition641CanonMBR(t, "0xb")
+		if !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonical observed %q", m.MbrType, want)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must stay null on an MBR disk, got %v", m.GptType)
+		}
+	})
+
+	t.Run("empty observed both styles stays null", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo("", ""), keepNull)
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type with empty observed and null keep must stay null, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type with empty observed and null keep must stay null, got %v", m.MbrType)
+		}
+	})
+}
+
+// C2: an alias keep spelling of the same type converges to exactly the
+// keep-null output (no diff), while a genuinely divergent observed type
+// wins over keep (PROJECT-OBSERVED drift contract: state carries the
+// observed canonical type so the next plan surfaces the ForceNew drift).
+func TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins(t *testing.T) {
+	t.Run("gpt alias converges identical to keep-null", func(t *testing.T) {
+		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+		withNull := partition641Model(t, partition641GPTInfo(raw, ""),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
+		withAlias := partition641Model(t, partition641GPTInfo(raw, ""),
+			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
+		want := partition641CanonGPT(t, "basic_data")
+		if !withAlias.GptType.Equal(types.StringValue(want)) {
+			t.Errorf("gpt_type = %v, want canonical alias %q", withAlias.GptType, want)
+		}
+		if !withAlias.GptType.Equal(withNull.GptType) {
+			t.Errorf("alias keep must converge to the keep-null output %v, got %v", withNull.GptType, withAlias.GptType)
+		}
+	})
+
+	t.Run("mbr alias converges identical to keep-null", func(t *testing.T) {
+		withNull := partition641Model(t, partition641MBRInfo("7"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
+		withAlias := partition641Model(t, partition641MBRInfo("7"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringValue("IFS")})
+		want := partition641CanonMBR(t, "IFS")
+		if !withAlias.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonical alias %q", withAlias.MbrType, want)
+		}
+		if !withAlias.MbrType.Equal(withNull.MbrType) {
+			t.Errorf("alias keep must converge to the keep-null output %v, got %v", withNull.MbrType, withAlias.MbrType)
+		}
+	})
+
+	t.Run("gpt drift observed wins over configured keep", func(t *testing.T) {
+		keepGUID := "11111111-2222-3333-4444-555555555555"
+		observedRaw := "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
+		wantKeep := partition641CanonGPT(t, keepGUID)
+		wantObserved := partition641CanonGPT(t, observedRaw)
+		if wantKeep == wantObserved {
+			t.Fatalf("fixture sanity: keep and observed must differ, both %q", wantKeep)
+		}
+		m := partition641Model(t, partition641GPTInfo(observedRaw, ""),
+			windowsPartitionModel{GptType: types.StringValue(keepGUID), MbrType: types.StringNull()})
+		if !m.GptType.Equal(types.StringValue(wantObserved)) {
+			t.Errorf("gpt_type drift: got %v, want observed %q (configured %q must not be preserved)", m.GptType, wantObserved, wantKeep)
+		}
+	})
+
+	t.Run("mbr drift observed wins over configured keep", func(t *testing.T) {
+		wantKeep := partition641CanonMBR(t, "0x0B")
+		wantObserved := partition641CanonMBR(t, "15")
+		if wantKeep == wantObserved {
+			t.Fatalf("fixture sanity: keep and observed must differ, both %q", wantKeep)
+		}
+		m := partition641Model(t, partition641MBRInfo("15"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringValue("0x0B")})
+		if !m.MbrType.Equal(types.StringValue(wantObserved)) {
+			t.Errorf("mbr_type drift: got %v, want observed %q (configured %q must not be preserved)", m.MbrType, wantObserved, wantKeep)
+		}
+	})
+}
+
+// Edge cases of the #641 contract: an empty observed value preserves the
+// canonicalised keep value (no evidence a type vanished), and an unknown
+// keep behaves as null, i.e. the observed value is projected.
+func TestPartitionModelFromInfo_Issue641_EmptyObservedPreservesKeep_UnknownProjectsObserved(t *testing.T) {
+	t.Run("gpt empty observed preserves canonicalised keep alias", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo("", ""),
+			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
+		want := partition641CanonGPT(t, "basic_data")
+		if !m.GptType.Equal(types.StringValue(want)) {
+			t.Errorf("gpt_type = %v, want canonicalised keep %q", m.GptType, want)
+		}
+	})
+
+	t.Run("mbr empty observed preserves canonicalised keep alias", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo(""),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringValue("IFS")})
+		want := partition641CanonMBR(t, "IFS")
+		if !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonicalised keep %q", m.MbrType, want)
+		}
+	})
+
+	t.Run("gpt unknown keep projects observed", func(t *testing.T) {
+		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+		m := partition641Model(t, partition641GPTInfo(raw, ""),
+			windowsPartitionModel{GptType: types.StringUnknown(), MbrType: types.StringNull()})
+		want := partition641CanonGPT(t, raw)
+		if !m.GptType.Equal(types.StringValue(want)) {
+			t.Errorf("gpt_type = %v, want canonical observed %q", m.GptType, want)
+		}
+	})
+
+	t.Run("mbr unknown keep projects observed", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("7"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringUnknown()})
+		want := partition641CanonMBR(t, "7")
+		if !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonical observed %q", m.MbrType, want)
+		}
+	})
+}
+
+// A non-empty observed type the canonicalisers demonstrably reject must
+// still be projected (raw trimmed), never null: nulling it would re-hide
+// exactly the exotic host types this projection exists to surface. The
+// fixture sanity assertions pin that the chosen spellings are rejected,
+// so the raw fallback (not a canonicalisation) is what is exercised.
+func TestPartitionModelFromInfo_Issue641_MalformedObservedRawFallback(t *testing.T) {
+	const badGPT = "not-a-guid"
+	const badMBR = "garbage-type"
+	if _, err := winclient.CanonicalizeGPTType(badGPT); err == nil {
+		t.Fatalf("fixture sanity: CanonicalizeGPTType(%q) must reject the malformed spelling", badGPT)
+	}
+	if _, err := winclient.CanonicalizeMBRType(badMBR); err == nil {
+		t.Fatalf("fixture sanity: CanonicalizeMBRType(%q) must reject the malformed spelling", badMBR)
+	}
+
+	t.Run("gpt malformed observed projects raw trimmed", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo("  "+badGPT+"  ", ""),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
+		if m.GptType.IsNull() {
+			t.Fatalf("malformed observed gpt_type must not project null")
+		}
+		if m.GptType.ValueString() != badGPT {
+			t.Errorf("gpt_type = %q, want raw trimmed observed %q", m.GptType.ValueString(), badGPT)
+		}
+	})
+
+	t.Run("mbr malformed observed projects raw trimmed", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("  "+badMBR+"  "),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
+		if m.MbrType.IsNull() {
+			t.Fatalf("malformed observed mbr_type must not project null")
+		}
+		if m.MbrType.ValueString() != badMBR {
+			t.Errorf("mbr_type = %q, want raw trimmed observed %q", m.MbrType.ValueString(), badMBR)
+		}
+	})
+
+	t.Run("gpt malformed observed wins over keep", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo(badGPT, ""),
+			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
+		if m.GptType.IsNull() || m.GptType.ValueString() != badGPT {
+			t.Errorf("gpt_type = %v, want raw observed %q over canonicalised keep", m.GptType, badGPT)
+		}
+	})
+}
+
+// Direct pins on the observed-projection helpers shared with the data
+// source: empty projects null, recognised spellings canonicalise, and
+// unrecognised spellings fall back to the raw trimmed host string.
+func TestPartitionObservedTypeHelpers_Issue641(t *testing.T) {
+	if got := partitionGptTypeFromObserved(""); !got.IsNull() {
+		t.Errorf("partitionGptTypeFromObserved(\"\") = %v, want null", got)
+	}
+	if got := partitionGptTypeFromObserved("   "); !got.IsNull() {
+		t.Errorf("partitionGptTypeFromObserved(blank) = %v, want null", got)
+	}
+	rawGPT := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+	if got, want := partitionGptTypeFromObserved(rawGPT), types.StringValue(partition641CanonGPT(t, rawGPT)); !got.Equal(want) {
+		t.Errorf("partitionGptTypeFromObserved(%q) = %v, want %v", rawGPT, got, want)
+	}
+	if got := partitionGptTypeFromObserved("  not-a-guid  "); got.IsNull() || got.ValueString() != "not-a-guid" {
+		t.Errorf("malformed GPT observed = %v, want raw trimmed not-a-guid", got)
+	}
+
+	if got := partitionMbrTypeFromObserved(""); !got.IsNull() {
+		t.Errorf("partitionMbrTypeFromObserved(\"\") = %v, want null", got)
+	}
+	if got := partitionMbrTypeFromObserved("   "); !got.IsNull() {
+		t.Errorf("partitionMbrTypeFromObserved(blank) = %v, want null", got)
+	}
+	if got, want := partitionMbrTypeFromObserved("7"), types.StringValue(partition641CanonMBR(t, "7")); !got.Equal(want) {
+		t.Errorf("partitionMbrTypeFromObserved(%q) = %v, want %v", "7", got, want)
+	}
+	if got := partitionMbrTypeFromObserved("  garbage-type  "); got.IsNull() || got.ValueString() != "garbage-type" {
+		t.Errorf("malformed MBR observed = %v, want raw trimmed garbage-type", got)
+	}
+}
+
+// Create-path convergence guard (#641): a configured alias is applied to
+// the host in canonical form, Create state carries the planned spelling
+// (state equals plan — Terraform forbids disagreeing with non-null
+// config on create), and the following refresh projects the observed
+// canonical type, which is the same canonical value. The plan-time
+// canonicalize modifier then folds the alias onto that prior state
+// (pinned by TestPartitionTypeCanonicalizeModifiers), so no immediate
+// ForceNew replacement is planned.
+func TestPartitionCreateThenRead_Issue641_AliasConvergesOnCanonicalState(t *testing.T) {
+	observed := okPartitionInfo()
+	observed.GptType = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+	fake := &fakePartitionClient{createOut: observed, readOut: observed}
+	r := &windowsPartitionResource{partitions: fake}
+	schemaDef := windowsPartitionSchemaDefinition(context.Background())
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, observed.DiskUniqueID),
+			"size_bytes":     tftypes.NewValue(tftypes.Number, 16777216),
+			"gpt_type":       tftypes.NewValue(tftypes.String, "basic_data"),
+		}),
+	}
+	resp := &resource.CreateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: partitionObj(nil)},
+	}
+	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diags: %v", resp.Diagnostics)
+	}
+	wantCanon := partition641CanonGPT(t, "basic_data")
+	if fake.createOpts.GptType != wantCanon {
+		t.Errorf("configured alias must be applied canonically, createOpts.GptType = %q, want %q", fake.createOpts.GptType, wantCanon)
+	}
+	var created windowsPartitionModel
+	if d := resp.State.Get(context.Background(), &created); d.HasError() {
+		t.Fatalf("Create State.Get: %v", d)
+	}
+	if created.GptType.ValueString() != "basic_data" {
+		t.Fatalf("Create state gpt_type = %q, want planned spelling basic_data (state equals plan)", created.GptType.ValueString())
+	}
+
+	// Refresh: prior state carries the planned alias spelling; the host
+	// read-back (braced/lowercase spelling) must project the canonical
+	// form of exactly the planned value.
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: partitionObj(map[string]tftypes.Value{
+			"id":       tftypes.NewValue(tftypes.String, okPartitionID()),
+			"gpt_type": tftypes.NewValue(tftypes.String, "basic_data"),
+		}),
+	}
+	readResp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", readResp.Diagnostics)
+	}
+	var refreshed windowsPartitionModel
+	if d := readResp.State.Get(context.Background(), &refreshed); d.HasError() {
+		t.Fatalf("Read State.Get: %v", d)
+	}
+	if want := partition641CanonGPT(t, observed.GptType); !refreshed.GptType.Equal(types.StringValue(want)) || want != wantCanon {
+		t.Errorf("refresh gpt_type = %v, want canonical %q (identical for planned alias and observed spelling)", refreshed.GptType, wantCanon)
+	}
+}
