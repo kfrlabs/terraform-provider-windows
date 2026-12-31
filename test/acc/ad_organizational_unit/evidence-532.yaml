@@ -1,0 +1,51 @@
+issue: 532
+resource: windows_ad_organizational_unit
+tier: B
+tested_commit: 3865681b19b522dabd4a31f3d3f3f5b9860d956c
+branch: test/issue-532-acc-evidence
+run_id: "2612310810"
+runs:
+  go_acceptance: "2612310800"   # TF_ACC=1 go test -tags acceptance -run 'TestAccWindowsADOrganizationalUnit' ./internal/provider/
+  cycles: ["2612310810", "2612310830", "2612310850"]
+binary_sha256_prefix: 9efb6f5e6638e333   # identical lab binary for the three cycles
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB-AD-01 (172.18.122.204)
+  target_os: "Windows Server 2025 Standard build 26100, PowerShell 5.1.26100.33438, ActiveDirectory module 1.0.1.0 (sole DC of lab.priv)"
+  terraform_version: 1.16.5
+scenarios:
+  - {id: "go-acc/TestAccWindowsADOrganizationalUnit* + DataSource* (14 tests)", criterion: "C1, C2, C3", status: pass, verified_on_204: true}
+  - {id: 2612310810/01-lifecycle, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310810/02-import-guid, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310810/02b-import-dn, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310810/03-destroy-guards, criterion: C3, status: pass, verified_on_204: true}
+  - {id: 2612310830/01-unicode-rename, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310830/02-managedby-spellings, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310830/03-negative, criterion: C3, status: pass, verified_on_204: true}
+  - {id: 2612310830/04-path-transitions, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310850/01-injection, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310850/02-drift, criterion: "C1, C2", status: pass, verified_on_204: true}
+  - {id: 2612310850/03-scale, criterion: "C1, C2", status: pass, verified_on_204: true}
+criteria:
+  - id: C1
+    text: "Create, update, clear attribute, rename, move, destroy, import, drift"
+    tier: B
+    verdict: proven_lab
+    proof: "Versioned scenario test/acc/ad_organizational_unit/regress-532-lifecycle (run 2612310810/01-lifecycle): create with every attribute (3 added), in-place rename+update (1 changed, no replacement), move of a protected OU pa->pb (1 changed), clear of all optional attributes (AD attributes empty), unprotect, destroy (3 destroyed, 0 left in AD). Import by objectGUID (02-import-guid) and by DN (02b-import-dn): 'Import successful!' then plan 'No changes.'. Drift: test/acc/ad_organizational_unit/regress-532-drift (run 2612310850/02-drift): out-of-band rename, move, l and managedBy change detected (2 to change), reconciled by objectGUID, next plan empty. managed_by set/clear live: TestAccWindowsADOrganizationalUnit_ManagedBy (added in 3865681, PASS in run 2612310800) and 2612310830/02-managedby-spellings. Corroborated by the 14-test Go acceptance suite (run 2612310800, EXIT=0)."
+  - id: C2
+    text: "Second plan is empty"
+    tier: B
+    verdict: proven_lab
+    proof: "Every apply step of every cycle-1/2/3 scenario is followed by 'terraform plan -detailed-exitcode' returning 0 / 'No changes.' (logs work/acc/ad_organizational_unit/<run>/logs/*-plan.log), including after rename, move, clear, import, drift reconciliation and the 9-OU scale apply. Go acceptance steps assert the empty post-apply plan (terraform-plugin-testing default)."
+  - id: C3
+    text: "Protected and non-empty OU destroy errors are typed and clear"
+    tier: B
+    verdict: proven_lab
+    proof: "Versioned scenario test/acc/ad_organizational_unit/regress-532-destroy-guards (run 2612310810/03-destroy-guards): destroy of a protected OU fails with 'the organizational unit is protected from accidental deletion; set protected_from_accidental_deletion = false and apply first, then destroy', step=delete_protected, Kind: protected_from_accidental_deletion; destroy of a non-empty OU fails with 'the organizational unit still contains child objects; empty it (move or delete its children) before destroying it', step=delete_non_empty, Kind: non_empty; the OU survives both in AD (non-recursive). Also TestAccWindowsADOrganizationalUnit_DestroyProtected and _DestroyNonEmpty PASS (run 2612310800)."
+  - id: C4
+    text: "Unit and acceptance tests, examples, `make docs`, CHANGELOG"
+    tier: C
+    verdict: proven_ci
+    proof: "Delivered by PR #727 (merge 1e2f46e): unit tests internal/provider/{resource,datasource}_windows_ad_organizational_unit_test.go and internal/winclient/ad_organizational_unit_client_impl_test.go, acceptance tests *_acc_test.go, examples/resources/windows_ad_organizational_unit/{resource.tf,import.sh}, examples/data-sources/windows_ad_organizational_unit/data-source.tf, generated docs/{resources,data-sources}/ad_organizational_unit.md, CHANGELOG entries. PR #727 checks all SUCCESS: unit tests, build & vet, golangci-lint, govulncheck, tfplugindocs drift check. Caveat: the CI 'acceptance (password, 1/1 ad_organizational_unit)' lane has no domain controller and is probe-skipped; AD behaviour is proven by the lab runs above, not by CI."
+closes_allowed: true
+leftovers: []

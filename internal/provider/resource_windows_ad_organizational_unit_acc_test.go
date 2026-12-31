@@ -725,3 +725,89 @@ resource "windows_ad_organizational_unit" "drift" {
 		},
 	})
 }
+
+// TestAccWindowsADOrganizationalUnit_ManagedBy — managed_by set to a
+// live user DN (a throwaway windows_ad_user from the same config), then
+// cleared by omission (static "" default -> -Clear managedBy), with an
+// empty follow-up plan after each step and the objectGUID unchanged.
+// Closes the #532 live-coverage gap: managed_by was unit-pinned only.
+func TestAccWindowsADOrganizationalUnit_ManagedBy(t *testing.T) {
+	testAccADOUPreCheck(t)
+
+	name := adOUAccName("omgb")
+	sam := fmt.Sprintf("tfmgb%06d", time.Now().Unix()%1_000_000)
+	var originalID string
+	cfg := func(managedByLine string) string {
+		return fmt.Sprintf(`
+resource "windows_ad_user" "mgr" {
+  name                = %q
+  sam_account_name    = %q
+  enabled             = false
+  password_wo         = "Xq9!vB7#mZ2$pL8wQ3nR7"
+  password_wo_version = 1
+}
+
+resource "windows_ad_organizational_unit" "mgb" {
+  name                               = %q
+  protected_from_accidental_deletion = false
+%s}
+`, sam, sam, name, managedByLine)
+	}
+	withManager := cfg("  managed_by = windows_ad_user.mgr.distinguished_name\n")
+	cleared := cfg("")
+
+	resource.Test(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		CheckDestroy:             testAccCheckADOUDestroyed,
+		Steps: []resource.TestStep{
+			{
+				Config: withManager,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrPair("windows_ad_organizational_unit.mgb", "managed_by", "windows_ad_user.mgr", "distinguished_name"),
+					resource.TestCheckResourceAttrWith("windows_ad_organizational_unit.mgb", "id", func(v string) error { originalID = v; return nil }),
+					func(s *terraform.State) error {
+						st, err := accADOUClient(t).Read(context.Background(), originalID)
+						if err != nil || st == nil {
+							return fmt.Errorf("direct AD read: state=%v err=%v", st, err)
+						}
+						want := s.RootModule().Resources["windows_ad_user.mgr"].Primary.Attributes["distinguished_name"]
+						if !strings.EqualFold(st.ManagedBy, want) {
+							return fmt.Errorf("managedBy in AD = %q, want %q", st.ManagedBy, want)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:   withManager,
+				PlanOnly: true,
+			},
+			{
+				Config: cleared,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("windows_ad_organizational_unit.mgb", "managed_by", ""),
+					resource.TestCheckResourceAttrWith("windows_ad_organizational_unit.mgb", "id", func(v string) error {
+						if v != originalID {
+							return fmt.Errorf("objectGUID changed on managed_by clear: %q -> %q", originalID, v)
+						}
+						return nil
+					}),
+					func(_ *terraform.State) error {
+						st, err := accADOUClient(t).Read(context.Background(), originalID)
+						if err != nil || st == nil {
+							return fmt.Errorf("direct AD read: state=%v err=%v", st, err)
+						}
+						if st.ManagedBy != "" {
+							return fmt.Errorf("managedBy still set in AD after clear: %q", st.ManagedBy)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config:   cleared,
+				PlanOnly: true,
+			},
+		},
+	})
+}
