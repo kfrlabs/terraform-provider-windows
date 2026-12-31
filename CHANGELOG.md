@@ -81,7 +81,10 @@ All notable changes to this project will be documented in this file.
   `terraform import` IDs (which bypass schema validators) and, as
   defence in depth, the winclient Read/Create/Update/Delete/
   ImportByID entry points, before any PowerShell script runs.
-  Valid inputs are unchanged — the root path `\`, nested folders,
+  One tightening for the data source: an explicit `path = ""` now
+  fails plan validation instead of coercing to `"\"`, while omitting
+  `path` or using `"\"` is unchanged. Other valid inputs are
+  unchanged — the root path `\`, nested folders,
   and names/segments with spaces, dots or Unicode still validate,
   and a real Task Scheduler folder or task name cannot contain
   these characters, so no existing host object is affected.
