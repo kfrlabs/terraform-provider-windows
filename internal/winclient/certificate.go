@@ -444,9 +444,92 @@ function Get-CertificateKeyTypeName([object]$C) {
 # parsed back by Test-CertificateKeyContainerAbsent. A CNG key explicitly
 # reported non-persisted/ephemeral has no container identity: the typed RSA
 # accessor can materialise such a handle for a legacy-CSP key (F01), and
-# trusting its name would fabricate a distinct container.
+# trusting its name would fabricate a distinct container. A CngKey view
+# whose provider is a CAPI CSP name (Test-CertificateCspProviderName) is
+# likewise no CNG identity at all (run 2612311507, F01): the typed accessor
+# materialises such a view over a legacy-CSP container, and minting a
+# cng| identity from its provider label fabricates a distinct container
+# for the same physical keyset file the deletion routes reach modulus-
+# globally. Those views yield '' (unknown), which every guard treats
+# fail-closed on the public key.
 function ConvertTo-CertificateIdentityPart([string]$Value) {
   return [Uri]::EscapeDataString($Value.Trim())
+}
+# Test-CertificateCspProviderName is the one shared CAPI CSP provider-name
+# list for every identity decision: the four standard RSA providers
+# (Base/Enhanced/Strong are PROV_RSA_FULL, Enhanced RSA and AES is
+# PROV_RSA_AES — the same names Confirm-CertificateKeyAbsent enumerates,
+# whose name/type pairs stay pinned there). A CngKey reporting one of
+# these names is a legacy-CSP-backed view, never a KSP: NCrypt cannot
+# open it as a storage provider and its label says nothing about which
+# physical container backs the key.
+function Test-CertificateCspProviderName([string]$ProviderName) {
+  if ([string]::IsNullOrWhiteSpace($ProviderName)) { return $false }
+  $cspProviderNames = @(
+    'Microsoft Base Cryptographic Provider v1.0',
+    'Microsoft Enhanced Cryptographic Provider v1.0',
+    'Microsoft Strong Cryptographic Provider',
+    'Microsoft Enhanced RSA and AES Cryptographic Provider'
+  )
+  return ($cspProviderNames -contains $ProviderName.Trim())
+}
+# Test-CertificateIdentityIsCspClass reports whether a minted identity is
+# CSP-class: a csp| identity, or a cng| identity whose provider component
+# is a CSP name (defence in depth — Get-CngKeyContainerIdentity no longer
+# mints the latter, but a CSP-labelled view must never qualify for the
+# distinct-container exemption wherever an identity string is parsed).
+function Test-CertificateIdentityIsCspClass([string]$Identity) {
+  if ([string]::IsNullOrWhiteSpace($Identity)) { return $false }
+  if ($Identity.StartsWith('csp|')) { return $true }
+  if ($Identity.StartsWith('cng|')) {
+    $parts = $Identity -split '\|'
+    if ($parts.Count -ne 4) { return $false }
+    try { return (Test-CertificateCspProviderName ([Uri]::UnescapeDataString($parts[1]))) } catch { return $false }
+  }
+  return $false
+}
+# Test-CertificateIdentityIsTrueKsp reports whether a minted identity is a
+# genuine KSP identity: a well-formed cng| identity (provider+scope+
+# UniqueName all observable) whose provider is not a CSP name. Only
+# true-KSP identities may use the distinct-container exemption, because
+# only per-object CngKey deletion is confined to the target's own key.
+function Test-CertificateIdentityIsTrueKsp([string]$Identity) {
+  if ([string]::IsNullOrWhiteSpace($Identity)) { return $false }
+  $parts = $Identity -split '\|'
+  if ($parts.Count -ne 4 -or $parts[0] -ne 'cng') { return $false }
+  try {
+    $providerName = [Uri]::UnescapeDataString($parts[1])
+    $uniqueName = [Uri]::UnescapeDataString($parts[3])
+    if ([string]::IsNullOrWhiteSpace($providerName) -or [string]::IsNullOrWhiteSpace([string]$parts[2]) -or [string]::IsNullOrWhiteSpace($uniqueName)) { return $false }
+    return (-not (Test-CertificateCspProviderName $providerName))
+  } catch { return $false }
+}
+# Get-CertificateIdentityPhysicalKey returns the provider-label-blind
+# physical key of a minted identity: keyset scope + container/unique name
+# (the keyset directory plus file/container basename), or '' for an
+# unknown/malformed identity. Provider labels are view-dependent for a
+# legacy-CSP container (the same file presents as Strong-CSP and as
+# Software-KSP through different accessors, F01), so equal scope+name
+# under different labels is the same physical container and must protect
+# exactly like an equal identity string.
+function Get-CertificateIdentityPhysicalKey([string]$Identity) {
+  if ([string]::IsNullOrWhiteSpace($Identity)) { return '' }
+  $parts = $Identity -split '\|'
+  try {
+    if ($parts.Count -eq 4 -and $parts[0] -eq 'cng') {
+      $scope = [string]$parts[2]
+      $name = [Uri]::UnescapeDataString($parts[3])
+      if ([string]::IsNullOrWhiteSpace($scope) -or [string]::IsNullOrWhiteSpace($name)) { return '' }
+      return ($scope + '|' + $name)
+    }
+    if ($parts.Count -eq 5 -and $parts[0] -eq 'csp') {
+      $scope = [string]$parts[3]
+      $name = [Uri]::UnescapeDataString($parts[4])
+      if ([string]::IsNullOrWhiteSpace($scope) -or [string]::IsNullOrWhiteSpace($name)) { return '' }
+      return ($scope + '|' + $name)
+    }
+  } catch { return '' }
+  return ''
 }
 function Get-CngKeyContainerIdentity([object]$Key) {
   if ($null -eq $Key -or -not ($Key -is [Security.Cryptography.CngKey])) { return '' }
@@ -459,6 +542,12 @@ function Get-CngKeyContainerIdentity([object]$Key) {
     $providerName = ''
     if ($null -ne $Key.Provider) { $providerName = [string]$Key.Provider.Provider }
     if ([string]::IsNullOrWhiteSpace($uniqueName) -or [string]::IsNullOrWhiteSpace($providerName)) { return '' }
+    # CSP-labelled CngKey view (F01): never mint a cng| identity. The
+    # provider is a CAPI CSP, so this handle materialises a legacy-CSP
+    # container whose physical identity the label cannot prove; ''
+    # (unknown) fails closed in every guard and skips the NCrypt
+    # targeted proof for a name NCrypt cannot open as a KSP.
+    if (Test-CertificateCspProviderName $providerName) { return '' }
     $isMachineKey = $null
     try { $isMachineKey = $Key.IsMachineKey } catch { $isMachineKey = $null }
     if ($null -eq $isMachineKey) { return '' }
@@ -532,7 +621,12 @@ function Get-CertificateKeyContainerIdentity([object]$C, [string]$StoreLocation 
 # cross-store widening of the #612 sharing guard): PublicKeys (every keyed
 # public key), Identities (known key-container identities) and
 # UnknownIdentityPublicKeys (public keys whose container identity could not
-# be observed). The identity split is what lets the cleanup guard delete a
+# be observed, plus public keys whose stored identity is CSP-class: a CSP
+# identity is known but its distinctness is untrustworthy because the
+# legacy-CSP deletion route is modulus-global, so for guard purposes it
+# counts as unknown and protects a same-key candidate — the create-side
+# mirror of the destroy rule that any CSP identity on either side
+# protects, F01). The identity split is what lets the cleanup guard delete a
 # distinct duplicate container carrying the same key as a stored certificate
 # while still failing closed when a same-key stored certificate's container
 # is unknown and might be the candidate's own.
@@ -583,7 +677,15 @@ function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$
             if ($CandidatePublicKeys -contains $pk) {
               $identity = ''
               try { $identity = [string](Get-CertificateKeyContainerIdentity $c $loc) } catch { $identity = '' }
-              if ($identity -ne '') { $identities += $identity } else { $unknownIdentityPublicKeys += $pk }
+              if ($identity -ne '') {
+                $identities += $identity
+                # CSP-class stored identity (F01): known, but distinctness
+                # cannot be proven against it — the candidate's deletion
+                # route reaches CSP containers modulus-globally, so the
+                # public key joins the unknown list and the guard fails
+                # closed for this candidate's public key.
+                if (Test-CertificateIdentityIsCspClass $identity) { $unknownIdentityPublicKeys += $pk }
+              } else { $unknownIdentityPublicKeys += $pk }
             }
           }
         }
@@ -603,13 +705,21 @@ function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$
 # uses it to skip private-key deletion instead of silently breaking a
 # surviving certificate that shares the key pair. A same-public-key
 # certificate with a known DISTINCT container identity does not protect
-# the target only when BOTH identities are CNG (cng|...): CNG deletion
-# routes delete the target's own key object, but the legacy-CSP fresh
-# route inside Remove-CertificatePrivateKey is modulus-global within
-# the keyset (it Clear()s / certutil -delkey's every container file
-# whose modulus matches), so a distinct-name CSP container holding the
-# same key would be deleted too — any CSP identity on either side
-# therefore protects. Any
+# the target only when BOTH identities are true-KSP CNG identities
+# (cng|... with a non-CSP provider, Test-CertificateIdentityIsTrueKsp)
+# AND the physical containers differ (Get-CertificateIdentityPhysicalKey:
+# keyset scope + container/unique name): true-KSP deletion routes delete
+# the target's own key object, but the legacy-CSP fresh route inside
+# Remove-CertificatePrivateKey is modulus-global within the keyset (it
+# Clear()s / certutil -delkey's every container file whose modulus
+# matches), so a distinct-name CSP container holding the same key would
+# be deleted too — any CSP identity on either side therefore protects.
+# Equal scope+name under different provider labels is the same physical
+# container (labels are view-dependent for a legacy-CSP file, F01) and
+# protects even when both identity strings differ and both read cng|;
+# a CSP-labelled cng| identity likewise never qualifies for the
+# exemption (defence in depth: Get-CngKeyContainerIdentity already
+# yields '' for such views, which protects via the unknown rule). Any
 # discovery, store-open or public-key read failure throws, so the caller
 # fails closed BEFORE deleting anything rather than guessing; a
 # HasPrivateKey read failure counts as keyed (fail-closed protection).
@@ -617,6 +727,8 @@ function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetT
   $targetPubKey = [string]$TargetCert.GetPublicKeyString()
   $targetIdentity = ''
   try { $targetIdentity = [string](Get-CertificateKeyContainerIdentity $TargetCert $TargetLocation) } catch { $targetIdentity = '' }
+  $targetPhysicalKey = ''
+  try { $targetPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $targetIdentity) } catch { $targetPhysicalKey = '' }
   $survivors = @()
   foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     $names = @()
@@ -649,7 +761,13 @@ function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetT
           if ($pk -ne $targetPubKey) { continue }
           $otherIdentity = ''
           try { $otherIdentity = [string](Get-CertificateKeyContainerIdentity $c $loc) } catch { $otherIdentity = '' }
-          if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and $targetIdentity.StartsWith('cng|') -and $otherIdentity.StartsWith('cng|')) { continue }
+          # Distinct-container exemption (F01): skip only a proven distinct
+          # true-KSP container on BOTH sides. Equal physical keys
+          # (scope+name under any provider labels), any CSP-class or
+          # malformed identity, and any unknown identity protect.
+          $otherPhysicalKey = ''
+          try { $otherPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $otherIdentity) } catch { $otherPhysicalKey = '' }
+          if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }
           $survivors += ($thumb + '|' + $loc + '|' + $name)
         }
       } finally { try { $st.Close() } catch { } }
@@ -1592,7 +1710,8 @@ function Confirm-CertificateKeyAbsent([object]$Cert, [string]$StoreLocation) {
   $NTE_BAD_KEY = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]-2146893821), 0)
   $ERROR_NO_MORE_ITEMS = 259
   # Provider name/type pairs: Base/Enhanced/Strong are PROV_RSA_FULL
-  # (1); the Enhanced RSA and AES provider is PROV_RSA_AES (24).
+  # (1); the Enhanced RSA and AES provider is PROV_RSA_AES (24). The
+  # names mirror the shared Test-CertificateCspProviderName list.
   # Opening it as type 1 fails per-container on hosts where its
   # containers are registered under type 24.
   $capiProviders = @(
@@ -1880,6 +1999,13 @@ function Test-CertificateKeyContainerAbsent([string]$Identity) {
       if ([string]::IsNullOrWhiteSpace($providerName) -or [string]::IsNullOrWhiteSpace($uniqueName)) {
         return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-malformed;state=indeterminate' }
       }
+      # Defence in depth (F01): Get-CngKeyContainerIdentity never mints a
+      # cng| identity for a CSP provider name, but if such an identity is
+      # ever presented, NCrypt cannot open a CSP name as a KSP — report
+      # indeterminate (fail closed) instead of a bogus targeted verdict.
+      if (Test-CertificateCspProviderName $providerName) {
+        return @{ Absent = $false; State = 'indeterminate'; Reason = 'step=targeted-csp-provider;state=indeterminate' }
+      }
       $keyFlags = 0x40
       if ($parts[2] -eq 'machine') { $keyFlags = $keyFlags -bor 0x20 }
       $hKsp = [IntPtr]::Zero
@@ -1984,7 +2110,8 @@ $friendlyName = %s
 // their persisted private keys (Import runs with PersistKeySet) are
 // removed after the leaf Add, guarded by key-container identity so a
 // container shared with a stored certificate is never deleted (a
-// distinct duplicate container carrying the same key is removed);
+// genuinely distinct true-KSP duplicate container carrying the same
+// key is removed; a CSP-class identity on either side protects, F01);
 // a removal failure is reported in the payload instead of failing the create, which would
 // strand the already-tracked leaf. Because exactly one certificate
 // is added, a failed Add leaves no partial bundle behind. Chain
@@ -2162,10 +2289,11 @@ $friendlyName = %s
   # certificate currently stored anywhere is never deleted (the
   # just-added leaf on success, a pre-existing certificate on the
   # already_exists path, or a same-container certificate stored in
-  # another store), while a distinct duplicate container carrying the
-  # same key as a stored certificate is deleted. When either side's
-  # identity is unknown the guard falls back to the public key and
-  # fails closed. A keyless stored
+  # another store), while a genuinely distinct true-KSP duplicate
+  # container carrying the same key as a stored certificate is deleted
+  # (#686 semantics, preserved). When either side's identity is
+  # unknown or CSP-class the guard fails closed on the public key (the
+  # fresh-CSP deletion route is modulus-global, F01). A keyless stored
   # certificate never protects a candidate, so the already_exists
   # keyless-leaf path deterministically removes the just-imported
   # container instead of leaving it orphaned and exportable. When no
@@ -2242,6 +2370,18 @@ $friendlyName = %s
         # closed. A known identity present in the snapshot is the
         # stored certificate's own container: protected. An unknown
         # candidate identity falls back to the public-key guard.
+        # CSP-protects mirror (F01, destroy-side rule): the deletion
+        # helper's fresh-CSP route is modulus-global, so a CSP-class
+        # identity on EITHER side protects — the candidate branch below
+        # (any non-true-KSP candidate identity: csp|, a CSP-labelled
+        # cng| view, or a malformed identity) and the snapshot, which
+        # places same-key CSP-class stored identities on the unknown
+        # list above. Equal scope+name under different provider labels
+        # is the same physical container and likewise protects. Only a
+        # genuinely distinct true-KSP duplicate container keeps the
+        # deletable path; a protected CSP duplicate is left orphaned
+        # but recorded as skipped, never silently deleted from under a
+        # stored certificate.
         # Protected candidates are recorded as skipped, never silently
         # continued, so protected material rides the skipped surfacing
         # (cleanup_skipped_thumbprints on failure, merged into
@@ -2253,6 +2393,24 @@ $friendlyName = %s
           if ($storedIdentities -contains $candidateIdentity) { $guardProtected = $true }
           elseif ($storedUnknownIdentityPubKeys -contains $candidatePubKey) { $guardProtected = $true }
         } elseif ($storedKeyedPubKeys -contains $candidatePubKey) { $guardProtected = $true }
+        # CSP-protects branch (F01): a same-key candidate whose identity
+        # is not a true-KSP identity (csp|, CSP-labelled cng|, malformed)
+        # is protected regardless of distinctness — its deletion route
+        # is modulus-global. The stored-side mirror rides the snapshot
+        # unknown list (same-key CSP-class stored identities, above).
+        if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '') -and (-not (Test-CertificateIdentityIsTrueKsp $candidateIdentity))) { $guardProtected = $true }
+        # Physical-container branch (F01): equal scope+name under
+        # different provider labels is the same physical container as a
+        # stored identity, whatever the label strings say.
+        if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '')) {
+          $candidatePhysicalKey = ''
+          try { $candidatePhysicalKey = [string](Get-CertificateIdentityPhysicalKey $candidateIdentity) } catch { $candidatePhysicalKey = '' }
+          if ($candidatePhysicalKey -ne '') {
+            foreach ($storedIdentity in $storedIdentities) {
+              if ($candidatePhysicalKey -eq ([string](Get-CertificateIdentityPhysicalKey ([string]$storedIdentity)))) { $guardProtected = $true; break }
+            }
+          }
+        }
         if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }
         if ($candidateIdentity -ne '' -and ($deletedIdentities -contains $candidateIdentity)) { continue }
         if ($candidateIdentity -eq '' -and ($deletedPubKeys -contains $candidatePubKey)) { continue }
@@ -2443,9 +2601,11 @@ $friendlyName = %s
 // survivor skips key deletion entirely — the store entry is still
 // removed and the survivors ride the Emit-OK payload as
 // shared_key="<thumbprint>=THUMB|Location|Store,..." for the same
-// warning channel (a same-key certificate with a known distinct CNG
-// container does not block deletion; CSP identities always protect —
-// see Get-CertificateSharedKeySurvivors). A scan failure fails closed with
+// warning channel (a same-key certificate with a known distinct
+// true-KSP container — distinct physical scope+name — does not block
+// deletion; CSP-class identities on either side, unknown identities
+// and equal physical containers under different provider labels always
+// protect — see Get-CertificateSharedKeySurvivors). A scan failure fails closed with
 // step=shared_key_scan before anything is deleted, so a destroy can
 // never guess that a possibly-shared key is unshared.
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
