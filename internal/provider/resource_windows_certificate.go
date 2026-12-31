@@ -1191,7 +1191,17 @@ func (r *windowsCertificateResource) Delete(ctx context.Context, req resource.De
 	result, err := r.certs.Delete(ctx, location, store, thumbprint, deleteKey)
 	if err != nil {
 		if winclient.IsCertificateError(err, winclient.CertificateErrorNotFound) {
-			return // already gone
+			// A shared-key scan failure (step=shared_key_scan, #612)
+			// must fail closed regardless of its classified kind:
+			// nothing was deleted, so treating a not_found-classified
+			// scan error as "already gone" would silently drop state
+			// while the certificate and its possibly-shared key
+			// remain on the host. Genuine absence carries no such
+			// step and stays an idempotent no-op.
+			var ce *winclient.CertificateError
+			if !errors.As(err, &ce) || ce.Context["step"] != "shared_key_scan" {
+				return // already gone
+			}
 		}
 		addCertificateDiag(&resp.Diagnostics, "Error deleting Windows certificate", err)
 		return

@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -2954,6 +2955,15 @@ func parseCertificateDeleteResult(raw json.RawMessage, thumb string) *Certificat
 // at step delete_key) is always an error with a nil result: the
 // certificate entry still exists, so returning success would report a
 // successful destroy while orphaning the certificate and its key (F14).
+// A shared-key scan failure (step=shared_key_scan, #612) is likewise
+// always an error with a nil result, regardless of how
+// Classify-Certificate kinded it: a discovery failure rethrown as
+// "Cannot find path …" classifies store_not_found, but nothing was
+// deleted, so swallowing it by kind alone would report a successful
+// destroy while the certificate and its possibly-shared key remain
+// on the host. The no-op tolerance therefore applies only when the
+// error did not come from the scan step (genuine target-store/cert
+// absence, e.g. step=open).
 // An unsupported key type (#686) is not an error — the certificate entry
 // was removed — but the result names the key type so the caller can
 // warn that the key may remain on the host.
@@ -2971,6 +2981,18 @@ func (n *CertificateClientImpl) Delete(ctx context.Context, storeLocation, store
 		buildCertificateRemoveScript(location, store, thumb, deletePrivateKey), "",
 		map[string]string{"store_location": location, "store_name": store, "thumbprint": thumb})
 	if rerr != nil {
+		// Fail closed on a shared-key scan failure (#612) before the
+		// kind-based no-op tolerance: the scan runs before anything is
+		// deleted, and its failures can classify as store_not_found
+		// (Cert: discovery "Cannot find path …", rethrown by
+		// Get-CertificateSharedKeySurvivors) or not_found. Swallowing
+		// those by kind alone would report a successful destroy while
+		// the certificate and key remain on the host. Genuine absence
+		// (step=open / no scan step) keeps the no-op tolerance below.
+		var ce *CertificateError
+		if errors.As(rerr, &ce) && ce.Context["step"] == "shared_key_scan" {
+			return nil, rerr
+		}
 		if IsCertificateError(rerr, CertificateErrorNotFound) ||
 			IsCertificateError(rerr, CertificateErrorStoreNotFound) {
 			return &CertificateDeleteResult{Thumbprint: thumb}, nil

@@ -341,7 +341,10 @@ type CertificateClient interface {
 	// certificate behind instead of orphaning the key. A missing
 	// certificate or store is a successful no-op (non-nil empty result,
 	// nil error); a private-key deletion failure (key_delete_failed) is
-	// always an error with a nil result. When the key type has no
+	// always an error with a nil result, as is a shared-key scan failure
+	// (step=shared_key_scan) regardless of its classified kind — nothing
+	// was deleted, so it must never be swallowed as a missing-store
+	// no-op. When the key type has no
 	// deletion API on the host, the certificate is still removed and
 	// the result's UnsupportedKeyType names the type (#686): the caller
 	// warns instead of reporting a clean destroy. When another keyed
