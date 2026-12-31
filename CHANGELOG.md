@@ -93,6 +93,13 @@ All notable changes to this project will be documented in this file.
   `object_guid` (exactly one required) without managing the object,
   exposing the same attributes as the resource; the Terraform ID is
   the objectGUID. Group membership is not exposed (future #535).
+- `windows_ad_group_membership` data source: reads the current direct
+  members of an existing Active Directory group by `group`
+  (distinguished name, objectGUID, SID or sAMAccountName) without
+  managing them; `members` are the observed direct members in
+  canonical DN form (empty for a group with no direct members), the
+  Terraform ID is the group objectGUID, and a missing group is a
+  `not_found` error. Reading changes nothing in AD.
 
 ### Fixed
 

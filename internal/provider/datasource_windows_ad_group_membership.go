@@ -71,7 +71,12 @@ func (d *windowsADGroupMembershipDataSource) Schema(ctx context.Context, _ datas
 		MarkdownDescription: "Reads the current direct members of an existing Active Directory group " +
 			"without managing them. The `group` lookup key accepts a distinguished name, " +
 			"objectGUID (braced or unbraced), SID or sAMAccountName, and `members` are the " +
-			"observed direct members in canonical DN form. A missing group is an error.",
+			"observed direct members in canonical DN form. A missing group fails with a " +
+			"`not_found` error; the shared Active Directory errors `module_missing`, " +
+			"`permission_denied`, `server_unreachable` and `authentication_failed` propagate " +
+			"as typed diagnostics. Members are read from the group member attribute directly " +
+			"(never enumerated), so groups larger than the ADWS enumeration limit stay " +
+			"readable and foreign or deleted-object member DNs appear verbatim.",
 
 		Attributes: map[string]datasourceschema.Attribute{
 			// ---- Lookup key ----
@@ -86,7 +91,7 @@ func (d *windowsADGroupMembershipDataSource) Schema(ctx context.Context, _ datas
 			"members": datasourceschema.SetAttribute{
 				Computed:    true,
 				ElementType: types.StringType,
-				Description: "Direct members of the group as observed in AD, in canonical DN form exactly as stored in the group member attribute (unordered set). Always DNs here: unlike the resource, which preserves each configured identity form, the data source has no configured forms to preserve, so textual equality with resource members configured as GUID/SID/sAMAccountName will differ for the same objects - compare by containment after resolving forms, or configure the resource with DNs. Empty list for a group with no direct members (valid, not an error). A user's primary-group membership never appears here.",
+				Description: "Direct members of the group as observed in AD, in canonical DN form exactly as stored in the group member attribute (unordered set). Always DNs here: unlike the resource, which preserves each configured identity form, the data source has no configured forms to preserve, so textual equality with resource members configured as GUID/SID/sAMAccountName will differ for the same objects - compare by containment after resolving forms, or configure the resource with DNs. An empty set for a group with no direct members (valid, not an error). A user's primary-group membership never appears here.",
 			},
 			"id": datasourceschema.StringAttribute{
 				Computed:    true,
