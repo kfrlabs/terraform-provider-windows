@@ -207,13 +207,13 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 			"reliable": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Whether this host is a reliable time source (W32Time Config AnnounceFlags: true writes 5, false writes 10). When omitted, the host AnnounceFlags value is left untouched on apply (custom values such as 13 are preserved) and reliable reports the observed value (AnnounceFlags == 5); see `announce_flags` for the raw DWORD.",
-				MarkdownDescription: "Whether this host is a reliable time source (`W32Time\\Config\\AnnounceFlags`: `true` writes `5`, `false` writes `10`). When omitted, the host `AnnounceFlags` value is left untouched on apply (custom values such as `13` are preserved) and `reliable` reports the observed value (`AnnounceFlags == 5`); see `announce_flags` for the raw DWORD.",
+				Description:         "Whether this host is a reliable time source (W32Time Config AnnounceFlags: true writes 5, false writes 10). When omitted, the host AnnounceFlags value is left untouched on apply (custom values such as 13 are preserved) and reliable reports the observed value (AnnounceFlags == 5); see `announce_flags` for the raw DWORD. When configured, an apply that runs writes the mapped 5/10; if the resulting plan is empty (for example reliable=false already matches the derived state when the host carries a custom value such as 13), no apply runs and the custom value stays — change another attribute or toggle reliable to force convergence.",
+				MarkdownDescription: "Whether this host is a reliable time source (`W32Time\\Config\\AnnounceFlags`: `true` writes `5`, `false` writes `10`). When omitted, the host `AnnounceFlags` value is left untouched on apply (custom values such as `13` are preserved) and `reliable` reports the observed value (`AnnounceFlags == 5`); see `announce_flags` for the raw DWORD. When configured, an apply that runs writes the mapped `5`/`10`; if the resulting plan is empty (for example `reliable = false` already matches the derived state when the host carries a custom value such as `13`), no apply runs and the custom value stays — change another attribute or toggle `reliable` to force convergence.",
 			},
 			"announce_flags": schema.Int64Attribute{
 				Computed:            true,
-				Description:         "Observed W32Time Config AnnounceFlags DWORD as read from the host (5 = reliable, 10 = not reliable). Custom values outside 5/10 (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply.",
-				MarkdownDescription: "Observed W32Time `Config\\AnnounceFlags` DWORD as read from the host (`5` = reliable, `10` = not reliable). Custom values outside `5`/`10` (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply.",
+				Description:         "Observed W32Time Config AnnounceFlags DWORD as read from the host (5 = reliable, 10 = not reliable). Custom values outside 5/10 (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply. This warns on every refresh while the value is custom. When `reliable` is configured, an apply that runs writes the mapped 5/10; if the resulting plan is empty (for example `reliable = false` already matches the derived state for a custom value such as 13), the custom value stays — change another attribute or toggle `reliable` to force convergence.",
+				MarkdownDescription: "Observed W32Time `Config\\AnnounceFlags` DWORD as read from the host (`5` = reliable, `10` = not reliable). Custom values outside `5`/`10` (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply. This warns on every refresh while the value is custom. When `reliable` is configured, an apply that runs writes the mapped `5`/`10`; if the resulting plan is empty (for example `reliable = false` already matches the derived state for a custom value such as `13`), the custom value stays — change another attribute or toggle `reliable` to force convergence.",
 			},
 			"ntp_server_enabled": schema.BoolAttribute{
 				Optional:            true,
@@ -506,7 +506,7 @@ func (r *windowsNTPResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
-	addNTPStateWarnings(&resp.Diagnostics, m)
+	addNTPStateWarnings(&resp.Diagnostics, m, true)
 	addNTPVmICWarning(&resp.Diagnostics, state)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
@@ -557,7 +557,7 @@ func (r *windowsNTPResource) Read(ctx context.Context, req resource.ReadRequest,
 	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
 		addRestoreSnapshotMissingWarning(&resp.Diagnostics)
 	}
-	addNTPStateWarnings(&resp.Diagnostics, m)
+	addNTPStateWarnings(&resp.Diagnostics, m, true)
 	addNTPVmICWarning(&resp.Diagnostics, live)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
@@ -661,7 +661,7 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(plan.RestoreOnDestroy, usableAfter)
-	addNTPStateWarnings(&resp.Diagnostics, m)
+	addNTPStateWarnings(&resp.Diagnostics, m, true)
 	addNTPVmICWarning(&resp.Diagnostics, live)
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
@@ -732,7 +732,12 @@ func (r *windowsNTPResource) Delete(ctx context.Context, req resource.DeleteRequ
 		return
 	}
 	maybeWarnNTPResync(&resp.Diagnostics, restored)
-	addNTPStateWarnings(&resp.Diagnostics, mustNTPStateToModel(&resp.Diagnostics, restored, state))
+	// Delete-restore deliberately reinstates the exact pre-existing
+	// snapshot (including any custom AnnounceFlags DWORD) and the
+	// resource is going away, so the custom-flags warning — whose text
+	// speaks of applies and convergence for this resource — is
+	// suppressed here; it still fires on Read/Create/Update/Import.
+	addNTPStateWarnings(&resp.Diagnostics, mustNTPStateToModel(&resp.Diagnostics, restored, state), false)
 	addNTPVmICWarning(&resp.Diagnostics, restored)
 }
 
@@ -794,7 +799,7 @@ func (r *windowsNTPResource) ImportState(ctx context.Context, req resource.Impor
 	m.ResyncOnApply = types.BoolValue(true)
 	m.RestoreOnDestroy = types.BoolValue(false)
 	m.RestoreSnapshotCaptured = types.BoolValue(false)
-	addNTPStateWarnings(&resp.Diagnostics, m)
+	addNTPStateWarnings(&resp.Diagnostics, m, true)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
 
@@ -810,14 +815,17 @@ func (r *windowsNTPResource) ImportState(ctx context.Context, req resource.Impor
 // unrelated update. The config value is authoritative instead: a known
 // config value maps to AnnounceFlags 5/10, while null or unknown leaves
 // the host AnnounceFlags unmanaged (winclient writes nothing for it).
-// Bare requests without a readable config (unit tests constructing a
-// request by hand) fall back to the planned value.
+// When a schema is present but the attribute cannot be read, fail safe
+// by returning null (omit the write, preserving the host DWORD) instead
+// of the planned bool. Only bare requests without a schema (unit tests
+// constructing a request by hand) fall back to the planned value.
 func ntpConfiguredReliable(ctx context.Context, config tfsdk.Config, planned types.Bool) types.Bool {
 	if config.Schema != nil {
 		var reliable types.Bool
 		if diags := config.GetAttribute(ctx, path.Root("reliable"), &reliable); !diags.HasError() {
 			return reliable
 		}
+		return types.BoolNull()
 	}
 	return planned
 }
@@ -1099,8 +1107,11 @@ func maybeWarnNTPResync(diags *diag.Diagnostics, state *winclient.NTPState) {
 //     (see windows_firewall_rule).
 //   - A custom AnnounceFlags DWORD (neither 5 nor 10) is surfaced so it
 //     does not silently collapse into reliable=false (#642); normal 5/10
-//     hosts never see this warning.
-func addNTPStateWarnings(diags *diag.Diagnostics, m windowsNTPModel) {
+//     hosts never see this warning. It fires on every refresh while the
+//     value stays custom, except on Delete-restore (includeAnnounceFlagsWarning
+//     false), which deliberately reinstates the original DWORD verbatim
+//     as the resource is removed.
+func addNTPStateWarnings(diags *diag.Diagnostics, m windowsNTPModel, includeAnnounceFlagsWarning bool) {
 	if m.DomainJoined.ValueBool() && m.Type.ValueString() != winclient.NTPTypeNT5DS {
 		diags.AddWarning(
 			"Domain-joined host not using domain time hierarchy",
@@ -1124,14 +1135,14 @@ func addNTPStateWarnings(diags *diag.Diagnostics, m windowsNTPModel) {
 				"(see the windows_firewall_rule resource); otherwise the role has no effect.",
 		)
 	}
-	if !m.AnnounceFlags.IsNull() && !m.AnnounceFlags.IsUnknown() {
+	if includeAnnounceFlagsWarning && !m.AnnounceFlags.IsNull() && !m.AnnounceFlags.IsUnknown() {
 		if flags := m.AnnounceFlags.ValueInt64(); flags != winclient.NTPAnnounceFlagsReliable && flags != winclient.NTPAnnounceFlagsNotReliable {
 			diags.AddAttributeWarning(
 				path.Root("announce_flags"),
 				"Custom W32Time AnnounceFlags observed",
 				fmt.Sprintf("The host's W32Time Config\\AnnounceFlags is %d, neither 5 (reliable) nor 10 (not reliable); reliable therefore reports false (it is derived as AnnounceFlags==5). "+
-					"When reliable is not configured this custom value is preserved untouched on apply; when reliable is configured, the next apply writes the mapped 5/10 value instead.",
-					flags),
+					"When reliable is not configured this custom value is preserved untouched on apply. When reliable is configured, an apply that runs writes the mapped 5/10 value; if the plan is empty (e.g. reliable=false already matches the derived state for a custom value such as %d) the custom value stays — change another attribute or toggle reliable to force convergence.",
+					flags, flags),
 			)
 		}
 	}
