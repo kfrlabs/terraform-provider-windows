@@ -70,6 +70,30 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_partition` (#641): `gpt_type`/`mbr_type` state now
+  records the type observed on the host (canonical GUID / `0x..`
+  byte) on refresh, update and import — and on create when the
+  type is unset in configuration — instead of preserving only the
+  configured spelling. Importing a partition, or omitting the
+  type, now lands the observed type in state with no diff. When
+  a type is configured and the host type was changed out of
+  band to a non-protected type, the refresh surfaces the drift
+  and the next plan proposes a ForceNew replacement: review
+  that plan carefully before applying, as replacement destroys
+  and recreates the partition. An out-of-band change to a
+  protected type (EFI system, MSR or recovery GUID, or MBR
+  `0x27`) instead fails the refresh itself with a
+  `protected_storage` read error — Read refuses protected
+  partitions host-side before projecting their type, so no
+  replacement is planned for that drift until the type is
+  changed back out of band. The twin `windows_partition` data
+  source likewise now returns the documented canonical spellings
+  (it previously returned the raw host spelling, e.g.
+  `mbr_type = "7"` instead of `"0x07"`), so consumers comparing
+  data-source outputs against raw host spellings should update
+  their comparisons.
+  Configured aliases (`basic_data`, `IFS`, ...) are unchanged
+  and converge with no diff.
 - `windows_scheduled_task` (#640): `path` segments now reject the
   Windows-reserved characters `\ / : * ? " < > |` at plan time, and
   the twin data source gains the same `path` and `name` validators

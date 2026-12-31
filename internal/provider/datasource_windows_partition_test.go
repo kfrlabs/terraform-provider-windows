@@ -654,6 +654,128 @@ func TestPartitionDataSource_DefaultTimeout(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #641: observed type projection (DS twin)
+// ---------------------------------------------------------------------------
+//
+// The data source shares the resource's observed-projection helpers
+// (partitionGptTypeFromObserved / partitionMbrTypeFromObserved): raw host
+// spellings (braced/lowercase GUID, decimal MBR byte) must land in
+// computed state in canonical form, and an empty observed type (wrong
+// disk style) must project null. Expected values come from the exported
+// winclient canonicalisers (via the partition641Canon* helpers in
+// resource_windows_partition_test.go, same package).
+
+func TestPartitionDataSource_Read_Issue641_ObservedTypeProjection(t *testing.T) {
+	readDS := func(t *testing.T, info *winclient.PartitionInfo, overrides map[string]tftypes.Value) windowsPartitionDataSourceModel {
+		t.Helper()
+		fake := &fakePartitionClient{readOut: info}
+		ds := &windowsPartitionDataSource{partitions: fake}
+		req := datasource.ReadRequest{Config: dsPartitionConfig(t, overrides)}
+		resp := &datasource.ReadResponse{State: tfsdk.State{Schema: dsPartitionSchema()}}
+		ds.Read(context.Background(), req, resp)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+		}
+		var m windowsPartitionDataSourceModel
+		if d := resp.State.Get(context.Background(), &m); d.HasError() {
+			t.Fatalf("State.Get: %v", d)
+		}
+		return m
+	}
+
+	t.Run("gpt braced lowercase observed canonicalises", func(t *testing.T) {
+		info := okPartitionInfo()
+		info.GptType = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+		info.MbrType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"guid":           tftypes.NewValue(tftypes.String, info.GUID),
+		})
+		want := partition641CanonGPT(t, info.GptType)
+		if want != winclient.GPTBasicDataPartitionGUID {
+			t.Fatalf("canonicaliser sanity: CanonicalizeGPTType(%q) = %q, want well-known %q", info.GptType, want, winclient.GPTBasicDataPartitionGUID)
+		}
+		if !m.GptType.Equal(types.StringValue(want)) {
+			t.Errorf("gpt_type = %v, want canonical observed %q", m.GptType, want)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null on GPT, got %v", m.MbrType)
+		}
+	})
+
+	t.Run("mbr decimal observed canonicalises", func(t *testing.T) {
+		info := mbrPartitionInfo()
+		info.MbrType = "7"
+		info.GptType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"offset_bytes":   tftypes.NewValue(tftypes.Number, info.OffsetBytes),
+		})
+		want := partition641CanonMBR(t, "7")
+		if want != "0x07" {
+			t.Fatalf("canonicaliser sanity: CanonicalizeMBRType(%q) = %q, want 0x07", "7", want)
+		}
+		if !m.MbrType.Equal(types.StringValue(want)) {
+			t.Errorf("mbr_type = %v, want canonical observed %q", m.MbrType, want)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null on MBR, got %v", m.GptType)
+		}
+	})
+
+	t.Run("empty observed types project null", func(t *testing.T) {
+		info := okPartitionInfo()
+		info.GptType = ""
+		info.MbrType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"guid":           tftypes.NewValue(tftypes.String, info.GUID),
+		})
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null for empty observed, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null for empty observed, got %v", m.MbrType)
+		}
+	})
+
+	// R1 (#641 review): zero observed values (all-zero GUID / canonical
+	// 0x00) are the no-type sentinel and project null in the data source
+	// too, exactly like empty observed.
+	t.Run("zero GUID observed projects null", func(t *testing.T) {
+		info := okPartitionInfo()
+		info.GptType = "{00000000-0000-0000-0000-000000000000}"
+		info.MbrType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"guid":           tftypes.NewValue(tftypes.String, info.GUID),
+		})
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null for zero-GUID observed, got %v", m.GptType)
+		}
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null (unaffected by the zero GPT observed), got %v", m.MbrType)
+		}
+	})
+
+	t.Run("zero MBR byte observed projects null", func(t *testing.T) {
+		info := mbrPartitionInfo()
+		info.MbrType = "0x00"
+		info.GptType = ""
+		m := readDS(t, info, map[string]tftypes.Value{
+			"disk_unique_id": tftypes.NewValue(tftypes.String, info.DiskUniqueID),
+			"offset_bytes":   tftypes.NewValue(tftypes.Number, info.OffsetBytes),
+		})
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type must be null for 0x00 observed, got %v", m.MbrType)
+		}
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type must be null on MBR, got %v", m.GptType)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
 // Small test-only helpers (namespaced to avoid collisions)
 // ---------------------------------------------------------------------------
 
