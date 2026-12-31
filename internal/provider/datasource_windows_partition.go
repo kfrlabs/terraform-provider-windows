@@ -273,15 +273,20 @@ func (d *windowsPartitionDataSource) Read(ctx context.Context, req datasource.Re
 	}
 
 	state := windowsPartitionDataSourceModel{
-		ID:                types.StringValue(id),
-		DiskUniqueID:      types.StringValue(info.DiskUniqueID),
-		GUID:              partitionDSStringOrNull(info.GUID),
-		OffsetBytes:       types.Int64Value(info.OffsetBytes),
-		PartitionNumber:   types.Int64Value(int64(info.PartitionNumber)),
-		SizeBytes:         types.Int64Value(info.SizeBytes),
-		DriveLetter:       partitionDSStringOrNull(info.DriveLetter),
-		GptType:           partitionDSStringOrNull(info.GptType),
-		MbrType:           partitionDSStringOrNull(info.MbrType),
+		ID:              types.StringValue(id),
+		DiskUniqueID:    types.StringValue(info.DiskUniqueID),
+		GUID:            partitionDSStringOrNull(info.GUID),
+		OffsetBytes:     types.Int64Value(info.OffsetBytes),
+		PartitionNumber: types.Int64Value(int64(info.PartitionNumber)),
+		SizeBytes:       types.Int64Value(info.SizeBytes),
+		DriveLetter:     partitionDSStringOrNull(info.DriveLetter),
+		// Types are projected through the sibling resource's observed-value
+		// helpers (#641): the host spelling (decimal MBR byte, braced/lower-
+		// case GUID) is canonicalised to the documented canonical form,
+		// with a raw-trimmed fallback for unrecognised host spellings
+		// instead of the bare host string partitionDSStringOrNull gave.
+		GptType:           partitionGptTypeFromObserved(info.GptType),
+		MbrType:           partitionMbrTypeFromObserved(info.MbrType),
 		IsHidden:          types.BoolValue(info.IsHidden),
 		IsActive:          types.BoolValue(info.IsActive),
 		IsBoot:            types.BoolValue(info.IsBoot),
