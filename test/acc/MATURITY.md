@@ -22,7 +22,9 @@ cycles `2612182255` (3 cycles, F05/F06 fixed live, 0 open, branch
 reached at cycles 4–5, 7 findings fixed live, 0 open, branch
 `test/acc-cycles-domain_membership-2612251818`), `ad_user` cycles
 `2612262331` (5 cycles against LAB-AD-01, 8 findings fixed live, 0 open,
-branch `feat/windows-ad_user-2612262207`).
+branch `feat/windows-ad_user-2612262207`), `ad_organizational_unit` cycles
+`2612310810` (3 cycles against LAB-AD-01, 0 findings, branch
+`test/issue-532-acc-evidence`).
 
 ## Scale
 
@@ -36,9 +38,9 @@ branch `feat/windows-ad_user-2612262207`).
 
 ## Overview (43 resources)
 
-Mature: 41 · Partial: 1 · Standard CI: 1.
+Mature: 42 · Partial: 1 · Standard CI: 0.
 
-### Mature (41)
+### Mature (42)
 
 | Resource | Evidence | Details |
 |---|---|---|
@@ -83,6 +85,7 @@ Mature: 41 · Partial: 1 · Standard CI: 1.
 | `powershell_profile` | Cycles 2612241306 (2 cycles: lifecycle/idempotence/import + datasource twin, inputs/negative; `STOP_WHEN_CLEAN=2` reached, cycle 3 not run), branch `feat/windows-powershell_profile-2612241134`, 0 provider bugs, 0 open | Resource + twin datasource (same type name) delivered together. Singleton profile files (8 edition×profile_type combos) snapshot/restored byte-identically, all absent at baseline. Host-side `$PROFILE` resolution proven live for all 8 combos on LAB 203 (pwsh 7.4.6 MSI + powershell 5.1; Documents not redirected, MSIX/redirected-Documents not covered); fresh sessions load markers in both editions, DS==resource path/sha256. Composition proven live: `windows_powershell_module` Pester 5.5.0 auto-loaded via machine-wide profile (plan empty, destroy removes both). 29 scenarios pass (13+16; harness `scenario_error`s fixed in-cycle, WO diagnostic-snippet NP01 expected limitation). 0 open, 0 residue. |
 | `domain_membership` | Cycles 2612251818 (5 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift, datasource/idempotence/import, lifecycle loop; `STOP_WHEN_CLEAN=2` cycles 4–5), branch `test/acc-cycles-domain_membership-2612251818`, 7 findings, 7 `regress-*` | Explicit scoped authorization (203 joins `lab.priv` + unjoins, reboots included; 204 DC read-only; OOB MGMT DNS prep to 204 restored after every scenario). Cycle-1 F01 (high) `Read` nulled resource `id` on refresh → preserve prior ID + fallback (import-then-read heal); F02 (low) joined `dns_host_name` returned short WMI name → Go-side FQDN qualification (workgroup unchanged). Cycle-2 F01–F03 (medium) Add-Computer texts unmapped (`user name or password is incorrect` → `bad_credentials`; `specified server name…cannot be resolved` → `domain_not_found`; nonexistent OU generic file-not-found → phase=join-gated `ou_not_found` fallback); F04 (low) negative/zero `timeouts` accepted → positivity validator on resource + twin DS. Cycle-3 F01 (low) Win32-87 `parameter is incorrect` → `invalid_parameter` (last-row scoped, OU precedence kept). All fixed + re-verified live each cycle. Proven live: join/unjoin lifecycles incl. `password_wo`, `server=`, `ou_path` must-fail, pending-reboot import, apply-after-import `already_joined`, DS↔resource equality + MachineGuid invariance, import normalization (lower/upper/padded), drift via OOB unjoin → plan recreate, injection inert (marker absent), interrupted-join timeout race recovered. Post-join SSH standard block proven. Baseline (WORKGROUP/DNS/hostname/sshd/AD-absent) verified after every scenario. 0 open, 0 residue. |
 | `ad_user` | Cycles 2612262331 (5 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift, datasource/idempotence/import, lifecycle/inputs final; `STOP_WHEN_CLEAN=2` never met — every cycle found a new bug), branch `feat/windows-ad_user-2612262207`, F02/F03/F04 (c1) + F10 (c2) + F19/F20 (c3) + F23 (c4) + F27 (c5) fixed live, 8 `regress-*`, 0 open | Resource + twin datasource (same type name) delivered together. AD-targeted: direct LAB-AD-01 (204) with server-pinned `active_directory`, sole-DC guardrails, `tfacc-` AD-verified cleanup, 0 residue. F02 (high) DN unknown on move/rename incl. unknown planned path/name; F03 (high) expiration clear via Set `$null`, not `-Clear accountExpires`; F04 (low) false AD-generates-UPN/display contract corrected + docs; F10 (medium) title 128 / description+UPN 1024 `UTF8LengthAtMost` + acceptable-range `invalid_input` classifier; F19 (high) unescaped DN `path`/`manager` spelling-preserving echo (canonical DN util + ModifyPlan fold); F20 (medium) nine+three DirectoryString `UTF8LengthAtMost` validators; F23 (low) twin-spelling schema/docs contract (resource + datasource); F27 (medium) `email_address` 256 (mail DirectoryString). Import by GUID/DN/SAM + adoption proven live (c4). F25 `by_guid` ghost-session hang on 204 monitored as infra, not a provider bug. All fixes re-verified live in-cycle. 0 open. |
+| `ad_organizational_unit` | Cycles 2612310810/2612310830/2612310850 (3 cycles: lifecycle/idempotence/import, inputs/negative, adversarial/drift/scale; `STOP_WHEN_CLEAN=2` met at cycles 2–3, every cycle clean), branch `test/issue-532-acc-evidence`, 0 findings, 3 `regress-532-*`, `evidence-532.yaml`, 0 open | Resource + twin datasource (same type name), issue #532. Tested commit `3865681`, one lab binary for the three cycles, LAB 201 → LAB-AD-01 (204), Terraform 1.16.5. Go acc suite 14/14 live (run 2612310800) incl. new `_ManagedBy` set/clear. Proven live: create with every attribute, in-place rename/update, move of a protected OU (lift/restore), clear of all optional attributes, import by GUID and DN, Unicode rename, escaped/unescaped `managed_by` and `path` spellings converge, 8 negative cases (plan-time validators + typed AD errors incl. duplicate-name preflight), protected/non-empty destroy refused with typed `Kind` (non-recursive), PowerShell-metacharacter injection inert, OOB rename/move/attribute/managedBy drift reconciled by objectGUID, 9-OU parallel apply/destroy. Every apply followed by an empty `-detailed-exitcode` plan. Note: a move of an OU whose `path` is omitted is not drift (Optional+Computed contract). `tfacc-` AD-verified cleanup, 0 residue. |
 
 ### Partial (1) — open findings, no fix
 
@@ -90,11 +93,9 @@ Mature: 41 · Partial: 1 · Standard CI: 1.
 |---|---|
 | `iis_binding` | 6 aggressive cycles TS `2612121819` (F19 FIXED + `regress-F19`, F34 mitigated + `regress-F34`, PR pending, STOP_WHEN_CLEAN=2: cycles 5–6 clean) + 10 cycles TS `2612112151` (F16/F17 FIXED, 2 `regress-*`, PR #481 merged) + prior 10 cycles 22 findings/12 `regress-*`, replays, F24, matrix 2612111544 | F19 (medium) fixed: `protocol`/`certificate_store_name` OneOf strict vs case-insensitive Canonicalize → case-insensitive validators + plan-spelling preservation (`StateToModel`, `InPlaceChanged` canonical) + unit test, verified live (HTTP→http, double empty plan, `regress-F19`); F34 (medium) mitigated: 5-parallel burst starves on global IIS write lock (3/5 timeouts under defaults) → actionable lock-wait diagnostic (`-parallelism=1`, `timeouts = { }`), message captured 3× live, 0 corruption, `regress-F34`. OPEN with no fix: F14 timeouts (transient SSH stalls + 1 apply hang >600 s, retries green, no repro), F15 read-retry (refresh→re-import→destroy green but dedicated destroy-refresh coverage still thin), F18 session-leak (repeated apply/plan cycles, 0 orphans observed, no close hook). Stays Partial (F14/F15/F18 open). |
 
-### Standard CI (1) — acc tests + lanes, no live campaign
+### Standard CI (0) — acc tests + lanes, no live campaign
 
-| Resource | Note |
-|---|---|
-| `ad_organizational_unit` | Resource + twin datasource (same type name) delivered together (issue #532). Unit suites (winclient script builders/phases, provider schema/handlers) + probe-gated acceptance suites (`*_acc_test.go`, AD-host Ping probe skip on non-AD CI runners); **no dedicated multi-cycle live campaign yet** (full 13-test acc suite run live green against LAB-AD-01 during #532 development), hence Standard CI, not Mature. Protection-aware lifecycle (unprotect-for-move/re-protect, rename-without-lift) and non-recursive guarded destroy are unit-pinned; the live street LDAP clear and protected/non-empty destroy refusals are exercised by the acc scenarios. |
+No resource. (`ad_organizational_unit` promoted to Mature, see cycles 2612310810 above.)
 
 Collection data sources (`os_info`, `installed_software`, `local_users`, `local_groups`,
 `network_adapters`): Standard CI only. (`domain_membership` DS promoted to Mature with its resource — see cycles 2612251818 above.)
