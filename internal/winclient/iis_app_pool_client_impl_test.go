@@ -20,6 +20,10 @@
 //     typed config_locked, reads complete while a write holds the lock, the
 //     lock is held across flake retries on the stdin variant, and the
 //     public Update path takes the lock)
+//   - F01/F02 (#615 acceptance): lock-wait budgeting (waiter exec budget is
+//     not consumed by queue time, cancelled-vs-deadline waiter distinction)
+//     and the idle-watchdog ctx wiring of the IIS envelope runners (the
+//     transport-level watchdog behaviour itself is in transport_test.go)
 //   - parseIISAppPoolState: null, happy path, bad JSON, schedule quirks
 //   - CRUD happy paths + validation short-circuit
 package winclient
@@ -1554,5 +1558,341 @@ func TestIISAppPoolWrite_GlobalLockHeldAcrossRetriesWithStdin(t *testing.T) {
 	}
 	if stdins := fake.stdinSnapshot(); len(stdins) != 3 || stdins[2] != "" {
 		t.Errorf("competitor site write must not use the stdin transport, got stdins %q", stdins)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F01/F02 idle-watchdog wiring + lock-wait budgeting (#615 acceptance)
+// ---------------------------------------------------------------------------
+
+// TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog pins the production wiring
+// the short-budget transport tests cannot wait out (the IIS runners pin the
+// fixed budget): every IIS envelope runner must arm the idle watchdog by
+// putting iisOneShotIdleTimeout into the ctx it hands to runIISPowerShell —
+// app-pool (plain + stdin variant), site and binding. The transport abort
+// itself is proven behaviourally in transport_test.go
+// (TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline) with a
+// short injected budget through the same ctx seam.
+func TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog(t *testing.T) {
+	base, err := New(Config{Host: "winiis01", Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	okResp := iisOK(t, map[string]any{})
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"app-pool envelope", func() error {
+			_, err := NewIISAppPoolClient(base).runAppPoolEnvelope(context.Background(), "update", "api", "$x = 1")
+			return err
+		}},
+		{"app-pool envelope with input", func() error {
+			_, err := NewIISAppPoolClient(base).runAppPoolEnvelopeWithInput(context.Background(), "update", "api", "$x = 1", "s3cret\n")
+			return err
+		}},
+		{"site envelope", func() error {
+			_, err := NewIISSiteClient(base).runSiteEnvelope(context.Background(), "update", "web", "$x = 1")
+			return err
+		}},
+		{"binding envelope", func() error {
+			_, err := NewIISBindingClient(base).runBindingEnvelope(context.Background(), "update", "web", "$x = 1")
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var budgets []time.Duration
+			restore := stubIISRun(func(ctx context.Context, _ *Client, _, _ string) (string, string, error) {
+				budgets = append(budgets, oneShotIdleTimeoutFromContext(ctx))
+				return okResp, "", nil
+			})
+			defer restore()
+			if err := tc.run(); err != nil {
+				t.Fatalf("envelope run: %v", err)
+			}
+			if len(budgets) != 1 {
+				t.Fatalf("transport calls = %d, want 1", len(budgets))
+			}
+			if budgets[0] != iisOneShotIdleTimeout {
+				t.Errorf("ctx idle budget = %v, want iisOneShotIdleTimeout (%v)", budgets[0], iisOneShotIdleTimeout)
+			}
+			if budgets[0] != 60*time.Second {
+				t.Errorf("ctx idle budget = %v, want the justified 60s F01/F02 budget", budgets[0])
+			}
+		})
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockWaiterBudgetNotConsumedByQueue proves the
+// F01/F02 lock budgeting: a waiter that acquires the global lock after
+// queueing behind a parked holder gets a FRESH execCtx carrying the full
+// captured budget, not the caller's original ctx with queue time already
+// charged against it. The fake transport honours ctx the way the real
+// one-shot transport does (returns ctx.Err() on expiry), so under the
+// pre-fix threading the waiter's 600ms execution would die at its original
+// deadline (~300ms after acquisition); with budgeting it completes, at an
+// elapsed time past the waiter's original 1s deadline. The remaining
+// exec budget observed at transport entry is asserted directly as well.
+func TestIISAppPoolWrite_GlobalLockWaiterBudgetNotConsumedByQueue(t *testing.T) {
+	host := "iis615-host-budget-queue"
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHolder := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseHolder()
+	okResp := iisOK(t, testIISAppPoolState())
+
+	var mu sync.Mutex
+	calls := 0
+	var waiterExecRemaining time.Duration
+	entered := make(chan int, 4)
+	restore := stubIISRun(func(ctx context.Context, _ *Client, _, _ string) (string, string, error) {
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 2 {
+			if deadline, ok := ctx.Deadline(); ok {
+				mu.Lock()
+				waiterExecRemaining = time.Until(deadline)
+				mu.Unlock()
+			}
+		}
+		entered <- call
+		if call == 1 {
+			select {
+			case <-release:
+				return okResp, "", nil
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(600 * time.Millisecond):
+			return okResp, "", nil
+		}
+	})
+	defer restore()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "budget-holder")(context.Background()) }()
+	select {
+	case call := <-entered:
+		if call != 1 {
+			releaseHolder()
+			t.Fatalf("first transport entry = call %d, want holder call 1", call)
+		}
+	case <-time.After(5 * time.Second):
+		releaseHolder()
+		<-holderDone
+		t.Fatal("holder never entered the fake transport")
+	}
+
+	const waiterBudget = time.Second
+	waiterCtx, cancel := context.WithTimeout(context.Background(), waiterBudget)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := waiter.runAppPoolWrite(waiterCtx, "update", "api", iis615WriteMarker+"-budget-waiter", "")
+		waiterDone <- err
+	}()
+
+	// Park the holder for most of the waiter's budget, then release it:
+	// the waiter acquires with only ~300ms of its original ctx left, but
+	// its 600ms execution must still fit the fresh execCtx budget.
+	time.Sleep(700 * time.Millisecond)
+	select {
+	case call := <-entered:
+		releaseHolder()
+		<-holderDone
+		<-waiterDone
+		t.Fatalf("waiter entered the transport (call %d) while the holder was still parked", call)
+	default:
+	}
+	releaseHolder()
+
+	if err := iis615WaitErr(t, "budget holder", holderDone); err != nil {
+		t.Errorf("budget holder: unexpected error: %v", err)
+	}
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("budget waiter did not return within 5s")
+	}
+	elapsed := time.Since(start)
+	if werr != nil {
+		t.Fatalf("waiter must complete on its fresh exec budget after queueing, got: %v", werr)
+	}
+	if elapsed <= waiterBudget {
+		t.Errorf("waiter elapsed %v <= its %v budget: completion never spanned past the original deadline, so the fresh-budget claim is unproven", elapsed, waiterBudget)
+	}
+	select {
+	case call := <-entered:
+		if call != 2 {
+			t.Errorf("second transport entry = call %d, want waiter call 2", call)
+		}
+	default:
+		t.Error("waiter transport entry was never signalled")
+	}
+	mu.Lock()
+	remaining := waiterExecRemaining
+	mu.Unlock()
+	if remaining <= 0 {
+		t.Errorf("waiter exec ctx carried no deadline at transport entry (remaining %v): execCtx must be the fresh budgeted ctx", remaining)
+	} else if remaining < 700*time.Millisecond {
+		t.Errorf("waiter exec ctx had only %v left at transport entry, want >= 700ms of its %v budget (queue time must not consume it; the pre-fix ctx would show ~300ms)", remaining, waiterBudget)
+	}
+	t.Logf("budget waiter queued ~700ms then executed 600ms, completing after %v on a %v original budget (exec ctx remaining at entry %v)", elapsed, waiterBudget, remaining)
+}
+
+// TestIISAppPoolWrite_GlobalLockCancelledWaiterWithBudget is the budgeted
+// sibling of TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting
+// (which uses a deadline-free WithCancel ctx): with a deadline present the
+// wait runs on a WithoutCancel-derived ctx bounded by the captured budget,
+// and an explicit cancel must still abort promptly — distinguishable from
+// DeadlineExceeded in the typed config_locked error.
+func TestIISAppPoolWrite_GlobalLockCancelledWaiterWithBudget(t *testing.T) {
+	host := "iis615-host-cancel-budget"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "cancel-budget-holder")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "cancel-budget holder runAppPoolWrite")
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := waiter.runAppPoolWrite(waitCtx, "update", "api", iis615WriteMarker+"-cancel-budget-waiter", "")
+		waiterDone <- err
+	}()
+	// Let the waiter reach the lock wait (several 20 ms polls), then cancel
+	// long before its 30s budget expires.
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		fake.releaseWrites()
+		<-holderDone
+		<-waiterDone
+		t.Fatal("cancelled budgeted lock waiter did not return within 5s")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cancelled budgeted waiter took %v to return after cancel, want prompt (<2s)", elapsed)
+	}
+	if werr == nil {
+		t.Fatal("cancelled budgeted waiter must return an error, got nil")
+	}
+	if !IsIISAppPoolError(werr, IISAppPoolErrorConfigLocked) {
+		t.Errorf("cancelled budgeted waiter kind must be config_locked, got %T: %v", werr, werr)
+	}
+	if !errors.Is(werr, ErrIISAppPoolConfigLocked) {
+		t.Errorf("errors.Is(err, ErrIISAppPoolConfigLocked) = false for %v", werr)
+	}
+	if !errors.Is(werr, context.Canceled) {
+		t.Errorf("explicit cancel with budget present must wrap context.Canceled, got %v", werr)
+	}
+	if errors.Is(werr, context.DeadlineExceeded) {
+		t.Errorf("explicit cancel must not surface as context.DeadlineExceeded, got %v", werr)
+	}
+	if entries, _, _ := fake.snapshot(host); entries != 1 {
+		t.Errorf("transport entries = %d, want 1 (holder only; cancelled waiter never ran)", entries)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "cancel-budget holder", holderDone); err != nil {
+		t.Errorf("cancel-budget holder: unexpected error: %v", err)
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockDeadlineWaiterAbortsAtCapturedBudget proves
+// the other half of the budgeting distinction: a waiter whose budget
+// expires while it is still queued aborts as typed config_locked at the
+// captured budget (not after acquiring with no time left, and not
+// instantly), wrapping context.DeadlineExceeded — never Canceled.
+func TestIISAppPoolWrite_GlobalLockDeadlineWaiterAbortsAtCapturedBudget(t *testing.T) {
+	host := "iis615-host-deadline-wait"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "deadline-holder")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "deadline holder runAppPoolWrite")
+
+	const waiterBudget = 300 * time.Millisecond
+	waitCtx, cancel := context.WithTimeout(context.Background(), waiterBudget)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := waiter.runAppPoolWrite(waitCtx, "update", "api", iis615WriteMarker+"-deadline-waiter", "")
+		waiterDone <- err
+	}()
+
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		fake.releaseWrites()
+		<-holderDone
+		<-waiterDone
+		t.Fatal("deadline waiter did not return within 5s")
+	}
+	elapsed := time.Since(start)
+	if werr == nil {
+		t.Fatal("deadline waiter must return an error when its captured budget expires in the queue, got nil")
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("deadline waiter returned after %v, before its %v captured budget expired: the wait must run for the budget, not fail instantly", elapsed, waiterBudget)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("deadline waiter took %v, want abort at the ~%v captured budget", elapsed, waiterBudget)
+	}
+	if !IsIISAppPoolError(werr, IISAppPoolErrorConfigLocked) {
+		t.Errorf("deadline waiter kind must be config_locked, got %T: %v", werr, werr)
+	}
+	if !errors.Is(werr, ErrIISAppPoolConfigLocked) {
+		t.Errorf("errors.Is(err, ErrIISAppPoolConfigLocked) = false for %v", werr)
+	}
+	if !errors.Is(werr, context.DeadlineExceeded) {
+		t.Errorf("budget expiry in the queue must wrap context.DeadlineExceeded, got %v", werr)
+	}
+	if errors.Is(werr, context.Canceled) {
+		t.Errorf("budget expiry must not surface as context.Canceled, got %v", werr)
+	}
+	if entries, _, _ := fake.snapshot(host); entries != 1 {
+		t.Errorf("transport entries = %d, want 1 (holder only; deadline waiter never ran)", entries)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "deadline holder", holderDone); err != nil {
+		t.Errorf("deadline holder: unexpected error: %v", err)
+	}
+	// Lock is reusable after the deadline-aborted wait (transport release
+	// already closed, so the fresh write passes straight through).
+	if _, err := waiter.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-deadline", ""); err != nil {
+		t.Errorf("write after deadline-aborted waiter must succeed (no leaked lock): %v", err)
 	}
 }

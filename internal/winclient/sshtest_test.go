@@ -91,6 +91,19 @@ type testServerOptions struct {
 	// oneShotCancelGrace instead of wedging the per-resource timeout.
 	oneShotHang bool
 
+	// oneShotHangPrefix, when non-empty, is written to stderr before the
+	// oneShotHangUntilClose hang below, modelling the 11-byte
+	// "#< CLIXML\r\n" prologue powershell.exe 5.1 emits at startup on a
+	// stalled one-shot call (F01/F02, #615 acceptance).
+	oneShotHangPrefix string
+
+	// oneShotHangUntilClose, when true in one-shot mode, writes the
+	// optional prefix and then hangs until the client closes the channel
+	// (the channel request stream ends) instead of sleeping a fixed 30s,
+	// so an idle-watchdog abort test can prove session teardown promptly
+	// without the test server cleanup waiting out a sleep.
+	oneShotHangUntilClose bool
+
 	// refusePwsh, when true, drops any exec channel whose command starts
 	// with pwsh.exe without responding, simulating a host with no
 	// PowerShell 7 (Windows PowerShell 5.1 only). The client's persistent
@@ -326,7 +339,7 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 		}
 
 		if opts.oneShot {
-			s.serveOneShot(ch, opts)
+			s.serveOneShot(ch, reqs, opts)
 			return
 		}
 
@@ -429,7 +442,7 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 // (oneShotBootstrap in client.go): it reads a single base64 script line plus
 // the raw stdin remainder, serves the canned response once, and exits with
 // the canned status.
-func (s *testServer) serveOneShot(ch ssh.Channel, opts testServerOptions) {
+func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts testServerOptions) {
 	in := bufio.NewReader(ch)
 	scriptLine, err := in.ReadString('\n')
 	if err != nil {
@@ -455,6 +468,19 @@ func (s *testServer) serveOneShot(ch ssh.Channel, opts testServerOptions) {
 	s.mu.Lock()
 	s.active--
 	s.mu.Unlock()
+
+	if opts.oneShotHangUntilClose {
+		// Emit the startup prologue, then stay silent until the client
+		// tears the channel down (request stream ends): the wedged remote
+		// a watchdog abort must cut, without a fixed sleep the test
+		// cleanup would have to wait out.
+		if opts.oneShotHangPrefix != "" {
+			_, _ = fmt.Fprintf(ch.Stderr(), "%s", opts.oneShotHangPrefix)
+		}
+		for range reqs {
+		}
+		return
+	}
 
 	if opts.oneShotHang {
 		// Never answer: the client's session.Close cannot make this

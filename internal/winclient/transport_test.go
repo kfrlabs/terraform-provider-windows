@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1974,6 +1975,171 @@ func TestOneShotCancelServerNeverCloses(t *testing.T) {
 		t.Errorf("wedged one-shot call took %v, want < %v", elapsed, oneShotCancelGrace+5*time.Second)
 	}
 	t.Logf("wedged one-shot call returned after %v", elapsed)
+}
+
+// Idle-byte watchdog (F01/F02, issue #615 acceptance): an IIS one-shot call
+// whose remote emits the 11-byte CLIXML prologue and then goes silent must
+// be aborted by the idle budget carried in ctx — well before the caller's
+// deadline — with a DeadlineExceeded-derived cause that runEnvelope still
+// maps to EnvelopeStageTimeout and the timing-probe context
+// (bytes_before_stall/time_to_first_byte_ms) preserved. The production IIS
+// envelope runners arm this budget with the fixed iisOneShotIdleTimeout
+// (60s); this test injects a short budget through the exact same ctx seam
+// (withOneShotIdleTimeout) so the abort is observed in milliseconds, and
+// the wiring of the fixed value into the IIS runners is pinned separately
+// (TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog). The runner below is
+// the IIS seam itself: runEnvelope over RunPowerShell5WithInput.
+func TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	const idleBudget = 300 * time.Millisecond
+	const callerTimeout = 20 * time.Second
+	callerCtx, cancel := context.WithTimeout(context.Background(), callerTimeout)
+	defer cancel()
+	ctx := withOneShotIdleTimeout(callerCtx, idleBudget)
+
+	start := time.Now()
+	resp, eerr := runEnvelope(ctx, func(ctx context.Context, script, stdin string) (string, string, error) {
+		return c.RunPowerShell5WithInput(ctx, script, stdin)
+	}, "update", "Get-Thing", "", map[string]string{"host": "127.0.0.1"})
+	elapsed := time.Since(start)
+
+	if resp != nil {
+		t.Fatalf("silent-server call must not produce an envelope response, got %+v", resp)
+	}
+	if eerr == nil {
+		t.Fatal("silent-server call must fail via the idle watchdog, got nil error")
+	}
+	if eerr.Stage != EnvelopeStageTimeout {
+		t.Errorf("stage = %q, want %q (watchdog abort must map like a ctx deadline)", eerr.Stage, EnvelopeStageTimeout)
+	}
+	if !errors.Is(eerr, context.DeadlineExceeded) {
+		t.Errorf("watchdog error must wrap context.DeadlineExceeded, got %v (cause %v)", eerr, eerr.Cause)
+	}
+	if elapsed < idleBudget-50*time.Millisecond {
+		t.Errorf("call returned after %v, before the %v silence window elapsed: watchdog did not actually wait out the idle budget", elapsed, idleBudget)
+	}
+	if elapsed >= callerTimeout/2 {
+		t.Errorf("watchdog abort took %v, want well before the %v caller deadline", elapsed, callerTimeout)
+	}
+	if got := eerr.Context["bytes_before_stall"]; got != "11" {
+		t.Errorf("bytes_before_stall = %q, want 11 (the CLIXML prologue bytes must survive the abort in the probe)", got)
+	}
+	ttfb, err := strconv.Atoi(eerr.Context["time_to_first_byte_ms"])
+	if err != nil {
+		t.Errorf("time_to_first_byte_ms = %q, want a numeric value preserved across the abort", eerr.Context["time_to_first_byte_ms"])
+	} else if ttfb < 0 || time.Duration(ttfb)*time.Millisecond >= elapsed {
+		t.Errorf("time_to_first_byte_ms = %d, want 0 <= ttfb < elapsed %v (first byte arrived early, then silence)", ttfb, elapsed)
+	}
+	t.Logf("watchdog aborted silent one-shot after %v (idle budget %v, caller deadline %v)", elapsed, idleBudget, callerTimeout)
+}
+
+// Idle-byte watchdog activity reset (F01/F02): remote bytes arriving
+// slower than the total call duration but faster than the idle window
+// must keep resetting the timer — a total-duration interpretation of the
+// budget would abort this call, the idle watchdog must let it finish.
+// Bytes are paced at 200ms against a 500ms idle budget, so the call spans
+// ~1.2s (> 2 windows) yet no silence ever reaches the budget.
+func TestOneShotIdleWatchdogActivityResetsTimer(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	lines := []string{"progress-1", "progress-2", "progress-3", "progress-4", "progress-5", `{"ok":true,"data":{"x":1}}`}
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout: strings.Join(lines, "\n"), oneShotStreamDelay: 200 * time.Millisecond,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	const idleBudget = 500 * time.Millisecond
+	callerCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx := withOneShotIdleTimeout(callerCtx, idleBudget)
+
+	start := time.Now()
+	resp, eerr := runEnvelope(ctx, func(ctx context.Context, script, stdin string) (string, string, error) {
+		return c.RunPowerShell5WithInput(ctx, script, stdin)
+	}, "update", "Get-Thing", "", map[string]string{"host": "127.0.0.1"})
+	elapsed := time.Since(start)
+
+	if eerr != nil {
+		t.Fatalf("paced call must succeed under the idle watchdog, got stage %q: %v", eerr.Stage, eerr)
+	}
+	if resp == nil || !resp.OK {
+		t.Fatalf("paced call must return the ok envelope, got %+v", resp)
+	}
+	if elapsed <= idleBudget {
+		t.Errorf("elapsed %v <= idle budget %v: the call never spanned more than one silence window, so the reset is unproven", elapsed, idleBudget)
+	}
+	t.Logf("paced one-shot call completed after %v with a %v idle budget (bytes every 200ms reset the timer)", elapsed, idleBudget)
+}
+
+// No-budget one-shot calls are unaffected by the idle watchdog (F01/F02
+// scoping): the pinOneShot fallback serving every non-IIS resource carries
+// no idle budget in ctx, so silent gaps longer than the budgets armed in
+// the tests above must not cut the call. This closes the gap left by
+// TestOneShotCancelServerNeverCloses, which pins a no-budget silent call
+// governed by the caller ctx (deadline + grace) but would also pass with a
+// hypothetical unconditional watchdog longer than its 500ms ctx: here the
+// gaps (700ms) exceed the armed-budget tests' windows and the call must
+// still complete, on top of the structural pin that the ctx carries no
+// budget at all.
+func TestOneShotNoIdleBudgetSilentGapsUnaffected(t *testing.T) {
+	if got := oneShotIdleTimeoutFromContext(context.Background()); got != 0 {
+		t.Fatalf("plain background ctx must carry no idle budget, got %v", got)
+	}
+	if got := oneShotIdleTimeoutFromContext(withOneShotIdleTimeout(context.Background(), 0)); got != 0 {
+		t.Fatalf("a zero idle budget must disable the watchdog, got %v", got)
+	}
+
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout: "line-1\nline-2\nline-3", oneShotStreamDelay: 700 * time.Millisecond,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+	c.oneShot = true // pinOneShot fallback shape (no pwsh.exe on host)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if got := oneShotIdleTimeoutFromContext(ctx); got != 0 {
+		t.Fatalf("pinOneShot-shape ctx must carry no idle budget, got %v", got)
+	}
+
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell(ctx, "Get-Thing")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("no-budget one-shot call with 700ms silent gaps must succeed, got: %v", err)
+	}
+	for _, want := range []string{"line-1", "line-2", "line-3"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want it to contain %q (full paced output)", stdout, want)
+		}
+	}
+	if elapsed < 1200*time.Millisecond {
+		t.Errorf("elapsed %v: the two 700ms silent gaps did not actually elapse, so the no-watchdog claim is unproven", elapsed)
+	}
+	t.Logf("no-budget one-shot call completed after %v across two 700ms silent gaps", elapsed)
 }
 
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must
