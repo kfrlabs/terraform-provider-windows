@@ -71,6 +71,15 @@ func testAccVolumeCreatePartition(t *testing.T, diskUniqueID, letter string) str
 // storage (#643), so a data.windows_volume over C: now fails with
 // protected_storage by design; that refusal is proven by the lab
 // acceptance scenario for #643, not by this lifecycle test.)
+//
+// The by-letter data source carries an explicit depends_on on the managed
+// volume (precedent: datasource_windows_pagefile_acc_test.go): its drive
+// letter is a static literal, so without depends_on Terraform would read
+// it during plan — before windows_volume.acc formats the carve-out
+// partition — and fail on the unformatted (not_found/RAW) volume. With
+// depends_on the read is deferred until after the format apply; on later
+// steps the volume already exists formatted, so the read still succeeds
+// (no-op plan, relabel, already_formatted refusal, and both imports).
 func testAccVolumeFixtureConfig(partitionID, fileSystem, label, driveLetter string) string {
 	return fmt.Sprintf(`
 resource "windows_volume" "acc" {
@@ -85,6 +94,7 @@ data "windows_volume" "ds" {
 
 data "windows_volume" "by_letter" {
   drive_letter = %q
+  depends_on   = [windows_volume.acc]
 }
 `, partitionID, fileSystem, label, driveLetter)
 }

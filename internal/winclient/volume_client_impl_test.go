@@ -1072,6 +1072,54 @@ func TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK(t *testing.T) {
 			t.Errorf("guard resolution out of order: %q must precede %q", guardOrder[i-1], guardOrder[i])
 		}
 	}
+	// Each guard/resolution Emit-Err must be followed by its own `return`
+	// (volume.go fail-closed partition/disk resolution, disk guard,
+	// partition guard). Without it, execution falls through to the
+	// trailing Emit-OK and the newest envelope shadows the guard error
+	// (extractLastJSONLine: newest ok wins), so the protected refusal
+	// would silently not happen on the host while the order pins above
+	// still passed. Pin this per site, not just in aggregate: the next
+	// token after each protected-storage Emit-Err line must be `return`,
+	// before the enclosing catch/if closes and before Emit-OK. Removing
+	// any single return makes the next token `}` and fails here.
+	const protectedEmit = "Emit-Err 'protected_storage'"
+	const wantProtectedEmits = 6 // 2x hosting-partition fail-closed, 2x hosting-disk fail-closed, disk guard, partition guard
+	if n := strings.Count(body, protectedEmit); n != wantProtectedEmits {
+		t.Errorf("want %d protected_storage Emit-Err guard/resolution sites, got %d", wantProtectedEmits, n)
+	}
+	searchFrom := 0
+	for site := 1; site <= wantProtectedEmits; site++ {
+		rel := strings.Index(body[searchFrom:], protectedEmit)
+		if rel < 0 {
+			t.Errorf("protected guard site %d: %q not found", site, protectedEmit)
+			break
+		}
+		idx := searchFrom + rel
+		rest := body[idx+len(protectedEmit):]
+		nl := strings.Index(rest, "\n")
+		if nl < 0 {
+			t.Errorf("protected guard site %d: Emit-Err line has no following line", site)
+			break
+		}
+		afterLine := rest[nl+1:]
+		trimmed := strings.TrimLeft(afterLine, " \t\r\n")
+		isReturn := strings.HasPrefix(trimmed, "return") &&
+			(len(trimmed) == len("return") || trimmed[len("return")] == ' ' || trimmed[len("return")] == '\t' ||
+				trimmed[len("return")] == '\r' || trimmed[len("return")] == '\n')
+		if !isReturn {
+			snippet := trimmed
+			if len(snippet) > 40 {
+				snippet = snippet[:40]
+			}
+			t.Errorf("protected guard site %d: Emit-Err must be followed by return before Emit-OK, next statement starts %q", site, snippet)
+		} else {
+			returnIdx := idx + len(protectedEmit) + nl + 1 + (len(afterLine) - len(trimmed))
+			if returnIdx > emitOK {
+				t.Errorf("protected guard site %d: return (index %d) must precede Emit-OK (index %d)", site, returnIdx, emitOK)
+			}
+		}
+		searchFrom = idx + len(protectedEmit)
+	}
 }
 
 // Unprotected lookup by UniqueId is unchanged by the guard (#643 / C1): the
