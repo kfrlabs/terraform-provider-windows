@@ -1954,7 +1954,8 @@ func TestWPRead_AvailableVersionMapped(t *testing.T) {
 // strings (” escape), double-quoted strings (` escape) and #-to-EOL
 // comments, so braces inside regex literals (e.g. '^-{5,}\s*$') do not
 // unbalance the count. Returns "" when the function is absent or unbalanced.
-func wpExtractPSFunction644(src, name string) string {
+func wpExtractPSFunction644(name string) string {
+	src := wpHeader
 	marker := "function " + name
 	i := strings.Index(src, marker)
 	if i < 0 {
@@ -2027,7 +2028,7 @@ func wpWGConstants644(src string) string {
 // wpTable644 renders a fixed-width "winget list" table (Name col 0, Id col
 // 30, Version col 55) the way ConvertFrom-WGTable slices it: header token
 // offsets define the cells, the dashed separator line must be all dashes.
-func wpTable644(name, id, ver string) string {
+func wpTable644(ver string) string {
 	pad := func(s string, w int) string {
 		if len(s) < w {
 			return s + strings.Repeat(" ", w-len(s))
@@ -2036,7 +2037,7 @@ func wpTable644(name, id, ver string) string {
 	}
 	header := pad("Name", 30) + pad("Id", 25) + "Version"
 	sep := strings.Repeat("-", 62)
-	row := pad(name, 30) + pad(id, 25) + ver
+	row := pad("Foo Bar", 30) + pad("Foo.Bar", 25) + ver
 	return header + "\r\n" + sep + "\r\n" + row + "\r\n"
 }
 
@@ -2063,7 +2064,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 	}
 	var fns strings.Builder
 	for _, name := range fnNames {
-		fn := wpExtractPSFunction644(wpHeader, name)
+		fn := wpExtractPSFunction644(name)
 		if fn == "" {
 			t.Fatalf("could not extract real %s from wpHeader", name)
 		}
@@ -2106,7 +2107,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 		{
 			// C1(b): exit 0 + valid fixed-width table -> parsed as today.
 			name: "exit0_valid_table_parsed", exitCode: 0,
-			output:   wpTable644("Foo Bar", "Foo.Bar", "1.2.3"),
+			output:   wpTable644("1.2.3"),
 			wantKind: "STATE", wantVersion: "1.2.3", wantName: "Foo Bar",
 		},
 		{
@@ -2118,7 +2119,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 		{
 			// C2: row present, version empty, export fallback empty -> error.
 			name: "row_empty_version_export_empty_throws", exitCode: 0,
-			output:        wpTable644("Foo Bar", "Foo.Bar", ""),
+			output:        wpTable644(""),
 			exportVersion: "",
 			wantKind:      "THROW", wantMsg: "empty after the winget export fallback", wantTail: "Foo Bar",
 		},
@@ -2127,7 +2128,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 			// U+2026 ellipsis and export fallback empty -> error, never the
 			// truncated string as installed_version.
 			name: "row_ellipsis_version_export_empty_throws", exitCode: 0,
-			output:        wpTable644("Foo Bar", "Foo.Bar", "1.2.3\u2026"),
+			output:        wpTable644("1.2.3\u2026"),
 			exportVersion: "",
 			wantKind:      "THROW", wantMsg: "empty after the winget export fallback",
 		},
@@ -2135,7 +2136,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 			// C2 extension, positive branch: truncated table version is
 			// rescued by a non-empty export fallback.
 			name: "row_ellipsis_version_export_rescues", exitCode: 0,
-			output:        wpTable644("Foo Bar", "Foo.Bar", "1.2.3\u2026"),
+			output:        wpTable644("1.2.3\u2026"),
 			exportVersion: "9.9.9",
 			wantKind:      "STATE", wantVersion: "9.9.9", wantName: "Foo Bar",
 		},
@@ -2223,11 +2224,11 @@ try {
 // (C3) — the probe call stays after the parse guards, so a degraded probe
 // can never mask or replace a parse failure.
 func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
-	stateFn := wpExtractPSFunction644(wpHeader, "Get-WPState")
+	stateFn := wpExtractPSFunction644("Get-WPState")
 	if stateFn == "" {
 		t.Fatal("could not extract Get-WPState from wpHeader")
 	}
-	availFn := wpExtractPSFunction644(wpHeader, "Get-WPAvailableVersion")
+	availFn := wpExtractPSFunction644("Get-WPAvailableVersion")
 	if availFn == "" {
 		t.Fatal("could not extract Get-WPAvailableVersion from wpHeader")
 	}
@@ -2268,7 +2269,7 @@ func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
 			idxNoApps, idxThrowFail, idxParse1, idxParse2, idxAvail, idxReturn)
 	}
 	idxParse2 += idxParse1 + 1
-	if !(idxNoApps < idxThrowFail && idxThrowFail < idxParse1 && idxParse1 < idxParse2 && idxParse2 < idxAvail && idxAvail < idxReturn) {
+	if idxNoApps >= idxThrowFail || idxThrowFail >= idxParse1 || idxParse1 >= idxParse2 || idxParse2 >= idxAvail || idxAvail >= idxReturn {
 		t.Errorf("Get-WPState order must be NO_APPS < Throw-WGFailure < parse-throw < parse-throw < probe < return (noApps=%d throwFail=%d parse1=%d parse2=%d avail=%d return=%d)",
 			idxNoApps, idxThrowFail, idxParse1, idxParse2, idxAvail, idxReturn)
 	}
@@ -2277,7 +2278,7 @@ func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
 	}
 
 	// Snippet bounds in Get-WGSnippet: first five non-empty lines, 500 chars.
-	snippetFn := wpExtractPSFunction644(wpHeader, "Get-WGSnippet")
+	snippetFn := wpExtractPSFunction644("Get-WGSnippet")
 	if snippetFn == "" {
 		t.Fatal("could not extract Get-WGSnippet from wpHeader")
 	}
@@ -2295,17 +2296,17 @@ func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
 	// Throw-WGParseFailure carries exit code + bounded snippet like
 	// Throw-WGFailure; Emit-FromCatch routes it through Emit-WGErr and
 	// Classify-WG maps exit 0 to 'unknown' (never a not-installed kind).
-	parseFn := wpExtractPSFunction644(wpHeader, "Throw-WGParseFailure")
+	parseFn := wpExtractPSFunction644("Throw-WGParseFailure")
 	for _, pin := range []string{"$ex.Data['ExitCode']", "$ex.Data['Tail']", "Get-WGSnippet $R"} {
 		if parseFn == "" || !strings.Contains(parseFn, pin) {
 			t.Errorf("Throw-WGParseFailure missing pin %q (extracted %q)", pin, parseFn)
 		}
 	}
-	catchFn := wpExtractPSFunction644(wpHeader, "Emit-FromCatch")
+	catchFn := wpExtractPSFunction644("Emit-FromCatch")
 	if !strings.Contains(catchFn, "$ex.Data.Contains('ExitCode')") || !strings.Contains(catchFn, "Emit-WGErr") {
 		t.Errorf("Emit-FromCatch must route thrown exit codes through Emit-WGErr, got %q", catchFn)
 	}
-	classifyFn := wpExtractPSFunction644(wpHeader, "Classify-WG")
+	classifyFn := wpExtractPSFunction644("Classify-WG")
 	if !strings.Contains(classifyFn, "return 'unknown'") {
 		t.Errorf("Classify-WG must fall through to 'unknown' for exit 0, got %q", classifyFn)
 	}
