@@ -558,6 +558,7 @@ func (p *windowsProvider) Configure(ctx context.Context, req provider.ConfigureR
 func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewWindowsADGroupResource,
+		NewWindowsADGroupMembershipResource,
 		NewWindowsADOrganizationalUnitResource,
 		NewWindowsADUserResource,
 		NewWindowsCapabilityResource,
@@ -608,6 +609,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		NewWindowsADGroupDataSource,
+		NewWindowsADGroupMembershipDataSource,
 		NewWindowsADOrganizationalUnitDataSource,
 		NewWindowsADUserDataSource,
 		NewWindowsCapabilityDataSource,

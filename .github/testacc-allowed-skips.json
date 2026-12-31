@@ -180,6 +180,16 @@
       "pattern": "^TestAccWindowsADOrganizationalUnitDataSource_",
       "reasons": ["requires a domain controller / domain-joined host with RSAT-AD-PowerShell (LAB AD)"],
       "comment": "Twin data-source suite, same probe/gate as TestAccWindowsADOrganizationalUnit_: GH windows-latest has no RSAT-AD-PowerShell and no domain/DC, so the probe skips instead of failing fixture Create with __AD_MODULE_MISSING__; the needle is the exact PreCheck prefix so only probe-driven non-AD-host skips are allowed (any other skip reason still fails the gate); on LAB-AD-01 (real DC) the probe passes and tests run."
+    },
+    {
+      "pattern": "^TestAccWindowsADGroupMembership_",
+      "reasons": ["requires a domain controller / domain-joined host with RSAT-AD-PowerShell (LAB AD)"],
+      "comment": "Same probe/gate as TestAccWindowsADGroup_: GH windows-latest has no RSAT-AD-PowerShell and no domain/DC, so the probe skips instead of failing fixture Create with __AD_MODULE_MISSING__; the needle is the exact PreCheck prefix so only probe-driven non-AD-host skips are allowed (any other skip reason still fails the gate); on LAB-AD-01 (real DC) the probe passes and tests run (proven by live lab campaign 2612311449 on LAB-AD-01 204: 4 acceptance cycles, all #535 criteria proven live, 0 provider bugs)."
+    },
+    {
+      "pattern": "^TestAccWindowsADGroupMembershipDataSource_",
+      "reasons": ["requires a domain controller / domain-joined host with RSAT-AD-PowerShell (LAB AD)"],
+      "comment": "Twin data-source suite, same probe/gate as TestAccWindowsADGroupMembership_: GH windows-latest has no RSAT-AD-PowerShell and no domain/DC, so the probe skips instead of failing fixture Create with __AD_MODULE_MISSING__; the needle is the exact PreCheck prefix so only probe-driven non-AD-host skips are allowed (any other skip reason still fails the gate); on LAB-AD-01 (real DC) the probe passes and tests run (proven by live lab campaign 2612311449 on LAB-AD-01 204: 4 acceptance cycles including datasource cycle, all #535 criteria proven live, 0 provider bugs)."
     }
   ]
 }
