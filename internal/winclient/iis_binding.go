@@ -1521,7 +1521,12 @@ try {
 // derivation writes exactly the managed bit (nil -> 0). When the scan
 // could not read $mine's sslFlags/certificateHash getters (hostile
 // Value-range family) the update fails loud before mutating, mirroring
-// Get-BindingData, instead of deriving from fabricated 0/”. The
+// Get-BindingData, instead of deriving from fabricated 0/”. When the
+// sslFlags getter threw a non-hostile-family error (scan value
+// defaulted to 0) the observed flags are first recovered from
+// applicationHost.config by parsed tuple, failing loud pre-mutation
+// when that read cannot prove them, so the derivation never consumes
+// the fabricated default either. The
 // failed-re-add restore already re-writes $OldFlags verbatim and is
 // unchanged.
 // When the re-add fails
@@ -1596,6 +1601,55 @@ if ($SslFlags -lt 0) { $NewSni = $OldSni }
 $OldFlagsThrew = [bool]$mine.ssl_flags_threw
 $OldHashThrew = [bool]$mine.cert_hash_threw
 $OldStoreThrew = [bool]$mine.cert_store_threw
+# #632 (threw-provenance completion): when the sslFlags getter threw a
+# NON-hostile-family error (the hostile family already aborted above),
+# the scan value beside $OldFlagsThrew is the fabricated default 0, and
+# deriving $NewFlags from it would silently drop every unmanaged bit
+# above bit 0 (and, for a nil RequireSNI, rewrite the flags outright).
+# Recover the observed flags pre-mutation from applicationHost.config
+# instead — the same parsed-tuple match the XML fallbacks use, with a
+# missing sslFlags attribute reading as the IIS default 0 — and fail
+# loud when that read cannot prove them. A recovered value re-seeds
+# $OldSni (and the nil-SNI correction) and clears $OldFlagsThrew, so
+# the proven seeds below and the keep old-pair resolution run on
+# observed values in every thumb mode.
+if ($Protocol -eq 'https' -and $OldFlagsThrew) {
+  $ofFound = $false
+  $ofValue = 0
+  $ofErr = ''
+  try {
+    $ofCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+    [xml]$ofCfgXml = Get-Content -Path $ofCfgPath -Raw -ErrorAction Stop
+    $ofSite = @($ofCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+    $ofWanted = Get-BindingParts $BindingInfo
+    if ($ofSite -and $ofSite.bindings -and $ofSite.bindings.binding -and $null -ne $ofWanted) {
+      foreach ($ofBe in @($ofSite.bindings.binding)) {
+        $ofParts = Get-BindingParts ([string]$ofBe.bindingInformation)
+        if ($null -eq $ofParts) { continue }
+        if ([string]$ofBe.protocol -ne $Protocol) { continue }
+        if ([string]$ofParts.ip -ne [string]$ofWanted.ip) { continue }
+        if ([int]$ofParts.port -ne [int]$ofWanted.port) { continue }
+        if ([string]$ofParts.host_header -ne [string]$ofWanted.host_header) { continue }
+        $ofFound = $true
+        $ofAttr = [string]$ofBe.sslFlags
+        if ($ofAttr -ne '') { $ofValue = [int]$ofAttr }
+        break
+      }
+    }
+  } catch {
+    $ofErr = [string]$_.Exception.Message
+  }
+  if ($ofErr -ne '' -or -not $ofFound) {
+    $ofDetail = 'no matching binding element was found in applicationHost.config'
+    if ($ofErr -ne '') { $ofDetail = $ofErr }
+    Emit-Err 'unknown' ('the update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not determine the observed SslFlags before any change: the WebAdministration sslFlags getter threw, so the scan value is defaulted and unproven, and the applicationHost.config read needed to recover the observed flags failed (' + $ofDetail + '); no change was made — inspect the site before retrying (phase update-old-flags-resolution)') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-old-flags-resolution' }
+    return
+  }
+  $OldFlags = [int]$ofValue
+  $OldSni = (([int]$OldFlags -band 1) -ne 0)
+  if ($SslFlags -lt 0) { $NewSni = $OldSni }
+  $OldFlagsThrew = $false
+}
 $OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)
 $KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))
 # Pre-mutation old-pair resolution (#690 review loop 2): on https keep, when

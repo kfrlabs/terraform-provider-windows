@@ -1288,6 +1288,44 @@ $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
+$OldFlagsThrew = [bool]$mine.ssl_flags_threw
+if ($Protocol -eq 'https' -and $OldFlagsThrew) {
+  $ofFound = $false
+  $ofValue = 0
+  $ofErr = ''
+  try {
+    $ofCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+    [xml]$ofCfgXml = Get-Content -Path $ofCfgPath -Raw -ErrorAction Stop
+    $ofSite = @($ofCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+    $ofWanted = Get-BindingParts $BindingInfo
+    if ($ofSite -and $ofSite.bindings -and $ofSite.bindings.binding -and $null -ne $ofWanted) {
+      foreach ($ofBe in @($ofSite.bindings.binding)) {
+        $ofParts = Get-BindingParts ([string]$ofBe.bindingInformation)
+        if ($null -eq $ofParts) { continue }
+        if ([string]$ofBe.protocol -ne $Protocol) { continue }
+        if ([string]$ofParts.ip -ne [string]$ofWanted.ip) { continue }
+        if ([int]$ofParts.port -ne [int]$ofWanted.port) { continue }
+        if ([string]$ofParts.host_header -ne [string]$ofWanted.host_header) { continue }
+        $ofFound = $true
+        $ofAttr = [string]$ofBe.sslFlags
+        if ($ofAttr -ne '') { $ofValue = [int]$ofAttr }
+        break
+      }
+    }
+  } catch {
+    $ofErr = [string]$_.Exception.Message
+  }
+  if ($ofErr -ne '' -or -not $ofFound) {
+    $ofDetail = 'no matching binding element was found in applicationHost.config'
+    if ($ofErr -ne '') { $ofDetail = $ofErr }
+    Emit-Err 'unknown' ('the update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not determine the observed SslFlags before any change: the WebAdministration sslFlags getter threw, so the scan value is defaulted and unproven, and the applicationHost.config read needed to recover the observed flags failed (' + $ofDetail + '); no change was made — inspect the site before retrying (phase update-old-flags-resolution)') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-old-flags-resolution' }
+    return
+  }
+  $OldFlags = [int]$ofValue
+  $OldSni = (([int]$OldFlags -band 1) -ne 0)
+  if ($SslFlags -lt 0) { $NewSni = $OldSni }
+  $OldFlagsThrew = $false
+}
 if ($Protocol -ne 'https') {
   if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }
 } elseif ($SslFlags -lt 0) {

@@ -2598,6 +2598,72 @@ func TestIISBindingUpdate_FailsLoudOnHostileScanGetters(t *testing.T) {
 	}
 }
 
+// #632 (threw-provenance completion): when the sslFlags getter threw a
+// non-hostile-family error, $mine.ssl_flags is the fabricated default
+// 0 — deriving $NewFlags from it would silently drop unmanaged bits
+// above bit 0 (and rewrite them outright for a nil RequireSNI). The
+// Update script must recover the observed flags pre-mutation from
+// applicationHost.config by parsed tuple (missing sslFlags attribute
+// = IIS default 0), fail loud when that read cannot prove them, and
+// only then re-seed $OldSni/$OldFlagsThrew for the proven seeds and
+// the $NewFlags derivation.
+func TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if _, err := c.Update(context.Background(), iisBindingCreateInput()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"if ($Protocol -eq 'https' -and $OldFlagsThrew) {",
+		"$ofCfgPath = (Join-Path $env:WINDIR 'System32\\inetsrv\\config\\applicationHost.config')",
+		"$ofWanted = Get-BindingParts $BindingInfo",
+		"if ([string]$ofParts.ip -ne [string]$ofWanted.ip) { continue }",
+		"if ([int]$ofParts.port -ne [int]$ofWanted.port) { continue }",
+		"if ([string]$ofParts.host_header -ne [string]$ofWanted.host_header) { continue }",
+		"$ofAttr = [string]$ofBe.sslFlags",
+		"if ($ofAttr -ne '') { $ofValue = [int]$ofAttr }",
+		"step = 'update-old-flags-resolution'",
+		"$OldFlags = [int]$ofValue",
+		"$OldSni = (([int]$OldFlags -band 1) -ne 0)",
+		"$OldFlagsThrew = $false",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("update script missing %q (#632 old-flags XML recovery)", want)
+		}
+	}
+	if n := strings.Count(gotScript, "step = 'update-old-flags-resolution'"); n != 1 {
+		t.Errorf("update-old-flags-resolution Emit-Err steps = %d, want exactly 1 (#632)", n)
+	}
+	// Order pin: recovery runs after the $mine provenance reads and
+	// strictly before the $OldPairProven seed and the $NewFlags
+	// derivation, so neither ever consumes the fabricated default.
+	steps := []struct{ name, needle string }{
+		{"provenance read", "$OldStoreThrew = [bool]$mine.cert_store_threw"},
+		{"XML recovery gate", "if ($Protocol -eq 'https' -and $OldFlagsThrew) {"},
+		{"proven seed", "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"},
+		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
+	}
+	prev := -1
+	for _, st := range steps {
+		idx := strings.Index(gotScript, st.needle)
+		if idx < 0 {
+			t.Errorf("update script missing %q (%s, #632 recovery order pin)", st.needle, st.name)
+			continue
+		}
+		if idx <= prev {
+			t.Errorf("update script order: %s (%q at byte %d) must come after the previous step (byte %d) (#632)", st.name, st.needle, idx, prev)
+		}
+		prev = idx
+	}
+}
+
 func TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne(t *testing.T) {
 	// #632 (C4): Create has no observed binding to preserve flags from, so
 	// a nil RequireSNI must still yield exactly $SslFlags = 0 — never the
