@@ -77,10 +77,14 @@ func (d *windowsVolumeDataSource) Schema(ctx context.Context, _ datasource.Schem
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Reads the observed state of a formatted volume on a remote Windows host via SSH and " +
 			"PowerShell (`Get-Volume`) without managing it.\n\n" +
-			"Lookup is by exactly one of `drive_letter` (a single letter, `C` allowed: reads never change " +
-			"the volume), `unique_id` (the stable `\\\\?\\Volume{...}\\` identity, preferred) or " +
-			"`file_system_label` (exact, case-insensitive; several matches are an error). Zero matches are " +
-			"an error, as is an unformatted (null/RAW file system) match.",
+			"Lookup is by exactly one of `drive_letter` (a single letter), `unique_id` (the stable " +
+			"`\\\\?\\Volume{...}\\` identity, preferred) or `file_system_label` (exact, case-insensitive; " +
+			"several matches are an error). Zero matches are an error, as is an unformatted (null/RAW " +
+			"file system) match. Protected volumes (boot, system — including the volume on drive `C` — " +
+			"EFI, MSR, recovery, or holding the active pagefile or crash-dump target, or whose hosting " +
+			"partition/disk placement cannot be determined, fail closed) are refused with " +
+			"`protected_storage`: this data source shares the resource's lookup, which never adopts a " +
+			"protected volume (#643).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
@@ -89,7 +93,7 @@ func (d *windowsVolumeDataSource) Schema(ctx context.Context, _ datasource.Schem
 			"drive_letter": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "Single drive letter A-Z (an optional trailing colon is allowed; `C` is allowed) of the volume to look up. Exactly one of drive_letter, unique_id and file_system_label must be specified.",
+				Description: "Single drive letter A-Z (an optional trailing colon is allowed) of the volume to look up. Exactly one of drive_letter, unique_id and file_system_label must be specified. Protected volumes (such as the system drive on `C`) are refused with `protected_storage`.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -178,7 +182,10 @@ func (d *windowsVolumeDataSource) Configure(_ context.Context, req datasource.Co
 // Read fetches the observed volume state from the remote Windows host by
 // calling the sibling resource's WindowsVolumeClient. A nil result or a
 // typed error surfaces as a diagnostic (data sources never silently clear
-// state).
+// state). The shared Lookup refuses protected volumes fail-closed with
+// protected_storage (#643), so this data source inherits the same refusal
+// as resource import — including the system volume on drive C — and
+// addVolumeDiag surfaces the kind and context unchanged.
 func (d *windowsVolumeDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var config windowsVolumeDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
