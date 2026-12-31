@@ -555,9 +555,29 @@ func TestSTDataSource_Schema_PathValidatorRejectsReservedChars_Issue640(t *testi
 			t.Errorf("data source path %q should validate", p)
 		}
 	}
+	// O3 (review R2, #640): an explicitly known empty path is rejected
+	// by the schema validator; only null/unknown (omitted
+	// Optional+Computed path) skip validation — see below.
+	if stDSAttrAccepted(t, pathAttr, "") {
+		t.Error("data source path \"\" (explicitly known empty string) should be rejected (O3, issue #640)")
+	}
 	for _, p := range []string{`\Custom*\`, `\?\`, `\A:B\`, `\A|B\`, `\A<B>\`, `\A>B\`, `\A"B\`, `\A/B\`} {
 		if stDSAttrAccepted(t, pathAttr, p) {
 			t.Errorf("data source path %q with reserved character should be rejected", p)
+		}
+	}
+	// Null/unknown config values are unchanged: the shared
+	// scheduledTaskPathValidator early-returns on them, so an omitted
+	// Optional+Computed path is not rejected at plan time.
+	for _, cfg := range []types.String{types.StringNull(), types.StringUnknown()} {
+		resp := &validator.StringResponse{}
+		for _, v := range pathAttr.Validators {
+			v.ValidateString(context.Background(), validator.StringRequest{
+				ConfigValue: cfg,
+			}, resp)
+		}
+		if resp.Diagnostics.HasError() {
+			t.Errorf("data source path with null/unknown config value should skip validation, got: %v", resp.Diagnostics)
 		}
 	}
 }

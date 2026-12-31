@@ -2055,6 +2055,12 @@ func TestScheduledTaskRead_ErrEnvelopeNotAbsence_Issue626(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestValidateScheduledTaskIdentity_Issue640(t *testing.T) {
+	// Full guard messages (scheduled_task.go): the path message omits
+	// the backslash reserved char (it is the segment delimiter), the
+	// name message includes it. Mirrors the provider C2 pin.
+	const wantPathMsg = `task path must not contain any of: / : * ? " < > | in any segment: the ScheduledTasks cmdlets treat * and ? in -TaskPath as wildcard patterns, not literal characters.`
+	const wantNameMsg = `task name must not contain any of: \ / : * ? " < > |`
+
 	for _, p := range []string{`\`, `\Custom\`, `\Custom Sub\`, `\Tâches-2026.01\`} {
 		if err := validateScheduledTaskIdentity(p, "MyTask", p+"MyTask"); err != nil {
 			t.Errorf("valid path %q rejected: %v", p, err)
@@ -2075,8 +2081,8 @@ func TestValidateScheduledTaskIdentity_Issue640(t *testing.T) {
 		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidPath) {
 			t.Errorf("path %q: error kind = %v, want invalid_path", p, err)
 		}
-		if !strings.Contains(err.Error(), "must not contain any of") {
-			t.Errorf("path %q: error must name the reserved set, got: %v", p, err)
+		if !strings.Contains(err.Error(), wantPathMsg) {
+			t.Errorf("path %q: error must contain %q, got: %v", p, wantPathMsg, err)
 		}
 	}
 	for _, bad := range []string{`\`, `/`, `:`, `*`, `?`, `"`, `<`, `>`, `|`} {
@@ -2088,6 +2094,9 @@ func TestValidateScheduledTaskIdentity_Issue640(t *testing.T) {
 		}
 		if !IsScheduledTaskError(err, ScheduledTaskErrorInvalidInput) {
 			t.Errorf("name %q: error kind = %v, want invalid_input", n, err)
+		}
+		if !strings.Contains(err.Error(), wantNameMsg) {
+			t.Errorf("name %q: error must contain %q, got: %v", n, wantNameMsg, err)
 		}
 	}
 }
