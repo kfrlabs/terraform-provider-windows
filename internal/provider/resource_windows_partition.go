@@ -197,7 +197,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"gpt_type": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "GPT partition type: alias `basic_data` (default, `{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}`) or a literal GUID. Protected types — the EFI system GUID, `msr` (Microsoft reserved) and `recovery` — are rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. GPT disks only (validated against the disk style at apply). ForceNew. Conflicts with `mbr_type`. The observed type is recorded in state in canonical form on refresh, update and import (and on create when `gpt_type` is unset): when `gpt_type` is omitted the observed type is adopted into state with no diff, and when it is configured an out-of-band type change on the host surfaces as drift planning a ForceNew replacement. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical GUID lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
+				Description: "GPT partition type: alias `basic_data` (default, `{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}`) or a literal GUID. Protected types — the EFI system GUID, `msr` (Microsoft reserved) and `recovery` — are rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. GPT disks only (validated against the disk style at apply). ForceNew. Conflicts with `mbr_type`. The observed type is recorded in state in canonical form on refresh, update and import (and on create when `gpt_type` is unset): when `gpt_type` is omitted the observed type is adopted into state with no diff, and when it is configured a non-protected out-of-band type change on the host surfaces as drift planning a ForceNew replacement (an out-of-band change to a protected type — the EFI system, MSR or recovery GUID — instead fails refresh with a `protected_storage` read error, because Read refuses protected partitions host-side before projecting their type, so no replacement is planned for that drift). The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical GUID lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					partitionGPTTypeCanonicalizeModifier{},
@@ -211,7 +211,7 @@ func windowsPartitionSchemaDefinition(ctx context.Context) schema.Schema {
 			"mbr_type": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
-				Description: "MBR partition type byte: alias `IFS` (default, `0x07`), `FAT32`, `FAT32_LBA`, `EXTENDED`, `NTFS`, a hex byte (`0x00`-`0xFF`) or a decimal byte (`0`-`255`). The recovery type `0x27` is rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. MBR disks only (validated against the disk style at apply). ForceNew. Conflicts with `gpt_type`. The observed type is recorded in state in canonical `0x..` form on refresh, update and import (and on create when `mbr_type` is unset): when `mbr_type` is omitted the observed type is adopted into state with no diff, and when it is configured an out-of-band type change on the host surfaces as drift planning a ForceNew replacement. The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical `0x..` form lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
+				Description: "MBR partition type byte: alias `IFS` (default, `0x07`), `FAT32`, `FAT32_LBA`, `EXTENDED`, `NTFS`, a hex byte (`0x00`-`0xFF`) or a decimal byte (`0`-`255`). The recovery type `0x27` is rejected at plan time: the provider refuses to manage protected partitions, so creating one would leave a partition that Read/Update/Delete then refuse. MBR disks only (validated against the disk style at apply). ForceNew. Conflicts with `gpt_type`. The observed type is recorded in state in canonical `0x..` form on refresh, update and import (and on create when `mbr_type` is unset): when `mbr_type` is omitted the observed type is adopted into state with no diff, and when it is configured a non-protected out-of-band type change on the host surfaces as drift planning a ForceNew replacement (an out-of-band change to the protected recovery type `0x27` instead fails refresh with a `protected_storage` read error, because Read refuses protected partitions host-side before projecting their type, so no replacement is planned for that drift). The plan keeps the configured spelling on create (Terraform forbids planning a value that disagrees with non-null config without prior state); the canonical `0x..` form lands in state at apply/refresh, after which the plan converges on it via the prior-state exemption.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 					partitionMBRTypeCanonicalizeModifier{},
@@ -613,17 +613,19 @@ func partitionModelFromInfo(ctx context.Context, info *winclient.PartitionInfo, 
 //     canonicalise to the same GUID, so the plan modifier folds the alias
 //     onto prior state with no diff), while a genuinely divergent observed
 //     type overwrites state and surfaces as a ForceNew diff at next plan.
-//   - observed empty: the host reports no GPT type, i.e. the field is
-//     inapplicable to the disk style (an MBR partition). Emptiness carries
-//     no evidence that a type vanished — a partition always has a type in
-//     its own style — so the canonicalised keep value is preserved rather
-//     than nulling a configured/prior value on a wrong-style read.
+//   - observed empty (or the all-zero GUID, the host's no-type sentinel for
+//     the inapplicable style — see partitionGptTypeFromObserved): the host
+//     reports no GPT type, i.e. the field is inapplicable to the disk style
+//     (an MBR partition). Emptiness carries no evidence that a type vanished
+//     — a partition always has a type in its own style — so the
+//     canonicalised keep value is preserved rather than nulling a
+//     configured/prior value on a wrong-style read.
 //
 // An unknown keep behaves as null (canonicalPartitionGptState), so on the
 // create path an unset type (unknown plan) records the observed host
 // default instead of null.
 func partitionGptTypeState(keep types.String, observed string) types.String {
-	if strings.TrimSpace(observed) != "" {
+	if strings.TrimSpace(observed) != "" && !isZeroPartitionGPTType(observed) {
 		return partitionGptTypeFromObserved(observed)
 	}
 	return canonicalPartitionGptState(keep)
@@ -631,12 +633,43 @@ func partitionGptTypeState(keep types.String, observed string) types.String {
 
 // partitionMbrTypeState is the mbr_type counterpart of partitionGptTypeState
 // (same #641 drift contract, same empty-observed fallback to the
-// canonicalised keep value).
+// canonicalised keep value; a canonical 0x00 observed byte counts as empty
+// by symmetry with the zero GUID — see partitionMbrTypeFromObserved).
 func partitionMbrTypeState(keep types.String, observed string) types.String {
-	if strings.TrimSpace(observed) != "" {
+	if strings.TrimSpace(observed) != "" && !isZeroPartitionMBRType(observed) {
 		return partitionMbrTypeFromObserved(observed)
 	}
 	return canonicalPartitionMbrState(keep)
+}
+
+// partitionZeroGPTType is the canonical form (upper-case, brace-free) of
+// the all-zero GUID. winclient already treats a zero GUID as "no GUID" for
+// identity (PartitionResourceKey); a zero GptType is likewise the host's
+// no-type sentinel for the inapplicable style, never a real type.
+const partitionZeroGPTType = "00000000-0000-0000-0000-000000000000"
+
+// isZeroPartitionGPTType reports whether observed canonicalises to the
+// all-zero GUID. Checking the canonicalised form catches every spelling
+// the canonicaliser accepts (braced or bare, lower- or upper-case); a
+// value it rejects is not a well-formed GUID and never counts as zero
+// here (it keeps the raw-projection fallback in
+// partitionGptTypeFromObserved).
+func isZeroPartitionGPTType(observed string) bool {
+	canon, err := winclient.CanonicalizeGPTType(observed)
+	return err == nil && canon == partitionZeroGPTType
+}
+
+// isZeroPartitionMBRType reports whether observed canonicalises to the
+// zero byte 0x00 (from 0x00, 0X0, 0, ...). It is deliberately symmetric
+// with isZeroPartitionGPTType: the zero byte is the no-type sentinel for
+// the inapplicable style, so an observed 0x00 never seeds mbr_type on a
+// GPT partition. A configured 0x00 is unaffected in the resource — the
+// empty-observed fallback in partitionMbrTypeState preserves the
+// canonicalised keep value — and only an unset/imported observed 0x00
+// projects null (in the resource fallback and in the data source).
+func isZeroPartitionMBRType(observed string) bool {
+	canon, err := winclient.CanonicalizeMBRType(observed)
+	return err == nil && canon == "0x00"
 }
 
 // partitionGptTypeFromObserved projects a host-reported GptType into state:
@@ -644,12 +677,16 @@ func partitionMbrTypeState(keep types.String, observed string) types.String {
 // shape — any well-formed GUID, exotic or not, canonicalises — and the raw
 // trimmed host string otherwise. The raw fallback matters: projecting null
 // for an unrecognised observed type would re-hide exactly the exotic types
-// this projection exists to surface. Empty observed projects null (the
-// style is inapplicable). Also used by the windows_partition data source,
-// whose gpt_type is computed-only and always observed.
+// this projection exists to surface. Empty observed — and an all-zero GUID
+// in any braced/cased spelling the canonicaliser accepts — projects null
+// (no GPT type). Also used by the windows_partition data source, whose
+// gpt_type is computed-only and always observed; there, null is the whole
+// zero-GUID handling, while the resource's partitionGptTypeState falls
+// through to its canonicalised-keep fallback instead of projecting this
+// null over a configured/prior value.
 func partitionGptTypeFromObserved(observed string) types.String {
 	trimmed := strings.TrimSpace(observed)
-	if trimmed == "" {
+	if trimmed == "" || isZeroPartitionGPTType(trimmed) {
 		return types.StringNull()
 	}
 	if canon, err := winclient.CanonicalizeGPTType(trimmed); err == nil && canon != "" {
@@ -662,12 +699,15 @@ func partitionGptTypeFromObserved(observed string) types.String {
 // canonicalised ("0x.." form) when winclient recognises the shape — alias,
 // hex byte or decimal byte, which covers every byte value the host can
 // report — and the raw trimmed host string otherwise, never null for a
-// non-empty observed value (same raw-fallback rationale as
-// partitionGptTypeFromObserved). Empty observed projects null. Also used
-// by the windows_partition data source.
+// non-zero observed value (same raw-fallback rationale as
+// partitionGptTypeFromObserved). Empty observed — and a zero byte
+// (canonical 0x00), by symmetry with the zero GUID — projects null. Also
+// used by the windows_partition data source; in the resource,
+// partitionMbrTypeState falls through to its canonicalised-keep fallback
+// for a zero observed byte instead of projecting this null.
 func partitionMbrTypeFromObserved(observed string) types.String {
 	trimmed := strings.TrimSpace(observed)
-	if trimmed == "" {
+	if trimmed == "" || isZeroPartitionMBRType(trimmed) {
 		return types.StringNull()
 	}
 	if canon, err := winclient.CanonicalizeMBRType(trimmed); err == nil && canon != "" {
@@ -681,7 +721,7 @@ func partitionMbrTypeFromObserved(observed string) types.String {
 // untouched (validators report the invalid ones). Unknown values become
 // null: the state must be fully known after apply. Callers that have a
 // host observation prefer it (partitionGptTypeState); this fallback only
-// serves the empty-observed case.
+// serves the empty/zero-observed case.
 func canonicalPartitionGptState(v types.String) types.String {
 	if v.IsNull() {
 		return v
@@ -703,7 +743,7 @@ func canonicalPartitionGptState(v types.String) types.String {
 // (validators report the invalid ones). Unknown values become null: the
 // state must be fully known after apply. Callers that have a host
 // observation prefer it (partitionMbrTypeState); this fallback only serves
-// the empty-observed case.
+// the empty/zero-observed case.
 func canonicalPartitionMbrState(v types.String) types.String {
 	if v.IsNull() {
 		return v
