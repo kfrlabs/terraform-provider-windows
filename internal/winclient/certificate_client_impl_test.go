@@ -1096,21 +1096,26 @@ func TestCertificateDelete_SharedKeyGuard(t *testing.T) {
 		// The helper itself: Cert: discovery in both locations, target
 		// thumbprint excluded, keyless certs never protect, identity
 		// semantics (known-distinct container does not protect only when
-		// BOTH identities are true-KSP and the physical scope+name keys
-		// differ — the F01-tightened exemption pinned below).
+		// BOTH identities are true-KSP AND both physical names are proven
+		// non-legacy AND the physical scope+name keys differ — the
+		// F01 + attempt-3 tightened exemption pinned below).
 		"function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetThumbprint, [string]$TargetLocation, [string]$TargetName)",
 		"Get-ChildItem -Path ('Cert:\\' + $loc)",
 		"if ($loc -eq $TargetLocation -and $name -eq $TargetName -and $thumb -eq $TargetThumbprint) { continue }",
 		"if (-not $hasKey) { continue }",
 		"if ($pk -ne $targetPubKey) { continue }",
-		// F01-tightened distinct-container exemption: skip only when both
-		// identities are known, distinct, genuine true-KSP identities AND
-		// their provider-label-blind physical keys (scope+name) are both
+		// F01 + attempt-3 distinct-container exemption: skip only when
+		// both identities are known, distinct, genuine true-KSP
+		// identities, BOTH physical names are proven non-legacy
+		// ($targetProvenNonLegacy / $otherProvenNonLegacy), AND their
+		// provider-label-blind physical keys (scope+name) are both
 		// observable and distinct. The pre-F01 'both start with cng|'
-		// exemption is gone: a CSP-labelled cng| view, or equal
+		// exemption is gone: a CSP-labelled cng| view, equal
 		// scope+name under different provider labels (Strong-CSP vs
-		// Software-KSP over one file), must protect instead of skipping.
-		"if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }",
+		// Software-KSP over one file), or a legacy-keyset file (or
+		// unprovable absence there) presenting under a KSP label must
+		// protect instead of skipping.
+		"if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and $targetProvenNonLegacy -and $otherProvenNonLegacy -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }",
 		"$survivors += ($thumb + '|' + $loc + '|' + $name)",
 	} {
 		if !strings.Contains(s, want) {
@@ -3942,7 +3947,15 @@ func TestCertificateIdentityGuardAndTargetedProof686(t *testing.T) {
 		"function Test-CertificateKeyContainerAbsent([string]$Identity)",
 		"$targeted = Test-CertificateKeyContainerAbsent $containerIdentity",
 		"$targetedAfterAlt = Test-CertificateKeyContainerAbsent $containerIdentity",
-		"if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent')) { return 'deleted' }",
+		// Attempt-3 confinement: a targeted 'absent' verdict proves
+		// deletion only when Test-CertificateTargetedAbsentTrusted
+		// passes (csp| authoritative; cng| only when the physical name
+		// is proven non-legacy) — at the main gate, the fresh-CSP gate
+		// and the after-alternate-routes gate alike. NCrypt absence
+		// alone must not report 'deleted' for a legacy-backed name.
+		"if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent') -and (Test-CertificateTargetedAbsentTrusted $containerIdentity)) { return 'deleted' }",
+		"if ((($null -ne $freshTargeted) -and ([string]$freshTargeted.State -eq 'absent')) -and (Test-CertificateTargetedAbsentTrusted $containerIdentity) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))) {",
+		"if (($null -ne $targetedAfterAlt) -and ([string]$targetedAfterAlt.State -eq 'absent') -and (Test-CertificateTargetedAbsentTrusted $containerIdentity)) { return 'deleted' }",
 		// Targeted opens: absent only on NTE_BAD_KEYSET, machine
 		// flags scoped, no container creation.
 		"if ($parts[3] -eq 'machine') { $flags = $flags -bor 0x20 }",
@@ -4005,7 +4018,17 @@ func TestCertificateIdentityGuardAndTargetedProof686(t *testing.T) {
 // under a local pwsh when one is on PATH (mirrors
 // TestDiskProtected_PwshBehaviour610), proving the CSP list case/trim
 // semantics, the true-KSP predicate, and the Strong-CSP vs Software-KSP
-// physical-key equality behaviourally. The CSP rejection inside
+// physical-key equality behaviourally. Attempt-3 confinement extends
+// both legs: the exemption / create guard / snapshot also require the
+// physical name to be PROVEN not a legacy-keyset file
+// (Test-CertificateIdentityProvenNonLegacy over
+// Get-CertificateLegacyRsaKeysetDir), targeted 'absent' verdicts are
+// trusted only via Test-CertificateTargetedAbsentTrusted, and the pwsh
+// leg exercises those filesystem cells against a repointed temp
+// keyset root (disclosed in the harness: the shipped
+// [Environment]::GetFolderPath roots are not writable in CI, so only
+// the dir resolver is repointed — the proof logic is verbatim and the
+// resolver literals are pinned in Go). The CSP rejection inside
 // Get-CngKeyContainerIdentity over a real CngKey view, and the host key
 // behaviour itself, remain lab proof (regress-F01 scenarios) — pins
 // alone never prove them.
@@ -4039,9 +4062,33 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 		"return ($scope + '|' + $name)",
 		// CSP rejection in Get-CngKeyContainerIdentity.
 		"if (Test-CertificateCspProviderName $providerName) { return '' }",
-		// Snapshot CSP-class mirror: a same-key CSP-class stored identity
-		// joins the unknown list so the create guard fails closed.
-		"if (Test-CertificateIdentityIsCspClass $identity) { $unknownIdentityPublicKeys += $pk }",
+		// Reviewer Low (attempt 3): the targeted-csp-provider defence
+		// inside Test-CertificateKeyContainerAbsent is unchanged — a
+		// cng| identity carrying a CSP provider name still reports
+		// indeterminate instead of a bogus targeted verdict.
+		"step=targeted-csp-provider",
+		// Attempt-3 confinement helpers: legacy keyset dir resolution
+		// (never a hard-coded profile path) and the proven-non-legacy
+		// filesystem proof over it.
+		"function Get-CertificateLegacyRsaKeysetDir([string]$Scope)",
+		"if ($Scope -eq 'machine') {",
+		"$root = [Environment]::GetFolderPath('CommonApplicationData')",
+		"return ($root + '\\Microsoft\\Crypto\\RSA\\MachineKeys')",
+		"if ($Scope -eq 'user') {",
+		"$root = [Environment]::GetFolderPath('ApplicationData')",
+		"return ($root + '\\Microsoft\\Crypto\\RSA')",
+		"function Test-CertificateIdentityProvenNonLegacy([string]$Identity)",
+		"$legacyDir = [string](Get-CertificateLegacyRsaKeysetDir $scope)",
+		"try { $legacyEntries = @([System.IO.Directory]::GetFileSystemEntries($legacyDir)) }",
+		// Targeted-absent trust gate: csp| is authoritative; anything
+		// else delegates to the proven-non-legacy proof.
+		"function Test-CertificateTargetedAbsentTrusted([string]$Identity)",
+		"if ($Identity.StartsWith('csp|')) {",
+		"try { return [bool](Test-CertificateIdentityProvenNonLegacy $Identity) } catch { return $false }",
+		// Snapshot mirror (attempt 3): a same-key stored identity that
+		// is CSP-class OR not proven non-legacy joins the unknown list
+		// so the create guard fails closed.
+		"if ((Test-CertificateIdentityIsCspClass $identity) -or (-not (Test-CertificateIdentityProvenNonLegacy $identity))) { $unknownIdentityPublicKeys += $pk }",
 	} {
 		if !strings.Contains(remove, want) {
 			t.Errorf("remove script must contain %q", want)
@@ -4066,10 +4113,12 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 	}
 
 	// (c) Destroy exemption, scoped to the survivors helper: the
-	// tightened both-true-KSP + distinct-physical line, and none of the
-	// pre-F01 'both start with cng|' exemption text. Equal physical keys
-	// (scope+name under different provider labels) therefore protect:
-	// the continue is unreachable when the physical keys are equal.
+	// tightened both-true-KSP + both-proven-non-legacy +
+	// distinct-physical line, and none of the pre-F01 'both start with
+	// cng|' exemption text. Equal physical keys (scope+name under
+	// different provider labels) therefore protect: the continue is
+	// unreachable when the physical keys are equal, when either side
+	// is a legacy-keyset file, or when non-legacy cannot be proven.
 	survStart := strings.Index(remove, "function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetThumbprint, [string]$TargetLocation, [string]$TargetName)")
 	if survStart < 0 {
 		t.Fatal("survivors helper missing from remove script")
@@ -4082,11 +4131,28 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 	for _, want := range []string{
 		"$targetPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $targetIdentity)",
 		"try { $otherPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $otherIdentity) } catch { $otherPhysicalKey = '' }",
-		"if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }",
+		// Attempt-3: both sides' proven-non-legacy computes (fail-safe
+		// $false on any probe error) feed the exemption line.
+		"$targetProvenNonLegacy = $false",
+		"try { $targetProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $targetIdentity) } catch { $targetProvenNonLegacy = $false }",
+		"$otherProvenNonLegacy = $false",
+		"try { $otherProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $otherIdentity) } catch { $otherProvenNonLegacy = $false }",
+		"if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and $targetProvenNonLegacy -and $otherProvenNonLegacy -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }",
 	} {
 		if !strings.Contains(survivors, want) {
 			t.Errorf("survivors helper must contain %q", want)
 		}
+	}
+	// Ordering: the target compute precedes the exemption, and the
+	// other-side compute (after the other identity is read) also
+	// precedes it — the continue can never fire on a stale/uncomputed
+	// proven-non-legacy flag.
+	targetProvIdx := strings.Index(survivors, "try { $targetProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $targetIdentity) } catch { $targetProvenNonLegacy = $false }")
+	otherIdentIdx := strings.Index(survivors, "try { $otherIdentity = [string](Get-CertificateKeyContainerIdentity $c $loc) } catch { $otherIdentity = '' }")
+	otherProvIdx := strings.Index(survivors, "try { $otherProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $otherIdentity) } catch { $otherProvenNonLegacy = $false }")
+	exemptIdx := strings.Index(survivors, "if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and $targetProvenNonLegacy -and $otherProvenNonLegacy -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }")
+	if targetProvIdx < 0 || otherIdentIdx < 0 || otherProvIdx < 0 || exemptIdx < 0 || targetProvIdx >= exemptIdx || otherIdentIdx >= otherProvIdx || otherProvIdx >= exemptIdx {
+		t.Errorf("proven-non-legacy computes must precede the destroy exemption: targetProv=%d otherIdent=%d otherProv=%d exempt=%d", targetProvIdx, otherIdentIdx, otherProvIdx, exemptIdx)
 	}
 	for _, banned := range []string{
 		"$targetIdentity.StartsWith('cng|')",
@@ -4097,32 +4163,45 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 		}
 	}
 
-	// (d) Create-guard CSP/physical branches (PFX cleanup body): a
-	// same-key candidate that is not a true-KSP identity is protected
-	// regardless of distinctness, and a candidate whose physical key
-	// equals any stored identity's physical key is protected — both
-	// before the recorded-skip continue and the removal call.
+	// (d) Create-guard CSP/legacy/physical branches (PFX cleanup
+	// body): a same-key candidate that is not a true-KSP identity is
+	// protected regardless of distinctness, a same-key candidate
+	// whose physical name is not proven non-legacy is protected
+	// regardless of its true-KSP label (attempt 3), and a candidate
+	// whose physical key equals any stored identity's physical key
+	// is protected — all before the recorded-skip continue and the
+	// removal call.
 	bodyIdx := strings.Index(pfx, "\n$storeLocation =")
 	if bodyIdx < 0 {
 		t.Fatal("PFX create script missing body")
 	}
 	body := pfx[bodyIdx:]
 	cspBranchIdx := strings.Index(body, "if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '') -and (-not (Test-CertificateIdentityIsTrueKsp $candidateIdentity))) { $guardProtected = $true }")
+	legacyBranchIdx := strings.Index(body, "if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '') -and (-not (Test-CertificateIdentityProvenNonLegacy $candidateIdentity))) { $guardProtected = $true }")
 	physComputeIdx := strings.Index(body, "try { $candidatePhysicalKey = [string](Get-CertificateIdentityPhysicalKey $candidateIdentity) } catch { $candidatePhysicalKey = '' }")
 	physEqualIdx := strings.Index(body, "if ($candidatePhysicalKey -eq ([string](Get-CertificateIdentityPhysicalKey ([string]$storedIdentity)))) { $guardProtected = $true; break }")
 	skipIdx := strings.Index(body, "if ($guardProtected) { $cleanupSkipped += [string]$candidate.Thumbprint; continue }")
 	removalIdx := strings.Index(body, "Remove-CertificatePrivateKey $candidate")
-	if cspBranchIdx < 0 || physComputeIdx < 0 || physEqualIdx < 0 {
-		t.Errorf("PFX cleanup body must pin the CSP-protects and physical-equality create-guard branches: csp=%d physCompute=%d physEqual=%d", cspBranchIdx, physComputeIdx, physEqualIdx)
+	if cspBranchIdx < 0 || legacyBranchIdx < 0 || physComputeIdx < 0 || physEqualIdx < 0 {
+		t.Errorf("PFX cleanup body must pin the CSP-protects, legacy-protects and physical-equality create-guard branches: csp=%d legacy=%d physCompute=%d physEqual=%d", cspBranchIdx, legacyBranchIdx, physComputeIdx, physEqualIdx)
 	}
-	if cspBranchIdx >= physComputeIdx || physComputeIdx >= physEqualIdx || physEqualIdx >= skipIdx || skipIdx >= removalIdx {
-		t.Errorf("create-guard CSP/physical branches must precede the recorded skip and removal: csp=%d physCompute=%d physEqual=%d skip=%d removal=%d", cspBranchIdx, physComputeIdx, physEqualIdx, skipIdx, removalIdx)
+	if cspBranchIdx >= legacyBranchIdx || legacyBranchIdx >= physComputeIdx || physComputeIdx >= physEqualIdx || physEqualIdx >= skipIdx || skipIdx >= removalIdx {
+		t.Errorf("create-guard CSP/legacy/physical branches must precede the recorded skip and removal: csp=%d legacy=%d physCompute=%d physEqual=%d skip=%d removal=%d", cspBranchIdx, legacyBranchIdx, physComputeIdx, physEqualIdx, skipIdx, removalIdx)
 	}
 
 	// (e) Behavioural pwsh leg for the pure helpers, extracted verbatim
 	// from the shipped remove script (ConvertTo-CertificateIdentityPart
-	// through Get-CertificateIdentityPhysicalKey). Skips honestly when
-	// pwsh is not on PATH; CI ubuntu runners ship pwsh.
+	// through Test-CertificateTargetedAbsentTrusted, i.e. up to
+	// Get-CngKeyContainerIdentity). Skips honestly when pwsh is not on
+	// PATH; CI ubuntu runners ship pwsh. The filesystem cells repoint
+	// only the dir resolver (Get-CertificateLegacyRsaKeysetDir) to a
+	// temp root — the shipped [Environment]::GetFolderPath roots are
+	// not writable on CI/Docker runners — while the proof logic under
+	// test stays verbatim; the resolver literals are pinned in (a).
+	// The real user-scope dir is probed BEFORE the repoint: on Linux
+	// pwsh ApplicationData may resolve empty, in which case the
+	// proven-non-legacy cell must be $false (indeterminate, fail
+	// closed) — that conditional expectation is noted in the harness.
 	pwshPath, err := exec.LookPath("pwsh")
 	if err != nil {
 		t.Skip("pwsh not on PATH: F01 PowerShell-behavioural cells do not execute in this environment (run under a pwsh-equipped runner/sidecar)")
@@ -4137,6 +4216,9 @@ func TestCertificateIdentityF01CspAndPhysicalKey612(t *testing.T) {
 		"function Test-CertificateCspProviderName([string]$ProviderName)",
 		"function Test-CertificateIdentityIsTrueKsp([string]$Identity)",
 		"function Get-CertificateIdentityPhysicalKey([string]$Identity)",
+		"function Get-CertificateLegacyRsaKeysetDir([string]$Scope)",
+		"function Test-CertificateIdentityProvenNonLegacy([string]$Identity)",
+		"function Test-CertificateTargetedAbsentTrusted([string]$Identity)",
 	} {
 		if !strings.Contains(helpers, fn) {
 			t.Fatalf("extracted helper slice must contain %q", fn)
@@ -4185,6 +4267,69 @@ Assert-CertCase 'physical-other-name-differs' (Get-CertificateIdentityPhysicalKe
 Assert-CertCase 'physical-other-scope' (Get-CertificateIdentityPhysicalKey ('cng|Microsoft%20Software%20Key%20Storage%20Provider|user|' + $uniq)) ('user|' + $uniq)
 Assert-CertCase 'physical-empty' (Get-CertificateIdentityPhysicalKey '') ''
 Assert-CertCase 'physical-malformed' (Get-CertificateIdentityPhysicalKey 'cng|only') ''
+# Proven-non-legacy filesystem proof + targeted-absent trust delegation.
+# Real user-scope dir first (verbatim resolver): on Linux pwsh
+# ApplicationData may be empty -> dir '' -> $false is the correct
+# fail-closed expectation there (conditional cell, noted); a resolved
+# user dir with an absent unique name proves $true.
+$providerPart = 'Microsoft%20Software%20Key%20Storage%20Provider'
+$absentName = 'cert612absent' + [System.Guid]::NewGuid().ToString('N')
+$userRealDir = [string](Get-CertificateLegacyRsaKeysetDir 'user')
+if ([string]::IsNullOrWhiteSpace($userRealDir)) {
+  Assert-CertCase 'nonlegacy-user-empty-dir' (Test-CertificateIdentityProvenNonLegacy ('cng|' + $providerPart + '|user|' + $absentName)) $false
+} else {
+  Assert-CertCase 'nonlegacy-user-real-absent' (Test-CertificateIdentityProvenNonLegacy ('cng|' + $providerPart + '|user|' + $absentName)) $true
+}
+# Deterministic filesystem cells: repoint ONLY the dir resolver to a
+# temp root (function redefinition after verbatim extraction; the
+# shipped [Environment]::GetFolderPath roots are not writable on
+# CI/Docker runners). ProvenNonLegacy / TargetedAbsentTrusted logic
+# itself is verbatim.
+$script:legacyTempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('cert612legacy-' + [System.Guid]::NewGuid().ToString('N'))
+function Get-CertificateLegacyRsaKeysetDir([string]$Scope) {
+  if ($Scope -eq 'machine') { return (Join-Path $script:legacyTempRoot 'MachineKeys') }
+  if ($Scope -eq 'user') { return (Join-Path $script:legacyTempRoot 'UserRSA') }
+  return ''
+}
+try {
+  $machineTempDir = Join-Path $script:legacyTempRoot 'MachineKeys'
+  $absentMachineId = 'cng|' + $providerPart + '|machine|' + $absentName
+  $absentUserId = 'cng|' + $providerPart + '|user|' + $absentName
+  # Absent-dir: the temp keyset dirs do not exist yet, so the missing
+  # directory proves absence (DirectoryNotFoundException path) -> $true.
+  Assert-CertCase 'nonlegacy-absent-dir-machine' (Test-CertificateIdentityProvenNonLegacy $absentMachineId) $true
+  Assert-CertCase 'nonlegacy-absent-dir-user' (Test-CertificateIdentityProvenNonLegacy $absentUserId) $true
+  Assert-CertCase 'targeted-trusted-cng-absent' (Test-CertificateTargetedAbsentTrusted $absentMachineId) $true
+  # Plant a legacy container file (upper-case basename) in the machine dir.
+  [System.IO.Directory]::CreateDirectory($machineTempDir) | Out-Null
+  $plantedUpper = 'CERT612PLANTEDCONTAINER'
+  [System.IO.File]::WriteAllText((Join-Path $machineTempDir $plantedUpper), 'x')
+  $plantedIdExact = 'cng|' + $providerPart + '|machine|' + $plantedUpper
+  $plantedIdLower = 'cng|' + $providerPart + '|machine|cert612plantedcontainer'
+  Assert-CertCase 'nonlegacy-legacy-planted' (Test-CertificateIdentityProvenNonLegacy $plantedIdExact) $false
+  # Case-insensitive: PowerShell -eq matches the planted upper-case
+  # basename against the lower-case queried name -> still $false.
+  Assert-CertCase 'nonlegacy-legacy-planted-case' (Test-CertificateIdentityProvenNonLegacy $plantedIdLower) $false
+  Assert-CertCase 'targeted-trusted-cng-legacy-present' (Test-CertificateTargetedAbsentTrusted $plantedIdLower) $false
+  # A different absent name in the now-listable dir still proves $true.
+  Assert-CertCase 'nonlegacy-absent-in-listed-dir' (Test-CertificateIdentityProvenNonLegacy $absentMachineId) $true
+} catch {
+  $script:failures += ('fs-cells-exception: ' + $_.Exception.Message)
+} finally {
+  try { [System.IO.Directory]::Delete($script:legacyTempRoot, $true) } catch { }
+}
+# Indeterminate identities fail closed ($false) before any filesystem use.
+Assert-CertCase 'nonlegacy-empty' (Test-CertificateIdentityProvenNonLegacy '') $false
+Assert-CertCase 'nonlegacy-malformed' (Test-CertificateIdentityProvenNonLegacy 'cng|only') $false
+Assert-CertCase 'nonlegacy-unknown-scope' (Test-CertificateIdentityProvenNonLegacy ('cng|' + $providerPart + '|bogus|cont1')) $false
+Assert-CertCase 'nonlegacy-traversal-name' (Test-CertificateIdentityProvenNonLegacy ('cng|' + $providerPart + '|machine|..%2Fevil')) $false
+Assert-CertCase 'nonlegacy-backslash-name' (Test-CertificateIdentityProvenNonLegacy ('cng|' + $providerPart + '|machine|..%5Cevil')) $false
+# Targeted-absent trust: csp| well-formed is authoritative ($true);
+# malformed / empty / garbage delegate to the proof and fail closed.
+Assert-CertCase 'targeted-trusted-csp' (Test-CertificateTargetedAbsentTrusted 'csp|Microsoft%20Strong%20Cryptographic%20Provider|1|machine|cont1') $true
+Assert-CertCase 'targeted-trusted-csp-malformed' (Test-CertificateTargetedAbsentTrusted 'csp|only') $false
+Assert-CertCase 'targeted-trusted-empty' (Test-CertificateTargetedAbsentTrusted '') $false
+Assert-CertCase 'targeted-trusted-garbage' (Test-CertificateTargetedAbsentTrusted 'not-an-identity') $false
 if ($script:failures.Count -gt 0) { throw ('FAILURES: ' + ($script:failures -join '; ')) }
 Write-Output 'ok'
 `
