@@ -128,6 +128,7 @@ func ntpObjType() tftypes.Object {
 		"servers":                          ntpServerListType(),
 		"special_poll_interval_seconds":    tftypes.Number,
 		"reliable":                         tftypes.Bool,
+		"announce_flags":                   tftypes.Number,
 		"ntp_server_enabled":               tftypes.Bool,
 		"max_pos_phase_correction_seconds": tftypes.Number,
 		"max_neg_phase_correction_seconds": tftypes.Number,
@@ -163,6 +164,7 @@ func ntpObjBase() map[string]tftypes.Value {
 		"servers":                          ntpServersTFTypesValue([2]string{"0.fr.pool.ntp.org", "0x9"}),
 		"special_poll_interval_seconds":    tftypes.NewValue(tftypes.Number, nil),
 		"reliable":                         tftypes.NewValue(tftypes.Bool, nil),
+		"announce_flags":                   tftypes.NewValue(tftypes.Number, nil),
 		"ntp_server_enabled":               tftypes.NewValue(tftypes.Bool, nil),
 		"max_pos_phase_correction_seconds": tftypes.NewValue(tftypes.Number, nil),
 		"max_neg_phase_correction_seconds": tftypes.NewValue(tftypes.Number, nil),
@@ -1122,7 +1124,7 @@ func TestNTPModelToInput_NullAndUnknownSkip(t *testing.T) {
 		ManageService:                types.BoolValue(false),
 		ResyncOnApply:                types.BoolValue(false),
 	}
-	in, diags := ntpModelToInput(context.Background(), m)
+	in, diags := ntpModelToInput(context.Background(), m, types.BoolNull())
 	if diags.HasError() {
 		t.Fatalf("diags: %v", diags)
 	}

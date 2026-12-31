@@ -38,6 +38,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 
@@ -91,6 +92,7 @@ type windowsNTPModel struct {
 	Servers                      types.List     `tfsdk:"servers"`
 	SpecialPollIntervalSeconds   types.Int64    `tfsdk:"special_poll_interval_seconds"`
 	Reliable                     types.Bool     `tfsdk:"reliable"`
+	AnnounceFlags                types.Int64    `tfsdk:"announce_flags"`
 	NtpServerEnabled             types.Bool     `tfsdk:"ntp_server_enabled"`
 	MaxPosPhaseCorrectionSeconds types.Int64    `tfsdk:"max_pos_phase_correction_seconds"`
 	MaxNegPhaseCorrectionSeconds types.Int64    `tfsdk:"max_neg_phase_correction_seconds"`
@@ -205,8 +207,13 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 			"reliable": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
-				Description:         "Whether this host is a reliable time source (W32Time Config AnnounceFlags: true writes 5, false writes 10).",
-				MarkdownDescription: "Whether this host is a reliable time source (`W32Time\\Config\\AnnounceFlags`: `true` writes `5`, `false` writes `10`).",
+				Description:         "Whether this host is a reliable time source (W32Time Config AnnounceFlags: true writes 5, false writes 10). When omitted, the host AnnounceFlags value is left untouched on apply (custom values such as 13 are preserved) and reliable reports the observed value (AnnounceFlags == 5); see `announce_flags` for the raw DWORD.",
+				MarkdownDescription: "Whether this host is a reliable time source (`W32Time\\Config\\AnnounceFlags`: `true` writes `5`, `false` writes `10`). When omitted, the host `AnnounceFlags` value is left untouched on apply (custom values such as `13` are preserved) and `reliable` reports the observed value (`AnnounceFlags == 5`); see `announce_flags` for the raw DWORD.",
+			},
+			"announce_flags": schema.Int64Attribute{
+				Computed:            true,
+				Description:         "Observed W32Time Config AnnounceFlags DWORD as read from the host (5 = reliable, 10 = not reliable). Custom values outside 5/10 (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply.",
+				MarkdownDescription: "Observed W32Time `Config\\AnnounceFlags` DWORD as read from the host (`5` = reliable, `10` = not reliable). Custom values outside `5`/`10` (e.g. set by Group Policy or an administrator) are reported verbatim here and, when `reliable` is not configured, are preserved untouched on apply.",
 			},
 			"ntp_server_enabled": schema.BoolAttribute{
 				Optional:            true,
@@ -475,7 +482,7 @@ func (r *windowsNTPResource) Create(ctx context.Context, req resource.CreateRequ
 		usableAfter = true
 	}
 
-	in, diags := ntpModelToInput(ctx, plan)
+	in, diags := ntpModelToInput(ctx, plan, ntpConfiguredReliable(ctx, req.Config, plan.Reliable))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -630,7 +637,7 @@ func (r *windowsNTPResource) Update(ctx context.Context, req resource.UpdateRequ
 		}
 	}
 
-	in, diags := ntpModelToInput(ctx, plan)
+	in, diags := ntpModelToInput(ctx, plan, ntpConfiguredReliable(ctx, req.Config, plan.Reliable))
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -795,11 +802,38 @@ func (r *windowsNTPResource) ImportState(ctx context.Context, req resource.Impor
 // Helper: modelToInput / snapshotToInput
 // ---------------------------------------------------------------------------
 
+// ntpConfiguredReliable resolves the apply-time *configured* value of
+// `reliable` (#642). The planned reliable value cannot answer this:
+// reliable is Optional+Computed, so an unconfigured attribute plans the
+// prior-state derived bool (AnnounceFlags==5), and forwarding that bool
+// would collapse a custom host AnnounceFlags (e.g. 13) to 10 on the next
+// unrelated update. The config value is authoritative instead: a known
+// config value maps to AnnounceFlags 5/10, while null or unknown leaves
+// the host AnnounceFlags unmanaged (winclient writes nothing for it).
+// Bare requests without a readable config (unit tests constructing a
+// request by hand) fall back to the planned value.
+func ntpConfiguredReliable(ctx context.Context, config tfsdk.Config, planned types.Bool) types.Bool {
+	if config.Schema != nil {
+		var reliable types.Bool
+		if diags := config.GetAttribute(ctx, path.Root("reliable"), &reliable); !diags.HasError() {
+			return reliable
+		}
+	}
+	return planned
+}
+
 // ntpModelToInput converts a Terraform plan to an NTPInput delta: null or
 // unknown attributes stay nil and are never written. Unknowns arise on
 // first plan for Optional+Computed attributes; the post-apply Read fills
 // the state.
-func ntpModelToInput(ctx context.Context, m windowsNTPModel) (winclient.NTPInput, diag.Diagnostics) {
+//
+// configuredReliable is the apply-time config value of `reliable` (see
+// ntpConfiguredReliable), deliberately NOT m.Reliable: the plan carries
+// the prior-state derived bool even when the user never configured
+// reliable, so only a known configured value may map to AnnounceFlags
+// 5/10. Null or unknown leaves both Reliable and AnnounceFlags nil in
+// the delta, preserving whatever custom DWORD the host carries.
+func ntpModelToInput(ctx context.Context, m windowsNTPModel, configuredReliable types.Bool) (winclient.NTPInput, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	in := winclient.NTPInput{
 		Type:          m.Type.ValueString(),
@@ -827,8 +861,8 @@ func ntpModelToInput(ctx context.Context, m windowsNTPModel) (winclient.NTPInput
 		v := m.SpecialPollIntervalSeconds.ValueInt64()
 		in.SpecialPollIntervalSeconds = &v
 	}
-	if !m.Reliable.IsNull() && !m.Reliable.IsUnknown() {
-		v := m.Reliable.ValueBool()
+	if !configuredReliable.IsNull() && !configuredReliable.IsUnknown() {
+		v := configuredReliable.ValueBool()
 		in.Reliable = &v
 	}
 	if !m.NtpServerEnabled.IsNull() && !m.NtpServerEnabled.IsUnknown() {
@@ -956,6 +990,9 @@ func ntpServersToListValue(servers []winclient.NTPPeer) (types.List, diag.Diagno
 // Every managed attribute reflects the observed value (the plan was unknown
 // for unconfigured Computed attributes), while current_source,
 // policy_override and domain_joined are informational and never diffed.
+// reliable always carries the derived bool (AnnounceFlags==5) while
+// announce_flags carries the raw observed DWORD, so a custom host value
+// (e.g. 13) stays visible instead of being silently collapsed (#642).
 // The input-only intent (manage_service, resync_on_apply,
 // restore_on_destroy), the user-configured timeouts and the resource ID
 // anchor are preserved from the prior plan/state across the projection
@@ -1006,6 +1043,7 @@ func ntpStateToModel(state *winclient.NTPState, prior windowsNTPModel) (windowsN
 		Servers:                      servers,
 		SpecialPollIntervalSeconds:   types.Int64Value(state.SpecialPollIntervalSeconds),
 		Reliable:                     types.BoolValue(state.Reliable),
+		AnnounceFlags:                types.Int64Value(state.AnnounceFlags),
 		NtpServerEnabled:             types.BoolValue(state.NtpServerEnabled),
 		MaxPosPhaseCorrectionSeconds: types.Int64Value(state.MaxPosPhaseCorrectionSeconds),
 		MaxNegPhaseCorrectionSeconds: types.Int64Value(state.MaxNegPhaseCorrectionSeconds),
@@ -1059,6 +1097,9 @@ func maybeWarnNTPResync(diags *diag.Diagnostics, state *winclient.NTPState) {
 //     NTP for the guest clock.
 //   - An enabled NTP server role needs UDP/123 reachable from its clients
 //     (see windows_firewall_rule).
+//   - A custom AnnounceFlags DWORD (neither 5 nor 10) is surfaced so it
+//     does not silently collapse into reliable=false (#642); normal 5/10
+//     hosts never see this warning.
 func addNTPStateWarnings(diags *diag.Diagnostics, m windowsNTPModel) {
 	if m.DomainJoined.ValueBool() && m.Type.ValueString() != winclient.NTPTypeNT5DS {
 		diags.AddWarning(
@@ -1082,6 +1123,17 @@ func addNTPStateWarnings(diags *diag.Diagnostics, m windowsNTPModel) {
 			"This host now answers NTP requests. Ensure UDP/123 is reachable from its NTP clients "+
 				"(see the windows_firewall_rule resource); otherwise the role has no effect.",
 		)
+	}
+	if !m.AnnounceFlags.IsNull() && !m.AnnounceFlags.IsUnknown() {
+		if flags := m.AnnounceFlags.ValueInt64(); flags != winclient.NTPAnnounceFlagsReliable && flags != winclient.NTPAnnounceFlagsNotReliable {
+			diags.AddAttributeWarning(
+				path.Root("announce_flags"),
+				"Custom W32Time AnnounceFlags observed",
+				fmt.Sprintf("The host's W32Time Config\\AnnounceFlags is %d, neither 5 (reliable) nor 10 (not reliable); reliable therefore reports false (it is derived as AnnounceFlags==5). "+
+					"When reliable is not configured this custom value is preserved untouched on apply; when reliable is configured, the next apply writes the mapped 5/10 value instead.",
+					flags),
+			)
+		}
 	}
 }
 
