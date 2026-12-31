@@ -2373,6 +2373,15 @@ func TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits(t *testing.T) {
 	// sit strictly between the $OldFlags capture and every consumer.
 	steps := []struct{ name, needle string }{
 		{"capture $OldFlags", "$OldFlags = [int]$mine.ssl_flags"},
+		// #632 getter-threw completion: a recovered/resolved $OldFlags must
+		// land before the derivation, which would otherwise consume the
+		// fabricated scan default 0 (dropping every unmanaged bit) or the
+		// pre-resolution bit-0 value. The recovery reseeding is pinned
+		// against the proven-seed order in
+		// TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow; here
+		// both reseeding sites must precede the derivation itself.
+		{"XML recovery reseeds $OldFlags", "$OldFlags = [int]$ofValue"},
+		{"keep resolution reseeds $OldFlags bit 0", "if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }"},
 		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
 		{"fold into $SslFlags", "$SslFlags = $NewFlags"},
 		{"ssl pre-check reads effective flags", "$sniWanted = (($SslFlags -band 1) -ne 0)"},
@@ -2447,6 +2456,47 @@ func TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched(t *testing.T) {
 	branchIdx := strings.Index(gotScript, "} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags")
 	if sentinelIdx < 0 || branchIdx < 0 || sentinelIdx >= branchIdx {
 		t.Errorf("nil-RequireSNI update script must set the $SslFlags = -1 sentinel before the $OldFlags branch (sentinel=%d branch=%d) (#632)", sentinelIdx, branchIdx)
+	}
+	// #632 (C3, sentinel-correction chain): -1 has bit 0 set, so every
+	// $NewSni computation must be corrected back to the observed $OldSni
+	// for a nil RequireSNI — early (against the scan value), inside the
+	// getter-threw XML recovery (against the recovered flags, before the
+	// proven seeds consume $NewSni), and again after the keep old-pair
+	// resolution may have corrected $OldSni (before $KeepMigrate compares
+	// the bits). Dropping any site lets the sentinel bit masquerade as a
+	// genuine SNI flip on a keep update. The correction line occurs
+	// exactly three times in the script; pin the count and the chain
+	// sequentially (repeated needle, searched from the previous hit).
+	const correction = "if ($SslFlags -lt 0) { $NewSni = $OldSni }"
+	if n := strings.Count(gotScript, correction); n != 3 {
+		t.Errorf("nil-SNI $NewSni correction occurrences = %d, want exactly 3 (early, XML recovery, post-resolution) (#632 C3)", n)
+	}
+	chain := []struct{ name, needle string }{
+		{"sentinel", "$SslFlags = -1"},
+		{"early correction", correction},
+		{"XML recovery reseeds $OldFlags", "$OldFlags = [int]$ofValue"},
+		{"recovery correction", correction},
+		{"proven seed", "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"},
+		{"keep resolution reseeds $OldFlags bit 0", "if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }"},
+		{"post-resolution correction", correction},
+		{"nil branch keeps $OldFlags", "} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags"},
+		{"fold into $SslFlags", "$SslFlags = $NewFlags"},
+		{"keep-migrate reads corrected bits", "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"},
+		{"cmdlet re-add", "-SslFlags $NewFlags"},
+		{"xml fallback re-add", "SetAttribute('sslFlags', \"$NewFlags\")"},
+		{"verification default", "$vFlags = $NewFlags"},
+	}
+	prev := -1
+	for _, st := range chain {
+		rel := strings.Index(gotScript[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("nil-RequireSNI update script missing %q (%s, #632 C3 order pin)", st.needle, st.name)
+		}
+		idx := prev + 1 + rel
+		if idx <= prev {
+			t.Errorf("nil-RequireSNI script order: %s (%q at byte %d) must follow the previous step (byte %d) (#632 C3)", st.name, st.needle, idx, prev)
+		}
+		prev = idx
 	}
 }
 
@@ -2699,6 +2749,52 @@ func TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne(t *testing.T) {
 		if strings.Contains(gotScript, absent) {
 			t.Errorf("create script must stay exactly 0/1 (no unmanaged sentinel/derivation), found %q (#632 C4)", absent)
 		}
+	}
+}
+
+// #632 (C4, https half): a new https binding must also get exactly the
+// managed bit — explicit require_sni=false writes $SslFlags = 0 and a nil
+// RequireSNI on Create (allowUnmanaged=false) writes 0 as well, never the
+// Update-only -1 sentinel and never a $NewFlags derivation (Create has no
+// observed flags to preserve from). The http nil case is pinned by
+// TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne and https true -> 1 by
+// TestIISBindingCreate_ScriptDecisions; this covers the https 0 arm, which
+// neither reaches. Script-text pins through the fake runner: host
+// behaviour stays with the acceptance scenario (C2 live leg).
+func TestIISBindingCreate_HTTPSFalseAndNilExactlyZero(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	noSNI := false
+	for _, tc := range []struct {
+		name string
+		sni  *bool
+	}{
+		{"https explicit false", &noSNI},
+		{"https nil RequireSNI", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := iisBindingCreateInput()
+			in.RequireSNI = tc.sni
+			script := captureIISBindingCreateScript(t, c, in)
+			for _, want := range []string{
+				"$Protocol = 'https'",
+				"$SslFlags = 0",
+				"-SslFlags $SslFlags", // Create writes the managed bit directly
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("https create script (%s) missing %q (#632 C4)", tc.name, want)
+				}
+			}
+			for _, absent := range []string{
+				"$SslFlags = -1",
+				"$SslFlags = 1",
+				"$NewFlags",
+			} {
+				if strings.Contains(script, absent) {
+					t.Errorf("https create script (%s) must stay exactly 0/1 (no unmanaged sentinel/derivation), found %q (#632 C4)", tc.name, absent)
+				}
+			}
+		})
 	}
 }
 
