@@ -309,8 +309,8 @@ func TestAdversarialAllResourcesRequiredStringsRejectEmpty(t *testing.T) {
 		names = append(names, metaResp.TypeName)
 		checkDSAttrs(t, "D", metaResp.TypeName, schemaResp.Schema.Attributes, schemaResp.Schema.Blocks, emptyAllowed, checkAttr)
 	}
-	if len(names) != 91 {
-		t.Errorf("expected 43 resources + 48 data sources = 91 schemas, walked %d", len(names))
+	if len(names) != 93 {
+		t.Errorf("expected 44 resources + 49 data sources = 93 schemas, walked %d", len(names))
 	}
 }
 

@@ -1,0 +1,150 @@
+issue: 533
+resource: windows_ad_group
+tier: B
+tested_commit: "a388f66fcd578efbc8512e6969613c6b79288702 (+ uncommitted windows_ad_group working tree on branch feat/windows-ad_group-533 at lab-build time; rerun/fixed lab binary sha256 d2642972d9b6c0d4d5008f4795f03f458f58ef7050e486cd5554c53afe26eb9f, 37851136 bytes, Get-FileHash-verified on LAB 201 in run_report_rerun.yaml; campaign-1 binary was 37849600 bytes per run_report.yaml; the commit adding this evidence file only adds YAML and is not itself lab-tested)"
+branch: feat/windows-ad_group-533
+run_id: "2612301832"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB-AD-01 (172.18.122.204)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+scenarios:
+  - {id: 01-basic-create-read, criterion: C1, status: pass, verified_on_204: true}
+  - {id: 02-update-clear, criterion: C2, status: pass, verified_on_204: true}
+  - {id: 03-rename-no-recreate, criterion: C3, status: pass, verified_on_204: true}
+  - {id: 04-move, criterion: C4, status: pass, verified_on_204: true}
+  - {id: 05-scope-change, criterion: C5, status: pass, verified_on_204: true}
+  - {id: 06-category-change, criterion: C6, status: pass, verified_on_204: true}
+  - {id: 07-managed-by-forms, criterion: C8, status: pass, verified_on_204: true}
+  - {id: 08-destroy, criterion: C9, status: pass, verified_on_204: true}
+  - {id: 09-import-by-guid, criterion: C10, status: pass, verified_on_204: true}
+  - {id: 10-import-by-dn, criterion: C10, status: pass, verified_on_204: true}
+  - {id: 11-import-by-sam, criterion: C10, status: pass, verified_on_204: true}
+  - {id: 12-import-by-sid, criterion: C10, status: pass, verified_on_204: true}
+  - {id: 13-drift-description, criterion: C11, status: pass, verified_on_204: true}
+  - {id: 14-drift-disappearance, criterion: C11, status: pass, verified_on_204: true}
+  - {id: 15-already-exists, criterion: C13, status: pass, verified_on_204: true}
+  - {id: 16-datasource-by-sam, criterion: C16, status: pass, verified_on_204: true}
+  - {id: 17-datasource-by-dn, criterion: C16, status: pass, verified_on_204: true}
+  - {id: 18-datasource-by-object-guid, criterion: C16, status: pass, verified_on_204: true}
+  - {id: 19-datasource-not-found, criterion: C17, status: pass, verified_on_204: true}
+  - {id: 20-input-validation, criterion: C14, status: pass, verified_on_204: true}
+  - {id: 21-ps-injection-literal, criterion: C15, status: pass, verified_on_204: true}
+  - {id: 22-second-hop-via-203, criterion: C19, status: skipped, verified_on_204: false}
+  - {id: regress-F01, criterion: C8, status: pass, verified_on_204: true}
+  - {id: regress-F02, criterion: C8, status: pass, verified_on_204: true}
+  - {id: regress-F03, criterion: C8, status: pass, verified_on_204: true}
+  - {id: regress-F04, criterion: C5, status: pass, verified_on_204: true}
+criteria:
+  - id: C1
+    text: "Create and read a windows_ad_group live (minimal and complete config; AD-verified scope/category/description/display_name/home_page/DN/GUID/SID, id = unbraced GUID stable across steps)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 01-basic-create-read pass verified_on_204=true (apply/plan1/plan2 exit 0, verify-final.txt, destroy 0) and run_report_rerun.yaml 01-basic-create-read pass on fixed binary sha256 d2642972d9b6c0d4d5008f4795f03f458f58ef7050e486cd5554c53afe26eb9f (logs/rerun/01-basic-create-read/)"
+  - id: C2
+    text: "Update in place and clear attributes live (description/home_page cleared AD-side via empty string; omitted display_name retains AD value; sAMAccountName change in place, old sAM gone, GUID/SID stable)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 02-update-clear pass verified_on_204=true (s1-s4 apply 0, plan1-plan3 detailed-exitcode 0, verify-final.txt, destroy 0) and run_report_rerun.yaml 02-update-clear pass (logs/rerun/02-update-clear/, ad desc=[] display=TFACC Two home=[] old_sam_resolves=False)"
+  - id: C3
+    text: "Rename live in place with no recreation (same objectGUID and SID, distinguished_name follows new CN)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 03-rename-no-recreate pass verified_on_204=true (s2-apply 0, plan1 detailed-exitcode 0, verify-final.txt logs/03-rename-no-recreate/)"
+  - id: C4
+    text: "Move live in place via path (same GUID/SID, DN suffix follows) and equivalent DN spelling produces no diff and no move"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 04-move pass verified_on_204=true (s1-s4 apply 0, plan1-plan3 detailed-exitcode 0 incl. DN-spelling step3, verify-after-s2/s3 and verify-final.txt logs/04-move/)"
+  - id: C5
+    text: "Scope change live in place through AD-allowed conversions only (Global<->Universal<->DomainLocal via Universal), GUID/SID stable"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report_rerun.yaml 05-scope-change pass verified_on_204=true on fixed binary (s4 Global->Universal, s5 Universal->DomainLocal, s6 DomainLocal->Universal, s7 Universal->Global all apply 0 / plan 0, AD scope verified per step, logs/rerun/05-scope-change/) and regress-F04 pass (run_report_rerun.yaml, test/acc/ad_group/regress-F04). Campaign-1 05 fail was the scenario direct Global->DomainLocal step (findings.yaml F04 scenario_error), superseded by this rerun."
+  - id: C6
+    text: "Category change live in place (Security->Distribution->Security, GUID/SID stable)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 06-category-change pass verified_on_204=true (s1-s3 apply 0, plan1 detailed-exitcode 0, verify-final.txt logs/06-category-change/)"
+  - id: C7
+    text: "Scope refused -> clear typed error, never replace the group (scope/GUID/SID unchanged, no destroy/recreate)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report_rerun.yaml 05-scope-change s2-nested-Global-to-Universal-REFUSED pass-leg (apply_exit 1 expected, verbatim 'A global group cannot have a universal group as a member', member_scope=Global still nested parent_members=1, AD guid/sid unchanged, member_id 19e92b90-1e94-4cc3-8beb-108f9fcf0403 and SID identical across all steps incl. after refusal; logs/rerun/05-scope-change/s2-apply.log:37-51 and s2-refusal-excerpt.txt) plus regress-F04 optional direct Global->DomainLocal refusal verbatim 'The request is not supported' with scope/GUID unchanged. NOTE on Kind explicitly: live Kind is unknown, NOT invalid_input; that is the documented contract in internal/winclient/ad_group_types.go:39-48 (shared classifier has no scope-conversion pattern, callers must not branch on kind) and the error is still the typed ADGroupError carrying the verbatim AD message and observed state. Campaign-1 logs/05-scope-change/ corroborates the same s2 refusal text/Kind."
+  - id: C8
+    text: "managed_by multi-form: DN, GUID, SID and sAMAccountName of the same manager object apply live, AD ManagedBy == manager DN each leg, configured form echoed with no diff after every switch; true-empty clear leaves AD ManagedBy empty"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report_rerun.yaml 07-managed-by-forms pass verified_on_204=true on fixed binary (s1 SID create, s2 GUID, s3 sAM, s4 DN each apply 0 + plan detailed-exitcode 0 + AD ManagedBy == manager DN, e.g. logs/rerun/07-managed-by-forms/verify-after-s1.log equal=True; s5 true-empty clear apply 0, AD EMPTY group_managedby_dn=[], state empty) closing findings.yaml F01/F02 (provider bug, form-split fix) and F03 (scenario literal-quote clear) live; plus regress-F01 (SID+GUID), regress-F02 (DN->sAM->DN same-object), regress-F03 (DN-set -> true-empty clear) all pass in run_report_rerun.yaml with versioned HCL under test/acc/ad_group/regress-F0{1,2,3}/. Campaign-1 07 fail (run_report.yaml) is the pre-fix bug, not the final code."
+  - id: C9
+    text: "Destroy live and the group is absent in AD afterwards (not only removed from Terraform state)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 08-destroy pass verified_on_204=true (destroy 0, verify-final NOT_FOUND logs/08-destroy/) and every other scenario destroy+verify in run_report.yaml/run_report_rerun.yaml (e.g. rerun 07 destroy post_verify Get-ADGroup+Get-ADUser NOT_FOUND on 204)"
+  - id: C10
+    text: "Import live by braced objectGUID, DN, sAMAccountName and SID; Terraform id lands on the unbraced objectGUID and the follow-up plan is empty"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 09-import-by-guid pass (import of braced {0679e74b-0d24-455a-bd19-7801e5cc9129} exit 0, plan1 detailed-exitcode 0, verify-final.txt guid=0679e74b-0d24-455a-bd19-7801e5cc9129 unbraced), 10-import-by-dn pass, 11-import-by-sam pass, 12-import-by-sid pass (id must be objectGUID not SID), all verified_on_204=true with destroy 0 (logs/09-import-by-guid/ .. logs/12-import-by-sid/)"
+  - id: C11
+    text: "Drift live: out-of-band description change surfaces as plan detailed-exitcode 2 and reconverges on apply; out-of-band disappearance surfaces as plan detailed-exitcode 2 (recreate proposed) and apply recreates"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 13-drift-description pass (plan2 detailed-exitcode 2 after external tamper, s2-apply 0 reconverge, plan3 0, logs/13-drift-description/) and 14-drift-disappearance pass (external Remove-ADGroup, plan2 detailed-exitcode 2, s2-apply 0 recreate, plan3 0, logs/14-drift-disappearance/ incl. external-probe.txt REMOVED)"
+  - id: C12
+    text: "Second plan empty after applies (terraform plan -detailed-exitcode 0, refresh included)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml plan detailed-exitcode 0 steps in 01 (plan1/plan2), 02 (plan1-plan3), 03, 04, 06, 08, 09-12 (plan1 after import), 13/14 final plans, 16-18, 21; and run_report_rerun.yaml plan_detailed_exit 0 after EVERY leg of 07 (SID/GUID/sAM/DN/clear), after every step of 05 corrected chain, regress-F01..F04, 01 and 02 on the fixed binary"
+  - id: C13
+    text: "already_exists: creating a group whose sAMAccountName already exists fails with typed already_exists kind plus a terraform import hint, persists no duplicate state, and leaves the pre-existing fixture untouched"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 15-already-exists pass verified_on_204=true; logs/15-already-exists/s1-apply.log:63-80 verbatim 'a group with the same sAMAccountName already exists in Active Directory; remove the conflicting group or use terraform import...' with Kind: already_exists and Hint 'terraform import windows_ad_group.<name> <objectGUID|DN|sAMAccountName>' and 'No state was persisted for the failed create'; logs/15-already-exists/verify-final.txt fixture_guid=65fdfbf0-521f-415f-bfea-ce25f082bee8 fixture_desc=pre-existing out-of-band group (untouched)"
+  - id: C14
+    text: "Input validators reject invalid configurations at plan time (incl. lowercase scope, name>64, sAMAccountName 21 chars >20, bad category, description>1024, forbidden CN char) and create no AD object"
+    tier: C
+    verdict: proven_lab
+    proof: "run_report.yaml 20-input-validation pass verified_on_204=true (00-validate exit 1 plus plan1-plan6 all exit 1, logs/20-input-validation/, e.g. 00-validate.log scope OneOf DomainLocal/Global/Universal; verify-final no leftover bad groups). Tier C criterion additionally backed by the unit tests in C18, but the live CLI plan failures are the decisive proof cited here."
+  - id: C15
+    text: "psQuote/adversarial: a PowerShell injection payload (quote-breakout + Remove-ADGroup aimed at a sentinel, subexpression, backtick, $HOME) is stored as a literal description, never executed, and the sentinel group survives intact"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 21-ps-injection-literal pass verified_on_204=true; logs/21-ps-injection-literal/verify-final.txt test_desc contains the literal Remove-ADGroup payload and $(Write-Output PWNED) verbatim, sentinel_exists=True sentinel_desc=sentinel-do-not-delete; plan1 detailed-exitcode 0 (read-back round-trip)"
+  - id: C16
+    text: "Data source twin: ExactlyOneOf(sam_account_name|distinguished_name|object_guid) and reads live by each of sam/DN/GUID matching the resource/AD object (id=objectGUID)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 16-datasource-by-sam, 17-datasource-by-dn, 18-datasource-by-object-guid all pass verified_on_204=true (apply 0, plan1 detailed-exitcode 0, verify-final.txt AD guid/sid/dn equal to data outputs, destroy 0; logs/16-18-*/) and 19-datasource-not-found plan2 leg proves the ExactlyOneOf diagnostic (logs/19-datasource-not-found/plan2.log:24-25 'Exactly one of these attributes must be configured: [sam_account_name,distinguished_name,object_guid]')"
+  - id: C17
+    text: "Data source not-found names the lookup key and value (never a silent empty data source)"
+    tier: B
+    verdict: proven_lab
+    proof: "run_report.yaml 19-datasource-not-found pass verified_on_204=true; logs/19-datasource-not-found/plan1.log:22-28 verbatim 'Data source not found: windows_ad_group sam_account_name tfno2612301832x' / 'No Active Directory group found with sam_account_name tfno2612301832x' (plan exit 1); verify-final.txt NOT_FOUND (ghost sAM never created)"
+  - id: C18
+    text: "Unit+acceptance tests shipped and passing; examples, make docs generated docs, and CHANGELOG entry present"
+    tier: C
+    verdict: proven_unit
+    proof: "Diff (git status -uall, 45 files (including this evidence file) on feat/windows-ad_group-533): unit/acceptance test files internal/winclient/ad_group_client_impl_test.go (38 Test funcs incl. TestBuildADGroupResolveManagedByBody_FormSplit at line 510), internal/provider/resource_windows_ad_group_test.go, datasource_windows_ad_group_test.go, resource_windows_ad_group_acc_test.go, datasource_windows_ad_group_acc_test.go; examples/resources/windows_ad_group/{resource.tf,import.sh} and examples/data-sources/windows_ad_group/data-source.tf; docs/resources/ad_group.md and docs/data-sources/ad_group.md; CHANGELOG.md #533 resource+data-source entries. Passing status per tester retests supplied by the orchestrator for this gate (winclient 38 ADGroup tests, provider 44 ADGroup tests, short suites, vet, gofmt clean, make docs x2 idempotent/zero-drift) and acceptance behaviour proven_lab by C1-C17 above on the same tree. LIMITS stated plainly: no test_report.yaml file exists in WORK_DIR and no CI_RUN reference was supplied, and golangci-lint is absent locally, so no proven_ci claim is made here (see C20); the Tier B behaviours in C1-C17 do NOT rest on this unit proof."
+  - id: C19
+    text: "AD second-hop via LAB 203 (provider host=203 + active_directory credential block to 204) — optional transport variant scenario 22"
+    tier: B
+    verdict: not_applicable
+    proof: "NOT proven and NOT silently passed: 22-second-hop-via-203 is status skipped / skipped_requires_secret with verified_on_204=false in both run_report.yaml (skip_reason TF_VAR_ad_password not staged on LAB 201) and run_report_rerun.yaml not_run (explicitly out of rerun scope). Justification for not_applicable to issue #533 (checkable in artifacts/diff): work/acc/ad_group/2612301832/scenarios.yaml:665-687 marks scenario 22 optional:true + requires_secret:true with 'SKIP without penalty when TF_VAR_ad_password is not staged'; adr/ADR-0015-active-directory-execution-model.md:3-6,90-94 places the provider block/$__AdCommon second-hop transport in foundation #531 (Relates to #531 foundation; #533 group), and .opencode/docs/acc-lab.md AD section states that targeting 204 directly (the campaign path used for C1-C18) needs no credential block. The #533 issue criteria core supplied for this gate contains no second-hop criterion. Recorded here so the skip is explicit; a second-hop claim for #533 would be not_proven on these artifacts."
+  - id: C20
+    text: "golangci-lint / CI green on the PR branch"
+    tier: C
+    verdict: not_applicable
+    proof: "NOT proven_ci and NOT silently passed: no CI_RUN reference was supplied and golangci-lint is absent locally (tester note supplied by orchestrator), so per the evidence-verifier spec 'CI will run on the PR' would be not_proven if lint were an issue criterion. It is not a #533 lab/issue criterion (absent from the issue criteria core; a repo PR merge gate, distinct from lab proof). PR CI lint/test/docs jobs must still pass before merge; this evidence file makes no proven_ci claim for them."
+go_acceptance:
+  date: "2026-12-31"
+  target: LAB-AD-01 (172.18.122.204), SSH key auth with host key verification
+  runner: golang:1.26 Linux container, terraform 1.13.5
+  tree: "bc6c0dc + uncommitted windows_ad_group working tree (CLI campaign above ran on a388f66; observedOrErr lint refactor applied since)"
+  command: 'go test -tags acceptance ./internal/provider/ -run "^TestAccWindowsADGroup(DataSource)?_" -v -p 1 -count=1'
+  result: "17 passed, 0 failed, 0 skipped (277s)"
+  local_checks: "go vet (incl. acceptance tags), unit tests, golangci-lint v2.15.0 (0 issues), govulncheck: pass; regenerated docs identical"
+  leftovers_check: "no AD object matching name=tfacc* or sAMAccountName=tf* before or after the run"
+closes_allowed: true
+leftovers: []

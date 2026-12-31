@@ -51,6 +51,16 @@ All notable changes to this project will be documented in this file.
   rotated by `password_wo_version`. The Terraform ID is the objectGUID,
   stable across rename/move; import by objectGUID, DN or
   sAMAccountName.
+- `windows_ad_group` resource (#533): manages an Active Directory group
+  object via the RSAT ActiveDirectory module in Windows PowerShell 5.1
+  (ADR-0015) — `name`, `scope`, `category`, `sam_account_name`, `path`,
+  `description`, `display_name`, `home_page` and `managed_by` (DN/GUID/
+  SID/sAMAccountName, resolved in the update diff). Nothing forces
+  replacement: rename/move/set apply in place and a refused scope
+  conversion is a typed error (replacement would change the SID). The
+  Terraform ID is the objectGUID, stable across rename/move; import by
+  objectGUID, DN, sAMAccountName or SID. Group membership is not managed
+  (future #535).
 
 ### Data Sources
 
@@ -67,6 +77,11 @@ All notable changes to this project will be documented in this file.
   (exactly one required) without managing the object, exposing the
   same non-secret attributes as the resource; the Terraform ID is
   the objectGUID.
+- `windows_ad_group` data source (#533): reads an existing Active
+  Directory group by `sam_account_name`, `distinguished_name` or
+  `object_guid` (exactly one required) without managing the object,
+  exposing the same attributes as the resource; the Terraform ID is
+  the objectGUID. Group membership is not exposed (future #535).
 
 ### Fixed
 
