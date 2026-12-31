@@ -19,6 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1938,5 +1942,528 @@ func TestWPRead_AvailableVersionMapped(t *testing.T) {
 	}
 	if st == nil || st.AvailableVersion != "7.7.0" || st.InstalledVersion != "7.4.6.0" {
 		t.Errorf("expected installed 7.4.6.0 / available 7.7.0, got %+v", st)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #644 — unparseable "winget list" output must fail, never fabricate state
+// ---------------------------------------------------------------------------
+
+// wpExtractPSFunction644 extracts one `function NAME ... { ... }` block from
+// the real wpHeader script text by brace matching that skips single-quoted
+// strings (” escape), double-quoted strings (` escape) and #-to-EOL
+// comments, so braces inside regex literals (e.g. '^-{5,}\s*$') do not
+// unbalance the count. Returns "" when the function is absent or unbalanced.
+func wpExtractPSFunction644(name string) string {
+	src := wpHeader
+	marker := "function " + name
+	i := strings.Index(src, marker)
+	if i < 0 {
+		return ""
+	}
+	rel := strings.Index(src[i:], "{")
+	if rel < 0 {
+		return ""
+	}
+	start := i + rel
+	depth := 0
+	inSingle, inDouble := false, false
+	for j := start; j < len(src); j++ {
+		c := src[j]
+		if inSingle {
+			if c == '\'' {
+				if j+1 < len(src) && src[j+1] == '\'' {
+					j++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '`' {
+				j++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			for j < len(src) && src[j] != '\n' {
+				j++
+			}
+			j--
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[i : j+1]
+			}
+		}
+	}
+	return ""
+}
+
+// wpWGConstants644 returns the $WG_* constant definition lines from the real
+// script header (column-0 assignments), in source order.
+func wpWGConstants644(src string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(src, "\n") {
+		if strings.HasPrefix(line, "$WG_") && strings.Contains(line, "=") {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// wpTable644 renders a fixed-width "winget list" table (Name col 0, Id col
+// 30, Version col 55) the way ConvertFrom-WGTable slices it: header token
+// offsets define the cells, the dashed separator line must be all dashes.
+func wpTable644(ver string) string {
+	pad := func(s string, w int) string {
+		if len(s) < w {
+			return s + strings.Repeat(" ", w-len(s))
+		}
+		return s
+	}
+	header := pad("Name", 30) + pad("Id", 25) + "Version"
+	sep := strings.Repeat("-", 62)
+	row := pad("Foo Bar", 30) + pad("Foo.Bar", 25) + ver
+	return header + "\r\n" + sep + "\r\n" + row + "\r\n"
+}
+
+// TestWPGetWPState_Pwsh644 executes the REAL Get-WPState (plus its helpers)
+// extracted verbatim from wpHeader under a local pwsh, with Invoke-Winget
+// and Get-VersionFromExport stubbed to canned cells. This is the behavioural
+// proof for #644 C1/C2: exit-0 unparseable output throws, a valid table
+// parses, $WG_NO_APPS stays the only not-installed signal, an empty version
+// after the export fallback throws, and a U+2026-truncated version with an
+// empty export fallback throws (the coder's deliberate extension, pinned
+// explicitly so review can challenge it). Skips honestly when pwsh is not
+// on PATH (e.g. a bare golang image); CI ubuntu runners ship pwsh, and the
+// ps-parse job parses the same script text with Parser::ParseInput.
+func TestWPGetWPState_Pwsh644(t *testing.T) {
+	pwshPath, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not on PATH: #644 PowerShell-behavioural cells do not execute in this environment (run under a pwsh-equipped runner/sidecar)")
+	}
+
+	fnNames := []string{
+		"Classify-WG", "Get-WGTail", "Get-WGSnippet", "Throw-WGFailure",
+		"Throw-WGParseFailure", "ConvertFrom-WGTable", "Get-WPAvailableVersion",
+		"Get-WPState",
+	}
+	var fns strings.Builder
+	for _, name := range fnNames {
+		fn := wpExtractPSFunction644(name)
+		if fn == "" {
+			t.Fatalf("could not extract real %s from wpHeader", name)
+		}
+		fns.WriteString(fn)
+		fns.WriteString("\n")
+	}
+	constants := wpWGConstants644(wpHeader)
+	if !strings.Contains(constants, "$WG_NO_APPS") {
+		t.Fatal("could not extract $WG_* constants from wpHeader")
+	}
+
+	type wpPSCase644 struct {
+		name           string
+		exitCode       int
+		output         string
+		stderr         string
+		exportVersion  string
+		wantKind       string // THROW, STATE or NULL
+		wantVersion    string
+		wantName       string
+		wantMsg        string
+		wantTail       string
+		wantNoTail     string
+		wantTailMaxLen int    // >0: captured tail (snippet) length must be <= this
+		wantTailSuffix string // captured tail must end with this (e.g. cap marker)
+	}
+	cases := []wpPSCase644{
+		{
+			// C1(a): exit 0, no separator/header -> parse failure, not a state.
+			name:     "exit0_garbage_no_separator_throws",
+			exitCode: 0,
+			output:   "garbage line one\r\nno dashed separator here\r\nsecond garbage\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "garbage line one",
+		},
+		{
+			// Snippet bound: first five non-empty lines only (line 6 absent).
+			name:     "exit0_garbage_snippet_first_five_lines",
+			exitCode: 0,
+			output:   "L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nLINE6MARKER\r\nL7\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "L1", wantNoTail: "LINE6MARKER",
+		},
+		{
+			// C1(b): exit 0 + valid fixed-width table -> parsed as today.
+			name: "exit0_valid_table_parsed", exitCode: 0,
+			output:   wpTable644("1.2.3"),
+			wantKind: "STATE", wantVersion: "1.2.3", wantName: "Foo Bar",
+		},
+		{
+			// C1(c): $WG_NO_APPS is the ONLY not-installed signal.
+			name: "no_apps_null", exitCode: -1978335212,
+			stderr:   "No packages found matching input criteria.",
+			wantKind: "NULL",
+		},
+		{
+			// C2: row present, version empty, export fallback empty -> error.
+			name: "row_empty_version_export_empty_throws", exitCode: 0,
+			output:        wpTable644(""),
+			exportVersion: "",
+			wantKind:      "THROW", wantMsg: "empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version", wantTail: "Foo Bar",
+		},
+		{
+			// C2 extension (deliberate, coder-added): version truncated with
+			// U+2026 ellipsis and export fallback empty -> error, never the
+			// truncated string as installed_version.
+			name: "row_ellipsis_version_export_empty_throws", exitCode: 0,
+			output:        wpTable644("1.2.3\u2026"),
+			exportVersion: "",
+			wantKind:      "THROW", wantMsg: "empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version",
+		},
+		{
+			// C2 extension, positive branch: truncated table version is
+			// rescued by a non-empty export fallback.
+			name: "row_ellipsis_version_export_rescues", exitCode: 0,
+			output:        wpTable644("1.2.3\u2026"),
+			exportVersion: "9.9.9",
+			wantKind:      "STATE", wantVersion: "9.9.9", wantName: "Foo Bar",
+		},
+		{
+			// R3(a): exit 0, dashed separator present but header carries
+			// only 2 whitespace tokens (<3) -> ConvertFrom-WGTable returns
+			// @() (winget_package.go $starts.Count -lt $ColumnCount) ->
+			// Get-WPState no-row parse-failure branch.
+			name:     "exit0_too_few_columns_header_throws",
+			exitCode: 0,
+			output:   "Name Id\r\n----------\r\nFoo Bar Foo.Bar 1.2.3\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "Name Id",
+		},
+		{
+			// R3(b): exit 0, single >500-char line -> snippet capped at
+			// 500 chars + "..." marker (503). Asserted on the captured
+			// thrown tail (harness tail= field), not script text: len
+			// <=503, suffix "...", and content past char 500 absent.
+			name:     "exit0_long_line_snippet_capped_500",
+			exitCode: 0,
+			output:   strings.Repeat("A", 500) + "TAILBEYOND" + strings.Repeat("B", 100) + "\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "AAAA",
+			wantNoTail: "TAILBEYOND", wantTailMaxLen: 503, wantTailSuffix: "...",
+		},
+		{
+			// R3(c): stderr contributes to the snippet. The stub mirrors
+			// the real Invoke-Winget contract exactly (Output/Error
+			// fields, winget_package.go Invoke-Winget return), and
+			// Get-WGSnippet concatenates $R.Output then $R.Error, so
+			// this cell executes the real concatenation. Short stdout
+			// (no separator -> parse failure) + stderr marker line ->
+			// tail carries "stdout | stderr..." in that order.
+			name:     "exit0_stderr_contributes_to_snippet_throws",
+			exitCode: 0,
+			output:   "shortstdout\r\n",
+			stderr:   "STDERRMARKER detail\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "shortstdout | STDERRMARKER",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := "$ErrorActionPreference = 'Stop'\n" + constants + fns.String() + fmt.Sprintf(`
+function Invoke-Winget([string[]]$WgArgs, [int]$TimeoutSec = 120) {
+  if ($WgArgs[0] -eq 'upgrade') { return [pscustomobject]@{ ExitCode = 0; Output = ''; Error = '' } }
+  return [pscustomobject]@{ ExitCode = %d; Output = %s; Error = %s }
+}
+function Get-VersionFromExport([string]$Id, [string]$Src) { return %s }
+try {
+  $st = Get-WPState 'Foo.Bar' 'winget'
+  if ($null -eq $st) { Write-Output 'RESULT:NULL' }
+  else { Write-Output ('RESULT:STATE ver=' + $st['installed_version'] + ' name=' + $st['name'] + ' avail=' + $st['available_version']) }
+} catch {
+  $ex = $_.Exception
+  $code = if ($ex.Data.Contains('ExitCode')) { [string]$ex.Data['ExitCode'] } else { 'NONE' }
+  $tail = if ($ex.Data.Contains('Tail')) { [string]$ex.Data['Tail'] } else { '' }
+  Write-Output ('RESULT:THROW exit=' + $code + ' msg=' + $ex.Message + ' tail=' + $tail)
+}
+`, tc.exitCode, psQuote(tc.output), psQuote(tc.stderr), psQuote(tc.exportVersion))
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "harness.ps1")
+			if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+				t.Fatalf("write harness: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, pwshPath, "-NoProfile", "-NonInteractive", "-File", path).CombinedOutput()
+			if err != nil {
+				t.Fatalf("pwsh harness failed: %v\noutput:\n%s", err, out)
+			}
+			got := ""
+			for _, line := range strings.Split(string(out), "\n") {
+				if strings.HasPrefix(line, "RESULT:") {
+					got = strings.TrimSpace(line)
+				}
+			}
+			if got == "" {
+				t.Fatalf("no RESULT line from harness, output:\n%s", out)
+			}
+			if !strings.HasPrefix(got, "RESULT:"+tc.wantKind) {
+				t.Fatalf("cell %q: got %q, want RESULT:%s", tc.name, got, tc.wantKind)
+			}
+			switch tc.wantKind {
+			case "THROW":
+				if !strings.Contains(got, "exit=0") {
+					t.Errorf("parse failure must carry exit code 0, got %q", got)
+				}
+				if tc.wantMsg != "" && !strings.Contains(got, tc.wantMsg) {
+					t.Errorf("throw message missing %q, got %q", tc.wantMsg, got)
+				}
+				if tc.wantTail != "" && !strings.Contains(got, tc.wantTail) {
+					t.Errorf("throw tail missing %q, got %q", tc.wantTail, got)
+				}
+				if tc.wantNoTail != "" && strings.Contains(got, tc.wantNoTail) {
+					t.Errorf("throw tail must not contain %q (first-five-lines bound), got %q", tc.wantNoTail, got)
+				}
+				if tc.wantTailMaxLen > 0 || tc.wantTailSuffix != "" {
+					tailIdx := strings.Index(got, " tail=")
+					if tailIdx < 0 {
+						t.Fatalf("no tail= field in thrown result %q", got)
+					}
+					tailStr := got[tailIdx+len(" tail="):]
+					if tc.wantTailMaxLen > 0 && len([]rune(tailStr)) > tc.wantTailMaxLen {
+						t.Errorf("captured snippet length %d exceeds cap %d, tail=%q", len([]rune(tailStr)), tc.wantTailMaxLen, tailStr)
+					}
+					if tc.wantTailSuffix != "" && !strings.HasSuffix(tailStr, tc.wantTailSuffix) {
+						t.Errorf("captured snippet must end with cap marker %q, got tail=%q", tc.wantTailSuffix, tailStr)
+					}
+				}
+			case "STATE":
+				if !strings.Contains(got, "ver="+tc.wantVersion) {
+					t.Errorf("state version mismatch, got %q want ver=%s", got, tc.wantVersion)
+				}
+				if !strings.Contains(got, "name="+tc.wantName) {
+					t.Errorf("state name mismatch, got %q want name=%s", got, tc.wantName)
+				}
+			case "NULL":
+				// Exactly RESULT:NULL — no state object, no throw.
+				if got != "RESULT:NULL" {
+					t.Errorf("want exactly RESULT:NULL, got %q", got)
+				}
+			}
+		})
+	}
+}
+
+// TestWPGetWPState_ParseFailurePins644 pins the #644 script structure that
+// the pwsh-behavioural cells depend on: both Throw-WGParseFailure sites sit
+// inside Get-WPState before the state Emit, the $WG_NO_APPS -> $null check
+// precedes them, the snippet is bounded (first 5 lines / 500 chars), and the
+// availability probe keeps its degrade-to-” contract with no throw at all
+// (C3) — the probe call stays after the parse guards, so a degraded probe
+// can never mask or replace a parse failure.
+func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
+	stateFn := wpExtractPSFunction644("Get-WPState")
+	if stateFn == "" {
+		t.Fatal("could not extract Get-WPState from wpHeader")
+	}
+	availFn := wpExtractPSFunction644("Get-WPAvailableVersion")
+	if availFn == "" {
+		t.Fatal("could not extract Get-WPAvailableVersion from wpHeader")
+	}
+
+	// Both parse-failure branches exist, with their distinct messages.
+	if n := strings.Count(stateFn, "Throw-WGParseFailure $r"); n != 2 {
+		t.Errorf("Get-WPState must throw via Throw-WGParseFailure at exactly 2 sites, found %d", n)
+	}
+	for _, pin := range []string{
+		"no row was parsed",
+		"could not be parsed as a winget list table",
+		"empty or ellipsis-truncated after the winget export fallback",
+		"refusing to record an empty or truncated installed_version",
+		// Deliberate coder extension, pinned explicitly: a U+2026-truncated
+		// version is treated like an empty one at BOTH the fallback gate
+		// and the post-fallback gate, so review can challenge it.
+		"$ver -eq '' -or $ver.Contains([string][char]0x2026)",
+	} {
+		if !strings.Contains(stateFn, pin) {
+			t.Errorf("Get-WPState body missing parse-failure pin %q", pin)
+		}
+	}
+	if n := strings.Count(stateFn, "$ver.Contains([string][char]0x2026)"); n != 2 {
+		t.Errorf("ellipsis gate must appear twice in Get-WPState (pre/post export fallback), found %d", n)
+	}
+
+	// Order: NO_APPS -> $null precedes the non-zero throw, both parse
+	// throws precede the availability probe, and the probe precedes the
+	// state return — so unparseable output can never reach the state Emit.
+	idxNoApps := strings.Index(stateFn, "$r.ExitCode -eq $WG_NO_APPS")
+	idxThrowFail := strings.Index(stateFn, "Throw-WGFailure $r")
+	idxParse1 := strings.Index(stateFn, "Throw-WGParseFailure $r")
+	idxParse2 := strings.Index(stateFn[idxParse1+1:], "Throw-WGParseFailure $r")
+	idxAvail := strings.Index(stateFn, "$avail = Get-WPAvailableVersion $Id $Src")
+	idxReturn := strings.Index(stateFn, "return [ordered]@{")
+	if idxNoApps < 0 || idxThrowFail < 0 || idxParse1 < 0 || idxParse2 < 0 || idxAvail < 0 || idxReturn < 0 {
+		t.Fatalf("Get-WPState missing ordered landmarks (noApps=%d throwFail=%d parse1=%d parse2rel=%d avail=%d return=%d)",
+			idxNoApps, idxThrowFail, idxParse1, idxParse2, idxAvail, idxReturn)
+	}
+	idxParse2 += idxParse1 + 1
+	if idxNoApps >= idxThrowFail || idxThrowFail >= idxParse1 || idxParse1 >= idxParse2 || idxParse2 >= idxAvail || idxAvail >= idxReturn {
+		t.Errorf("Get-WPState order must be NO_APPS < Throw-WGFailure < parse-throw < parse-throw < probe < return (noApps=%d throwFail=%d parse1=%d parse2=%d avail=%d return=%d)",
+			idxNoApps, idxThrowFail, idxParse1, idxParse2, idxAvail, idxReturn)
+	}
+	if !strings.Contains(stateFn, "installed_version = $ver") {
+		t.Error("Get-WPState state must carry installed_version = $ver")
+	}
+
+	// Snippet bounds in Get-WGSnippet: first five non-empty lines, 500 chars.
+	snippetFn := wpExtractPSFunction644("Get-WGSnippet")
+	if snippetFn == "" {
+		t.Fatal("could not extract Get-WGSnippet from wpHeader")
+	}
+	for _, pin := range []string{
+		"Select-Object -First 5",
+		"if ($snippet.Length -gt 500)",
+		"$snippet.Substring(0, 500)",
+		"(empty winget output)",
+		// Regression guard for the executed stderr-contributes cell:
+		// Get-WGSnippet concatenates stdout then stderr.
+		"[string]$R.Output",
+		"[string]$R.Error",
+	} {
+		if !strings.Contains(snippetFn, pin) {
+			t.Errorf("Get-WGSnippet missing bound pin %q", pin)
+		}
+	}
+
+	// Throw-WGParseFailure carries exit code + bounded snippet like
+	// Throw-WGFailure; Emit-FromCatch routes it through Emit-WGErr and
+	// Classify-WG maps exit 0 to 'unknown' (never a not-installed kind).
+	parseFn := wpExtractPSFunction644("Throw-WGParseFailure")
+	for _, pin := range []string{"$ex.Data['ExitCode']", "$ex.Data['Tail']", "Get-WGSnippet $R"} {
+		if parseFn == "" || !strings.Contains(parseFn, pin) {
+			t.Errorf("Throw-WGParseFailure missing pin %q (extracted %q)", pin, parseFn)
+		}
+	}
+	catchFn := wpExtractPSFunction644("Emit-FromCatch")
+	if !strings.Contains(catchFn, "$ex.Data.Contains('ExitCode')") || !strings.Contains(catchFn, "Emit-WGErr") {
+		t.Errorf("Emit-FromCatch must route thrown exit codes through Emit-WGErr, got %q", catchFn)
+	}
+	classifyFn := wpExtractPSFunction644("Classify-WG")
+	if !strings.Contains(classifyFn, "return 'unknown'") {
+		t.Errorf("Classify-WG must fall through to 'unknown' for exit 0, got %q", classifyFn)
+	}
+
+	// C3: the availability probe NEVER throws — it degrades to ''. No
+	// Throw-WGParseFailure (or any throw helper) may appear in its body,
+	// and its catch must still return ''.
+	for _, banned := range []string{"Throw-WGParseFailure", "Throw-WGFailure", "throw "} {
+		if strings.Contains(availFn, banned) {
+			t.Errorf("Get-WPAvailableVersion must never throw (found %q); probe failures degrade to '' per C3", banned)
+		}
+	}
+	if !strings.Contains(availFn, "return ''") {
+		t.Error("Get-WPAvailableVersion must keep its degrade-to-'' returns (C3)")
+	}
+	if !strings.Contains(availFn, "catch") {
+		t.Error("Get-WPAvailableVersion must keep its catch-all degrade (C3)")
+	}
+}
+
+// TestWPRead_UnparseableOutput644_UnknownWithSnippet pins the Go seam of
+// C1(a): the Emit-WGErr(0, ...) envelope the script produces for an
+// unparseable exit-0 listing maps to a typed WingetPackageErrorUnknown with
+// the exit_code/output-snippet context preserved — NOT a (nil, nil)
+// not-installed result carrying an empty version.
+func TestWPRead_UnparseableOutput644_UnknownWithSnippet(t *testing.T) {
+	wp := wpNewClient(t)
+	defer wpStubSequence([]wpResponse{{stdout: `{"ok":false,"kind":"unknown","message":"winget list exited 0 but no row was parsed for Foo.Bar from winget: the output could not be parsed as a winget list table (winget exit code 0x00000000)","context":{"package_id":"Foo.Bar","source":"winget","exit_code":"0x00000000","output":"garbage line one | no dashed separator here"}}` + "\n"}})()
+
+	st, err := wp.Read(context.Background(), "Foo.Bar", "winget")
+	if err == nil {
+		t.Fatal("expected unknown error for unparseable exit-0 output, got nil")
+	}
+	if st != nil {
+		t.Errorf("state must be nil on parse failure, got %+v", st)
+	}
+	if !IsWingetPackageError(err, WingetPackageErrorUnknown) {
+		t.Errorf("expected WingetPackageErrorUnknown, got %v", err)
+	}
+	if !errors.Is(err, ErrWingetPackageUnknown) {
+		t.Errorf("errors.Is(ErrWingetPackageUnknown) should match, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("error should be *WingetPackageError, got %T", err)
+	}
+	if we.Context["exit_code"] != "0x00000000" {
+		t.Errorf("exit_code context = %q, want 0x00000000 (%v)", we.Context["exit_code"], we.Context)
+	}
+	if !strings.Contains(we.Context["output"], "garbage line one") {
+		t.Errorf("output snippet context must carry the bounded winget output, got %q", we.Context["output"])
+	}
+	if we.Context["package_id"] != "Foo.Bar" || we.Context["source"] != "winget" {
+		t.Errorf("package_id/source context = %v, want Foo.Bar/winget", we.Context)
+	}
+	if !strings.Contains(we.Message, "no row was parsed") {
+		t.Errorf("message must name the parse failure, got %q", we.Message)
+	}
+}
+
+// TestWPRead_EmptyVersionAfterFallback644_Unknown pins the Go seam of C2:
+// a parsed row whose version stayed empty after the export fallback
+// surfaces as WingetPackageErrorUnknown, never as installed_version="".
+func TestWPRead_EmptyVersionAfterFallback644_Unknown(t *testing.T) {
+	wp := wpNewClient(t)
+	defer wpStubSequence([]wpResponse{{stdout: `{"ok":false,"kind":"unknown","message":"winget list exited 0 and a row was parsed for Foo.Bar from winget but its installed version is empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version (winget exit code 0x00000000)","context":{"package_id":"Foo.Bar","source":"winget","exit_code":"0x00000000","output":"Foo Bar | Foo.Bar"}}` + "\n"}})()
+
+	st, err := wp.Read(context.Background(), "Foo.Bar", "winget")
+	if err == nil {
+		t.Fatal("expected unknown error for empty version after export fallback, got nil")
+	}
+	if st != nil {
+		t.Errorf("state must be nil when the version is undeterminable, got %+v", st)
+	}
+	if !IsWingetPackageError(err, WingetPackageErrorUnknown) {
+		t.Errorf("expected WingetPackageErrorUnknown, got %v", err)
+	}
+	var we *WingetPackageError
+	if !errors.As(err, &we) {
+		t.Fatalf("error should be *WingetPackageError, got %T", err)
+	}
+	if !strings.Contains(we.Message, "empty or ellipsis-truncated after the winget export fallback") ||
+		!strings.Contains(we.Message, "refusing to record an empty or truncated installed_version") {
+		t.Errorf("message must name the empty-version parse failure, got %q", we.Message)
+	}
+	if we.Context["exit_code"] != "0x00000000" {
+		t.Errorf("exit_code context = %q, want 0x00000000 (%v)", we.Context["exit_code"], we.Context)
+	}
+}
+
+// TestWPRead_NoApplicationsFound644_NilStateNoError is the explicit #644
+// C1(c) Go-seam cell: the $WG_NO_APPS path (script emits data:null) stays
+// the only not-installed signal — (nil, nil), no error. Complements
+// TestWPRead_NotFound_NullData with the issue-644 framing.
+func TestWPRead_NoApplicationsFound644_NilStateNoError(t *testing.T) {
+	wp := wpNewClient(t)
+	defer wpStubSequence([]wpResponse{{stdout: wpOKNull()}})()
+
+	st, err := wp.Read(context.Background(), "Foo.Bar", "winget")
+	if err != nil {
+		t.Fatalf("NO_APPLICATIONS_FOUND must read as (nil, nil), got error %v", err)
+	}
+	if st != nil {
+		t.Errorf("expected nil state for absent package, got %+v", st)
 	}
 }

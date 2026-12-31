@@ -1,0 +1,78 @@
+issue: 644
+resource: windows_winget_package
+tier: B
+tested_commit: 9b26b12681c567186066ccfd3da7ed214b05f7e4
+branch: fix/issue-644-2612311116
+run_id: "2612311241"
+lab:
+  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
+  target: LAB 203 (172.18.122.203, WIN-G6T8CUJDV62, locale FR)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: 1.16.5
+  winget_version: v1.30.320
+scenarios:
+  - {id: 01-valid-read-import, criterion: C1, also_covers: [C3], status: fail, verified_on_203: true, attempt: 1, note: "First run: DS/import datums valid (7zip.7zip 24.08.00.0, available 26.07, is_update_available=true) but mirror-plan idempotence guard failed detailed-exit 2 vs then-expected 0 (sole +track_latest=false settle diff, never applied). Superseded as PASS CORE by corrected rerun attempt 2 per findings.yaml F01 scenario_error; first-run datums retained as history."}
+  - {id: 01-valid-read-import, criterion: C1, also_covers: [C3], status: pass, verified_on_203: true, attempt: 2, note: "Corrected rerun (same tested_commit, binary not rebuilt): DS outputs and import state match same-run 203 oracle verbatim; mirror plan detailed-exit 2 with sole +track_latest=false diff machine-checked, never applied; state-rm cleanup only, oracle intact."}
+  - {id: 02-not-installed, criterion: C1, status: pass, verified_on_203: true, note: "WG_NO_APPS leg: DS absent exit 1 not_found, resource plan-only create detailed-exit 2, import absent exit 1, backstop plan still create, no phantom state."}
+  - {id: 03-unparseable-shim, criterion: C1, also_documented_for: [C2], status: skipped, verified_on_203: false, note: "FORBIDDEN/not-run: PATH shim infeasible (Resolve-WingetPath absolute WindowsApps resolution winget_package.go:162-181, probe-verified on 203). Documented only; NOT credited as proof for any criterion."}
+  - {id: 04-throwaway-lifecycle-optional, criterion: null, status: skipped, verified_on_203: false, note: "DISABLED (enabled:false, no-default var.package_id): not promoted, nothing installed/uninstalled. NOT credited as proof for any criterion."}
+criteria:
+  - id: C1
+    text: "Unit test with canned winget output: exit 0 + output without separator/header -> Get-WPState/read returns an error, not a state object; exit 0 + valid table -> version/name parsed as today; $WG_NO_APPS -> not installed (null) as today."
+    tier: B
+    verdict: proven_unit
+    proof: "TestWPGetWPState_Pwsh644/exit0_garbage_no_separator_throws + exit0_too_few_columns_header_throws + exit0_garbage_snippet_first_five_lines + exit0_long_line_snippet_capped_500 + exit0_stderr_contributes_to_snippet_throws EXECUTED under pwsh 7.4.6 against real extracted Get-WPState (internal/winclient/winget_package_client_impl_test.go), asserting THROW 'no row was parsed' with exit 0 and bounded snippet, not a state object; plus TestWPRead_UnparseableOutput644_UnknownWithSnippet and TestWPGetWPState_ParseFailurePins644 (Go seams). Lab corroboration on 203 for the other two legs of the same code path: 01-valid-read-import rerun pass verified_on_203=true (real 7zip.7zip valid table: installed_version 24.08.00.0, name '7-Zip 24.08 (x64 edition)') and 02-not-installed pass verified_on_203=true (WG_NO_APPS exit -1978335212 -> DS not_found, import exit 1, no phantom state). S3 forbidden scenario NOT credited."
+  - id: C3
+    text: "No regression in availability-probe degradation (Get-WPAvailableVersion may still degrade to '' — that path is intentionally best-effort, winget_package.go:310-316)."
+    tier: B
+    verdict: proven_lab
+    proof: "01-valid-read-import (first-run pass_core c3_availability_probe_datum=pass and corrected rerun pass, verified_on_203=true): DS wp_available_version=\"26.07\" with wp_is_update_available=true and imported available_version=\"26.07\"/is_update_available=true on real winget v1.30.320, proving the probe live path still returns a datum and does not throw after the fix. Degrade-to-'' on probe failure is pinned by TestWPGetWPState_ParseFailurePins644 (probe body contains no Throw-WG*/throw, keeps catch + return '') and existing TestWPProbe_ScriptPins / TestWPUpdate_TrackLatestDegradedAvailableSucceeds in internal/winclient/winget_package_client_impl_test.go; probe body untouched by the diff (audit_report.yaml). The degrade-on-failure cell itself was not lab-forced."
+  - id: C2
+    text: "Unit test: row present but version empty and export fallback empty -> error rather than installed_version = \"\"."
+    tier: B
+    verdict: proven_unit
+    proof: "TestWPGetWPState_Pwsh644/row_empty_version_export_empty_throws EXECUTED under pwsh 7.4.6 (internal/winclient/winget_package_client_impl_test.go) asserting THROW with full message 'empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version'; ellipsis variant row_ellipsis_version_export_empty_throws PASS and positive rescue row_ellipsis_version_export_rescues PASS; Go seam TestWPRead_EmptyVersionAfterFallback644_Unknown PASS. No lab datum: S3 forbidden/not-run NOT credited."
+closes_allowed: true
+leftovers: []
+cleanup_notes: "No host writes ever (no install/uninstall/apply/destroy/PATH change). S1 cleanup was terraform state rm ONLY (real 7-Zip untouched, verified post-oracle 24.08.00.0). cleanup_final PASS: all step-dir active states empty/no-state-file, final winget list on 203 identical to baseline (33 package rows, content diff empty excl. exit-marker capture artifact), Get-Command winget single real WindowsApps entry, no shim/PATH residue, leftovers_final []. The inactive pre-state-rm backup terraform.tfstate.*.backup inside LAB_DIR on LAB 201 (step2-import, serial 1) is retained LAB_DIR evidence per acc-lab.md, is not the active state (resources=[] in active state, state list empty), and is not an object left on the target (203); therefore not counted in leftovers."
+tier_b_judgement: >-
+  Explicit judgement required by the orchestrator: C1's unparseable cell and
+  C2's empty-version cell are prescribed in the criteria texts themselves as
+  canned-output unit tests (C1: 'Unit test with canned winget output...';
+  C2: 'Unit test: row present but version empty...'), and criteria.yaml's
+  tier_justification carves those cells out of the fixture-only lab leg.
+  They were not Go-fake or substring-pin proofs: test_report.yaml (attempts
+  1-2) and audit_report.yaml (attempts 1-2) record genuine EXECUTION of the
+  real Get-WPState/helpers extracted verbatim from wpHeader under a real
+  pwsh 7.4.6 process (10/10 TestWPGetWPState_Pwsh644 subtests PASS in the
+  sidecar), asserting THROW/STATE/NULL cores including exit code, message
+  and captured snippet tail. A LAB 203 datum for those two cells is
+  impossible without replacing the protected DesktopAppInstaller binary:
+  Resolve-WingetPath (winget_package.go:162-181) resolves the absolute
+  WindowsApps winget.exe before any Get-Command/PATH fallback, probe-verified
+  on 203 in scenarios.yaml; S3 was therefore correctly marked forbidden and
+  is credited with NOTHING here. The lab leg that is possible was executed
+  on the real PS 5.1 host for the same Get-WPState code path (valid table
+  parsed, WG_NO_APPS null, availability probe live datum), satisfying the
+  targeted-acceptance leg of tier B. No CI_RUN exists yet (PR not created),
+  so no proven_ci is claimed, and the pwsh-skip in the stock golang image
+  is disclosed below as a PR obligation. On that basis — criterion-prescribed
+  proof shape, genuinely pwsh-executed assertions of the core, plus real-host
+  5.1 datums for the remaining legs — C1/C2 count as proven (proven_unit)
+  and C3 as proven_lab. This is distinct from the tier-A precedents
+  (641/643), where security-guard cores had no criterion-prescribed
+  canned-test shape and no such executed PowerShell proof.
+pr_obligations:
+  - "Row-Id known limit (pre-existing, Medium, NOT fixed in #644): Get-WPState adopts the first parsed row without verifying row.Id -ieq the requested Id (probe/export verify it; --exact mitigates). PR body must state this limitation and that it is a follow-up issue candidate."
+  - "Ellipsis / explicit-false hard-fail disclosure: unparseable winget list output, or an empty or ellipsis-truncated version remaining after the winget export fallback, now fails the operation with an error instead of recording an empty version; escape by fixing the winget parse/export failure, uninstalling the package, or removing it from state. This behaviour is disclosed in both schemas (resource + data source installed_version descriptions), generated docs, and CHANGELOG; PR body must repeat it substantively."
+  - "Pwsh-skip disclosure (honest either way): TestWPGetWPState_Pwsh644 EXECUTED under pwsh 7.4.6 sidecar for this evidence (10/10 subtests) but SKIPs in the stock golang:1.26 image (no pwsh on PATH). Ubuntu CI runners ship pwsh so the cells will execute there, but no CI run existed at evidence time and no proven_ci is claimed. PR body must state this, not claim CI execution."
+  - "F01 track_latest import-settle (findings.yaml, scenario_error, non-blocking for #644): post-import mirror plan legitimately shows the one-time +track_latest=false settle diff; S1 rerun pass core was corrected to expect exactly that sole diff (never applied -- applying would run legacy Update/upgrade on the real oracle). Record as separate orchestrator decision/follow-up, not a #644 fix."
+  - "PR may use Closes #644 only with the above limitation sentences present in the PR body; evidence tested_commit 9b26b12681c567186066ccfd3da7ed214b05f7e4, run_id 2612311241, LAB 201 (172.18.122.201) -> LAB 203 (172.18.122.203), first-run S1 fail superseded by corrected rerun pass, S3 forbidden and S4 disabled credited with nothing."
+sources:
+  criteria_file: work/fix-644/criteria.yaml
+  test_report: work/fix-644/test_report.yaml
+  run_report: work/fix-644/acc/winget_package/2612311241/run_report.yaml
+  findings: work/fix-644/acc/winget_package/2612311241/findings.yaml
+  audit_report: work/fix-644/audit_report.yaml
+  review_feedback: work/fix-644/review_feedback.yaml
+  ci_run: null

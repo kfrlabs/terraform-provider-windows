@@ -117,7 +117,12 @@ func (d *windowsWingetPackageDataSource) Schema(ctx context.Context, _ datasourc
 			"installed_version": datasourceschema.StringAttribute{
 				Computed: true,
 				MarkdownDescription: "Currently installed version on the target host. " +
-					"Empty string when the package is present in the catalog but not installed.",
+					"Empty string when the package is present in the catalog but not installed. " +
+					"Unparseable `winget list` output, or an empty or " +
+					"ellipsis-truncated version remaining after the `winget export` " +
+					"fallback, fails the operation with an error instead of " +
+					"recording an empty version; fix the winget parse/export " +
+					"failure, uninstall the package, or remove from state to escape.",
 			},
 
 			"available_version": datasourceschema.StringAttribute{

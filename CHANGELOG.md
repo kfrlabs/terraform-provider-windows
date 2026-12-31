@@ -85,6 +85,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_winget_package` (#644): an exit-0 `winget list` whose output
+  parses to no row, or to a row whose version is still empty (or
+  ellipsis-truncated) after the `winget export` fallback, now fails closed
+  with an `unknown` error carrying a bounded snippet (first five non-empty
+  lines, 500 characters) of the list output instead of returning a phantom
+  state with an empty `installed_version`. The failure surfaces on every
+  path that re-reads state (refresh, create/update read-back and the
+  uninstall verify-absence re-read, which retains the resource in state),
+  while `NO_APPLICATIONS_FOUND` remains the only not-installed signal and
+  the availability probe still degrades to an empty `available_version`.
+  No configuration change is required.
 - `windows_volume` (#643): importing a protected volume (boot/system —
   including the volume on drive `C:` — EFI, MSR, recovery, active-pagefile
   or crash-dump placement, or a volume whose hosting partition/disk cannot
