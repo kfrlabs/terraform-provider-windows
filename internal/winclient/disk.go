@@ -74,11 +74,17 @@ var runDiskPowerShell = func(ctx context.Context, c *Client, script string) (str
 // resolved from the Get-Partition drive letters (DriveLetter / AccessPaths
 // on the partition object itself — deliberately no per-partition Get-Volume
 // call, whose "no volume" error for EFI/MSR/RAW partitions cannot be told
-// apart from a real lookup failure without swallowing both, #610) against
-// Win32_PageFileUsage and Win32_OSRecoveryConfiguration; when that
-// placement cannot be determined the disk fails closed (protected). An
-// offline disk hosts no active pagefile, so placement checks are skipped
-// while offline and re-verified the next time it is online.
+// apart from a real lookup failure without swallowing both, #610). The
+// enumeration's one benign failure — a disk with no partitions at all
+// (RAW/uninitialized) makes the filtered Get-Partition query throw
+// CmdletizationQuery_NotFound_* instead of returning an empty list — is
+// matched by that stable, locale-independent error id and means zero
+// letters; every other enumeration failure propagates to the fail-closed
+// catch. Placement is then compared against Win32_PageFileUsage and
+// Win32_OSRecoveryConfiguration; when that placement cannot be determined
+// the disk fails closed (protected). An offline disk hosts no active
+// pagefile, so placement checks are skipped while offline and re-verified
+// the next time it is online.
 const psDiskFunctions = `
 function Resolve-Disk {
   try { Update-HostStorageCache -ErrorAction Stop } catch { }
@@ -124,7 +130,23 @@ function Test-DiskProtected([object]$D) {
   }
   try {
     $letters = @()
-    $parts = @(Get-Partition -DiskNumber ([int]$D.Number) -ErrorAction Stop)
+    $parts = @()
+    try {
+      $parts = @(Get-Partition -DiskNumber ([int]$D.Number) -ErrorAction Stop)
+    } catch {
+      # A disk with no partitions at all (RAW / uninitialized) makes this
+      # filtered enumeration throw ObjectNotFound instead of returning an
+      # empty list (FullyQualifiedErrorId
+      # CmdletizationQuery_NotFound_DiskNumber,Get-Partition). That single
+      # condition is authoritative -- zero partition objects means zero
+      # drive letters -- so it is the ONLY enumeration failure treated as
+      # "no partitions". It is matched on the stable, locale-independent
+      # error id, never on message text; every other failure is rethrown
+      # to the outer catch, which fails closed. The placement probes below
+      # still run on such a disk, so an undeterminable placement there
+      # remains fail-closed too.
+      if ([string]$_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound*') { $parts = @() } else { throw }
+    }
     # Drive letters come from the partition object itself (DriveLetter /
     # AccessPaths); do NOT resolve them via a per-partition Get-Volume call:
     # its "no MSFT_Volume objects found" error for volume-less partitions
