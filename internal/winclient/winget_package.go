@@ -125,6 +125,30 @@ function Throw-WGFailure($R, [string]$What) {
   throw $ex
 }
 
+# Bounded winget output snippet for parse-failure diagnostics: the first five
+# non-empty lines of stdout+stderr, capped at 500 characters. "winget list"
+# output is package metadata (no secrets), but the snippet must never grow
+# unbounded into a diagnostic.
+function Get-WGSnippet($R) {
+  $text  = [string]$R.Output + [Environment]::NewLine + [string]$R.Error
+  $lines = @($text -split '\r?\n' | Where-Object { $_ -and $_.Trim() })
+  $snippet = (($lines | Select-Object -First 5) -join ' | ')
+  if ($snippet.Length -gt 500) { $snippet = $snippet.Substring(0, 500) + '...' }
+  if ($snippet -eq '') { $snippet = '(empty winget output)' }
+  return $snippet
+}
+
+# Throws a parse-failure exception: winget exited 0 but its output could not
+# be parsed into a state. Carries the (zero) exit code and the bounded snippet
+# like Throw-WGFailure, so Emit-FromCatch classifies exit code 0 as 'unknown'
+# via Classify-WG — never as a not-installed/catalog signal.
+function Throw-WGParseFailure($R, [string]$What) {
+  $ex = New-Object System.Exception($What)
+  $ex.Data['ExitCode'] = [int]$R.ExitCode
+  $ex.Data['Tail']     = Get-WGSnippet $R
+  throw $ex
+}
+
 # Emits an error envelope from a caught error record (winget failure or not).
 function Emit-FromCatch($Err, [hashtable]$Ctx, [bool]$HasVersion) {
   $ex = $Err.Exception
@@ -355,18 +379,29 @@ function Get-WPAvailableVersion([string]$Id, [string]$Src) {
 }
 
 # Returns the installed state of one package, or $null when it is not installed.
-# Throws (via Throw-WGFailure) on any other winget failure.
+# $WG_NO_APPS is the ONLY not-installed signal: a zero exit code whose output
+# parses to no row, or to a row still carrying an empty version after the
+# export fallback, is a parse failure and throws (via Throw-WGParseFailure)
+# instead of returning a phantom empty-version state (#644). Both cases must
+# fail closed at every caller (Read, install/update re-reads, uninstall
+# verify-absence) rather than be mistaken for "not installed". Throws (via
+# Throw-WGFailure) on any other winget failure.
 function Get-WPState([string]$Id, [string]$Src) {
   $r = Invoke-Winget @('list', '--id', $Id, '--exact', '--source', $Src, '--accept-source-agreements', '--disable-interactivity') 120
   if ($r.ExitCode -eq $WG_NO_APPS) { return $null }
   if ($r.ExitCode -ne 0) { Throw-WGFailure $r ('winget list failed for ' + $Id + ' from ' + $Src) }
 
   $row = ConvertFrom-WGTable $r.Output | Select-Object -First 1
-  $name = ''
-  $ver  = ''
-  if ($row) { $name = [string]$row.Name; $ver = [string]$row.Version }
+  if ($null -eq $row) {
+    Throw-WGParseFailure $r ('winget list exited 0 but no row was parsed for ' + $Id + ' from ' + $Src + ': the output could not be parsed as a winget list table (only NO_APPLICATIONS_FOUND signals an absent package)')
+  }
+  $name = [string]$row.Name
+  $ver  = [string]$row.Version
   # winget truncates long cells with an ellipsis when its output is redirected
   if ($ver -eq '' -or $ver.Contains([string][char]0x2026)) { $ver = Get-VersionFromExport $Id $Src }
+  if ($ver -eq '' -or $ver.Contains([string][char]0x2026)) {
+    Throw-WGParseFailure $r ('winget list exited 0 and a row was parsed for ' + $Id + ' from ' + $Src + ' but its installed version is empty after the winget export fallback: refusing to return an empty installed_version')
+  }
 
   # Availability probe (Q1 always-probe): degrades to '' inside
   # Get-WPAvailableVersion and never fails this read (spike.md).
