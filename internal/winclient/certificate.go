@@ -492,7 +492,11 @@ function Test-CertificateIdentityIsCspClass([string]$Identity) {
 # genuine KSP identity: a well-formed cng| identity (provider+scope+
 # UniqueName all observable) whose provider is not a CSP name. Only
 # true-KSP identities may use the distinct-container exemption, because
-# only per-object CngKey deletion is confined to the target's own key.
+# only per-object CngKey deletion is confined to the target's own key —
+# and even then only when Test-CertificateIdentityProvenNonLegacy also
+# proves the physical name is not a legacy keyset file: a legacy file
+# can present under a non-CSP KSP label, so the label alone never
+# confines the modulus-global fresh-CSP deletion route.
 function Test-CertificateIdentityIsTrueKsp([string]$Identity) {
   if ([string]::IsNullOrWhiteSpace($Identity)) { return $false }
   $parts = $Identity -split '\|'
@@ -530,6 +534,113 @@ function Get-CertificateIdentityPhysicalKey([string]$Identity) {
     }
   } catch { return '' }
   return ''
+}
+# Get-CertificateLegacyRsaKeysetDir returns the legacy RSA keyset
+# directory for a keyset scope ('machine'/'user'), or '' when the scope
+# is unknown or the folder cannot be resolved: LocalMachine is
+# [Environment]::GetFolderPath('CommonApplicationData') +
+# '\Microsoft\Crypto\RSA\MachineKeys', CurrentUser is
+# [Environment]::GetFolderPath('ApplicationData') +
+# '\Microsoft\Crypto\RSA' — the same directories the fresh-CSP route in
+# Remove-CertificatePrivateKey and Test-CertificateRSAKeyAbsentManaged
+# enumerate, never a hard-coded profile path.
+function Get-CertificateLegacyRsaKeysetDir([string]$Scope) {
+  try {
+    if ($Scope -eq 'machine') {
+      $root = [Environment]::GetFolderPath('CommonApplicationData')
+      if ([string]::IsNullOrWhiteSpace($root)) { return '' }
+      return ($root + '\Microsoft\Crypto\RSA\MachineKeys')
+    }
+    if ($Scope -eq 'user') {
+      $root = [Environment]::GetFolderPath('ApplicationData')
+      if ([string]::IsNullOrWhiteSpace($root)) { return '' }
+      return ($root + '\Microsoft\Crypto\RSA')
+    }
+  } catch { return '' }
+  return ''
+}
+# Test-CertificateIdentityProvenNonLegacy reports whether a minted
+# identity's physical container (keyset scope + container/unique name)
+# is PROVEN not to be a file in the legacy RSA keyset directory for
+# its scope. It returns $true only when the physical key parses to a
+# machine/user scope and a plain file name, the legacy directory
+# resolves and lists, and no entry in it has that file name. A
+# directory that cannot be listed because it does not exist
+# (DirectoryNotFoundException) holds no legacy file and proves
+# absence; any other listing failure is indeterminate (Exists-style
+# probes cannot distinguish missing from inaccessible, so they are
+# not used here). Every other outcome — unknown or malformed
+# identity, unresolvable directory, a name that is not a plain
+# basename, a matching legacy file, or any other filesystem error —
+# returns $false (present or existence indeterminate), so callers
+# fail closed by treating the identity as CSP-class.
+#
+# Why a provider label is not enough (attempt-3 review residual of
+# F01): a legacy keyset file can present under a non-CSP KSP label
+# (Software KSP over a legacy file, fixture B) with a UniqueName
+# DISTINCT from a genuine native-CNG container, so both-true-KSP +
+# distinct physical scope+name can still describe a survivor whose
+# key is a legacy file. Remove-CertificatePrivateKey's fresh-CSP
+# route is entered by RSA modulus + store location alone and
+# deletes EVERY modulus-matching file in the legacy directory, so
+# the distinct-container exemption may fire only when NEITHER side's
+# physical name is a legacy file — the label (cng| provider) plus
+# this filesystem proof together confine the deletion route to the
+# target's own CNG key object.
+function Test-CertificateIdentityProvenNonLegacy([string]$Identity) {
+  try {
+    $physicalKey = [string](Get-CertificateIdentityPhysicalKey $Identity)
+    if ($physicalKey -eq '') { return $false }
+    $sepIdx = $physicalKey.IndexOf('|')
+    if ($sepIdx -le 0) { return $false }
+    $scope = $physicalKey.Substring(0, $sepIdx)
+    $name = $physicalKey.Substring($sepIdx + 1)
+    if (($scope -ne 'machine') -and ($scope -ne 'user')) { return $false }
+    if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    if ($name.Contains('/') -or $name.Contains('\') -or $name.Contains(':') -or ($name -eq '.') -or ($name -eq '..')) { return $false }
+    try { if ($name -ne [System.IO.Path]::GetFileName($name)) { return $false } } catch { return $false }
+    $legacyDir = [string](Get-CertificateLegacyRsaKeysetDir $scope)
+    if ([string]::IsNullOrWhiteSpace($legacyDir)) { return $false }
+    $legacyEntries = $null
+    try { $legacyEntries = @([System.IO.Directory]::GetFileSystemEntries($legacyDir)) }
+    catch {
+      # Missing directory proves absence; anything else is
+      # indeterminate. PowerShell wraps .NET method exceptions
+      # (MethodInvocationException), so walk the chain instead of
+      # relying on a typed catch matching the inner exception.
+      $probeEx = $_.Exception
+      while ($null -ne $probeEx) {
+        try { if ([string]$probeEx.GetType().FullName -eq 'System.IO.DirectoryNotFoundException') { return $true } } catch { }
+        try { $probeEx = $probeEx.InnerException } catch { $probeEx = $null }
+      }
+      return $false
+    }
+    foreach ($legacyEntry in $legacyEntries) {
+      try { if ([System.IO.Path]::GetFileName([string]$legacyEntry) -eq $name) { return $false } } catch { return $false }
+    }
+    return $true
+  } catch { return $false }
+}
+# Test-CertificateTargetedAbsentTrusted reports whether a
+# Test-CertificateKeyContainerAbsent 'absent' verdict may be accepted
+# as deletion proof at the Remove-CertificatePrivateKey gates. A csp|
+# verdict opens the precise CSP container, so it is authoritative for
+# that identity. A cng| verdict opens only the NCrypt view: when the
+# physical name is (or may be) a legacy keyset file, NCrypt absence
+# cannot prove the legacy container gone — a modulus-matched legacy
+# file for a different identity may still be present (or may have
+# been removed by the fresh route) — so the verdict is trusted only
+# when the identity is proven non-legacy. Untrusted verdicts fall
+# through to the global Confirm/managed proofs, which enumerate the
+# legacy keyset; nothing is assumed absent. The targeted-csp-provider
+# defence inside Test-CertificateKeyContainerAbsent is unchanged.
+function Test-CertificateTargetedAbsentTrusted([string]$Identity) {
+  if ([string]::IsNullOrWhiteSpace($Identity)) { return $false }
+  if ($Identity.StartsWith('csp|')) {
+    $parts = $Identity -split '\|'
+    return ($parts.Count -eq 5)
+  }
+  try { return [bool](Test-CertificateIdentityProvenNonLegacy $Identity) } catch { return $false }
 }
 function Get-CngKeyContainerIdentity([object]$Key) {
   if ($null -eq $Key -or -not ($Key -is [Security.Cryptography.CngKey])) { return '' }
@@ -621,12 +732,15 @@ function Get-CertificateKeyContainerIdentity([object]$C, [string]$StoreLocation 
 # cross-store widening of the #612 sharing guard): PublicKeys (every keyed
 # public key), Identities (known key-container identities) and
 # UnknownIdentityPublicKeys (public keys whose container identity could not
-# be observed, plus public keys whose stored identity is CSP-class: a CSP
-# identity is known but its distinctness is untrustworthy because the
-# legacy-CSP deletion route is modulus-global, so for guard purposes it
-# counts as unknown and protects a same-key candidate — the create-side
-# mirror of the destroy rule that any CSP identity on either side
-# protects, F01). The identity split is what lets the cleanup guard delete a
+# be observed, plus public keys whose stored identity is CSP-class or not
+# proven non-legacy: a CSP identity is known but its distinctness is
+# untrustworthy because the legacy-CSP deletion route is modulus-global,
+# and a true-KSP-labelled identity whose physical name is a legacy
+# keyset file (or cannot be proven not to be one) carries the same
+# risk, so for guard purposes it counts as unknown and protects a
+# same-key candidate — the create-side mirror of the destroy rule that
+# any CSP identity on either side protects, F01 + attempt-3 residual).
+# The identity split is what lets the cleanup guard delete a
 # distinct duplicate container carrying the same key as a stored certificate
 # while still failing closed when a same-key stored certificate's container
 # is unknown and might be the candidate's own.
@@ -683,8 +797,11 @@ function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$
                 # cannot be proven against it — the candidate's deletion
                 # route reaches CSP containers modulus-globally, so the
                 # public key joins the unknown list and the guard fails
-                # closed for this candidate's public key.
-                if (Test-CertificateIdentityIsCspClass $identity) { $unknownIdentityPublicKeys += $pk }
+                # closed for this candidate's public key. The same holds
+                # for a stored identity not proven non-legacy (attempt-3
+                # residual): a legacy file presenting under a KSP label
+                # with a distinct name must protect symmetrically.
+                if ((Test-CertificateIdentityIsCspClass $identity) -or (-not (Test-CertificateIdentityProvenNonLegacy $identity))) { $unknownIdentityPublicKeys += $pk }
               } else { $unknownIdentityPublicKeys += $pk }
             }
           }
@@ -706,8 +823,12 @@ function Get-CertificateAllStoreKeyedSnapshot([string]$TargetLocation, [string]$
 # surviving certificate that shares the key pair. A same-public-key
 # certificate with a known DISTINCT container identity does not protect
 # the target only when BOTH identities are true-KSP CNG identities
-# (cng|... with a non-CSP provider, Test-CertificateIdentityIsTrueKsp)
-# AND the physical containers differ (Get-CertificateIdentityPhysicalKey:
+# (cng|... with a non-CSP provider, Test-CertificateIdentityIsTrueKsp),
+# BOTH physical names are proven not to be files in the legacy RSA
+# keyset directory for their scope (Test-CertificateIdentityProvenNonLegacy;
+# a legacy file presenting under a non-CSP KSP label with a distinct
+# name is CSP-class for this purpose, attempt-3 residual), AND the
+# physical containers differ (Get-CertificateIdentityPhysicalKey:
 # keyset scope + container/unique name): true-KSP deletion routes delete
 # the target's own key object, but the legacy-CSP fresh route inside
 # Remove-CertificatePrivateKey is modulus-global within the keyset (it
@@ -729,6 +850,8 @@ function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetT
   try { $targetIdentity = [string](Get-CertificateKeyContainerIdentity $TargetCert $TargetLocation) } catch { $targetIdentity = '' }
   $targetPhysicalKey = ''
   try { $targetPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $targetIdentity) } catch { $targetPhysicalKey = '' }
+  $targetProvenNonLegacy = $false
+  try { $targetProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $targetIdentity) } catch { $targetProvenNonLegacy = $false }
   $survivors = @()
   foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     $names = @()
@@ -764,10 +887,15 @@ function Get-CertificateSharedKeySurvivors([object]$TargetCert, [string]$TargetT
           # Distinct-container exemption (F01): skip only a proven distinct
           # true-KSP container on BOTH sides. Equal physical keys
           # (scope+name under any provider labels), any CSP-class or
-          # malformed identity, and any unknown identity protect.
+          # malformed identity, and any unknown identity protect. Either
+          # side not proven non-legacy (physical name is a legacy keyset
+          # file, or existence there cannot be determined) also protects:
+          # the fresh-CSP route would modulus-delete that legacy file.
           $otherPhysicalKey = ''
           try { $otherPhysicalKey = [string](Get-CertificateIdentityPhysicalKey $otherIdentity) } catch { $otherPhysicalKey = '' }
-          if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }
+          $otherProvenNonLegacy = $false
+          try { $otherProvenNonLegacy = [bool](Test-CertificateIdentityProvenNonLegacy $otherIdentity) } catch { $otherProvenNonLegacy = $false }
+          if ($targetIdentity -ne '' -and $otherIdentity -ne '' -and $otherIdentity -ne $targetIdentity -and (Test-CertificateIdentityIsTrueKsp $targetIdentity) -and (Test-CertificateIdentityIsTrueKsp $otherIdentity) -and $targetProvenNonLegacy -and $otherProvenNonLegacy -and ($targetPhysicalKey -ne '') -and ($otherPhysicalKey -ne '') -and ($targetPhysicalKey -ne $otherPhysicalKey)) { continue }
           $survivors += ($thumb + '|' + $loc + '|' + $name)
         }
       } finally { try { $st.Close() } catch { } }
@@ -949,7 +1077,13 @@ function Test-KeyAbsentPositiveMatch([object]$Proof) {
 # verified absent by Test-CertificateKeyContainerAbsent, so an
 # unreadable third-party container cannot veto a proven deletion and
 # a distinct duplicate container is proven gone even while a stored
-# certificate carrying the same key remains. When the identity is
+# certificate carrying the same key remains. A cng| targeted verdict
+# is accepted only when Test-CertificateTargetedAbsentTrusted passes
+# (proven non-legacy physical name): NCrypt absence alone cannot
+# prove a legacy-file-backed container gone, and must not report
+# 'deleted' while a modulus-matched legacy file may remain or was
+# removed for a different identity by the fresh route — such
+# verdicts fall through to the global proofs below. When the identity is
 # unknown or the targeted proof is present/indeterminate, the gate
 # falls back to the global proofs: Confirm-CertificateKeyAbsent
 # (tri-state present/absent/indeterminate; absent only on a complete
@@ -1245,7 +1379,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
         if ($containerIdentity -ne '') {
           try { $freshTargeted = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $freshTargeted = $null }
         }
-        if ((($null -ne $freshTargeted) -and ([string]$freshTargeted.State -eq 'absent')) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))) {
+        if ((($null -ne $freshTargeted) -and ([string]$freshTargeted.State -eq 'absent')) -and (Test-CertificateTargetedAbsentTrusted $containerIdentity) -and (-not (Test-KeyAbsentPositiveMatch $freshConfirm))) {
           $deleted = $true
           $routeUsed = 'fresh-csp'
           return 'deleted'
@@ -1383,17 +1517,19 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
       throw 'unable to delete the RSA private key: store location unavailable to prove the key container absent (the key may remain in the host key store)'
     }
     # Targeted identity proof first: when the precise container captured
-    # before deletion is proven absent, the deletion is proven — a
+    # before deletion is proven absent (and the verdict is trusted —
+    # csp| authoritative, cng| only when proven non-legacy; see
+    # Test-CertificateTargetedAbsentTrusted), the deletion is proven — a
     # third-party container the global enumeration cannot read (State
     # indeterminate) must not fail this destroy/cleanup, and a stored
     # certificate carrying the same key in a distinct container is not a
     # positive match against this candidate. Present/indeterminate/
-    # unknown identity falls through to the global proofs and alternate
+    # untrusted/unknown identity falls through to the global proofs and alternate
     # routes below.
     $targeted = $null
     if ($containerIdentity -ne '') {
       try { $targeted = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $targeted = $null }
-      if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent')) { return 'deleted' }
+      if (($null -ne $targeted) -and ([string]$targeted.State -eq 'absent') -and (Test-CertificateTargetedAbsentTrusted $containerIdentity)) { return 'deleted' }
     }
     $absent = $null
     $confirmEx = ''
@@ -1488,7 +1624,7 @@ function Remove-CertificatePrivateKey([object]$C, [string]$StoreLocation = '') {
     $targetedAfterAlt = $null
     if ($containerIdentity -ne '') {
       try { $targetedAfterAlt = Test-CertificateKeyContainerAbsent $containerIdentity } catch { $targetedAfterAlt = $null }
-      if (($null -ne $targetedAfterAlt) -and ([string]$targetedAfterAlt.State -eq 'absent')) { return 'deleted' }
+      if (($null -ne $targetedAfterAlt) -and ([string]$targetedAfterAlt.State -eq 'absent') -and (Test-CertificateTargetedAbsentTrusted $containerIdentity)) { return 'deleted' }
     }
     $absentAfterAlt = $null
     $confirmExAfterAlt = ''
@@ -2111,7 +2247,10 @@ $friendlyName = %s
 // removed after the leaf Add, guarded by key-container identity so a
 // container shared with a stored certificate is never deleted (a
 // genuinely distinct true-KSP duplicate container carrying the same
-// key is removed; a CSP-class identity on either side protects, F01);
+// key is removed only when neither physical name is a legacy keyset
+// file — proven via Test-CertificateIdentityProvenNonLegacy; a
+// CSP-class or not-proven-non-legacy identity on either side
+// protects, F01 + attempt-3 residual);
 // a removal failure is reported in the payload instead of failing the create, which would
 // strand the already-tracked leaf. Because exactly one certificate
 // is added, a failed Add leaves no partial bundle behind. Chain
@@ -2291,9 +2430,11 @@ $friendlyName = %s
   # already_exists path, or a same-container certificate stored in
   # another store), while a genuinely distinct true-KSP duplicate
   # container carrying the same key as a stored certificate is deleted
-  # (#686 semantics, preserved). When either side's identity is
-  # unknown or CSP-class the guard fails closed on the public key (the
-  # fresh-CSP deletion route is modulus-global, F01). A keyless stored
+  # only when neither side is a legacy keyset file (proven non-legacy;
+  # #686 semantics, preserved where provably safe). When either side's
+  # identity is unknown, CSP-class or not proven non-legacy the guard
+  # fails closed on the public key (the fresh-CSP deletion route is
+  # modulus-global, F01 + attempt-3 residual). A keyless stored
   # certificate never protects a candidate, so the already_exists
   # keyless-leaf path deterministically removes the just-imported
   # container instead of leaving it orphaned and exportable. When no
@@ -2377,11 +2518,16 @@ $friendlyName = %s
         # cng| view, or a malformed identity) and the snapshot, which
         # places same-key CSP-class stored identities on the unknown
         # list above. Equal scope+name under different provider labels
-        # is the same physical container and likewise protects. Only a
-        # genuinely distinct true-KSP duplicate container keeps the
-        # deletable path; a protected CSP duplicate is left orphaned
-        # but recorded as skipped, never silently deleted from under a
-        # stored certificate.
+        # is the same physical container and likewise protects. Either
+        # side not proven non-legacy (physical name is a legacy keyset
+        # file, or existence there cannot be determined) likewise
+        # protects, symmetrically: a legacy file can present under a
+        # non-CSP KSP label with a distinct name (attempt-3 residual).
+        # Only a genuinely distinct true-KSP duplicate container that is
+        # proven non-legacy on both sides keeps the deletable path; a
+        # protected CSP/legacy duplicate is left orphaned but recorded
+        # as skipped, never silently deleted from under a stored
+        # certificate.
         # Protected candidates are recorded as skipped, never silently
         # continued, so protected material rides the skipped surfacing
         # (cleanup_skipped_thumbprints on failure, merged into
@@ -2399,6 +2545,13 @@ $friendlyName = %s
         # is modulus-global. The stored-side mirror rides the snapshot
         # unknown list (same-key CSP-class stored identities, above).
         if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '') -and (-not (Test-CertificateIdentityIsTrueKsp $candidateIdentity))) { $guardProtected = $true }
+        # Legacy-keyset branch (attempt-3 residual): a same-key candidate
+        # whose physical name is not proven non-legacy is protected
+        # regardless of a true-KSP label or distinct name — its deletion
+        # route is modulus-global over the legacy keyset. The stored-side
+        # mirror rides the snapshot unknown list (same-key stored
+        # identities not proven non-legacy, above).
+        if (-not $guardProtected -and ($storedKeyedPubKeys -contains $candidatePubKey) -and ($candidateIdentity -ne '') -and (-not (Test-CertificateIdentityProvenNonLegacy $candidateIdentity))) { $guardProtected = $true }
         # Physical-container branch (F01): equal scope+name under
         # different provider labels is the same physical container as a
         # stored identity, whatever the label strings say.
@@ -2602,10 +2755,12 @@ $friendlyName = %s
 // removed and the survivors ride the Emit-OK payload as
 // shared_key="<thumbprint>=THUMB|Location|Store,..." for the same
 // warning channel (a same-key certificate with a known distinct
-// true-KSP container — distinct physical scope+name — does not block
-// deletion; CSP-class identities on either side, unknown identities
-// and equal physical containers under different provider labels always
-// protect — see Get-CertificateSharedKeySurvivors). A scan failure fails closed with
+// true-KSP container — distinct physical scope+name, and neither
+// physical name a legacy keyset file — does not block deletion;
+// CSP-class or not-proven-non-legacy identities on either side,
+// unknown identities and equal physical containers under different
+// provider labels always protect — see
+// Get-CertificateSharedKeySurvivors). A scan failure fails closed with
 // step=shared_key_scan before anything is deleted, so a destroy can
 // never guess that a possibly-shared key is unshared.
 func buildCertificateRemoveScript(location, store, thumbprint string, deleteKey bool) string {
