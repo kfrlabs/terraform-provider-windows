@@ -43,11 +43,11 @@ data "windows_scheduled_task" "backup_info" {
 
 ### Required
 
-- `name` (String) Task leaf name.
+- `name` (String) Task leaf name (a single segment). Must not contain any of: \ / : * ? " < > |.
 
 ### Optional
 
-- `path` (String) Task folder path. Defaults to "\\".
+- `path` (String) Task folder path. Defaults to "\\". Each folder segment must not contain any of: \ / : * ? " < > |.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
