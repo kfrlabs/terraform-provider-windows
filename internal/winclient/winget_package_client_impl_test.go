@@ -2077,17 +2077,19 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 	}
 
 	type wpPSCase644 struct {
-		name          string
-		exitCode      int
-		output        string
-		stderr        string
-		exportVersion string
-		wantKind      string // THROW, STATE or NULL
-		wantVersion   string
-		wantName      string
-		wantMsg       string
-		wantTail      string
-		wantNoTail    string
+		name           string
+		exitCode       int
+		output         string
+		stderr         string
+		exportVersion  string
+		wantKind       string // THROW, STATE or NULL
+		wantVersion    string
+		wantName       string
+		wantMsg        string
+		wantTail       string
+		wantNoTail     string
+		wantTailMaxLen int    // >0: captured tail (snippet) length must be <= this
+		wantTailSuffix string // captured tail must end with this (e.g. cap marker)
 	}
 	cases := []wpPSCase644{
 		{
@@ -2121,7 +2123,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 			name: "row_empty_version_export_empty_throws", exitCode: 0,
 			output:        wpTable644(""),
 			exportVersion: "",
-			wantKind:      "THROW", wantMsg: "empty after the winget export fallback", wantTail: "Foo Bar",
+			wantKind:      "THROW", wantMsg: "empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version", wantTail: "Foo Bar",
 		},
 		{
 			// C2 extension (deliberate, coder-added): version truncated with
@@ -2130,7 +2132,7 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 			name: "row_ellipsis_version_export_empty_throws", exitCode: 0,
 			output:        wpTable644("1.2.3\u2026"),
 			exportVersion: "",
-			wantKind:      "THROW", wantMsg: "empty after the winget export fallback",
+			wantKind:      "THROW", wantMsg: "empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version",
 		},
 		{
 			// C2 extension, positive branch: truncated table version is
@@ -2139,6 +2141,41 @@ func TestWPGetWPState_Pwsh644(t *testing.T) {
 			output:        wpTable644("1.2.3\u2026"),
 			exportVersion: "9.9.9",
 			wantKind:      "STATE", wantVersion: "9.9.9", wantName: "Foo Bar",
+		},
+		{
+			// R3(a): exit 0, dashed separator present but header carries
+			// only 2 whitespace tokens (<3) -> ConvertFrom-WGTable returns
+			// @() (winget_package.go $starts.Count -lt $ColumnCount) ->
+			// Get-WPState no-row parse-failure branch.
+			name:     "exit0_too_few_columns_header_throws",
+			exitCode: 0,
+			output:   "Name Id\r\n----------\r\nFoo Bar Foo.Bar 1.2.3\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "Name Id",
+		},
+		{
+			// R3(b): exit 0, single >500-char line -> snippet capped at
+			// 500 chars + "..." marker (503). Asserted on the captured
+			// thrown tail (harness tail= field), not script text: len
+			// <=503, suffix "...", and content past char 500 absent.
+			name:     "exit0_long_line_snippet_capped_500",
+			exitCode: 0,
+			output:   strings.Repeat("A", 500) + "TAILBEYOND" + strings.Repeat("B", 100) + "\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "AAAA",
+			wantNoTail: "TAILBEYOND", wantTailMaxLen: 503, wantTailSuffix: "...",
+		},
+		{
+			// R3(c): stderr contributes to the snippet. The stub mirrors
+			// the real Invoke-Winget contract exactly (Output/Error
+			// fields, winget_package.go Invoke-Winget return), and
+			// Get-WGSnippet concatenates $R.Output then $R.Error, so
+			// this cell executes the real concatenation. Short stdout
+			// (no separator -> parse failure) + stderr marker line ->
+			// tail carries "stdout | stderr..." in that order.
+			name:     "exit0_stderr_contributes_to_snippet_throws",
+			exitCode: 0,
+			output:   "shortstdout\r\n",
+			stderr:   "STDERRMARKER detail\r\n",
+			wantKind: "THROW", wantMsg: "no row was parsed", wantTail: "shortstdout | STDERRMARKER",
 		},
 	}
 
@@ -2199,6 +2236,19 @@ try {
 				if tc.wantNoTail != "" && strings.Contains(got, tc.wantNoTail) {
 					t.Errorf("throw tail must not contain %q (first-five-lines bound), got %q", tc.wantNoTail, got)
 				}
+				if tc.wantTailMaxLen > 0 || tc.wantTailSuffix != "" {
+					tailIdx := strings.Index(got, " tail=")
+					if tailIdx < 0 {
+						t.Fatalf("no tail= field in thrown result %q", got)
+					}
+					tailStr := got[tailIdx+len(" tail="):]
+					if tc.wantTailMaxLen > 0 && len([]rune(tailStr)) > tc.wantTailMaxLen {
+						t.Errorf("captured snippet length %d exceeds cap %d, tail=%q", len([]rune(tailStr)), tc.wantTailMaxLen, tailStr)
+					}
+					if tc.wantTailSuffix != "" && !strings.HasSuffix(tailStr, tc.wantTailSuffix) {
+						t.Errorf("captured snippet must end with cap marker %q, got tail=%q", tc.wantTailSuffix, tailStr)
+					}
+				}
 			case "STATE":
 				if !strings.Contains(got, "ver="+tc.wantVersion) {
 					t.Errorf("state version mismatch, got %q want ver=%s", got, tc.wantVersion)
@@ -2240,8 +2290,8 @@ func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
 	for _, pin := range []string{
 		"no row was parsed",
 		"could not be parsed as a winget list table",
-		"empty after the winget export fallback",
-		"refusing to return an empty installed_version",
+		"empty or ellipsis-truncated after the winget export fallback",
+		"refusing to record an empty or truncated installed_version",
 		// Deliberate coder extension, pinned explicitly: a U+2026-truncated
 		// version is treated like an empty one at BOTH the fallback gate
 		// and the post-fallback gate, so review can challenge it.
@@ -2287,6 +2337,10 @@ func TestWPGetWPState_ParseFailurePins644(t *testing.T) {
 		"if ($snippet.Length -gt 500)",
 		"$snippet.Substring(0, 500)",
 		"(empty winget output)",
+		// Regression guard for the executed stderr-contributes cell:
+		// Get-WGSnippet concatenates stdout then stderr.
+		"[string]$R.Output",
+		"[string]$R.Error",
 	} {
 		if !strings.Contains(snippetFn, pin) {
 			t.Errorf("Get-WGSnippet missing bound pin %q", pin)
@@ -2372,7 +2426,7 @@ func TestWPRead_UnparseableOutput644_UnknownWithSnippet(t *testing.T) {
 // surfaces as WingetPackageErrorUnknown, never as installed_version="".
 func TestWPRead_EmptyVersionAfterFallback644_Unknown(t *testing.T) {
 	wp := wpNewClient(t)
-	defer wpStubSequence([]wpResponse{{stdout: `{"ok":false,"kind":"unknown","message":"winget list exited 0 and a row was parsed for Foo.Bar from winget but its installed version is empty after the winget export fallback: refusing to return an empty installed_version (winget exit code 0x00000000)","context":{"package_id":"Foo.Bar","source":"winget","exit_code":"0x00000000","output":"Foo Bar | Foo.Bar"}}` + "\n"}})()
+	defer wpStubSequence([]wpResponse{{stdout: `{"ok":false,"kind":"unknown","message":"winget list exited 0 and a row was parsed for Foo.Bar from winget but its installed version is empty or ellipsis-truncated after the winget export fallback: refusing to record an empty or truncated installed_version (winget exit code 0x00000000)","context":{"package_id":"Foo.Bar","source":"winget","exit_code":"0x00000000","output":"Foo Bar | Foo.Bar"}}` + "\n"}})()
 
 	st, err := wp.Read(context.Background(), "Foo.Bar", "winget")
 	if err == nil {
@@ -2388,8 +2442,8 @@ func TestWPRead_EmptyVersionAfterFallback644_Unknown(t *testing.T) {
 	if !errors.As(err, &we) {
 		t.Fatalf("error should be *WingetPackageError, got %T", err)
 	}
-	if !strings.Contains(we.Message, "empty after the winget export fallback") ||
-		!strings.Contains(we.Message, "refusing to return an empty installed_version") {
+	if !strings.Contains(we.Message, "empty or ellipsis-truncated after the winget export fallback") ||
+		!strings.Contains(we.Message, "refusing to record an empty or truncated installed_version") {
 		t.Errorf("message must name the empty-version parse failure, got %q", we.Message)
 	}
 	if we.Context["exit_code"] != "0x00000000" {
