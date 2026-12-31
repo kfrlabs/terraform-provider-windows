@@ -317,7 +317,7 @@ func TestNormalizeVolumeDriveLetter_Table(t *testing.T) {
 		{"e", "E", false},
 		{"E:", "E", false},
 		{"  e:  ", "E", false},
-		{"C", "C", false}, // C is allowed: reads never change the volume
+		{"C", "C", false}, // C is syntactically valid here; the host Lookup guard refuses protected volumes (#643)
 		{"c:", "C", false},
 		{"A", "A", false},
 		{"Z", "Z", false},

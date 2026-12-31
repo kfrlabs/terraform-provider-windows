@@ -85,6 +85,29 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_volume` (#643): importing a protected volume (boot/system —
+  including the volume on drive `C:` — EFI, MSR, recovery, active-pagefile
+  or crash-dump placement, or a volume whose hosting partition/disk cannot
+  be determined, fail closed) is now refused with `protected_storage` and
+  leaves no state entry, for every lookup coordinate (drive letter,
+  `unique_id`). Plain refresh (Read) of a protected volume imported before
+  this refusal stays readable by design, so such a pre-existing entry can
+  still be destroyed gracefully (Delete is state-only) instead of bricking
+  every plan until manual state surgery; mutating it remains refused —
+  format and label fail with `protected_storage` host-side. **Breaking
+  change for data-source consumers:** the twin `windows_volume` data source
+  shares the resource's Lookup, so reading a protected volume through it
+  (for example `data "windows_volume"` with `drive_letter = "C"`, which
+  earlier releases allowed) now fails with `protected_storage`;
+  configurations reading system-volume info that way must remove that
+  lookup — there is no supported way to read protected-storage volume info
+  through `windows_volume` anymore. Mirroring the existing label path, a
+  volume whose hosting partition/disk placement cannot be determined also
+  fails closed with `protected_storage` rather than being adopted or read
+  on a guess, which can refuse legitimate volumes on hosts where that
+  resolution transiently fails (for example some Storage Spaces or
+  clustered placements); `windows_disk` and `windows_partition` data
+  sources already refuse protected storage the same way.
 - `windows_ntp` (#642): `reliable` stays optional+computed, but
   when it is not configured the host `AnnounceFlags` value is now
   left untouched on apply instead of being rewritten to the mapped

@@ -84,7 +84,10 @@ func (d *windowsVolumeDataSource) Schema(ctx context.Context, _ datasource.Schem
 			"EFI, MSR, recovery, or holding the active pagefile or crash-dump target, or whose hosting " +
 			"partition/disk placement cannot be determined, fail closed) are refused with " +
 			"`protected_storage`: this data source shares the resource's lookup, which never adopts a " +
-			"protected volume (#643).",
+			"protected volume (#643). **Breaking change (#643):** earlier releases allowed reading a " +
+			"protected volume (for example the system volume on drive `C`) through this data source; " +
+			"configurations doing so must remove that lookup, as there is no supported way to read " +
+			"protected-storage volume info through `windows_volume` anymore.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,

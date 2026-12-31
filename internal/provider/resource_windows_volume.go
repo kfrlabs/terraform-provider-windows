@@ -111,7 +111,8 @@ func windowsVolumeSchemaDefinition(ctx context.Context) schema.Schema {
 			"`<disk_unique_id>|<offset>` on MBR). Formatting destroys the partition's data: a partition " +
 			"that already carries a file system is refused with `already_formatted` unless " +
 			"`allow_format_existing` is set, and the boot/system/EFI/MSR/recovery/pagefile guard fails " +
-			"closed with `protected_storage`. Importing a protected volume — by UniqueId or by drive " +
+			"closed with `protected_storage` (including when the hosting partition or disk cannot be " +
+			"determined). Importing a protected volume — by UniqueId or by drive " +
 			"letter, including the system drive — is likewise refused with `protected_storage` and " +
 			"leaves no state entry. Plain refresh of a protected volume imported before that refusal " +
 			"existed stays readable so the entry can still be destroyed (Delete is state-only) and " +

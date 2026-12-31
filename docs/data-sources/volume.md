@@ -4,14 +4,14 @@ page_title: "windows_volume Data Source - windows"
 subcategory: ""
 description: |-
   Reads the observed state of a formatted volume on a remote Windows host via SSH and PowerShell (Get-Volume) without managing it.
-  Lookup is by exactly one of drive_letter (a single letter, C allowed: reads never change the volume), unique_id (the stable \\?\Volume{...}\ identity, preferred) or file_system_label (exact, case-insensitive; several matches are an error). Zero matches are an error, as is an unformatted (null/RAW file system) match.
+  Lookup is by exactly one of drive_letter (a single letter), unique_id (the stable \\?\Volume{...}\ identity, preferred) or file_system_label (exact, case-insensitive; several matches are an error). Zero matches are an error, as is an unformatted (null/RAW file system) match. Protected volumes (boot, system — including the volume on drive C — EFI, MSR, recovery, or holding the active pagefile or crash-dump target, or whose hosting partition/disk placement cannot be determined, fail closed) are refused with protected_storage: this data source shares the resource's lookup, which never adopts a protected volume (#643). Breaking change (#643): earlier releases allowed reading a protected volume (for example the system volume on drive C) through this data source; configurations doing so must remove that lookup, as there is no supported way to read protected-storage volume info through windows_volume anymore.
 ---
 
 # windows_volume (Data Source)
 
 Reads the observed state of a formatted volume on a remote Windows host via SSH and PowerShell (`Get-Volume`) without managing it.
 
-Lookup is by exactly one of `drive_letter` (a single letter, `C` allowed: reads never change the volume), `unique_id` (the stable `\\?\Volume{...}\` identity, preferred) or `file_system_label` (exact, case-insensitive; several matches are an error). Zero matches are an error, as is an unformatted (null/RAW file system) match.
+Lookup is by exactly one of `drive_letter` (a single letter), `unique_id` (the stable `\\?\Volume{...}\` identity, preferred) or `file_system_label` (exact, case-insensitive; several matches are an error). Zero matches are an error, as is an unformatted (null/RAW file system) match. Protected volumes (boot, system — including the volume on drive `C` — EFI, MSR, recovery, or holding the active pagefile or crash-dump target, or whose hosting partition/disk placement cannot be determined, fail closed) are refused with `protected_storage`: this data source shares the resource's lookup, which never adopts a protected volume (#643). **Breaking change (#643):** earlier releases allowed reading a protected volume (for example the system volume on drive `C`) through this data source; configurations doing so must remove that lookup, as there is no supported way to read protected-storage volume info through `windows_volume` anymore.
 
 ## Example Usage
 
@@ -46,7 +46,7 @@ output "volume_label" {
 
 ### Optional
 
-- `drive_letter` (String) Single drive letter A-Z (an optional trailing colon is allowed; `C` is allowed) of the volume to look up. Exactly one of drive_letter, unique_id and file_system_label must be specified.
+- `drive_letter` (String) Single drive letter A-Z (an optional trailing colon is allowed) of the volume to look up. Exactly one of drive_letter, unique_id and file_system_label must be specified. Protected volumes (such as the system drive on `C`) are refused with `protected_storage`.
 - `file_system_label` (String) Exact Get-Volume FileSystemLabel of the volume to look up, matched case-insensitively. Exactly one of drive_letter, unique_id and file_system_label must be specified; several matches are an error.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `unique_id` (String) Stable Get-Volume UniqueId of the volume to look up. Exactly one of drive_letter, unique_id and file_system_label must be specified.
