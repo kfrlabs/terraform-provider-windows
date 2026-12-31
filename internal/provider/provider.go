@@ -609,6 +609,7 @@ func (p *windowsProvider) Resources(_ context.Context) []func() resource.Resourc
 func (p *windowsProvider) DataSources(_ context.Context) []func() datasource.DataSource {
 	return []func() datasource.DataSource{
 		NewWindowsADGroupDataSource,
+		NewWindowsADGroupMembershipDataSource,
 		NewWindowsADOrganizationalUnitDataSource,
 		NewWindowsADUserDataSource,
 		NewWindowsCapabilityDataSource,
