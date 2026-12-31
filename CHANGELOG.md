@@ -90,7 +90,7 @@ All notable changes to this project will be documented in this file.
   or crash-dump placement, or a volume whose hosting partition/disk cannot
   be determined, fail closed) is now refused with `protected_storage` and
   leaves no state entry, for every lookup coordinate (drive letter,
-  `unique_id`). Plain refresh (Read) of a protected volume imported before
+  `unique_id`, `file_system_label`). Plain refresh (Read) of a protected volume imported before
   this refusal stays readable by design, so such a pre-existing entry can
   still be destroyed gracefully (Delete is state-only) instead of bricking
   every plan until manual state surgery; mutating it remains refused —

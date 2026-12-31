@@ -1,7 +1,7 @@
 issue: 643
 resource: windows_volume
 tier: A
-tested_commit: 2090e28efaac18d6b3c8f09301ec0d8994f0935a0
+tested_commit: 2090e28efaac18d6b3c8f09301ec0d8994f935a0
 branch: fix/issue-643-2612311000
 run_id: "2612311052"
 lab:
@@ -172,4 +172,4 @@ pr_body_obligations:
     - "Breaking data-source refusal: the twin windows_volume data source shares Lookup, so reading a protected volume through it (e.g. data.windows_volume with drive_letter = \"C\", allowed before #643) now fails with protected_storage (lab-proven in 05 leg A); there is no supported way to read protected-storage volume info through windows_volume anymore and such configurations must remove that lookup (documented in schemas, generated docs and CHANGELOG #643 entry)."
     - "Read leniency rationale: plain resource Read deliberately carries no protected guard so a protected volume imported before Lookup refused them can still refresh and be destroyed via the state-only Delete (graceful state exit instead of bricking every plan until manual state surgery); Format and SetLabel still refuse any mutation host-side. Host behaviour of the lenient Read itself is documented-not-run in the lab (08) and rests on unit pins."
     - "Fail-closed undeterminable-placement trade-off: if the hosting partition or disk cannot be determined, Lookup fails closed with protected_storage (mirroring the label body) rather than adopting a volume whose placement is unknown; this can refuse legitimate volumes on hosts where that resolution transiently fails (e.g. some Storage Spaces or clustered placements)."
-  proven_summary: "Proven on LAB 201 -> LAB 203, run 2612311052, tested_commit 2090e28efaac18d6b3c8f09301ec0d8994f0935a0: C2 in full — import of C: by letter and by UniqueId refused with Kind protected_storage ('the disk is the boot disk'), no tfstate created (01, 02); import of data volume E: by letter and by UniqueId succeeds with NTFS/TFDATA/21458038784 state and empty mirror plans (03, 04); data-source C: refused and E: by letter/UniqueId succeed (05). Partial lab cells also cover C1's boot-disk branch and unprotected lookup. Leftovers []."
+  proven_summary: "Proven on LAB 201 -> LAB 203, run 2612311052, tested_commit 2090e28efaac18d6b3c8f09301ec0d8994f935a0: C2 in full — import of C: by letter and by UniqueId refused with Kind protected_storage ('the disk is the boot disk'), no tfstate created (01, 02); import of data volume E: by letter and by UniqueId succeeds with NTFS/TFDATA/21458038784 state and empty mirror plans (03, 04); data-source C: refused and E: by letter/UniqueId succeed (05). Partial lab cells also cover C1's boot-disk branch and unprotected lookup. Leftovers []."
