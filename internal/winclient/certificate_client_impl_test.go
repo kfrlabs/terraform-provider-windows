@@ -1134,6 +1134,170 @@ func TestParseCertificateDeleteResult_SharedKey(t *testing.T) {
 	}
 }
 
+// #612 (C1 fail-closed leg, audit gap): TestCertificateDelete_SharedKeyGuard
+// pins the scan before Remove-CertificatePrivateKey and the
+// step=shared_key_scan substring, but not (i) the scan-error return
+// before the OTHER destructive call, $store.Remove, (ii) the Go-side
+// threading of a scan-error envelope through Delete, or (iii) the
+// delete_private_key=false gating beyond the $deleteKey token. This
+// test closes those legs in the existing pin + fake-runner style. The
+// fake runner returns host-shaped envelopes, so the behavioural legs
+// prove Go threading and the script text only — host key behaviour
+// itself is the lab proof (C2/C3, Tier A).
+func TestCertificateDelete_SharedKeyScanFailClosed612(t *testing.T) {
+	const thumb = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+
+	// (i) Script structure: scan call -> Emit-Err step=shared_key_scan
+	// -> return, all before BOTH Remove-CertificatePrivateKey and
+	// $store.Remove. A scan failure that merely emitted without
+	// returning would fall through to key deletion and store removal —
+	// the exact fail-open the guard exists to prevent — while still
+	// passing the substring pins in TestCertificateDelete_SharedKeyGuard.
+	s := buildCertificateRemoveScript("LocalMachine", "My", thumb, true)
+	bodyIdx := strings.Index(s, "\n$storeLocation =")
+	if bodyIdx < 0 {
+		t.Fatal("remove script missing body")
+	}
+	body := s[bodyIdx:]
+	scanCallIdx := strings.Index(body, "Get-CertificateSharedKeySurvivors $cert[0] $thumbprint $storeLocation $storeName")
+	scanErrIdx := strings.Index(body, "Emit-Err (Classify-Certificate $_) ([string]$_.Exception.Message) @{ store_location = $storeLocation; store_name = $storeName; thumbprint = $thumbprint; step = 'shared_key_scan' }")
+	keyRemoveIdx := strings.Index(body, "$keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation")
+	storeRemoveIdx := strings.Index(body, "$store.Remove($cert[0])")
+	if scanCallIdx < 0 || scanErrIdx < 0 || keyRemoveIdx < 0 || storeRemoveIdx < 0 {
+		t.Fatalf("remove body missing scan/scan-error/key/store tokens: scan=%d scanErr=%d key=%d store=%d",
+			scanCallIdx, scanErrIdx, keyRemoveIdx, storeRemoveIdx)
+	}
+	returnIdx := -1
+	if rel := strings.Index(body[scanErrIdx:], "return"); rel >= 0 {
+		returnIdx = scanErrIdx + rel
+	}
+	if !(scanCallIdx < scanErrIdx && scanErrIdx < returnIdx && returnIdx < keyRemoveIdx && keyRemoveIdx < storeRemoveIdx) {
+		t.Errorf("scan failure must Emit-Err+return before key deletion and store removal: scan=%d scanErr=%d return=%d key=%d store=%d",
+			scanCallIdx, scanErrIdx, returnIdx, keyRemoveIdx, storeRemoveIdx)
+	}
+
+	// (iii) Script structure for delete_private_key=false (C3 leg): the
+	// scan block and the key-deletion block are both gated on
+	// $deleteKey, so with false neither can run (a scan error cannot
+	// block or alter the destroy), while $store.Remove still follows
+	// outside them. The behavioural leg below proves the Go result.
+	sNoKey := buildCertificateRemoveScript("LocalMachine", "My", thumb, false)
+	noKeyBody := sNoKey[strings.Index(sNoKey, "\n$storeLocation ="):]
+	scanGuardIdx := strings.Index(noKeyBody, "if ($deleteKey -and $cert[0].HasPrivateKey) {")
+	noKeyScanIdx := strings.Index(noKeyBody, "Get-CertificateSharedKeySurvivors $cert[0] $thumbprint $storeLocation $storeName")
+	keyGuardIdx := strings.Index(noKeyBody, "if ($deleteKey -and $cert[0].HasPrivateKey -and -not $skipKeyDelete) {")
+	noKeyRemoveIdx := strings.Index(noKeyBody, "$keyOutcome = Remove-CertificatePrivateKey $cert[0] $storeLocation")
+	noKeyStoreIdx := strings.Index(noKeyBody, "$store.Remove($cert[0])")
+	if !strings.Contains(sNoKey, "$deleteKey = $false") {
+		t.Error("delete_private_key=false must render $deleteKey = $false")
+	}
+	if !(0 <= scanGuardIdx && scanGuardIdx < noKeyScanIdx) {
+		t.Errorf("scan must sit inside the $deleteKey gate: guard=%d scan=%d", scanGuardIdx, noKeyScanIdx)
+	}
+	if !(0 <= keyGuardIdx && keyGuardIdx < noKeyRemoveIdx && noKeyRemoveIdx < noKeyStoreIdx) {
+		t.Errorf("key deletion must sit inside its $deleteKey gate before store removal: guard=%d key=%d store=%d",
+			keyGuardIdx, noKeyRemoveIdx, noKeyStoreIdx)
+	}
+
+	impl := certNewClient(t)
+
+	// scanErrEnvelope builds the host-shaped Emit-Err envelope the
+	// remove script emits from its shared-key scan catch.
+	scanErrEnvelope := func(kind, msg string) string {
+		b, err := json.Marshal(map[string]any{
+			"ok": false, "kind": kind, "message": msg,
+			"context": map[string]string{
+				"step": "shared_key_scan", "store_location": "LocalMachine",
+				"store_name": "My", "thumbprint": thumb,
+			},
+		})
+		if err != nil {
+			t.Fatalf("scan envelope marshal: %v", err)
+		}
+		return string(b) + "\n"
+	}
+
+	// (ii) Behavioural leg, generic scan throw: a GetPublicKeyString /
+	// store-open failure with no recognised classifier substring maps
+	// to kind=unknown host-side. Delete must surface it as an error
+	// with a nil result and the step=shared_key_scan context intact —
+	// never as a successful destroy.
+	var calls []certStubCall
+	restore := certStubRun([]frResponse{{stdout: scanErrEnvelope("unknown",
+		"Unable to enumerate certificate stores under Cert:\\LocalMachine: unexpected failure while enumerating")}}, &calls)
+	res, err := impl.Delete(context.Background(), "LocalMachine", "My", thumb, true)
+	restore()
+	if err == nil {
+		t.Errorf("generic scan failure: Delete must fail closed, got result=%+v err=nil", res)
+	} else {
+		if !IsCertificateError(err, CertificateErrorUnknown) {
+			t.Errorf("generic scan failure: want unknown-kind error, got %v", err)
+		}
+		var ce *CertificateError
+		if !errors.As(err, &ce) {
+			t.Fatalf("generic scan failure: want *CertificateError, got %T: %v", err, err)
+		}
+		if got := ce.Context["step"]; got != "shared_key_scan" {
+			t.Errorf("generic scan failure: error context step = %q, want shared_key_scan (all context: %v)", got, ce.Context)
+		}
+	}
+	if res != nil {
+		t.Errorf("generic scan failure: result = %+v, want nil (nothing was deleted)", res)
+	}
+	if len(calls) != 1 || !strings.Contains(calls[0].script, "$deleteKey = $true") {
+		t.Errorf("generic scan failure: Delete must render the guarded $deleteKey=$true script, calls=%d", len(calls))
+	}
+
+	// (ii) Behavioural leg, discovery failure: Get-CertificateSharedKey-
+	// Survivors rethrows Cert: discovery failures as 'Unable to
+	// enumerate certificate stores under Cert:\<loc>: <inner>', and the
+	// canonical inner error ('Cannot find path ...') is classified
+	// store_not_found by Classify-Certificate. That kind is ALSO the
+	// genuine missing-store no-op kind, so Delete must distinguish by
+	// the step=shared_key_scan context: a scan failure classified
+	// store_not_found must still fail closed (error, nil result), not
+	// be swallowed as a successful no-op destroy while the certificate
+	// and key remain on the host.
+	calls = nil
+	restore = certStubRun([]frResponse{{stdout: scanErrEnvelope("store_not_found",
+		"Unable to enumerate certificate stores under Cert:\\LocalMachine: Cannot find path 'Cert:\\LocalMachine' because it does not exist.")}}, &calls)
+	res, err = impl.Delete(context.Background(), "LocalMachine", "My", thumb, true)
+	restore()
+	if err == nil {
+		t.Errorf("store_not_found-classified scan failure: Delete must fail closed (step=shared_key_scan), got success result=%+v err=nil", res)
+	} else {
+		var ce *CertificateError
+		if !errors.As(err, &ce) {
+			t.Fatalf("store_not_found-classified scan failure: want *CertificateError, got %T: %v", err, err)
+		}
+		if got := ce.Context["step"]; got != "shared_key_scan" {
+			t.Errorf("store_not_found-classified scan failure: error context step = %q, want shared_key_scan (all context: %v)", got, ce.Context)
+		}
+	}
+	if res != nil {
+		t.Errorf("store_not_found-classified scan failure: result = %+v, want nil (nothing was deleted)", res)
+	}
+
+	// (iii) Behavioural leg, delete_private_key=false: a clean
+	// host-shaped removal returns an empty result — no shared-key or
+	// unsupported outcome is synthesised when key deletion was not
+	// requested (unchanged pre-#612 behaviour; host retention itself
+	// is the C3 lab leg).
+	calls = nil
+	restore = certStubRun([]frResponse{{stdout: certOK(t, map[string]any{"removed": true})}}, &calls)
+	res, err = impl.Delete(context.Background(), "LocalMachine", "My", thumb, false)
+	restore()
+	if err != nil {
+		t.Fatalf("delete_private_key=false: %v", err)
+	}
+	if res == nil || res.SharedKeySurvivors != "" || res.UnsupportedKeyType != "" {
+		t.Errorf("delete_private_key=false: result = %+v, want non-nil with both outcomes empty", res)
+	}
+	if len(calls) != 1 || !strings.Contains(calls[0].script, "$deleteKey = $false") {
+		t.Errorf("delete_private_key=false: Delete must render $deleteKey=$false, calls=%d", len(calls))
+	}
+}
+
 // #686 (C2): the sharing guard must cover every enumerable store in
 // both locations (not just the target store), protect a candidate only
 // when a KEYED certificate anywhere shares its public key, fail closed
