@@ -1601,6 +1601,7 @@ if ($SslFlags -lt 0) { $NewSni = $OldSni }
 $OldFlagsThrew = [bool]$mine.ssl_flags_threw
 $OldHashThrew = [bool]$mine.cert_hash_threw
 $OldStoreThrew = [bool]$mine.cert_store_threw
+$OldFlagsThrewOrig = $OldFlagsThrew
 # #632 (threw-provenance completion): when the sslFlags getter threw a
 # NON-hostile-family error (the hostile family already aborted above),
 # the scan value beside $OldFlagsThrew is the fabricated default 0, and
@@ -1611,8 +1612,17 @@ $OldStoreThrew = [bool]$mine.cert_store_threw
 # missing sslFlags attribute reading as the IIS default 0 — and fail
 # loud when that read cannot prove them. A recovered value re-seeds
 # $OldSni (and the nil-SNI correction) and clears $OldFlagsThrew, so
-# the proven seeds below and the keep old-pair resolution run on
-# observed values in every thumb mode.
+# the proven seeds below, the conflict checks inside the keep
+# old-pair resolution and the $NewFlags derivation run on the
+# recovered (observed) values in every thumb mode. The PRE-recovery
+# marker is preserved separately in $OldFlagsThrewOrig for the
+# $ResolveOldPair trigger ONLY (#632 review F1): on main an
+# sslFlags-threw https keep always ran that resolution, which also
+# proves the thumbprint (hash-threw) and adopts the certificate
+# store (store-threw); clearing the marker for the seeds must not
+# suppress that provenance (a store-threw flip would otherwise
+# re-bind under the fabricated 'My' default, and a flags+hash-threw
+# no-flip keep would read back certless off the fabricated '').
 if ($Protocol -eq 'https' -and $OldFlagsThrew) {
   $ofFound = $false
   $ofValue = 0
@@ -1653,10 +1663,14 @@ if ($Protocol -eq 'https' -and $OldFlagsThrew) {
 $OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)
 $KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))
 # Pre-mutation old-pair resolution (#690 review loop 2): on https keep, when
-# flip detection is unreliable (flags getter threw, so the old SNI bit is a
-# default) or a proven flip is planned while the hash getter threw (the
-# thumbprint to migrate is a default), resolve the old pair under the OLD
-# endpoint shape BEFORE anything mutates (this block still precedes the
+# flip detection was unreliable at scan time (flags getter threw, so the
+# old SNI bit was a default — tested via the PRE-recovery $OldFlagsThrewOrig
+# marker, so the XML recovery above does not suppress the resolution main
+# always ran for sslFlags-threw keeps), or a proven flip is planned while
+# the hash getter threw (the thumbprint to migrate is a default), or a
+# proven flip is planned while the store getter threw (the store to
+# re-bind under is the fabricated 'My' default), resolve the old pair
+# under the OLD endpoint shape BEFORE anything mutates (this block still precedes the
 # cert/SSL checks, the remove phase and the $KeepMigrate computation below,
 # which then runs on the resolved values in both flip directions). A proven
 # no-flip keep with only the hash getter thrown needs no resolution: pure-skip
@@ -1673,7 +1687,7 @@ $KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not 
 # 'unknown' tagged keep-old-pair-resolution and return before any mutation:
 # a hostile-header keep with an SNI flip whose old pair cannot be verified
 # fails loud here by design (such flips go through replacement).
-$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))
+$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))
 if ($ResolveOldPair) {
   $rpSslIp = $WantedIP
   if ($rpSslIp -eq '' -or $rpSslIp -eq '*') { $rpSslIp = '0.0.0.0' }

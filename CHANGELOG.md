@@ -376,6 +376,12 @@ All notable changes to this project will be documented in this file.
   certificate getters of an https binding fail with the hostile
   Value-range family, the update now fails loud before mutating
   anything instead of deriving the re-add flags from a fabricated `0`.
+  When the `sslFlags` getter instead throws a non-hostile error, the
+  observed flags are recovered from `applicationHost.config` before
+  any mutation (failing loud if that read cannot prove them), while
+  the pre-recovery thrown marker still triggers the keep-mode
+  old-pair resolution so thumbprint/store provenance is proved
+  rather than defaulted.
   A hostile host header still forces delete+create replacement, which
   recreates the binding with exactly the managed bit and therefore
   resets unmanaged bits (disclosed in the plan warning). Create still

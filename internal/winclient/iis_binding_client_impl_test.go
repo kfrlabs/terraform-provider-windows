@@ -1664,6 +1664,7 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
 		"$OldHashThrew = [bool]$mine.cert_hash_threw",
 		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
 		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
 		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
 	} {
@@ -1694,9 +1695,10 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
 		"$OldHashThrew = [bool]$mine.cert_hash_threw",
 		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
 		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
 		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
-		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))",
+		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))",
 	}
 	prev := -1
 	for _, step := range chain {
@@ -1712,24 +1714,31 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 }
 
 // #690 review loop 2, item 2 (resolution trigger): pre-mutation old-pair
-// resolution runs only for https keep when flip detection is unreliable
-// ($OldFlagsThrew) or a PROVEN flip is planned while the hash getter threw
-// ($OldHashThrew -and $KeepFlipPlanned). A proven-no-flip keep with only
-// the hash getter thrown therefore does NOT enter resolution by
-// construction: $KeepFlipPlanned is false without a proven flip, and the
-// hash disjunct is conjoined with it (never a standalone disjunct).
+// resolution runs only for https keep when flip detection was unreliable
+// at scan time ($OldFlagsThrewOrig, the PRE-recovery marker — #632 review
+// F1: the XML recovery clears $OldFlagsThrew for the seeds/conflict
+// checks, but must not suppress the resolution main always ran for
+// sslFlags-threw keeps, which also proves the thumbprint and adopts the
+// store), or a PROVEN flip is planned while the hash getter threw
+// ($OldHashThrew -and $KeepFlipPlanned), or a PROVEN flip is planned
+// while the store getter threw ($OldStoreThrew -and $KeepFlipPlanned;
+// otherwise $KeepMigrate would re-bind under the fabricated 'My'
+// default). A flags-proven no-flip keep with only the hash getter thrown
+// therefore does NOT enter resolution by construction: $KeepFlipPlanned
+// is false without a proven flip, and the hash/store disjuncts are
+// conjoined with it (never standalone disjuncts).
 func TestIISBindingUpdate_KeepOldPairResolutionTrigger(t *testing.T) {
 	defer stubIISBindingManagementPath(22)()
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	if n := strings.Count(script, trigger); n != 1 {
 		t.Fatalf("resolution trigger occurrences = %d, want exactly 1 (%q)", n, trigger)
 	}
 	for _, want := range []string{
-		"($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
-		"($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
+		"($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned))",
+		"($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned))",
 		"if ($ResolveOldPair) {",
 	} {
 		if !strings.Contains(script, want) {
@@ -1739,11 +1748,20 @@ func TestIISBindingUpdate_KeepOldPairResolutionTrigger(t *testing.T) {
 	if n := strings.Count(script, "if ($ResolveOldPair) {"); n != 1 {
 		t.Errorf("resolution block guard occurrences = %d, want exactly 1", n)
 	}
-	// Structure: the hash-threw leg is conjoined with the proven-flip
-	// verdict, never a standalone disjunct, and the trigger never reads
-	// the (possibly defaulted) $OldSni bit directly.
+	// Structure: the hash-threw and store-threw legs are conjoined with
+	// the proven-flip verdict, never standalone disjuncts, and the
+	// trigger never reads the (possibly defaulted) $OldSni bit directly.
 	if strings.Contains(trigger, "($OldHashThrew -or") || strings.Contains(trigger, "-or $OldHashThrew)") {
 		t.Errorf("hash-threw must not be a standalone trigger disjunct: %q", trigger)
+	}
+	if strings.Contains(trigger, "($OldStoreThrew -or") || strings.Contains(trigger, "-or $OldStoreThrew)") {
+		t.Errorf("store-threw must not be a standalone trigger disjunct: %q", trigger)
+	}
+	if !strings.Contains(trigger, "($OldStoreThrew -and $KeepFlipPlanned)") {
+		t.Errorf("trigger must conjoin store-threw with the proven-flip verdict: %q", trigger)
+	}
+	if !strings.Contains(trigger, "$OldFlagsThrewOrig -or") {
+		t.Errorf("trigger must key the flags-threw leg on the pre-recovery marker: %q", trigger)
 	}
 	if strings.Contains(trigger, "$OldSni") {
 		t.Errorf("trigger must not decide from the raw $OldSni bit (defaulted when flags threw): %q", trigger)
@@ -1777,7 +1795,7 @@ func TestIISBindingUpdate_KeepOldPairResolutionAlgorithm(t *testing.T) {
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	const keepMigrate = "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"
 	triggerIdx := strings.Index(script, trigger)
 	keepMigrateIdx := strings.Index(script, keepMigrate)
@@ -1921,7 +1939,7 @@ func TestIISBindingUpdate_KeepOldPairStoreAdoption(t *testing.T) {
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	triggerIdx := strings.Index(script, trigger)
 	if triggerIdx < 0 {
 		t.Fatal("resolution trigger missing")
@@ -2656,7 +2674,12 @@ func TestIISBindingUpdate_FailsLoudOnHostileScanGetters(t *testing.T) {
 // applicationHost.config by parsed tuple (missing sslFlags attribute
 // = IIS default 0), fail loud when that read cannot prove them, and
 // only then re-seed $OldSni/$OldFlagsThrew for the proven seeds and
-// the $NewFlags derivation.
+// the $NewFlags derivation. The PRE-recovery marker $OldFlagsThrewOrig
+// is captured before the recovery and keys the $ResolveOldPair trigger
+// (#632 review F1), so flags-threw keeps still run the pre-mutation
+// old-pair resolution (proving the thumbprint/store) exactly as on
+// main, while the conflict checks keep using the recovered $OldSni via
+// the cleared $OldFlagsThrew.
 func TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow(t *testing.T) {
 	defer stubIISBindingManagementPath(22)()
 	var gotScript string
@@ -2683,6 +2706,9 @@ func TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow(t *testing.T) {
 		"$OldFlags = [int]$ofValue",
 		"$OldSni = (([int]$OldFlags -band 1) -ne 0)",
 		"$OldFlagsThrew = $false",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
+		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))",
+		"if ((-not $OldFlagsThrew) -and ($rpResolvedSni -ne $OldSni)) { $rpConflict = $true }",
 	} {
 		if !strings.Contains(gotScript, want) {
 			t.Errorf("update script missing %q (#632 old-flags XML recovery)", want)
@@ -2691,13 +2717,29 @@ func TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow(t *testing.T) {
 	if n := strings.Count(gotScript, "step = 'update-old-flags-resolution'"); n != 1 {
 		t.Errorf("update-old-flags-resolution Emit-Err steps = %d, want exactly 1 (#632)", n)
 	}
-	// Order pin: recovery runs after the $mine provenance reads and
-	// strictly before the $OldPairProven seed and the $NewFlags
-	// derivation, so neither ever consumes the fabricated default.
+	if n := strings.Count(gotScript, "$OldFlagsThrewOrig = $OldFlagsThrew"); n != 1 {
+		t.Errorf("pre-recovery $OldFlagsThrewOrig capture occurrences = %d, want exactly 1 (#632 review F1)", n)
+	}
+	// The recovered marker (not the pre-recovery one) gates the
+	// conflict check against the netsh-resolved SNI bit: the recovered
+	// XML value is observed, so a disagreement must still fail loud.
+	if strings.Contains(gotScript, "(-not $OldFlagsThrewOrig) -and ($rpResolvedSni") {
+		t.Error("resolution conflict check must use the recovered $OldFlagsThrew/$OldSni, not $OldFlagsThrewOrig (#632 review F1)")
+	}
+	// Order pin: the pre-recovery marker is captured after the $mine
+	// provenance reads and BEFORE the XML recovery clears
+	// $OldFlagsThrew; recovery itself runs after the provenance reads
+	// and strictly before the $OldPairProven seed, the $ResolveOldPair
+	// trigger and the $NewFlags derivation, so neither the seeds nor
+	// the derivation ever consume the fabricated default, and clearing
+	// the marker cannot suppress the resolution trigger.
 	steps := []struct{ name, needle string }{
 		{"provenance read", "$OldStoreThrew = [bool]$mine.cert_store_threw"},
+		{"pre-recovery marker capture", "$OldFlagsThrewOrig = $OldFlagsThrew"},
 		{"XML recovery gate", "if ($Protocol -eq 'https' -and $OldFlagsThrew) {"},
+		{"recovery clears marker", "$OldFlagsThrew = $false"},
 		{"proven seed", "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"},
+		{"resolution trigger", "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"},
 		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
 	}
 	prev := -1
