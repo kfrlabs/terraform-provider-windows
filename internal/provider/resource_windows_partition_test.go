@@ -2130,10 +2130,10 @@ func partition641Model(t *testing.T, info *winclient.PartitionInfo, keep windows
 	return m
 }
 
-func partition641GPTInfo(observedGPT, observedMBR string) *winclient.PartitionInfo {
+func partition641GPTInfo(observedGPT string) *winclient.PartitionInfo {
 	info := okPartitionInfo()
 	info.GptType = observedGPT
-	info.MbrType = observedMBR
+	info.MbrType = ""
 	return info
 }
 
@@ -2153,7 +2153,7 @@ func TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved(t *testing.
 
 	t.Run("gpt braced lowercase observed", func(t *testing.T) {
 		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
-		m := partition641Model(t, partition641GPTInfo(raw, ""), keepNull)
+		m := partition641Model(t, partition641GPTInfo(raw), keepNull)
 		want := partition641CanonGPT(t, raw)
 		if want != winclient.GPTBasicDataPartitionGUID {
 			t.Fatalf("canonicaliser sanity: CanonicalizeGPTType(%q) = %q, want well-known %q", raw, want, winclient.GPTBasicDataPartitionGUID)
@@ -2193,7 +2193,7 @@ func TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved(t *testing.
 	})
 
 	t.Run("empty observed both styles stays null", func(t *testing.T) {
-		m := partition641Model(t, partition641GPTInfo("", ""), keepNull)
+		m := partition641Model(t, partition641GPTInfo(""), keepNull)
 		if !m.GptType.IsNull() {
 			t.Errorf("gpt_type with empty observed and null keep must stay null, got %v", m.GptType)
 		}
@@ -2210,9 +2210,9 @@ func TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved(t *testing.
 func TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins(t *testing.T) {
 	t.Run("gpt alias converges identical to keep-null", func(t *testing.T) {
 		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
-		withNull := partition641Model(t, partition641GPTInfo(raw, ""),
+		withNull := partition641Model(t, partition641GPTInfo(raw),
 			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
-		withAlias := partition641Model(t, partition641GPTInfo(raw, ""),
+		withAlias := partition641Model(t, partition641GPTInfo(raw),
 			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
 		want := partition641CanonGPT(t, "basic_data")
 		if !withAlias.GptType.Equal(types.StringValue(want)) {
@@ -2245,7 +2245,7 @@ func TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins(t *testin
 		if wantKeep == wantObserved {
 			t.Fatalf("fixture sanity: keep and observed must differ, both %q", wantKeep)
 		}
-		m := partition641Model(t, partition641GPTInfo(observedRaw, ""),
+		m := partition641Model(t, partition641GPTInfo(observedRaw),
 			windowsPartitionModel{GptType: types.StringValue(keepGUID), MbrType: types.StringNull()})
 		if !m.GptType.Equal(types.StringValue(wantObserved)) {
 			t.Errorf("gpt_type drift: got %v, want observed %q (configured %q must not be preserved)", m.GptType, wantObserved, wantKeep)
@@ -2271,7 +2271,7 @@ func TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins(t *testin
 // keep behaves as null, i.e. the observed value is projected.
 func TestPartitionModelFromInfo_Issue641_EmptyObservedPreservesKeep_UnknownProjectsObserved(t *testing.T) {
 	t.Run("gpt empty observed preserves canonicalised keep alias", func(t *testing.T) {
-		m := partition641Model(t, partition641GPTInfo("", ""),
+		m := partition641Model(t, partition641GPTInfo(""),
 			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
 		want := partition641CanonGPT(t, "basic_data")
 		if !m.GptType.Equal(types.StringValue(want)) {
@@ -2290,7 +2290,7 @@ func TestPartitionModelFromInfo_Issue641_EmptyObservedPreservesKeep_UnknownProje
 
 	t.Run("gpt unknown keep projects observed", func(t *testing.T) {
 		raw := "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
-		m := partition641Model(t, partition641GPTInfo(raw, ""),
+		m := partition641Model(t, partition641GPTInfo(raw),
 			windowsPartitionModel{GptType: types.StringUnknown(), MbrType: types.StringNull()})
 		want := partition641CanonGPT(t, raw)
 		if !m.GptType.Equal(types.StringValue(want)) {
@@ -2324,7 +2324,7 @@ func TestPartitionModelFromInfo_Issue641_MalformedObservedRawFallback(t *testing
 	}
 
 	t.Run("gpt malformed observed projects raw trimmed", func(t *testing.T) {
-		m := partition641Model(t, partition641GPTInfo("  "+badGPT+"  ", ""),
+		m := partition641Model(t, partition641GPTInfo("  "+badGPT+"  "),
 			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringNull()})
 		if m.GptType.IsNull() {
 			t.Fatalf("malformed observed gpt_type must not project null")
@@ -2346,7 +2346,7 @@ func TestPartitionModelFromInfo_Issue641_MalformedObservedRawFallback(t *testing
 	})
 
 	t.Run("gpt malformed observed wins over keep", func(t *testing.T) {
-		m := partition641Model(t, partition641GPTInfo(badGPT, ""),
+		m := partition641Model(t, partition641GPTInfo(badGPT),
 			windowsPartitionModel{GptType: types.StringValue("basic_data"), MbrType: types.StringNull()})
 		if m.GptType.IsNull() || m.GptType.ValueString() != badGPT {
 			t.Errorf("gpt_type = %v, want raw observed %q over canonicalised keep", m.GptType, badGPT)
