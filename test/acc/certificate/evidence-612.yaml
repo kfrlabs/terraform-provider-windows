@@ -1,37 +1,39 @@
 issue: 612
 resource: windows_certificate
 tier: A
-tested_commit: 163de8a547d2d50a6302f031c6fb5e7be2488976
-branch: fix/issue-612-2612282004
-run_id: "2612282012"
+tested_commit: d9896c4df3942436704c52995539c0c5cfbe748b
+branch: fix/issue-612-2612311428
+run_id: "2612311617"
 lab:
   controller: LAB 201 (172.18.122.201)
-  target: LAB 202 (172.18.122.202)
-  target_os: Windows Server 2025 Standard (LAB-WIN-01), PowerShell 5.1
-  terraform_version: not recorded in run wrapper (dev_overrides binary built from tested_commit)
-  setup_note: "LAB 202 verified read-only before use (2026-12-28 evening): sshd Running/Automatic, key auth OK from OpenChamber and provider handshake OK from LAB 201 (import + destroy sequence below); C: 40.6GB free, no CBS/WU reboot pending."
-  scenario: test/acc/certificate/regress-612-shared-key-destroy/ (lab copy; PEMs/thumbprints lab-generated)
+  target: LAB 203 (172.18.122.203)
+  target_os: null
+  terraform_version: "1.16.5"
 scenarios:
-  - {id: destroy-s-my-shared-kept, criterion: C2, status: pass, verified_on_202: true}
-  - {id: survivor-webhosting-signs, criterion: C2, status: pass, verified_on_202: true}
-  - {id: destroy-s-web-container-gone, criterion: C2, status: pass, verified_on_202: true}
-  - {id: destroy-unshared, criterion: C3, status: pass, verified_on_202: true}
-  - {id: destroy-keepkey-false, criterion: C3, status: pass, verified_on_202: true}
+  - {id: 01-c2a-cross-store-shared, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 02-c2b-distinct-thumbprints, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 09-c2d-distinct-name-cng-vs-legacy, criterion: C2-extra-F03-out-of-scope, status: fail, verified_on_203: false}
+  - {id: 03-c3-unshared-delete, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 04-c3-keepkey-false, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 05-guard-lifecycle, criterion: null, status: pass, verified_on_203: true}
+  - {id: 06-guard-idempotence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 07-c1-scan-fail-closed, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 08-c1-store-not-found-injection, criterion: C1, status: skipped, verified_on_203: false}
 criteria:
   - id: C1
     text: "Unit/script test: the rendered remove script contains the shared-key scan and the skip-with-warning branch before any Remove-CertificatePrivateKey call, and fails closed when the scan errors."
     tier: A
-    verdict: proven_unit
-    proof: "TestCertificateDelete_SharedKeyGuard (scan precedes Remove-CertificatePrivateKey in the rendered body, step=shared_key_scan fail-closed, $skipKeyDelete gate, shared_key payload) + TestParseCertificateDeleteResult_SharedKey in internal/winclient/certificate_client_impl_test.go; provider warning pinned by TestWindowsCertificateResource_Delete_SharedKeyKeptWarning. Distinct-container exemption restricted to CNG identities after final review (legacy-CSP deletion is modulus-global)."
+    verdict: proven_lab
+    proof: "Lab 07-c1-scan-fail-closed (run 2612311617, pass, verified_on_203 true): scan failure injected via registry ACL deny, destroy exit 1 with step=shared_key_scan, cert+key intact with sign/verify OK and TF state retained; after restore the destroy succeeds and deletes the unshared container. Lab 01/02 (pass, verified_on_203 true) assert the skip-with-warning branch on the host (destroy exits 0, warning names survivor, survivor still signs). Supporting unit/script pins pass in test_report.yaml: TestCertificateDelete_SharedKeyGuard and TestCertificateDelete_SharedKeyScanFailClosed612 (internal/winclient/certificate_client_impl_test.go) assert the scan and its Emit-Err/return precede both Remove-CertificatePrivateKey and $store.Remove (test_report is at parent d6989de; git diff d6989de..d9896c4 touches only that test file, implementation identical). Scenario 08-c1-store-not-found-injection is skipped/forbidden (documented, never executed) and is NOT counted as proof: the store_not_found/not_found classification threading is unit-proven only (behavioural legs of TestCertificateDelete_SharedKeyScanFailClosed612). C1 as written requires fail-closed when the scan errors, generically; that host behaviour is proven by lab 07."
   - id: C2
     text: "Lab: import two certificates sharing one key pair into LocalMachine\\My (and a variant across My/WebHosting); destroy one with delete_private_key = true; the other still reports has_private_key = true and can sign/decrypt; destroy the second and the key container is then actually gone."
     tier: A
-    verdict: not_proven
-    proof: "Cross-store variant EXECUTED on LAB 202 via LAB 201 Terraform: same certificate (thumbprint 4A8BFCBD...416F) in LocalMachine\\My + LocalMachine\\WebHosting backed by one shared CNG container (identical UniqueName e9f2fe6f..._30a0d9a2-... probed host-side). destroy s_my exit 0 with warning 'Private key kept on destroy: still in use (...|LocalMachine|WebHosting)'; WebHosting entry then HasPrivateKey=True and RSA sign/verify round-trip True; destroy s_web exit 0 without warning; CngKey.Open(same UniqueName) then throws (container gone); both stores show 0 tfacc612 certs. NOT proven: the distinct-thumbprint renewal-overlap shape (two different certificates sharing one container in My/My) — no fixture generator available on LAB 202 (PowerShell 5.1 has no CertificateRequest assembly, no openssl); mechanism identical (pubkey+identity scan) but not lab-executed as a distinct-thumbprint pair."
+    verdict: proven_lab
+    proof: "Lab 01-c2a-cross-store-shared (pass, verified_on_203 true): same certificate/container in LocalMachine/My and LocalMachine/WebHosting; destroy of the My entry exits 0 with the private-key-kept warning naming the survivor thumbprint, survivor in WebHosting still keyed (unique-name match) and sign/verify OK; destroy of the WebHosting entry exits 0 without the kept warning, VERIFY_OK both stores absent and container gone. Lab 02-c2b-distinct-thumbprints (pass, verified_on_203 true): two distinct thumbprints sharing one container in LocalMachine/My; destroy A exits 0 warning naming B, B still keyed (unique-name match) and sign/verify OK; destroy B exits 0, VERIFY_OK distinct pair gone and shared container gone. Out-of-scope residual, explicitly NOT counted for or against C2: scenario 09-c2d-distinct-name-cng-vs-legacy has status fail in this run (listed above, not hidden) - its first leg passed (destroy target kept both containers, warned naming the survivor, survivor keyed and sign/verify OK) but destroy-survivor-last failed with [key_delete_failed] (findings.yaml F03, provider_bug, high). Per findings.yaml F03 scope_verdict, F03 is OUT of C1-C3 as written: 09 is the reviewer-added distinct-physical-containers (genuine X vs legacy Y, same keypair, plus same-modulus orphan X) shape, whereas C2 text describes the one-container shapes proven by 01 and 02; F03 is also assessed there as pre-existing on base fc2b030 and tracked separately (regress-F03)."
   - id: C3
     text: "Lab: destroying a certificate whose key is not shared still deletes the key container (no regression to orphaned keys), and delete_private_key = false behaviour is unchanged."
     tier: A
-    verdict: proven_unit
-    proof: "Lab: unshared destroy exit 0, certificate absent both stores (post-state checks); keepkey (delete_private_key=false) destroy exit 0, certificate absent. Container-file-level proof for the unshared delete shares the C2 s_web evidence (CngKey.Open throws for the shared container after last-survivor destroy; %ProgramData%\\Microsoft\\Crypto\\Keys listing empty on this host). Retention of the keepkey container was NOT directly observed (its UniqueName was not captured pre-destroy and the Keys directory listing is empty on this host) — the false path is untouched by this change (scan/skip gated on $deleteKey) and unit-pinned, hence proven_unit not proven_lab."
-closes_allowed: false
-leftovers: ["LocalMachine\\WebHosting store on LAB 202 (created empty by the fixture via X509Store.Add; no certificates remain in it)", "run folder C:\\lab\\terraform-windows-test\\acc\\certificate\\2612282012 on LAB 201 (logs + scenario copy, own run_id)"]
+    verdict: proven_lab
+    proof: "Lab 03-c3-unshared-delete (pass, verified_on_203 true): destroy of the unshared certificate exits 0 without a kept warning, VERIFY_OK certificate gone and container deleted (captured UniqueName). Lab 04-c3-keepkey-false (pass, verified_on_203 true): delete_private_key = false set in configuration, pre-destroy certificate keyed with unique-name match, destroy exits 0, VERIFY_OK certificate gone but container RETAINED (captured UniqueName; removed only by the scenario cleanup)."
+closes_allowed: true
+leftovers: []

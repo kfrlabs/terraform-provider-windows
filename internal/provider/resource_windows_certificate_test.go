@@ -1503,6 +1503,26 @@ func TestWindowsCertificateResource_Delete_NotFound_Idempotent(t *testing.T) {
 	}
 }
 
+// #612: a not_found-classified shared-key scan failure (step=
+// shared_key_scan) must fail closed, not take the idempotent
+// already-gone return above: nothing was deleted, so dropping state
+// would silently lose the certificate and its possibly-shared key.
+// Genuine absence (no scan step) stays a no-op (previous test).
+func TestWindowsCertificateResource_Delete_SharedKeyScanNotFound_FailsClosed(t *testing.T) {
+	fc := &fakeCertificateClient{deleteErr: winclient.NewCertificateError(
+		winclient.CertificateErrorNotFound, "unable to enumerate certificate stores", nil,
+		map[string]string{"step": "shared_key_scan"})}
+	r := &windowsCertificateResource{certs: fc}
+	state := certState(t, map[string]tftypes.Value{
+		"id": tftypes.NewValue(tftypes.String, "LocalMachine/My/A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"),
+	})
+	resp := &resource.DeleteResponse{State: tfsdk.State{Schema: windowsCertificateSchemaDefinition(context.Background())}}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("shared-key scan failure classified not_found must fail closed, got no error: %v", certDiagSummaries(resp.Diagnostics))
+	}
+}
+
 func TestWindowsCertificateResource_Delete_PermissionDenied(t *testing.T) {
 	fc := &fakeCertificateClient{deleteErr: winclient.NewCertificateError(
 		winclient.CertificateErrorAccessDenied, "access denied", nil, nil)}
