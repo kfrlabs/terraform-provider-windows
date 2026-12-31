@@ -826,6 +826,62 @@ func TestVolumeImportState_EmptyID(t *testing.T) {
 	}
 }
 
+// #643: a protected volume refused by Lookup (protected_storage) must
+// surface as an import diagnostic and adopt no state, for both the drive
+// letter (C:) and UniqueId coordinates.
+func TestVolumeImportState_ProtectedStorage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		id     string
+		letter string // expected fake lookup drive letter, "" for UniqueId mode
+	}{
+		{"letter C", "C:", "C"},
+		{"unique_id", `\\?\Volume{99999999-8888-7777-6666-555555555555}\`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeVolumeClient{
+				lookupErr: winclient.NewVolumeError(winclient.VolumeErrorProtected,
+					"Refusing to look up protected storage: the hosting partition could not be determined.",
+					nil, map[string]string{
+						"unique_id": `\\?\Volume{99999999-8888-7777-6666-555555555555}\`,
+						"reason":    "hosting partition could not be determined",
+					}),
+			}
+			r := &windowsVolumeResource{volumes: fake}
+			schemaDef := windowsVolumeSchemaDefinition(context.Background())
+			resp := &resource.ImportStateResponse{
+				State: tfsdk.State{Schema: schemaDef, Raw: volumeObj(nil)},
+			}
+			r.ImportState(context.Background(), resource.ImportStateRequest{ID: tc.id}, resp)
+			if !resp.Diagnostics.HasError() {
+				t.Fatal("import of a protected volume must error")
+			}
+			joined := strings.Join(diagDetails(resp.Diagnostics), "\n")
+			for _, want := range []string{"protected_storage", "hosting partition could not be determined"} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("diagnostic must carry %q, got: %s", want, joined)
+				}
+			}
+			if len(fake.calls) != 1 || fake.calls[0] != "lookup" {
+				t.Errorf("expected a single lookup call, calls=%v", fake.calls)
+			}
+			if tc.letter != "" && fake.lookupLookup.DriveLetter != tc.letter {
+				t.Errorf("letter import should look up by letter %q, got %+v", tc.letter, fake.lookupLookup)
+			}
+			if tc.letter == "" && fake.lookupLookup.UniqueID != tc.id {
+				t.Errorf("UniqueId import should look up by UniqueId %q, got %+v", tc.id, fake.lookupLookup)
+			}
+			var m windowsVolumeModel
+			if d := resp.State.Get(context.Background(), &m); d.HasError() {
+				t.Fatalf("State.Get: %v", d)
+			}
+			if !m.ID.IsNull() || !m.PartitionID.IsNull() {
+				t.Errorf("protected import must adopt no state, got id=%v partition_id=%v", m.ID, m.PartitionID)
+			}
+		})
+	}
+}
+
 func TestVolumeImportState_NotFound(t *testing.T) {
 	fake := &fakeVolumeClient{
 		lookupErr: winclient.NewVolumeError(winclient.VolumeErrorNotFound, "gone", nil, nil),

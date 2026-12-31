@@ -74,7 +74,9 @@ var runVolumePowerShell = func(ctx context.Context, c *Client, script string) (s
 // psPartitionFunctions (partition.go). Format scripts are:
 // psStorageHeader + disk selector vars + psDiskFunctions +
 // psPartitionFunctions + psVolumeFunctions + one op body; read/label/lookup
-// scripts skip the disk selector vars (they never resolve a disk).
+// scripts skip the disk selector vars (the label and lookup bodies resolve
+// the hosting disk by number from the volume's partition for the
+// protected-storage guard; the read body resolves no disk at all).
 //
 // Resolve-VolumeFromPartition pipes the resolved partition to Get-Volume. An
 // unformatted partition has no volume (Get-Volume throws "No MSFT_Volume
@@ -172,7 +174,9 @@ func volumeFormatScript(diskUniqueID, body string) string {
 
 // volumeDirectScript concatenates the shared prelude, the volume function
 // library (disk/partition resolution is included for the format-adjacent
-// bodies that need it, but no selector vars: reads never resolve a disk)
+// bodies that need it, but no selector vars: the read body resolves no
+// disk, while the label and lookup bodies resolve the hosting partition
+// and disk from the volume for the protected-storage guard)
 // and one op body into a complete script.
 func volumeDirectScript(body string) string {
 	return psStorageHeader + "\n" + psDiskFunctions + "\n" + psPartitionFunctions + "\n" + psVolumeFunctions + "\n" + body + "\n"
@@ -268,6 +272,15 @@ const psVolumeFormatBody = `
 // psVolumeReadBody reads one volume by UniqueId. A missing volume — or a
 // present but unformatted one (null/RAW/Unknown file system) — is a
 // not_found the Go layer swallows to (nil, nil).
+//
+// Deliberately NO protected-storage guard here (#643): Read is the purely
+// observational refresh of an already-adopted resource and applies no
+// mutation, while Format and SetLabel refuse protected volumes themselves.
+// Keeping Read lenient lets a protected volume imported before Lookup
+// started refusing it (#643) still refresh and be removed gracefully —
+// Delete is state-only, so destroy exits via state without any remote call
+// — instead of bricking every plan/refresh until manual state surgery.
+// New adoptions are refused at Lookup (import), not here.
 const psVolumeReadBody = `
 & {
   try { Update-HostStorageCache -ErrorAction Stop } catch { }
@@ -373,6 +386,17 @@ const psVolumeLabelBody = `
 // not_found; several label matches are an unknown error (the volume
 // vocabulary has no ambiguous kind); an unformatted match reads as
 // not_found, like Read.
+//
+// After the existence/formatted checks (mirroring psVolumeLabelBody), the
+// hosting partition and disk are resolved from the volume and the
+// protected-storage guards refuse boot/system/EFI/MSR/recovery/pagefile
+// placement fail-closed before anything is emitted: Lookup backs both
+// resource import and the windows_volume data source, so a protected volume
+// (e.g. C:) can never be adopted (#643). If the hosting partition or disk
+// cannot be determined, the lookup fails closed with protected_storage,
+// exactly as the label body does, rather than emitting a volume whose
+// placement is unknown. The guard message shape and context keys
+// (unique_id = the volume's UniqueId, reason) mirror the label body.
 const psVolumeLookupBody = `
 & {
   try { Update-HostStorageCache -ErrorAction Stop } catch { }
@@ -415,6 +439,38 @@ const psVolumeLookupBody = `
   }
   if ((Test-VolumeFormatted $v) -eq '') {
     Emit-Err 'not_found' ('The matched volume is not formatted (its file system is null or RAW).') @{ mode = $lookupMode; value = $lookupValue }
+    return
+  }
+  $part = $null
+  try {
+    $part = Get-Partition -Volume $v -ErrorAction Stop
+  } catch {
+    Emit-Err 'protected_storage' ('Refusing to look up protected storage: the hosting partition could not be determined.') @{ unique_id = [string]$v.UniqueId; reason = 'hosting partition could not be determined' }
+    return
+  }
+  if ($null -eq $part) {
+    Emit-Err 'protected_storage' ('Refusing to look up protected storage: the hosting partition could not be determined.') @{ unique_id = [string]$v.UniqueId; reason = 'hosting partition could not be determined' }
+    return
+  }
+  $gdisk = $null
+  try {
+    $gdisk = Get-Disk -Number ([int]$part.DiskNumber) -ErrorAction Stop
+  } catch {
+    Emit-Err 'protected_storage' ('Refusing to look up protected storage: the hosting disk could not be determined.') @{ unique_id = [string]$v.UniqueId; reason = 'hosting disk could not be determined' }
+    return
+  }
+  if ($null -eq $gdisk) {
+    Emit-Err 'protected_storage' ('Refusing to look up protected storage: the hosting disk could not be determined.') @{ unique_id = [string]$v.UniqueId; reason = 'hosting disk could not be determined' }
+    return
+  }
+  $reason = Test-DiskProtected $gdisk
+  if ($reason -ne '') {
+    Emit-Err 'protected_storage' ('Refusing to manage protected storage: ' + $reason + '.') @{ unique_id = [string]$v.UniqueId; reason = $reason }
+    return
+  }
+  $preason = Test-PartitionProtected $part
+  if ($preason -ne '') {
+    Emit-Err 'protected_storage' ('Refusing to manage a protected partition: ' + $preason + '.') @{ unique_id = [string]$v.UniqueId; reason = $preason }
     return
   }
   Emit-OK (ConvertTo-VolumeJson $v)
@@ -655,6 +711,11 @@ func (c *VolumeClient) Format(ctx context.Context, opts VolumeFormatOptions) (*V
 
 // Read returns the observed state of the volume with the given UniqueId, or
 // (nil, nil) when it is gone or unformatted (null/RAW file system).
+//
+// Read deliberately applies no protected-storage guard (see
+// psVolumeReadBody): a protected volume adopted before Lookup refused them
+// can still refresh and be destroyed via the state-only Delete, while
+// Format and SetLabel keep refusing any mutation of it.
 func (c *VolumeClient) Read(ctx context.Context, uniqueID string) (*VolumeInfo, error) {
 	id, err := requireVolumeUniqueID("read volume", uniqueID)
 	if err != nil {
@@ -699,6 +760,15 @@ func (c *VolumeClient) SetLabel(ctx context.Context, uniqueID, label string) (*V
 // Lookup resolves exactly one lookup coordinate (drive letter, UniqueId or
 // exact label) to its observed state for imports and the data source. Zero
 // matches are a not_found error; several label matches are an unknown error.
+//
+// Lookup is the adoption path, so it refuses protected storage fail-closed
+// (#643): the hosting partition and disk are resolved from the matched
+// volume and Test-DiskProtected / Test-PartitionProtected run before the
+// volume is emitted. A protected volume (boot/system/EFI/MSR/recovery/
+// pagefile, or one whose hosting partition/disk cannot be determined) is a
+// protected_storage error — for every lookup coordinate — so neither
+// resource import nor the data source can adopt or reference it into state.
+// Plain Read stays lenient by design (see Read).
 func (c *VolumeClient) Lookup(ctx context.Context, lookup VolumeLookup) (*VolumeInfo, error) {
 	if err := lookup.Validate(); err != nil {
 		return nil, err

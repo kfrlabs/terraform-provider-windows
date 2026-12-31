@@ -165,7 +165,10 @@ const (
 
 	// VolumeErrorProtected is returned when the hosting disk or partition is
 	// protected: boot, system, EFI, MSR, recovery, pagefile-backed, or its
-	// placement could not be determined (fail closed).
+	// placement could not be determined (fail closed). Format, SetLabel and
+	// Lookup return it; Read deliberately never does (see the Read contract
+	// below) so an already-adopted protected volume can still be destroyed
+	// via the state-only Delete.
 	VolumeErrorProtected = "protected_storage"
 
 	// VolumeErrorUnsupportedFileSystem is returned when the configured file
@@ -304,9 +307,13 @@ type VolumeFormatOptions struct {
 // VolumeLookup selects one volume without managing it: exactly one of the
 // three coordinates must be set (enforced by the data source schema via
 // ExactlyOneOf and re-checked defensively here). UniqueID is the Get-Volume
-// UniqueId, DriveLetter a single letter A-Z (C is allowed: reads never
-// change the volume), FileSystemLabel an exact (case-insensitive) label;
-// several label matches are an unknown error listing the count.
+// UniqueId, DriveLetter a single letter A-Z (the letter C is syntactically
+// valid input, but the system volume it denotes is protected storage and
+// Lookup refuses it host-side), FileSystemLabel an exact (case-insensitive)
+// label; several label matches are an unknown error listing the count.
+// Lookup backs both resource import and the data source, and refuses
+// protected volumes fail-closed with VolumeErrorProtected (#643), so no
+// adoption path can bring a protected volume into state.
 type VolumeLookup struct {
 	// UniqueID is the Get-Volume UniqueId.
 	UniqueID string
@@ -352,8 +359,9 @@ func (l VolumeLookup) Validate() error {
 
 // NormalizeVolumeDriveLetter canonicalises a lookup drive letter: surrounding
 // whitespace and a trailing colon are dropped and the remainder is
-// upper-cased. Any single letter A-Z is accepted — including C, which the
-// partition resource rejects for writes but which is safe to read here.
+// upper-cased. Any single letter A-Z is accepted syntactically — including
+// C, whose system volume the host-side protected-storage guard in Lookup
+// then refuses (#643); this helper validates spelling only.
 func NormalizeVolumeDriveLetter(raw string) (string, error) {
 	letter := strings.ToUpper(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), ":")))
 	if len(letter) != 1 || letter[0] < 'A' || letter[0] > 'Z' {
@@ -430,7 +438,13 @@ type WindowsVolumeClient interface {
 
 	// Read returns the observed state of the volume with the given UniqueId,
 	// or (nil, nil) when it is gone or unformatted (null/RAW file system —
-	// the resource handler then drops the resource from state).
+	// the resource handler then drops the resource from state). Read
+	// deliberately applies no protected-storage guard: it is the purely
+	// observational refresh of an already-adopted resource, and keeping it
+	// lenient lets a protected volume imported before Lookup refused them
+	// still refresh and be destroyed via the state-only Delete (graceful
+	// exit without manual state surgery). Format and SetLabel still refuse
+	// any mutation of a protected volume, and Lookup refuses new adoptions.
 	Read(ctx context.Context, uniqueID string) (*VolumeInfo, error)
 
 	// SetLabel changes the volume label via Set-Volume and returns the
@@ -440,6 +454,9 @@ type WindowsVolumeClient interface {
 	// Lookup resolves exactly one lookup coordinate (drive letter, UniqueId
 	// or exact label) to its observed state for imports and the data
 	// source. Zero matches are a not_found error; several label matches are
-	// an unknown error.
+	// an unknown error. A protected volume (boot/system/EFI/MSR/recovery/
+	// pagefile, or one whose hosting partition/disk cannot be determined —
+	// fail closed) is a protected_storage error, for every coordinate, so
+	// neither import nor the data source adopts it (#643).
 	Lookup(ctx context.Context, lookup VolumeLookup) (*VolumeInfo, error)
 }

@@ -111,7 +111,13 @@ func windowsVolumeSchemaDefinition(ctx context.Context) schema.Schema {
 			"`<disk_unique_id>|<offset>` on MBR). Formatting destroys the partition's data: a partition " +
 			"that already carries a file system is refused with `already_formatted` unless " +
 			"`allow_format_existing` is set, and the boot/system/EFI/MSR/recovery/pagefile guard fails " +
-			"closed with `protected_storage`.\n\n" +
+			"closed with `protected_storage` (including when the hosting partition or disk cannot be " +
+			"determined). Importing a protected volume — by UniqueId or by drive " +
+			"letter, including the system drive — is likewise refused with `protected_storage` and " +
+			"leaves no state entry. Plain refresh of a protected volume imported before that refusal " +
+			"existed stays readable so the entry can still be destroyed (Delete is state-only) and " +
+			"removed from state gracefully; mutating it remains refused (format and label fail with " +
+			"`protected_storage`).\n\n" +
 			"Deleting the resource only drops the adoption from state and makes no remote call: the " +
 			"volume and its data are left exactly as they are (volumes are never unformatted). Consider " +
 			"`lifecycle { prevent_destroy = true }` for volumes holding data.\n\n" +
@@ -654,6 +660,14 @@ func (r *windowsVolumeResource) Create(ctx context.Context, req resource.CreateR
 // state. The file system keeps the prior spelling while canonically
 // equivalent (F01); label and allocation unit size surface the observed
 // values on any difference so external drift diffs on the next plan (F03).
+//
+// Read deliberately applies no protected-storage guard (#643): it is the
+// purely observational refresh, and keeping it lenient lets a protected
+// volume imported before Lookup started refusing protected volumes still
+// refresh and be destroyed via the state-only Delete (graceful exit instead
+// of bricking every plan until manual state surgery). New adoptions are
+// refused at ImportState/Lookup, and Format/SetLabel keep refusing any
+// mutation of a protected volume.
 func (r *windowsVolumeResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state windowsVolumeModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -765,7 +779,11 @@ func (r *windowsVolumeResource) Delete(ctx context.Context, req resource.DeleteR
 // ImportState adopts an existing volume by its UniqueId or by drive letter
 // ("E" or "E:"). The hosting partition_id is resolved host-side from the
 // volume, so the required input repopulates without the operator looking it
-// up.
+// up. A protected volume (boot/system/EFI/MSR/recovery/pagefile, or one
+// whose hosting partition/disk cannot be determined — fail closed) is
+// refused with protected_storage by the shared Lookup guard and leaves no
+// state entry (#643; a pre-existing protected entry can still be refreshed
+// and destroyed, see Read/Delete).
 func (r *windowsVolumeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	kind, value, err := winclient.ResolveVolumeImportID(req.ID)
 	if err != nil {

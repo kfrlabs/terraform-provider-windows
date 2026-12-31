@@ -67,6 +67,23 @@ func volumeErr(t *testing.T, kind, msg string) string {
 	return string(b) + "\n"
 }
 
+// volumeErrWithContext is volumeErr carrying a script-supplied diagnostic
+// context, mirroring the context keys the protected-storage guards emit
+// (unique_id + reason).
+func volumeErrWithContext(t *testing.T, kind, msg string, ctx map[string]string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"ok":      false,
+		"kind":    kind,
+		"message": msg,
+		"context": ctx,
+	})
+	if err != nil {
+		t.Fatalf("marshal err: %v", err)
+	}
+	return string(b) + "\n"
+}
+
 func fakeVolumeData() map[string]any {
 	return map[string]any{
 		"unique_id":            `\\?\Volume{11111111-2222-3333-4444-555555555555}\`,
@@ -300,7 +317,7 @@ func TestNormalizeVolumeDriveLetter_Table(t *testing.T) {
 		{"e", "E", false},
 		{"E:", "E", false},
 		{"  e:  ", "E", false},
-		{"C", "C", false}, // C is allowed: reads never change the volume
+		{"C", "C", false}, // C is syntactically valid here; the host Lookup guard refuses protected volumes (#643)
 		{"c:", "C", false},
 		{"A", "A", false},
 		{"Z", "Z", false},
@@ -899,6 +916,331 @@ func TestVolumeLookup_AmbiguousLabel_Unknown(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "2 volumes") {
 		t.Errorf("message should carry the match count: %s", err.Error())
+	}
+}
+
+// #643: Lookup is the adoption path (resource import + data source), so a
+// protected volume must be refused with protected_storage for every lookup
+// coordinate. The fake transport only emits the protected envelope when the
+// captured script actually carries the lookup body's guard calls — if the
+// guards regress out of psVolumeLookupBody the stub returns a success
+// envelope instead and the typed-error assertions below fail. The envelope
+// shapes mirror the script's real Emit-Err payloads (disk guard, partition
+// guard, and the fail-closed hosting partition/disk resolution failures).
+func TestVolumeLookup_ProtectedStorage(t *testing.T) {
+	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
+	cases := []struct {
+		name     string
+		lookup   VolumeLookup
+		wantMode string
+		message  string
+		reason   string
+	}{
+		{
+			name:     "letter C disk protected",
+			lookup:   VolumeLookup{DriveLetter: "C"},
+			wantMode: "$lookupMode = 'letter'",
+			message:  "Refusing to manage protected storage: the disk is the boot disk.",
+			reason:   "the disk is the boot disk",
+		},
+		{
+			name:     "unique_id partition protected",
+			lookup:   VolumeLookup{UniqueID: cUID},
+			wantMode: "$lookupMode = 'unique_id'",
+			message:  "Refusing to manage a protected partition: the partition is the system partition.",
+			reason:   "the partition is the system partition",
+		},
+		{
+			name:     "label hosting partition undeterminable fails closed",
+			lookup:   VolumeLookup{FileSystemLabel: "SYSTEM"},
+			wantMode: "$lookupMode = 'label'",
+			message:  "Refusing to look up protected storage: the hosting partition could not be determined.",
+			reason:   "hosting partition could not be determined",
+		},
+		{
+			name:     "letter hosting disk undeterminable fails closed",
+			lookup:   VolumeLookup{DriveLetter: "C:"},
+			wantMode: "$lookupMode = 'letter'",
+			message:  "Refusing to look up protected storage: the hosting disk could not be determined.",
+			reason:   "hosting disk could not be determined",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured string
+			restore := stubVolumeRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+				captured = script
+				if !strings.Contains(script, psVolumeLookupBody) ||
+					!strings.Contains(script, "Test-DiskProtected $gdisk") ||
+					!strings.Contains(script, "Test-PartitionProtected $part") {
+					// Without the guard calls in the body the host
+					// would emit the volume; surfacing that success
+					// makes a guard regression fail loudly here.
+					return volumeOK(t, fakeVolumeData()), "", nil
+				}
+				return volumeErrWithContext(t, "protected_storage", tc.message, map[string]string{
+					"unique_id": cUID,
+					"reason":    tc.reason,
+				}), "", nil
+			})
+			defer restore()
+			f := NewVolumeClient(newVolumeTestClient(t))
+			info, err := f.Lookup(context.Background(), tc.lookup)
+			if info != nil {
+				t.Errorf("protected lookup must return no adopted volume, got %+v", info)
+			}
+			if !IsVolumeError(err, VolumeErrorProtected) {
+				t.Fatalf("expected protected_storage, got %v", err)
+			}
+			if !errors.Is(err, ErrVolumeProtected) {
+				t.Errorf("errors.Is(ErrVolumeProtected) should match, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.message) {
+				t.Errorf("error should carry the guard message %q, got: %s", tc.message, err.Error())
+			}
+			var ve *VolumeError
+			if !errors.As(err, &ve) {
+				t.Fatalf("expected *VolumeError, got %T", err)
+			}
+			if ve.Kind != string(VolumeErrorProtected) {
+				t.Errorf("kind = %q, want %q", ve.Kind, VolumeErrorProtected)
+			}
+			if ve.Context["unique_id"] != cUID || ve.Context["reason"] != tc.reason {
+				t.Errorf("context = %v, want unique_id=%q reason=%q", ve.Context, cUID, tc.reason)
+			}
+			if !strings.Contains(captured, tc.wantMode) {
+				t.Errorf("captured script must carry mode %q", tc.wantMode)
+			}
+		})
+	}
+}
+
+// The lookup body itself (not the assembled script, which also carries the
+// Test-*Protected function definitions via psDiskFunctions /
+// psPartitionFunctions) must call both guards, resolve the hosting
+// partition/disk fail-closed, and do all of that before emitting the volume.
+func TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK(t *testing.T) {
+	body := psVolumeLookupBody
+	for _, want := range []string{
+		"Get-Partition -Volume $v",
+		"Get-Disk -Number ([int]$part.DiskNumber)",
+		"$reason = Test-DiskProtected $gdisk",
+		"$preason = Test-PartitionProtected $part",
+		"Refusing to look up protected storage: the hosting partition could not be determined.",
+		"Refusing to look up protected storage: the hosting disk could not be determined.",
+		"Refusing to manage protected storage: ",
+		"Refusing to manage a protected partition: ",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("psVolumeLookupBody must contain %q", want)
+		}
+	}
+	// The body calls the guards; it must not (re)define them.
+	for _, def := range []string{"function Test-DiskProtected", "function Test-PartitionProtected"} {
+		if strings.Contains(body, def) {
+			t.Errorf("psVolumeLookupBody must call, not define: %q", def)
+		}
+	}
+	// Fail-closed resolution: a catch plus a null check for each of the
+	// hosting partition and the hosting disk.
+	if n := strings.Count(body, "hosting partition could not be determined"); n != 4 {
+		t.Errorf("want 4 fail-closed partition mentions (2 messages + 2 reasons), got %d", n)
+	}
+	if n := strings.Count(body, "hosting disk could not be determined"); n != 4 {
+		t.Errorf("want 4 fail-closed disk mentions (2 messages + 2 reasons), got %d", n)
+	}
+	// Resolution and both guards run before the volume is emitted; the one
+	// Emit-OK in the body is the guarded success path at its end.
+	if n := strings.Count(body, "Emit-OK (ConvertTo-VolumeJson $v)"); n != 1 {
+		t.Fatalf("lookup body must emit exactly once, got %d", n)
+	}
+	emitOK := strings.Index(body, "Emit-OK (ConvertTo-VolumeJson $v)")
+	for _, marker := range []string{
+		"Get-Partition -Volume $v",
+		"Get-Disk -Number ([int]$part.DiskNumber)",
+		"Test-DiskProtected $gdisk",
+		"Test-PartitionProtected $part",
+	} {
+		idx := strings.Index(body, marker)
+		if idx < 0 || idx > emitOK {
+			t.Errorf("guard marker %q (index %d) must precede Emit-OK (index %d)", marker, idx, emitOK)
+		}
+	}
+	guardOrder := []string{"Get-Partition -Volume $v", "Get-Disk -Number ([int]$part.DiskNumber)", "Test-DiskProtected $gdisk", "Test-PartitionProtected $part"}
+	for i := 1; i < len(guardOrder); i++ {
+		if strings.Index(body, guardOrder[i-1]) > strings.Index(body, guardOrder[i]) {
+			t.Errorf("guard resolution out of order: %q must precede %q", guardOrder[i-1], guardOrder[i])
+		}
+	}
+	// Each guard/resolution Emit-Err must be followed by its own `return`
+	// (volume.go fail-closed partition/disk resolution, disk guard,
+	// partition guard). Without it, execution falls through to the
+	// trailing Emit-OK and the newest envelope shadows the guard error
+	// (extractLastJSONLine: newest ok wins), so the protected refusal
+	// would silently not happen on the host while the order pins above
+	// still passed. Pin this per site, not just in aggregate: the next
+	// token after each protected-storage Emit-Err line must be `return`,
+	// before the enclosing catch/if closes and before Emit-OK. Removing
+	// any single return makes the next token `}` and fails here.
+	const protectedEmit = "Emit-Err 'protected_storage'"
+	const wantProtectedEmits = 6 // 2x hosting-partition fail-closed, 2x hosting-disk fail-closed, disk guard, partition guard
+	if n := strings.Count(body, protectedEmit); n != wantProtectedEmits {
+		t.Errorf("want %d protected_storage Emit-Err guard/resolution sites, got %d", wantProtectedEmits, n)
+	}
+	searchFrom := 0
+	for site := 1; site <= wantProtectedEmits; site++ {
+		rel := strings.Index(body[searchFrom:], protectedEmit)
+		if rel < 0 {
+			t.Errorf("protected guard site %d: %q not found", site, protectedEmit)
+			break
+		}
+		idx := searchFrom + rel
+		rest := body[idx+len(protectedEmit):]
+		nl := strings.Index(rest, "\n")
+		if nl < 0 {
+			t.Errorf("protected guard site %d: Emit-Err line has no following line", site)
+			break
+		}
+		afterLine := rest[nl+1:]
+		trimmed := strings.TrimLeft(afterLine, " \t\r\n")
+		isReturn := strings.HasPrefix(trimmed, "return") &&
+			(len(trimmed) == len("return") || trimmed[len("return")] == ' ' || trimmed[len("return")] == '\t' ||
+				trimmed[len("return")] == '\r' || trimmed[len("return")] == '\n')
+		if !isReturn {
+			snippet := trimmed
+			if len(snippet) > 40 {
+				snippet = snippet[:40]
+			}
+			t.Errorf("protected guard site %d: Emit-Err must be followed by return before Emit-OK, next statement starts %q", site, snippet)
+		} else {
+			returnIdx := idx + len(protectedEmit) + nl + 1 + (len(afterLine) - len(trimmed))
+			if returnIdx > emitOK {
+				t.Errorf("protected guard site %d: return (index %d) must precede Emit-OK (index %d)", site, returnIdx, emitOK)
+			}
+		}
+		searchFrom = idx + len(protectedEmit)
+	}
+}
+
+// Unprotected lookup by UniqueId is unchanged by the guard (#643 / C1): the
+// success envelope still surfaces the volume and the script still queries by
+// UniqueId in unique_id mode.
+func TestVolumeLookup_ByUniqueID_Unprotected(t *testing.T) {
+	var captured string
+	restore := stubVolumeRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		captured = script
+		return volumeOK(t, fakeVolumeData()), "", nil
+	})
+	defer restore()
+	f := NewVolumeClient(newVolumeTestClient(t))
+	info, err := f.Lookup(context.Background(), VolumeLookup{UniqueID: `\\?\Volume{11111111-2222-3333-4444-555555555555}\`})
+	if err != nil {
+		t.Fatalf("unprotected Lookup err: %v", err)
+	}
+	if info == nil || info.UniqueID == "" || info.DriveLetter != "E" {
+		t.Errorf("unexpected info: %+v", info)
+	}
+	if !strings.Contains(captured, "$lookupMode = 'unique_id'") {
+		t.Errorf("lookup script must carry the unique_id mode: %s", captured)
+	}
+	if !strings.Contains(captured, "Get-Volume -UniqueId $lookupValue") {
+		t.Errorf("unique_id lookup must query by UniqueId: %s", captured)
+	}
+	if !strings.Contains(captured, psVolumeLookupBody) {
+		t.Error("assembled lookup script must embed the guarded lookup body verbatim")
+	}
+}
+
+// #643 / C3: Read is deliberately lenient — it refreshes an already-adopted
+// volume with no protected-storage guard, so a protected volume imported
+// before Lookup started refusing it can still refresh and be removed via the
+// state-only Delete. The assembled script still carries the guard function
+// definitions (volumeDirectScript embeds psDiskFunctions /
+// psPartitionFunctions), so the pin slices the read body const precisely:
+// the body must contain no guard calls and no hosting partition/disk
+// resolution, while the label and lookup bodies do.
+func TestVolumeReadBody_NoProtectedGuards(t *testing.T) {
+	body := psVolumeReadBody
+	for _, forbidden := range []string{
+		"Test-DiskProtected",
+		"Test-PartitionProtected",
+		"protected_storage",
+		"Get-Partition -Volume",
+		"Get-Disk",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("psVolumeReadBody must not contain %q (Read stays lenient by design, #643)", forbidden)
+		}
+	}
+	for _, want := range []string{"Get-Volume -UniqueId $volId", "Emit-OK (ConvertTo-VolumeJson $v)"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("psVolumeReadBody must still contain %q", want)
+		}
+	}
+	// Contrast pin: the sibling bodies that share the same direct-script
+	// assembly do carry the guards.
+	if !strings.Contains(psVolumeLookupBody, "Test-DiskProtected $gdisk") {
+		t.Error("contrast: psVolumeLookupBody must carry the disk guard call")
+	}
+	if !strings.Contains(psVolumeLabelBody, "Test-DiskProtected $gdisk") {
+		t.Error("contrast: psVolumeLabelBody must carry the disk guard call")
+	}
+}
+
+// Behavioural half of the Read leniency pin: a protected fixture (the C:
+// system volume shape, no label-managed data volume) read back through the
+// canned envelope still returns the volume — the Go layer applies no
+// letter-based refusal in Read.
+func TestVolumeRead_ProtectedFixture_Lenient(t *testing.T) {
+	data := fakeVolumeData()
+	data["drive_letter"] = "C"
+	data["file_system_label"] = ""
+	restore := stubVolumeRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		if !strings.Contains(script, psVolumeReadBody) {
+			return volumeErr(t, "unknown", "read body mismatch"), "", nil
+		}
+		return volumeOK(t, data), "", nil
+	})
+	defer restore()
+	f := NewVolumeClient(newVolumeTestClient(t))
+	info, err := f.Read(context.Background(), `\\?\Volume{99999999-8888-7777-6666-555555555555}\`)
+	if err != nil {
+		t.Fatalf("Read of a protected fixture must stay lenient (#643), got %v", err)
+	}
+	if info == nil {
+		t.Fatal("expected the protected fixture volume, got nil")
+	}
+	if info.DriveLetter != "C" {
+		t.Errorf("drive_letter = %q, want C (the protected system volume fixture)", info.DriveLetter)
+	}
+}
+
+// C3 preservation: the label path keeps refusing protected storage. The stub
+// gates the protected envelope on the label body's guard calls being present
+// in the assembled script, mirroring TestVolumeLookup_ProtectedStorage.
+func TestVolumeSetLabel_ProtectedStorage(t *testing.T) {
+	restore := stubVolumeRun(func(ctx context.Context, c *Client, script string) (string, string, error) {
+		if !strings.Contains(script, psVolumeLabelBody) ||
+			!strings.Contains(script, "Test-DiskProtected $gdisk") ||
+			!strings.Contains(script, "Test-PartitionProtected $part") {
+			return volumeOK(t, fakeVolumeData()), "", nil
+		}
+		return volumeErrWithContext(t, "protected_storage",
+			"Refusing to manage protected storage: the disk is the boot disk.",
+			map[string]string{"unique_id": `\\?\Volume{1}\`, "reason": "the disk is the boot disk"}), "", nil
+	})
+	defer restore()
+	f := NewVolumeClient(newVolumeTestClient(t))
+	_, err := f.SetLabel(context.Background(), `\\?\Volume{1}\`, "NOPE")
+	if !IsVolumeError(err, VolumeErrorProtected) {
+		t.Fatalf("expected protected_storage from SetLabel, got %v", err)
+	}
+	var ve *VolumeError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected *VolumeError, got %T", err)
+	}
+	if ve.Context["reason"] != "the disk is the boot disk" {
+		t.Errorf("context = %v, want reason %q", ve.Context, "the disk is the boot disk")
 	}
 }
 
