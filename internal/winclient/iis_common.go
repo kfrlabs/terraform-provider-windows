@@ -21,6 +21,7 @@ package winclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -266,6 +267,18 @@ const iisWriteMaxAttempts = 3
 // call only the lock-free runSiteEnvelope/runBindingEnvelope/
 // runAppPoolEnvelope/runAppPoolEnvelopeWithInput), so the order is a strict
 // partial order with no cycle.
+//
+// Lock-wait budgeting (F01/F02, #615 acceptance): providers create the
+// operation ctx (WithTimeout, 10m default) BEFORE the client call, so one
+// budget used to pay for queue time AND execution — a queued writer whose
+// holder parked ran its envelope on the seconds left after acquiring, and
+// timed out mid-write. iisLockGlobalWrite therefore captures the remaining
+// budget at runner entry, bounds only the wait by it, then hands the caller
+// a fresh execution context carrying the same budget (see that func). The
+// timeouts{} value becomes an execution budget with queue time extra;
+// worst-case wall time is ~wait(budget)+exec(budget), i.e. ~2x the
+// configured value. An explicit context.Canceled always aborts the wait
+// promptly regardless of the captured budget.
 var iisGlobalWriteLocks sync.Map // normalised host -> *sync.Mutex
 
 // iisGlobalWriteMutex returns the canonical global write mutex for host
@@ -285,17 +298,81 @@ func iisGlobalWriteMutex(host string) *sync.Mutex {
 // bounded, ctx-aware waiting: TryLock polling so a cancelled Terraform
 // operation never blocks past its deadline (mirror of iisBindingLockSite,
 // same 20 ms poll). The caller must call the returned unlock func (defer
-// unlock()). On ctx expiry returns ctx.Err() so the caller can wrap it in
-// its typed error kind.
-func iisLockGlobalWrite(ctx context.Context, host string) (func(), error) {
+// unlock()); unlock also cancels the returned execution context.
+//
+// Budgeting (F01/F02): the caller's remaining budget (time until the ctx
+// deadline, present in production because providers build the timeout ctx
+// before the client call) is captured HERE, at write-runner entry — the
+// runners call this first. The wait runs on a WithoutCancel-derived context
+// bounded by that captured budget. An explicit parent context.Canceled is
+// distinguished from DeadlineExceeded inside the poll and aborts the wait
+// promptly even with budget to spare; parent deadline expiry coincides
+// with wait-budget expiry and ends the wait as DeadlineExceeded. On
+// acquisition the caller gets a FRESH execCtx =
+// WithTimeout(WithoutCancel(ctx), capturedBudget), so queue time already
+// spent waiting does not consume the execution budget (envelope + retries
+// run on execCtx). Worst-case wall: wait(budget) + exec(budget) ≈ 2x the
+// timeouts{} value. With no deadline on ctx (unit tests, Background) there
+// is no budget to capture: the wait is unbounded except for explicit
+// cancellation, and execCtx is ctx itself (cancellation preserved as
+// before).
+//
+// On wait failure returns ctx.Err() (or the wait budget's
+// DeadlineExceeded) so the caller can wrap it in its typed error kind.
+func iisLockGlobalWrite(ctx context.Context, host string) (func(), context.Context, error) {
 	mu := iisGlobalWriteMutex(host)
+
+	// Capture the remaining budget at runner entry. Providers create the
+	// WithTimeout ctx before the client call, so this is the operation
+	// budget minus any pre-runner time (e.g. the binding ManagementPath
+	// probe, which runs before runBindingWrite by design).
+	budget, hasBudget := time.Duration(0), false
+	if deadline, ok := ctx.Deadline(); ok {
+		budget, hasBudget = time.Until(deadline), true
+	}
+
+	// Wait context: WithoutCancel strips the parent deadline/cancel, then
+	// the captured budget bounds the queue wait alone. Without a budget
+	// the wait context never fires and only explicit parent cancellation
+	// (polled below) ends the wait.
+	waitBase := context.WithoutCancel(ctx)
+	var waitCtx context.Context
+	var waitCancel context.CancelFunc
+	if hasBudget {
+		waitCtx, waitCancel = context.WithTimeout(waitBase, budget)
+	} else {
+		waitCtx, waitCancel = context.WithCancel(waitBase)
+	}
+	defer waitCancel()
+
 	for {
 		if mu.TryLock() {
-			return mu.Unlock, nil
+			// Fresh execution budget: queue time spent above does not
+			// consume it. unlock cancels execCtx so no timer leaks
+			// past the critical section.
+			execCtx := ctx
+			execCancel := context.CancelFunc(func() {})
+			if hasBudget {
+				execCtx, execCancel = context.WithTimeout(context.WithoutCancel(ctx), budget)
+			}
+			unlock := func() {
+				execCancel()
+				mu.Unlock()
+			}
+			return unlock, execCtx, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			if errors.Is(ctx.Err(), context.Canceled) {
+				// Explicit cancellation aborts promptly, budget or not.
+				return nil, nil, context.Canceled
+			}
+			return nil, nil, ctx.Err()
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			return nil, nil, waitCtx.Err()
 		case <-time.After(20 * time.Millisecond):
 		}
 	}

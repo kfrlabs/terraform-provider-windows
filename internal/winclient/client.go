@@ -543,20 +543,89 @@ func composeOneShotStdin(script, input string) io.Reader {
 // on timeout anyway (the envelope maps it to a timeout stage).
 const oneShotCancelGrace = 5 * time.Second
 
+// iisOneShotIdleTimeout is the idle-byte budget for IIS one-shot calls
+// (F01/F02, issue #615 acceptance): runOneShot aborts a call that emits no
+// byte on stdout or stderr for this long, instead of parking until the
+// operation deadline while holding the global IIS write lock (a binding
+// write that emitted only the 11-byte CLIXML prologue then silence parked a
+// full 10m budget and starved every queued writer).
+//
+// Justification for 60s: healthy IIS envelopes finish in seconds (bindings
+// 2-9s in passing cycles); the longest legitimate silent stretches in the
+// IIS scripts are a cold powershell.exe + WebAdministration import and the
+// bounded Start-Sleep loops (app-pool restart stabilisation 6x500ms,
+// binding Save sleeps of 500ms*attempt) — seconds, not tens of seconds. The
+// silent app-pool Start/Stop state enforcement emits no output but has no
+// sleep loop and completes in seconds when the host is alive; if it ever
+// exceeds this window it is indistinguishable from the stall this watchdog
+// exists to cut. 60s is therefore >2x the in-lock heartbeat probe bound
+// (iisHeartbeatProbeTimeout, <=30s, whose own 30s ctx stays below this
+// window so the probe is governed by its own timeout), >> every observed
+// legitimate silence, and 10x below the 10m default operation deadline.
+//
+// Scoping is the safety property: this budget is carried in ctx and set
+// ONLY by the three IIS envelope runners (runBindingEnvelope,
+// runSiteEnvelope, runAppPoolEnvelope/runAppPoolEnvelopeWithInput). It is
+// never a runOneShot/run default, so the pinOneShot fallback serving every
+// other resource (windows_feature installs, Invoke-DscResource, winget —
+// legitimately silent for many minutes under 10-30m timeouts) is
+// untouched. The abort reuses the one-shot session.Close + grace path: the
+// session is per-call here, so #81/ADR-0010 persistent-session semantics
+// are preserved and no script exit/kill is ever injected.
+const iisOneShotIdleTimeout = 60 * time.Second
+
+// oneShotIdleTimeoutKey is the context key carrying the idle-byte budget
+// for runOneShot (mirror of timingProbeKey in envelope.go).
+type oneShotIdleTimeoutKey struct{}
+
+// withOneShotIdleTimeout returns a derived context carrying idle budget d
+// for the one-shot transport. A non-positive d disables the watchdog.
+func withOneShotIdleTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, oneShotIdleTimeoutKey{}, d)
+}
+
+// oneShotIdleTimeoutFromContext returns the idle budget carried by ctx, or
+// 0 when the caller set none (the overwhelmingly common case: every
+// non-IIS one-shot call, including the pinOneShot fallback).
+func oneShotIdleTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	d, _ := ctx.Value(oneShotIdleTimeoutKey{}).(time.Duration)
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
 // probeWriter counts remote bytes at the byte-read level for the F14
 // timingProbe (2026-12-12, campagne acc-cycles 2612120347, CYCLE=5): the
 // first Write stamps the first-byte transition and every Write accumulates
 // bytes_before_stall, so the timing survives even when runOneShot discards
 // its buffers on grace expiry. Diagnostic-only: the returned strings are
 // unchanged.
+//
+// When activity is non-nil (an idle watchdog is armed), every Write also
+// signals it non-blockingly: one pending signal is enough to reset the
+// timer, so a burst of writes coalesces instead of queueing.
 type probeWriter struct {
-	buf   io.Writer
-	probe *timingProbe
+	buf      io.Writer
+	probe    *timingProbe
+	activity chan struct{}
 }
 
 func (w *probeWriter) Write(p []byte) (int, error) {
 	if w.probe != nil && len(p) > 0 {
 		w.probe.markBytes(len(p))
+	}
+	if w.activity != nil && len(p) > 0 {
+		select {
+		case w.activity <- struct{}{}:
+		default:
+		}
 	}
 	return w.buf.Write(p)
 }
@@ -564,7 +633,10 @@ func (w *probeWriter) Write(p []byte) (int, error) {
 // runOneShot dials a fresh SSH connection, opens a session running the
 // fixed one-shot bootstrap command with the script piped on stdin, and
 // returns its stdout/stderr. Used when no pwsh.exe is available for the
-// persistent session.
+// persistent session. When ctx carries an idle budget (see
+// iisOneShotIdleTimeout, set only by the IIS envelope runners) a silent
+// peer is aborted through the same session.Close + grace path as ctx
+// expiry, with a DeadlineExceeded-derived error.
 func (c *Client) runOneShot(ctx context.Context, script, secret string) (string, string, error) {
 	client, localAddr, err := c.dial(ctx)
 	if err != nil {
@@ -608,11 +680,23 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	if probe != nil {
 		probe.markRequestWritten("oneshot")
 	}
+	// Idle-byte watchdog (F01/F02): armed only when ctx carries a budget
+	// (the IIS envelope runners set iisOneShotIdleTimeout; see the const).
+	// The timer starts at markRequestWritten above and resets on every
+	// probeWriter Write on either stream. With no budget both channels
+	// stay nil and this select behaves exactly as before — the pinOneShot
+	// fallback for feature/DSC/winget ops, legitimately silent for many
+	// minutes, is never cut off by it.
+	idleTimeout := oneShotIdleTimeoutFromContext(ctx)
+	var activity chan struct{}
+	if idleTimeout > 0 {
+		activity = make(chan struct{}, 1)
+	}
 	stdoutW := io.Writer(&stdout)
 	stderrW := io.Writer(&stderr)
-	if probe != nil {
-		stdoutW = &probeWriter{buf: &stdout, probe: probe}
-		stderrW = &probeWriter{buf: &stderr, probe: probe}
+	if probe != nil || activity != nil {
+		stdoutW = &probeWriter{buf: &stdout, probe: probe, activity: activity}
+		stderrW = &probeWriter{buf: &stderr, probe: probe, activity: activity}
 	}
 	session.Stdout = stdoutW
 	session.Stderr = stderrW
@@ -621,8 +705,22 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	done := make(chan error, 1)
 	go func() { done <- session.Run(oneShotCommand()) }()
 
-	select {
-	case <-ctx.Done():
+	var idleTimer *time.Timer
+	var idleC <-chan time.Time
+	if idleTimeout > 0 {
+		idleTimer = time.NewTimer(idleTimeout)
+		defer idleTimer.Stop()
+		idleC = idleTimer.C
+	}
+
+	// abort tears the per-call session down exactly as the ctx.Done path
+	// always has (session.Close, then a bounded grace wait) and reports
+	// err. It is shared by ctx expiry and watchdog expiry so both surface
+	// identically downstream (a DeadlineExceeded-derived error maps to
+	// EnvelopeStageTimeout in runEnvelope, probe context intact). No
+	// replay happens here or in callers: a timed-out write's outcome is
+	// unknown and must not be retried (reads keep their F15 retry).
+	abort := func(err error) (string, string, error) {
 		_ = session.Close()
 		// Wait briefly for session.Run to return before reading the
 		// buffers: Run's internal copy goroutines may still be writing
@@ -632,7 +730,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		// command. done is buffered, so this is immediate if Run
 		// already finished. Run's own error is irrelevant here: after
 		// Close it only reports the teardown, while the caller needs
-		// the context error.
+		// the abort error.
 		//
 		// The wait is bounded by oneShotCancelGrace: a server that
 		// never closes the channel (orphaned remote process) must not
@@ -644,19 +742,43 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		defer timer.Stop()
 		select {
 		case <-done: //nolint:errcheck // receive synchronises with the copy goroutines; the value is intentionally discarded
-			return finish(ctx.Err())
+			return finish(err)
 		case <-timer.C:
-			return "", "", ctx.Err()
+			return "", "", err
 		}
-	case runErr := <-done:
-		if runErr != nil {
-			var exitErr *ssh.ExitError
-			if errors.As(runErr, &exitErr) {
-				return finish(fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus()))
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return abort(ctx.Err())
+		case <-idleC:
+			// Silence for the whole idle budget: the remote is parked
+			// (pre-execution stall or wedged script), not merely slow —
+			// any byte on either stream would have reset this timer.
+			return abort(fmt.Errorf("winclient: one-shot call idle (no remote byte) for %s: %w", idleTimeout, context.DeadlineExceeded))
+		case <-activity:
+			// Remote bytes arrived: restart the silence window. The
+			// timer is owned by this goroutine, so the standard
+			// Stop/drain/Reset sequence cannot race a concurrent fire.
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
 			}
-			return finish(fmt.Errorf("winclient: powershell run: %w", runErr))
+			idleTimer.Reset(idleTimeout)
+			continue
+		case runErr := <-done:
+			if runErr != nil {
+				var exitErr *ssh.ExitError
+				if errors.As(runErr, &exitErr) {
+					return finish(fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus()))
+				}
+				return finish(fmt.Errorf("winclient: powershell run: %w", runErr))
+			}
+			return finish(nil)
 		}
-		return finish(nil)
 	}
 }
 

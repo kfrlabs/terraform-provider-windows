@@ -289,6 +289,9 @@ func mapIISSiteKind(kind, _ string) IISSiteErrorKind {
 // read-only probe enriches the error context with `last_phase` (+
 // `phase_ts`); never a retry, never a stage/message/cause change.
 func (a *IISSiteClient) runSiteEnvelope(ctx context.Context, op, name, script string) (*psResponse, error) {
+	// Idle-byte watchdog (F01/F02): IIS one-shot calls only — this ctx
+	// value is what arms it in runOneShot (see iisOneShotIdleTimeout).
+	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
 	hbPrelude, hbFile := iisHeartbeatPrelude(op, name)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
@@ -345,8 +348,11 @@ func isSiteWriteFlake(ae *IISSiteError) bool {
 // F14 heartbeat worst case (2026-12-12): on an op timeout the envelope
 // runner issues one read-only phase-file probe (<=30 s on the same
 // transport) BEFORE this runner releases the lock, so a hung write can
-// retain the global mutex up to deadline + ~30 s; retained, never leaked
-// (the deferred unlock always runs).
+// retain the global mutex up to the execution deadline + ~30 s; retained,
+// never leaked (the deferred unlock always runs). Since F01/F02 the
+// execution deadline is the fresh execCtx budget and a silent envelope is
+// cut by the idle watchdog well before it, so the retained time is
+// watchdog-bounded in practice.
 //
 // Create is not idempotent across retries: a first attempt may pass
 // New-Item and then fail on a Set with the flake while the best-effort
@@ -361,7 +367,10 @@ func (a *IISSiteClient) runSiteWrite(
 	if a != nil && a.c != nil {
 		host = a.c.cfg.Host
 	}
-	unlock, lockErr := iisLockGlobalWrite(ctx, host)
+	// F01/F02 budgeting: execCtx carries a fresh copy of the budget
+	// captured at lock entry, so time queued behind other writers does not
+	// consume the execution budget (see iisLockGlobalWrite).
+	unlock, execCtx, lockErr := iisLockGlobalWrite(ctx, host)
 	if lockErr != nil {
 		return nil, NewIISSiteError(IISSiteErrorUnknown,
 			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock (IIS writes are serialised process-wide; retry with -parallelism=1 or raise the operation timeout via a timeouts = { create/update/delete } block)", op),
@@ -370,7 +379,7 @@ func (a *IISSiteClient) runSiteWrite(
 	defer unlock()
 	var flakeErr *IISSiteError
 	for attempt := 1; ; attempt++ {
-		resp, err := a.runSiteEnvelope(ctx, op, name, script)
+		resp, err := a.runSiteEnvelope(execCtx, op, name, script)
 		if err == nil {
 			return resp, nil
 		}
@@ -392,7 +401,7 @@ func (a *IISSiteClient) runSiteWrite(
 			return nil, err
 		}
 		select {
-		case <-ctx.Done():
+		case <-execCtx.Done():
 			return nil, err
 		case <-time.After(iisRetryBackoff(attempt)):
 		}

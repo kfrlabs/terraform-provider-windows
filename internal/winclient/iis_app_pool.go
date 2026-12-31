@@ -322,6 +322,9 @@ func mapIISAppPoolKind(kind, msg string) IISAppPoolErrorKind {
 // parsing failures become IISAppPoolErrorUnknown; timeouts keep their
 // operation-scoped message.
 func (a *IISAppPoolClient) runAppPoolEnvelope(ctx context.Context, op, name, script string) (*psResponse, error) {
+	// Idle-byte watchdog (F01/F02): IIS one-shot calls only — this ctx
+	// value is what arms it in runOneShot (see iisOneShotIdleTimeout).
+	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
@@ -342,6 +345,8 @@ func (a *IISAppPoolClient) runAppPoolEnvelope(ctx context.Context, op, name, scr
 // [Console]::In.ReadLine(). The stdin value is NEVER copied into error
 // context or logs.
 func (a *IISAppPoolClient) runAppPoolEnvelopeWithInput(ctx context.Context, op, name, script, stdin string) (*psResponse, error) {
+	// Idle-byte watchdog (F01/F02): see runAppPoolEnvelope.
+	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
@@ -407,7 +412,10 @@ func (a *IISAppPoolClient) runAppPoolWrite(
 	if a != nil && a.c != nil {
 		host = a.c.cfg.Host
 	}
-	unlock, lockErr := iisLockGlobalWrite(ctx, host)
+	// F01/F02 budgeting: execCtx carries a fresh copy of the budget
+	// captured at lock entry, so time queued behind other writers does not
+	// consume the execution budget (see iisLockGlobalWrite).
+	unlock, execCtx, lockErr := iisLockGlobalWrite(ctx, host)
 	if lockErr != nil {
 		return nil, NewIISAppPoolError(IISAppPoolErrorConfigLocked,
 			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock (IIS writes are serialised process-wide; retry with -parallelism=1 or raise the operation timeout via a timeouts = { create/update/delete } block)", op),
@@ -419,9 +427,9 @@ func (a *IISAppPoolClient) runAppPoolWrite(
 		var resp *psResponse
 		var err error
 		if stdin != "" {
-			resp, err = a.runAppPoolEnvelopeWithInput(ctx, op, name, script, stdin)
+			resp, err = a.runAppPoolEnvelopeWithInput(execCtx, op, name, script, stdin)
 		} else {
-			resp, err = a.runAppPoolEnvelope(ctx, op, name, script)
+			resp, err = a.runAppPoolEnvelope(execCtx, op, name, script)
 		}
 		if err == nil {
 			return resp, nil
@@ -446,7 +454,7 @@ func (a *IISAppPoolClient) runAppPoolWrite(
 			return nil, err
 		}
 		select {
-		case <-ctx.Done():
+		case <-execCtx.Done():
 			return nil, err
 		case <-time.After(iisRetryBackoff(attempt)):
 		}

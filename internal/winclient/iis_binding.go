@@ -524,6 +524,9 @@ func mapIISBindingKind(kind, _ string) IISBindingErrorKind {
 // last_phase=unreadable). NO retry-after-timeout: the timed-out outcome
 // stays unknown and the caller must not replay it.
 func (b *IISBindingClient) runBindingEnvelope(ctx context.Context, op, site, script string) (*psResponse, error) {
+	// Idle-byte watchdog (F01/F02): IIS one-shot calls only — this ctx
+	// value is what arms it in runOneShot (see iisOneShotIdleTimeout).
+	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
 	// F14 (2026-12-12): timeout errors already carry the WHERE via the
 	// shared runEnvelope context (remote_output none/partial plus
 	// stdout_bytes/stderr_bytes and excerpts), which flows into the typed
@@ -658,8 +661,11 @@ func isBindingWriteFlake(ae *IISBindingError) bool {
 // F14 heartbeat worst case (2026-12-12): on an op timeout the envelope
 // runner issues one read-only phase-file probe (<=30 s on the same
 // transport) BEFORE this runner releases the locks, so a hung write can
-// retain the global (+ per-site, delete path) mutex up to deadline +
-// ~30 s; retained, never leaked (deferred unlocks always run).
+// retain the global (+ per-site, delete path) mutex up to the execution
+// deadline + ~30 s; retained, never leaked (deferred unlocks always run).
+// Since F01/F02 the execution deadline is the fresh execCtx budget and a
+// silent envelope is cut by the idle watchdog well before it, so the
+// retained time is watchdog-bounded in practice.
 func (b *IISBindingClient) runBindingWrite(
 	ctx context.Context, op, site, script string,
 ) (*psResponse, error) {
@@ -667,7 +673,12 @@ func (b *IISBindingClient) runBindingWrite(
 	if b != nil && b.c != nil {
 		host = b.c.cfg.Host
 	}
-	unlockGlobal, lockErr := iisLockGlobalWrite(ctx, host)
+	// F01/F02 budgeting: execCtx carries a fresh copy of the budget
+	// captured at lock entry, so time queued behind other writers does not
+	// consume the execution budget (see iisLockGlobalWrite). The per-site
+	// delete lock below is waited on execCtx (global-then-per-site order
+	// unchanged), so its wait is bounded by the same fresh budget.
+	unlockGlobal, execCtx, lockErr := iisLockGlobalWrite(ctx, host)
 	if lockErr != nil {
 		return nil, NewIISBindingError(IISBindingErrorUnknown,
 			fmt.Sprintf("operation %q timed out or was cancelled while waiting for the global IIS write lock (IIS writes are serialised process-wide; retry with -parallelism=1 or raise the operation timeout via a timeouts = { create/update/delete } block)", op),
@@ -675,7 +686,7 @@ func (b *IISBindingClient) runBindingWrite(
 	}
 	defer unlockGlobal()
 	if op == "delete" {
-		unlockSite, siteErr := iisBindingLockSite(ctx, site)
+		unlockSite, siteErr := iisBindingLockSite(execCtx, site)
 		if siteErr != nil {
 			return nil, siteErr
 		}
@@ -698,7 +709,7 @@ func (b *IISBindingClient) runBindingWrite(
 	// the original flake error is returned instead of the misleading
 	// already_exists.
 	for attempt := 1; ; attempt++ {
-		resp, err := b.runBindingEnvelope(ctx, op, site, script)
+		resp, err := b.runBindingEnvelope(execCtx, op, site, script)
 		if err == nil {
 			return resp, nil
 		}
@@ -724,7 +735,7 @@ func (b *IISBindingClient) runBindingWrite(
 			return nil, err
 		}
 		select {
-		case <-ctx.Done():
+		case <-execCtx.Done():
 			return nil, err
 		case <-time.After(iisRetryBackoff(attempt)):
 		}
