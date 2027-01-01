@@ -112,6 +112,21 @@ type testServerOptions struct {
 	// the next call on the same client must proceed and succeed.
 	oneShotHangFirstSessions int
 
+	// rejectExec, when true, replies failure to the exec channel request
+	// instead of accepting it, so the client's session.Start fails. Lets
+	// a test prove the one-shot stdin writer goroutine (gated on the exec
+	// being accepted) still exits instead of parking forever (issue #615
+	// F06 attempt 2).
+	rejectExec bool
+
+	// oneShotExitEarly, when true in one-shot mode, sends exit-status 0
+	// and closes the channel WITHOUT reading any stdin: the remote
+	// process died before consuming the script payload. Lets a test
+	// prove a pure stdin delivery failure (remote exit 0, payload never
+	// delivered) surfaces as an error instead of success (issue #615
+	// F06 attempt 2).
+	oneShotExitEarly bool
+
 	// refusePwsh, when true, drops any exec channel whose command starts
 	// with pwsh.exe without responding, simulating a host with no
 	// PowerShell 7 (Windows PowerShell 5.1 only). The client's persistent
@@ -349,6 +364,13 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 
 		var payload struct{ Command string }
 		_ = ssh.Unmarshal(req.Payload, &payload)
+		if opts.rejectExec {
+			_ = req.Reply(false, nil)
+			s.mu.Lock()
+			s.command = payload.Command
+			s.mu.Unlock()
+			return
+		}
 		_ = req.Reply(true, nil)
 
 		s.mu.Lock()
@@ -464,6 +486,12 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 // the raw stdin remainder, serves the canned response once, and exits with
 // the canned status.
 func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts testServerOptions) {
+	if opts.oneShotExitEarly {
+		// Remote died before consuming stdin: exit 0 without reading a
+		// byte (handleSession's deferred channel close follows).
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(opts.status)}))
+		return
+	}
 	in := bufio.NewReader(ch)
 	scriptLine, err := in.ReadString('\n')
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1339,6 +1340,116 @@ func TestWriteOneShotStdin_ContextCancelAbortsBetweenChunks(t *testing.T) {
 	}
 }
 
+// scriptedWriteCloser records writes like recordingWriteCloser and can
+// fire a hook after a chosen write (to close stop / cancel ctx truly
+// mid-stream, not before the first chunk) or fail a chosen write with a
+// sentinel error (a pure delivery failure, F06 attempt 2).
+type scriptedWriteCloser struct {
+	buf        strings.Builder
+	sizes      []int
+	closes     int
+	afterWrite func(nWrites int)
+	failAt     int // 1-based write number that fails; 0 = never
+	failErr    error
+}
+
+func (w *scriptedWriteCloser) Write(p []byte) (int, error) {
+	n := len(w.sizes) + 1
+	w.sizes = append(w.sizes, len(p))
+	if w.failAt > 0 && n == w.failAt {
+		return 0, w.failErr
+	}
+	written, err := w.buf.Write(p)
+	if w.afterWrite != nil {
+		w.afterWrite(n)
+	}
+	return written, err
+}
+
+func (w *scriptedWriteCloser) Close() error {
+	w.closes++
+	return nil
+}
+
+// A stop closed mid-stream (after several chunks already delivered, the
+// shape of the runOneShot abort path) must halt delivery at the next
+// between-chunks check: exactly the chunks written before the stop land,
+// the error wraps context.Canceled, and the writer still closes once.
+// The pre-closed-stop test above only proves the degenerate first-chunk
+// case; this pins the mid-stream stop.
+func TestWriteOneShotStdin_StopAfterSeveralChunks(t *testing.T) {
+	payload := strings.Repeat("b", 100_000)
+	w := &scriptedWriteCloser{}
+	stop := make(chan struct{})
+	w.afterWrite = func(n int) {
+		if n == 3 {
+			close(stop)
+		}
+	}
+	err := writeOneShotStdin(w, payload, context.Background(), stop)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got, want := w.buf.Len(), 3*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want exactly %d (3 chunks before the mid-stream stop)", got, want)
+	}
+	if len(w.sizes) != 3 {
+		t.Errorf("writes = %d, want exactly 3 (no chunk may be written after the stop)", len(w.sizes))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on abort", w.closes)
+	}
+}
+
+// A context cancelled mid-stream (caller's budget expiring while the
+// paced writer is still delivering) must halt delivery at the next
+// between-chunks check with the context error and a single close — the
+// mid-stream counterpart of the pre-cancelled test above.
+func TestWriteOneShotStdin_CtxCancelAfterSeveralChunks(t *testing.T) {
+	payload := strings.Repeat("c", 100_000)
+	w := &scriptedWriteCloser{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.afterWrite = func(n int) {
+		if n == 3 {
+			cancel()
+		}
+	}
+	err := writeOneShotStdin(w, payload, ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got, want := w.buf.Len(), 3*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want exactly %d (3 chunks before the mid-stream cancel)", got, want)
+	}
+	if len(w.sizes) != 3 {
+		t.Errorf("writes = %d, want exactly 3 (no chunk may be written after cancellation)", len(w.sizes))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on cancellation", w.closes)
+	}
+}
+
+// A write error from the underlying channel mid-delivery (peer went
+// away) must propagate verbatim (errors.Is) with the bytes accepted so
+// far left as the partial delivery, and the writer still closes exactly
+// once. This is the unit-level half of the runOneShot delivery-failure
+// surface; the run-level half is TestOneShotEarlyRemoteExitDeliveryFailureSurfaces.
+func TestWriteOneShotStdin_WriteErrorPropagatesAndClosesOnce(t *testing.T) {
+	sentinel := errors.New("channel closed during stdin delivery")
+	w := &scriptedWriteCloser{failAt: 3, failErr: sentinel}
+	err := writeOneShotStdin(w, strings.Repeat("d", 100_000), context.Background(), nil)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want the write sentinel via errors.Is", err)
+	}
+	if got, want := w.buf.Len(), 2*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want %d (only the chunks before the failing write)", got, want)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on write error", w.closes)
+	}
+}
+
 // End to end through the in-process SSH tier (F06 attempt 2): a script
 // whose stdin payload (~213KB) exceeds every current IIS envelope —
 // binding create ~100KB, binding update ~206KB (measured in
@@ -1392,6 +1503,217 @@ func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
 	}
 	if reqs[0].secretB64 != secret {
 		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
+	}
+}
+
+// stableGoroutineBaseline samples runtime.NumGoroutine until the count
+// is unchanged across three consecutive samples (all goroutines spawned
+// so far have started or exited), so a later comparison can attribute a
+// persistent +1 to a leaked goroutine rather than to startup jitter.
+func stableGoroutineBaseline(t *testing.T) int {
+	t.Helper()
+	prev := runtime.NumGoroutine()
+	stable := 0
+	for i := 0; i < 100 && stable < 3; i++ {
+		time.Sleep(20 * time.Millisecond)
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			stable++
+		} else {
+			stable = 0
+			prev = cur
+		}
+	}
+	t.Logf("goroutine baseline (stable): %d", prev)
+	return prev
+}
+
+// Start-error path (F06 attempt 2): when the server rejects the exec
+// request, session.Start fails before the started gate ever opens. The
+// writer goroutine parked on that gate must still exit (the Start-error
+// branch fires closeStopStdin) instead of leaking one goroutine per
+// rejected call, and runOneShot must return the Start failure promptly.
+// The goroutine-count poll is the proof of writer exit: runOneShot
+// returning alone would not show it, because the result channel is
+// buffered and the parked writer would simply never send. A parked
+// writer shows up as a persistent baseline+1 (or +2 after two calls)
+// that never settles back.
+func TestOneShotStartRejectedWriterDoesNotPark(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, oneShot: true, rejectExec: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	baseline := stableGoroutineBaseline(t)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("attempt %d: exec-rejected call must return an error, got nil", attempt)
+			}
+			if !strings.Contains(err.Error(), "powershell run") {
+				t.Errorf("attempt %d: err = %v, want the powershell-run wrap of the Start failure", attempt, err)
+			}
+			// Not logging err verbatim: the ssh library's Start error
+			// embeds the whole bootstrap command line.
+		case <-time.After(5 * time.Second):
+			t.Fatalf("attempt %d: call did not return within 5s of the exec rejection", attempt)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= baseline {
+			t.Logf("goroutines settled back to %d (baseline %d): no writer parked on the started gate", n, baseline)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine count = %d still above baseline %d 3s after two start-rejected calls: the stdin writer goroutine is likely parked on the started gate", n, baseline)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Pure delivery failure at the run level (F06 attempt 2): the remote
+// accepts the exec, then exits 0 WITHOUT consuming stdin (exit-early
+// server shape), so session.Wait reports success while the paced writer
+// still has ~200KB undelivered. runOneShot's done case promises to
+// surface exactly this ("the only surface for a pure delivery
+// failure"): the call must return the stdin-delivery error, never a
+// success with whatever (here: no) stdout the dead remote left behind.
+// Honest limit remains: the in-process server has no Win32-OpenSSH
+// window behaviour; this pins the client's own error propagation, the
+// stall itself stays for the lab harness ladder.
+func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, stdout: "ok", oneShot: true, oneShotExitEarly: true,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-early-exit"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (delivery must still be in flight when the remote exits)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	if err == nil {
+		t.Fatalf("early remote exit with undelivered stdin must surface a delivery error, got nil (stdout = %q): the script never ran but the call reported success", stdout)
+	}
+	if !strings.Contains(err.Error(), "stdin delivery") {
+		t.Fatalf("err = %v, want the stdin-delivery surface (the writer failure must win over the remote's exit 0)", err)
+	}
+	t.Logf("undelivered-payload error: %v", err)
+}
+
+// Concurrent large one-shot payloads through the in-process SSH tier
+// (F06 attempt 2): four workers deliver >206KB stdin payloads over four
+// fresh connections at once, each with its own paced writer goroutine.
+// Every payload must arrive byte-exact at the server paired with its
+// own script (no cross-talk between the concurrent writers), every
+// secret remainder intact, and no secret on a command line (the test
+// server records only the last command, so that check covers the last
+// recorded command line against all four secrets). This exercises the
+// new writer goroutines concurrently — the surface a -race run would
+// also cover, which this ARM64 environment cannot provide (see the
+// attempt-2 test report); the assertions here are behavioural.
+func TestOneShotConcurrentLargePayloadsIntegrity(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 8,
+	})
+
+	const workers = 4
+	scripts := make([]string, workers)
+	secrets := make([]string, workers)
+	for i := range scripts {
+		var sb strings.Builder
+		for sb.Len() < 80*1024 {
+			sb.WriteString(fmt.Sprintf("# large payload padding worker-%d: the quick brown fox 0123456789\n", i))
+		}
+		scripts[i] = sb.String() + fmt.Sprintf("Write-Output 'héllo-%d ✓'\n", i)
+		secrets[i] = fmt.Sprintf("s3cr3t-concurrent-%d", i)
+		if n := len(composeOneShotStdin(scripts[i], secrets[i])); n <= 206_000 {
+			t.Fatalf("worker %d payload stdin = %d bytes, want > 206000", i, n)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range scripts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			stdout, _, err := c.RunPowerShell5WithInput(ctx, scripts[i], secrets[i])
+			if err != nil {
+				errs <- fmt.Errorf("worker %d: %w", i, err)
+				return
+			}
+			if !strings.Contains(stdout, "ok") {
+				errs <- fmt.Errorf("worker %d: stdout = %q, want the canned response", i, stdout)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	reqs := srv.Requests()
+	if len(reqs) != workers {
+		t.Fatalf("server recorded %d requests, want %d (one payload per worker)", len(reqs), workers)
+	}
+	for i := range scripts {
+		found := false
+		for _, r := range reqs {
+			if decodePowerShell(t, r.scriptB64) == scripts[i] {
+				found = true
+				if r.secretB64 != secrets[i] {
+					t.Errorf("worker %d secret remainder = %q, want %q", i, r.secretB64, secrets[i])
+				}
+			}
+		}
+		if !found {
+			t.Errorf("worker %d payload missing or corrupted at the server (no request decodes to its exact script)", i)
+		}
+	}
+	for _, secret := range secrets {
+		if strings.Contains(srv.Command(), secret) {
+			t.Errorf("secret %q leaked onto the last recorded command line", secret)
+		}
 	}
 }
 

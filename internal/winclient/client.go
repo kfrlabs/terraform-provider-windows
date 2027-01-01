@@ -1029,23 +1029,65 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 			idleTimer.Reset(idleTimeout)
 			continue
 		case runErr := <-done:
-			// Surface a stdin delivery failure the remote somehow
-			// outlived (F06 attempt 2): the writer result is
-			// available without blocking in every healthy run —
-			// the bootstrap cannot execute before the writer's
-			// CloseWrite EOF, so a zero exit status implies the
-			// writer finished; the non-blocking check only loses
-			// to a writer still tearing down after an early
-			// remote exit, where runErr already carries the
-			// failure. session.Wait no longer collects a stdin
-			// copy error (StdinPipe has no copyFunc), so this is
-			// the only surface for a pure delivery failure.
-			select {
-			case werr := <-stdinDone:
-				if werr != nil && runErr == nil {
+			if runErr == nil {
+				// Surface a stdin delivery failure the remote
+				// outlived (F06 attempt 2, attempt-2 test
+				// correction #615): session.Wait no longer collects
+				// a stdin copy error (StdinPipe has no copyFunc),
+				// so the writer's result is the only surface for a
+				// pure delivery failure. A zero exit status does
+				// NOT imply the writer finished: an exit-0 remote
+				// that exited without consuming stdin returns from
+				// Wait while the paced writer is still between
+				// chunks (or blocked in a Write) and has not yet
+				// failed on the closed channel — polling stdinDone
+				// non-blockingly there reported success for a
+				// script that never ran. The success path therefore
+				// waits for the writer's report before succeeding:
+				// its next chunk (or blocked Write) fails promptly
+				// on the closed channel, and when the remote
+				// consumed everything the writer reports right
+				// after its final CloseWrite, so the buffered
+				// result arrives promptly with no polling. In the
+				// normal shape the writer finished long before
+				// Wait returned (the bootstrap executes only after
+				// the writer's CloseWrite EOF) and the fast path
+				// below takes it without waiting — also ahead of an
+				// already-fired ctx, since delivery and exit are
+				// then both confirmed. The slow path is bounded by
+				// ctx and by oneShotCancelGrace (the same grace
+				// abort() uses): a writer wedged past the grace
+				// leaves delivery unconfirmed, so the call fails
+				// rather than reporting a success whose payload may
+				// never have arrived. runErr != nil keeps the
+				// previous behaviour — no wait: the remote/transport
+				// error already explains the failure, and the
+				// ctx/watchdog abort paths above never reach here.
+				var werr error
+				reported := false
+				select {
+				case werr = <-stdinDone:
+					reported = true
+				default:
+				}
+				if !reported {
+					timer := time.NewTimer(oneShotCancelGrace)
+					select {
+					case werr = <-stdinDone:
+						timer.Stop()
+					case <-ctx.Done():
+						timer.Stop()
+						closeStopStdin()
+						return finish(fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, ctx.Err()))
+					case <-timer.C:
+						closeStopStdin()
+						return finish(fmt.Errorf("winclient: one-shot stdin delivery: writer did not report within %s (delivery unconfirmed after remote exit 0): %w", oneShotCancelGrace, context.DeadlineExceeded))
+					}
+				}
+				if werr != nil {
 					return finish(fmt.Errorf("winclient: one-shot stdin delivery: %w", werr))
 				}
-			default:
+				return finish(nil)
 			}
 			if runErr != nil {
 				var exitErr *ssh.ExitError
