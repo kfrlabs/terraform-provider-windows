@@ -261,6 +261,33 @@ func TestRegistryValueTypeValidator_WriteOnlyPerType(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "REG_EXPAND_SZ value_string_wo alone valid",
+			overrides: mergeRVWO(rvWOBaseOverrides(), map[string]tftypes.Value{
+				"type":             rvWOStr("REG_EXPAND_SZ"),
+				"value_string_wo":  rvWOStr("%PATH%"),
+				"value_wo_version": rvWONum(1),
+			}),
+			wantErr: false,
+		},
+		{
+			name: "REG_QWORD value_string_wo max uint64 valid",
+			overrides: mergeRVWO(rvWOBaseOverrides(), map[string]tftypes.Value{
+				"type":             rvWOStr("REG_QWORD"),
+				"value_string_wo":  rvWOStr("18446744073709551615"),
+				"value_wo_version": rvWONum(1),
+			}),
+			wantErr: false,
+		},
+		{
+			name: "REG_QWORD value_string_wo overflow invalid",
+			overrides: mergeRVWO(rvWOBaseOverrides(), map[string]tftypes.Value{
+				"type":             rvWOStr("REG_QWORD"),
+				"value_string_wo":  rvWOStr("18446744073709551616"),
+				"value_wo_version": rvWONum(1),
+			}),
+			wantErr: true,
+		},
+		{
 			name: "REG_NONE value_binary_wo (zero bytes) valid",
 			overrides: mergeRVWO(rvWOBaseOverrides(), map[string]tftypes.Value{
 				"type":             rvWOStr("REG_NONE"),
@@ -814,5 +841,89 @@ func TestRegistryValueCreate_PlainStillProjects(t *testing.T) {
 	}
 	if !m.ValueWOVersion.IsNull() {
 		t.Errorf("plain Create must keep value_wo_version null, got %v", m.ValueWOVersion)
+	}
+}
+
+// #634 C1: value_wo_version carries AtLeast(1) behaviourally — 0 (the
+// import sentinel, never a valid configured value) and negatives are
+// rejected, 1 passes. The schema test above only counts validators.
+func TestRegistryValueVersion_AtLeastOneBehavioural(t *testing.T) {
+	ctx := context.Background()
+	s := windowsRegistryValueSchemaDefinition(ctx)
+	ver, ok := s.Attributes["value_wo_version"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatalf("value_wo_version is %T, want Int64Attribute", s.Attributes["value_wo_version"])
+	}
+	run := func(v int64) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, val := range ver.Validators {
+			resp := &validator.Int64Response{}
+			val.ValidateInt64(ctx, validator.Int64Request{
+				Path:           path.Root("value_wo_version"),
+				PathExpression: path.MatchRoot("value_wo_version"),
+				ConfigValue:    types.Int64Value(v),
+				Config:         rvConfig(t, rvWOBaseOverrides()),
+			}, resp)
+			diags.Append(resp.Diagnostics...)
+		}
+		return diags
+	}
+	for _, tc := range []struct {
+		v       int64
+		wantErr bool
+	}{
+		{0, true},
+		{-1, true},
+		{1, false},
+		{2, false},
+	} {
+		if d := run(tc.v); d.HasError() != tc.wantErr {
+			t.Errorf("value_wo_version=%d error=%v, want error=%v (diags: %v)", tc.v, d.HasError(), tc.wantErr, d)
+		}
+	}
+}
+
+// #634 C1: value_binary_wo hex validators are behavioural — lowercase
+// even-length hex (including the empty zero-byte form) passes; odd
+// length, uppercase and non-hex are rejected. Driven with a version
+// present so the AlsoRequires companion does not mask the hex result.
+func TestRegistryValueBinaryWO_HexValidatorsBehavioural(t *testing.T) {
+	ctx := context.Background()
+	s := windowsRegistryValueSchemaDefinition(ctx)
+	a, ok := s.Attributes["value_binary_wo"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("value_binary_wo is %T, want StringAttribute", s.Attributes["value_binary_wo"])
+	}
+	cfg := rvConfig(t, mergeRVWO(rvWOBaseOverrides(), map[string]tftypes.Value{
+		"value_wo_version": rvWONum(1),
+	}))
+	run := func(v string) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, val := range a.Validators {
+			resp := &validator.StringResponse{}
+			val.ValidateString(ctx, validator.StringRequest{
+				Path:           path.Root("value_binary_wo"),
+				PathExpression: path.MatchRoot("value_binary_wo"),
+				ConfigValue:    types.StringValue(v),
+				Config:         cfg,
+			}, resp)
+			diags.Append(resp.Diagnostics...)
+		}
+		return diags
+	}
+	for _, tc := range []struct {
+		v       string
+		wantErr bool
+	}{
+		{"deadbeef", false},
+		{"", false},
+		{"abc", true},      // odd length
+		{"DEADBEEF", true}, // uppercase
+		{"zz", true},       // non-hex
+		{"de ad", true},    // separator
+	} {
+		if d := run(tc.v); d.HasError() != tc.wantErr {
+			t.Errorf("value_binary_wo=%q error=%v, want error=%v (diags: %v)", tc.v, d.HasError(), tc.wantErr, d)
+		}
 	}
 }
