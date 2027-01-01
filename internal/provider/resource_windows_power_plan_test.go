@@ -545,6 +545,77 @@ func TestWindowsPowerPlanResource_ReadF04_OwnedDuplicatePreservesSpelling(t *tes
 	}
 }
 
+// regress-F04 (Update): a successful Update must project like Create.
+// When this Apply duplicated a fresh plan, the fresh GUID is the owned
+// duplicate; when it did not (host already on the previously recorded
+// owned duplicate), the projection falls back to the prior snapshot's
+// OwnedPlanGUID. Both branches must preserve the configured spelling in
+// plan while plan_guid carries the observed duplicate GUID — otherwise an
+// in-place settings update on a create_if_missing resource reintroduces
+// the inconsistent-result-after-apply failure F04 fixed for Create.
+func TestWindowsPowerPlanResource_UpdateF04_FreshAndPriorOwnedPreserveSpelling(t *testing.T) {
+	const freshDup = "b2c3d4e5-f6a7-48b9-9c0d-e2f3a4b5c6d7"
+
+	plan := func() tfsdk.Plan {
+		return ppPlan(t, map[string]tftypes.Value{
+			"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+			"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+		})
+	}
+	assertModel := func(t *testing.T, resp *resource.UpdateResponse) {
+		t.Helper()
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+		}
+		var model windowsPowerPlanModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+		if model.Plan.ValueString() != "ultimate_performance" || model.PlanGUID.ValueString() != freshDup {
+			t.Errorf("plan/plan_guid = %q/%q, want ultimate_performance/%s", model.Plan.ValueString(), model.PlanGUID.ValueString(), freshDup)
+		}
+		snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+		if !ok || snap == nil || snap.OwnedPlanGUID != freshDup {
+			t.Errorf("owned duplicate not recorded: %+v", snap)
+		}
+	}
+
+	t.Run("freshly duplicated plan from this Apply", func(t *testing.T) {
+		applied := okPowerPlanState()
+		applied.PlanGUID = freshDup
+		applied.PlanName = "Ultimate Performance"
+		applied.DuplicatedPlanGUID = freshDup
+		fc := &fakePowerPlanClient{applyOut: applied}
+		r := &windowsPowerPlanResource{pp: fc}
+
+		req := resource.UpdateRequest{Plan: plan(), State: ppState(t, nil)}
+		allocPowerPlanPrivate(t, &req)
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+		allocPowerPlanPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		assertModel(t, resp)
+	})
+
+	t.Run("prior recorded owned duplicate fallback", func(t *testing.T) {
+		applied := okPowerPlanState()
+		applied.PlanGUID = freshDup
+		applied.PlanName = "Ultimate Performance"
+		// DuplicatedPlanGUID stays empty: this Apply duplicated nothing,
+		// the host is already active on the previously recorded duplicate.
+		fc := &fakePowerPlanClient{applyOut: applied}
+		r := &windowsPowerPlanResource{pp: fc}
+
+		req := resource.UpdateRequest{Plan: plan(), State: ppState(t, nil)}
+		allocPowerPlanPrivate(t, &req)
+		seedRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{OwnedPlanGUID: freshDup})
+		if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, seedRaw); diags.HasError() {
+			t.Fatalf("seed owned-only snapshot: %v", diags)
+		}
+		resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+		allocPowerPlanPrivate(t, resp)
+		r.Update(context.Background(), req, resp)
+		assertModel(t, resp)
+	})
+}
+
 // ---------------------------------------------------------------------------
 // Config validator
 // ---------------------------------------------------------------------------
