@@ -586,6 +586,14 @@ All notable changes to this project will be documented in this file.
   cancellation mid-script cannot be cleaned up by the script; check
   `powercfg /list` afterwards and delete any orphaned duplicate
   manually. No configuration change is required.
+- `windows_power_plan` (#620, successful-flow fix): a successful
+  `create_if_missing` apply no longer fails with "Provider produced
+  inconsistent result after apply" on `plan`. When duplication
+  returns a fresh GUID, state now preserves the configured `plan`
+  spelling (alias or template GUID) while `plan_guid` reports the
+  fresh duplicated GUID recorded as the owned plan; reads keep that
+  projection, so the next plan is empty instead of re-duplicating.
+  No configuration change is required.
 - `windows_partition` (#619): a Create that fails after the partition
   was created (for example applying `is_hidden`/`is_active`) now
   deletes the just-created partition again instead of orphaning it
