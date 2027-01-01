@@ -38,8 +38,10 @@ place. Two independent defects fire in this one sequence:
    semantics, not a missing certificate.
 4. Copy `step2/` over `main.tf`, `terraform plan -detailed-exitcode`.
    Expect the guard text: `require_sni = false -> (known after apply)`
-   (proves the nil path is actually taken) and
-   `+ certificate_thumbprint = <certB>` (refresh already cleared it under CCS).
+   (proves the nil path is actually taken) and the
+   `certificate_thumbprint` rotating `certA -> certB` (before the
+   F632-4 fix, refresh additionally cleared the prior thumbprint
+   under CCS, so the plan showed a bare `+ certificate_thumbprint`).
 5. `terraform apply -auto-approve`.
    - **Before the fix:** exit 1, inconsistent-result on
      `certificate_thumbprint` (F632-2); host verify shows `sslFlags=3`
