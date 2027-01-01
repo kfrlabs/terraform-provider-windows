@@ -1617,6 +1617,172 @@ func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
 	}
 }
 
+// Marker-variant twin of TestOneShotLargePayloadStdinIntegrity (F06
+// attempt 3): with WINDOWS_BOOTSTRAP_MARKERS enabled, runOneShot must
+// select the marker bootstrap (oneShotCommandFor with this call's
+// correlation id) instead of the const one, and the framed delivery must
+// still be byte-exact end to end through sshtest — the marker variant
+// carries the same short-line ReadLine loop, so its framing protocol is
+// pinned behaviourally here, not only at source level
+// (TestOneShotBootstrapMarkers_EnvGateAndShape /
+// TestOneShotBootstrapEOFBeforeTerminatorThrows pin the script text).
+// The correlation id is generated inside runOneShot, so it is recovered
+// from the decoded command's $wcCorr assignment and the whole decoded
+// bootstrap is then compared byte-for-byte against
+// oneShotBootstrapWithMarkers(corr). Same honest limit as the const
+// twin: framing integrity only, never the Windows stall itself.
+func TestOneShotLargePayloadStdinIntegrityWithMarkers(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "1")
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-markers-variant"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (above the largest IIS envelope)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	if err != nil {
+		t.Fatalf("RunPowerShell5WithInput (large payload, markers enabled): %v", err)
+	}
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
+	}
+	if strings.Contains(srv.Command(), secret) {
+		t.Error("secret leaked onto the command line")
+	}
+	reqs := srv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	if strings.Contains(reqs[0].scriptB64, "\n") {
+		t.Error("server script payload still contains a newline: the framing loop must have concatenated the split lines")
+	}
+	if got := decodePowerShell(t, reqs[0].scriptB64); got != script {
+		t.Errorf("server concatenated script decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
+	}
+	if reqs[0].secretB64 != secret {
+		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
+	}
+	// Markers enabled: the exec command must decode to the marker
+	// variant for this call's correlation id — byte-for-byte.
+	fields := strings.Fields(srv.Command())
+	if len(fields) == 0 {
+		t.Fatal("server recorded no exec command")
+	}
+	decoded := decodePowerShell(t, fields[len(fields)-1])
+	if decoded == oneShotBootstrap {
+		t.Fatal("markers-enabled exec command decoded to the const bootstrap, want the marker variant")
+	}
+	const corrAnchor = "$wcCorr = '"
+	i := strings.Index(decoded, corrAnchor)
+	if i < 0 {
+		t.Fatalf("decoded marker bootstrap carries no $wcCorr assignment:\n%s", decoded)
+	}
+	rest := decoded[i+len(corrAnchor):]
+	end := strings.Index(rest, "'")
+	if end <= 0 {
+		t.Fatalf("decoded marker bootstrap $wcCorr value is unterminated:\n%s", decoded)
+	}
+	corr := rest[:end]
+	if want := oneShotBootstrapWithMarkers(corr); decoded != want {
+		t.Errorf("decoded exec bootstrap = marker variant for a different correlation id or shape (recovered corr %q):\n got:\n%s\nwant:\n%s", corr, decoded, want)
+	}
+}
+
+// Truncated one-shot framing at the sshtest tier (F06 attempt 3): a raw
+// SSH peer sends script lines and then EOF (half-close) WITHOUT the
+// empty-line terminator. The real PowerShell bootstrap throws on the
+// null ReadLine there (source-pinned in
+// TestOneShotBootstrapEOFBeforeTerminatorThrows — Windows behaviour
+// itself is NOT proven here); this test pins the honest behavioural
+// half available in-process: the sshtest mirror (serveOneShot) must
+// record no request and serve no canned stdout for a truncated frame,
+// so a truncated script can never silently "execute" in the fake tier
+// and make the integrity tests above vacuous on that shape. Two
+// truncated shapes reach the same mirror branch: complete lines then
+// EOF, and a final partial line with no newline then EOF.
+func TestOneShotTruncatedFramingServesNothing(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	signer, err := ssh.ParsePrivateKey(keyPEM)
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	conn, err := ssh.Dial("tcp", srv.Addr, &ssh.ClientConfig{
+		User:            "tester",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: ssh.FixedHostKey(srv.HostKey),
+		Timeout:         testTimeout,
+	})
+	if err != nil {
+		t.Fatalf("ssh.Dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	truncated := []struct {
+		name string
+		data string
+	}{
+		{"lines then EOF, no terminator", "QUJD\nREVG\n"},
+		{"partial final line then EOF", "QUJD\nRE"},
+	}
+	for _, tc := range truncated {
+		session, err := conn.NewSession()
+		if err != nil {
+			t.Fatalf("%s: NewSession: %v", tc.name, err)
+		}
+		stdin, err := session.StdinPipe()
+		if err != nil {
+			t.Fatalf("%s: StdinPipe: %v", tc.name, err)
+		}
+		var out bytes.Buffer
+		session.Stdout = &out
+		if err := session.Start(oneShotCommand()); err != nil {
+			t.Fatalf("%s: Start: %v", tc.name, err)
+		}
+		if _, err := io.WriteString(stdin, tc.data); err != nil {
+			t.Fatalf("%s: writing truncated frame: %v", tc.name, err)
+		}
+		if err := stdin.Close(); err != nil {
+			t.Fatalf("%s: closing stdin (EOF before terminator): %v", tc.name, err)
+		}
+		waitErr := make(chan error, 1)
+		go func() { waitErr <- session.Wait() }()
+		select {
+		case werr := <-waitErr:
+			if werr == nil {
+				t.Errorf("%s: session.Wait = nil, want an error (the mirror serves nothing and sends no exit-status for a truncated frame)", tc.name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: session did not end within 5s of EOF before the terminator", tc.name)
+		}
+		if strings.Contains(out.String(), "ok") {
+			t.Errorf("%s: stdout = %q, want no canned response for a truncated frame", tc.name, out.String())
+		}
+	}
+	if reqs := srv.Requests(); len(reqs) != 0 {
+		t.Errorf("server recorded %d requests for truncated frames, want 0 (a truncated script must never execute, in the fake tier either)", len(reqs))
+	} else {
+		t.Logf("truncated framing recorded 0 requests and served no stdout, as required")
+	}
+}
+
 // stableGoroutineBaseline samples runtime.NumGoroutine until the count
 // is unchanged across three consecutive samples (all goroutines spawned
 // so far have started or exited), so a later comparison can attribute a

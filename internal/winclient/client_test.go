@@ -216,7 +216,7 @@ func TestOneShotBootstrapEOFBeforeTerminatorThrows(t *testing.T) {
 					t.Fatalf("%s missing %s anchor in:\n%s", tc.name, anchor.name, tc.script)
 				}
 			}
-			if !(readLine < throw && throw < breakAt && breakAt < accum && accum < decode) {
+			if readLine >= throw || throw >= breakAt || breakAt >= accum || accum >= decode {
 				t.Errorf("%s framing order = readline:%d throw:%d break:%d accum:%d decode:%d, want strictly increasing (EOF must throw before any decode/execute)", tc.name, readLine, throw, breakAt, accum, decode)
 			}
 			// The pre-attempt-3 single-line form must not creep back:
