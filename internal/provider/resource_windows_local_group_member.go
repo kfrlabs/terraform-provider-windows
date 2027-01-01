@@ -8,8 +8,11 @@
 //   - The Terraform resource ID is the composite string "<group_sid>/<member_sid>"
 //     (ADR-LGM-1). Both SIDs are stable across renames; "/" is safe because
 //     SID strings never contain forward slashes.
-//   - All user-visible attributes are ForceNew (RequiresReplace). The Update
-//     handler is therefore a no-op that copies plan to state (EC-11).
+//   - All identity attributes are ForceNew (RequiresReplace). The Update
+//     handler is therefore a no-op that copies plan to state (EC-11). The
+//     one exception is unsafe_allow_last_admin_removal (#645): destroy-time
+//     guard control (not ForceNew), copied plan->state by Update like the
+//     identity attributes.
 //   - group_sid is resolved at Create time via ResolveGroup (ADR-LGM-6).
 //     member is preserved as-supplied in state; member_sid is the source of
 //     truth for drift detection and Delete (ADR-LGM-4, ADR-LGM-2).
@@ -34,6 +37,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -81,14 +85,15 @@ const localGroupMemberDefaultTimeout = 10 * time.Minute
 // Composite resource ID = "<group_sid>/<member_sid>" (ADR-LGM-1).
 // member is stored as-supplied (ADR-LGM-4); member_sid is the source of truth.
 type windowsLocalGroupMemberModel struct {
-	ID                    types.String   `tfsdk:"id"`
-	Group                 types.String   `tfsdk:"group"`
-	GroupSID              types.String   `tfsdk:"group_sid"`
-	Member                types.String   `tfsdk:"member"`
-	MemberSID             types.String   `tfsdk:"member_sid"`
-	MemberName            types.String   `tfsdk:"member_name"`
-	MemberPrincipalSource types.String   `tfsdk:"member_principal_source"`
-	Timeouts              timeouts.Value `tfsdk:"timeouts"`
+	ID                          types.String   `tfsdk:"id"`
+	Group                       types.String   `tfsdk:"group"`
+	GroupSID                    types.String   `tfsdk:"group_sid"`
+	Member                      types.String   `tfsdk:"member"`
+	MemberSID                   types.String   `tfsdk:"member_sid"`
+	MemberName                  types.String   `tfsdk:"member_name"`
+	MemberPrincipalSource       types.String   `tfsdk:"member_principal_source"`
+	UnsafeAllowLastAdminRemoval types.Bool     `tfsdk:"unsafe_allow_last_admin_removal"`
+	Timeouts                    timeouts.Value `tfsdk:"timeouts"`
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +132,16 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			"across renames (ADR-LGM-1).\n\n" +
 			"~> **BUILTIN groups are fully supported** as the primary use case " +
 			"(Administrators `S-1-5-32-544`, Remote Desktop Users `S-1-5-32-555`, etc., EC-9).\n\n" +
+			"**Last-administrator lockout guard (#645):** destroying this resource when `group` is " +
+			"the Administrators group (`S-1-5-32-544`) and the member is the sole remaining enabled " +
+			"local administrator — the only Administrators member resolving via `Get-LocalUser -SID` to " +
+			"an enabled local account (the built-in Administrator counts when enabled) — is refused " +
+			"fail-closed with `last_administrator` before `Remove-LocalGroupMember` runs. Domain, " +
+			"AzureAD/MicrosoftAccount and nested-group principals in Administrators are **never** " +
+			"counted as remaining administrators, and if the Administrators membership cannot be " +
+			"enumerated the removal is refused fail-closed. Removal from any other group is never " +
+			"guarded. Set `unsafe_allow_last_admin_removal = true` to bypass the guard; the host may " +
+			"then be left with no enabled local administrator.\n\n" +
 			"~> **Non-authoritative:** do **not** use this resource concurrently with a " +
 			"future authoritative membership resource on the same group (EC-12).\n\n" +
 			"~> **Domain controllers:** Not supported on domain controllers: operations fail with " +
@@ -256,6 +271,28 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 				},
 			},
 
+			// unsafe_allow_last_admin_removal — guard control only (mirrors
+			// windows_firewall_profile's unsafe_skip_management_check:
+			// Optional+Computed with a false default, placed last before
+			// timeouts). Not ForceNew like the identity attributes: changing
+			// it never replaces the membership, it only arms/disarms the
+			// destroy-time guard. Threaded only to Remove on Delete.
+			"unsafe_allow_last_admin_removal": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Bypasses the last-administrator lockout guard (#645). By default (`false`), " +
+					"destroying this resource is refused fail-closed with `last_administrator` — before " +
+					"`Remove-LocalGroupMember` runs — when `group` is the Administrators group " +
+					"(`S-1-5-32-544`) and the member is the sole remaining enabled local administrator: the " +
+					"only Administrators member resolving via `Get-LocalUser -SID` to an enabled local account " +
+					"(the built-in Administrator counts when enabled). Domain, AzureAD/MicrosoftAccount and " +
+					"nested-group principals in Administrators are never counted as remaining administrators, " +
+					"and membership that cannot be enumerated refuses fail-closed. Removal from any other group " +
+					"is never guarded, with or without this attribute. When `true`, the removal proceeds anyway " +
+					"and may leave the host with no enabled local administrator. Defaults to `false`.",
+			},
+
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
 			// Create/Read/Update/Delete each default to
 			// localGroupMemberDefaultTimeout so a stalled SID resolution
@@ -370,6 +407,9 @@ func (r *windowsLocalGroupMemberResource) Create(
 		MemberSID:             types.StringValue(memberState.MemberSID),
 		MemberName:            types.StringValue(memberState.MemberName),
 		MemberPrincipalSource: types.StringValue(memberState.PrincipalSource),
+		// Guard control, not a host setting: preserve the planned intent
+		// (normalized so unknown/null plans store the fail-closed false).
+		UnsafeAllowLastAdminRemoval: lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval),
 		// Preserve the user-configured per-operation timeouts: the remote
 		// projection carries only Win32-observed fields, and Set overwrites
 		// the full state object.
@@ -448,6 +488,9 @@ func (r *windowsLocalGroupMemberResource) Read(
 	state.MemberSID = types.StringValue(memberState.MemberSID)
 	state.MemberName = types.StringValue(memberState.MemberName)
 	state.MemberPrincipalSource = types.StringValue(memberState.PrincipalSource)
+	// Guard control is not host-observed: preserve the prior intent,
+	// normalized so pre-#645 state reads back as the fail-closed false.
+	state.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(state.UnsafeAllowLastAdminRemoval)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
@@ -490,6 +533,11 @@ func (r *windowsLocalGroupMemberResource) Update(
 // renamed accounts and orphaned AD SIDs (EC-6).
 //
 // Idempotency: "member not found" and "group not found" are treated as success.
+//
+// The state unsafe_allow_last_admin_removal opt-out threads to the client's
+// fail-closed last-administrator guard (#645), which applies only when the
+// group is Administrators (S-1-5-32-544); an unknown/null state value fails
+// closed (guard runs).
 func (r *windowsLocalGroupMemberResource) Delete(
 	ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 ) {
@@ -519,7 +567,7 @@ func (r *windowsLocalGroupMemberResource) Delete(
 			"member_sid": memberSID,
 		})
 
-	if err := r.member.Remove(ctx, groupSID, memberSID); err != nil {
+	if err := r.member.Remove(ctx, groupSID, memberSID, unsafeAllowLastAdminRemoval(state.UnsafeAllowLastAdminRemoval)); err != nil {
 		addLocalGroupMemberDiag(&resp.Diagnostics,
 			"Delete windows_local_group_member failed", err)
 	}
@@ -643,6 +691,10 @@ func (r *windowsLocalGroupMemberResource) ImportState(
 		MemberSID:             types.StringValue(found.MemberSID),
 		MemberName:            types.StringValue(found.MemberName),
 		MemberPrincipalSource: types.StringValue(found.PrincipalSource),
+		// Imported resources default to the fail-closed guard (#645,
+		// windows_firewall_profile import precedent): the opt-out is false
+		// until set explicitly in configuration.
+		UnsafeAllowLastAdminRemoval: types.BoolValue(false),
 		// Import starts from no prior state: use a schema-typed null (the
 		// subsequent Read fills in the configured values).
 		Timeouts: lgmNullTimeouts(),

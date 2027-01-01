@@ -791,7 +791,7 @@ func TestLocalUserClient_Disable_HappyPath(t *testing.T) {
 		return luOK(t, map[string]any{"disabled": true}), "", nil
 	})()
 
-	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001"); err != nil {
+	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001", false); err != nil {
 		t.Fatalf("Disable() error = %v", err)
 	}
 }
@@ -820,7 +820,7 @@ func TestLocalUserClient_Delete_HappyPath(t *testing.T) {
 		return luOK(t, map[string]any{"deleted": true}), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001", false)
 	if err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
@@ -834,7 +834,7 @@ func TestLocalUserClient_Delete_AlreadyAbsent(t *testing.T) {
 		return luOK(t, map[string]any{"deleted": true, "note": "already_absent"}), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-9999")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-9999", false)
 	if err != nil {
 		t.Fatalf("Delete already-absent must succeed, got: %v", err)
 	}
@@ -849,7 +849,7 @@ func TestLocalUserClient_Delete_Builtin_RID500(t *testing.T) {
 		return luOK(t, userData), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500", false)
 	if err == nil {
 		t.Fatal("expected error for built-in RID 500")
 	}
@@ -870,7 +870,7 @@ func TestLocalUserClient_Delete_Builtin_RID501(t *testing.T) {
 		return luOK(t, fakeUserData("Guest", "S-1-5-21-111-222-333-501")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-501")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-501", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 501, got: %v", err)
 	}
@@ -883,7 +883,7 @@ func TestLocalUserClient_Delete_Builtin_RID503(t *testing.T) {
 		return luOK(t, fakeUserData("DefaultAccount", "S-1-5-21-111-222-333-503")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-503")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-503", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 503, got: %v", err)
 	}
@@ -896,7 +896,7 @@ func TestLocalUserClient_Delete_Builtin_RID504(t *testing.T) {
 		return luOK(t, fakeUserData("WDAGUtilityAccount", "S-1-5-21-111-222-333-504")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-504")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-504", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 504, got: %v", err)
 	}
@@ -910,7 +910,7 @@ func TestLocalUserClient_Delete_NonBuiltinRID_Proceeds(t *testing.T) {
 	})()
 
 	// RID 1001 is not a built-in account
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001", false)
 	if err != nil {
 		t.Fatalf("Delete non-builtin must succeed, got: %v", err)
 	}
@@ -923,7 +923,7 @@ func TestLocalUserClient_Delete_InvalidName(t *testing.T) {
 		return luErr(t, "invalid_name", "invalid.*name"), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1099")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1099", false)
 	if !IsLocalUserError(err, LocalUserErrorInvalidName) {
 		t.Errorf("expected invalid_name, got: %v", err)
 	}
@@ -1305,10 +1305,10 @@ func TestLocalUserDCGuard_AllOperations(t *testing.T) {
 			return lc.Enable(context.Background(), sid)
 		}},
 		{"Disable", "Disable-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
-			return lc.Disable(context.Background(), sid)
+			return lc.Disable(context.Background(), sid, false)
 		}},
 		{"Delete", "Remove-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
-			return lc.Delete(context.Background(), sid)
+			return lc.Delete(context.Background(), sid, false)
 		}},
 		{"ImportByName", "Get-LocalUser -Name", false, func(lc *LocalUserClientImpl) error {
 			_, err := lc.ImportByName(context.Background(), "alice")
@@ -1379,5 +1379,179 @@ func TestLocalUserDCGuard_AllOperations(t *testing.T) {
 				t.Errorf("%s: DC guard (%d) must precede %q (%d)", tc.name, guardIdx, tc.marker, markerIdx)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Last-administrator guard (#645) — script rendering + kind mapping
+// ---------------------------------------------------------------------------
+
+// TestLocalUserClient_DisableDelete_LastAdminGuardPrecedesMutation pins C1:
+// the default (opt-out unset) Disable and Delete scripts carry the
+// last-administrator guard INSIDE the same script, strictly before the
+// mutating cmdlet, enumerating Administrators (S-1-5-32-544) and resolving
+// members via Get-LocalUser.
+func TestLocalUserClient_DisableDelete_LastAdminGuardPrecedesMutation(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutation string
+		call     func(lc *LocalUserClientImpl, sid string, unsafe bool) error
+	}{
+		{"Disable", "Disable-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Disable(context.Background(), sid, unsafe)
+		}},
+		{"Delete", "Remove-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Delete(context.Background(), sid, unsafe)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := newLUClient(t)
+			var script string
+			defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return luOK(t, map[string]any{"ok": true}), "", nil
+			})()
+
+			if err := tc.call(lc, "S-1-5-21-111-222-333-1001", false); err != nil {
+				t.Fatalf("%s() error = %v", tc.name, err)
+			}
+			for _, want := range []string{
+				"$__laTargetSID =",
+				"Get-LocalGroupMember -SID $__laAdminSID",
+				"'S-1-5-32-544'",
+				"Get-LocalUser -SID $__laMSID",
+				"sole remaining enabled local administrator",
+				"step = 'last_admin_guard'",
+				"unsafe_allow_last_admin_removal = true to proceed anyway",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s script missing last-admin guard fragment %q", tc.name, want)
+				}
+			}
+			guardIdx := strings.Index(script, "$__laTargetSID =")
+			mutIdx := strings.Index(script, tc.mutation)
+			if guardIdx < 0 || mutIdx < 0 {
+				t.Fatalf("%s script missing guard (%d) or mutation (%d)", tc.name, guardIdx, mutIdx)
+			}
+			if guardIdx >= mutIdx {
+				t.Errorf("%s: guard (%d) must precede %q (%d) in the same script", tc.name, guardIdx, tc.mutation, mutIdx)
+			}
+		})
+	}
+}
+
+// TestLocalUserClient_DisableDelete_UnsafeAllowOmitsGuard pins C2 at the
+// rendering layer: with the opt-out set, no guard fragment is shipped and
+// the mutation is emitted unconditionally.
+func TestLocalUserClient_DisableDelete_UnsafeAllowOmitsGuard(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutation string
+		call     func(lc *LocalUserClientImpl, sid string, unsafe bool) error
+	}{
+		{"Disable", "Disable-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Disable(context.Background(), sid, unsafe)
+		}},
+		{"Delete", "Remove-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Delete(context.Background(), sid, unsafe)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := newLUClient(t)
+			var script string
+			defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return luOK(t, map[string]any{"ok": true}), "", nil
+			})()
+
+			if err := tc.call(lc, "S-1-5-21-111-222-333-1001", true); err != nil {
+				t.Fatalf("%s(unsafe=true) error = %v", tc.name, err)
+			}
+			if strings.Contains(script, "$__laTargetSID") || strings.Contains(script, "last_admin_guard") {
+				t.Errorf("%s script must ship no guard fragment when unsafe_allow_last_admin_removal is set", tc.name)
+			}
+			if !strings.Contains(script, tc.mutation) {
+				t.Errorf("%s script missing mutation %q", tc.name, tc.mutation)
+			}
+		})
+	}
+}
+
+// TestLocalUserClient_Disable_RID500GuardedNotRefused pins the C3 rendering
+// contract: Disable of the built-in Administrator (RID 500) carries the
+// last-administrator guard (refused only while it is the sole enabled
+// local administrator, per the documented rule) instead of Delete's
+// unconditional built-in refusal.
+func TestLocalUserClient_Disable_RID500GuardedNotRefused(t *testing.T) {
+	lc := newLUClient(t)
+	var script string
+	defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		script = s
+		return luOK(t, map[string]any{"disabled": true}), "", nil
+	})()
+
+	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-500", false); err != nil {
+		t.Fatalf("Disable(RID 500) error = %v", err)
+	}
+	if !strings.Contains(script, "$__laTargetSID =") {
+		t.Error("Disable(RID 500) script must carry the last-admin guard")
+	}
+	if strings.Contains(script, "builtin_account") {
+		t.Error("Disable must not carry Delete's builtin_account refusal")
+	}
+	guardIdx := strings.Index(script, "$__laTargetSID =")
+	mutIdx := strings.Index(script, "Disable-LocalUser -SID")
+	if guardIdx < 0 || mutIdx < 0 || guardIdx >= mutIdx {
+		t.Errorf("guard (%d) must precede Disable-LocalUser (%d)", guardIdx, mutIdx)
+	}
+}
+
+// TestLocalUserClient_Delete_UnsafeAllowDoesNotBypassBuiltinRID pins the
+// documented choice: the opt-out lifts only the last-administrator guard,
+// never the EC-2 built-in RID refusal.
+func TestLocalUserClient_Delete_UnsafeAllowDoesNotBypassBuiltinRID(t *testing.T) {
+	lc := newLUClient(t)
+	var scripts []string
+	defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		scripts = append(scripts, s)
+		return luOK(t, fakeUserData("Administrator", "S-1-5-21-111-222-333-500")), "", nil
+	})()
+
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500", true)
+	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
+		t.Fatalf("expected builtin_account even with opt-out, got: %v", err)
+	}
+	for _, s := range scripts {
+		if strings.Contains(s, "Remove-LocalUser") {
+			t.Error("Remove-LocalUser must never be emitted for RID 500")
+		}
+	}
+}
+
+// TestLocalUserClient_LastAdministratorKindMapping pins C5's kind plumbing:
+// the emitted last_administrator kind maps to the typed error + sentinel.
+func TestLocalUserClient_LastAdministratorKindMapping(t *testing.T) {
+	if got := mapLUKind("last_administrator"); got != LocalUserErrorLastAdministrator {
+		t.Errorf("mapLUKind(last_administrator) = %q, want %q", got, LocalUserErrorLastAdministrator)
+	}
+	lc := newLUClient(t)
+	defer stubLURun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return luErr(t, "last_administrator",
+			"refusing to disable local user 'alice' (SID: S-1-5-21-111-222-333-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway."), "", nil
+	})()
+
+	err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001", false)
+	if !IsLocalUserError(err, LocalUserErrorLastAdministrator) {
+		t.Fatalf("expected last_administrator, got: %v", err)
+	}
+	if !errors.Is(err, ErrLocalUserLastAdministrator) {
+		t.Errorf("errors.Is(err, ErrLocalUserLastAdministrator) = false: %v", err)
+	}
+	for _, want := range []string{"alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("last_administrator diagnostic missing %q: %q", want, err.Error())
+		}
 	}
 }

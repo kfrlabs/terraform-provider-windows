@@ -5,7 +5,7 @@
 //
 // File layout:
 //
-//	LocalUserErrorKind      — string enum of typed error categories (10 kinds)
+//	LocalUserErrorKind      — string enum of typed error categories (11 kinds)
 //	LocalUserError          — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors          — pre-constructed *LocalUserError values for errors.Is
 //	UserInput               — input parameters for Create/Update operations
@@ -67,6 +67,14 @@ const (
 	// the LocalAccounts cmdlets address the domain database instead of
 	// local user accounts.
 	LocalUserErrorUnsupportedOnDC = "unsupported_on_domain_controller"
+
+	// LocalUserErrorLastAdministrator is returned, fail-closed, when Delete
+	// or Disable would remove the sole remaining enabled local administrator
+	// (the only Administrators (S-1-5-32-544) member resolving via
+	// Get-LocalUser to an enabled local account) and
+	// unsafe_allow_last_admin_removal is not set (#645). Nothing is applied.
+	// The opt-out never bypasses LocalUserErrorBuiltinAccount on Delete.
+	LocalUserErrorLastAdministrator = "last_administrator"
 
 	// LocalUserErrorUnknown is the catch-all for unrecognised PowerShell
 	// errors or unexpected SSH transport failures.
@@ -130,6 +138,9 @@ var ErrLocalUserInvalidParameter = &LocalUserError{Resource: "windows_local_user
 
 // ErrLocalUserUnsupportedOnDC is a sentinel for any operation on a domain controller.
 var ErrLocalUserUnsupportedOnDC = &LocalUserError{Resource: "windows_local_user", Kind: LocalUserErrorUnsupportedOnDC}
+
+// ErrLocalUserLastAdministrator is a sentinel for the last-administrator lockout guard (#645).
+var ErrLocalUserLastAdministrator = &LocalUserError{Resource: "windows_local_user", Kind: LocalUserErrorLastAdministrator}
 
 // ErrLocalUserUnknown is a sentinel for unexpected errors.
 var ErrLocalUserUnknown = &LocalUserError{Resource: "windows_local_user", Kind: LocalUserErrorUnknown}
@@ -262,12 +273,18 @@ type LocalUserClient interface {
 	Enable(ctx context.Context, sid string) error
 
 	// Disable disables the account via Disable-LocalUser -SID.
-	Disable(ctx context.Context, sid string) error
+	// Unless unsafeAllowLastAdminRemoval (unsafe_allow_last_admin_removal)
+	// is set, a fail-closed last-administrator guard runs first in the same
+	// script and refuses with ErrLocalUserLastAdministrator when the account
+	// is the sole remaining enabled local administrator (#645).
+	Disable(ctx context.Context, sid string, unsafeAllowLastAdminRemoval bool) error
 
 	// Delete removes the user via Remove-LocalUser -SID.
 	// Pre-flight built-in RID guard: returns ErrLocalUserBuiltinAccount for
-	// RIDs 500/501/503/504 (EC-2, ADR-LU-2).
-	Delete(ctx context.Context, sid string) error
+	// RIDs 500/501/503/504 (EC-2, ADR-LU-2); unsafeAllowLastAdminRemoval
+	// does NOT bypass that guard. Unless the opt-out is set, the same
+	// last-administrator guard as Disable runs first (#645).
+	Delete(ctx context.Context, sid string, unsafeAllowLastAdminRemoval bool) error
 
 	// ImportByName resolves a user by SAM name (non-SID import path).
 	ImportByName(ctx context.Context, name string) (*UserState, error)

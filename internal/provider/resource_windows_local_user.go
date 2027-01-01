@@ -93,23 +93,24 @@ const localUserDefaultTimeout = 10 * time.Minute
 // the resource. Both share the same `password_wo_version` mechanism for
 // rotation detection during Update.
 type windowsLocalUserModel struct {
-	ID                       types.String   `tfsdk:"id"`
-	SID                      types.String   `tfsdk:"sid"`
-	Name                     types.String   `tfsdk:"name"`
-	FullName                 types.String   `tfsdk:"full_name"`
-	Description              types.String   `tfsdk:"description"`
-	Password                 types.String   `tfsdk:"password"`
-	PasswordWO               types.String   `tfsdk:"password_wo"`
-	PasswordWoVersion        types.Int64    `tfsdk:"password_wo_version"`
-	Enabled                  types.Bool     `tfsdk:"enabled"`
-	PasswordNeverExpires     types.Bool     `tfsdk:"password_never_expires"`
-	UserMayNotChangePassword types.Bool     `tfsdk:"user_may_not_change_password"`
-	AccountNeverExpires      types.Bool     `tfsdk:"account_never_expires"`
-	AccountExpires           types.String   `tfsdk:"account_expires"`
-	LastLogon                types.String   `tfsdk:"last_logon"`
-	PasswordLastSet          types.String   `tfsdk:"password_last_set"`
-	PrincipalSource          types.String   `tfsdk:"principal_source"`
-	Timeouts                 timeouts.Value `tfsdk:"timeouts"`
+	ID                          types.String   `tfsdk:"id"`
+	SID                         types.String   `tfsdk:"sid"`
+	Name                        types.String   `tfsdk:"name"`
+	FullName                    types.String   `tfsdk:"full_name"`
+	Description                 types.String   `tfsdk:"description"`
+	Password                    types.String   `tfsdk:"password"`
+	PasswordWO                  types.String   `tfsdk:"password_wo"`
+	PasswordWoVersion           types.Int64    `tfsdk:"password_wo_version"`
+	Enabled                     types.Bool     `tfsdk:"enabled"`
+	PasswordNeverExpires        types.Bool     `tfsdk:"password_never_expires"`
+	UserMayNotChangePassword    types.Bool     `tfsdk:"user_may_not_change_password"`
+	AccountNeverExpires         types.Bool     `tfsdk:"account_never_expires"`
+	AccountExpires              types.String   `tfsdk:"account_expires"`
+	LastLogon                   types.String   `tfsdk:"last_logon"`
+	PasswordLastSet             types.String   `tfsdk:"password_last_set"`
+	PrincipalSource             types.String   `tfsdk:"principal_source"`
+	UnsafeAllowLastAdminRemoval types.Bool     `tfsdk:"unsafe_allow_last_admin_removal"`
+	Timeouts                    timeouts.Value `tfsdk:"timeouts"`
 }
 
 // ---------------------------------------------------------------------------
@@ -291,7 +292,20 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 			"≥ 1.11). The plaintext is injected via stdin inside the PowerShell script and " +
 			"**never appears in SSH trace logs or diagnostic output** (ADR-LU-3).\n\n" +
 			"~> **Built-in accounts:** Attempting `terraform destroy` on a built-in account " +
-			"(RID 500/501/503/504) results in a **hard error**. Use `terraform state rm` instead.\n\n" +
+			"(RID 500/501/503/504) results in a **hard error**. Use `terraform state rm` instead. " +
+			"`unsafe_allow_last_admin_removal` does **not** bypass this refusal.\n\n" +
+			"**Last-administrator lockout guard (#645):** deleting or disabling a user who is the " +
+			"sole remaining enabled local administrator — the only member of the Administrators group " +
+			"(`S-1-5-32-544`) that resolves via `Get-LocalUser -SID` to an enabled local account (the " +
+			"built-in Administrator counts when enabled) — is refused fail-closed with " +
+			"`last_administrator` before `Remove-LocalUser`/`Disable-LocalUser` runs. Domain, " +
+			"AzureAD/MicrosoftAccount and nested-group principals in Administrators are **never** " +
+			"counted as remaining administrators, and if the Administrators membership cannot be " +
+			"enumerated the operation is refused fail-closed. Disabling the built-in Administrator " +
+			"(RID 500) is refused only while it is the sole enabled local administrator; with another " +
+			"enabled local administrator present it proceeds. Set " +
+			"`unsafe_allow_last_admin_removal = true` to bypass the guard; the host may then be left " +
+			"with no enabled local administrator.\n\n" +
 			"**Partial failures:** if creation fails after the account was already registered in SAM, " +
 			"the provider persists the observed state before reporting the error, so the resource is marked " +
 			"tainted. If update fails after Windows applied part of the change (rename, attributes, password " +
@@ -510,6 +524,27 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
+			},
+
+			// unsafe_allow_last_admin_removal — guard control only (mirrors
+			// windows_firewall_profile's unsafe_skip_management_check
+			// placement: Optional+Computed with a false default, last
+			// attribute before timeouts). Not a host setting: it is never
+			// sent to Set-LocalUser, only threaded to Delete/Disable.
+			"unsafe_allow_last_admin_removal": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+				Description: "Bypasses the last-administrator lockout guard (#645). By default (`false`), " +
+					"deleting (`terraform destroy`) or disabling (`enabled = false`) this user is refused " +
+					"fail-closed with `last_administrator` — before `Remove-LocalUser`/`Disable-LocalUser` runs — " +
+					"when the user is the sole remaining enabled local administrator: the only member of the " +
+					"Administrators group (`S-1-5-32-544`) resolving via `Get-LocalUser -SID` to an enabled local " +
+					"account (the built-in Administrator counts when enabled). Domain, AzureAD/MicrosoftAccount " +
+					"and nested-group principals in Administrators are never counted as remaining administrators, " +
+					"and membership that cannot be enumerated refuses fail-closed. When `true`, the operation proceeds " +
+					"anyway and may leave the host with no enabled local administrator. This attribute does NOT " +
+					"bypass the built-in-account destroy refusal (RID 500/501/503/504). Defaults to `false`.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).
@@ -756,6 +791,7 @@ func (r *windowsLocalUserResource) Create(
 			next := stateFromUser(us)
 			next.Password = plan.Password
 			next.PasswordWoVersion = plan.PasswordWoVersion
+			next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 			next.Timeouts = plan.Timeouts
 			resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 		}
@@ -769,6 +805,10 @@ func (r *windowsLocalUserResource) Create(
 	// dropped from state by the framework. Setting it on `next` would be a
 	// no-op but is omitted for clarity.
 	next.PasswordWoVersion = plan.PasswordWoVersion
+	// unsafe_allow_last_admin_removal is guard control, not a host setting:
+	// preserve the planned intent (normalized so an unknown/null plan value
+	// is stored as the fail-closed false).
+	next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 	// Preserve the user-configured per-operation timeouts: stateFromUser
 	// projects only Win32-observed fields, and Set overwrites the full state.
 	next.Timeouts = plan.Timeouts
@@ -878,6 +918,10 @@ func (r *windowsLocalUserResource) Read(
 	// Preserve sensitive/write-only fields (ADR-LU-3): Windows cannot return them.
 	next.Password = state.Password
 	next.PasswordWoVersion = state.PasswordWoVersion
+	// Guard control is not host-observed either: preserve the prior intent,
+	// normalized so state written before this attribute existed (or left
+	// unknown) reads back as the fail-closed false.
+	next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(state.UnsafeAllowLastAdminRemoval)
 	// Preserve the user-configured per-operation timeouts across the refresh.
 	next.Timeouts = state.Timeouts
 
@@ -995,13 +1039,15 @@ func (r *windowsLocalUserResource) Update(
 		}
 	}
 
-	// Step 4: Enable / Disable if enabled changed.
+	// Step 4: Enable / Disable if enabled changed. The disable leg threads
+	// unsafe_allow_last_admin_removal from the plan (#645): an unknown or
+	// null plan value fails closed (guard runs, default refuses).
 	if !plan.Enabled.Equal(prior.Enabled) {
 		var err error
 		if plan.Enabled.ValueBool() {
 			err = r.user.Enable(ctx, sid)
 		} else {
-			err = r.user.Disable(ctx, sid)
+			err = r.user.Disable(ctx, sid, unsafeAllowLastAdminRemoval(plan.UnsafeAllowLastAdminRemoval))
 		}
 		if err != nil {
 			r.persistLocalUserUpdatePartial(ctx, resp, sid, plan, prior)
@@ -1023,6 +1069,7 @@ func (r *windowsLocalUserResource) Update(
 			next := stateFromUser(us)
 			next.Password = prior.Password
 			next.PasswordWoVersion = prior.PasswordWoVersion
+			next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 			next.Timeouts = plan.Timeouts
 			if strings.EqualFold(us.Name, plan.Name.ValueString()) {
 				next.Name = plan.Name
@@ -1040,6 +1087,7 @@ func (r *windowsLocalUserResource) Update(
 	next := stateFromUser(us)
 	next.Password = plan.Password
 	next.PasswordWoVersion = plan.PasswordWoVersion
+	next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 	// Preserve the user-configured per-operation timeouts across the refresh.
 	next.Timeouts = plan.Timeouts
 
@@ -1059,7 +1107,10 @@ func (r *windowsLocalUserResource) Update(
 //
 // EC-2 / ADR-LU-2: returns a hard error (not a warning) if the user's SID
 // RID is 500/501/503/504 (built-in account). This check is performed inside
-// the client before Remove-LocalUser is called.
+// the client before Remove-LocalUser is called and is NOT bypassed by
+// unsafe_allow_last_admin_removal (#645). The state opt-out otherwise
+// threads to the client's fail-closed last-administrator guard; an
+// unknown/null state value fails closed (guard runs).
 func (r *windowsLocalUserResource) Delete(
 	ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse,
 ) {
@@ -1087,7 +1138,7 @@ func (r *windowsLocalUserResource) Delete(
 		"name": state.Name.ValueString(),
 	})
 
-	if err := r.user.Delete(ctx, sid); err != nil {
+	if err := r.user.Delete(ctx, sid, unsafeAllowLastAdminRemoval(state.UnsafeAllowLastAdminRemoval)); err != nil {
 		if winclient.IsLocalUserError(err, winclient.LocalUserErrorNotFound) {
 			return // already gone
 		}
@@ -1153,6 +1204,10 @@ func (r *windowsLocalUserResource) ImportState(
 	// Password and PasswordWoVersion are null after import (EC-11, ADR-LU-3).
 	next.Password = types.StringNull()
 	next.PasswordWoVersion = types.Int64Null()
+	// Imported resources default to the fail-closed guard: the opt-out is
+	// false until the operator sets it explicitly in configuration (#645,
+	// windows_firewall_profile import precedent).
+	next.UnsafeAllowLastAdminRemoval = types.BoolValue(false)
 	// Import starts from no prior state: use a schema-typed null (the
 	// subsequent Read fills in the configured values).
 	next.Timeouts = luNullTimeouts()
@@ -1268,11 +1323,30 @@ func (r *windowsLocalUserResource) persistLocalUserUpdatePartial(
 	next := stateFromUser(us)
 	next.Password = prior.Password
 	next.PasswordWoVersion = prior.PasswordWoVersion
+	next.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 	next.Timeouts = plan.Timeouts
 	if strings.EqualFold(us.Name, plan.Name.ValueString()) {
 		next.Name = plan.Name
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
+}
+
+// unsafeAllowLastAdminRemoval reports whether the
+// unsafe_allow_last_admin_removal opt-out (#645) is explicitly enabled.
+// Null and unknown values fail closed (false): an opt-out that is not
+// known at apply time must never lift the lockout guard (mirrors
+// windows_firewall_profile's unsafe_skip_management_check forwarding,
+// where null/unknown read as false).
+func unsafeAllowLastAdminRemoval(v types.Bool) bool {
+	return !v.IsNull() && !v.IsUnknown() && v.ValueBool()
+}
+
+// lastAdminOptOutValue normalizes an unsafe_allow_last_admin_removal value
+// for state writes: a known true is preserved, everything else (false,
+// null, unknown, or a zero value from pre-#645 state) becomes the explicit
+// fail-closed false.
+func lastAdminOptOutValue(v types.Bool) types.Bool {
+	return types.BoolValue(unsafeAllowLastAdminRemoval(v))
 }
 
 // addLocalUserDiag converts a winclient error into a TPF diagnostic.

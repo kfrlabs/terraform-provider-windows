@@ -57,6 +57,7 @@ const lgPsHeader = psEnvelopePrelude + lgPsHeaderRemainder
 // lgPsHeaderRemainder Classify-LG and group helpers stay here; envelope emitters come from the prelude.
 const lgPsHeaderRemainder = `
 function Classify-LG([string]$Msg, [string]$FQEI) {
+  if ($Msg -match 'sole remaining enabled local administrator' -or $Msg -match 'last_administrator') { return 'last_administrator' }
   if ($FQEI -match 'GroupNotFound'    -or $Msg -match 'was not found')          { return 'not_found' }
   if ($FQEI -match 'GroupNameExists'  -or $Msg -match 'not unique')             { return 'name_conflict' }
   if ($FQEI -match 'GroupExists'      -or $Msg -match 'already exists')         { return 'already_exists' }

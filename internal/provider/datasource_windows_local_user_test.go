@@ -50,10 +50,10 @@ func (f *fakeLocalUserClientDS) SetPassword(_ context.Context, _, _ string) erro
 func (f *fakeLocalUserClientDS) Enable(_ context.Context, _ string) error {
 	panic("Enable not used in data source")
 }
-func (f *fakeLocalUserClientDS) Disable(_ context.Context, _ string) error {
+func (f *fakeLocalUserClientDS) Disable(_ context.Context, _ string, _ bool) error {
 	panic("Disable not used in data source")
 }
-func (f *fakeLocalUserClientDS) Delete(_ context.Context, _ string) error {
+func (f *fakeLocalUserClientDS) Delete(_ context.Context, _ string, _ bool) error {
 	panic("Delete not used in data source")
 }
 func (f *fakeLocalUserClientDS) ImportByName(ctx context.Context, _ string) (*winclient.UserState, error) {
