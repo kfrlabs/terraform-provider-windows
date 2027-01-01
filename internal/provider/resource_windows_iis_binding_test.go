@@ -665,6 +665,12 @@ func TestIISBindingProjectThumbprint(t *testing.T) {
 		{name: "CCS flags=3 and explicit empty plan stays empty", plan: types.StringValue(""), observed: "", sslFlags: 3, want: types.StringValue("")},
 		{name: "non-CCS flags=1 and empty observed still surfaces null", plan: types.StringValue(bound), observed: "", sslFlags: 1, want: types.StringNull()},
 		{name: "CCS flags=3 with observed certificate still surfaces drift", plan: types.StringValue(bound), observed: other, sslFlags: 3, want: types.StringValue(other)},
+		// The CCS arm tests emptiness via TrimSpace(observed), so a
+		// whitespace-only host hash is still unobservable-by-design and
+		// echoes the plan; and the planErr==nil conjunct keeps an invalid
+		// (non-hex) known plan from echoing under CCS — it stays null.
+		{name: "CCS flags=3 and whitespace observed echoes known plan", plan: types.StringValue(bound), observed: "  ", sslFlags: 3, want: types.StringValue(bound)},
+		{name: "CCS flags=3 and invalid plan with empty observed stays null", plan: types.StringValue("not-a-thumbprint"), observed: "", sslFlags: 3, want: types.StringNull()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

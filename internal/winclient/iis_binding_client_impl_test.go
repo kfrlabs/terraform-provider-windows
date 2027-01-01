@@ -2857,10 +2857,23 @@ func TestIISBindingUpdate_PostBindFlagReassertCCSAndReadbackEquality(t *testing.
 		"$fresh.AddSslCertificate($EffThumb, $EffStore)",
 		"$pbBe.SetAttribute('sslFlags', \"$NewFlags\")", // post-bind re-assert to effective flags
 		"$pbCfgXml.Save($pbCfgPath)",                    // bounded lock-tolerant config save
+		// Parsed-tuple match, fail-loud not-found and the bounded
+		// lock-tolerant save of the post-bind block: SetAttribute alone
+		// would also pass a block that rewrote the first binding on the
+		// site, silently skipped a missing tuple, or saved unbounded.
+		"if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {",
+		"if (-not $pbFound) { throw 'the re-added binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }",
+		"$pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5",
 		"$ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq ''", // F632-2 CCS gate
-		"if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }",                                             // fallback bind projection
-		"[int]$readBack['ssl_flags'] -ne [int]$NewFlags",                                                                      // F632-3 read-back equality
+		// The gate's action, not just its condition: the live read-back
+		// must actually be nulled so execution reaches the fallback.
+		"-and [string]$readBack['certificate_thumbprint'] -eq '') {\n      $readBack = $null\n    }",
+		"if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }", // fallback bind projection
+		"[int]$readBack['ssl_flags'] -ne [int]$NewFlags",                          // F632-3 read-back equality
 		"post-bind flag verification",
+		// The equality gate must fail loud as an unknown-kind
+		// update-readback Emit-Err, not Emit-OK wrong flags.
+		"(phase update-readback, post-bind flag verification); inspect the binding before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }",
 		// F632-2: the keep gate is deliberately unchanged (not widened for
 		// CCS emptiness — keep mode has no just-bound pair to project).
 		"if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '')",
@@ -2906,8 +2919,18 @@ func TestIISBindingCreate_PostBindFlagReassertAndReadbackEquality(t *testing.T) 
 		"$fresh.AddSslCertificate($Thumb, $Store)",
 		"$pbBe.SetAttribute('sslFlags', \"$SslFlags\")", // post-bind re-assert to exact 0/1
 		"$pbCfgXml.Save($pbCfgPath)",
+		// Same parsed-tuple / not-found / bounded-save pins as the
+		// Update mirror: the Create copy must rewrite exactly the new
+		// binding, fail loud when it cannot be located, and save with
+		// the bounded lock-tolerant retry.
+		"if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {",
+		"if (-not $pbFound) { throw 'the new binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }",
+		"$pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5",
 		"[int]$readBack['ssl_flags'] -ne [int]$SslFlags", // read-back equality
 		"post-bind flag verification",
+		// The equality gate throws (into the create rollback catch),
+		// naming the effective flags it must equal.
+		"does not equal the effective flags ' + [int]$SslFlags + ' (phase create-readback, post-bind flag verification)')",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("create script missing %q (F632-3 mirror)", want)
@@ -2948,15 +2971,23 @@ func TestIISBindingRead_PreservesUnmanagedSslFlagsProjection(t *testing.T) {
 		sslFlags   int64
 		wantSNI    bool
 		payloadSNI bool
+		thumb      string
 	}{
-		{"flags=3 sni+unmanaged", 3, true, true},
-		{"flags=2 unmanaged only", 2, false, false},
-		{"flags=7 sni+unmanaged bits", 7, true, true},
+		{"flags=3 sni+unmanaged", 3, true, true, strings.Repeat("A", 40)},
+		{"flags=2 unmanaged only", 2, false, false, strings.Repeat("A", 40)},
+		{"flags=7 sni+unmanaged bits", 7, true, true, strings.Repeat("A", 40)},
+		// F632-2/F632-4 host shape: under CCS bit 1 IIS reports
+		// certificateHash="" by design. That empty thumbprint must
+		// read through verbatim (flags intact) so the provider CCS
+		// echo arm — not this parser — decides the projection.
+		{"flags=3 CCS empty thumbprint", 3, true, true, ""},
+		{"flags=2 CCS empty thumbprint", 2, false, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := testIISBindingState()
 			payload["ssl_flags"] = tc.sslFlags
 			payload["require_sni"] = tc.payloadSNI
+			payload["certificate_thumbprint"] = tc.thumb
 			restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
 				return iisBindingOK(t, payload), "", nil
 			})
@@ -2975,6 +3006,9 @@ func TestIISBindingRead_PreservesUnmanagedSslFlagsProjection(t *testing.T) {
 			}
 			if got.RequireSNI != tc.wantSNI {
 				t.Errorf("ssl_flags=%d must project require_sni=%v, got %v (#632)", tc.sslFlags, tc.wantSNI, got.RequireSNI)
+			}
+			if got.CertificateThumbprint != tc.thumb {
+				t.Errorf("ssl_flags=%d thumbprint must read through verbatim: got %q, want %q (F632 CCS empty-hash shape)", tc.sslFlags, got.CertificateThumbprint, tc.thumb)
 			}
 		})
 	}
