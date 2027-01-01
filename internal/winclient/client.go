@@ -1081,11 +1081,11 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 						return finish(fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, ctx.Err()))
 					case <-timer.C:
 						closeStopStdin()
-						return finish(fmt.Errorf("winclient: one-shot stdin delivery: writer did not report within %s (delivery unconfirmed after remote exit 0): %w", oneShotCancelGrace, context.DeadlineExceeded))
+						return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s): writer did not report within %s (delivery unconfirmed after remote exit 0): %w", corrID, oneShotCancelGrace, context.DeadlineExceeded))
 					}
 				}
 				if werr != nil {
-					return finish(fmt.Errorf("winclient: one-shot stdin delivery: %w", werr))
+					return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s): %w", corrID, werr))
 				}
 				return finish(nil)
 			}
