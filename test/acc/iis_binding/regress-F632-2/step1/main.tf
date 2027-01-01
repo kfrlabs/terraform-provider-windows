@@ -1,6 +1,7 @@
-# Regression F632-2/F632-3, step1: create https binding, require_sni=true,
+# Regression F632-2, step1: create https binding, require_sni=true,
 # certA (host sslFlags must be exactly 1). See ../README.md for the full
-# step sequence including the out-of-band sslFlags=2 precondition.
+# step sequence including the out-of-band sslFlags=2 precondition and the
+# F632-6 re-adjudication of the step2 expectations (host 2 -> 3).
 
 variable "run_id" {
   type        = string

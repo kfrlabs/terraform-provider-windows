@@ -1,6 +1,9 @@
 # Regression F632-4: refresh of a CCS binding (sslFlags bit 1 set out-of-band)
 # must not clear certificate_thumbprint and invent a diff; the data source
-# must then expose the full observed ssl_flags=3. See README.md.
+# must then expose the full observed ssl_flags=3. Post-fix plan after the
+# out-of-band set-3 is output-only: detailed-exit=2 ("ssl_flags = 1 -> 3",
+# zero resource changes, no +certificate_thumbprint), then a no-op apply
+# with terraform output ssl_flags == 3. See README.md (F632-7).
 
 variable "run_id" {
   type        = string

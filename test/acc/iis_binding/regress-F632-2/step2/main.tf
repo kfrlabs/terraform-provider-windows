@@ -1,8 +1,13 @@
-# Regression F632-2/F632-3, step2: nil-RequireSNI in-place update.
-# require_sni references a same-step-created site, so it is UNKNOWN at plan
-# ("known after apply") and modelToIISBindingUpdateInput sends nil to the
-# winclient; the script sentinel must keep the observed sslFlags=2
-# bit-for-bit while the certificate rotates A -> B. See ../README.md.
+# Regression F632-2, step2: CCS in-place update, certificate rotates A -> B.
+# require_sni is UNKNOWN at plan ("known after apply") because it references
+# windows_iis_site.src, created earlier in this same apply — plan-shape
+# documentation only. By Update time src.state is Stopped, so the expression
+# resolves to known true and the winclient receives true, not the unmanaged
+# sentinel: this step is nil-labelled at plan only and is not C3 host proof.
+# Expected post-fix behaviour: apply completes with no inconsistent-result,
+# host sslFlags goes 2 -> 3 (bit 1 preserved, bit 0 set per resolved true;
+# TFACC_SSLFLAGS=3), and TF state holds certificate_thumbprint=<certB> with
+# require_sni=true. See ../README.md (F632-6).
 
 variable "run_id" {
   type        = string
