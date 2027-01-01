@@ -115,17 +115,23 @@ Any secrets (test account passwords) go through `TF_VAR_*` in the PowerShell ses
 
 ## Provider build (local, Docker, cross-compilation)
 
-Go is installed neither in OpenChamber nor on 201: compile in a `golang` container on the local Docker daemon. The bind mount path is the **Docker host's**:
+Go is installed neither in OpenChamber nor on 201: compile in a `golang` container on the local Docker daemon. The bind mount paths are the **Docker host's** (`/home/kfr/docker/openchamber/workspaces/…`, seen as `/home/openchamber/workspaces/…` inside OpenChamber). The `/src` mount is the clone/worktree being built (adapt its host path per worktree); the Go caches are **shared across all clones/worktrees** and must never be recreated per clone:
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" \
   -v /home/kfr/docker/openchamber/workspaces/terraform-provider-windows:/src -w /src \
+  -v /home/kfr/docker/openchamber/workspaces/.shared/gocache:/gocache \
+  -v /home/kfr/docker/openchamber/workspaces/.shared/gomodcache:/gomodcache \
   -e GOOS=windows -e GOARCH=amd64 -e CGO_ENABLED=0 \
-  -e GOCACHE=/src/.gocache -e GOMODCACHE=/src/.gomodcache \
+  -e GOCACHE=/gocache -e GOMODCACHE=/gomodcache \
   golang:1.26 go build -buildvcs=false -o /src/dist/acc/terraform-provider-windows.exe .
 ```
 
-Same image (without `GOOS`/`GOARCH`) for `go build ./...`, `go vet ./...`, `gofmt -l .`, and `go test -short ./...`. `dist/`, `.gocache/`, and `.gomodcache/` are gitignored.
+`--user "$(id -u):$(id -g)"` is **mandatory**: builds run as root have created root-owned files in the shared caches (and in `/src`) that the `openchamber` user cannot clean up afterwards.
+
+Same image and mounts (without `GOOS`/`GOARCH`) for `go build ./...`, `go vet ./...`, `gofmt -l .`, and `go test -short ./...`. `dist/` is gitignored. The `.gocache/` and `.gomodcache/` entries in `.gitignore` are kept **only as a safety net** against accidental per-clone caches — no recipe may point `GOCACHE`/`GOMODCACHE` at a per-clone cache under `/src` anymore (per-clone caches once duplicated ~33.8 GB across clones).
+
+> **Shared cache rules:** one shared cache for every clone/worktree (host: `/home/kfr/docker/openchamber/workspaces/.shared/{gocache,gomodcache}`). Never recreate a per-clone cache, never delete `.shared` during disk cleanups, and run `go clean -cache` / `go clean -modcache` against the shared cache only when necessary and during calm sessions (no other build running).
 
 ## Run layout
 
