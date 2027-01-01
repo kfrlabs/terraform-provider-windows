@@ -27,6 +27,8 @@ test/terraform/.terraform.lock.hcl
 test/terraform-cli/terraform.tfvars
 test/terraform-cli/.terraform.lock.hcl
 
-# Go build caches (container-managed)
+# Go build caches — safety net only. Builds must use the shared cache
+# (.shared/gocache + .shared/gomodcache, see .opencode/docs/acc-lab.md);
+# never point GOCACHE/GOMODCACHE at a per-clone .gocache/.gomodcache.
 .gocache/
 .gomodcache/
