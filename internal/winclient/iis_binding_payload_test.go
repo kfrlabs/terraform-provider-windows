@@ -77,11 +77,16 @@ func TestIISBindingCreate_PayloadSizePin(t *testing.T) {
 		SiteName: "web", Protocol: "http", IPAddress: "*",
 		Port: 80, HostHeader: "example.com", RequireSNI: &noSNI,
 	}
-	// Measured attempt-3 baseline: 100,398 bytes framed stdin (attempt-2
-	// comment baseline was 100,385 single-line; framing adds one newline
-	// per 6144-char line plus the terminator). Ceiling leaves ~0.6%
-	// headroom for name-length-neutral script edits only — unchanged,
-	// the framing growth fits.
+	// Measured framed stdin sizes (attempt-3 baselines:
+	// binding-create http 100,398 bytes, binding-create
+	// https-bind 100,510 bytes, binding-update https-bind
+	// 206,555 bytes). This pin's port-80 http input logs
+	// 100,402 bytes (4-byte port-substitution variance).
+	// Framing adds ⌈base64chars/6144⌉ newline bytes + 1
+	// terminator byte over the single-line form; no precise
+	// single-line baseline is asserted here (it varies by a
+	// few bytes with port substitution). Ceiling 101,000
+	// unchanged.
 	if n := captureBindingCreateStdinSize(t, httpIn); n > 101_000 {
 		t.Errorf("binding-create-http stdin = %d bytes, want <= 101000 (F06 payload pin; a larger envelope needs a conscious pin update and lab re-validation)", n)
 	} else {
