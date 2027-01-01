@@ -1239,11 +1239,8 @@ func TestOneShotCommandStaysSmallAndFixed(t *testing.T) {
 func TestComposeOneShotStdinLayout(t *testing.T) {
 	script := "Write-Output 'héllo ✓'"
 	secret := "s3cr3t-pÄss"
-	raw, err := io.ReadAll(composeOneShotStdin(script, secret))
-	if err != nil {
-		t.Fatalf("read stdin: %v", err)
-	}
-	line1, rest, found := strings.Cut(string(raw), "\n")
+	raw := composeOneShotStdin(script, secret)
+	line1, rest, found := strings.Cut(raw, "\n")
 	if !found {
 		t.Fatal("stdin has no newline separating script from secret")
 	}
@@ -1252,6 +1249,149 @@ func TestComposeOneShotStdinLayout(t *testing.T) {
 	}
 	if rest != secret {
 		t.Errorf("remainder = %q, want %q", rest, secret)
+	}
+}
+
+// recordingWriteCloser records every Write size and the concatenated
+// bytes for writeOneShotStdin unit tests (F06 attempt 2).
+type recordingWriteCloser struct {
+	buf    strings.Builder
+	sizes  []int
+	closes int
+}
+
+func (w *recordingWriteCloser) Write(p []byte) (int, error) {
+	w.sizes = append(w.sizes, len(p))
+	return w.buf.Write(p)
+}
+
+func (w *recordingWriteCloser) Close() error {
+	w.closes++
+	return nil
+}
+
+// writeOneShotStdin must deliver a payload well above the binding-create
+// size (~100KB stdin) in bounded chunks of at most oneShotStdinChunkSize
+// bytes, byte-exact and in order, closing the writer (channel EOF)
+// exactly once (F06 attempt 2). The paced pauses make this take
+// ~(len/chunk)*oneShotStdinPace; the test timeout budget absorbs that.
+func TestWriteOneShotStdin_ChunksAndClosesOnce(t *testing.T) {
+	payload := strings.Repeat("a", 100_000) + "\n" + "s3cr3t-remainder"
+	w := &recordingWriteCloser{}
+	stop := make(chan struct{})
+	if err := writeOneShotStdin(w, payload, context.Background(), stop); err != nil {
+		t.Fatalf("writeOneShotStdin: %v", err)
+	}
+	if got := w.buf.String(); got != payload {
+		t.Fatalf("delivered %d bytes, want %d byte-exact", len(got), len(payload))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 (single CloseWrite EOF)", w.closes)
+	}
+	if len(w.sizes) < 2 {
+		t.Fatalf("writes = %v, want the payload chunked into multiple writes", w.sizes)
+	}
+	for i, sz := range w.sizes {
+		if sz > oneShotStdinChunkSize {
+			t.Errorf("write %d size = %d, want <= oneShotStdinChunkSize %d", i, sz, oneShotStdinChunkSize)
+		}
+	}
+}
+
+// A closed stop channel must abort delivery between chunks (the
+// runOneShot abort path closes it on ctx/idle expiry): the error wraps
+// context.Canceled, delivery stops far short of the full payload, and
+// the writer is still closed exactly once so no half-close is lost.
+func TestWriteOneShotStdin_StopAbortsBetweenChunks(t *testing.T) {
+	payload := strings.Repeat("b", 100_000)
+	w := &recordingWriteCloser{}
+	stop := make(chan struct{})
+	close(stop)
+	err := writeOneShotStdin(w, payload, context.Background(), stop)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := w.buf.Len(); got >= len(payload) {
+		t.Errorf("delivered %d bytes despite stop, want a partial delivery", got)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on abort", w.closes)
+	}
+}
+
+// A cancelled context must abort delivery between chunks with the
+// context error (runOneShot relies on this when the caller's budget
+// expires mid-delivery) and still close the writer once.
+func TestWriteOneShotStdin_ContextCancelAbortsBetweenChunks(t *testing.T) {
+	payload := strings.Repeat("c", 100_000)
+	w := &recordingWriteCloser{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := writeOneShotStdin(w, payload, ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := w.buf.Len(); got >= len(payload) {
+		t.Errorf("delivered %d bytes despite cancellation, want a partial delivery", got)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on cancellation", w.closes)
+	}
+}
+
+// End to end through the in-process SSH tier (F06 attempt 2): a script
+// whose stdin payload (~213KB) exceeds every current IIS envelope —
+// binding create ~100KB, binding update ~206KB (measured in
+// TestIISBindingCreate_PayloadSizePin) — must arrive byte-exact at the
+// server (script line decodes to the exact script, secret remainder
+// intact, secret never on the command line) and the canned response
+// must come back. Honest limit: the x/crypto/ssh test server has no
+// Win32-OpenSSH ~64KB channel-window stall, so this proves delivery
+// integrity and the paced-writer plumbing, never the Windows stall
+// itself — the lab harness ladder on rerun is the validator for that.
+func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	// ~80KB of comment padding (the harness ladder's large shape) plus a
+	// non-ASCII tail so UTF-16LE fidelity rides along.
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-large-payload"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (above the largest IIS envelope)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	if err != nil {
+		t.Fatalf("RunPowerShell5WithInput (large payload): %v", err)
+	}
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
+	}
+	if strings.Contains(srv.Command(), "s3cr3t-large-payload") {
+		t.Error("secret leaked onto the command line")
+	}
+	reqs := srv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	if got := decodePowerShell(t, reqs[0].scriptB64); got != script {
+		t.Errorf("server script line decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
+	}
+	if reqs[0].secretB64 != secret {
+		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
 	}
 }
 

@@ -42,8 +42,12 @@ import (
 // no EOF (see ADR-0010). When no `pwsh.exe` is available the client falls
 // back, permanently for its lifetime, to one `powershell.exe` process per
 // call (the pre-#81 transport): slower (cold module import per call) but
-// sound, since a single stdin write always lands. The one-shot path borrows
-// the same pool slot, so it is bounded by MaxSessions too (option A).
+// sound: the one-shot stdin payload is delivered over an explicit
+// StdinPipe in small paced chunks (see writeOneShotStdin, F06 attempt 2 —
+// the previous session.Stdin + io.Pipe copy stalled forever on
+// Win32-OpenSSH for payloads above the ~64KB server channel window at
+// full burst speed). The one-shot path borrows the same pool slot, so it
+// is bounded by MaxSessions too (option A).
 //
 // Lifetime: the provider builds one shared Client in Configure and never
 // closes it — there is no framework shutdown hook, and closing it would
@@ -631,9 +635,83 @@ func oneShotCommandFor(corr string, markers bool) string {
 // [Console]::SetIn, mirroring the persistent session), so the script then
 // reads input via [Console]::In.
 // base64 uses the standard alphabet (no newlines), so it is always exactly
-// one line.
-func composeOneShotStdin(script, input string) io.Reader {
-	return strings.NewReader(encodePowerShell(script) + "\n" + input)
+// one line. The payload is returned as a string so runOneShot can stream
+// it in bounded paced chunks via writeOneShotStdin (F06 attempt 2): the
+// previous io.Reader form let x/crypto/ssh's session stdin copy take the
+// strings.Reader WriterTo shortcut — one giant Write into an unbuffered
+// io.Pipe — whose >64KB payloads stall forever against Win32-OpenSSH
+// (see writeOneShotStdin).
+func composeOneShotStdin(script, input string) string {
+	return encodePowerShell(script) + "\n" + input
+}
+
+// oneShotStdinChunkSize bounds each SSH channel write of the one-shot
+// stdin payload (F06 attempt 2, lab triage run 2701011849, issue #615).
+// 8KB keeps every channel data packet at or below the quantum the
+// Win32-OpenSSH session input path drains to the child's stdin pipe, far
+// under the ~64KB initial channel window the size ladder stalls at
+// (0/5 stalls up to 65.9KB stdin, 1/5 at 87.6KB, 2/5 at 101KB; identical
+// 101KB payload via the OpenSSH CLI: 6/6 clean). x/crypto/ssh splits
+// larger Writes into maxRemotePayload packets anyway, so the packet size
+// on the wire is unchanged only when the peer advertises a smaller
+// maximum; the bound matters because it caps how much a single Write can
+// push into the pipe before the paced writer yields (below).
+const oneShotStdinChunkSize = 8 << 10
+
+// oneShotStdinPace is the pause between consecutive stdin chunks in
+// writeOneShotStdin. The previous delivery path (session.Stdin =
+// strings.Reader, copied by x/crypto/ssh through an unbuffered io.Pipe
+// fed by the Reader's WriterTo single giant Write) presents the server
+// with a >64KB payload as a full-speed burst of 32KB channel packets
+// before the freshly exec'd powershell.exe has read a byte: once the
+// burst exceeds the server-advertised initial window (~64KB on the lab
+// host) the delivery intermittently never completes — the bootstrap
+// parks forever in [Console]::In.ReadLine() waiting for the newline at
+// the end of the payload (marker phase=entry only, ~40% at 101KB,
+// serial calls included; trivial and <=65.9KB payloads never stall).
+// Pacing 8KB chunks by 2ms caps the burst rate at ~4MB/s with a total
+// added latency of ~25ms on a 100KB binding-create payload — noise
+// against the ~0.75s healthy call. Honest limit: the in-process sshtest
+// tier proves byte-exact delivery, never the Win32-OpenSSH window
+// behaviour; the lab harness ladder (37KB/48KB script, serial + conc4)
+// is the validator for the stall itself, and a stall there means this
+// candidate does not converge and the transport needs an ADR instead
+// (follow-up options are recorded in the attempt-2 status report).
+const oneShotStdinPace = 2 * time.Millisecond
+
+// writeOneShotStdin streams payload to w (the session StdinPipe) in
+// bounded paced chunks and closes w exactly once — the close is the
+// channel EOF (CloseWrite) the bootstrap's ReadToEnd depends on, sent
+// only after every payload byte was accepted. Payload secrecy is
+// unchanged: the script line and any secret remainder travel on stdin
+// exactly as composeOneShotStdin laid them out; nothing is added to the
+// command line or logged here.
+//
+// stop aborts delivery between chunks (runOneShot closes it on the
+// ctx/idle-watchdog abort path; a nil stop disables that case). A write
+// already blocked inside the SSH channel (waiting on the peer window)
+// is not interrupted by stop — it unblocks when the abort path tears
+// the session/connection down, which runOneShot's defers guarantee.
+func writeOneShotStdin(w io.WriteCloser, payload string, ctx context.Context, stop <-chan struct{}) error {
+	defer func() { _ = w.Close() }()
+	for i := 0; i < len(payload); {
+		end := min(i+oneShotStdinChunkSize, len(payload))
+		if _, err := io.WriteString(w, payload[i:end]); err != nil {
+			return err
+		}
+		i = end
+		if i >= len(payload) {
+			break
+		}
+		select {
+		case <-stop:
+			return fmt.Errorf("winclient: one-shot stdin delivery aborted: %w", context.Canceled)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(oneShotStdinPace):
+		}
+	}
+	return nil
 }
 
 // oneShotCancelGrace bounds how long runOneShot waits for the remote
@@ -805,7 +883,23 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	}
 	session.Stdout = stdoutW
 	session.Stderr = stderrW
-	session.Stdin = composeOneShotStdin(script, secret)
+	// F06 attempt 2 (#615, lab triage 2701011849): deliver stdin over an
+	// explicit StdinPipe instead of session.Stdin + session.Run. The old
+	// path made x/crypto/ssh copy session.Stdin through an unbuffered io.Pipe
+	// fed by strings.Reader's WriterTo shortcut (one giant Write): a
+	// >~64KB payload (every binding create, ~100KB stdin) arrived at
+	// Win32-OpenSSH as a full-speed 32KB-packet burst and intermittently
+	// never completed — powershell.exe parked in the bootstrap's first
+	// ReadLine forever (see oneShotStdinPace). The pipe writer below
+	// streams the identical payload (same framing, secrets still only
+	// on stdin) in paced 8KB chunks and half-closes (CloseWrite) after
+	// the last byte, started only once Start reports the exec accepted,
+	// mirroring the ordering the old copyFuncs had.
+	stdinPipe, err := session.StdinPipe()
+	if err != nil {
+		return "", "", fmt.Errorf("winclient: one-shot stdin pipe: %w", err)
+	}
+	payload := composeOneShotStdin(script, secret)
 
 	// Per-call correlation id (F06, #615): always generated so abort
 	// errors below are attributable in an orphan census; consumed by
@@ -815,8 +909,43 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	corrID := newOneShotCorrelationID()
 	oneShotCmd := oneShotCommandFor(corrID, oneShotBootstrapMarkersEnabled())
 
+	// stopStdin is closed by abort() to halt a pacing stdin writer
+	// between chunks; started gates the writer on the exec request
+	// being accepted (channel data must not precede it). stdinDone is
+	// buffered so the writer goroutine can never block on exit, even
+	// when runOneShot has already returned via the grace path.
+	stopStdin := make(chan struct{})
+	// closeStopStdin fires the stop exactly once: abort() and the
+	// Start-error path below both need it (a failed Start never closes
+	// started, and without the stop the writer goroutine would park on
+	// the gate forever), and they can race each other.
+	var stopStdinOnce sync.Once
+	closeStopStdin := func() { stopStdinOnce.Do(func() { close(stopStdin) }) }
+	started := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- session.Run(oneShotCmd) }()
+	go func() {
+		if err := session.Start(oneShotCmd); err != nil {
+			closeStopStdin()
+			done <- err
+			return
+		}
+		close(started)
+		done <- session.Wait()
+	}()
+	stdinDone := make(chan error, 1)
+	go func() {
+		select {
+		case <-started:
+			stdinDone <- writeOneShotStdin(stdinPipe, payload, ctx, stopStdin)
+		case <-stopStdin:
+			// Aborted before the exec was accepted: still half-close
+			// exactly once (the writer owns the pipe close on every
+			// path) and report the abort; abort() tears the session
+			// down regardless.
+			_ = stdinPipe.Close()
+			stdinDone <- fmt.Errorf("winclient: one-shot stdin delivery aborted: %w", context.Canceled)
+		}
+	}()
 
 	var idleTimer *time.Timer
 	var idleC <-chan time.Time
@@ -843,16 +972,24 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		// channel, and the deferred client/session closes above remain
 		// the backstop — abort never leaves the session open.
 		err = fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, err)
+		// Halt a pacing stdin writer between chunks (F06 attempt 2):
+		// it also owns the single pipe Close on its own exit paths, so
+		// abort never closes the pipe itself. A writer blocked inside
+		// a channel Write is released by the session/connection
+		// teardown below and by runOneShot's deferred closes; its
+		// result goes to the buffered stdinDone, never to the buffers
+		// read here, so no new race opens on this path.
+		closeStopStdin()
 		_ = session.Close()
-		// Wait briefly for session.Run to return before reading the
-		// buffers: Run's internal copy goroutines may still be writing
-		// to them, and reading concurrently is a data race (also risks
-		// truncated output). Close normally unblocks Run, so this
-		// waits only for the local copies to drain, not for the remote
-		// command. done is buffered, so this is immediate if Run
-		// already finished. Run's own error is irrelevant here: after
-		// Close it only reports the teardown, while the caller needs
-		// the abort error.
+		// Wait briefly for Start/Wait to return before reading the
+		// buffers: Wait's stdout/stderr copy goroutines may still be
+		// writing to them, and reading concurrently is a data race
+		// (also risks truncated output). Close normally unblocks
+		// Wait, so this waits only for the local copies to drain, not
+		// for the remote command. done is buffered, so this is
+		// immediate if Wait already finished. Its own error is
+		// irrelevant here: after Close it only reports the teardown,
+		// while the caller needs the abort error.
 		//
 		// The wait is bounded by oneShotCancelGrace: a server that
 		// never closes the channel (orphaned remote process) must not
@@ -892,6 +1029,24 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 			idleTimer.Reset(idleTimeout)
 			continue
 		case runErr := <-done:
+			// Surface a stdin delivery failure the remote somehow
+			// outlived (F06 attempt 2): the writer result is
+			// available without blocking in every healthy run —
+			// the bootstrap cannot execute before the writer's
+			// CloseWrite EOF, so a zero exit status implies the
+			// writer finished; the non-blocking check only loses
+			// to a writer still tearing down after an early
+			// remote exit, where runErr already carries the
+			// failure. session.Wait no longer collects a stdin
+			// copy error (StdinPipe has no copyFunc), so this is
+			// the only surface for a pure delivery failure.
+			select {
+			case werr := <-stdinDone:
+				if werr != nil && runErr == nil {
+					return finish(fmt.Errorf("winclient: one-shot stdin delivery: %w", werr))
+				}
+			default:
+			}
 			if runErr != nil {
 				var exitErr *ssh.ExitError
 				if errors.As(runErr, &exitErr) {
