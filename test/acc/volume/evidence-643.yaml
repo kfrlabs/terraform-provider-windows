@@ -1,149 +1,152 @@
 issue: 643
 resource: windows_volume
 tier: A
-tested_commit: 1d0f412262e20692bbd8d8339f76b44bb6721098
-branch: fix/issue-643-2701010605
-run_id: "2701010619"
+tested_commit: 79abf3d798630bb3a45c3df899efedb128e548a6
+branch: fix/issue-643-2701011658
+run_id: "2701011704"
 lab:
   controller: LAB 201 (172.18.122.201)
   target: LAB 203 (172.18.122.203)
   target_os: Windows Server 2025, PowerShell 5.1
   terraform_version: "1.16.5"
 scenarios:
-  - {id: 01-c2-import-c-letter-refused, criterion: C2, status: pass, verified_on_203: true}
-  - {id: 02-lifecycle-e-import-letter-release, criterion: C2, status: pass, verified_on_203: true}
-  - {id: 03-c2-import-e-uniqueid-succeeds, criterion: C2, status: pass, verified_on_203: true}
-  - {id: 04-idempotence-e-import-double-plan, criterion: "C1 (unprotected idempotence)", status: pass, verified_on_203: true}
-  - {id: 05-datasource-c-letter-refused, criterion: "C1 (boot-disk leg)", status: pass, verified_on_203: true}
-  - {id: 06-datasource-c-uniqueid-refused, criterion: "C1 (boot-disk leg)", status: pass, verified_on_203: true}
-  - {id: 07-datasource-e-succeeds, criterion: "C1/C2 (unprotected)", status: pass, verified_on_203: true}
-  - {id: 08-c3-read-leniency-and-host-mutation-not-designed, criterion: C3, status: skipped, verified_on_203: false}
+  - {id: 01-c3-seeded-read-leniency, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-c1-reachable-guard-branches, criterion: "C1 (reachable cells)", status: pass, verified_on_203: true}
+  - {id: 01-c3-seeded-read-leniency, criterion: C3, status: scenario_error, verified_on_203: true, attempt: 1, note: "F01 seed id/path single-leading-backslash len48 vs host len49; refresh-only showed resource deleted (all attrs null), zero protected_storage/Error — Read leniency never exercised (seed matched no volume); scenario defect, not provider bug (findings.yaml F01)"}
+  - {id: 02-c1-reachable-guard-branches, criterion: "C1 (reachable cells)", status: scenario_error, verified_on_203: true, attempt: 1, note: "F02 leg-d config partition_id one-space literal len80 vs host two-space len81 forced ForceNew mirror plan exit2 (never applied); legs a/b/c/e passed on rerun/first-run — scenario defect, not provider bug (findings.yaml F02)"}
 criteria:
   - id: C1
     text: "Unit test: lookup/import script for a protected volume (boot/system/EFI/MSR/recovery/pagefile fixtures) contains and honours the protected guards and returns protected_storage; unprotected volume lookup unchanged."
     tier: A
     verdict: not_proven
     proof: >-
-      Tier-A conjunctive insufficiency: lab-proven cells cover only the
-      boot-disk branch and unprotected lookup; the remaining guard
-      reasons are unit-pinned only. Lab-proven: 01-c2-import-c-letter-refused
-      pass/verified_on_203:true (terraform import 'C:' exit 1, Kind
-      protected_storage, reason 'the disk is the boot disk', no state
-      entry), 05-datasource-c-letter-refused and
-      06-datasource-c-uniqueid-refused pass/verified_on_203:true (data
-      source refuses C: by letter and by UniqueId, same boot-disk
-      reason); unprotected lookup unchanged — 02/03/04/07 pass/
-      verified_on_203:true (E: import by letter and by UniqueId
-      succeeds, empty double-plan, data source E: reads by letter and
-      by UniqueId). Unit-only cells: system, EFI, MSR, recovery,
-      pagefile-as-firing-reason, and fail-closed hosting
-      partition/disk-undeterminable — TestVolumeLookup_ProtectedStorage
-      (internal/winclient/volume_client_impl_test.go:933; 8 subtests,
-      fake runner emitting canned protected_storage envelopes gated on
-      the captured script carrying the guard calls)
-      and TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK
-      (volume_client_impl_test.go:1055; script-text/order/per-site
-      return pins before the single Emit-OK), propagated by
-      TestVolumeImportState_ProtectedStorage
-      (internal/provider/resource_windows_volume_test.go:939) and
-      TestVolumeDSRead_ProtectedUndeterminableDisk
-      (internal/provider/datasource_windows_volume_test.go:288). Those
-      prove script text/order and the Go envelope mapping, not Windows
-      execution of the Test-DiskProtected/Test-PartitionProtected
-      branches; in the lab the asserted reason was solely the boot-disk
-      check, the first guard evaluated, so the other branches were
-      never the lab-asserted trigger. A script pin proves the script
-      text, not the Windows behaviour. Missing proof: a lab or CI datum
-      on a real Windows host where system, EFI, recovery, pagefile (as
-      the firing reason), MSR placement, and fail-closed undeterminable
-      hosting are each the asserted trigger.
+      Tier-A conjunctive insufficiency (unit pins prove script text, not
+      Windows behaviour). Lab-proven cells at 79abf3d (this run
+      2701011704, rerun pass/verified_on_203:true): boot-disk branch as
+      the asserted firing reason — 02 leg a ESP-GUID import refused
+      protected_storage 'the disk is the boot disk' no state, leg b
+      Recovery-GUID import same boot-disk reason no state, leg e ESP
+      twin data source same boot-disk reason nothing adopted (prior run
+      also: C: letter import, C: data source by letter/UniqueId, all
+      boot-disk reason); unprotected lookup unchanged — leg d E:
+      UniqueId import exit 0, state E/TFDATA/NTFS, BOTH mirror plans
+      detailed-exit 0, state-rm release (prior run also E: by letter).
+      Leg c MSR GUID import returned Kind not_found with
+      protected_storage absent (MSR1_VOLUME_COUNT=0): this proves the
+      MSR firing branch unreachable via Lookup by construction (no
+      MSFT_Volume exists for the MSR partition), NOT that the MSR
+      partition reason fires. Remaining cells unit-only (masked or
+      unfabricable on LAB 203 topology: Disk0 host boot+system, Disk1
+      clean, MSR volumeless; disk guard evaluated before partition
+      guard, so on Disk0 volumes the boot-disk reason masks partition
+      reasons): system, EFI-partition-as-reason, MSR-partition-as-reason
+      (unreachable), recovery-partition-as-reason, pagefile-as-firing-
+      reason, crash-dump disk reason, system-disk reason, and
+      fail-closed hosting-partition/disk-undeterminable. Unit evidence:
+      75/75 TestVolume* pass incl. TestVolumeLookup_ProtectedStorage
+      (8 subtests: boot-disk, system, EFI, MSR, recovery, pagefile,
+      hosting-partition-undeterminable, hosting-disk-undeterminable)
+      and TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK (script
+      text/order pins before Emit-OK) — fake-runner envelopes + script
+      pins proving script text and Go envelope mapping, never Windows
+      execution of each branch. Criterion text says 'Unit test ...
+      contains and honours', but tier A requires lab/CI assertion of
+      the Windows behaviour core per branch; masked branches were never
+      the lab-asserted trigger. Missing: a lab/CI datum on a real
+      Windows host where system/EFI/MSR/recovery/pagefile (as firing
+      reason) and fail-closed undeterminable hosting are each the
+      asserted trigger (requires non-boot-disk protected topologies /
+      fault injection not fabricable on healthy LAB 203).
   - id: C2
     text: "Acceptance test: importing the system drive letter (C:) fails with protected_storage and leaves no state entry; importing a data volume by letter and by UniqueId still succeeds."
     tier: A
     verdict: proven_lab
     proof: >-
-      01-c2-import-c-letter-refused pass/verified_on_203:true:
-      terraform import windows_volume.x 'C:' exit 1 with Kind
-      protected_storage ('the disk is the boot disk', C: UniqueId
-      {10be2898-51a0-49f2-b9af-8ce170851e2b}); terraform state list and
-      state show report 'No state file was found!' (no entry adopted);
-      pre/post 203 Get-Volume oracles identical. 02-lifecycle-e-import-letter-release
-      pass/verified_on_203:true: import 'E:' exit 0, state id
-      \\?\Volume{4c3999b6-0bb8-4f15-8032-e6242c267b7d}\, TFDATA/NTFS,
-      plan -detailed-exitcode 0, released by state rm only, E:
-      verified intact afterwards. 03-c2-import-e-uniqueid-succeeds
-      pass/verified_on_203:true: same success importing by UniqueId,
-      same state fields, empty plan, state rm only, E: intact.
-      Corroborated by 05/06 (data source refuses C: by letter and by
-      UniqueId) and 07 (data source reads E: by letter and by
-      UniqueId), all pass/verified_on_203:true; cleanup remaining []
-      with C:/E: verified unchanged.
+      Proven at tested_commit 79abf3d by carry-forward + reconfirmation.
+      Basis (verified read-only): production volume files
+      (internal/winclient/volume.go, volume_types.go,
+      internal/provider/resource_windows_volume.go,
+      datasource_windows_volume.go, storage_common.go) are byte-identical
+      between prior tested_commit 1d0f412262e20692bbd8d8339f76b44bb6721098
+      and 79abf3d (empty git diff); the only intervening volume change
+      (#746) was tests + versioned evidence over the pre-existing guard,
+      and this branch has no commits/production diff vs main 79abf3d.
+      Prior lab run 2701010619 @1d0f412 (test/acc/volume/evidence-643.yaml):
+      01-c2-import-c-letter-refused pass/verified_on_203:true (import
+      'C:' exit 1 Kind protected_storage 'the disk is the boot disk',
+      no state entry); 02 import 'E:' by letter exit 0 empty plan
+      state-rm; 03 import 'E:' by UniqueId exit 0 empty plan state-rm.
+      Reconfirmed at 79abf3d, run 2701011704 scenario
+      02-c1-reachable-guard-branches pass/verified_on_203:true leg d:
+      E: UniqueId import exit 0, state E/TFDATA/NTFS partition_id
+      len81, BOTH mirror plans detailed-exit 0, state-rm release,
+      final oracle C/E unchanged; legs a/b/e reconfirm protected
+      refusals (ESP/Recovery GUID import + ESP data source,
+      protected_storage boot-disk, no state).
   - id: C3
     text: "Existing format/label guard tests (volume_client_impl_test.go) still pass; behaviour for Read of a pre-existing protected entry is pinned by a test matching the documented choice."
     tier: A
-    verdict: not_proven
+    verdict: proven_lab
     proof: >-
-      Tier-A insufficiency for the Read-leniency half: the unit cells
-      pass per test_report.yaml (status pass, 106/106 Volume tests):
-      TestVolumeFormat_Protected
-      (internal/winclient/volume_client_impl_test.go:722),
-      TestVolumeSetLabel_ProtectedStorage (volume_client_impl_test.go:1254),
-      TestVolumeReadBody_NoProtectedGuards (volume_client_impl_test.go:1195),
-      TestVolumeRead_ProtectedFixture_Lenient (volume_client_impl_test.go:1227),
-      TestVolumeRead_Handler_ProtectedLenient
-      (internal/provider/resource_windows_volume_test.go:627),
-      TestVolumeUpdate_Handler_ProtectedRefused (resource_windows_volume_test.go:744),
-      TestVolumeDelete_Handler_StateOnly (resource_windows_volume_test.go:796).
-      Those are script-body pins and fake-runner legs only; they prove
-      the Go/provider contract and the read script text, not execution
-      of psVolumeReadBody on Windows for a pre-existing protected
-      entry. The host leg in run_report.yaml,
-      08-c3-read-leniency-and-host-mutation-not-designed, is
-      skipped/verified_on_203:false: explicitly not-designed and
-      documented only (risk: forbidden — a relabel apply on C: whose
-      failure mode is the forbidden Set-Volume write — never uploaded,
-      never executed). A documented-but-not-executed forbidden
-      scenario proves nothing, and the criterion asks for pinned
-      behaviour against the documented choice, not only the
-      documentation. Missing proof: an authorised state-seeded Read
-      proof on LAB 203 (reviewed seeded protected C: entry refreshed
-      leniently, mutation still refused, released by state-only
-      Delete) or a CI acceptance run exercising Read of a pre-existing
-      protected entry.
+      Read-leniency core lab-asserted at 79abf3d: run 2701011704
+      scenario 01-c3-seeded-read-leniency pass/verified_on_203:true —
+      reviewed seeded tfstate entry for protected C: (host UniqueId
+      \\?\Volume{10be2898-51a0-49f2-b9af-8ce170851e2b}\ len49,
+      partition_id len81) refreshed via two terraform plan
+      -refresh-only runs, both exit 2 with diff restricted ONLY to
+      size_remaining_bytes churn (42712653824 -> 42712588288 ->
+      42712559616), zero protected_storage, zero Error:, no deletion;
+      show -json live fields (C/NTFS/null label/AUS 4096/size
+      67661459456); released by state rm only; C stable oracle hash
+      4607697ADB32375B6269F741A22E4AB24D54B2266FD50666EFF6419CE9790F21
+      identical before/after/final. This asserts the documented choice
+      (plain Read deliberately lenient, no protected guard, so a
+      pre-existing protected entry can refresh and exit via state-only
+      Delete) on a real Windows host. Format/label clause as written
+      ('guard tests still pass') is met by test_report.yaml 75/75
+      TestVolume* pass incl. TestVolumeFormat_Protected and
+      TestVolumeSetLabel_ProtectedStorage. Bounded claim: format/label
+      MUTATION refusal execution on a protected volume was NOT
+      lab-asserted in this run (a relabel/format apply on C: is a
+      forbidden write under lab rules and was never attempted; no
+      apply/destroy ran anywhere) — it rests on the unit pins the
+      criterion text itself specifies, plus prior lab import-refusal
+      proof. Attempt-1 scenario_error (F01 seed len48) preserved in
+      scenarios above and proves nothing (seed matched no volume).
 closes_allowed: false
 leftovers: []
-not_proven: [C1, C3]
-findings: null
+not_proven: [C1]
+findings: work/fix-643/acc/volume/2701011704/findings.yaml
 ci_run: null
 notes: >-
-  No findings.yaml was supplied (no bug-analyst triage; run_report.yaml
-  shows 0 fail / 0 scenario_error) and no CI_RUN was supplied, so no
-  proven_ci verdict is claimed. Verdicts rest only on criteria.yaml,
-  test_report.yaml, run_report.yaml (run 2701010619, commit 1d0f412,
-  7 pass / 0 fail / 1 skipped_forbidden), scenarios.yaml and the
-  not-designed note for scenario 08, the cited test files, and the
-  diff eab3739..1d0f412. The branch diff is comment-only in production
-  (internal/winclient/volume.go: one comment block on psVolumeLabelBody)
-  plus tests; the production lookup guard (psVolumeLookupBody calling
-  Test-DiskProtected/Test-PartitionProtected fail-closed) is
-  pre-existing on main eab3739 and unchanged by this branch — the lab
-  binary at 1d0f412 exercises that same code. Scenario 08 is
-  skipped/forbidden and proves nothing. Every Tier-A conjunctive
-  criterion with a cell proven only by unit pins is therefore
-  not_proven as a whole, even where other cells are lab-proven,
-  consistent with the prior test/acc/volume/evidence-643.yaml on
-  commit 2090e28 (context only; this verdict rests on run 2701010619).
-  Cleanup: run_report cleanup remaining [], every scenario leftovers
-  [], cleanup_verify on 203 leftovers_on_203=[] with C: and E:
-  verified unchanged; leftovers [].
+  Verdicts rest only on criteria.yaml, test_report.yaml (75/75
+  TestVolume* pass, 0 fail), run_report.yaml + findings.yaml for run
+  2701011704 @79abf3d (rerun: 2 pass / 0 fail; attempt-1: 2
+  scenario_error F01/F02 preserved verbatim), prior versioned
+  test/acc/volume/evidence-643.yaml run 2701010619 @1d0f412, and the
+  verified byte-identity (empty diff) of production volume files
+  1d0f412..79abf3d. No CI_RUN supplied, so no proven_ci claimed. Lab
+  metadata: controller LAB 201 / target LAB 203 per acc-lab.md machine
+  table (Windows Server 2025, PowerShell 5.1); Terraform v1.16.5 on
+  LAB-WINDOCKER-01 verbatim in run_report runner_notes. Guard order:
+  disk guard first (boot->system->clustered->pagefile->crash-dump),
+  partition second (boot->system->EFI->MSR->recovery->protected-type->
+  pagefile); on LAB 203 topology (Disk0 boot+system; Disk1 clean; MSR
+  volumeless) all Disk-0 volumes refuse as boot-disk with partition
+  reasons masked, mutual disk reasons masked by boot, EFI/MSR/recovery
+  partition reasons masked or volumeless, fail-closed undeterminable
+  not fabricable on a healthy host — hence C1 not_proven conjunctively
+  despite boot-disk and unprotected cells being lab-proven. No
+  terraform apply/destroy ran; releases were state rm only; all 203
+  PowerShell read-only. Cleanup final: remaining [], C/E/ESP/Recovery
+  unchanged, C stable hash unchanged; pre-existing
+  C:\lab\tfacc-2612281131 on 203 untouched and not this run
+  (leftovers_this_run []); LAB_DIR left in place as evidence.
 pr_body_obligations:
   link: "Refs #643 (never Closes #643)"
   unproven:
-    - "C1 remaining guard cells: system, EFI, MSR, recovery, pagefile-as-firing-reason, and fail-closed hosting-partition/disk-undeterminable are unit-pinned only (TestVolumeLookup_ProtectedStorage canned envelopes gated on guard-call strings; TestVolumeLookupBody_ProtectedGuards_BeforeEmitOK script-text/order pins). Lab asserted only the boot-disk reason on C: (01 import by letter, 05/06 data source by letter/UniqueId). Needs a lab/CI datum where each remaining branch is the asserted trigger on a real Windows host."
-    - "C3 Read-leniency cell: lenient Read of a pre-existing protected entry is unit-pinned only (TestVolumeReadBody_NoProtectedGuards, TestVolumeRead_ProtectedFixture_Lenient, provider handler pins); 08-c3-read-leniency-and-host-mutation-not-designed was not designed/executed (relabelling C: is a forbidden write; no sanctioned state-seeding path in this read-only campaign). Needs an authorised state-seeded Read proof or a CI acceptance run."
+    - "C1 remaining guard cells: system, EFI, MSR, recovery, pagefile-as-firing-reason, crash-dump/system-disk disk reasons, and fail-closed hosting-partition/disk-undeterminable are unit-pinned only; on LAB 203 they are masked by the boot-disk check or unreachable by construction (MSR volumeless, leg c not_found). Needs a lab/CI datum on a topology where each branch is the asserted trigger."
   known_limits:
-    - "The production lookup guard is pre-existing on main; this branch changes no production behaviour (volume.go comment + tests only), so the lab proof at 1d0f412 covers behaviour already on main, newly pinned by tests."
-    - "Breaking data-source refusal: the twin windows_volume data source shares Lookup, so reading a protected volume through it (e.g. drive_letter = \"C\") now fails with protected_storage (lab-proven in 05/06); documented in schemas/docs/CHANGELOG #643."
-    - "Read leniency rationale: plain resource Read deliberately carries no protected guard so a protected volume imported before Lookup refused it can still refresh and exit via the state-only Delete; Format and SetLabel still refuse mutation host-side. Host behaviour of the lenient Read itself rests on unit pins only (08 not executed)."
-    - "Fail-closed undeterminable-placement trade-off: if the hosting partition or disk cannot be determined, Lookup fails closed with protected_storage rather than adopting a volume of unknown placement; unit-pinned only, not lab-asserted."
-  proven_summary: "Proven on LAB 201 -> LAB 203, run 2701010619, tested_commit 1d0f412262e20692bbd8d8339f76b44bb6721098: C2 in full — import of C: refused with Kind protected_storage ('the disk is the boot disk') and no state entry (01); import of data volume E: by letter (02) and by UniqueId (03) succeeds with empty plan and state-rm release. Partial lab cells also cover C1's boot-disk branch (05/06) and unprotected lookup/idempotence (04/07). Leftovers []."
+    - "C3 format/label mutation refusal is unit-pinned only by design: executing it on C: would be a forbidden write attempt; criterion text specifies the test-pass clause, which passes 75/75."
+    - "Production guard pre-existing on main; this pass adds lab evidence only (no production diff at 79abf3d)."
+  proven_summary: "Proven on LAB 201 -> LAB 203, run 2701011704 @79abf3d (plus byte-identical carry-forward from run 2701010619 @1d0f412): C2 in full (C: import refused protected_storage boot-disk no state; E: by letter and by UniqueId succeeds, E: UniqueId reconfirmed with double empty mirror plans at 79abf3d); C3 seeded-Read leniency host leg (scenario 01: refresh-only restricted to size_remaining churn, zero protected_storage/Error/deletion, state-rm release, C hash unchanged) with format/label guard tests passing. C1 boot-disk and unprotected cells lab-proven; remaining masked/unreachable branches unit-only. Leftovers []."
