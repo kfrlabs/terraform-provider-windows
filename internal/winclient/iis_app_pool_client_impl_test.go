@@ -2157,3 +2157,168 @@ func TestIISAppPoolWrite_GlobalLockSerialisesAgainstBindingWrite(t *testing.T) {
 			"runAppPoolWrite", iis615AppPoolWriteJob(pool, "pool-second"))
 	})
 }
+
+// TestIISGlobalWriteLock_ExpiredWaiterLeavesQueue is the deadline twin of
+// TestIISGlobalWriteLock_CancelledWaiterLeavesQueue: a MIDDLE waiter whose
+// captured budget expires while queued must unlink promptly with
+// context.DeadlineExceeded (never Canceled), must never be granted the
+// lock, and must not block or reorder its neighbours — the surviving
+// waiter behind it is granted next, exactly once.
+func TestIISGlobalWriteLock_ExpiredWaiterLeavesQueue(t *testing.T) {
+	host := "iis615-host-fifo-expire"
+	unlockHolder, _, err := iisLockGlobalWrite(context.Background(), host)
+	if err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+
+	ctxExpire, cancelExpire := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancelExpire()
+
+	type result struct {
+		id  int
+		err error
+	}
+	results := make(chan result, 2)
+	grants := make(chan int, 2)
+	startWaiter := func(id int, ctx context.Context) {
+		go func() {
+			unlock, _, err := iisLockGlobalWrite(ctx, host)
+			results <- result{id, err}
+			if err == nil {
+				grants <- id
+				unlock()
+			}
+		}()
+	}
+	startWaiter(1, ctxExpire)
+	iis615WaitQueueLen(t, host, 1)
+	startWaiter(2, context.Background())
+	iis615WaitQueueLen(t, host, 2)
+
+	// Waiter 1's budget expires while the holder still owns the lock.
+	start := time.Now()
+	var expired result
+	select {
+	case expired = <-results:
+	case <-time.After(5 * time.Second):
+		unlockHolder()
+		t.Fatal("expired FIFO waiter did not return promptly")
+	}
+	if expired.id != 1 {
+		unlockHolder()
+		t.Fatalf("first waiter result = %+v, want the expiring waiter 1", expired)
+	}
+	if !errors.Is(expired.err, context.DeadlineExceeded) {
+		t.Errorf("expired waiter must wrap context.DeadlineExceeded, got %v", expired.err)
+	}
+	if errors.Is(expired.err, context.Canceled) {
+		t.Errorf("budget expiry must not surface as context.Canceled, got %v", expired.err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Errorf("waiter returned after %v, before its 250ms budget expired: the wait must run for the budget", elapsed)
+	} else if elapsed > 2*time.Second {
+		t.Errorf("expired waiter took %v to leave the queue, want prompt abort at its budget", elapsed)
+	}
+	// Only waiter 2 remains queued; the expired slot must be gone.
+	iis615WaitQueueLen(t, host, 1)
+	select {
+	case id := <-grants:
+		unlockHolder()
+		t.Fatalf("expired waiter was granted the lock (waiter %d): it must never acquire after expiry", id)
+	default:
+	}
+
+	unlockHolder()
+	select {
+	case id := <-grants:
+		if id != 2 {
+			t.Fatalf("grant after expiry went to waiter %d, want 2 (expired waiter must not block or reorder neighbours)", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter was never granted after holder release")
+	}
+	select {
+	case r := <-results:
+		if r.id != 2 || r.err != nil {
+			t.Fatalf("surviving waiter result = %+v, want waiter 2 nil error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter never returned")
+	}
+	// No double grant: nothing further may be granted without a holder.
+	select {
+	case id := <-grants:
+		t.Fatalf("unexpected extra grant to waiter %d (double grant)", id)
+	default:
+	}
+}
+
+// TestIISAppPoolWrite_EnvelopeTimeoutReleasesGlobalLock covers the write
+// runner path of a watchdog-style abort: the transport returns
+// context.DeadlineExceeded (what runOneShot's idle watchdog surfaces —
+// proven for real at the SSH tier in
+// TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline) while
+// the parent ctx still has budget. runAppPoolWrite must (a) surface the
+// timeout with the heartbeat last_phase attached by the in-lock probe,
+// and (b) release the global lock via its deferred unlock, so a
+// subsequent same-host write proceeds instead of queueing behind a
+// leaked grant until its own budget expires.
+func TestIISAppPoolWrite_EnvelopeTimeoutReleasesGlobalLock(t *testing.T) {
+	host := "iis615-host-watchdog-lock"
+	var mu sync.Mutex
+	writes := 0
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		if strings.Contains(script, "$hbProbePath") {
+			// F14 probe after the envelope timeout: the script had
+			// reached its mutate phase on the host.
+			return "phase=mutate ts=2027-01-01T00:00:00Z\n", "", nil
+		}
+		mu.Lock()
+		writes++
+		n := writes
+		mu.Unlock()
+		if n == 1 {
+			// Simulate the idle-watchdog abort surfacing at the
+			// runner seam: a DeadlineExceeded transport error with
+			// the parent ctx nowhere near done.
+			return "", "", context.DeadlineExceeded
+		}
+		return iisOK(t, testIISAppPoolState()), "", nil
+	})
+	defer restore()
+
+	c := iis615NewAppPoolClient(t, host)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := c.runAppPoolWrite(ctx, "update", "api", iis615WriteMarker+"-watchdog-abort", "")
+	if err == nil {
+		t.Fatal("watchdog-aborted write must return an error, got nil")
+	}
+	var ae *IISAppPoolError
+	if !errors.As(err, &ae) {
+		t.Fatalf("watchdog-aborted write must unwrap to *IISAppPoolError, got %T: %v", err, err)
+	}
+	if ae.Context["last_phase"] != "mutate" {
+		t.Errorf("last_phase = %q, want mutate from the in-lock probe (ctx %v)", ae.Context["last_phase"], ae.Context)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("watchdog-style abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	// The parent budget is still alive: the abort came from the
+	// transport, not from ctx expiry.
+	if ctx.Err() != nil {
+		t.Fatalf("parent ctx must still be alive after the simulated watchdog abort, got %v", ctx.Err())
+	}
+
+	// No leaked grant: a fresh write on the same host acquires the lock
+	// and runs to completion.
+	if _, err := c.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-watchdog", ""); err != nil {
+		t.Errorf("write after watchdog-aborted write must succeed (lock leaked otherwise): %v", err)
+	}
+	mu.Lock()
+	gotWrites := writes
+	mu.Unlock()
+	if gotWrites != 2 {
+		t.Errorf("transport write calls = %d, want 2 (aborted write + subsequent write; probe excluded)", gotWrites)
+	}
+}

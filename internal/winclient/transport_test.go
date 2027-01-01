@@ -2255,6 +2255,121 @@ func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
 	t.Logf("watchdog abort attribution: %v", err)
 }
 
+// Watchdog abort must not leak the pool slot (F01/F02 + #615): with
+// MaxSessions=1, a first one-shot call aborted by the idle watchdog
+// (silent server) must release its semaphore slot (deferred release in
+// RunPowerShell5WithInput) so the NEXT call on the same client can
+// acquire and run. The test server hangs only the first session
+// (oneShotHangFirstSessions) and serves the canned response afterwards,
+// so a leaked slot shows up as the second call blocking in acquire
+// until its own ctx expires instead of succeeding promptly.
+func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout:                   "second-call-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-First", "")
+	if err == nil {
+		t.Fatal("first (silent) one-shot call must abort via the idle watchdog, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("first call must abort as DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("first call abort must carry the correlation id, got %q", err.Error())
+	}
+
+	// Second call on the SAME MaxSessions=1 client: it can only reach
+	// the server if the aborted first call released its pool slot. The
+	// server answers this session normally, so success + canned stdout
+	// is the proof; a leaked slot would park in acquire until ctx.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	ctx2 = withOneShotIdleTimeout(ctx2, 5*time.Second)
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx2, "Get-Second", "")
+	if err != nil {
+		t.Fatalf("second call after watchdog abort must proceed (pool slot leaked otherwise): %v", err)
+	}
+	if !strings.Contains(stdout, "second-call-ok") {
+		t.Errorf("second call stdout = %q, want the canned response", stdout)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("second call took %v, want prompt completion (slot released by the abort)", elapsed)
+	}
+	if got := len(srv.Requests()); got != 2 {
+		t.Errorf("server recorded %d one-shot requests, want 2 (both calls reached the server)", got)
+	}
+	t.Logf("second call after watchdog abort completed in %v", time.Since(start))
+}
+
+// Context-cancel abort attribution (F06, #615): the abort path is shared
+// between idle-watchdog expiry and ctx expiry — both must name the
+// per-call correlation id. TestOneShotWatchdogAbortCarriesCorrelation
+// covers the watchdog arm; this covers the ctx.Done arm with an explicit
+// cancel against the same silent-server shape.
+func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+		done <- err
+	}()
+	// Let the call reach the silent server, then cancel explicitly.
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled one-shot call did not return within 10s")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("cancelled call took %v to return after cancel, want prompt", elapsed)
+	}
+	if err == nil {
+		t.Fatal("cancelled one-shot call must return an error, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx-cancel abort must wrap context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("ctx-cancel abort error must carry the correlation id, got %q", err.Error())
+	}
+	t.Logf("ctx-cancel abort attribution: %v", err)
+}
+
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must
 // still verify against the pinned or listed type instead of failing on the
 // negotiated one (issue #393). Without HostKeyAlgorithms the handshake

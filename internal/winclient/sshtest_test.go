@@ -104,6 +104,14 @@ type testServerOptions struct {
 	// without the test server cleanup waiting out a sleep.
 	oneShotHangUntilClose bool
 
+	// oneShotHangFirstSessions, when > 0, limits the hang-until-close
+	// behaviour to the first N one-shot sessions; later sessions serve
+	// the canned response normally. Zero keeps the historical
+	// hang-every-session behaviour. Lets a test prove a wedged first
+	// call (watchdog abort) leaves no leaked client-side grant behind:
+	// the next call on the same client must proceed and succeed.
+	oneShotHangFirstSessions int
+
 	// refusePwsh, when true, drops any exec channel whose command starts
 	// with pwsh.exe without responding, simulating a host with no
 	// PowerShell 7 (Windows PowerShell 5.1 only). The client's persistent
@@ -169,6 +177,19 @@ type testServer struct {
 	// is the number of pooled sessions in use at that instant.
 	active    int
 	maxActive int
+	// oneShotSessions counts one-shot sessions served so far (guarded by
+	// mu); backs the oneShotHangFirstSessions test option.
+	oneShotSessions int
+}
+
+// oneShotShouldHang reports whether the current one-shot session must
+// hang (see oneShotHangFirstSessions): firstN <= 0 hangs every session,
+// otherwise only the first firstN sessions hang.
+func (s *testServer) oneShotShouldHang(firstN int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.oneShotSessions++
+	return firstN <= 0 || s.oneShotSessions <= firstN
 }
 
 // tcpAddr asserts a listener address is TCP (always true for 127.0.0.1:0
@@ -469,7 +490,7 @@ func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts
 	s.active--
 	s.mu.Unlock()
 
-	if opts.oneShotHangUntilClose {
+	if opts.oneShotHangUntilClose && s.oneShotShouldHang(opts.oneShotHangFirstSessions) {
 		// Emit the startup prologue, then stay silent until the client
 		// tears the channel down (request stream ends): the wedged remote
 		// a watchdog abort must cut, without a fixed sleep the test
