@@ -2142,6 +2142,119 @@ func TestOneShotNoIdleBudgetSilentGapsUnaffected(t *testing.T) {
 	t.Logf("no-budget one-shot call completed after %v across two 700ms silent gaps", elapsed)
 }
 
+// Bootstrap sub-phase markers (F06, #615 deep-dive): env-gated
+// (WINDOWS_BOOTSTRAP_MARKERS=1/true). Disabled must keep the const
+// bootstrap byte-identical (zero marker writes, unchanged behaviour);
+// enabled renders the marker variant with all five sub-phase sites in
+// protocol order and the per-call correlation id psQuote'd in.
+func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "")
+	if oneShotBootstrapMarkersEnabled() {
+		t.Fatal("markers must be disabled when WINDOWS_BOOTSTRAP_MARKERS is unset/empty")
+	}
+	if got, want := oneShotCommandFor("os-abc123-1", false), oneShotCommand(); got != want {
+		t.Errorf("disabled markers must reuse the const bootstrap command byte-identically\n got: %s\nwant: %s", got, want)
+	}
+
+	for _, v := range []string{"1", "true", "TRUE", " true "} {
+		t.Setenv(oneShotBootstrapMarkersEnv, v)
+		if !oneShotBootstrapMarkersEnabled() {
+			t.Errorf("markers must be enabled for WINDOWS_BOOTSTRAP_MARKERS=%q", v)
+		}
+	}
+	t.Setenv(oneShotBootstrapMarkersEnv, "0")
+	if oneShotBootstrapMarkersEnabled() {
+		t.Error("markers must stay disabled for WINDOWS_BOOTSTRAP_MARKERS=0")
+	}
+
+	script := oneShotBootstrapWithMarkers("os-abc123-1")
+	if !strings.Contains(script, psQuote("os-abc123-1")) {
+		t.Errorf("marker bootstrap must carry the correlation id via psQuote, got:\n%s", script)
+	}
+	phases := []string{"'entry'", "'after-readline'", "'after-readtoend'", "'before-create'", "'after-create'"}
+	prev := -1
+	for _, p := range phases {
+		idx := strings.Index(script, "Write-BootstrapMarker "+p)
+		if idx < 0 {
+			t.Errorf("marker bootstrap missing phase %s:\n%s", p, script)
+			continue
+		}
+		if idx <= prev {
+			t.Errorf("phase %s out of order (idx %d <= prev %d):\n%s", p, idx, prev, script)
+		}
+		prev = idx
+	}
+	// Protocol anchors unchanged vs the const bootstrap.
+	for _, anchor := range []string{
+		"$b64=[Console]::In.ReadLine()",
+		"$__wcSecret=[Console]::In.ReadToEnd()",
+		"[ScriptBlock]::Create($code)",
+		"[Console]::SetIn($__wcPrevIn)",
+		"Join-Path $env:TEMP",
+	} {
+		if !strings.Contains(script, anchor) {
+			t.Errorf("marker bootstrap must keep protocol anchor %q:\n%s", anchor, script)
+		}
+	}
+	// Marker sites sit at the right protocol points: entry before the
+	// first ReadLine, after-readtoend before the stdin rebind, create
+	// markers straddling ScriptBlock::Create.
+	readLine := strings.Index(script, "$b64=[Console]::In.ReadLine()")
+	entry := strings.Index(script, "Write-BootstrapMarker 'entry'")
+	if entry > readLine {
+		t.Errorf("'entry' marker must precede the first ReadLine (entry=%d readline=%d)", entry, readLine)
+	}
+	create := strings.Index(script, "[ScriptBlock]::Create($code)")
+	before := strings.Index(script, "Write-BootstrapMarker 'before-create'")
+	after := strings.Index(script, "Write-BootstrapMarker 'after-create'")
+	if !(before < create && create < after) {
+		t.Errorf("create markers must straddle ScriptBlock::Create (before=%d create=%d after=%d)", before, create, after)
+	}
+	if got := oneShotCommandFor("os-abc123-1", true); got == oneShotCommand() {
+		t.Error("enabled markers must change the bootstrap command (marker variant)")
+	}
+	if a, b := newOneShotCorrelationID(), newOneShotCorrelationID(); a == b {
+		t.Errorf("correlation ids must be unique per call, got %q twice", a)
+	}
+}
+
+// Watchdog abort attribution (F06, #615): an idle-watchdog abort error
+// must name the per-call correlation id so the lab orphan census can
+// match the aborted call to leftover marker files / powershell.exe
+// processes. The silent-server shape mirrors
+// TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline with a
+// short injected budget.
+func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("silent one-shot call must abort via the idle watchdog, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("watchdog abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("watchdog abort error must carry the correlation id for the orphan census, got %q", err.Error())
+	}
+	t.Logf("watchdog abort attribution: %v", err)
+}
+
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must
 // still verify against the pinned or listed type instead of failing on the
 // negotiated one (issue #393). Without HostKeyAlgorithms the handshake

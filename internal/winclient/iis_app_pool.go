@@ -321,20 +321,35 @@ func mapIISAppPoolKind(kind, msg string) IISAppPoolErrorKind {
 // the JSON envelope through the shared runEnvelope helper. Transport and
 // parsing failures become IISAppPoolErrorUnknown; timeouts keep their
 // operation-scoped message.
+//
+// F14 heartbeat (#615 amplification fix): same shared mechanism as
+// runSiteEnvelope/runBindingEnvelope (see iis_heartbeat.go) — the runner
+// prepends the iisHeartbeatPrelude ('header' phase, per-op file in
+// $env:TEMP) and appends the iisHeartbeatTrailer ('envelope' phase +
+// best-effort file deletion). App-pool stalls were previously
+// unattributable (last_phase=absent even for a started script); after an
+// EnvelopeStageTimeout ONLY, one separate read-only probe enriches the
+// error context with `last_phase` (+ `phase_ts`), never a retry. Reads go
+// through this same runner and emit header/envelope only, exactly like
+// site/binding reads — no new pattern.
 func (a *IISAppPoolClient) runAppPoolEnvelope(ctx context.Context, op, name, script string) (*psResponse, error) {
 	// Idle-byte watchdog (F01/F02): IIS one-shot calls only — this ctx
 	// value is what arms it in runOneShot (see iisOneShotIdleTimeout).
 	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
+	hbPrelude, hbFile := iisHeartbeatPrelude(op, name)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
 			return runIISPowerShell(ctx, a.c, full, stdin)
 		},
-		op, psIISHeader+"\n"+iisAppPoolReadFragment+"\n"+script, "", baseContext)
+		op, psIISHeader+"\n"+hbPrelude+"\n"+iisAppPoolReadFragment+"\n"+script+"\n"+iisHeartbeatTrailer(), "", baseContext)
 	if eerr == nil {
 		return resp, nil
 	}
 	if eerr.Stage != EnvelopeStageRemote {
+		if eerr.Stage == EnvelopeStageTimeout {
+			iisHeartbeatProbeAndAttach(ctx, a.c, hbFile, eerr.Context)
+		}
 		return nil, NewIISAppPoolError(IISAppPoolErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	return resp, NewIISAppPoolError(mapIISAppPoolKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)
@@ -347,16 +362,23 @@ func (a *IISAppPoolClient) runAppPoolEnvelope(ctx context.Context, op, name, scr
 func (a *IISAppPoolClient) runAppPoolEnvelopeWithInput(ctx context.Context, op, name, script, stdin string) (*psResponse, error) {
 	// Idle-byte watchdog (F01/F02): see runAppPoolEnvelope.
 	ctx = withOneShotIdleTimeout(ctx, iisOneShotIdleTimeout)
+	// F14 heartbeat (#615): see runAppPoolEnvelope — same prelude/trailer
+	// and timeout-only probe; the stdin secret still travels only on
+	// stdin and never enters the phase file or error context.
+	hbPrelude, hbFile := iisHeartbeatPrelude(op, name)
 	baseContext := map[string]string{"name": name, "host": a.c.cfg.Host}
 	resp, eerr := runEnvelope(ctx,
 		func(ctx context.Context, full, stdin string) (string, string, error) {
 			return runIISPowerShell(ctx, a.c, full, stdin)
 		},
-		op, psIISHeader+"\n"+iisAppPoolReadFragment+"\n"+script, stdin, baseContext)
+		op, psIISHeader+"\n"+hbPrelude+"\n"+iisAppPoolReadFragment+"\n"+script+"\n"+iisHeartbeatTrailer(), stdin, baseContext)
 	if eerr == nil {
 		return resp, nil
 	}
 	if eerr.Stage != EnvelopeStageRemote {
+		if eerr.Stage == EnvelopeStageTimeout {
+			iisHeartbeatProbeAndAttach(ctx, a.c, hbFile, eerr.Context)
+		}
 		return nil, NewIISAppPoolError(IISAppPoolErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
 	}
 	return resp, NewIISAppPoolError(mapIISAppPoolKind(eerr.RemoteKind, eerr.Message), eerr.Message, nil, eerr.Context)

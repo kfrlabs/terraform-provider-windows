@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
@@ -519,6 +520,110 @@ func oneShotCommand() string {
 	return fmt.Sprintf("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s", encodePowerShell(oneShotBootstrap))
 }
 
+// ---------------------------------------------------------------------------
+// Bootstrap sub-phase markers + per-call correlation (F06, #615 deep-dive)
+// ---------------------------------------------------------------------------
+//
+// oneShotBootstrapMarkersEnv gates the diagnostic marker variant of the
+// one-shot bootstrap. The pre-header stall (11 bytes, then silence) sits
+// somewhere inside the bootstrap sequence — process start, first
+// [Console]::In.ReadLine, ReadToEnd, ScriptBlock::Create — and the wire
+// carries nothing that distinguishes those points. When the env var is
+// set to "1" or "true" (WINDOWS_* convention, cf. WINDOWS_USE_AGENT),
+// runOneShot renders oneShotBootstrapWithMarkers instead of the const
+// bootstrap: the variant appends best-effort `phase=<name> pid=<pid>
+// corr=<id> ts=<utc>` lines to $env:TEMP\tfbootstrap-<corr>-<pid>.marker
+// at entry / after-readline / after-readtoend / before-create /
+// after-create (heartbeat-file conventions, iis_heartbeat.go), and
+// removes the file best-effort when the script completes (a hung or
+// aborted call never reaches the removal, so its marker file keeps the
+// last sub-phase reached — exactly the F06 census evidence the lab
+// factorial matrix collects). When unset (the default) the const
+// bootstrap is used byte-identically: zero marker writes, zero protocol
+// change.
+const oneShotBootstrapMarkersEnv = "WINDOWS_BOOTSTRAP_MARKERS"
+
+// oneShotBootstrapMarkersEnabled reports whether bootstrap sub-phase
+// markers are enabled for this process (WINDOWS_BOOTSTRAP_MARKERS=1/true).
+// Read per call: the diagnostic is toggled by the lab harness between
+// runs, never mid-flight-critical, and os.Getenv is cheap at call rates.
+func oneShotBootstrapMarkersEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(oneShotBootstrapMarkersEnv)))
+	return v == "1" || v == "true"
+}
+
+// oneShotCorrSeq feeds the per-call correlation id (atomic: parallel
+// one-shot calls race here by design under load).
+var oneShotCorrSeq uint64
+
+// newOneShotCorrelationID returns a short per-call correlation id for one
+// runOneShot invocation (low 24 bits of unix nanos plus a 16-bit atomic
+// sequence, hex — same honest uniqueness class as iisHeartbeatNewSuffix,
+// not a GUID). It is ALWAYS generated: watchdog/ctx abort errors carry it
+// ("one-shot aborted (correlation <id>)") so a lab orphan census can
+// match a leftover powershell.exe to the aborted call via the marker
+// file name/content (pid= lines, <corr> in the file name) when markers
+// are enabled, and via the abort error text alone otherwise. The id is
+// hex+dash only, so it is safe inside a psQuote literal and a file name.
+func newOneShotCorrelationID() string {
+	n := atomic.AddUint64(&oneShotCorrSeq, 1)
+	return fmt.Sprintf("os-%x-%x", uint64(time.Now().UnixNano())&0xffffff, n&0xffff)
+}
+
+// oneShotBootstrapWithMarkers renders the marker variant of
+// oneShotBootstrap for correlation id corr (diagnostic only; see
+// oneShotBootstrapMarkersEnv). It mirrors the const bootstrap statement
+// for statement (same stdin protocol: ReadLine -> decode -> ReadToEnd ->
+// rebind -> ScriptBlock::Create -> invoke) with best-effort file-only
+// marker writes between the sub-phases; the ScriptBlock is bound to
+// $wcSb so 'after-create' can be recorded after creation but before
+// invocation. Marker writes never touch stdout/stderr (the JSON envelope
+// bytes are untouched) and are all try/catch-guarded under
+// $ErrorActionPreference='Stop'. corr is interpolated only via psQuote.
+func oneShotBootstrapWithMarkers(corr string) string {
+	return fmt.Sprintf(`$ErrorActionPreference='Stop'
+$__wcUtf8NoBom = New-Object Text.UTF8Encoding $false
+try { [Console]::OutputEncoding = $__wcUtf8NoBom } catch { }
+try { $OutputEncoding = $__wcUtf8NoBom } catch { }
+try { [Console]::InputEncoding = $__wcUtf8NoBom } catch { }
+$wcCorr = %s
+$wcMarkerFile = Join-Path $env:TEMP ('tfbootstrap-' + $wcCorr + '-' + $PID + '.marker')
+function Write-BootstrapMarker([string]$Phase) {
+  try {
+    $mkLine = ('phase=' + $Phase + ' pid=' + $PID + ' corr=' + $wcCorr + ' ts=' + (Get-Date -Format o))
+    Add-Content -Path $wcMarkerFile -Value $mkLine -ErrorAction Stop
+  } catch {}
+}
+try { Write-BootstrapMarker 'entry' } catch {}
+$b64=[Console]::In.ReadLine()
+try { Write-BootstrapMarker 'after-readline' } catch {}
+$code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
+$__wcSecret=[Console]::In.ReadToEnd()
+try { Write-BootstrapMarker 'after-readtoend' } catch {}
+if ($null -eq $__wcSecret) { $__wcSecret='' }
+$__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)
+$__wcSecretStream=New-Object IO.MemoryStream(,$__wcSecretBytes)
+$__wcSecretReader=New-Object IO.StreamReader($__wcSecretStream,$__wcUtf8NoBom)
+$__wcPrevIn=[Console]::In
+[Console]::SetIn($__wcSecretReader)
+try { Write-BootstrapMarker 'before-create' } catch {}
+$wcSb = [ScriptBlock]::Create($code)
+try { Write-BootstrapMarker 'after-create' } catch {}
+try { & $wcSb } finally { [Console]::SetIn($__wcPrevIn) }
+try { Remove-Item -Path $wcMarkerFile -Force -ErrorAction Stop } catch {}`, psQuote(corr))
+}
+
+// oneShotCommandFor builds the powershell.exe invocation for one call:
+// the const bootstrap when markers are disabled (byte-identical to
+// oneShotCommand), the marker variant carrying corr when enabled.
+func oneShotCommandFor(corr string, markers bool) string {
+	bootstrap := oneShotBootstrap
+	if markers {
+		bootstrap = oneShotBootstrapWithMarkers(corr)
+	}
+	return fmt.Sprintf("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s", encodePowerShell(bootstrap))
+}
+
 // composeOneShotStdin lays out the stdin stream the one-shot bootstrap
 // expects: the base64 (UTF-16LE) script as the first line, then any
 // caller-supplied input as the remainder. The bootstrap consumes the first
@@ -702,8 +807,16 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	session.Stderr = stderrW
 	session.Stdin = composeOneShotStdin(script, secret)
 
+	// Per-call correlation id (F06, #615): always generated so abort
+	// errors below are attributable in an orphan census; consumed by
+	// the bootstrap only when sub-phase markers are enabled
+	// (WINDOWS_BOOTSTRAP_MARKERS) — disabled keeps oneShotCommand()'s
+	// const bootstrap byte-identical.
+	corrID := newOneShotCorrelationID()
+	oneShotCmd := oneShotCommandFor(corrID, oneShotBootstrapMarkersEnabled())
+
 	done := make(chan error, 1)
-	go func() { done <- session.Run(oneShotCommand()) }()
+	go func() { done <- session.Run(oneShotCmd) }()
 
 	var idleTimer *time.Timer
 	var idleC <-chan time.Time
@@ -721,6 +834,15 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	// replay happens here or in callers: a timed-out write's outcome is
 	// unknown and must not be retried (reads keep their F15 retry).
 	abort := func(err error) (string, string, error) {
+		// Correlation attribution (F06, #615): every abort — ctx expiry
+		// or idle watchdog — names the per-call correlation id, so the
+		// lab can match this call to leftover marker files
+		// (tfbootstrap-<corr>-<pid>.marker) and leftover powershell.exe
+		// processes after a watchdog abort. The session is closed here
+		// (unchanged): session.Close asks the server to terminate the
+		// channel, and the deferred client/session closes above remain
+		// the backstop — abort never leaves the session open.
+		err = fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, err)
 		_ = session.Close()
 		// Wait briefly for session.Run to return before reading the
 		// buffers: Run's internal copy goroutines may still be writing

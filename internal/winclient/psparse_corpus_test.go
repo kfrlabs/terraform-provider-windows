@@ -846,6 +846,7 @@ func psParseRegistry() []psParseBuilder {
 		{Name: "psWinclientFreeDiskGuard", Unseeded: true, Render: psParseOk(psEnvelopePrelude + "\n" + psWinclientFreeDiskGuard)},
 		{Name: "psReplBootstrap", Unseeded: true, Render: psParseOk(psReplBootstrap)},
 		{Name: "oneShotBootstrap", Unseeded: true, Render: psParseOk(oneShotBootstrap)},
+		{Name: "oneShotBootstrapWithMarkers", Unseeded: true, Render: psParseOk(oneShotBootstrapWithMarkers("os-abc123-1"))},
 		{Name: "psHostnameHeader", Unseeded: true, Render: psParseOk(psHostnameHeader)},
 		{Name: "psDirectoryHeader", Unseeded: true, Render: psParseOk(psDirectoryHeader)},
 		{Name: "psDomainMembershipHeader", Unseeded: true, Render: psParseOk(psDomainMembershipHeader)},
