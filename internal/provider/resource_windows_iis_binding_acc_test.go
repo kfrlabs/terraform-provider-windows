@@ -839,6 +839,7 @@ func TestAccWindowsIISBinding_NilRequireSNIPreservesSslFlags(t *testing.T) {
 		Port:                  port,
 		HostHeader:            host,
 		RequireSNI:            winclient.BoolPtr(true),
+		CertificateStoreName:  winclient.IISBindingStoreMy,
 		CertificateThumbprint: &certA.Thumbprint,
 	})
 	cancel()
@@ -930,6 +931,7 @@ func TestAccWindowsIISBinding_NilRequireSNIPreservesSslFlags(t *testing.T) {
 		Port:                  port,
 		HostHeader:            host,
 		RequireSNI:            nil,
+		CertificateStoreName:  winclient.IISBindingStoreMy,
 		CertificateThumbprint: &certB.Thumbprint,
 	})
 	cancel()
