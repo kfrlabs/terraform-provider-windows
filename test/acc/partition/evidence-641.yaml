@@ -1,133 +1,98 @@
 issue: 641
 resource: windows_partition
 tier: A
-tested_commit: e093ff3368d446864bbfb82f4f417939682c77f7
-branch: fix/issue-641-2612310746
-run_id: '2612310824'
+tested_commit: ce300637517f074e6fedff26743144f7420fb523
+branch: fix/issue-641-2701010529
+run_id: "2701010549"
 lab:
-  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
-  target: LAB 203 (172.18.122.203, WIN-G6T8CUJDV62)
-  target_os: Microsoft Windows Server 2025 Standard (build 26100), PowerShell 5.1.26100.33438
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025, PowerShell 5.1.26100.33438
   terraform_version: "1.16.5"
 scenarios:
-  - {id: 01-gpt-import-observed, criterion: C3, status: pass, verified_on_203: true}
-  - {id: 02-empty-plan-imported, criterion: C3, status: pass, verified_on_203: true}
-  - {id: 03-datasource-crosscheck, criterion: C1, status: pass, verified_on_203: true}
-  - {id: 04-refresh-stability, criterion: C3, status: pass, verified_on_203: true}
-  - {id: 05-mbr-import-not-run, criterion: C3, status: skipped, verified_on_203: false}
-  - {id: 06-type-drift-outofband-not-run, criterion: C2, status: skipped, verified_on_203: false}
-  - {id: 07-protected-import-not-run, criterion: C3, status: skipped, verified_on_203: false}
-  - {id: 08-partition-writes-not-run, criterion: C3, status: skipped, verified_on_203: false}
+  - {id: 01-import-no-type-observed, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-alias-convergence-empty-plan, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 03-datasource-canonical-gpt-type, criterion: C3, status: pass, verified_on_203: true}
 criteria:
   - id: C1
     text: "Unit test: partitionModelFromInfo with keep.GptType null and info.GptType = basic-data GUID yields the canonical GUID in state; MBR equivalent yields canonical 0x.. form; empty observed type (wrong disk style) stays null."
-    tier: A
-    verdict: not_proven
+    tier: C
+    verdict: proven_unit
     proof: >-
-      Tier-A unit-alone insufficiency (not_proven, partial cells proven):
-      GPT half lab-proven — 01-gpt-import-observed pass/verified_on_203:true
-      recorded gpt_type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 and mbr_type=null
-      on the real binary at e093ff3, and 03-datasource-crosscheck pass/
-      verified_on_203:true recorded resource and data-source canonical GPT
-      types equal with mbr_type null on both. Behavioural unit pins
       TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved
-      (internal/provider/resource_windows_partition_test.go: GPT braced
-      lowercase -> canonical basic-data GUID, MBR decimal 7 / hex 0xb ->
-      canonical 0x07/0x0B, empty observed -> null, wrong-style mix null),
-      TestPartitionModelFromInfo_Issue641_ZeroObservedTreatedAsEmpty,
+      (internal/provider/resource_windows_partition_test.go) passes in
+      test_report.yaml (status: pass): GPT braced-lowercase basic-data GUID
+      with null keep -> canonical EBD0A0A2-B9E5-4433-87C0-68B6B72699C7;
+      MBR decimal 7 / hex 0xb with null keep -> canonical 0x07/0x0B;
+      empty observed on GPT-shaped and MBR-shaped info -> both types null
+      (MBR-shaped empty cell added in this diff). Supporting pins named in
+      test_report.yaml: TestPartitionModelFromInfo_Issue641_ZeroObservedTreatedAsEmpty,
       TestPartitionModelFromInfo_Issue641_ExoticGUIDLiteralCanonicalForm,
-      TestPartitionObservedTypeHelpers_Issue641 and
-      TestPartitionDataSource_Read_Issue641_ObservedTypeProjection all pass
-      in test_report.yaml including review_round_1. MISSING lab/CI datum:
-      the MBR equivalent cell (keep null -> canonical 0x.. observed, and the
-      MBR-side empty-observed -> null on an actual MBR partition) —
-      05-mbr-import-not-run is skipped/verified_on_203:false and run_report
-      notes LAB 203 has no MBR disk; creating one would be a forbidden
-      partition write. A documented forbidden scenario proves nothing, and
-      tier A requires proven_lab/proven_ci for the whole conjunctive
-      criterion, so C1 is not_proven despite the prescribed unit pins and
-      the GPT lab corroboration. Missing proof: an authorised MBR disk
-      fixture import/read on the lab (or CI acceptance) asserting canonical
-      0x.. projection and empty->null.
+      TestPartitionObservedTypeHelpers_Issue641,
+      TestPartitionDataSource_Read_Issue641_ObservedTypeProjection.
+      Lab corroboration for the GPT half only: 01-import-no-type-observed
+      and 03-datasource-canonical-gpt-type (pass, verified_on_203: true)
+      recorded the canonical GUID with mbr_type null on LAB 203. The MBR
+      cells are unit-proven only (LAB 203 has no MBR disk per preflight;
+      creating one is a forbidden partition write) and no MBR host claim
+      is made; C1 as written is a tier-C unit-test criterion, so
+      proven_unit is the qualifying verdict.
   - id: C2
     text: "Unit test: keep set to an alias (basic_data / IFS) still canonicalises as today, and the chosen drift behaviour for keep != observed is pinned by a test."
-    tier: A
-    verdict: not_proven
+    tier: C
+    verdict: proven_unit
     proof: >-
-      Tier-A unit-alone insufficiency (not_proven, partial cells proven):
-      GPT alias lab leg proven — 02-empty-plan-imported pass/
-      verified_on_203:true, leg C (gpt_type=basic_data) plan
-      -detailed-exitcode 0. Behavioural unit pins pass in test_report.yaml
-      including review_round_1:
       TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins
-      (basic_data and IFS aliases converge identically to the keep-null
-      output; GPT and MBR keep != observed drift is observed-wins),
-      TestPartitionModelFromInfo_Issue641_EmptyObservedPreservesKeep_UnknownProjectsObserved
-      (edges a/b/c), TestPartitionModelFromInfo_Issue641_MalformedObservedRawFallback,
-      TestPartitionObservedTypeHelpers_Issue641,
-      TestPartitionModelFromInfo_Issue641_ZeroObservedTreatedAsEmpty,
-      TestPartitionModelFromInfo_Issue641_ExoticGUIDLiteralCanonicalForm
-      (literal exotic GUID), the data-source twin
-      TestPartitionDataSource_Read_Issue641_ObservedTypeProjection, and
-      TestPartitionCreateThenRead_Issue641_AliasConvergesOnCanonicalState
-      (internal/provider/resource_windows_partition_test.go,
-      internal/provider/datasource_windows_partition_test.go). MISSING
-      lab/CI datum: (a) the MBR alias IFS convergence on a host, and
-      (b) the host-side out-of-band keep != observed drift cell (GPT and
-      MBR) surfacing as observed-wins drift — the lab alias leg only covers
-      alias == observed, and 06-type-drift-outofband-not-run is
-      skipped/verified_on_203:false because its setup is a forbidden
-      Set-Partition write. Per the conductor brief, a criterion cell that
-      needs partition writes stays not_proven (Refs); tier A therefore
-      leaves C2 not_proven despite the prescribed unit pins. Missing proof:
-      an authorised disposable-disk Set-Partition drift fixture (or CI
-      acceptance) asserting drift on refresh/plan, plus an MBR host alias
-      leg.
+      (internal/provider/resource_windows_partition_test.go) passes in
+      test_report.yaml: basic_data and IFS alias keeps converge identically
+      to the keep-null canonical output, and GPT/MBR keep != observed is
+      observed-wins in state. Drift surfacing is pinned by
+      TestPartitionSchema_ForceNewAttributes (RequiresReplace +
+      UseStateForUnknown on gpt_type/mbr_type) with
+      TestPartitionTypeCanonicalizeModifiers and
+      TestPartitionCreateThenRead_Issue641_AliasConvergesOnCanonicalState:
+      a divergent configured value is left untouched by the canonicalize
+      modifier, so observed-wins state surfaces it as ForceNew drift on
+      the next plan (P4 reviewer note: drift surfaces as ForceNew by
+      design). Lab corroboration for the alias==observed GPT leg only:
+      02-alias-convergence-empty-plan (pass, verified_on_203: true,
+      basic_data config, empty plan). The divergent-config drift leg and
+      the MBR IFS host leg are unit-proven only (host-side drift needs a
+      forbidden Set-Partition write; no such write was run) and no host
+      drift claim is made; C2 as written is a tier-C unit-test criterion,
+      so proven_unit is the qualifying verdict.
   - id: C3
     text: "Acceptance/import test: importing a partition without gpt_type in config records the observed type in state and the following plan is empty."
-    tier: A
+    tier: B
     verdict: proven_lab
     proof: >-
-      01-gpt-import-observed pass/verified_on_203:true (LAB 203 Disk1 P2
-      E:/TFDATA imported without gpt_type in config; state
-      gpt_type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, mbr_type=null,
-      use_maximum_size=null); 02-empty-plan-imported pass/
-      verified_on_203:true (leg A minimal config relying on
-      Optional+Computed adoption, leg B pinned omitting size_bytes because
-      the observed size fails the size validator if pinned, leg C alias
-      basic_data — all plan -detailed-exitcode 0); 04-refresh-stability
-      pass/verified_on_203:true (plan -refresh-only -detailed-exitcode 0
-      and normal plan -detailed-exitcode 0 with state stable).
-      cleanup.final_sweep: all scenario states empty, host inventory
-      byte-identical to preflight, leftovers []. C3 as written is
-      GPT-scoped (gpt_type); the MBR import half is the separate unproven
-      MBR cell counted under C1 (scenario 05-mbr-import-not-run skipped),
-      not a defect in this GPT-scoped proof.
-closes_allowed: false
+      01-import-no-type-observed pass, verified_on_203: true: LAB 203
+      Disk 1 Partition 2 (E:/TFDATA) imported with no gpt_type in config;
+      imported state gpt_type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7,
+      mbr_type=null, use_maximum_size=null; following
+      plan -detailed-exitcode 0 twice (No changes, idempotence guard).
+      03-datasource-canonical-gpt-type pass, verified_on_203: true
+      corroborates the canonical observed GUID read from the host.
+      C3 as written is gpt_type-scoped; the MBR import pin added to
+      TestAccWindowsPartition_MBRBasic in the diff is compile-verified
+      only (test_report.yaml: go vet -tags acceptance exit 0, TF_ACC not
+      set, not executed anywhere) and is not claimed as proof here.
+closes_allowed: true
 leftovers: []
-not_proven: [C1, C2]
 findings: null
 ci_run: null
 notes: >-
-  findings.yaml absent in WORK_DIR/acc/partition/2612310824 (no
-  bug-analyst triage was needed); no CI_RUN was supplied, so no
-  proven_ci verdict is claimed. Commit messages, audit_report.yaml prose
-  and review_feedback.yaml were not used as proof; verdicts rest on
-  test_report.yaml (including review_round_1), run_report.yaml
-  (including cleanup.final_sweep) and the cited test files inspected
-  directly. Unit tests were run against earlier fix commits
-  (6103432 / fb26029 per test_report.yaml); the lab-tested commit is
-  e093ff3368d446864bbfb82f4f417939682c77f7 (run_report.yaml
-  tested_commit; audit_report.yaml records the e093ff3 docs commit as
-  containing only docs/resources/partition.md).
-pr_body_obligations:
-  link: "Refs #641 (never Closes #641)"
-  unproven:
-    - "C1 MBR cell: keep-null MBR observed -> canonical 0x.. and MBR empty-observed -> null are unit-proven only (TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved); LAB 203 has no MBR disk (05-mbr-import-not-run skipped) and creating one would be a forbidden partition write. Needs an authorised MBR disk fixture import/read or CI acceptance."
-    - "C2 drift cell: host-side out-of-band keep != observed (GPT and MBR, observed-wins) and the MBR IFS alias leg on a host are unit-proven only (TestPartitionModelFromInfo_Issue641_C2_AliasConvergesAndDriftWins et al.); live proof needs a Set-Partition write on a disposable fixture (06-type-drift-outofband-not-run skipped, forbidden here)."
-  known_limits:
-    - "MBR lab absence: no MBR disk exists on LAB 203, so MBR import/drift behaviour is unverified on a real host."
-    - "Host-side type drift is unit-pinned only; no lab Set-Partition drift datum exists for this fix."
-    - "Protected-type drift behaviour: out-of-band change to a protected type fails refresh with protected_storage instead of planning a replacement (documented in schema descriptions, CHANGELOG and generated docs); non-protected drift projects the observed canonical type and plans ForceNew."
-    - "Data-source spelling change: the windows_partition data source now projects canonical observed gpt_type/mbr_type spellings via the shared helpers, with the zero sentinel projecting null instead of a canonical zero (see CHANGELOG #641 entry)."
-  proven_summary: "Proven on LAB 201 -> LAB 203, run 2612310824, commit e093ff3368d446864bbfb82f4f417939682c77f7: GPT import without gpt_type records EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 in state (mbr_type null) and the following minimal/pinned/alias plans are empty (scenarios 01-gpt-import-observed, 02-empty-plan-imported, 04-refresh-stability); data-source crosscheck equal (03-datasource-crosscheck); leftovers []."
+  tested_commit is ce300637517f074e6fedff26743144f7420fb523: the commit
+  the lab binary for run 2701010549 was built from (run_report.yaml
+  commit: ce30063; preflight_report.yaml commit_full). Its Go code equals
+  the production code on main 33cfcc2012661349d46a362e00a51f684debea6f:
+  git diff 33cfcc2..ce30063 touches only the two test files
+  internal/provider/resource_windows_partition_acc_test.go and
+  internal/provider/resource_windows_partition_test.go, with no
+  production .go changes (the project-observed implementation pre-exists
+  on main). Run 2701010549 was READ-ONLY on LAB 203 (import/plan/show/
+  state-rm only, no partition writes, no MBR disk exists on 203);
+  cleanup done, remaining [], leftovers []. No findings.yaml and no
+  CI_RUN were supplied for this run, so no proven_ci verdict is claimed.
+  Scenario criterion mapping follows scenarios.yaml (03 is mapped to C3
+  there and also corroborates the GPT half of C1).

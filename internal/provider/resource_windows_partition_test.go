@@ -2200,6 +2200,16 @@ func TestPartitionModelFromInfo_Issue641_C1_NullKeepProjectsObserved(t *testing.
 		if !m.MbrType.IsNull() {
 			t.Errorf("mbr_type with empty observed and null keep must stay null, got %v", m.MbrType)
 		}
+		// MBR-shaped info (no GUID, empty GptType/MbrType): the primary
+		// mbr_type field is empty observed too, so both stay null. The
+		// GPT-shaped cell above only proves the cross-field nulls.
+		mbrM := partition641Model(t, partition641MBRInfo(""), keepNull)
+		if !mbrM.MbrType.IsNull() {
+			t.Errorf("mbr_type with empty observed and null keep must stay null, got %v", mbrM.MbrType)
+		}
+		if !mbrM.GptType.IsNull() {
+			t.Errorf("gpt_type must stay null on an MBR-shaped read with empty observed, got %v", mbrM.GptType)
+		}
 	})
 }
 
@@ -2304,6 +2314,44 @@ func TestPartitionModelFromInfo_Issue641_EmptyObservedPreservesKeep_UnknownProje
 		want := partition641CanonMBR(t, "7")
 		if !m.MbrType.Equal(types.StringValue(want)) {
 			t.Errorf("mbr_type = %v, want canonical observed %q", m.MbrType, want)
+		}
+	})
+
+	// Unknown keep with no usable observed type (empty, or the zero
+	// sentinel treated as empty) must fall through to the canonicalised
+	// keep fallback and project null: state must be fully known after
+	// apply, never an unknown leak. The direct canonicalPartition*State
+	// unknown arm is pinned by TestCanonicalPartitionState_UnknownBecomesNull;
+	// these cells pin the routing through partitionModelFromInfo itself.
+	t.Run("gpt unknown keep with empty observed projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo(""),
+			windowsPartitionModel{GptType: types.StringUnknown(), MbrType: types.StringUnknown()})
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type = %v, want null (unknown keep + empty observed must not leak unknown or seed a type)", m.GptType)
+		}
+	})
+
+	t.Run("mbr unknown keep with empty observed projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo(""),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringUnknown()})
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type = %v, want null (unknown keep + empty observed must not leak unknown or seed a type)", m.MbrType)
+		}
+	})
+
+	t.Run("gpt unknown keep with zero GUID observed projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641GPTInfo("{00000000-0000-0000-0000-000000000000}"),
+			windowsPartitionModel{GptType: types.StringUnknown(), MbrType: types.StringNull()})
+		if !m.GptType.IsNull() {
+			t.Errorf("gpt_type = %v, want null (unknown keep + zero observed must not leak unknown or seed the zero sentinel)", m.GptType)
+		}
+	})
+
+	t.Run("mbr unknown keep with zero byte observed projects null", func(t *testing.T) {
+		m := partition641Model(t, partition641MBRInfo("0x00"),
+			windowsPartitionModel{GptType: types.StringNull(), MbrType: types.StringUnknown()})
+		if !m.MbrType.IsNull() {
+			t.Errorf("mbr_type = %v, want null (unknown keep + zero observed must not leak unknown or seed 0x00)", m.MbrType)
 		}
 	})
 }

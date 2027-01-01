@@ -243,10 +243,12 @@ func TestAccWindowsPartition_GPTLifecycle(t *testing.T) {
 					}
 					return rs.Primary.ID, nil
 				},
-				// ImportStateVerify stays off on purpose: an apply carries
-				// configured gpt_type/use_maximum_size spellings while import
-				// records only observed values, so the states legitimately
-				// differ; the id and letter checks pin the adoption instead.
+				// ImportStateVerify stays off on purpose: import cannot
+				// recover create-only metadata (use_maximum_size), so the
+				// full states legitimately differ; the id, letter and
+				// observed-type checks pin the adoption instead (#641:
+				// import must record the canonical observed gpt_type even
+				// though the config that follows never sets it).
 				ImportStateVerify: false,
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttrWith("windows_partition.acc", "id",
@@ -257,7 +259,15 @@ func TestAccWindowsPartition_GPTLifecycle(t *testing.T) {
 							return nil
 						}),
 					resource.TestCheckResourceAttr("windows_partition.acc", "drive_letter", letters[1]),
+					resource.TestCheckResourceAttr("windows_partition.acc", "gpt_type", winclient.GPTBasicDataPartitionGUID),
 				),
+			},
+			{
+				// #641 C3: with no gpt_type in config, the imported
+				// observed type is adopted into state and the following
+				// plan must be empty (no ForceNew replacement cycle).
+				Config:   testAccPartitionFixtureConfig(fix.UniqueID, size32, letters[1], ""),
+				PlanOnly: true,
 			},
 		},
 	})
@@ -317,7 +327,16 @@ func TestAccWindowsPartition_MBRBasic(t *testing.T) {
 							}
 							return nil
 						}),
+					// #641: import records the canonical observed mbr_type.
+					resource.TestCheckResourceAttr("windows_partition.acc", "mbr_type", "0x07"),
 				),
+			},
+			{
+				// #641 C3: with no mbr_type in config, the imported
+				// observed type is adopted into state and the following
+				// plan must be empty (no ForceNew replacement cycle).
+				Config:   testAccPartitionFixtureConfig(fix.UniqueID, size16, letters[0], ""),
+				PlanOnly: true,
 			},
 		},
 	})
