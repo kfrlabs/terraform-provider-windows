@@ -458,7 +458,11 @@ func (r *windowsPowerPlanResource) Create(ctx context.Context, req resource.Crea
 		}
 	}
 
-	m, diags := powerPlanStateToModel(state, plan)
+	// F04: a just-duplicated plan is active under its fresh GUID while
+	// the configured spelling resolves to the template GUID; pass the
+	// duplicated GUID so the projection preserves the spelling instead
+	// of writing the fresh GUID into the Required-only plan attribute.
+	m, diags := powerPlanStateToModelWithOwnedPlan(state, plan, state.DuplicatedPlanGUID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -504,15 +508,27 @@ func (r *windowsPowerPlanResource) Read(ctx context.Context, req resource.ReadRe
 		return
 	}
 
-	m, diags := powerPlanStateToModel(live, state)
+	// F04 Read companion: when the active plan is the recorded owned
+	// duplicate, its GUID differs from the template GUID the state plan
+	// spelling resolves to; pass the recorded GUID so the projection
+	// keeps the spelling (idempotent refresh, no perpetual diff).
+	ownedPlanGUID := ""
+	var snap *winclient.PowerPlanSnapshot
+	snapOK := false
+	if req.Private != nil {
+		snap, snapOK = getPowerPlanSnapshot(ctx, req.Private.GetKey)
+		if snapOK && snap != nil {
+			ownedPlanGUID = snap.OwnedPlanGUID
+		}
+	}
+	m, diags := powerPlanStateToModelWithOwnedPlan(live, state, ownedPlanGUID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	usable := false
 	if state.RestoreOnDestroy.ValueBool() && req.Private != nil {
-		snap, ok := getPowerPlanSnapshot(ctx, req.Private.GetKey)
-		usable = ok && snap != nil && snap.PlanGUID != ""
+		usable = snapOK && snap != nil && snap.PlanGUID != ""
 	}
 	m.RestoreSnapshotCaptured = restoreSnapshotCapturedValue(state.RestoreOnDestroy, usable)
 	if restoreSnapshotMissing(state.RestoreOnDestroy, usable) {
@@ -655,7 +671,13 @@ func (r *windowsPowerPlanResource) Update(ctx context.Context, req resource.Upda
 		}
 	}
 
-	m, diags := powerPlanStateToModel(live, plan)
+	// F04: prefer a plan duplicated by this Apply; otherwise fall back
+	// to the previously recorded owned duplicate.
+	ownedPlanGUID := live.DuplicatedPlanGUID
+	if ownedPlanGUID == "" && priorOK && priorSnap != nil {
+		ownedPlanGUID = priorSnap.OwnedPlanGUID
+	}
+	m, diags := powerPlanStateToModelWithOwnedPlan(live, plan, ownedPlanGUID)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -963,11 +985,15 @@ func powerPlanSettingsToListValue(settings []winclient.PowerPlanSettingState) (t
 }
 
 // powerPlanStateToModel projects an observed PowerPlanState into a
-// Terraform model. The plan_guid attribute always mirrors the observed
-// active plan (canonical GUID) so an out-of-band switch surfaces as
-// drift; plan keeps the configured spelling whenever it resolves to the
-// observed GUID (case-insensitive) and falls back to the observed GUID
-// on genuine drift — mirroring the settings ref-preservation below.
+// Terraform model without owned-duplicate knowledge (import path).
+// powerPlanStateToModelWithOwnedPlan is the full projection used by
+// Create/Update/Read. The plan_guid attribute always mirrors the
+// observed active plan (canonical GUID) so an out-of-band switch
+// surfaces as drift; plan keeps the configured spelling whenever it
+// resolves to the observed GUID (case-insensitive) — or, on the owned
+// duplicate path below, whenever the observed GUID is the recorded
+// duplicated plan — and falls back to the observed GUID on genuine
+// drift, mirroring the settings ref-preservation below.
 // plan_name is informational. The input-only intent
 // (create_if_missing, restore_on_destroy), the user-configured timeouts
 // and the resource ID anchor are preserved from the prior plan/state
@@ -981,6 +1007,25 @@ func powerPlanSettingsToListValue(settings []winclient.PowerPlanSettingState) (t
 // or removed settings, or no prior refs such as import) the observed GUIDs
 // are used.
 func powerPlanStateToModel(state *winclient.PowerPlanState, prior windowsPowerPlanModel) (windowsPowerPlanModel, diag.Diagnostics) {
+	return powerPlanStateToModelWithOwnedPlan(state, prior, "")
+}
+
+// powerPlanStateToModelWithOwnedPlan is powerPlanStateToModel with the
+// GUID of the plan duplicated via create_if_missing (regress-F04):
+// after a successful /duplicatescheme the observed GUID is fresh, so
+// it never equals the template GUID the configured spelling resolves
+// to. ownedPlanGUID is that fresh duplicate on the Create/Update
+// success paths and the private-state recorded duplicate on Read;
+// when it matches the observed GUID the configured spelling (alias or
+// template GUID) is preserved in the Required-only plan attribute
+// while plan_guid carries the observed duplicate GUID. The owned GUID
+// is recorded without its template origin, so an owned match assumes
+// the recorded duplicate belongs to the prior plan spelling — true
+// for the flows that record it (the duplication ran for that
+// spelling); a stale owned GUID surviving a later plan change is the
+// residual ambiguity. Any other observed GUID keeps the existing
+// drift behaviour (the observed GUID surfaces in plan).
+func powerPlanStateToModelWithOwnedPlan(state *winclient.PowerPlanState, prior windowsPowerPlanModel, ownedPlanGUID string) (windowsPowerPlanModel, diag.Diagnostics) {
 	var diags diag.Diagnostics
 	settings := state.Settings
 	if len(settings) > 0 {
@@ -1032,13 +1077,18 @@ func powerPlanStateToModel(state *winclient.PowerPlanState, prior windowsPowerPl
 		captured = types.BoolValue(false)
 	}
 	// Preserve the configured plan spelling (alias or GUID casing) when
-	// it resolves to the observed active plan; genuine drift (another
-	// plan active, or no usable prior ref such as import) surfaces the
-	// observed GUID.
+	// it resolves to the observed active plan, or when the observed
+	// plan is the recorded owned duplicate (fresh GUID from
+	// /duplicatescheme, which never equals the resolved template);
+	// genuine drift (another plan active, or no usable prior ref such
+	// as import) surfaces the observed GUID.
 	planRef := state.PlanGUID
 	if !prior.Plan.IsNull() && !prior.Plan.IsUnknown() {
-		if guid, err := winclient.ResolvePowerPlanReference(prior.Plan.ValueString()); err == nil && strings.EqualFold(guid, state.PlanGUID) {
-			planRef = prior.Plan.ValueString()
+		if guid, err := winclient.ResolvePowerPlanReference(prior.Plan.ValueString()); err == nil {
+			owned := strings.TrimSpace(ownedPlanGUID)
+			if strings.EqualFold(guid, state.PlanGUID) || (owned != "" && strings.EqualFold(owned, state.PlanGUID)) {
+				planRef = prior.Plan.ValueString()
+			}
 		}
 	}
 	return windowsPowerPlanModel{
