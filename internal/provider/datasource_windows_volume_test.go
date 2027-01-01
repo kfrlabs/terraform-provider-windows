@@ -278,6 +278,48 @@ func TestVolumeDSRead_Protected(t *testing.T) {
 	}
 }
 
+// #643: the data source shares the resource's Lookup, so the fail-closed
+// undeterminable-placement refusal (hosting disk could not be determined)
+// must surface unchanged through the data source too — here via the
+// UniqueId coordinate, complementing the boot-disk-by-letter case above —
+// and must adopt no state. This pins the twin behaviour the schema's
+// breaking-change note documents: protected volumes are no longer readable
+// through this data source by any coordinate.
+func TestVolumeDSRead_ProtectedUndeterminableDisk(t *testing.T) {
+	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
+	fake := &fakeVolumeClientDS{
+		lookupErr: winclient.NewVolumeError(winclient.VolumeErrorProtected,
+			"Refusing to look up protected storage: the hosting disk could not be determined.", nil,
+			map[string]string{"unique_id": cUID, "reason": "hosting disk could not be determined"}),
+	}
+	d := &windowsVolumeDataSource{volumes: fake}
+	resp := &datasource.ReadResponse{State: volumeDSState()}
+	d.Read(context.Background(), datasource.ReadRequest{
+		Config: volumeDSConfig(map[string]tftypes.Value{
+			"unique_id": tftypes.NewValue(tftypes.String, cUID),
+		}),
+	}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("undeterminable placement must fail closed through the data source")
+	}
+	joined := strings.Join(diagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"protected_storage", "hosting disk could not be determined"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic must carry %q, got: %s", want, joined)
+		}
+	}
+	if fake.lookupIn.UniqueID != cUID {
+		t.Errorf("lookup should carry the UniqueId coordinate, got %+v", fake.lookupIn)
+	}
+	var m windowsVolumeDataSourceModel
+	if dg := resp.State.Get(context.Background(), &m); dg.HasError() {
+		t.Fatalf("State.Get: %v", dg)
+	}
+	if !m.ID.IsNull() || !m.UniqueID.IsNull() {
+		t.Errorf("protected data-source read must adopt no state, got id=%v unique_id=%v", m.ID, m.UniqueID)
+	}
+}
+
 func TestVolumeDSRead_MissingLookup(t *testing.T) {
 	fake := &fakeVolumeClientDS{lookupOut: okVolumeInfo()}
 	d := &windowsVolumeDataSource{volumes: fake}
