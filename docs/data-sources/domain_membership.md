@@ -5,7 +5,7 @@ subcategory: ""
 description: |-
   Reads the current domain-membership state of the remote Windows host without managing it. This is a singleton data source — no lookup keys are required.
   Exposes part_of_domain, the DNS domain (empty when workgroup-joined), the workgroup (empty when domain-joined), computer_name, dns_host_name (with fqdn as its alias), the NetBIOS netbios_domain, the domain_role, pending_reboot, the secure_channel_ok result (null when the host is not joined or when check_secure_channel is false), and the stable machine_id (HKLM MachineGuid).
-  For a domain-joined host it also exposes the computer account location in Active Directory: distinguished_name (the AD-canonical escaped spelling, mirroring the windows_ad_* data sources) and its parent DN ou_path. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location.
+  For a domain-joined host it also exposes the computer account location in Active Directory: distinguished_name (the AD-canonical escaped spelling, mirroring the windows_ad_* data sources) and its parent DN ou_path. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location (kinds ad_module_missing, ad_unavailable, computer_account_not_found).
   The Terraform data source ID is the machine_id.
 ---
 
@@ -15,7 +15,7 @@ Reads the current domain-membership state of the remote Windows host without man
 
 Exposes `part_of_domain`, the DNS `domain` (empty when workgroup-joined), the `workgroup` (empty when domain-joined), `computer_name`, `dns_host_name` (with `fqdn` as its alias), the NetBIOS `netbios_domain`, the `domain_role`, `pending_reboot`, the `secure_channel_ok` result (`null` when the host is not joined or when `check_secure_channel` is `false`), and the stable `machine_id` (HKLM MachineGuid).
 
-For a domain-joined host it also exposes the computer account location in Active Directory: `distinguished_name` (the AD-canonical escaped spelling, mirroring the `windows_ad_*` data sources) and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location.
+For a domain-joined host it also exposes the computer account location in Active Directory: `distinguished_name` (the AD-canonical escaped spelling, mirroring the `windows_ad_*` data sources) and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`).
 
 The Terraform data source ID is the `machine_id`.
 

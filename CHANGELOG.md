@@ -103,6 +103,29 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_domain_membership` (#646): `ou_path` is now declarative
+  instead of create-only: it is read back on every refresh as the
+  parent DN of the computer account, and changing it moves the
+  computer account in place (`Move-ADObject`, no unjoin/rejoin, no
+  reboot) using the join credential (including `password_wo`) or the
+  provider `active_directory` settings. `server` no longer forces
+  replacement (it is an execution means only: the `Add-Computer
+  -Server` value at join and a fallback `-Server` pin for the move);
+  only `domain` still forces replacement. DN respellings that denote
+  the same DN (value case, spacing, escaped vs unescaped specials)
+  plan empty, and invalid DNs are rejected at plan time. **State
+  migration:** on the first refresh after upgrading, `ou_path` is
+  replaced by the observed parent DN; if the previously declared
+  value disagrees, the next plan proposes an in-place move (not a
+  replacement), so review that plan before applying. Reading/moving
+  the account needs the RSAT `ActiveDirectory` module on the host:
+  when it (or DC access/the read credential) is unavailable, refresh
+  fails with a typed diagnostic (`ad_module_missing`, `ad_unavailable`,
+  `computer_account_not_found`; `move_access_denied` on move) instead
+  of silently keeping the declared value. Hosts that are not
+  domain-joined are unaffected. The resource gains the computed
+  `computer_distinguished_name`, and the twin data source gains
+  `distinguished_name`/`ou_path` (empty on workgroup hosts).
 - `windows_local_user` / `windows_local_group_member` (#645): deleting or
   disabling a user, or removing a member from the Administrators group
   (`S-1-5-32-544`), is now refused fail-closed with `last_administrator`
