@@ -236,7 +236,7 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			"certificate_thumbprint": schema.StringAttribute{
 				Optional: true,
 				Description: "Thumbprint of the certificate to bind (`Cert:\\LocalMachine\\<store>`). 40 hex characters (spaces allowed, case-insensitive). Needs `protocol = \"https\"`, and is required for `https` bindings (except the certless hostile-SNI shape: `require_sni = true` with a hostile host header, which cannot carry a certificate); omit (null) for `http`. The certificate must already exist (manage it with `windows_certificate`) and carry a private key. Updated in place. The configured spelling is preserved in state while it matches the bound certificate; an out-of-band change surfaces the observed canonical thumbprint (upper-case without spaces). " +
-					"On an in-place update that dispatches no new thumbprint (keep mode: a null or unknown plan thumbprint with no thumbprint in prior state to reconcile), the bound certificate is left unchanged, except that an SNI flip (`require_sni` change) re-binds the same certificate under the new HTTP.sys key and fails loud if that cannot be verified. For a hostile-header binding (a `host_header` the WebAdministration cmdlets cannot match internally), an in-place `require_sni`/certificate change with the header known at plan time goes through replacement (delete plus create) at the Terraform layer; a keep-mode SNI flip that reaches an in-place update anyway (for example with an unknown plan header) and whose previously bound certificate pair cannot be verified fails loud before any change is made, rather than deciding from unverifiable scan values. Removing `certificate_thumbprint` from config while prior state holds a thumbprint still reconciles as an explicit detach, and an explicit `\"\"` detaches where legal; both are refused on `https` except the certless hostile-SNI shape. Known limit: `http` bindings do not observe HTTP.sys-only certificates, so an out-of-band certificate on an `http` binding may not surface as drift.",
+					"On an in-place update that dispatches no new thumbprint (keep mode: a null or unknown plan thumbprint with no thumbprint in prior state to reconcile), the bound certificate is left unchanged, except that an SNI flip (`require_sni` change) re-binds the same certificate under the new HTTP.sys key and fails loud if that cannot be verified. For a hostile-header binding (a `host_header` the WebAdministration cmdlets cannot match internally), an in-place `require_sni`/certificate change with the header known at plan time goes through replacement (delete plus create) at the Terraform layer; a keep-mode SNI flip that reaches an in-place update anyway (for example with an unknown plan header) and whose previously bound certificate pair cannot be verified fails loud before any change is made, rather than deciding from unverifiable scan values. Removing `certificate_thumbprint` from config while prior state holds a thumbprint still reconciles as an explicit detach, and an explicit `\"\"` detaches where legal; both are refused on `https` except the certless hostile-SNI shape. Known limit: `http` bindings do not observe HTTP.sys-only certificates, so an out-of-band certificate on an `http` binding may not surface as drift. Under the central certificate store bit (`SslFlags` bit 1; observable through the `windows_iis_binding` data source `ssl_flags`), the host carries no per-binding certificate hash (`certificate_hash` reads empty there), so the configured thumbprint is preserved in state while that bit is set.",
 				Validators: []validator.String{
 					iisBindingThumbprintValidator{},
 				},
@@ -862,7 +862,18 @@ func iisBindingPreserveHostSpelling(plan types.String, observed string) types.St
 // spelling so the planned-"" vs state round-trip stays consistent (F24).
 // A null or empty plan with a bound certificate is itself drift (someone
 // bound a certificate out-of-band) and surfaces the observed value.
-func iisBindingProjectThumbprint(plan types.String, observed string) types.String {
+//
+// F632-4 (CCS arm): under the central certificate store bit (SslFlags
+// bit 1) the host carries no per-binding certificate hash — IIS reports
+// certificateHash as empty by design while the certificate resolves from
+// the central store by hostname — so an empty observed thumbprint against
+// a known non-empty configured thumbprint is unobservable-by-design, not
+// "no certificate". Echo the plan value in that arm only (same precedent
+// as the empty-host store preservation in iisBindingStateToModel): Read
+// passes prior state as the plan model, so refresh becomes diff-free, and
+// Update passes the real plan, so a rotated thumbprint sticks. Unknown-
+// plan, null-plan and explicitly-empty-plan arms are unchanged.
+func iisBindingProjectThumbprint(plan types.String, observed string, observedSslFlags int64) types.String {
 	obsNorm, obsErr := winclient.NormalizeIISBindingThumbprint(observed)
 	if plan.IsUnknown() {
 		if obsErr != nil {
@@ -888,6 +899,12 @@ func iisBindingProjectThumbprint(plan types.String, observed string) types.Strin
 		return types.StringValue(obsNorm)
 	}
 	planNorm, planErr := winclient.NormalizeIISBindingThumbprint(plan.ValueString())
+	// F632-4 CCS arm: bit 1 set, empty observed hash, known non-empty plan
+	// (planErr == nil here excludes the explicitly-empty arm above) —
+	// echo the plan spelling verbatim.
+	if planErr == nil && strings.TrimSpace(observed) == "" && observedSslFlags&2 != 0 {
+		return plan
+	}
 	if planErr != nil || obsErr != nil || planNorm != obsNorm {
 		if obsErr != nil {
 			return types.StringNull()
@@ -960,7 +977,7 @@ func iisBindingStateToModel(plan windowsIISBindingModel, s *winclient.IISBinding
 		BindingInformation: types.StringValue(s.BindingInformation),
 		Timeouts:           plan.Timeouts,
 	}
-	m.CertificateThumbprint = iisBindingProjectThumbprint(plan.CertificateThumbprint, s.CertificateThumbprint)
+	m.CertificateThumbprint = iisBindingProjectThumbprint(plan.CertificateThumbprint, s.CertificateThumbprint, s.SslFlags)
 	if strings.TrimSpace(s.CertificateThumbprint) == "" {
 		// No certificate is bound: the store carries no host meaning (the
 		// config validator warns as much), so the planned spelling is

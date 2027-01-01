@@ -1664,6 +1664,7 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
 		"$OldHashThrew = [bool]$mine.cert_hash_threw",
 		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
 		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
 		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
 	} {
@@ -1694,9 +1695,10 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 		"$OldFlagsThrew = [bool]$mine.ssl_flags_threw",
 		"$OldHashThrew = [bool]$mine.cert_hash_threw",
 		"$OldStoreThrew = [bool]$mine.cert_store_threw",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
 		"$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)",
 		"$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))",
-		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))",
+		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))",
 	}
 	prev := -1
 	for _, step := range chain {
@@ -1712,24 +1714,31 @@ func TestIISBindingUpdate_KeepOldPairProvenance(t *testing.T) {
 }
 
 // #690 review loop 2, item 2 (resolution trigger): pre-mutation old-pair
-// resolution runs only for https keep when flip detection is unreliable
-// ($OldFlagsThrew) or a PROVEN flip is planned while the hash getter threw
-// ($OldHashThrew -and $KeepFlipPlanned). A proven-no-flip keep with only
-// the hash getter thrown therefore does NOT enter resolution by
-// construction: $KeepFlipPlanned is false without a proven flip, and the
-// hash disjunct is conjoined with it (never a standalone disjunct).
+// resolution runs only for https keep when flip detection was unreliable
+// at scan time ($OldFlagsThrewOrig, the PRE-recovery marker — #632 review
+// F1: the XML recovery clears $OldFlagsThrew for the seeds/conflict
+// checks, but must not suppress the resolution main always ran for
+// sslFlags-threw keeps, which also proves the thumbprint and adopts the
+// store), or a PROVEN flip is planned while the hash getter threw
+// ($OldHashThrew -and $KeepFlipPlanned), or a PROVEN flip is planned
+// while the store getter threw ($OldStoreThrew -and $KeepFlipPlanned;
+// otherwise $KeepMigrate would re-bind under the fabricated 'My'
+// default). A flags-proven no-flip keep with only the hash getter thrown
+// therefore does NOT enter resolution by construction: $KeepFlipPlanned
+// is false without a proven flip, and the hash/store disjuncts are
+// conjoined with it (never standalone disjuncts).
 func TestIISBindingUpdate_KeepOldPairResolutionTrigger(t *testing.T) {
 	defer stubIISBindingManagementPath(22)()
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	if n := strings.Count(script, trigger); n != 1 {
 		t.Fatalf("resolution trigger occurrences = %d, want exactly 1 (%q)", n, trigger)
 	}
 	for _, want := range []string{
-		"($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
-		"($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned))",
+		"($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned))",
+		"($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned))",
 		"if ($ResolveOldPair) {",
 	} {
 		if !strings.Contains(script, want) {
@@ -1739,11 +1748,20 @@ func TestIISBindingUpdate_KeepOldPairResolutionTrigger(t *testing.T) {
 	if n := strings.Count(script, "if ($ResolveOldPair) {"); n != 1 {
 		t.Errorf("resolution block guard occurrences = %d, want exactly 1", n)
 	}
-	// Structure: the hash-threw leg is conjoined with the proven-flip
-	// verdict, never a standalone disjunct, and the trigger never reads
-	// the (possibly defaulted) $OldSni bit directly.
+	// Structure: the hash-threw and store-threw legs are conjoined with
+	// the proven-flip verdict, never standalone disjuncts, and the
+	// trigger never reads the (possibly defaulted) $OldSni bit directly.
 	if strings.Contains(trigger, "($OldHashThrew -or") || strings.Contains(trigger, "-or $OldHashThrew)") {
 		t.Errorf("hash-threw must not be a standalone trigger disjunct: %q", trigger)
+	}
+	if strings.Contains(trigger, "($OldStoreThrew -or") || strings.Contains(trigger, "-or $OldStoreThrew)") {
+		t.Errorf("store-threw must not be a standalone trigger disjunct: %q", trigger)
+	}
+	if !strings.Contains(trigger, "($OldStoreThrew -and $KeepFlipPlanned)") {
+		t.Errorf("trigger must conjoin store-threw with the proven-flip verdict: %q", trigger)
+	}
+	if !strings.Contains(trigger, "$OldFlagsThrewOrig -or") {
+		t.Errorf("trigger must key the flags-threw leg on the pre-recovery marker: %q", trigger)
 	}
 	if strings.Contains(trigger, "$OldSni") {
 		t.Errorf("trigger must not decide from the raw $OldSni bit (defaulted when flags threw): %q", trigger)
@@ -1777,7 +1795,7 @@ func TestIISBindingUpdate_KeepOldPairResolutionAlgorithm(t *testing.T) {
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	const keepMigrate = "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"
 	triggerIdx := strings.Index(script, trigger)
 	keepMigrateIdx := strings.Index(script, keepMigrate)
@@ -1921,7 +1939,7 @@ func TestIISBindingUpdate_KeepOldPairStoreAdoption(t *testing.T) {
 	c := iisBindingNewClient(t)
 	script := captureIISBindingUpdateScript(t, c, iisBindingKeepUpdateInput(true))
 
-	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrew -or ($OldHashThrew -and $KeepFlipPlanned)))"
+	const trigger = "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"
 	triggerIdx := strings.Index(script, trigger)
 	if triggerIdx < 0 {
 		t.Fatal("resolution trigger missing")
@@ -2373,6 +2391,15 @@ func TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits(t *testing.T) {
 	// sit strictly between the $OldFlags capture and every consumer.
 	steps := []struct{ name, needle string }{
 		{"capture $OldFlags", "$OldFlags = [int]$mine.ssl_flags"},
+		// #632 getter-threw completion: a recovered/resolved $OldFlags must
+		// land before the derivation, which would otherwise consume the
+		// fabricated scan default 0 (dropping every unmanaged bit) or the
+		// pre-resolution bit-0 value. The recovery reseeding is pinned
+		// against the proven-seed order in
+		// TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow; here
+		// both reseeding sites must precede the derivation itself.
+		{"XML recovery reseeds $OldFlags", "$OldFlags = [int]$ofValue"},
+		{"keep resolution reseeds $OldFlags bit 0", "if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }"},
 		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
 		{"fold into $SslFlags", "$SslFlags = $NewFlags"},
 		{"ssl pre-check reads effective flags", "$sniWanted = (($SslFlags -band 1) -ne 0)"},
@@ -2447,6 +2474,47 @@ func TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched(t *testing.T) {
 	branchIdx := strings.Index(gotScript, "} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags")
 	if sentinelIdx < 0 || branchIdx < 0 || sentinelIdx >= branchIdx {
 		t.Errorf("nil-RequireSNI update script must set the $SslFlags = -1 sentinel before the $OldFlags branch (sentinel=%d branch=%d) (#632)", sentinelIdx, branchIdx)
+	}
+	// #632 (C3, sentinel-correction chain): -1 has bit 0 set, so every
+	// $NewSni computation must be corrected back to the observed $OldSni
+	// for a nil RequireSNI — early (against the scan value), inside the
+	// getter-threw XML recovery (against the recovered flags, before the
+	// proven seeds consume $NewSni), and again after the keep old-pair
+	// resolution may have corrected $OldSni (before $KeepMigrate compares
+	// the bits). Dropping any site lets the sentinel bit masquerade as a
+	// genuine SNI flip on a keep update. The correction line occurs
+	// exactly three times in the script; pin the count and the chain
+	// sequentially (repeated needle, searched from the previous hit).
+	const correction = "if ($SslFlags -lt 0) { $NewSni = $OldSni }"
+	if n := strings.Count(gotScript, correction); n != 3 {
+		t.Errorf("nil-SNI $NewSni correction occurrences = %d, want exactly 3 (early, XML recovery, post-resolution) (#632 C3)", n)
+	}
+	chain := []struct{ name, needle string }{
+		{"sentinel", "$SslFlags = -1"},
+		{"early correction", correction},
+		{"XML recovery reseeds $OldFlags", "$OldFlags = [int]$ofValue"},
+		{"recovery correction", correction},
+		{"proven seed", "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"},
+		{"keep resolution reseeds $OldFlags bit 0", "if ($rpResolvedSni) { $OldFlags = ($OldFlags -band (-bnot 1)) -bor 1 } else { $OldFlags = ($OldFlags -band (-bnot 1)) }"},
+		{"post-resolution correction", correction},
+		{"nil branch keeps $OldFlags", "} elseif ($SslFlags -lt 0) {\n  $NewFlags = $OldFlags"},
+		{"fold into $SslFlags", "$SslFlags = $NewFlags"},
+		{"keep-migrate reads corrected bits", "$KeepMigrate = ($ThumbMode -eq 'keep' -and $OldThumb -ne '' -and ($OldSni -ne $NewSni))"},
+		{"cmdlet re-add", "-SslFlags $NewFlags"},
+		{"xml fallback re-add", "SetAttribute('sslFlags', \"$NewFlags\")"},
+		{"verification default", "$vFlags = $NewFlags"},
+	}
+	prev := -1
+	for _, st := range chain {
+		rel := strings.Index(gotScript[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("nil-RequireSNI update script missing %q (%s, #632 C3 order pin)", st.needle, st.name)
+		}
+		idx := prev + 1 + rel
+		if idx <= prev {
+			t.Errorf("nil-RequireSNI script order: %s (%q at byte %d) must follow the previous step (byte %d) (#632 C3)", st.name, st.needle, idx, prev)
+		}
+		prev = idx
 	}
 }
 
@@ -2598,6 +2666,96 @@ func TestIISBindingUpdate_FailsLoudOnHostileScanGetters(t *testing.T) {
 	}
 }
 
+// #632 (threw-provenance completion): when the sslFlags getter threw a
+// non-hostile-family error, $mine.ssl_flags is the fabricated default
+// 0 — deriving $NewFlags from it would silently drop unmanaged bits
+// above bit 0 (and rewrite them outright for a nil RequireSNI). The
+// Update script must recover the observed flags pre-mutation from
+// applicationHost.config by parsed tuple (missing sslFlags attribute
+// = IIS default 0), fail loud when that read cannot prove them, and
+// only then re-seed $OldSni/$OldFlagsThrew for the proven seeds and
+// the $NewFlags derivation. The PRE-recovery marker $OldFlagsThrewOrig
+// is captured before the recovery and keys the $ResolveOldPair trigger
+// (#632 review F1), so flags-threw keeps still run the pre-mutation
+// old-pair resolution (proving the thumbprint/store) exactly as on
+// main, while the conflict checks keep using the recovered $OldSni via
+// the cleared $OldFlagsThrew.
+func TestIISBindingUpdate_RecoversOldFlagsFromXMLOnGetterThrow(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	var gotScript string
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		gotScript = script
+		return iisBindingOK(t, testIISBindingState()), "", nil
+	})
+	defer restore()
+
+	c := iisBindingNewClient(t)
+	if _, err := c.Update(context.Background(), iisBindingCreateInput()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"if ($Protocol -eq 'https' -and $OldFlagsThrew) {",
+		"$ofCfgPath = (Join-Path $env:WINDIR 'System32\\inetsrv\\config\\applicationHost.config')",
+		"$ofWanted = Get-BindingParts $BindingInfo",
+		"if ([string]$ofParts.ip -ne [string]$ofWanted.ip) { continue }",
+		"if ([int]$ofParts.port -ne [int]$ofWanted.port) { continue }",
+		"if ([string]$ofParts.host_header -ne [string]$ofWanted.host_header) { continue }",
+		"$ofAttr = [string]$ofBe.sslFlags",
+		"if ($ofAttr -ne '') { $ofValue = [int]$ofAttr }",
+		"step = 'update-old-flags-resolution'",
+		"$OldFlags = [int]$ofValue",
+		"$OldSni = (([int]$OldFlags -band 1) -ne 0)",
+		"$OldFlagsThrew = $false",
+		"$OldFlagsThrewOrig = $OldFlagsThrew",
+		"$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))",
+		"if ((-not $OldFlagsThrew) -and ($rpResolvedSni -ne $OldSni)) { $rpConflict = $true }",
+	} {
+		if !strings.Contains(gotScript, want) {
+			t.Errorf("update script missing %q (#632 old-flags XML recovery)", want)
+		}
+	}
+	if n := strings.Count(gotScript, "step = 'update-old-flags-resolution'"); n != 1 {
+		t.Errorf("update-old-flags-resolution Emit-Err steps = %d, want exactly 1 (#632)", n)
+	}
+	if n := strings.Count(gotScript, "$OldFlagsThrewOrig = $OldFlagsThrew"); n != 1 {
+		t.Errorf("pre-recovery $OldFlagsThrewOrig capture occurrences = %d, want exactly 1 (#632 review F1)", n)
+	}
+	// The recovered marker (not the pre-recovery one) gates the
+	// conflict check against the netsh-resolved SNI bit: the recovered
+	// XML value is observed, so a disagreement must still fail loud.
+	if strings.Contains(gotScript, "(-not $OldFlagsThrewOrig) -and ($rpResolvedSni") {
+		t.Error("resolution conflict check must use the recovered $OldFlagsThrew/$OldSni, not $OldFlagsThrewOrig (#632 review F1)")
+	}
+	// Order pin: the pre-recovery marker is captured after the $mine
+	// provenance reads and BEFORE the XML recovery clears
+	// $OldFlagsThrew; recovery itself runs after the provenance reads
+	// and strictly before the $OldPairProven seed, the $ResolveOldPair
+	// trigger and the $NewFlags derivation, so neither the seeds nor
+	// the derivation ever consume the fabricated default, and clearing
+	// the marker cannot suppress the resolution trigger.
+	steps := []struct{ name, needle string }{
+		{"provenance read", "$OldStoreThrew = [bool]$mine.cert_store_threw"},
+		{"pre-recovery marker capture", "$OldFlagsThrewOrig = $OldFlagsThrew"},
+		{"XML recovery gate", "if ($Protocol -eq 'https' -and $OldFlagsThrew) {"},
+		{"recovery clears marker", "$OldFlagsThrew = $false"},
+		{"proven seed", "$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)"},
+		{"resolution trigger", "$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))"},
+		{"derive $NewFlags", "($OldFlags -band (-bnot 1)) -bor $SslFlags"},
+	}
+	prev := -1
+	for _, st := range steps {
+		idx := strings.Index(gotScript, st.needle)
+		if idx < 0 {
+			t.Errorf("update script missing %q (%s, #632 recovery order pin)", st.needle, st.name)
+			continue
+		}
+		if idx <= prev {
+			t.Errorf("update script order: %s (%q at byte %d) must come after the previous step (byte %d) (#632)", st.name, st.needle, idx, prev)
+		}
+		prev = idx
+	}
+}
+
 func TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne(t *testing.T) {
 	// #632 (C4): Create has no observed binding to preserve flags from, so
 	// a nil RequireSNI must still yield exactly $SslFlags = 0 — never the
@@ -2636,6 +2794,169 @@ func TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne(t *testing.T) {
 	}
 }
 
+// #632 (C4, https half): a new https binding must also get exactly the
+// managed bit — explicit require_sni=false writes $SslFlags = 0 and a nil
+// RequireSNI on Create (allowUnmanaged=false) writes 0 as well, never the
+// Update-only -1 sentinel and never a $NewFlags derivation (Create has no
+// observed flags to preserve from). The http nil case is pinned by
+// TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne and https true -> 1 by
+// TestIISBindingCreate_ScriptDecisions; this covers the https 0 arm, which
+// neither reaches. Script-text pins through the fake runner: host
+// behaviour stays with the acceptance scenario (C2 live leg).
+func TestIISBindingCreate_HTTPSFalseAndNilExactlyZero(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	noSNI := false
+	for _, tc := range []struct {
+		name string
+		sni  *bool
+	}{
+		{"https explicit false", &noSNI},
+		{"https nil RequireSNI", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := iisBindingCreateInput()
+			in.RequireSNI = tc.sni
+			script := captureIISBindingCreateScript(t, c, in)
+			for _, want := range []string{
+				"$Protocol = 'https'",
+				"$SslFlags = 0",
+				"-SslFlags $SslFlags", // Create writes the managed bit directly
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("https create script (%s) missing %q (#632 C4)", tc.name, want)
+				}
+			}
+			for _, absent := range []string{
+				"$SslFlags = -1",
+				"$SslFlags = 1",
+				"$NewFlags",
+			} {
+				if strings.Contains(script, absent) {
+					t.Errorf("https create script (%s) must stay exactly 0/1 (no unmanaged sentinel/derivation), found %q (#632 C4)", tc.name, absent)
+				}
+			}
+		})
+	}
+}
+
+// F632-3/F632-2 (Update script pins): AddSslCertificate must be followed
+// by a post-bind re-assertion of the effective $NewFlags (parsed-tuple
+// applicationHost.config SetAttribute + bounded Save, the re-add XML
+// fallback pattern), the CCS empty-thumbprint live read-back must fall
+// through to the XML-verified bind-mode fallback projection, and the
+// final read-back must assert ssl_flags == $NewFlags (unknown-kind
+// update-readback gate) instead of Emit-OKing manufactured flags. Script
+// pins prove text and order only; host behaviour is the regress-F632-2
+// lab leg.
+func TestIISBindingUpdate_PostBindFlagReassertCCSAndReadbackEquality(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingCreateInput())
+	for _, want := range []string{
+		"$fresh.AddSslCertificate($EffThumb, $EffStore)",
+		"$pbBe.SetAttribute('sslFlags', \"$NewFlags\")", // post-bind re-assert to effective flags
+		"$pbCfgXml.Save($pbCfgPath)",                    // bounded lock-tolerant config save
+		// Parsed-tuple match, fail-loud not-found and the bounded
+		// lock-tolerant save of the post-bind block: SetAttribute alone
+		// would also pass a block that rewrote the first binding on the
+		// site, silently skipped a missing tuple, or saved unbounded.
+		"if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {",
+		"if (-not $pbFound) { throw 'the re-added binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }",
+		"$pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5",
+		"$ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq ''", // F632-2 CCS gate
+		// The gate's action, not just its condition: the live read-back
+		// must actually be nulled so execution reaches the fallback.
+		"-and [string]$readBack['certificate_thumbprint'] -eq '') {\n      $readBack = $null\n    }",
+		"if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }", // fallback bind projection
+		"[int]$readBack['ssl_flags'] -ne [int]$NewFlags",                          // F632-3 read-back equality
+		"post-bind flag verification",
+		// The equality gate must fail loud as an unknown-kind
+		// update-readback Emit-Err, not Emit-OK wrong flags.
+		"(phase update-readback, post-bind flag verification); inspect the binding before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }",
+		// F632-2: the keep gate is deliberately unchanged (not widened for
+		// CCS emptiness — keep mode has no just-bound pair to project).
+		"if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '')",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("update script missing %q (F632-2/F632-3)", want)
+		}
+	}
+	// Order pin: bind -> re-assert -> live read-back -> CCS fallthrough ->
+	// fallback projection -> flags equality -> Emit-OK. A re-assert placed
+	// before AddSslCertificate could not correct a bit manufactured by the
+	// bind; a CCS gate after the fallback could not reach it.
+	steps := []struct{ name, needle string }{
+		{"AddSslCertificate bind", "$fresh.AddSslCertificate($EffThumb, $EffStore)"},
+		{"post-bind sslFlags re-assert", "$pbBe.SetAttribute('sslFlags', \"$NewFlags\")"},
+		{"post-bind config save", "$pbCfgXml.Save($pbCfgPath)"},
+		{"live read-back", "$readBack = Get-BindingData $Name $Protocol $BindingInfo"},
+		{"CCS empty-thumb fallthrough gate", "$ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq ''"},
+		{"fallback bind projection", "if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }"},
+		{"read-back ssl_flags equality", "[int]$readBack['ssl_flags'] -ne [int]$NewFlags"},
+		{"Emit-OK readBack", "Emit-OK ($readBack)"},
+	}
+	prev := -1
+	for _, st := range steps {
+		rel := strings.Index(script[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("update script missing %q (%s, F632-2/F632-3 order pin)", st.needle, st.name)
+		}
+		prev = prev + 1 + rel
+	}
+}
+
+// F632-3 (Create mirror, script pins): the Create bind block must
+// re-assert the exact managed $SslFlags (0/1) after AddSslCertificate,
+// and the verified read-back must assert ssl_flags equals it before
+// Emit-OK. Create keeps no $NewFlags derivation (#632 C4 pins above
+// assert its absence), so the re-assert targets $SslFlags verbatim.
+func TestIISBindingCreate_PostBindFlagReassertAndReadbackEquality(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingCreateScript(t, c, iisBindingCreateInput())
+	for _, want := range []string{
+		"$fresh.AddSslCertificate($Thumb, $Store)",
+		"$pbBe.SetAttribute('sslFlags', \"$SslFlags\")", // post-bind re-assert to exact 0/1
+		"$pbCfgXml.Save($pbCfgPath)",
+		// Same parsed-tuple / not-found / bounded-save pins as the
+		// Update mirror: the Create copy must rewrite exactly the new
+		// binding, fail loud when it cannot be located, and save with
+		// the bounded lock-tolerant retry.
+		"if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {",
+		"if (-not $pbFound) { throw 'the new binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }",
+		"$pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5",
+		"[int]$readBack['ssl_flags'] -ne [int]$SslFlags", // read-back equality
+		"post-bind flag verification",
+		// The equality gate throws (into the create rollback catch),
+		// naming the effective flags it must equal.
+		"does not equal the effective flags ' + [int]$SslFlags + ' (phase create-readback, post-bind flag verification)')",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("create script missing %q (F632-3 mirror)", want)
+		}
+	}
+	if strings.Contains(script, "$NewFlags") {
+		t.Error("create script must keep exact 0/1 flags (no $NewFlags derivation, #632 C4)")
+	}
+	steps := []struct{ name, needle string }{
+		{"AddSslCertificate bind", "$fresh.AddSslCertificate($Thumb, $Store)"},
+		{"post-bind sslFlags re-assert", "$pbBe.SetAttribute('sslFlags', \"$SslFlags\")"},
+		{"post-bind config save", "$pbCfgXml.Save($pbCfgPath)"},
+		{"live read-back", "$readBack = Get-BindingData $Name $Protocol $BindingInfo"},
+		{"read-back ssl_flags equality", "[int]$readBack['ssl_flags'] -ne [int]$SslFlags"},
+		{"Emit-OK readBack", "Emit-OK ($readBack)"},
+	}
+	prev := -1
+	for _, st := range steps {
+		rel := strings.Index(script[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("create script missing %q (%s, F632-3 mirror order pin)", st.needle, st.name)
+		}
+		prev = prev + 1 + rel
+	}
+}
+
 // #632 (C2 observability half, behavioural via fake runner): a host
 // binding carrying unmanaged bits must project them faithfully through
 // Read — ssl_flags=3 (SNI + unmanaged bit) reads back SslFlags=3 with
@@ -2650,15 +2971,23 @@ func TestIISBindingRead_PreservesUnmanagedSslFlagsProjection(t *testing.T) {
 		sslFlags   int64
 		wantSNI    bool
 		payloadSNI bool
+		thumb      string
 	}{
-		{"flags=3 sni+unmanaged", 3, true, true},
-		{"flags=2 unmanaged only", 2, false, false},
-		{"flags=7 sni+unmanaged bits", 7, true, true},
+		{"flags=3 sni+unmanaged", 3, true, true, strings.Repeat("A", 40)},
+		{"flags=2 unmanaged only", 2, false, false, strings.Repeat("A", 40)},
+		{"flags=7 sni+unmanaged bits", 7, true, true, strings.Repeat("A", 40)},
+		// F632-2/F632-4 host shape: under CCS bit 1 IIS reports
+		// certificateHash="" by design. That empty thumbprint must
+		// read through verbatim (flags intact) so the provider CCS
+		// echo arm — not this parser — decides the projection.
+		{"flags=3 CCS empty thumbprint", 3, true, true, ""},
+		{"flags=2 CCS empty thumbprint", 2, false, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := testIISBindingState()
 			payload["ssl_flags"] = tc.sslFlags
 			payload["require_sni"] = tc.payloadSNI
+			payload["certificate_thumbprint"] = tc.thumb
 			restore := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
 				return iisBindingOK(t, payload), "", nil
 			})
@@ -2677,6 +3006,9 @@ func TestIISBindingRead_PreservesUnmanagedSslFlagsProjection(t *testing.T) {
 			}
 			if got.RequireSNI != tc.wantSNI {
 				t.Errorf("ssl_flags=%d must project require_sni=%v, got %v (#632)", tc.sslFlags, tc.wantSNI, got.RequireSNI)
+			}
+			if got.CertificateThumbprint != tc.thumb {
+				t.Errorf("ssl_flags=%d thumbprint must read through verbatim: got %q, want %q (F632 CCS empty-hash shape)", tc.sslFlags, got.CertificateThumbprint, tc.thumb)
 			}
 		})
 	}

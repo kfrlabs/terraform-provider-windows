@@ -1204,16 +1204,55 @@ try {
 			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com"}
 			// The tail mirrors the real Create body verbatim from
 			// New-WebBinding through the tolerant read-back and Emit-OK,
-			// including the #571 auto-start recording block and both
+			// including the #571 auto-start recording block, both
 			// payload shapes (normal index assignment + hostile ordered
-			// hashtable), sans the F20 bind/fresh and rollback phases the
-			// miniature omits. $wantedBI stands in for the real body's
-			// earlier assignment so the ordered shape stays parseable.
+			// hashtable) and the F632-3 post-bind sslFlags re-assert +
+			// read-back equality throw, sans the F20 fresh-resolution,
+			// hostile netsh bind and rollback phases the miniature
+			// omits. $wantedBI stands in for the real body's earlier
+			// assignment so the ordered shape stays parseable.
 			script := bindingScriptVars(in, false, iisBindingThumbModeDetach, false) + "\n" +
 				"if (-not (Ensure-IIS)) { return }\n" +
 				iisBindingScanFragment + "\n" +
 				iisBindingCertCheckFragment + "\n" + iisBindingSSLCheckFragment + "\n" +
 				fmt.Sprintf(`New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $SslFlags -ErrorAction Stop
+$fresh.AddSslCertificate($Thumb, $Store)
+if ($fresh) {
+  $pbCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+  [xml]$pbCfgXml = Get-Content -Path $pbCfgPath -Raw -ErrorAction Stop
+  $pbSite = @($pbCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+  if (-not $pbSite) { throw 'the site could not be located in applicationHost.config while re-asserting sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }
+  $pbFound = $false
+  if ($pbSite.bindings -and $pbSite.bindings.binding) {
+    foreach ($pbBe in @($pbSite.bindings.binding)) {
+      $pbParts = Get-BindingParts ([string]$pbBe.bindingInformation)
+      if ($null -eq $pbParts) { continue }
+      if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {
+        $pbBe.SetAttribute('sslFlags', "$SslFlags")
+        $pbFound = $true
+        break
+      }
+    }
+  }
+  if (-not $pbFound) { throw 'the new binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }
+  $pbSaveAttempts = 0
+  $pbSaved = $false
+  while (-not $pbSaved) {
+    $pbSaveAttempts += 1
+    try {
+      try { Write-Heartbeat 'save' } catch {}
+      $pbCfgXml.Save($pbCfgPath)
+      $pbSaved = $true
+    } catch {
+      $pbSaveErr = [string]$_.Exception.Message
+      if ($pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5) {
+        Start-Sleep -Milliseconds (500 * $pbSaveAttempts)
+      } else {
+        throw
+      }
+    }
+  }
+}
 $siteStartFailed = $false
 $siteStartError = $null
 try {
@@ -1256,6 +1295,9 @@ if ($null -eq $readBack) {
     site_start_error = $siteStartError
   }
 }
+if ([int]$readBack['ssl_flags'] -ne [int]$SslFlags) {
+  throw ('the new binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified ssl_flags=' + [int]$readBack['ssl_flags'] + ' after the certificate bind, which does not equal the effective flags ' + [int]$SslFlags + ' (phase create-readback, post-bind flag verification)')
+}
 Emit-OK ($readBack)
 `,
 					psQuote(psEscapeWildcard(s)), psQuote(psEscapeWildcard(s)))
@@ -1264,10 +1306,17 @@ Emit-OK ($readBack)
 		{Name: "representative/iis_binding_update", ExtraLiterals: psParseWildcardEscapedLit, Render: func(s string) (string, error) {
 			in := IISBindingInput{SiteName: s, Protocol: "https", IPAddress: "*", Port: 443, HostHeader: "example.com", RequireSNI: BoolPtr(true)}
 			// #632 Update miniature: mirrors the real Update $mine capture,
-			// hostile-getter guard and https-gated $NewFlags derivation/fold
-			// (verbatim from the Update script), followed by the shared
-			// SSL pre-check and the three $NewFlags consumers (cmdlet
-			// re-add, XML fallback insert, verification default). The
+			// hostile-getter guard, the pre-recovery $OldFlagsThrewOrig
+			// capture and $ResolveOldPair trigger (#632 review F1:
+			// pre-recovery flags-threw leg plus hash/store-threw flip arms;
+			// the resolution block itself is omitted) and the https-gated
+			// $NewFlags derivation/fold (verbatim from the Update script),
+			// followed by the shared
+			// SSL pre-check and the $NewFlags consumers (cmdlet
+			// re-add, XML fallback insert, verification default), the
+			// F632-3 post-bind sslFlags re-assert block, the F632-2 CCS
+			// empty-thumb read-back fallthrough gate and the post-bind
+			// read-back equality Emit-Err. The
 			// scan fragment is the real production const, so the
 			// ssl_flags_hostile/cert_hash_hostile tracking parses in
 			// context. $wantedBI stands in for the real body's earlier
@@ -1288,6 +1337,50 @@ $OldFlags = [int]$mine.ssl_flags
 $OldThumb = [string]$mine.cert_hash
 $OldStore = [string]$mine.cert_store
 if ($OldStore -eq '') { $OldStore = 'My' }
+$OldFlagsThrew = [bool]$mine.ssl_flags_threw
+$OldHashThrew = [bool]$mine.cert_hash_threw
+$OldStoreThrew = [bool]$mine.cert_store_threw
+$OldFlagsThrewOrig = $OldFlagsThrew
+if ($Protocol -eq 'https' -and $OldFlagsThrew) {
+  $ofFound = $false
+  $ofValue = 0
+  $ofErr = ''
+  try {
+    $ofCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+    [xml]$ofCfgXml = Get-Content -Path $ofCfgPath -Raw -ErrorAction Stop
+    $ofSite = @($ofCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+    $ofWanted = Get-BindingParts $BindingInfo
+    if ($ofSite -and $ofSite.bindings -and $ofSite.bindings.binding -and $null -ne $ofWanted) {
+      foreach ($ofBe in @($ofSite.bindings.binding)) {
+        $ofParts = Get-BindingParts ([string]$ofBe.bindingInformation)
+        if ($null -eq $ofParts) { continue }
+        if ([string]$ofBe.protocol -ne $Protocol) { continue }
+        if ([string]$ofParts.ip -ne [string]$ofWanted.ip) { continue }
+        if ([int]$ofParts.port -ne [int]$ofWanted.port) { continue }
+        if ([string]$ofParts.host_header -ne [string]$ofWanted.host_header) { continue }
+        $ofFound = $true
+        $ofAttr = [string]$ofBe.sslFlags
+        if ($ofAttr -ne '') { $ofValue = [int]$ofAttr }
+        break
+      }
+    }
+  } catch {
+    $ofErr = [string]$_.Exception.Message
+  }
+  if ($ofErr -ne '' -or -not $ofFound) {
+    $ofDetail = 'no matching binding element was found in applicationHost.config'
+    if ($ofErr -ne '') { $ofDetail = $ofErr }
+    Emit-Err 'unknown' ('the update for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' could not determine the observed SslFlags before any change: the WebAdministration sslFlags getter threw, so the scan value is defaulted and unproven, and the applicationHost.config read needed to recover the observed flags failed (' + $ofDetail + '); no change was made — inspect the site before retrying (phase update-old-flags-resolution)') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-old-flags-resolution' }
+    return
+  }
+  $OldFlags = [int]$ofValue
+  $OldSni = (([int]$OldFlags -band 1) -ne 0)
+  if ($SslFlags -lt 0) { $NewSni = $OldSni }
+  $OldFlagsThrew = $false
+}
+$OldPairProven = (-not $OldFlagsThrew -and -not $OldHashThrew)
+$KeepFlipPlanned = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and (-not $OldFlagsThrew) -and ($OldSni -ne $NewSni))
+$ResolveOldPair = ($ThumbMode -eq 'keep' -and $Protocol -eq 'https' -and ($OldFlagsThrewOrig -or ($OldHashThrew -and $KeepFlipPlanned) -or ($OldStoreThrew -and $KeepFlipPlanned)))
 if ($Protocol -ne 'https') {
   if ($SslFlags -lt 0) { $NewFlags = 0 } else { $NewFlags = $SslFlags }
 } elseif ($SslFlags -lt 0) {
@@ -1301,8 +1394,52 @@ $SslFlags = $NewFlags
 				fmt.Sprintf(`$wantedBI = Get-BindingParts $BindingInfo
 New-WebBinding -Name %s -Protocol $Protocol -IPAddress $WantedIP -Port $Port -HostHeader $WantedHost -SslFlags $NewFlags -ErrorAction Stop
 $newBe.SetAttribute('sslFlags', "$NewFlags")
+$fresh.AddSslCertificate($EffThumb, $EffStore)
+$pbCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+[xml]$pbCfgXml = Get-Content -Path $pbCfgPath -Raw -ErrorAction Stop
+$pbSite = @($pbCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+if (-not $pbSite) { throw 'the site could not be located in applicationHost.config while re-asserting sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }
+$pbFound = $false
+if ($pbSite.bindings -and $pbSite.bindings.binding) {
+  foreach ($pbBe in @($pbSite.bindings.binding)) {
+    $pbParts = Get-BindingParts ([string]$pbBe.bindingInformation)
+    if ($null -eq $pbParts) { continue }
+    if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {
+      $pbBe.SetAttribute('sslFlags', "$NewFlags")
+      $pbFound = $true
+      break
+    }
+  }
+}
+if (-not $pbFound) { throw 'the re-added binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }
+$pbSaveAttempts = 0
+$pbSaved = $false
+while (-not $pbSaved) {
+  $pbSaveAttempts += 1
+  try {
+    try { Write-Heartbeat 'save' } catch {}
+    $pbCfgXml.Save($pbCfgPath)
+    $pbSaved = $true
+  } catch {
+    $pbSaveErr = [string]$_.Exception.Message
+    if ($pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5) {
+      Start-Sleep -Milliseconds (500 * $pbSaveAttempts)
+    } else {
+      throw
+    }
+  }
+}
+$readBack = Get-BindingData $Name $Protocol $BindingInfo
+if ($null -ne $readBack -and $Protocol -eq 'https' -and $ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq '') {
+  $readBack = $null
+}
+if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }
 $vFlags = $NewFlags
 try { $vFlags = [int]$vBe.sslFlags } catch {}
+if ([int]$readBack['ssl_flags'] -ne [int]$NewFlags) {
+  Emit-Err 'unknown' ('the update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified ssl_flags=' + [int]$readBack['ssl_flags'] + ' which does not equal the effective flags ' + [int]$NewFlags + ' (phase update-readback, post-bind flag verification); inspect the binding before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
+  return
+}
 Emit-OK @{ ssl_flags = $vFlags }
 `,
 					psQuote(psEscapeWildcard(s)))

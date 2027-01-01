@@ -54,7 +54,7 @@ output "iis_binding_info" {
 
 ### Read-Only
 
-- `certificate_hash` (String) Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat.
+- `certificate_hash` (String) Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat, et vide aussi sous le bit central certificate store (`SslFlags` bit 1, voir `ssl_flags`), l'hote ne portant alors aucune empreinte par binding.
 - `certificate_store_name` (String) Magasin LocalMachine du certificat (My ou WebHosting) ; vide si aucun certificat.
 - `host_header` (String) En-tete d'hote (host header), chaine vide = catch-all.
 - `id` (String) Synthetic ID `"<site>|<protocol>|<binding_information>"`. Populated by the provider.
