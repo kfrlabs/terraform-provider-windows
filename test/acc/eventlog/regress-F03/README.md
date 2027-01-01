@@ -120,11 +120,15 @@ distinction is diagnostic (steps 8–9).
    Running/Automatic), then probe effective + `wevtutil gl System` +
    read-only channel store. Expected: effective releases to the
    stored `20971520` (as verified read-only in triage). If it instead
-   shows `67108864`, the destroy-#1 write was policy-masked and only
-   the policy-absent retry write persisted — record it; still proceed.
-   Restart here is remediation/release only, never the trigger, and
-   the service is never left stopped. Max one remediation restart; if
-   the probe still is not `20971520`, STOP and report (do not loop).
+   shows `67108864` with the read-only channel store still
+   `MaxSize=20971520`, the destroy-#1 write was policy-masked and only
+   the policy-absent retry write persisted — record it; still proceed
+   to step 9. Restart here is remediation/release only, never the
+   trigger, and the service is never left stopped. Max one
+   remediation restart; if the probe shows any other effective size
+   (neither `20971520` nor the documented
+   `67108864`-with-store-`20971520` case), STOP and report (do not
+   loop).
 9. Retry destroy → **expected exit 0**. It reuses the retained
    snapshot; postconditions: `state pull`/`show -json` no longer
    contain `windows_eventlog.sys`.
