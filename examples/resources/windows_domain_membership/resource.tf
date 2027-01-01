@@ -59,8 +59,9 @@ resource "windows_domain_membership" "this" {
 # Advanced example: place the computer account in a dedicated OU and
 # schedule a detached host reboot ~60s after the join when a reboot is
 # required (restart = true only takes effect when a pending reboot is
-# reported). The OU and server are create-only: changing ou_path or server
-# later forces replacement (a new join), never an in-place move.
+# reported). ou_path is declarative: changing it later moves the computer
+# account in place (Move-ADObject, no rejoin/reboot). server is an
+# execution means only: changing it has no remote effect by itself.
 resource "windows_domain_membership" "ou" {
   domain  = "corp.example.com"
   ou_path = "OU=Servers,DC=corp,DC=example,DC=com"

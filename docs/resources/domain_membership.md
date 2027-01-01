@@ -6,7 +6,9 @@ description: |-
   Joins a remote Windows host to an Active Directory domain (Add-Computer) over SSH and PowerShell, and optionally unjoins it on destroy (Remove-Computer).
   The Terraform resource ID is the lower-cased domain DNS name. The join credential travels to the host on stdin and never appears in the script body or logs.
   A domain join only takes full effect after a reboot: Add-Computer is invoked without -Restart, and when restart = true a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), so the reboot lands after Terraform records state. With restart = false (default), pending_reboot records the requirement and the host must be rebooted out-of-band.
-  ou_path and server are create-only: they are used for the initial Add-Computer call and never read back. Changing either later forces replacement (a new join) — the computer account is never moved in place.
+  ou_path is declarative (#646): it is read back on every refresh as the parent DN of the computer account, and changing it moves the computer account in place (Move-ADObject) — no unjoin/rejoin and no reboot. When ou_path is omitted it is populated from the observed account location on the first refresh and cannot be cleared; set it explicitly (including CN=Computers,... for the default container) to move the account there. Respelling the same DN (value case, spacing after separators, escaped vs unescaped specials) is not a change. server is an execution means only (the Add-Computer -Server value at join, and a fallback -Server pin for the AD read/move): changing or removing it has no remote effect by itself and never forces replacement. Only domain forces replacement.
+  State migration (#646): state written before this schema recorded the declared ou_path (and server forced replacement). On the first refresh after upgrading, ou_path is replaced by the observed parent DN of the computer account; if the declared value disagrees, the next plan proposes an in-place move (not a replacement). Existing server state values are kept as-is.
+  Reading or moving the computer account needs the RSAT ActiveDirectory module on the target host; when it (or DC access/the read credential) is unavailable, refresh fails with a typed diagnostic instead of keeping a declared ou_path. Hosts that are not domain-joined are unaffected.
   Destroy semantics: by default destroy is a no-op (the host stays domain-joined). With unjoin_on_destroy = true the host is unjoined into unjoin_workgroup_name on destroy. The unjoin credential must come from the state-persisted join_credential.password: password_wo is WriteOnly and unavailable at destroy time, so that combination is rejected at plan time.
   Update re-reads the live host to refresh the Computed attributes (computer_name, pending_reboot, secure_channel_ok) and therefore requires the host to be reachable — an unreachable host fails the update instead of silently keeping prior values.
   The join credential needs domain rights to create or move the computer account in the target OU; without them the join is refused by the domain.
@@ -20,7 +22,11 @@ The Terraform resource ID is the lower-cased domain DNS name. The join credentia
 
 A domain join only takes full effect after a reboot: `Add-Computer` is invoked **without** `-Restart`, and when `restart = true` a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), so the reboot lands after Terraform records state. With `restart = false` (default), `pending_reboot` records the requirement and the host must be rebooted out-of-band.
 
-`ou_path` and `server` are **create-only**: they are used for the initial `Add-Computer` call and never read back. Changing either later forces replacement (a new join) — the computer account is never moved in place.
+`ou_path` is declarative (#646): it is read back on every refresh as the parent DN of the computer account, and changing it moves the computer account in place (`Move-ADObject`) — no unjoin/rejoin and no reboot. When `ou_path` is omitted it is populated from the observed account location on the first refresh and cannot be cleared; set it explicitly (including `CN=Computers,...` for the default container) to move the account there. Respelling the same DN (value case, spacing after separators, escaped vs unescaped specials) is not a change. `server` is an execution means only (the `Add-Computer -Server` value at join, and a fallback `-Server` pin for the AD read/move): changing or removing it has no remote effect by itself and never forces replacement. Only `domain` forces replacement.
+
+**State migration (#646):** state written before this schema recorded the *declared* `ou_path` (and `server` forced replacement). On the first refresh after upgrading, `ou_path` is replaced by the observed parent DN of the computer account; if the declared value disagrees, the next plan proposes an in-place move (not a replacement). Existing `server` state values are kept as-is.
+
+Reading or moving the computer account needs the RSAT ActiveDirectory module on the target host; when it (or DC access/the read credential) is unavailable, refresh fails with a typed diagnostic instead of keeping a declared `ou_path`. Hosts that are not domain-joined are unaffected.
 
 **Destroy semantics:** by default destroy is a no-op (the host stays domain-joined). With `unjoin_on_destroy = true` the host is unjoined into `unjoin_workgroup_name` on destroy. The unjoin credential must come from the state-persisted `join_credential.password`: `password_wo` is WriteOnly and unavailable at destroy time, so that combination is rejected at plan time.
 
@@ -92,8 +98,9 @@ resource "windows_domain_membership" "this" {
 # Advanced example: place the computer account in a dedicated OU and
 # schedule a detached host reboot ~60s after the join when a reboot is
 # required (restart = true only takes effect when a pending reboot is
-# reported). The OU and server are create-only: changing ou_path or server
-# later forces replacement (a new join), never an in-place move.
+# reported). ou_path is declarative: changing it later moves the computer
+# account in place (Move-ADObject, no rejoin/reboot). server is an
+# execution means only: changing it has no remote effect by itself.
 resource "windows_domain_membership" "ou" {
   domain  = "corp.example.com"
   ou_path = "OU=Servers,DC=corp,DC=example,DC=com"
@@ -138,19 +145,20 @@ output "domain_pending_reboot" {
 ### Required
 
 - `domain` (String) DNS name of the Active Directory domain to join (e.g. `corp.example.com`). **ForceNew.** The resource `id` is the lower-cased form.
-- `join_credential` (Attributes) Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot. (see [below for nested schema](#nestedatt--join_credential))
+- `join_credential` (Attributes) Domain credential used for the join, for the unjoin when `unjoin_on_destroy` is `true`, and (when `ou_path` changes) for the `Move-ADObject` of the computer account — resolved from configuration including `password_wo`, taking precedence over the provider `active_directory` credential for the move. Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it on its own is an in-place, state-only update with no remote change or reboot. (see [below for nested schema](#nestedatt--join_credential))
 
 ### Optional
 
-- `ou_path` (String) Distinguished name of the OU for the computer account (e.g. `"OU=Servers,DC=corp,DC=example,DC=com"`). **Create-only:** used for the initial `Add-Computer` call and never read back. Changing it later forces replacement (the computer account is never moved in place).
+- `ou_path` (String) Distinguished name of the OU/container holding the computer account (e.g. `"OU=Servers,DC=corp,DC=example,DC=com"`; `-OUPath` at join). Derived on read as the parent DN of the computer account (`Get-ADComputer`). A change moves the account in place via `Move-ADObject` (no rejoin, no reboot); the move uses the join credential when configured, otherwise the provider `active_directory` settings. Cannot be cleared: omitting it populates the observed location on the first refresh. Equivalent spellings (value case, spacing after separators, escaped vs unescaped specials) are treated as equal — no diff, no move. Invalid DNs are rejected at plan time. Requires the RSAT ActiveDirectory module (`RSAT-AD-PowerShell`) on the host; without it (or DC access) refresh fails loudly instead of keeping a declared value.
 - `restart` (Boolean) When `true` and the join/unjoin leaves a pending reboot, schedule a detached host reboot ~60s after the operation completes (`shutdown.exe /r /t 60`), so the reboot lands after this resource records state. No reboot is scheduled when the operation does not require one. The reboot is scheduled per-resource: enable `restart = true` on at most one resource per apply (or apply reboot-requiring resources last/separately), since a later in-flight SSH session on the same host can still be dropped by the reboot. When `false` and a reboot is required, `pending_reboot` is set and the host must be rebooted out-of-band. Default `false`.
-- `server` (String) Optional domain controller (or domain) name passed to `Add-Computer -Server`. **Create-only:** changing it later forces replacement.
+- `server` (String) Optional domain controller (or domain) name passed to `Add-Computer -Server` at join and, as a fallback `-Server` pin, to the AD read/move when the provider `active_directory.server` is unset. **Execution means only:** changing or removing it has no remote effect by itself and never forces replacement (a change that also changes `ou_path` moves the account using the new value as the pin).
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 - `unjoin_on_destroy` (Boolean) When `true`, `terraform destroy` unjoins the host into `unjoin_workgroup_name` (`Remove-Computer`). Requires `join_credential.password` (the state-persisted password — `password_wo` is unavailable at destroy time). Default `false`: destroy is a no-op and the host stays domain-joined.
 - `unjoin_workgroup_name` (String) Workgroup the host joins when `unjoin_on_destroy` unjoins it. NetBIOS rule: 1..15 chars, alphanumeric + hyphen, cannot start/end with a hyphen, cannot be purely numeric. Default `WORKGROUP`.
 
 ### Read-Only
 
+- `computer_distinguished_name` (String) Distinguished name of the computer account in Active Directory (`Get-ADComputer`), derived on read. `ou_path` is its parent DN. Null until first observed. Informational only — never drives a diff.
 - `computer_name` (String) Active computer name (`Win32_ComputerSystem.Name`). Informational only — never drives a diff.
 - `id` (String) Terraform resource ID. Equal to the lower-cased domain DNS name.
 - `pending_reboot` (Boolean) True when the OS exposes a pending reboot flag. Informational only — never drives a diff.
