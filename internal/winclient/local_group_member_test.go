@@ -234,7 +234,7 @@ func TestRunLGMEnvelope_ContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	mc := lgmNewClient(t)
-	err := mc.Remove(ctx, "S-1-5-32-544", "S-1-5-21-1-2-3-500")
+	err := mc.Remove(ctx, "S-1-5-32-544", "S-1-5-21-1-2-3-500", false)
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnknown) {
 		t.Errorf("cancelled ctx should yield unknown error, got %v", err)
 	}
@@ -250,7 +250,7 @@ func TestRunLGMEnvelope_TransportError(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500", false)
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnknown) {
 		t.Errorf("transport error should yield unknown, got %v", err)
 	}
@@ -270,7 +270,7 @@ func TestRunLGMEnvelope_NoJSONOutput(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500", false)
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnknown) {
 		t.Errorf("no JSON should yield unknown, got %v", err)
 	}
@@ -283,7 +283,7 @@ func TestRunLGMEnvelope_MalformedJSON(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-1-2-3-500", false)
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorUnknown) {
 		t.Errorf("malformed JSON should yield unknown, got %v", err)
 	}
@@ -1132,21 +1132,21 @@ func TestLGMInvalidSID_InvalidInput631(t *testing.T) {
 		{
 			name: "RemoveBadGroupSID", op: "remove",
 			call: func(mc *LocalGroupMemberClient) error {
-				return mc.Remove(context.Background(), quoteSID, goodMember)
+				return mc.Remove(context.Background(), quoteSID, goodMember, false)
 			},
 			groupSID: quoteSID, memberSID: goodMember, paramInMsg: "group SID",
 		},
 		{
 			name: "RemoveBadMemberSID", op: "remove",
 			call: func(mc *LocalGroupMemberClient) error {
-				return mc.Remove(context.Background(), goodGroup, `S-1-5-21-100-200-300-500' OR '1'='1`)
+				return mc.Remove(context.Background(), goodGroup, `S-1-5-21-100-200-300-500' OR '1'='1`, false)
 			},
 			groupSID: goodGroup, memberSID: `S-1-5-21-100-200-300-500' OR '1'='1`, paramInMsg: "member SID",
 		},
 		{
 			name: "RemoveOverflowGroupSID", op: "remove",
 			call: func(mc *LocalGroupMemberClient) error {
-				return mc.Remove(context.Background(), "S-1-5-32-4294967296", goodMember)
+				return mc.Remove(context.Background(), "S-1-5-32-4294967296", goodMember, false)
 			},
 			groupSID: "S-1-5-32-4294967296", memberSID: goodMember, paramInMsg: "group SID",
 		},
@@ -1448,7 +1448,7 @@ func TestLGMRemove_Success(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500", false)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -1462,7 +1462,7 @@ func TestLGMRemove_MemberNotFound_Idempotent_EC4(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500", false)
 	if err != nil {
 		t.Errorf("EC-4: remove of absent member should succeed, got %v", err)
 	}
@@ -1476,7 +1476,7 @@ func TestLGMRemove_GroupNotFound_Idempotent_EC5(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-9999", "S-1-5-21-100-200-300-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-9999", "S-1-5-21-100-200-300-500", false)
 	if err != nil {
 		t.Errorf("EC-5: remove from absent group should succeed, got %v", err)
 	}
@@ -1490,7 +1490,7 @@ func TestLGMRemove_OrphanedSID_EC6(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-9999")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-9999", false)
 	if err != nil {
 		t.Errorf("EC-6: orphaned SID remove should succeed, got %v", err)
 	}
@@ -1510,7 +1510,7 @@ func TestLGMRemove_PermissionDenied_EC8(t *testing.T) {
 	defer restore()
 
 	mc := lgmNewClient(t)
-	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500")
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-500", false)
 	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorPermission) {
 		t.Errorf("EC-8: expected permission_denied, got %v", err)
 	}
@@ -1890,7 +1890,7 @@ func TestLocalGroupMemberDCGuard_AllOperations(t *testing.T) {
 			return err
 		}},
 		{"Remove", "Remove-LocalGroupMember -SID", func(mc *LocalGroupMemberClient) error {
-			return mc.Remove(context.Background(), group, member)
+			return mc.Remove(context.Background(), group, member, false)
 		}},
 	}
 	for _, tc := range cases {
@@ -1917,5 +1917,94 @@ func TestLocalGroupMemberDCGuard_AllOperations(t *testing.T) {
 				t.Errorf("guard (%d) must precede %q (%d)", guard, tc.marker, marker)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Last-administrator guard (#645) — script rendering + kind mapping
+// ---------------------------------------------------------------------------
+
+// TestLGMRemove_LastAdminGuardAdministratorsOnly pins C1/C2 rendering:
+// removing from Administrators (S-1-5-32-544) carries the guard before the
+// mutation by default and ships none with the opt-out; removal from any
+// other group is never guarded.
+func TestLGMRemove_LastAdminGuardAdministratorsOnly(t *testing.T) {
+	cases := []struct {
+		name      string
+		groupSID  string
+		unsafe    bool
+		wantGuard bool
+	}{
+		{"AdministratorsDefaultGuarded", "S-1-5-32-544", false, true},
+		{"AdministratorsLowercaseSIDGuarded", "s-1-5-32-544", false, true},
+		{"AdministratorsUnsafeOmitsGuard", "S-1-5-32-544", true, false},
+		{"OtherGroupNeverGuarded", "S-1-5-32-555", false, false},
+		{"OtherGroupUnsafeStillUnguarded", "S-1-5-32-555", true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := lgmNewClient(t)
+			var script string
+			defer stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return lgOK(t, lgmRemovedRespData()), "", nil
+			})()
+
+			err := mc.Remove(context.Background(), tc.groupSID, "S-1-5-21-100-200-300-1001", tc.unsafe)
+			if err != nil {
+				t.Fatalf("Remove() error = %v", err)
+			}
+			hasGuard := strings.Contains(script, "$__laTargetSID") && strings.Contains(script, "last_admin_guard")
+			if hasGuard != tc.wantGuard {
+				t.Errorf("guard present = %v, want %v\nscript:\n%s", hasGuard, tc.wantGuard, script)
+			}
+			if tc.wantGuard {
+				for _, want := range []string{
+					"Get-LocalGroupMember -SID $__laAdminSID",
+					"'S-1-5-32-544'",
+					"Get-LocalUser -SID $__laMSID",
+					"sole remaining enabled local administrator",
+					"unsafe_allow_last_admin_removal = true to proceed anyway",
+				} {
+					if !strings.Contains(script, want) {
+						t.Errorf("script missing guard fragment %q", want)
+					}
+				}
+				guardIdx := strings.Index(script, "$__laTargetSID =")
+				mutIdx := strings.Index(script, "Remove-LocalGroupMember -SID")
+				if guardIdx < 0 || mutIdx < 0 || guardIdx >= mutIdx {
+					t.Errorf("guard (%d) must precede Remove-LocalGroupMember (%d)", guardIdx, mutIdx)
+				}
+			}
+			if !strings.Contains(script, "Remove-LocalGroupMember -SID") {
+				t.Error("script missing Remove-LocalGroupMember mutation")
+			}
+		})
+	}
+}
+
+// TestLGMRemove_LastAdministratorKindMapping pins C5's kind plumbing for
+// the group-member client.
+func TestLGMRemove_LastAdministratorKindMapping(t *testing.T) {
+	if got := mapLGMKind("last_administrator"); got != LocalGroupMemberErrorLastAdministrator {
+		t.Errorf("mapLGMKind(last_administrator) = %q, want %q", got, LocalGroupMemberErrorLastAdministrator)
+	}
+	mc := lgmNewClient(t)
+	defer stubLGRun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return lgErr(t, "last_administrator",
+			"refusing to remove member from the Administrators group (S-1-5-32-544) 'alice' (SID: S-1-5-21-100-200-300-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway."), "", nil
+	})()
+
+	err := mc.Remove(context.Background(), "S-1-5-32-544", "S-1-5-21-100-200-300-1001", false)
+	if !IsLocalGroupMemberError(err, LocalGroupMemberErrorLastAdministrator) {
+		t.Fatalf("expected last_administrator, got: %v", err)
+	}
+	if !errors.Is(err, ErrLocalGroupMemberLastAdministrator) {
+		t.Errorf("errors.Is(err, ErrLocalGroupMemberLastAdministrator) = false: %v", err)
+	}
+	for _, want := range []string{"alice", "S-1-5-21-100-200-300-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("last_administrator diagnostic missing %q: %q", want, err.Error())
+		}
 	}
 }

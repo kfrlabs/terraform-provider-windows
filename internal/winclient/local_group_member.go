@@ -77,6 +77,8 @@ func mapLGMKind(k string) LocalGroupMemberErrorKind {
 		return LocalGroupMemberErrorUnsupportedOnDC
 	case "invalid_input":
 		return LocalGroupMemberErrorInvalidInput
+	case "last_administrator":
+		return LocalGroupMemberErrorLastAdministrator
 	default:
 		return LocalGroupMemberErrorUnknown
 	}
@@ -887,7 +889,16 @@ func (mc *LocalGroupMemberClient) Add(ctx context.Context, input LocalGroupMembe
 // ErrLocalGroupMemberInvalidInput before any dial (#631) instead of
 // reaching Remove-LocalGroupMember psQuote-escaped but semantically
 // bogus — both SIDs normally arrive from state here.
-func (mc *LocalGroupMemberClient) Remove(ctx context.Context, groupSID string, memberSID string) error {
+//
+// Last-administrator guard (#645): when groupSID is the Administrators
+// group (S-1-5-32-544) and unsafeAllowLastAdminRemoval is not set, the
+// fail-closed guard runs first in the same script and refuses with
+// ErrLocalGroupMemberLastAdministrator — before Remove-LocalGroupMember is
+// emitted — when the member is the sole remaining enabled local
+// administrator (documented counting rule on
+// buildLastAdministratorGuardFragment). For any other group no guard runs
+// and the opt-out has no effect.
+func (mc *LocalGroupMemberClient) Remove(ctx context.Context, groupSID string, memberSID string, unsafeAllowLastAdminRemoval bool) error {
 	if err := mc.validateLGMSIDArg("remove", "group SID", groupSID,
 		map[string]string{"group_sid": groupSID, "member_sid": memberSID}); err != nil {
 		return err
@@ -900,7 +911,12 @@ func (mc *LocalGroupMemberClient) Remove(ctx context.Context, groupSID string, m
 	qSID := psQuote(groupSID)
 	qMemberSID := psQuote(memberSID)
 
-	script := fmt.Sprintf(`
+	guard := ""
+	if !unsafeAllowLastAdminRemoval && isAdministratorsGroupSID(groupSID) {
+		guard = buildLastAdministratorGuardFragment(memberSID, "remove", "member from the Administrators group (S-1-5-32-544)", false, true)
+	}
+
+	script := guard + fmt.Sprintf(`
 try {
     Remove-LocalGroupMember -SID %s -Member %s -ErrorAction Stop
     Emit-OK @{ removed = $true }

@@ -79,6 +79,206 @@ func localAccountDCGuard(label string) string {
 	return strings.Replace(localAccountDCGuardTemplate, "@@DC_LABEL@@", label, 1)
 }
 
+// administratorsGroupSID is the well-known SID of BUILTIN\Administrators,
+// the group whose last enabled local administrator (#645) the lockout guard
+// protects.
+const administratorsGroupSID = "S-1-5-32-544"
+
+// isAdministratorsGroupSID reports whether sid is the well-known
+// Administrators group SID (case-insensitive).
+func isAdministratorsGroupSID(sid string) bool {
+	return strings.EqualFold(sid, administratorsGroupSID)
+}
+
+// buildLastAdministratorGuardFragment renders the host-side
+// last-administrator lockout guard (#645) shared by windows_local_user
+// Delete/Disable and windows_local_group_member Remove (Administrators
+// only). The fragment runs INSIDE the same script/envelope as the mutation,
+// before the mutating cmdlet is emitted, so there is no check-then-apply
+// gap within this script; an external concurrent session can still
+// interleave between the guard evaluation and the mutation (the
+// protection is same-script only, with no cross-session atomicity).
+//
+// Documented counting rule (mirrored in both resources'
+// unsafe_allow_last_admin_removal schema descriptions):
+//   - Every Administrators member is resolved with Get-LocalUser -SID.
+//     Only members resolving to an ENABLED local account count as enabled
+//     administrators — the built-in Administrator (RID 500) counts when it
+//     is enabled, like any other local account. Counting is Enabled-only:
+//     an expired or locked-out account that remains enabled still counts,
+//     so an account expiry in the past is an unguarded disable-equivalent.
+//   - Members that do not resolve to a local account (domain, AzureAD or
+//     MicrosoftAccount principals, nested groups, orphaned SIDs) are
+//     recorded as unresolved and NEVER counted as remaining administrators:
+//     the guard cannot prove they keep local administration possible, so
+//     counting them would fail open. Nested-group-mediated Administrators
+//     membership is therefore outside the guard entirely, on BOTH sides:
+//     a nested-group principal never counts as a remaining administrator,
+//     and a nested-group (or nested-only) target is never treated as the
+//     sole protected administrator either.
+//   - The operation is refused fail-closed (kind last_administrator) when
+//     the target is an enabled local administrator and no OTHER enabled
+//     local administrator remains, when the Administrators membership
+//     cannot be enumerated at all, and when the TARGET's own per-member
+//     Get-LocalUser lookup fails with a non-not-found error (reason
+//     target_lookup_failed — the target may be the sole enabled local
+//     administrator whom the failed lookup hides, so proceeding would
+//     fail open; non-target lookup failures stay merely unresolved). A
+//     UserNotFound/not-found target lookup instead proceeds: the target
+//     is not a local user (e.g. a domain or nested-group principal).
+//     A group_not_found enumeration result skips the guard so the
+//     mutation's existing idempotent group/member-not-found semantics
+//     are preserved; that classification prefers the structured
+//     FullyQualifiedErrorId/category fields and only falls back to a
+//     group-specific "was not found" message (see the fragment).
+//
+// action/subject are Go-controlled literals interpolated only via psQuote.
+// lookupTarget (windows_local_user only) distinguishes an already-absent
+// target — the guard is skipped and the mutation keeps its idempotent
+// not-found handling — from a target that exists but cannot be verified,
+// which refuses fail-closed. groupMember selects the member_sid/member_name
+// diagnostic context keys instead of sid/name; the in-loop
+// target_lookup_failed refusal uses the same parameterized keys, which
+// gives the windows_local_group_member path (lookupTarget=false) the same
+// target protection as the windows_local_user pre-check.
+func buildLastAdministratorGuardFragment(targetSID, action, subject string, lookupTarget, groupMember bool) string {
+	qTargetSID := psQuote(targetSID)
+	qAction := psQuote(action)
+	qSubject := psQuote(subject)
+	qAdminSID := psQuote(administratorsGroupSID)
+
+	subjectCtxKeys := "sid = $__laTargetSID; name = $__laTargetName;"
+	if groupMember {
+		subjectCtxKeys = "member_sid = $__laTargetSID; member_name = $__laTargetName;"
+	}
+
+	core := fmt.Sprintf(`
+# Last-administrator guard (#645): refuse fail-closed before the mutation
+# below when the target is the sole remaining enabled local administrator.
+# Only Administrators members resolving via Get-LocalUser to an enabled
+# local account count; domain/AzureAD/MicrosoftAccount principals, nested
+# groups and orphaned SIDs are unresolved and never counted as remaining
+# administrators. Unenumerable membership also fails closed, as does a
+# non-not-found Get-LocalUser failure for the target itself
+# (target_lookup_failed); a UserNotFound target is not a local user and
+# proceeds. Same-script guard only: an external concurrent session can
+# still interleave between this check and the mutation below.
+$__laTargetSID = %s
+$__laAction = %s
+$__laSubject = %s
+$__laAdminSID = %s
+$__laTargetName = $__laTargetSID
+$__laEnabledSIDs = @()
+$__laNameBySID = @{}
+$__laUnresolved = @()
+$__laEnumError = $null
+$__laGroupMissing = $false
+$__laMembers = @()
+try {
+    $__laMembers = @(Get-LocalGroupMember -SID $__laAdminSID -ErrorAction Stop)
+} catch {
+    # Narrowed group-missing classification: prefer the locale-independent
+    # structured fields (FullyQualifiedErrorId / error category). The
+    # message fallback now requires BOTH 'group' and 'was not found', so a
+    # generic "... was not found" enumeration error (e.g. an RPC/member
+    # lookup failure) no longer skips the guard fail-open; it refuses
+    # fail-closed as enumeration_failed instead.
+    $__laEnumFqei = [string]$_.FullyQualifiedErrorId
+    $__laEnumCategory = try { [string]$_.CategoryInfo.Category } catch { '' }
+    $__laEnumMsg = [string]$_.Exception.Message
+    if ($__laEnumFqei -match 'GroupNotFound' -or $__laEnumCategory -eq 'ObjectNotFound' -or ($__laEnumMsg -match 'group' -and $__laEnumMsg -match 'was not found')) {
+        $__laGroupMissing = $true
+    } else {
+        $__laEnumError = $__laEnumMsg
+    }
+}
+if (-not $__laGroupMissing) {
+    if ($null -ne $__laEnumError) {
+        Emit-Err 'last_administrator' ("refusing to " + $__laAction + " " + $__laSubject + " '" + $__laTargetName + "' (SID: " + $__laTargetSID + "): the enabled administrators of the Administrators group (S-1-5-32-544) could not be determined (" + $__laEnumError + "), refusing fail-closed. Set unsafe_allow_last_admin_removal = true to proceed anyway — for a destroy, first persist the opt-out with an intervening terraform apply, then destroy. Nothing was applied.") @{ %s group_sid = $__laAdminSID; group_name = 'Administrators'; step = 'last_admin_guard'; reason = 'enumeration_failed'; enabled_administrator_count = ''; remaining_enabled_administrators = ''; unresolved_member_count = ''; unresolved_members = ''; opt_out = 'unsafe_allow_last_admin_removal' }
+        return
+    }
+    foreach ($__laM in $__laMembers) {
+        $__laMSID = if ($__laM.SID.PSObject.Properties.Name -contains 'Value') { [string]$__laM.SID.Value } else { [string]$__laM.SID }
+        $__laU = $null
+        $__laLookupErr = $null
+        $__laLookupFqei = ''
+        $__laLookupCategory = ''
+        try { $__laU = Get-LocalUser -SID $__laMSID -ErrorAction Stop } catch {
+            $__laU = $null
+            $__laLookupErr = [string]$_.Exception.Message
+            $__laLookupFqei = [string]$_.FullyQualifiedErrorId
+            $__laLookupCategory = try { [string]$_.CategoryInfo.Category } catch { '' }
+        }
+        if ($null -ne $__laU) {
+            if ($__laU.Enabled) {
+                $__laEnabledSIDs += $__laMSID
+                $__laNameBySID[$__laMSID] = [string]$__laU.Name
+            }
+        } elseif ($__laMSID -eq $__laTargetSID -and $null -ne $__laLookupErr -and $__laLookupFqei -notmatch 'UserNotFound' -and $__laLookupCategory -ne 'ObjectNotFound' -and $__laLookupErr -notmatch 'was not found') {
+            # Target lookup failed with a non-not-found error (#645 review
+            # F1): the target may be the sole enabled local administrator
+            # the failed lookup hides, so fail closed (target_lookup_failed,
+            # same context shape as the windows_local_user pre-check,
+            # parameterized member_sid/member_name for LGM) instead of
+            # silently leaving the target uncounted and proceeding.
+            # UserNotFound/not-found target failures fall through to the
+            # unresolved branch below and proceed: the target is not a
+            # local user (domain/group principal). Non-target failures
+            # likewise stay unresolved and are never counted.
+            $__laTargetName = try { [string]$__laM.Name } catch { $__laTargetSID }
+            if ($__laTargetName -eq '') { $__laTargetName = $__laTargetSID }
+            Emit-Err 'last_administrator' ("refusing to " + $__laAction + " " + $__laSubject + " '" + $__laTargetName + "' (SID: " + $__laTargetSID + "): the target account could not be verified as a local user in the Administrators group (S-1-5-32-544) (" + $__laLookupErr + "), refusing fail-closed. Set unsafe_allow_last_admin_removal = true to proceed anyway — for a destroy, first persist the opt-out with an intervening terraform apply, then destroy. Nothing was applied.") @{ %s group_sid = $__laAdminSID; group_name = 'Administrators'; step = 'last_admin_guard'; reason = 'target_lookup_failed'; enabled_administrator_count = ''; remaining_enabled_administrators = ''; unresolved_member_count = ''; unresolved_members = ''; opt_out = 'unsafe_allow_last_admin_removal' }
+            return
+        } else {
+            $__laSrc = try { [string]$__laM.PrincipalSource } catch { 'Unknown' }
+            $__laOC = try { [string]$__laM.ObjectClass } catch { 'Unknown' }
+            $__laUnresolved += ($__laMSID + ' (' + [string]$__laM.Name + ', ' + $__laSrc + ', ' + $__laOC + ')')
+        }
+    }
+    $__laRemaining = 0
+    $__laTargetInE = $false
+    foreach ($__laESID in $__laEnabledSIDs) {
+        if ($__laESID -eq $__laTargetSID) {
+            $__laTargetInE = $true
+            $__laTargetName = [string]$__laNameBySID[$__laESID]
+        } else {
+            $__laRemaining++
+        }
+    }
+    if ($__laTargetInE -and $__laRemaining -eq 0) {
+        Emit-Err 'last_administrator' ("refusing to " + $__laAction + " " + $__laSubject + " '" + $__laTargetName + "' (SID: " + $__laTargetSID + "): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544); proceeding would leave the host with no enabled local administrator and lock out local administration. Set unsafe_allow_last_admin_removal = true to proceed anyway — for a destroy, first persist the opt-out with an intervening terraform apply, then destroy. Nothing was applied.") @{ %s group_sid = $__laAdminSID; group_name = 'Administrators'; step = 'last_admin_guard'; reason = 'sole_enabled_administrator'; enabled_administrator_count = [string]$__laEnabledSIDs.Count; remaining_enabled_administrators = '0'; unresolved_member_count = [string]$__laUnresolved.Count; unresolved_members = ($__laUnresolved -join '; '); opt_out = 'unsafe_allow_last_admin_removal' }
+        return
+    }
+}
+`, qTargetSID, qAction, qSubject, qAdminSID, subjectCtxKeys, subjectCtxKeys, subjectCtxKeys)
+
+	if !lookupTarget {
+		return core
+	}
+
+	// windows_local_user pre-check: an absent target skips the guard (the
+	// mutation below keeps its idempotent not-found handling); a target
+	// that exists but cannot be verified refuses fail-closed.
+	wrapper := fmt.Sprintf(`
+# Last-administrator guard pre-check (#645): distinguish an already-absent
+# target (guard skipped; mutation handles it idempotently) from a target
+# that cannot be verified (fail closed).
+$__laTargetOK = $true
+try { $null = Get-LocalUser -SID %s -ErrorAction Stop } catch {
+    $__laPreMsg = [string]$_.Exception.Message
+    $__laPreCategory = try { [string]$_.CategoryInfo.Category } catch { '' }
+    if ($_.FullyQualifiedErrorId -match 'UserNotFound' -or $__laPreCategory -eq 'ObjectNotFound' -or $__laPreMsg -match 'was not found') {
+        $__laTargetOK = $false
+    } else {
+        Emit-Err 'last_administrator' ("refusing to " + %s + " " + %s + " '" + %s + "' (SID: " + %s + "): the target account could not be verified as a local user in the Administrators group (S-1-5-32-544) (" + $__laPreMsg + "), refusing fail-closed. Set unsafe_allow_last_admin_removal = true to proceed anyway — for a destroy, first persist the opt-out with an intervening terraform apply, then destroy. Nothing was applied.") @{ sid = %s; name = %s; group_sid = 'S-1-5-32-544'; group_name = 'Administrators'; step = 'last_admin_guard'; reason = 'target_lookup_failed'; enabled_administrator_count = ''; remaining_enabled_administrators = ''; unresolved_member_count = ''; unresolved_members = ''; opt_out = 'unsafe_allow_last_admin_removal' }
+        return
+    }
+}
+if ($__laTargetOK) {
+`, qTargetSID, qAction, qSubject, qTargetSID, qTargetSID, qTargetSID, qTargetSID)
+	return wrapper + core + "\n}\n"
+}
+
 // ---------------------------------------------------------------------------
 // PowerShell header — Emit-OK, Emit-Err, Classify-LU, Format-PSDate, Get-UserData
 // ---------------------------------------------------------------------------
@@ -98,6 +298,7 @@ const luPsHeader = psEnvelopePrelude + luPsHeaderRemainder
 // luPsHeaderRemainder Classify-LU, Format-PSDate and user helpers stay here; envelope emitters come from the prelude.
 const luPsHeaderRemainder = `
 function Classify-LU([string]$Msg, [string]$FQEI) {
+  if ($Msg -match 'sole remaining enabled local administrator' -or $Msg -match 'last_administrator') { return 'last_administrator' }
   if ($FQEI -match 'UserNotFound' -or $Msg -match 'was not found') { return 'not_found' }
   if ($FQEI -match 'UserExists' -or $Msg -match 'already exists') { return 'already_exists' }
   if ($FQEI -match 'UserNameExists' -or $Msg -match 'not unique') { return 'rename_conflict' }
@@ -200,6 +401,8 @@ func mapLUKind(k string) LocalUserErrorKind {
 		return LocalUserErrorInvalidParameter
 	case "unsupported_on_domain_controller":
 		return LocalUserErrorUnsupportedOnDC
+	case "last_administrator":
+		return LocalUserErrorLastAdministrator
 	default:
 		return LocalUserErrorUnknown
 	}
@@ -613,9 +816,23 @@ try {
 }
 
 // Disable disables the account via Disable-LocalUser -SID.
-func (lc *LocalUserClientImpl) Disable(ctx context.Context, sid string) error {
+//
+// Unless unsafeAllowLastAdminRemoval is set, the fail-closed
+// last-administrator guard (#645) runs first in the same script: disabling
+// the sole remaining enabled local administrator — including the built-in
+// Administrator (RID 500) when it is the last enabled administrator — is
+// refused with ErrLocalUserLastAdministrator before Disable-LocalUser is
+// emitted. When another enabled local administrator remains, the disable
+// proceeds (per the documented counting rule on
+// buildLastAdministratorGuardFragment); there is no RID-based refusal on
+// this path.
+func (lc *LocalUserClientImpl) Disable(ctx context.Context, sid string, unsafeAllowLastAdminRemoval bool) error {
 	qSID := psQuote(sid)
-	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
+	guard := ""
+	if !unsafeAllowLastAdminRemoval {
+		guard = buildLastAdministratorGuardFragment(sid, "disable", "local user", true, false)
+	}
+	script := localAccountDCGuard("windows_local_user") + guard + fmt.Sprintf(`
 try {
     Disable-LocalUser -SID %s -ErrorAction Stop
     Emit-OK @{ disabled = $true }
@@ -637,8 +854,17 @@ try {
 // Pre-flight: if the SID's RID (last numeric component) is 500, 501, 503, or
 // 504 (built-in accounts Administrator / Guest / DefaultAccount /
 // WDAGUtilityAccount), returns ErrLocalUserBuiltinAccount immediately without
-// calling Remove-LocalUser (EC-2, ADR-LU-2). This check is immune to renames.
-func (lc *LocalUserClientImpl) Delete(ctx context.Context, sid string) error {
+// calling Remove-LocalUser (EC-2, ADR-LU-2). This check is immune to renames
+// and is NOT bypassed by unsafeAllowLastAdminRemoval: the opt-out lifts only
+// the last-administrator guard below, never the built-in refusal (existing
+// EC-2 contract; a built-in account is removed from management with
+// `terraform state rm`, not deleted).
+//
+// Unless unsafeAllowLastAdminRemoval is set, the fail-closed
+// last-administrator guard (#645) then runs in the same script before
+// Remove-LocalUser and refuses with ErrLocalUserLastAdministrator when the
+// user is the sole remaining enabled local administrator.
+func (lc *LocalUserClientImpl) Delete(ctx context.Context, sid string, unsafeAllowLastAdminRemoval bool) error {
 	// EC-2: built-in RID guard.
 	parts := strings.Split(sid, "-")
 	if len(parts) > 0 {
@@ -662,7 +888,11 @@ func (lc *LocalUserClientImpl) Delete(ctx context.Context, sid string) error {
 	}
 
 	qSID := psQuote(sid)
-	script := localAccountDCGuard("windows_local_user") + fmt.Sprintf(`
+	guard := ""
+	if !unsafeAllowLastAdminRemoval {
+		guard = buildLastAdministratorGuardFragment(sid, "delete", "local user", true, false)
+	}
+	script := localAccountDCGuard("windows_local_user") + guard + fmt.Sprintf(`
 try {
     Remove-LocalUser -SID %s -ErrorAction Stop
     Emit-OK @{ deleted = $true }

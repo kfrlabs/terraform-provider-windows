@@ -1,0 +1,54 @@
+issue: 645
+resource: windows_local_user
+tier: A
+tested_commit: 8f3c8f437458f3e46408ce6a67b2927cda53ebe2
+branch: fix/issue-645-2701010639
+run_id: "2701010731"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Microsoft Windows Server 2025 Standard, PowerShell 5.1.26100.33438
+  terraform_version: "1.16.5"
+scenarios:
+  - {id: 01-lifecycle-fixture-user, criterion: null, status: pass, verified_on_203: true}
+  - {id: 02-idempotence-fixture-user, criterion: null, status: pass, verified_on_203: true}
+  - {id: 03-c2-disable-proceed-with-others, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 04-c2-delete-proceed-with-others, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 05-c2-remove-admin-proceed-with-others, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 06-c1-other-group-remove-unaffected, criterion: C1, status: pass, verified_on_203: true}
+  - {id: 07-optout-threading-proceed-equivalence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 08-datasource-guard-by-name-sid, criterion: null, status: pass, verified_on_203: true}
+  - {id: 90-forbidden-sole-disable-refusal, criterion: C1, status: skipped, verified_on_203: false}
+  - {id: 91-forbidden-sole-delete-refusal, criterion: C1, status: skipped, verified_on_203: false}
+  - {id: 92-forbidden-sole-remove-admin-refusal, criterion: C1, status: skipped, verified_on_203: false}
+  - {id: 93-forbidden-sole-optout-proceed-c4, criterion: C4, status: skipped, verified_on_203: false}
+  - {id: 94-forbidden-rid500-disable-last-refusal, criterion: C3, status: skipped, verified_on_203: false}
+  - {id: 95-forbidden-rid500-disable-with-others, criterion: C3, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit tests (script rendering / decision helper): delete/disable of the sole enabled Administrators member is refused before Remove-/Disable-LocalUser is emitted; same for removing the sole member from S-1-5-32-544; removal from any other group is unaffected."
+    tier: A
+    verdict: not_proven
+    proof: "Partial lab only: 06-c1-other-group-remove-unaffected pass verified_on_203=true (windows_local_group_member leg) proves the other-group clause. The sole-admin refusal core for disable/delete/LGM-remove is not lab-proven: 90-forbidden-sole-disable-refusal, 91-forbidden-sole-delete-refusal and 92-forbidden-sole-remove-admin-refusal are skipped_forbidden/not-designed, verified_on_203=false, never executed. Refusal-before-mutation is only unit/pwsh-pinned in test_report.yaml (TestLocalUserClient_LastAdminGuardPwshExecutable/{disable,delete,remove}/sole-admin-refused, 42-cell pwsh suite with stubbed cmdlets), which cannot prove a Tier A criterion. Missing: executed sole-admin refusal before mutation for all three operations on a disposable host (203 preflight has enabled admins Administrator-500 plus connector adminlocalecritel-1000, so a sole fixture is unreachable there)."
+  - id: C2
+    text: "Unit tests: with a second enabled admin present, delete/disable/remove proceed; with the opt-out set, the sole-admin operation proceeds and the opt-out is required to be explicit (default refuses)."
+    tier: A
+    verdict: not_proven
+    proof: "Partial lab only: 03-c2-disable-proceed-with-others, 04-c2-delete-proceed-with-others and 05-c2-remove-admin-proceed-with-others (windows_local_group_member leg) pass verified_on_203=true and prove the second-admin-proceeds clause. 07-optout-threading-proceed-equivalence passes but is explicitly equivalence-limited in scenarios.yaml (count=3, delete also proceeds with opt-out=false, NOT the sole-admin bypass, no criterion tag), so it does not assert the sole-admin-with-opt-out clause. That clause and the explicit/default-refuses clause are only unit/pwsh-pinned in test_report.yaml; lab leg 93-forbidden-sole-optout-proceed-c4 is skipped_forbidden, verified_on_203=false. Missing: executed sole-admin proceed with explicit opt-out (and default refusal) on a disposable host."
+  - id: C3
+    text: "Disable of RID 500 as last enabled admin is refused; disable of RID 500 with another enabled admin behaves per the documented rule and is pinned by a test."
+    tier: A
+    verdict: not_proven
+    proof: "Unit/pwsh-pinned only in test_report.yaml (TestLocalUserClient_LastAdminGuardPwshExecutable/disable/rid500-sole-admin-refused and .../rid500-with-other-admin-proceeds, plus TestLocalUserClient_Disable_RID500GuardedNotRefused). Lab legs 94-forbidden-rid500-disable-last-refusal and 95-forbidden-rid500-disable-with-others are skipped_forbidden/not-designed, verified_on_203=false, never executed (RID500 must never be targeted on LAB 203). Missing: executed RID500 disable refusal as last admin and executed RID500 disable proceed with another enabled admin on a real/disposable Windows host."
+  - id: C4
+    text: "Acceptance test on a disposable host: create sole admin, attempt each of the three operations without opt-out (expect refusal, account untouched), then with opt-out (expect success) — run last / on a throwaway VM since success locks the host."
+    tier: A
+    verdict: not_proven
+    proof: "Not executed. 93-forbidden-sole-optout-proceed-c4 and the refusal legs 90-92 are skipped_forbidden/not-designed, verified_on_203=false, steps intentionally empty (documented-only scenarios prove nothing). Preflight inventory on LAB 203: enabled admins are exactly Administrator (-500) and adminlocalecritel (-1000, the SSH connector), so a fixture can never be sole enabled local admin while the provider connects as adminlocalecritel; refusal/opt-out-success legs would require disabling/removing the SSH identity. Missing: the full disposable/throwaway-host acceptance run (sole admin, refusal without opt-out with account untouched, then success with opt-out) for each of the three operations."
+  - id: C5
+    text: "Error diagnostic names the account, the Administrators group and the opt-out attribute, mirroring the firewall lockout guard's wording style."
+    tier: A
+    verdict: not_proven
+    proof: "Unit-pinned only in test_report.yaml: TestLocalUserClient_LastAdminGuardPwshExecutable refusal cells assert the runtime-built message naming account name/SID, Administrators group S-1-5-32-544 and unsafe_allow_last_admin_removal under pwsh with stubbed cmdlets, and TestLocalUserDelete_LastAdministratorDiagnostic / TestLocalGroupMemberDelete_LastAdministratorDiagnostic (windows_local_group_member leg) / TestLocalUserUpdate_DisableLastAdministratorDiagnostic pin provider rendering from mock-envelope messages. No lab refusal was executed (90-92, 94 skipped_forbidden), so no real-host diagnostic was observed on LAB 203, and Tier A cannot be proven_unit. Missing: a lab/CI-executed refusal on a Windows host whose diagnostic names account, Administrators group and opt-out attribute."
+closes_allowed: false
+leftovers: []

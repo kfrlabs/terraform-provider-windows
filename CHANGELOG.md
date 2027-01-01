@@ -103,6 +103,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_local_user` / `windows_local_group_member` (#645): deleting or
+  disabling a user, or removing a member from the Administrators group
+  (`S-1-5-32-544`), is now refused fail-closed with `last_administrator`
+  when the account is the sole remaining enabled local administrator —
+  only Administrators members resolving via `Get-LocalUser -SID` to an
+  enabled local account count (the built-in Administrator counts when
+  enabled; domain, AzureAD/MicrosoftAccount and nested-group principals
+  are never counted, and membership that cannot be enumerated refuses
+  fail-closed). Both resources gain `unsafe_allow_last_admin_removal`
+  (default `false`) to bypass the guard explicitly; it does not bypass
+  the existing built-in-account destroy refusal on `windows_local_user`.
 - `windows_winget_package` (#644): an exit-0 `winget list` whose output
   parses to no row, or to a row whose version is still empty (or
   ellipsis-truncated) after the `winget export` fallback, now fails closed

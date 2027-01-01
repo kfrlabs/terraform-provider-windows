@@ -4,7 +4,7 @@
 //
 // File layout (this file only — no helpers):
 //
-//	LocalGroupMemberErrorKind  — string enum of typed error categories (9 kinds)
+//	LocalGroupMemberErrorKind  — string enum of typed error categories (10 kinds)
 //	LocalGroupMemberError      — structured error type with Kind, Message, Context, Cause
 //	Sentinel errors            — pre-constructed *LocalGroupMemberError for errors.Is
 //	LocalGroupMemberInput      — parameters consumed by ClientLocalGroupMember.Add
@@ -88,6 +88,13 @@ const (
 	// S-form inputs (F01).
 	LocalGroupMemberErrorInvalidInput = "invalid_input"
 
+	// LocalGroupMemberErrorLastAdministrator is returned, fail-closed, when
+	// removing the member from the Administrators group (S-1-5-32-544)
+	// would remove the sole remaining enabled local administrator and
+	// unsafe_allow_last_admin_removal is not set (#645). Nothing is applied.
+	// Removal from any other group is never guarded by this kind.
+	LocalGroupMemberErrorLastAdministrator = "last_administrator"
+
 	// LocalGroupMemberErrorUnknown is the catch-all for unrecognised
 	// PowerShell errors or SSH transport failures.
 	LocalGroupMemberErrorUnknown = "unknown"
@@ -152,6 +159,9 @@ var ErrLocalGroupMemberUnsupportedOnDC = &LocalGroupMemberError{Resource: "windo
 
 // ErrLocalGroupMemberInvalidInput is a sentinel for a malformed SID argument rejected before dialing (#631).
 var ErrLocalGroupMemberInvalidInput = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorInvalidInput}
+
+// ErrLocalGroupMemberLastAdministrator is a sentinel for the last-administrator lockout guard (#645).
+var ErrLocalGroupMemberLastAdministrator = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorLastAdministrator}
 
 // ErrLocalGroupMemberUnknown is a sentinel for unmapped errors.
 var ErrLocalGroupMemberUnknown = &LocalGroupMemberError{Resource: "windows_local_group_member", Kind: LocalGroupMemberErrorUnknown}
@@ -252,7 +262,13 @@ type ClientLocalGroupMember interface {
 	// Treats "member not found" and "group not found" as success (idempotent).
 	// A malformed group or member SID is rejected Go-side with
 	// ErrLocalGroupMemberInvalidInput before any dial (#631).
-	Remove(ctx context.Context, groupSID string, memberSID string) error
+	// When the group is Administrators (S-1-5-32-544) and
+	// unsafeAllowLastAdminRemoval (unsafe_allow_last_admin_removal) is not
+	// set, a fail-closed last-administrator guard runs first in the same
+	// script and refuses with ErrLocalGroupMemberLastAdministrator when the
+	// member is the sole remaining enabled local administrator (#645).
+	// For every other group the opt-out has no effect and no guard runs.
+	Remove(ctx context.Context, groupSID string, memberSID string, unsafeAllowLastAdminRemoval bool) error
 
 	// Get returns the observed state of the membership.
 	//

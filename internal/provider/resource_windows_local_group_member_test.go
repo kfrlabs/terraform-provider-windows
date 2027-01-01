@@ -59,19 +59,21 @@ type fakeLocalGroupMemberClient struct {
 	listErr   error
 
 	// Captured call args for assertions.
-	lastRemoveGroupSID  string
-	lastRemoveMemberSID string
-	lastGetGroupSID     string
-	lastGetMemberSID    string
+	lastRemoveGroupSID    string
+	lastRemoveMemberSID   string
+	lastRemoveUnsafeAllow bool
+	lastGetGroupSID       string
+	lastGetMemberSID      string
 }
 
 func (f *fakeLocalGroupMemberClient) Add(_ context.Context, _ winclient.LocalGroupMemberInput) (*winclient.LocalGroupMemberState, error) {
 	return f.addOut, f.addErr
 }
 
-func (f *fakeLocalGroupMemberClient) Remove(_ context.Context, groupSID, memberSID string) error {
+func (f *fakeLocalGroupMemberClient) Remove(_ context.Context, groupSID, memberSID string, unsafeAllowLastAdminRemoval bool) error {
 	f.lastRemoveGroupSID = groupSID
 	f.lastRemoveMemberSID = memberSID
+	f.lastRemoveUnsafeAllow = unsafeAllowLastAdminRemoval
 	return f.removeErr
 }
 
@@ -91,13 +93,14 @@ func (f *fakeLocalGroupMemberClient) List(_ context.Context, _ string) ([]*wincl
 
 func lgmObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                      tftypes.String,
-		"group":                   tftypes.String,
-		"group_sid":               tftypes.String,
-		"member":                  tftypes.String,
-		"member_sid":              tftypes.String,
-		"member_name":             tftypes.String,
-		"member_principal_source": tftypes.String,
+		"id":                              tftypes.String,
+		"group":                           tftypes.String,
+		"group_sid":                       tftypes.String,
+		"member":                          tftypes.String,
+		"member_sid":                      tftypes.String,
+		"member_name":                     tftypes.String,
+		"member_principal_source":         tftypes.String,
+		"unsafe_allow_last_admin_removal": tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -143,14 +146,15 @@ func lgmTimeoutsWithOp(op, d string) tftypes.Value {
 // lgmObj builds a tftypes.Value for the local_group_member schema with optional overrides.
 func lgmObj(overrides map[string]tftypes.Value) tftypes.Value {
 	base := map[string]tftypes.Value{
-		"id":                      tftypes.NewValue(tftypes.String, nil),
-		"group":                   tftypes.NewValue(tftypes.String, nil),
-		"group_sid":               tftypes.NewValue(tftypes.String, nil),
-		"member":                  tftypes.NewValue(tftypes.String, nil),
-		"member_sid":              tftypes.NewValue(tftypes.String, nil),
-		"member_name":             tftypes.NewValue(tftypes.String, nil),
-		"member_principal_source": tftypes.NewValue(tftypes.String, nil),
-		"timeouts":                lgmNullTimeoutsValue(),
+		"id":                              tftypes.NewValue(tftypes.String, nil),
+		"group":                           tftypes.NewValue(tftypes.String, nil),
+		"group_sid":                       tftypes.NewValue(tftypes.String, nil),
+		"member":                          tftypes.NewValue(tftypes.String, nil),
+		"member_sid":                      tftypes.NewValue(tftypes.String, nil),
+		"member_name":                     tftypes.NewValue(tftypes.String, nil),
+		"member_principal_source":         tftypes.NewValue(tftypes.String, nil),
+		"unsafe_allow_last_admin_removal": tftypes.NewValue(tftypes.Bool, false),
+		"timeouts":                        lgmNullTimeoutsValue(),
 	}
 	for k, v := range overrides {
 		base[k] = v
@@ -211,14 +215,14 @@ func TestNewWindowsLocalGroupMemberResource_NotNil(t *testing.T) {
 
 func TestLocalGroupMemberSchema_HasAllAttributes(t *testing.T) {
 	s := windowsLocalGroupMemberSchemaDefinition(context.Background())
-	want := []string{"id", "group", "group_sid", "member", "member_sid", "member_name", "member_principal_source", "timeouts"}
+	want := []string{"id", "group", "group_sid", "member", "member_sid", "member_name", "member_principal_source", "unsafe_allow_last_admin_removal", "timeouts"}
 	for _, k := range want {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
 		}
 	}
-	if len(s.Attributes) != 8 {
-		t.Errorf("schema has %d attributes, want 8", len(s.Attributes))
+	if len(s.Attributes) != 9 {
+		t.Errorf("schema has %d attributes, want 9", len(s.Attributes))
 	}
 }
 
@@ -993,11 +997,100 @@ func TestLocalGroupMemberDelete_Error(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// unsafe_allow_last_admin_removal (#645) — schema + Delete threading
+// ---------------------------------------------------------------------------
+
+func TestLocalGroupMemberSchema_UnsafeAllowLastAdminRemovalDefaults(t *testing.T) {
+	a, ok := windowsLocalGroupMemberSchemaDefinition(context.Background()).Attributes["unsafe_allow_last_admin_removal"].(rschema.BoolAttribute)
+	if !ok {
+		t.Fatalf("unsafe_allow_last_admin_removal must be a schema.BoolAttribute")
+	}
+	if !a.Optional || !a.Computed || a.Default == nil {
+		t.Error("unsafe_allow_last_admin_removal must be Optional+Computed with a default (windows_firewall_profile precedent)")
+	}
+	if !strings.Contains(a.Description, "S-1-5-32-544") || !strings.Contains(a.Description, "last_administrator") {
+		t.Errorf("description must document the guard and the Administrators SID, got: %q", a.Description)
+	}
+}
+
+// TestLocalGroupMemberDelete_UnsafeAllowThreaded: the state opt-out flows
+// to the client Remove call; unknown fails closed.
+func TestLocalGroupMemberDelete_UnsafeAllowThreaded(t *testing.T) {
+	cases := []struct {
+		name        string
+		stateUnsafe tftypes.Value
+		wantClient  bool
+	}{
+		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true},
+		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false},
+		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeLocalGroupMemberClient{removeErr: nil}
+			r := &windowsLocalGroupMemberResource{member: fake}
+			schemaDef := windowsLocalGroupMemberSchemaDefinition(context.Background())
+			prior := tfsdk.State{
+				Schema: schemaDef,
+				Raw: lgmObj(map[string]tftypes.Value{
+					"id":                              tftypes.NewValue(tftypes.String, "S-1-5-32-544/S-1-5-21-100-200-300-500"),
+					"group":                           tftypes.NewValue(tftypes.String, "Administrators"),
+					"group_sid":                       tftypes.NewValue(tftypes.String, "S-1-5-32-544"),
+					"member":                          tftypes.NewValue(tftypes.String, "alice"),
+					"member_sid":                      tftypes.NewValue(tftypes.String, "S-1-5-21-100-200-300-500"),
+					"unsafe_allow_last_admin_removal": tc.stateUnsafe,
+				}),
+			}
+			resp := &resource.DeleteResponse{}
+
+			r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("unexpected diags: %v", lgmDiagDetails(resp.Diagnostics))
+			}
+			if fake.lastRemoveUnsafeAllow != tc.wantClient {
+				t.Errorf("client Remove opt-out = %v, want %v", fake.lastRemoveUnsafeAllow, tc.wantClient)
+			}
+		})
+	}
+}
+
+// TestLocalGroupMemberDelete_LastAdministratorDiagnostic pins C5 at the
+// provider layer for the group-member resource.
+func TestLocalGroupMemberDelete_LastAdministratorDiagnostic(t *testing.T) {
+	fake := &fakeLocalGroupMemberClient{
+		removeErr: winclient.NewLocalGroupMemberError(
+			winclient.LocalGroupMemberErrorLastAdministrator,
+			"refusing to remove member from the Administrators group (S-1-5-32-544) 'alice' (SID: S-1-5-21-100-200-300-500): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway. Nothing was applied.",
+			nil, map[string]string{
+				"group_sid":   "S-1-5-32-544",
+				"member_sid":  "S-1-5-21-100-200-300-500",
+				"member_name": "alice",
+			}),
+	}
+	r := &windowsLocalGroupMemberResource{member: fake}
+	prior := lgmState("S-1-5-32-544", "Administrators")
+	resp := &resource.DeleteResponse{}
+
+	r.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected last_administrator diagnostic")
+	}
+	joined := strings.Join(lgmDiagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"last_administrator", "alice", "S-1-5-21-100-200-300-500", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Update handler — no-op (EC-11)
 // ---------------------------------------------------------------------------
 
 func TestLocalGroupMemberUpdate_Noop_EC11(t *testing.T) {
-	// All attributes are RequiresReplace so Update is never called in practice.
+	// The identity attributes are RequiresReplace (EC-11); Update also receives
+	// unsafe_allow_last_admin_removal/timeout-only changes (#645).
 	// The implementation should copy plan → state without calling any client method.
 	fake := &fakeLocalGroupMemberClient{}
 	r := &windowsLocalGroupMemberResource{member: fake}
@@ -1257,7 +1350,7 @@ type hangLocalGroupMemberClient struct {
 	fakeLocalGroupMemberClient
 }
 
-func (f *hangLocalGroupMemberClient) Remove(ctx context.Context, _, _ string) error {
+func (f *hangLocalGroupMemberClient) Remove(ctx context.Context, _, _ string, _ bool) error {
 	<-ctx.Done()
 	return ctx.Err()
 }

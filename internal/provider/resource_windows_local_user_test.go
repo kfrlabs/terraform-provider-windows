@@ -65,10 +65,13 @@ type fakeLocalUserClient struct {
 	importBySIDErr  error
 
 	// Call capture
-	lastRenameNewName  string
-	lastSetPasswordSID string
-	enableCalled       bool
-	disableCalled      bool
+	lastRenameNewName      string
+	lastSetPasswordSID     string
+	enableCalled           bool
+	disableCalled          bool
+	lastDisableUnsafeAllow bool
+	lastDeleteUnsafeAllow  bool
+	deleteCalled           bool
 }
 
 func (f *fakeLocalUserClient) Create(_ context.Context, _ winclient.UserInput, _ string) (*winclient.UserState, error) {
@@ -92,11 +95,14 @@ func (f *fakeLocalUserClient) Enable(_ context.Context, _ string) error {
 	f.enableCalled = true
 	return f.enableErr
 }
-func (f *fakeLocalUserClient) Disable(_ context.Context, _ string) error {
+func (f *fakeLocalUserClient) Disable(_ context.Context, _ string, unsafeAllowLastAdminRemoval bool) error {
 	f.disableCalled = true
+	f.lastDisableUnsafeAllow = unsafeAllowLastAdminRemoval
 	return f.disableErr
 }
-func (f *fakeLocalUserClient) Delete(_ context.Context, _ string) error {
+func (f *fakeLocalUserClient) Delete(_ context.Context, _ string, unsafeAllowLastAdminRemoval bool) error {
+	f.deleteCalled = true
+	f.lastDeleteUnsafeAllow = unsafeAllowLastAdminRemoval
 	return f.deleteErr
 }
 func (f *fakeLocalUserClient) ImportByName(_ context.Context, _ string) (*winclient.UserState, error) {
@@ -112,22 +118,23 @@ func (f *fakeLocalUserClient) ImportBySID(_ context.Context, _ string) (*winclie
 
 func localUserObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                           tftypes.String,
-		"sid":                          tftypes.String,
-		"name":                         tftypes.String,
-		"full_name":                    tftypes.String,
-		"description":                  tftypes.String,
-		"password":                     tftypes.String,
-		"password_wo":                  tftypes.String,
-		"password_wo_version":          tftypes.Number,
-		"enabled":                      tftypes.Bool,
-		"password_never_expires":       tftypes.Bool,
-		"user_may_not_change_password": tftypes.Bool,
-		"account_never_expires":        tftypes.Bool,
-		"account_expires":              tftypes.String,
-		"last_logon":                   tftypes.String,
-		"password_last_set":            tftypes.String,
-		"principal_source":             tftypes.String,
+		"id":                              tftypes.String,
+		"sid":                             tftypes.String,
+		"name":                            tftypes.String,
+		"full_name":                       tftypes.String,
+		"description":                     tftypes.String,
+		"password":                        tftypes.String,
+		"password_wo":                     tftypes.String,
+		"password_wo_version":             tftypes.Number,
+		"enabled":                         tftypes.Bool,
+		"password_never_expires":          tftypes.Bool,
+		"user_may_not_change_password":    tftypes.Bool,
+		"account_never_expires":           tftypes.Bool,
+		"account_expires":                 tftypes.String,
+		"last_logon":                      tftypes.String,
+		"password_last_set":               tftypes.String,
+		"principal_source":                tftypes.String,
+		"unsafe_allow_last_admin_removal": tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -168,23 +175,24 @@ func luNullTimeoutsValue() tftypes.Value {
 // luObj builds a complete tftypes.Value with sensible defaults and optional overrides.
 func luObj(overrides map[string]tftypes.Value) tftypes.Value {
 	base := map[string]tftypes.Value{
-		"id":                           tftypes.NewValue(tftypes.String, nil),
-		"sid":                          tftypes.NewValue(tftypes.String, nil),
-		"name":                         tftypes.NewValue(tftypes.String, "alice"),
-		"full_name":                    tftypes.NewValue(tftypes.String, ""),
-		"description":                  tftypes.NewValue(tftypes.String, ""),
-		"password":                     tftypes.NewValue(tftypes.String, "P@ssw0rd!"),
-		"password_wo":                  tftypes.NewValue(tftypes.String, nil),
-		"password_wo_version":          tftypes.NewValue(tftypes.Number, nil),
-		"enabled":                      tftypes.NewValue(tftypes.Bool, true),
-		"password_never_expires":       tftypes.NewValue(tftypes.Bool, false),
-		"user_may_not_change_password": tftypes.NewValue(tftypes.Bool, false),
-		"account_never_expires":        tftypes.NewValue(tftypes.Bool, true),
-		"account_expires":              tftypes.NewValue(tftypes.String, nil),
-		"last_logon":                   tftypes.NewValue(tftypes.String, nil),
-		"password_last_set":            tftypes.NewValue(tftypes.String, nil),
-		"principal_source":             tftypes.NewValue(tftypes.String, nil),
-		"timeouts":                     luNullTimeoutsValue(),
+		"id":                              tftypes.NewValue(tftypes.String, nil),
+		"sid":                             tftypes.NewValue(tftypes.String, nil),
+		"name":                            tftypes.NewValue(tftypes.String, "alice"),
+		"full_name":                       tftypes.NewValue(tftypes.String, ""),
+		"description":                     tftypes.NewValue(tftypes.String, ""),
+		"password":                        tftypes.NewValue(tftypes.String, "P@ssw0rd!"),
+		"password_wo":                     tftypes.NewValue(tftypes.String, nil),
+		"password_wo_version":             tftypes.NewValue(tftypes.Number, nil),
+		"enabled":                         tftypes.NewValue(tftypes.Bool, true),
+		"password_never_expires":          tftypes.NewValue(tftypes.Bool, false),
+		"user_may_not_change_password":    tftypes.NewValue(tftypes.Bool, false),
+		"account_never_expires":           tftypes.NewValue(tftypes.Bool, true),
+		"account_expires":                 tftypes.NewValue(tftypes.String, nil),
+		"last_logon":                      tftypes.NewValue(tftypes.String, nil),
+		"password_last_set":               tftypes.NewValue(tftypes.String, nil),
+		"principal_source":                tftypes.NewValue(tftypes.String, nil),
+		"unsafe_allow_last_admin_removal": tftypes.NewValue(tftypes.Bool, false),
+		"timeouts":                        luNullTimeoutsValue(),
 	}
 	for k, v := range overrides {
 		base[k] = v
@@ -252,7 +260,7 @@ func TestLocalUserSchema_HasRequiredAttributes(t *testing.T) {
 		"password_wo", "password_wo_version", "enabled", "password_never_expires",
 		"user_may_not_change_password", "account_never_expires",
 		"account_expires", "last_logon", "password_last_set", "principal_source",
-		"timeouts",
+		"unsafe_allow_last_admin_removal", "timeouts",
 	}
 	for _, k := range want {
 		if _, ok := s.Attributes[k]; !ok {
@@ -1237,6 +1245,241 @@ func TestLocalUserUpdate_Disable(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// unsafe_allow_last_admin_removal (#645) — schema + threading
+// ---------------------------------------------------------------------------
+
+func TestLocalUserSchema_UnsafeAllowLastAdminRemovalDefaults(t *testing.T) {
+	a, ok := windowsLocalUserSchemaDefinition(context.Background()).Attributes["unsafe_allow_last_admin_removal"].(rschema.BoolAttribute)
+	if !ok {
+		t.Fatalf("unsafe_allow_last_admin_removal must be a schema.BoolAttribute")
+	}
+	if !a.Optional || !a.Computed || a.Default == nil {
+		t.Error("unsafe_allow_last_admin_removal must be Optional+Computed with a default (windows_firewall_profile precedent)")
+	}
+	if !strings.Contains(a.Description, "last_administrator") || !strings.Contains(a.Description, "S-1-5-32-544") {
+		t.Errorf("description must document the guard and the Administrators SID, got: %q", a.Description)
+	}
+	if !unsafeAllowLastAdminRemoval(types.BoolValue(true)) {
+		t.Error("explicit true must enable the opt-out")
+	}
+	if unsafeAllowLastAdminRemoval(types.BoolUnknown()) || unsafeAllowLastAdminRemoval(types.BoolNull()) || unsafeAllowLastAdminRemoval(types.BoolValue(false)) {
+		t.Error("unknown/null/false must fail closed (opt-out off)")
+	}
+}
+
+// TestLocalUserUpdate_DisableUnsafeAllowThreaded: the plan opt-out flows to
+// the client Disable call and is preserved in state; an unknown plan value
+// fails closed.
+func TestLocalUserUpdate_DisableUnsafeAllowThreaded(t *testing.T) {
+	cases := []struct {
+		name           string
+		planUnsafe     tftypes.Value
+		wantClient     bool
+		wantStateFalse bool
+	}{
+		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true, false},
+		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false, true},
+		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false, true},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeLocalUserClient{readOut: okUserState("alice")}
+			r := &windowsLocalUserResource{user: fake}
+			s := windowsLocalUserSchemaDefinition(context.Background())
+
+			rawPlan := luObj(map[string]tftypes.Value{
+				"sid":                             tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"id":                              tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"enabled":                         tftypes.NewValue(tftypes.Bool, false),
+				"unsafe_allow_last_admin_removal": tc.planUnsafe,
+			})
+			rawState := luObj(map[string]tftypes.Value{
+				"sid":     tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"id":      tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"name":    tftypes.NewValue(tftypes.String, "alice"),
+				"enabled": tftypes.NewValue(tftypes.Bool, true),
+			})
+
+			req := resource.UpdateRequest{
+				Plan:  tfsdk.Plan{Schema: s, Raw: rawPlan},
+				State: tfsdk.State{Schema: s, Raw: rawState},
+			}
+			resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: rawState}}
+
+			r.Update(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Update Disable unexpected errors: %v", luDiagDetails(resp.Diagnostics))
+			}
+			if !fake.disableCalled {
+				t.Fatal("Disable must have been called")
+			}
+			if fake.lastDisableUnsafeAllow != tc.wantClient {
+				t.Errorf("client Disable opt-out = %v, want %v", fake.lastDisableUnsafeAllow, tc.wantClient)
+			}
+			var m windowsLocalUserModel
+			if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+				t.Fatalf("state decode: %v", diags)
+			}
+			if m.UnsafeAllowLastAdminRemoval.IsUnknown() || m.UnsafeAllowLastAdminRemoval.IsNull() {
+				t.Errorf("state opt-out must be a known bool, got null=%v unknown=%v",
+					m.UnsafeAllowLastAdminRemoval.IsNull(), m.UnsafeAllowLastAdminRemoval.IsUnknown())
+			}
+			if tc.wantStateFalse && m.UnsafeAllowLastAdminRemoval.ValueBool() {
+				t.Error("state opt-out must be false (fail-closed/default)")
+			}
+			if !tc.wantStateFalse && !m.UnsafeAllowLastAdminRemoval.ValueBool() {
+				t.Error("state opt-out must preserve the planned true")
+			}
+		})
+	}
+}
+
+// TestLocalUserDelete_UnsafeAllowThreaded: the state opt-out flows to the
+// client Delete call (explicit true lifts the guard; unknown fails closed).
+func TestLocalUserDelete_UnsafeAllowThreaded(t *testing.T) {
+	cases := []struct {
+		name        string
+		stateUnsafe tftypes.Value
+		wantClient  bool
+	}{
+		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true},
+		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false},
+		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeLocalUserClient{}
+			r := &windowsLocalUserResource{user: fake}
+			s := windowsLocalUserSchemaDefinition(context.Background())
+
+			rawState := luObj(map[string]tftypes.Value{
+				"sid":                             tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"id":                              tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+				"unsafe_allow_last_admin_removal": tc.stateUnsafe,
+			})
+			st := tfsdk.State{Schema: s, Raw: rawState}
+			req := resource.DeleteRequest{State: st}
+			resp := &resource.DeleteResponse{}
+
+			r.Delete(context.Background(), req, resp)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("Delete unexpected errors: %v", luDiagDetails(resp.Diagnostics))
+			}
+			if !fake.deleteCalled {
+				t.Fatal("client Delete must have been called")
+			}
+			if fake.lastDeleteUnsafeAllow != tc.wantClient {
+				t.Errorf("client Delete opt-out = %v, want %v", fake.lastDeleteUnsafeAllow, tc.wantClient)
+			}
+		})
+	}
+}
+
+// TestLocalUserDelete_LastAdministratorDiagnostic pins C5 at the provider
+// layer: a last_administrator client error surfaces naming the account,
+// the Administrators group and the opt-out attribute.
+func TestLocalUserDelete_LastAdministratorDiagnostic(t *testing.T) {
+	fake := &fakeLocalUserClient{
+		deleteErr: winclient.NewLocalUserError(winclient.LocalUserErrorLastAdministrator,
+			"refusing to delete local user 'alice' (SID: S-1-5-21-111-222-333-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway. Nothing was applied.",
+			nil, map[string]string{"group_sid": "S-1-5-32-544", "sid": "S-1-5-21-111-222-333-1001", "name": "alice"}),
+	}
+	r := &windowsLocalUserResource{user: fake}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+
+	rawState := luObj(map[string]tftypes.Value{
+		"sid":  tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":   tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"name": tftypes.NewValue(tftypes.String, "alice"),
+	})
+	st := tfsdk.State{Schema: s, Raw: rawState}
+	req := resource.DeleteRequest{State: st}
+	resp := &resource.DeleteResponse{}
+
+	r.Delete(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected last_administrator diagnostic")
+	}
+	joined := strings.Join(luDiagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"last_administrator", "alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// TestLocalUserUpdate_DisableLastAdministratorDiagnostic pins C5 on the
+// Disable path (the Delete path is covered above): a last_administrator
+// client error from the enabled=false Update leg surfaces naming the
+// account, the Administrators group and the opt-out attribute.
+func TestLocalUserUpdate_DisableLastAdministratorDiagnostic(t *testing.T) {
+	fake := &fakeLocalUserClient{
+		readOut: okUserState("alice"),
+		disableErr: winclient.NewLocalUserError(winclient.LocalUserErrorLastAdministrator,
+			"refusing to disable local user 'alice' (SID: S-1-5-21-111-222-333-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway. Nothing was applied.",
+			nil, map[string]string{"group_sid": "S-1-5-32-544", "sid": "S-1-5-21-111-222-333-1001", "name": "alice"}),
+	}
+	r := &windowsLocalUserResource{user: fake}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+
+	rawPlan := luObj(map[string]tftypes.Value{
+		"sid":                             tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":                              tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"enabled":                         tftypes.NewValue(tftypes.Bool, false),
+		"unsafe_allow_last_admin_removal": tftypes.NewValue(tftypes.Bool, false),
+	})
+	rawState := luObj(map[string]tftypes.Value{
+		"sid":     tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":      tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"name":    tftypes.NewValue(tftypes.String, "alice"),
+		"enabled": tftypes.NewValue(tftypes.Bool, true),
+	})
+
+	req := resource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: s, Raw: rawPlan},
+		State: tfsdk.State{Schema: s, Raw: rawState},
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: rawState}}
+
+	r.Update(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected last_administrator diagnostic from the Disable leg")
+	}
+	if !fake.disableCalled {
+		t.Fatal("Disable must have been called")
+	}
+	joined := strings.Join(luDiagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"last_administrator", "alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// TestLocalUserImport_UnsafeAllowDefaultsFalse: imported resources default
+// to the fail-closed guard (explicit false in state).
+func TestLocalUserImport_UnsafeAllowDefaultsFalse(t *testing.T) {
+	fake := &fakeLocalUserClient{importBySIDOut: okUserState("alice")}
+	r := &windowsLocalUserResource{user: fake}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+
+	req := resource.ImportStateRequest{ID: "S-1-5-21-111-222-333-1001"}
+	resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: s}}
+
+	r.ImportState(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ImportState unexpected errors: %v", luDiagDetails(resp.Diagnostics))
+	}
+	var m windowsLocalUserModel
+	resp.State.Get(context.Background(), &m)
+	if m.UnsafeAllowLastAdminRemoval.IsNull() || m.UnsafeAllowLastAdminRemoval.IsUnknown() || m.UnsafeAllowLastAdminRemoval.ValueBool() {
+		t.Errorf("imported unsafe_allow_last_admin_removal must be known false, got %v", m.UnsafeAllowLastAdminRemoval)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // ModifyPlan — password_last_set unknown on rotation (issue #99 CI shard)
 // ---------------------------------------------------------------------------
 
@@ -1703,7 +1946,7 @@ type hangLocalUserClient struct {
 	fakeLocalUserClient
 }
 
-func (f *hangLocalUserClient) Delete(ctx context.Context, _ string) error {
+func (f *hangLocalUserClient) Delete(ctx context.Context, _ string, _ bool) error {
 	<-ctx.Done()
 	return ctx.Err()
 }

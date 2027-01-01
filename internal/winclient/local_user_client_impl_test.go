@@ -24,6 +24,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -791,7 +796,7 @@ func TestLocalUserClient_Disable_HappyPath(t *testing.T) {
 		return luOK(t, map[string]any{"disabled": true}), "", nil
 	})()
 
-	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001"); err != nil {
+	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001", false); err != nil {
 		t.Fatalf("Disable() error = %v", err)
 	}
 }
@@ -820,7 +825,7 @@ func TestLocalUserClient_Delete_HappyPath(t *testing.T) {
 		return luOK(t, map[string]any{"deleted": true}), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001", false)
 	if err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
@@ -834,7 +839,7 @@ func TestLocalUserClient_Delete_AlreadyAbsent(t *testing.T) {
 		return luOK(t, map[string]any{"deleted": true, "note": "already_absent"}), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-9999")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-9999", false)
 	if err != nil {
 		t.Fatalf("Delete already-absent must succeed, got: %v", err)
 	}
@@ -849,7 +854,7 @@ func TestLocalUserClient_Delete_Builtin_RID500(t *testing.T) {
 		return luOK(t, userData), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500", false)
 	if err == nil {
 		t.Fatal("expected error for built-in RID 500")
 	}
@@ -870,7 +875,7 @@ func TestLocalUserClient_Delete_Builtin_RID501(t *testing.T) {
 		return luOK(t, fakeUserData("Guest", "S-1-5-21-111-222-333-501")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-501")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-501", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 501, got: %v", err)
 	}
@@ -883,7 +888,7 @@ func TestLocalUserClient_Delete_Builtin_RID503(t *testing.T) {
 		return luOK(t, fakeUserData("DefaultAccount", "S-1-5-21-111-222-333-503")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-503")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-503", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 503, got: %v", err)
 	}
@@ -896,7 +901,7 @@ func TestLocalUserClient_Delete_Builtin_RID504(t *testing.T) {
 		return luOK(t, fakeUserData("WDAGUtilityAccount", "S-1-5-21-111-222-333-504")), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-504")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-504", false)
 	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
 		t.Errorf("expected builtin_account for RID 504, got: %v", err)
 	}
@@ -910,7 +915,7 @@ func TestLocalUserClient_Delete_NonBuiltinRID_Proceeds(t *testing.T) {
 	})()
 
 	// RID 1001 is not a built-in account
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1001", false)
 	if err != nil {
 		t.Fatalf("Delete non-builtin must succeed, got: %v", err)
 	}
@@ -923,7 +928,7 @@ func TestLocalUserClient_Delete_InvalidName(t *testing.T) {
 		return luErr(t, "invalid_name", "invalid.*name"), "", nil
 	})()
 
-	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1099")
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-1099", false)
 	if !IsLocalUserError(err, LocalUserErrorInvalidName) {
 		t.Errorf("expected invalid_name, got: %v", err)
 	}
@@ -1305,10 +1310,10 @@ func TestLocalUserDCGuard_AllOperations(t *testing.T) {
 			return lc.Enable(context.Background(), sid)
 		}},
 		{"Disable", "Disable-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
-			return lc.Disable(context.Background(), sid)
+			return lc.Disable(context.Background(), sid, false)
 		}},
 		{"Delete", "Remove-LocalUser -SID", false, func(lc *LocalUserClientImpl) error {
-			return lc.Delete(context.Background(), sid)
+			return lc.Delete(context.Background(), sid, false)
 		}},
 		{"ImportByName", "Get-LocalUser -Name", false, func(lc *LocalUserClientImpl) error {
 			_, err := lc.ImportByName(context.Background(), "alice")
@@ -1379,5 +1384,780 @@ func TestLocalUserDCGuard_AllOperations(t *testing.T) {
 				t.Errorf("%s: DC guard (%d) must precede %q (%d)", tc.name, guardIdx, tc.marker, markerIdx)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Last-administrator guard (#645) — script rendering + kind mapping
+// ---------------------------------------------------------------------------
+
+// TestLocalUserClient_DisableDelete_LastAdminGuardPrecedesMutation pins C1:
+// the default (opt-out unset) Disable and Delete scripts carry the
+// last-administrator guard INSIDE the same script, strictly before the
+// mutating cmdlet, enumerating Administrators (S-1-5-32-544) and resolving
+// members via Get-LocalUser.
+func TestLocalUserClient_DisableDelete_LastAdminGuardPrecedesMutation(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutation string
+		call     func(lc *LocalUserClientImpl, sid string, unsafe bool) error
+	}{
+		{"Disable", "Disable-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Disable(context.Background(), sid, unsafe)
+		}},
+		{"Delete", "Remove-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Delete(context.Background(), sid, unsafe)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := newLUClient(t)
+			var script string
+			defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return luOK(t, map[string]any{"ok": true}), "", nil
+			})()
+
+			if err := tc.call(lc, "S-1-5-21-111-222-333-1001", false); err != nil {
+				t.Fatalf("%s() error = %v", tc.name, err)
+			}
+			for _, want := range []string{
+				"$__laTargetSID =",
+				"Get-LocalGroupMember -SID $__laAdminSID",
+				"'S-1-5-32-544'",
+				"Get-LocalUser -SID $__laMSID",
+				"sole remaining enabled local administrator",
+				"step = 'last_admin_guard'",
+				"unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply",
+			} {
+				if !strings.Contains(script, want) {
+					t.Errorf("%s script missing last-admin guard fragment %q", tc.name, want)
+				}
+			}
+			guardIdx := strings.Index(script, "$__laTargetSID =")
+			mutIdx := strings.Index(script, tc.mutation)
+			if guardIdx < 0 || mutIdx < 0 {
+				t.Fatalf("%s script missing guard (%d) or mutation (%d)", tc.name, guardIdx, mutIdx)
+			}
+			if guardIdx >= mutIdx {
+				t.Errorf("%s: guard (%d) must precede %q (%d) in the same script", tc.name, guardIdx, tc.mutation, mutIdx)
+			}
+		})
+	}
+}
+
+// TestLocalUserClient_DisableDelete_UnsafeAllowOmitsGuard pins C2 at the
+// rendering layer: with the opt-out set, no guard fragment is shipped and
+// the mutation is emitted unconditionally.
+func TestLocalUserClient_DisableDelete_UnsafeAllowOmitsGuard(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutation string
+		call     func(lc *LocalUserClientImpl, sid string, unsafe bool) error
+	}{
+		{"Disable", "Disable-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Disable(context.Background(), sid, unsafe)
+		}},
+		{"Delete", "Remove-LocalUser -SID", func(lc *LocalUserClientImpl, sid string, unsafe bool) error {
+			return lc.Delete(context.Background(), sid, unsafe)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := newLUClient(t)
+			var script string
+			defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+				script = s
+				return luOK(t, map[string]any{"ok": true}), "", nil
+			})()
+
+			if err := tc.call(lc, "S-1-5-21-111-222-333-1001", true); err != nil {
+				t.Fatalf("%s(unsafe=true) error = %v", tc.name, err)
+			}
+			if strings.Contains(script, "$__laTargetSID") || strings.Contains(script, "last_admin_guard") {
+				t.Errorf("%s script must ship no guard fragment when unsafe_allow_last_admin_removal is set", tc.name)
+			}
+			if !strings.Contains(script, tc.mutation) {
+				t.Errorf("%s script missing mutation %q", tc.name, tc.mutation)
+			}
+		})
+	}
+}
+
+// TestLocalUserClient_Disable_RID500GuardedNotRefused pins the C3 rendering
+// contract: Disable of the built-in Administrator (RID 500) carries the
+// last-administrator guard (refused only while it is the sole enabled
+// local administrator, per the documented rule) instead of Delete's
+// unconditional built-in refusal.
+func TestLocalUserClient_Disable_RID500GuardedNotRefused(t *testing.T) {
+	lc := newLUClient(t)
+	var script string
+	defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		script = s
+		return luOK(t, map[string]any{"disabled": true}), "", nil
+	})()
+
+	if err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-500", false); err != nil {
+		t.Fatalf("Disable(RID 500) error = %v", err)
+	}
+	if !strings.Contains(script, "$__laTargetSID =") {
+		t.Error("Disable(RID 500) script must carry the last-admin guard")
+	}
+	if strings.Contains(script, "builtin_account") {
+		t.Error("Disable must not carry Delete's builtin_account refusal")
+	}
+	guardIdx := strings.Index(script, "$__laTargetSID =")
+	mutIdx := strings.Index(script, "Disable-LocalUser -SID")
+	if guardIdx < 0 || mutIdx < 0 || guardIdx >= mutIdx {
+		t.Errorf("guard (%d) must precede Disable-LocalUser (%d)", guardIdx, mutIdx)
+	}
+}
+
+// TestLocalUserClient_Delete_UnsafeAllowDoesNotBypassBuiltinRID pins the
+// documented choice: the opt-out lifts only the last-administrator guard,
+// never the EC-2 built-in RID refusal.
+func TestLocalUserClient_Delete_UnsafeAllowDoesNotBypassBuiltinRID(t *testing.T) {
+	lc := newLUClient(t)
+	var scripts []string
+	defer stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+		scripts = append(scripts, s)
+		return luOK(t, fakeUserData("Administrator", "S-1-5-21-111-222-333-500")), "", nil
+	})()
+
+	err := lc.Delete(context.Background(), "S-1-5-21-111-222-333-500", true)
+	if !IsLocalUserError(err, LocalUserErrorBuiltinAccount) {
+		t.Fatalf("expected builtin_account even with opt-out, got: %v", err)
+	}
+	for _, s := range scripts {
+		if strings.Contains(s, "Remove-LocalUser") {
+			t.Error("Remove-LocalUser must never be emitted for RID 500")
+		}
+	}
+}
+
+// TestLocalUserClient_LastAdministratorKindMapping pins C5's kind plumbing:
+// the emitted last_administrator kind maps to the typed error + sentinel.
+func TestLocalUserClient_LastAdministratorKindMapping(t *testing.T) {
+	if got := mapLUKind("last_administrator"); got != LocalUserErrorLastAdministrator {
+		t.Errorf("mapLUKind(last_administrator) = %q, want %q", got, LocalUserErrorLastAdministrator)
+	}
+	lc := newLUClient(t)
+	defer stubLURun(func(_ context.Context, _ *Client, _ string) (string, string, error) {
+		return luErr(t, "last_administrator",
+			"refusing to disable local user 'alice' (SID: S-1-5-21-111-222-333-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway."), "", nil
+	})()
+
+	err := lc.Disable(context.Background(), "S-1-5-21-111-222-333-1001", false)
+	if !IsLocalUserError(err, LocalUserErrorLastAdministrator) {
+		t.Fatalf("expected last_administrator, got: %v", err)
+	}
+	if !errors.Is(err, ErrLocalUserLastAdministrator) {
+		t.Errorf("errors.Is(err, ErrLocalUserLastAdministrator) = false: %v", err)
+	}
+	for _, want := range []string{"alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("last_administrator diagnostic missing %q: %q", want, err.Error())
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Last-administrator guard (#645) — pwsh-executable behavioural proof
+//
+// The substring pins above prove the guard text is shipped before each
+// mutation; they cannot prove the counting rule the fragment implements.
+// The test below closes that gap: it captures the guard fragment verbatim
+// from the script each real client operation ships (Disable / Delete /
+// Remove with the opt-out unset), stubs Get-LocalGroupMember and
+// Get-LocalUser with host-shaped fixtures, and executes the production
+// fragment under a local pwsh. A mutation sentinel placed immediately
+// after the fragment proves control flow: refused cases never reach it,
+// proceeding cases always do. Skips honestly without pwsh (precedent:
+// firewall_profile executable tests; CI runners ship pwsh).
+// ---------------------------------------------------------------------------
+
+type la645MemberFixture struct {
+	sid         string
+	name        string
+	source      string
+	objectClass string
+}
+
+type la645UserFixture struct {
+	sid     string
+	name    string
+	enabled bool
+}
+
+type la645Case struct {
+	name                 string
+	op                   string // disable | delete | remove
+	targetSID            string
+	members              []la645MemberFixture
+	users                []la645UserFixture
+	userThrows           map[string]string
+	userThrowsFromCall   map[string]int // SID -> 1-based Get-LocalUser call number from which userThrows fires (LU in-loop pin: pre-check is call 1)
+	enumThrow            string
+	wantMutated          bool
+	wantKind             string
+	wantReason           string
+	checkEnabled         bool
+	wantEnabled          string
+	checkUnresolved      bool
+	wantUnresolved       string
+	wantMsg              []string
+	wantCtx              map[string]string
+	wantUnresolvedList   []string
+	wantUnresolvedAbsent []string
+}
+
+// la645CaptureFragment runs one real client operation against the stubbed
+// transport with the opt-out unset and extracts the shipped guard fragment
+// (from its header comment up to the mutation try block).
+func la645CaptureFragment(t *testing.T, op, sid string) string {
+	t.Helper()
+	var script string
+	switch op {
+	case "disable", "delete":
+		lc := newLUClient(t)
+		restore := stubLURun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+			script = s
+			return luOK(t, map[string]any{"ok": true}), "", nil
+		})
+		var err error
+		if op == "disable" {
+			err = lc.Disable(context.Background(), sid, false)
+		} else {
+			err = lc.Delete(context.Background(), sid, false)
+		}
+		restore()
+		if err != nil {
+			t.Fatalf("%s(%s) capture run: %v", op, sid, err)
+		}
+	case "remove":
+		mc := lgmNewClient(t)
+		restore := stubLGRun(func(_ context.Context, _ *Client, s string) (string, string, error) {
+			script = s
+			return lgOK(t, map[string]any{"removed": true}), "", nil
+		})
+		err := mc.Remove(context.Background(), administratorsGroupSID, sid, false)
+		restore()
+		if err != nil {
+			t.Fatalf("remove(%s) capture run: %v", sid, err)
+		}
+	default:
+		t.Fatalf("unknown op %q", op)
+	}
+	start := strings.Index(script, "# Last-administrator guard")
+	if start < 0 {
+		t.Fatalf("%s script carries no last-administrator guard fragment", op)
+	}
+	// Terminate at the mutation try block specifically: the fragment
+	// itself contains inner "try {" blocks (enumeration, per-member
+	// lookup) that a naive marker would truncate at.
+	mutationMarker := map[string]string{
+		"disable": "\ntry {\n    Disable-LocalUser",
+		"delete":  "\ntry {\n    Remove-LocalUser",
+		"remove":  "\ntry {\n    Remove-LocalGroupMember",
+	}[op]
+	rel := strings.Index(script[start:], mutationMarker)
+	if rel < 0 {
+		t.Fatalf("%s guard fragment not terminated by its mutation try block", op)
+	}
+	fragment := script[start : start+rel]
+	// Sanity-guard the extraction itself: a truncated fragment would let
+	// the mutation sentinel pass vacuously in the proceed cases.
+	if n := strings.Count(fragment, "Emit-Err 'last_administrator'"); n < 2 {
+		t.Fatalf("%s extracted fragment looks truncated (%d Emit-Err sites, want >= 2):\n%s", op, n, fragment)
+	}
+	if !strings.Contains(fragment, "$__laRemaining") {
+		t.Fatalf("%s extracted fragment lacks the remaining-count core:\n%s", op, fragment)
+	}
+	return fragment
+}
+
+// la645FixturePS renders the stubbed host state (Administrators members,
+// local users, per-SID lookup failures, enumeration failure) as PowerShell
+// assignments consumed by the Get-LocalGroupMember / Get-LocalUser stubs.
+func la645FixturePS(tc la645Case) string {
+	var b strings.Builder
+	b.WriteString("$global:LaMembers = @(")
+	for i, m := range tc.members {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "[pscustomobject]@{ SID = [pscustomobject]@{ Value = %s }; Name = %s; PrincipalSource = %s; ObjectClass = %s }",
+			psQuote(m.sid), psQuote(m.name), psQuote(m.source), psQuote(m.objectClass))
+	}
+	b.WriteString(")\n$global:LaUsers = @{")
+	for _, u := range tc.users {
+		enabled := "$false"
+		if u.enabled {
+			enabled = "$true"
+		}
+		fmt.Fprintf(&b, " %s = [pscustomobject]@{ Name = %s; Enabled = %s };",
+			psQuote(u.sid), psQuote(u.name), enabled)
+	}
+	b.WriteString(" }\n$global:LaUserThrow = @{")
+	throwSIDs := make([]string, 0, len(tc.userThrows))
+	for sid := range tc.userThrows {
+		throwSIDs = append(throwSIDs, sid)
+	}
+	sort.Strings(throwSIDs)
+	for _, sid := range throwSIDs {
+		fmt.Fprintf(&b, " %s = %s;", psQuote(sid), psQuote(tc.userThrows[sid]))
+	}
+	b.WriteString(" }\n$global:LaUserThrowFromCall = @{")
+	fromCallSIDs := make([]string, 0, len(tc.userThrowsFromCall))
+	for sid := range tc.userThrowsFromCall {
+		fromCallSIDs = append(fromCallSIDs, sid)
+	}
+	sort.Strings(fromCallSIDs)
+	for _, sid := range fromCallSIDs {
+		fmt.Fprintf(&b, " %s = %d;", psQuote(sid), tc.userThrowsFromCall[sid])
+	}
+	b.WriteString(" }\n")
+	fmt.Fprintf(&b, "$global:LaEnumThrow = %s\n", psQuote(tc.enumThrow))
+	return b.String()
+}
+
+// la645RunCase executes one captured fragment plus the mutation sentinel
+// under pwsh and returns the RESULT key/value lines the harness prints
+// after the (possibly early-returned) guard invocation.
+func la645RunCase(t *testing.T, pwshPath, fragment string, tc la645Case) map[string]string {
+	t.Helper()
+	script := `$ErrorActionPreference = 'Stop'
+$global:LaEmitKind = ''
+$global:LaEmitMsg = ''
+$global:LaEmitCtx = @{}
+$global:LaMutated = $false
+$global:LaUserCallCount = @{}
+function Emit-Err { param([string]$Kind, [string]$Message, [hashtable]$Context) $global:LaEmitKind = $Kind; $global:LaEmitMsg = $Message; $global:LaEmitCtx = $Context }
+` + la645FixturePS(tc) + `
+function Get-LocalGroupMember { [CmdletBinding()] param([string]$SID)
+  if ($global:LaEnumThrow -ne '') { throw $global:LaEnumThrow }
+  return $global:LaMembers
+}
+function Get-LocalUser { [CmdletBinding()] param([string]$SID)
+  $call = 1
+  if ($global:LaUserCallCount.ContainsKey($SID)) { $call = $global:LaUserCallCount[$SID] + 1 }
+  $global:LaUserCallCount[$SID] = $call
+  if ($global:LaUserThrow.ContainsKey($SID)) {
+    if ($global:LaUserThrowFromCall.ContainsKey($SID)) {
+      if ($call -ge $global:LaUserThrowFromCall[$SID]) { throw [string]$global:LaUserThrow[$SID] }
+    } else { throw [string]$global:LaUserThrow[$SID] }
+  }
+  if ($global:LaUsers.ContainsKey($SID)) { return $global:LaUsers[$SID] }
+  throw ("User '" + $SID + "' was not found.")
+}
+& {
+` + fragment + `
+$global:LaMutated = $true
+}
+function Get-LaCtx([string]$Key) { if ($global:LaEmitCtx.ContainsKey($Key)) { return [string]$global:LaEmitCtx[$Key] } return '' }
+Write-Output ('kind=' + $global:LaEmitKind)
+Write-Output ('mutated=' + $global:LaMutated)
+Write-Output ('reason=' + (Get-LaCtx 'reason'))
+Write-Output ('group_sid=' + (Get-LaCtx 'group_sid'))
+Write-Output ('group_name=' + (Get-LaCtx 'group_name'))
+Write-Output ('enabled=' + (Get-LaCtx 'enabled_administrator_count'))
+Write-Output ('unresolved=' + (Get-LaCtx 'unresolved_member_count'))
+Write-Output ('unresolved_list=' + (Get-LaCtx 'unresolved_members'))
+Write-Output ('ctx_sid=' + (Get-LaCtx 'sid'))
+Write-Output ('ctx_name=' + (Get-LaCtx 'name'))
+Write-Output ('ctx_member_sid=' + (Get-LaCtx 'member_sid'))
+Write-Output ('ctx_member_name=' + (Get-LaCtx 'member_name'))
+Write-Output ('msg=' + $global:LaEmitMsg)
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "harness.ps1")
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, pwshPath, "-NoProfile", "-NonInteractive", "-File", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("pwsh harness failed: %v\noutput:\n%s\nscript:\n%s", err, out, script)
+	}
+	got := map[string]string{}
+	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+		for _, key := range []string{"kind=", "mutated=", "reason=", "group_sid=", "group_name=", "enabled=", "unresolved=", "unresolved_list=", "ctx_sid=", "ctx_name=", "ctx_member_sid=", "ctx_member_name=", "msg="} {
+			if strings.HasPrefix(line, key) {
+				got[strings.TrimSuffix(key, "=")] = strings.TrimPrefix(line, key)
+			}
+		}
+	}
+	if _, ok := got["kind"]; !ok {
+		t.Fatalf("no RESULT lines from harness, output:\n%s\nscript:\n%s", out, script)
+	}
+	return got
+}
+
+// TestLocalUserClient_LastAdminGuardPwshExecutable executes the shipped
+// last-administrator guard fragment under pwsh for all three guarded
+// operations (local_user Delete/Disable, local_group_member Remove from
+// Administrators). It is the behavioural core of C1–C3 and C5 at the
+// PowerShell layer: sole-admin refusal before the mutation sentinel,
+// second-admin and non-admin proceeds, the unresolved-principal counting
+// rule (domain/nested/orphaned members and disabled locals never count),
+// fail-closed enumeration and target-lookup failures, the group_not_found
+// skip, and RID 500 counting like any enabled local administrator. The
+// lab leg (C4) additionally proves the same decisions against a real host.
+func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
+	pwshPath, ok := fpPwshBinary(t)
+	if !ok {
+		return
+	}
+	const (
+		aliceSID    = "S-1-5-21-111-222-333-1001"
+		bobSID      = "S-1-5-21-111-222-333-1002"
+		carolSID    = "S-1-5-21-111-222-333-1003"
+		admin500SID = "S-1-5-21-111-222-333-500"
+		domainSID   = "S-1-5-21-999-888-777-2001"
+		nestedSID   = "S-1-5-21-111-222-333-2002"
+		orphanSID   = "S-1-5-21-111-222-333-9999"
+	)
+	aliceMember := la645MemberFixture{sid: aliceSID, name: "alice", source: "Local", objectClass: "User"}
+	bobMember := la645MemberFixture{sid: bobSID, name: "bob", source: "Local", objectClass: "User"}
+	aliceUser := la645UserFixture{sid: aliceSID, name: "alice", enabled: true}
+	bobUser := la645UserFixture{sid: bobSID, name: "bob", enabled: true}
+
+	// Core matrix, run against all three operations' shipped fragments.
+	core := []la645Case{
+		{
+			name:            "sole-admin-refused",
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			wantKind:        "last_administrator",
+			wantReason:      "sole_enabled_administrator",
+			checkEnabled:    true,
+			wantEnabled:     "1",
+			checkUnresolved: true,
+			wantUnresolved:  "0",
+			wantMsg:         []string{"'alice'", aliceSID, "Administrators", administratorsGroupSID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+		},
+		{
+			name:        "second-admin-proceeds",
+			targetSID:   aliceSID,
+			members:     []la645MemberFixture{aliceMember, bobMember},
+			users:       []la645UserFixture{aliceUser, bobUser},
+			wantMutated: true,
+		},
+		{
+			// Unresolved-principal rule: a domain principal, a nested
+			// group and an orphaned SID never count as remaining
+			// administrators, and neither does a disabled local admin
+			// (resolved, so not unresolved either). Alice stays sole.
+			name:      "unresolved-never-counted",
+			targetSID: aliceSID,
+			members: []la645MemberFixture{
+				aliceMember,
+				{sid: domainSID, name: "DOMAIN\\bob", source: "ActiveDirectory", objectClass: "User"},
+				{sid: nestedSID, name: "helpdesk", source: "Local", objectClass: "Group"},
+				{sid: orphanSID, name: "orphan", source: "Unknown", objectClass: "Unknown"},
+				{sid: carolSID, name: "carol", source: "Local", objectClass: "User"},
+			},
+			users: []la645UserFixture{
+				aliceUser,
+				{sid: carolSID, name: "carol", enabled: false},
+			},
+			wantKind:             "last_administrator",
+			wantReason:           "sole_enabled_administrator",
+			checkEnabled:         true,
+			wantEnabled:          "1",
+			checkUnresolved:      true,
+			wantUnresolved:       "3",
+			wantMsg:              []string{"'alice'", aliceSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+			wantUnresolvedList:   []string{domainSID, nestedSID, orphanSID},
+			wantUnresolvedAbsent: []string{carolSID, aliceSID},
+		},
+		{
+			name:        "target-not-admin-proceeds",
+			targetSID:   aliceSID,
+			members:     []la645MemberFixture{bobMember},
+			users:       []la645UserFixture{aliceUser, bobUser},
+			wantMutated: true,
+		},
+		{
+			name:        "disabled-target-proceeds",
+			targetSID:   aliceSID,
+			members:     []la645MemberFixture{aliceMember},
+			users:       []la645UserFixture{{sid: aliceSID, name: "alice", enabled: false}},
+			wantMutated: true,
+		},
+		{
+			name:            "enumeration-failure-fail-closed",
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			enumThrow:       "Access is denied while enumerating Administrators",
+			wantKind:        "last_administrator",
+			wantReason:      "enumeration_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+		},
+		{
+			// F1-adjacent narrowing: a generic "... was not found"
+			// enumeration error that does not name the group must NOT
+			// be classified group_missing (which would skip the guard
+			// fail-open); it refuses fail-closed instead.
+			name:            "enumeration-generic-not-found-fail-closed",
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			enumThrow:       "A member principal was not found on this host.",
+			wantKind:        "last_administrator",
+			wantReason:      "enumeration_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined"},
+		},
+		{
+			// Non-target lookup failures stay unresolved and are never
+			// counted: bob's RPC failure does not count as a remaining
+			// administrator, so alice stays sole (not target_lookup_failed).
+			name:               "nontarget-lookup-failure-unresolved",
+			targetSID:          aliceSID,
+			members:            []la645MemberFixture{aliceMember, bobMember},
+			users:              []la645UserFixture{aliceUser},
+			userThrows:         map[string]string{bobSID: "The RPC server is unavailable."},
+			wantKind:           "last_administrator",
+			wantReason:         "sole_enabled_administrator",
+			checkEnabled:       true,
+			wantEnabled:        "1",
+			checkUnresolved:    true,
+			wantUnresolved:     "1",
+			wantMsg:            []string{"'alice'", aliceSID, "sole remaining enabled local administrator"},
+			wantUnresolvedList: []string{bobSID},
+		},
+		{
+			// Domain target: Get-LocalUser throws UserNotFound for a
+			// domain principal, which is not a local user — the
+			// operation proceeds (existing semantics).
+			name:      "domain-target-not-found-proceeds",
+			targetSID: domainSID,
+			members: []la645MemberFixture{
+				{sid: domainSID, name: "DOMAIN\\bob", source: "ActiveDirectory", objectClass: "User"},
+				bobMember,
+			},
+			users:       []la645UserFixture{bobUser},
+			wantMutated: true,
+		},
+		{
+			// Nested-group target (F2 pin): a target whose only
+			// Administrators presence is a nested group is outside
+			// the guard on the target side too — Get-LocalUser throws
+			// UserNotFound for the group SID and the operation proceeds.
+			name:      "nested-target-proceeds",
+			targetSID: nestedSID,
+			members: []la645MemberFixture{
+				{sid: nestedSID, name: "helpdesk", source: "Local", objectClass: "Group"},
+				bobMember,
+			},
+			users:       []la645UserFixture{bobUser},
+			wantMutated: true,
+		},
+		{
+			// group_not_found keeps idempotent semantics: the guard is
+			// skipped and the mutation's own handling decides.
+			name:        "group-not-found-skips-guard",
+			targetSID:   aliceSID,
+			members:     []la645MemberFixture{aliceMember},
+			users:       []la645UserFixture{aliceUser},
+			enumThrow:   "The group 'S-1-5-32-544' was not found on this host.",
+			wantMutated: true,
+		},
+	}
+	for _, tc := range core {
+		for _, op := range []string{"disable", "delete", "remove"} {
+			tc := tc
+			tc.op = op
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				fragment := la645CaptureFragment(t, op, tc.targetSID)
+				got := la645RunCase(t, pwshPath, fragment, tc)
+				la645Assert(t, got, tc)
+			})
+		}
+	}
+
+	// windows_local_user only: the lookupTarget pre-check distinguishes an
+	// already-absent target (guard skipped, mutation stays idempotent)
+	// from a target that cannot be verified (fail closed).
+	for _, op := range []string{"disable", "delete"} {
+		absent := la645Case{
+			name:        "target-absent-skips-guard",
+			op:          op,
+			targetSID:   aliceSID,
+			members:     []la645MemberFixture{bobMember},
+			users:       []la645UserFixture{bobUser},
+			wantMutated: true,
+		}
+		t.Run(op+"/"+absent.name, func(t *testing.T) {
+			fragment := la645CaptureFragment(t, op, absent.targetSID)
+			la645Assert(t, la645RunCase(t, pwshPath, fragment, absent), absent)
+		})
+		lookupFail := la645Case{
+			name:            "target-lookup-failure-fail-closed",
+			op:              op,
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			userThrows:      map[string]string{aliceSID: "The RPC server is unavailable."},
+			wantKind:        "last_administrator",
+			wantReason:      "target_lookup_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+			wantCtx:         map[string]string{"ctx_sid": aliceSID, "ctx_name": aliceSID},
+		}
+		t.Run(op+"/"+lookupFail.name, func(t *testing.T) {
+			fragment := la645CaptureFragment(t, op, lookupFail.targetSID)
+			la645Assert(t, la645RunCase(t, pwshPath, fragment, lookupFail), lookupFail)
+		})
+		// F1 in-loop pin (LU): the pre-check (Get-LocalUser call 1 for
+		// alice) succeeds, then the per-member lookup for the target
+		// (call 2) throws a non-not-found error — the in-loop catch must
+		// refuse fail-closed with target_lookup_failed before the
+		// mutation, instead of leaving the target uncounted.
+		inLoop := la645Case{
+			name:               "inloop-target-lookup-failure-fail-closed",
+			op:                 op,
+			targetSID:          aliceSID,
+			members:            []la645MemberFixture{aliceMember, bobMember},
+			users:              []la645UserFixture{aliceUser, bobUser},
+			userThrows:         map[string]string{aliceSID: "The RPC server is unavailable."},
+			userThrowsFromCall: map[string]int{aliceSID: 2},
+			wantKind:           "last_administrator",
+			wantReason:         "target_lookup_failed",
+			checkEnabled:       true,
+			wantEnabled:        "",
+			checkUnresolved:    true,
+			wantUnresolved:     "",
+			wantMsg:            []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+			wantCtx:            map[string]string{"ctx_sid": aliceSID, "ctx_name": "alice"},
+		}
+		t.Run(op+"/"+inLoop.name, func(t *testing.T) {
+			fragment := la645CaptureFragment(t, op, inLoop.targetSID)
+			la645Assert(t, la645RunCase(t, pwshPath, fragment, inLoop), inLoop)
+		})
+	}
+
+	// F1 in-loop pin (LGM): Remove has no lookupTarget pre-check, so the
+	// per-member catch is the only target protection — a non-not-found
+	// throw for the target member must refuse with target_lookup_failed
+	// (member_sid/member_name context) before Remove-LocalGroupMember.
+	lgmInLoop := la645Case{
+		name:            "inloop-target-lookup-failure-fail-closed",
+		op:              "remove",
+		targetSID:       aliceSID,
+		members:         []la645MemberFixture{aliceMember, bobMember},
+		users:           []la645UserFixture{aliceUser, bobUser},
+		userThrows:      map[string]string{aliceSID: "The RPC server is unavailable."},
+		wantKind:        "last_administrator",
+		wantReason:      "target_lookup_failed",
+		checkEnabled:    true,
+		wantEnabled:     "",
+		checkUnresolved: true,
+		wantUnresolved:  "",
+		wantMsg:         []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+		wantCtx:         map[string]string{"ctx_member_sid": aliceSID, "ctx_member_name": "alice"},
+	}
+	t.Run("remove/"+lgmInLoop.name, func(t *testing.T) {
+		fragment := la645CaptureFragment(t, "remove", lgmInLoop.targetSID)
+		la645Assert(t, la645RunCase(t, pwshPath, fragment, lgmInLoop), lgmInLoop)
+	})
+
+	// C3: RID 500 (built-in Administrator) counts like any enabled local
+	// administrator on the Disable path — refused while sole, proceeds
+	// when another enabled local administrator remains.
+	rid500Cases := []la645Case{
+		{
+			name:            "rid500-sole-admin-refused",
+			op:              "disable",
+			targetSID:       admin500SID,
+			members:         []la645MemberFixture{{sid: admin500SID, name: "Administrator", source: "Local", objectClass: "User"}},
+			users:           []la645UserFixture{{sid: admin500SID, name: "Administrator", enabled: true}},
+			wantKind:        "last_administrator",
+			wantReason:      "sole_enabled_administrator",
+			checkEnabled:    true,
+			wantEnabled:     "1",
+			checkUnresolved: true,
+			wantUnresolved:  "0",
+			wantMsg:         []string{"'Administrator'", admin500SID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
+		},
+		{
+			name:        "rid500-with-other-admin-proceeds",
+			op:          "disable",
+			targetSID:   admin500SID,
+			members:     []la645MemberFixture{{sid: admin500SID, name: "Administrator", source: "Local", objectClass: "User"}, bobMember},
+			users:       []la645UserFixture{{sid: admin500SID, name: "Administrator", enabled: true}, bobUser},
+			wantMutated: true,
+		},
+	}
+	for _, tc := range rid500Cases {
+		t.Run(tc.op+"/"+tc.name, func(t *testing.T) {
+			fragment := la645CaptureFragment(t, tc.op, tc.targetSID)
+			la645Assert(t, la645RunCase(t, pwshPath, fragment, tc), tc)
+		})
+	}
+}
+
+// la645Assert checks one harness RESULT map against its case expectations:
+// mutation reachability is the core assertion (refused cases must never
+// reach the sentinel that stands for the mutating cmdlet).
+func la645Assert(t *testing.T, got map[string]string, tc la645Case) {
+	t.Helper()
+	mutated := strings.EqualFold(got["mutated"], "true")
+	if mutated != tc.wantMutated {
+		t.Errorf("mutated = %v (%q), want %v; result: %v", mutated, got["mutated"], tc.wantMutated, got)
+	}
+	if got["kind"] != tc.wantKind {
+		t.Errorf("kind = %q, want %q; result: %v", got["kind"], tc.wantKind, got)
+	}
+	if tc.wantKind != "" {
+		if got["reason"] != tc.wantReason {
+			t.Errorf("reason = %q, want %q; result: %v", got["reason"], tc.wantReason, got)
+		}
+		if got["group_sid"] != administratorsGroupSID {
+			t.Errorf("group_sid = %q, want %q; result: %v", got["group_sid"], administratorsGroupSID, got)
+		}
+		if got["group_name"] != "Administrators" {
+			t.Errorf("group_name = %q, want %q; result: %v", got["group_name"], "Administrators", got)
+		}
+	}
+	if tc.checkEnabled && got["enabled"] != tc.wantEnabled {
+		t.Errorf("enabled_administrator_count = %q, want %q; result: %v", got["enabled"], tc.wantEnabled, got)
+	}
+	if tc.checkUnresolved && got["unresolved"] != tc.wantUnresolved {
+		t.Errorf("unresolved_member_count = %q, want %q; result: %v", got["unresolved"], tc.wantUnresolved, got)
+	}
+	for key, want := range tc.wantCtx {
+		if got[key] != want {
+			t.Errorf("ctx %s = %q, want %q; result: %v", key, got[key], want, got)
+		}
+	}
+	for _, want := range tc.wantMsg {
+		if !strings.Contains(got["msg"], want) {
+			t.Errorf("msg missing %q: %q", want, got["msg"])
+		}
+	}
+	for _, want := range tc.wantUnresolvedList {
+		if !strings.Contains(got["unresolved_list"], want) {
+			t.Errorf("unresolved_members missing %q: %q", want, got["unresolved_list"])
+		}
+	}
+	for _, absent := range tc.wantUnresolvedAbsent {
+		if strings.Contains(got["unresolved_list"], absent) {
+			t.Errorf("unresolved_members must not contain %q: %q", absent, got["unresolved_list"])
+		}
 	}
 }
