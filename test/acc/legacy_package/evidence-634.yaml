@@ -1,240 +1,45 @@
 issue: 634
 resource: windows_legacy_package
 tier: A
-tested_commit: 1bba55fcbd6490ae1b9a43f15e517f4f9d039f9d
-branch: fix/issue-634-2612291524
-run_id: "2612291637"
+tested_commit: 65c305079362da3a61eddecf58692cd37acc8898
+branch: fix/issue-634-2701010259
+run_id: "2701010418"
 lab:
   controller: LAB 201 (172.18.122.201)
-  target: LAB 202 (172.18.122.202, LAB-WIN-01)
-  target_os: "Windows Server 2025, PowerShell 5.1"
-  terraform_version: null
+  target: LAB 203 (172.18.122.203)
+  target_os: "Windows Server 2025 Standard (build 26100.33438), PowerShell 5.1.26100.33438"
+  terraform_version: "1.16.5"
 scenarios:
-  - {id: 01-c2-wo-delivery-state-clean, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false, attempt: 2}
-  - {id: 02-c4-rotation-version-bump, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
-  - {id: 03-c4-noop-value-only, criterion: C4, status: pass, verified_on_202: true, verified_on_203: false}
-  - {id: 04-lifecycle-guard-plain-exe, criterion: guard-lifecycle, status: pass, verified_on_202: true, verified_on_203: false}
-  - {id: 05-idempotence-guard-wo, criterion: guard-idempotence, status: pass, verified_on_202: true, verified_on_203: false}
-  - {id: 06-merge-restore-extract, criterion: C2, status: pass, verified_on_202: true, verified_on_203: false, attempt: 8}
+  - {id: 01-c2-msi-wo-delivery-state-clean, criterion: C2, status: infra_error, verified_on_203: true}
+  - {id: 02-c2-exe-wo-delivery-state-clean, criterion: C2, status: pass, verified_on_203: true}
+  - {id: 03-c4-rotation-version-bump, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 04-c4-noop-value-only, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 05-c4-msi-rotation-version-bump, criterion: C4, status: infra_error, verified_on_203: true}
+  - {id: 06-lifecycle-guard-plain-exe, criterion: guard-lifecycle, status: pass, verified_on_203: true}
+  - {id: 07-idempotence-guard-wo, criterion: guard-idempotence, status: pass, verified_on_203: true}
+  - {id: 08-datasource-guard, criterion: guard-datasource, status: pass, verified_on_203: true}
+  - {id: 09-negative-wo-validators, criterion: guard-negative-validators, status: pass, verified_on_203: true}
 criteria:
   - id: C2
     text: "Schema test: windows_legacy_package exposes environment_wo/environment_wo_version; a secret passed only via environment_wo does not appear in state, and the installer process still receives it."
     tier: A
     verdict: not_proven
-    proof: >-
-      Legacy_package aspect only, and only the MSI-engine leg is missing (see
-      below); the EXE leg is live-proven but does not by itself prove the
-      engine-agnostic criterion for a resource whose installer_type is
-      msi|exe. EXE leg (proven, not the verdict basis alone): scenario
-      01-c2-wo-delivery-state-clean (run_report.yaml final attempt: status
-      pass, verified_on_202 true, verified_on_203 false, LAB 202 exact)
-      built a csc.exe fixture EXE on LAB 202 and applied plain environment
-      literals plus environment_wo/environment_wo_version=1 canaries fed
-      only via TF_VAR_* on stdin: external#4 WO_MATCH=True
-      SHARED_MATCH=True PLAIN_MATCH=True WO_PRESENT=True (the installer
-      child process received the WO canary, the plain literal, and the
-      WO value winning on the shared key; only SHA256 hashes were ever
-      compared/printed); external#5 on LAB 201 CANARY_IN_STATE=False
-      SHARED_IN_STATE=False WO_NULL=True VERSION_OK=True PLAIN_OK=True
-      SHARED_PLAIN_KEPT=True STATE-CHECK-OK 01 post-apply (raw
-      terraform.tfstate contains neither canary, environment_wo is null
-      in state, plain persists by design); refresh plan#6
-      detailed_exitcode 0 and external#7 repeats CANARY_IN_STATE=False
-      WO_NULL=True post-refresh; destroy external#9 HOST_ENTRY_ABSENT=True;
-      leak sweeps SWEEP202_LEAK=False and SWEEP_STATE_LOG_LEAK=False
-      SWEEP_SHOW_PRESENT=False. Supporting segment leg: scenario
-      06-merge-restore-extract rerun (pass, verified_on_202 true) executed
-      the sha256-pinned verbatim merge segment
-      (internal/winclient/legacy_package.go:874-901, EXTRACT_HASH_OK=True)
-      on LAB 202 with MERGE_WO_DELIVERED=True MERGE_SHARED_DELIVERED=True
-      MERGE_PLAIN_DELIVERED=True. Schema half corroborated by passing
-      tests in test_report.yaml (status pass, 5202 passed / 0 failed)
-      listed under C2: TestLegacyPackageEnvironmentWO_SchemaFlags in
-      internal/provider/resource_windows_legacy_package_secret_test.go
-      (environment_wo is Optional+Sensitive+WriteOnly, not Computed, with
-      a RequiresReplace plan modifier and AlsoRequires(environment_wo_version);
-      environment_wo_version is the Optional companion) and
-      TestLegacyPackageEnvironmentWO_WithoutVersionRejected in the same
-      file, plus TestLPCreate_ForwardsEnvironmentWO and
-      TestLPCreateScript_EnvironmentWOMergedOverPlain in
-      internal/winclient/legacy_package_secret_test.go (stdin forwarding
-      and merge script text). MISSING (why not_proven): no scenario
-      executed installer_type=msi. LAB 202 has msiexec.exe but no MSI
-      authoring tool (no WiX / `where wix` not found; scenarios.yaml
-      feasibility/msi_note in the run dir), so no disposable MSI fixture
-      was built or run, and delivery of environment_wo to an MSI install
-      (msiexec / Windows Installer service process, where environment
-      inheritance is not the same observable behaviour as a Start-Process
-      EXE child) is asserted by nothing but script-text pins, which prove
-      script text only. Scenario 06's pinned-segment execution in a
-      PowerShell child likewise does not prove msiexec-service delivery.
-      Missing evidence: a live MSI-engine scenario (valid throwaway MSI
-      fixture whose install records the environment it receives) or a
-      cited CI acceptance run executing that leg, asserting both receipt
-      by the MSI installer and absence of the _wo secret from raw state.
-      Additional honest caveat, not counted as the C2 core basis: the
-      scenario 06 bad-key leg is not lab-proven for its error kind (see
-      notes) — BADKEY_THREW_UNCAUGHT=True with
-      BADKEY_EMIT_INVALID_PARAMETER=False on the rerun, and the
-      scenario gate asserts only BADKEY_NO_LEAK=True. That leg is
-      unreachable through live Terraform config
-      (legacyPackageEnvironmentKeyValidator rejects '=' keys at plan), so
-      it is defence-in-depth only and is not relied on for any verdict.
+    proof: 'EXE leg proven, MSI leg missing, so the criterion as a whole is not_proven. Scenario 02-c2-exe-wo-delivery-state-clean (pass, verified_on_203 true) proves the installer_type=exe path on LAB 203: apply exit 0 with leaked=False, host-check and raw-state-scan external steps exit 0 (the scenario scripts in scenarios.yaml throw on any failed hash/state token, and assert environment_wo null with version 1 and neither canary in raw tfstate), refreshed plan detailed_exit=0, destroy clean. Schema and forwarding half corroborated by passing unit tests in test_report.yaml: TestLegacyPackageEnvironmentWO_SchemaFlags and TestLegacyPackageCreate_EnvironmentWOForwardedNotPersisted in internal/provider/resource_windows_legacy_package_secret_test.go. Missing proof: the installer_type=msi leg, scenario 01-c2-msi-wo-delivery-state-clean, ended infra_error before any assertion ran. The throwaway WiX MSI built successfully on LAB 201 (BUILD-OK, 32768 bytes) and scp 201 to local temp succeeded, but the runner-side scp local to LAB 203 failed immediately with rc=255 "Connection closed" (600s ceiling not reached); no terraform apply ran, so the MSI assertions (immediate custom-action host environment hash match on 203, raw tfstate canary absence) were NOT reached and NOT waived, as recorded verbatim in the run_report.yaml failure excerpt. The resource supports both installer_type values and the criterion text is engine-agnostic ("the installer process still receives it"), and the scenario design gates the MSI leg explicitly, including the documented deferred-context boundary; an EXE pass therefore cannot be upgraded into MSI delivery proof. Needed: a rerun of scenario 01 with a working upload path asserting immediate-context delivery hashes and raw-state absence on LAB 203 (or a cited CI acceptance run executing installer_type=msi with environment_wo). Script-text pins in test_report.yaml prove script text only and are not relied on.'
   - id: C4
     text: "Rotation works via the version token for both new _wo surfaces (bump version + new value applies the new secret; changing only the _wo value without the version is a documented no-op)."
     tier: A
-    verdict: proven_lab
-    proof: >-
-      Legacy_package leg only (the registry_value leg of C4 is judged in
-      its separate per-resource evidence file; for this resource a version
-      bump forces replacement, mirroring install_args_wo_version, because
-      Update never reruns the installer). Bump leg: scenario
-      02-c4-rotation-version-bump (pass, verified_on_202 true,
-      verified_on_203 false) applied environment_wo canaries v1 at
-      environment_wo_version=1 (external#4 WO_MATCH=True SHARED_MATCH=True
-      RUNS_LINES=1; external#5 CANARY_IN_STATE=False VERSION=1
-      STATE_ID_CAPTURED=True), then bumped the version to 2 with distinct
-      v2 canaries via TF_VAR_* on stdin: plan#6 detailed_exitcode 2
-      LOG_REPLACED_TEXT=True ("must be replaced"), apply#7 exit 0 with
-      replacement, external#8 WO_MATCH=True SHARED_MATCH=True
-      WO_OLD_PRESENT=False RUNS_COUNT_OK=True RUNS_LINES=2 FIRST_IS_OLD=True
-      LAST_IS_NEW=True (installer reran and received v2, not v1; the
-      runs.log gained a second install line), external#9
-      CANARY_IN_STATE=False PREV_CANARY_IN_STATE=False SHARED_IN_STATE=False
-      WO_NULL=True VERSION_OK=True PLAIN_OK=True ID_OK=True
-      STATE-CHECK-OK 02 post-rotation, refresh plan#10 detailed_exitcode 0;
-      leak sweeps clean. No-op leg: scenario 03-c4-noop-value-only (pass,
-      verified_on_202 true, verified_on_203 false) applied v1 at version 1
-      (RUNS_LINES=1), then changed only the env-fed _wo values to distinct
-      v3 canaries with config and environment_wo_version untouched:
-      plan#5 detailed_exitcode 0 LOG_NO_CHANGES=True, apply#6 exit 0
-      LOG_NO_CHANGES=True, external#7 WO_MATCH=True (still v1)
-      WO_OLD_PRESENT=False (v3 never written) RUNS_COUNT_OK=True
-      RUNS_LINES=1 (installer NOT rerun), external#8 CANARY_IN_STATE=False
-      PREV_CANARY_IN_STATE=False WO_NULL=True VERSION_OK=True
-      STATE-CHECK-OK 03 post-noop. The documented semantics are also
-      asserted in the schema descriptions (environment_wo documents
-      bump=replacement and value-only=no-op) by
-      TestLegacyPackageEnvironmentWO_SchemaFlags and
-      TestLegacyPackageEnvironmentWO_DescriptionsDocumentExposureAndFirstSet
-      in test_report.yaml C4/C5 lists (pass).
+    verdict: not_proven
+    proof: 'windows_legacy_package leg; EXE legs proven, MSI bump leg missing, so this slice of C4 is not_proven (the registry_value leg is proven_lab in evidence-registry_value.yaml). Scenario 03-c4-rotation-version-bump (pass, verified_on_203 true, installer_type=exe) proves bump rotation on LAB 203: v1 apply plus host hash check, bumped plan TF_EXIT=2 expecting "must be replaced", apply exit 0, post-rotation host check and state scan exit 0, refreshed plan detailed_exit=0, all with leaked=False. Scenario 04-c4-noop-value-only (pass, verified_on_203 true, exe) proves the documented no-op: value-only change gives plan detailed_exit=0 and apply with "No changes", host still records the v1 environment. Missing proof: scenario 05-c4-msi-rotation-version-bump (installer_type=msi) ended infra_error at the same runner-side scp local-to-203 rc=255 "Connection closed" transport failure as scenario 01; the MSI built on LAB 201 but no terraform apply ran, so MSI bump delivery of the rotated secret was NOT reached and NOT waived. Needed: a rerun of scenario 05 asserting the rotated environment reaches the msiexec immediate context and stays absent from raw state on LAB 203 (or a cited CI acceptance run covering the msi bump leg).'
   - id: C5
     text: "Docs/schema descriptions for the plain attributes state that values persist in state and point to the _wo alternative."
-    tier: B
+    tier: C
     verdict: proven_unit
-    proof: >-
-      Legacy_package aspect only. The core is deterministic provider-side
-      description text, asserted directly by a passing test listed under
-      C5 in test_report.yaml (status pass, 5202 passed / 0 failed):
-      TestLegacyPackageEnvironmentWO_SchemaFlags in
-      internal/provider/resource_windows_legacy_package_secret_test.go
-      (lines 258-271) requires the plain `environment` Description +
-      MarkdownDescription to contain "persist in state" and to name
-      `environment_wo`. The same text is present at the tested commit in
-      the schema (internal/provider/resource_windows_legacy_package.go:498-501:
-      "Sensitive only masks display — values persist in state. For secrets
-      ... use environment_wo with environment_wo_version ... never
-      persisted in state") and in the generated docs
-      (docs/resources/legacy_package.md:170, the same warning on the plain
-      environment attribute, with environment_wo/environment_wo_version
-      documented on lines 171-178). No Windows behaviour is asserted by
-      this criterion, so proven_unit on the directly asserted description
-      text (schema code, passing test and generated docs in the diff) is
-      the correct proof form; no lab scenario is relied on for C5.
-      Corroboration in the same test_report C5 list:
-      TestLegacyPackageEnvironmentWO_DescriptionsDocumentExposureAndFirstSet
-      asserts the related environment_wo / environment_wo_version text.
+    proof: 'windows_legacy_package aspect. Passing test listed under C5 in test_report.yaml (status pass, 5531 passed / 0 failed): TestLegacyPackageEnvironmentWO_SchemaFlags in internal/provider/resource_windows_legacy_package_secret_test.go asserts the plain environment description states the value persists in state and points to environment_wo, alongside the environment_wo / environment_wo_version schema flags. Deterministic description text, so proven_unit is the correct proof form for this tier-C aspect; no lab scenario is relied on for C5.'
 closes_allowed: false
 leftovers: []
 notes:
-  - >-
-    Slice scope and closes_allowed: this file judges only the
-    legacy_package aspects of C2, C4 and C5. closes_allowed is false for
-    this file solely because the MSI-engine leg of C2 is not_proven (Tier
-    A requires proven_lab or proven_ci; a unit/script pin alone leaves it
-    not_proven however green, and a documented-but-infeasible MSI leg
-    proves nothing). The EXE leg of C2, both legacy legs of C4, and the
-    legacy aspect of C5 are proven as recorded above. The issue-level
-    verdict for #634 aggregates the separate per-resource evidence files
-    (windows_registry_value, windows_file and windows_powershell_profile
-    slices, including C1, C3 and their C5 aspects); this file alone does
-    not authorise Closes #634, and the legacy aspect must use Refs #634
-    until an MSI-engine live leg (or a cited CI run executing it) proves
-    C2 for installer_type=msi.
-  - >-
-    Target deviation recorded verbatim: acc-lab.md pins LAB 203 as the
-    default target, but criteria.yaml constraints and the conductor brief
-    pinned LAB 202 (172.18.122.202, LAB-WIN-01) exact for #634.
-    run_report.yaml records verified_on_202 true and verified_on_203
-    false for scenarios 01-06, reproduced verbatim in the scenarios list
-    above. No verification on LAB 203 is claimed. target_os is
-    "Windows Server 2025, PowerShell 5.1" from the target line of
-    scenarios.yaml in the run dir; run_report.yaml records no build
-    number and none is claimed. terraform_version is null because no
-    Terraform version is recorded in run_report.yaml or its logs and
-    none is invented here.
-  - >-
-    Attempt transparency from run_report.yaml attempts: 01-c2 failed
-    attempt 1 and passed attempt 2 — attempt 1 was a runner transport
-    failure at the fixture-build external step (driver-01.out external#2
-    exit=1, no BUILD-OK, no provider behaviour involved) and is
-    superseded by the attempt-2 pass; no provider change is claimed
-    between attempts. 02/03/04/05 passed on their single attempts.
-    06-merge-restore-extract failed attempt 7 as a harness
-    scenario_error (findings.yaml F01: scenario 06 step 1 built an
-    unterminated -LiteralPath string, child ParserError before any
-    MERGE_/BADKEY_ token; EXTRACT_HASH_OK=True only, exonerating the
-    sha256-pinned provider segment) and passed on rerun attempt 8 after
-    the harness-only fix; findings.yaml F01 is classified
-    scenario_error, not a provider bug, and is superseded by the rerun.
-    Final run_report summary: 6 total, 6 pass, 0 fail, 0 infra_error,
-    0 scenario_error; cleanup done, remaining [], LAB_DIR on LAB 201
-    (C:\lab\terraform-windows-test\acc\legacy_package\2612291637)
-    removed and verified absent, LAB 202 fixture root
-    C:\lab\tfacc2612291637 removed and verified absent, 0 uninstall
-    registry hits post-cleanup across both hives, leftovers [] in every
-    scenario.
-  - >-
-    Scenario 06 rerun nuance, recorded honestly: the passing rerun
-    printed EXTRACT_HASH_OK=True MERGE_WO_DELIVERED=True
-    MERGE_SHARED_DELIVERED=True MERGE_PLAIN_DELIVERED=True
-    RESTORED_AFTER_EXEC_MIMICED=True (the post-exec restore at
-    legacy_package.go:912 is outside the pinned extract, so the harness
-    mimics it by clearing the keys), but for the bad-key case it printed
-    BADKEY_EMIT_INVALID_PARAMETER=False BADKEY_THREW_UNCAUGHT=True
-    BADKEY_NO_LEAK=True LEAK_DETECTED=False, followed by
-    SESSION_CLEAN=True in step 2. The scenario gate (scenarios.yaml
-    lines 1277-1281) asserts the MERGE_* tokens, the mimicked restore
-    and BADKEY_NO_LEAK only; it does not assert the captured Emit-Err
-    kind or the absence of an uncaught throw. Therefore the observed
-    no-leak (restore effective on that rerun) is lab-supported, but a
-    clean invalid_parameter emission on the bad-key path is NOT
-    lab-proven — on the contrary the extract threw uncaught before
-    Emit-Err captured the kind. This leg is unreachable via live applies
-    (legacyPackageEnvironmentKeyValidator rejects empty/'=' keys at
-    plan; TestLegacyPackageEnvironmentKeyValidator is unit-proven and
-    TestLPCreateScript_EnvironmentSetLoopRestoresOnFailure pins the
-    restore script text only), and no numbered criterion above relies
-    on the bad-key error kind.
-  - >-
-    MSI-leg infeasibility detail (why the leg is missing rather than
-    waived): per scenarios.yaml feasibility in the run dir, LAB 202 has
-    C:\Windows\System32\msiexec.exe but `where wix` returns not-found
-    and no other MSI authoring tool is present, so a valid disposable
-    MSI fixture could not be authored in-lab; installer_type=msi was
-    therefore never executed. The fix's merge segment
-    (legacy_package.go:874-901) precedes the single Invoke-LpProcess
-    dispatch (line 905) shared by $exe='msiexec.exe' (line 807) and the
-    EXE path (line 812), which is why the EXE live leg plus the pinned
-    segment are recorded as proven for EXE above — but what environment
-    an MSI install actually receives through the Windows Installer
-    service is Windows behaviour outside that shared PowerShell text,
-    so it is graded not_proven rather than inferred.
-  - >-
-    No CI_RUN was supplied for this slice, so no proven_ci verdict is
-    used. Guard scenarios 04-lifecycle-guard-plain-exe (plain EXE
-    lifecycle without _wo: PLAIN_PERSISTED=True WO_NULL=True
-    VERSION_NULL=True) and 05-idempotence-guard-wo (repeated
-    plan/apply empty in _wo mode, RUNS_LINES=1, state clean
-    post-refresh) are supporting lifecycle/idempotence evidence only
-    and are not relied on as proof for any numbered criterion.
+  - 'Slice scope: closes_allowed false in this file. C5 (legacy aspect) is proven_unit, but C2 and the legacy_package leg of C4 are not_proven solely because the two installer_type=msi scenarios (01 and 05) died at the upload transport step before any assertion ran. The issue-level closes_allowed for #634 aggregates all per-resource files and is therefore false; the PR must use Refs #634, never Closes #634, until the MSI legs are rerun green.'
+  - 'Honest leg accounting: the 7 passing scenarios (02 EXE delivery, 03 EXE bump, 04 no-op, 06/07/08/09 guards) are real LAB 203 proof for the EXE engine and are not discounted; they simply do not assert the msiexec engine path, whose immediate/deferred custom-action environment semantics differ by design (see scenarios.yaml analysis). No assertion was waived in either infra_error leg.'
+  - 'Diff vs main (ae0b827..65c3050) is test-only: three provider test files added or extended, no production file changed on this branch. The Go implementation under test is the main code at the tested commit, including the previously merged #634 implementation; the lab binary was built from commit 65c3050 as recorded in run_report.yaml.'
+  - 'Attempt transparency from run_report.yaml: attempt 1 passed 6 scenarios; attempt 2 (after scenario fixes for the WiX Media element and the datasource depends_on) passed 08 and left 01/05 infra_error on nested 201-to-203 ssh timeouts; attempt 3 restructured the flow (build-only on 201, runner-side upload) and both MSI legs still failed at the local-to-203 scp rc=255 step, after which transport retries stopped per orchestrator instruction. Final summary 7 pass / 0 fail / 2 infra_error. Cleanup done: no tfacc-2701010418 ARP entries on 203, fixture dirs absent after cleanup, no ssh/terraform processes left on 201; every scenario records leftovers [].'
+  - 'No findings.yaml exists for this slice and no provider bug was found (the failures are transport infra_error, not provider behaviour). No CI_RUN was supplied, so no proven_ci verdict is used. Prior LAB 202 evidence files on main are superseded context only and are not proof for these verdicts. Lab metadata comes from the preflight REPORT.md in this run directory (LAB 201 Terraform v1.16.5; LAB 203 Windows Server 2025 Standard build 26100.33438, PowerShell 5.1.26100.33438).'

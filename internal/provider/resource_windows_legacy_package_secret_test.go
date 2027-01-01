@@ -651,3 +651,180 @@ func TestLegacyPackageEnvironmentWO_DescriptionsDocumentExposureAndFirstSet(t *t
 		}
 	}
 }
+
+// #634 C4 probe: the documented first-set and removal ForceNew semantics
+// are behavioural, not just description text. Setting
+// environment_wo_version for the first time (null state -> 1, which is
+// also the first apply after import, since import seeds no version) and
+// removing it (1 -> null) must both request replacement through the
+// version attribute's plan modifiers, with non-null plan/state raws
+// (RequiresReplace early-returns only on null raws).
+func TestLegacyPackageEnvironmentWOVersion_FirstSetAndRemovalForceNew(t *testing.T) {
+	ctx := context.Background()
+	s := lpSchemaForSecretTest(t)
+
+	verAttr, ok := s.Attributes["environment_wo_version"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatal("environment_wo_version must be an Int64Attribute")
+	}
+	if len(verAttr.PlanModifiers) == 0 {
+		t.Fatal("environment_wo_version must carry a plan modifier")
+	}
+	rawVer := func(version *int64) tftypes.Value {
+		overrides := map[string]tftypes.Value{}
+		if version != nil {
+			overrides["environment_wo_version"] = tftypes.NewValue(tftypes.Number, *version)
+		}
+		return lpStateWith(overrides)
+	}
+	one, two := int64(1), int64(2)
+	for _, tc := range []struct {
+		name        string
+		state, plan *int64
+		wantRR      bool
+	}{
+		{"first set null->1", nil, &one, true},
+		{"removal 1->null", &one, nil, true},
+		{"unchanged null->null", nil, nil, false},
+		{"bump 1->2", &one, &two, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateVal, planVal := types.Int64Null(), types.Int64Null()
+			if tc.state != nil {
+				stateVal = types.Int64Value(*tc.state)
+			}
+			if tc.plan != nil {
+				planVal = types.Int64Value(*tc.plan)
+			}
+			for _, m := range verAttr.PlanModifiers {
+				resp := &planmodifier.Int64Response{PlanValue: planVal}
+				m.PlanModifyInt64(ctx, planmodifier.Int64Request{
+					Path:        path.Root("environment_wo_version"),
+					ConfigValue: planVal,
+					PlanValue:   planVal,
+					StateValue:  stateVal,
+					Config:      tfsdk.Config{Schema: s, Raw: rawVer(tc.plan)},
+					Plan:        tfsdk.Plan{Schema: s, Raw: rawVer(tc.plan)},
+					State:       tfsdk.State{Schema: s, Raw: rawVer(tc.state)},
+				}, resp)
+				if resp.Diagnostics.HasError() {
+					t.Fatalf("modifier diags: %v", resp.Diagnostics)
+				}
+				if resp.RequiresReplace != tc.wantRR {
+					t.Errorf("state=%v plan=%v RequiresReplace=%v, want %v", stateVal, planVal, resp.RequiresReplace, tc.wantRR)
+				}
+			}
+		})
+	}
+}
+
+// #634 C2 probe: environment_wo_version AtLeast(1) is behavioural — 0
+// and negatives are rejected even when environment_wo is present (so
+// the AlsoRequires companion passes and only the floor can fire).
+func TestLegacyPackageEnvironmentWOVersion_AtLeastOneBehavioural(t *testing.T) {
+	ctx := context.Background()
+	s := lpSchemaForSecretTest(t)
+	str := tftypes.String
+	woEnv := tftypes.NewValue(tftypes.Map{ElementType: str}, map[string]tftypes.Value{
+		"SECRET": tftypes.NewValue(str, "canary-env-wo-634"),
+	})
+	cfg := tfsdk.Config{Schema: s, Raw: lpStateWith(map[string]tftypes.Value{
+		"environment_wo": woEnv,
+	})}
+	verAttr, ok := s.Attributes["environment_wo_version"].(schema.Int64Attribute)
+	if !ok {
+		t.Fatal("environment_wo_version must be an Int64Attribute")
+	}
+	run := func(v int64) bool {
+		err := false
+		for _, val := range verAttr.Validators {
+			resp := &validator.Int64Response{}
+			val.ValidateInt64(ctx, validator.Int64Request{
+				Path:           path.Root("environment_wo_version"),
+				PathExpression: path.MatchRoot("environment_wo_version"),
+				ConfigValue:    types.Int64Value(v),
+				Config:         cfg,
+			}, resp)
+			if resp.Diagnostics.HasError() {
+				err = true
+			}
+		}
+		return err
+	}
+	if !run(0) {
+		t.Error("environment_wo_version=0 must be rejected (AtLeast(1))")
+	}
+	if !run(-2) {
+		t.Error("environment_wo_version=-2 must be rejected (AtLeast(1))")
+	}
+	if run(1) {
+		t.Error("environment_wo_version=1 with environment_wo present must pass")
+	}
+}
+
+// lpReadWOClient returns a fixed installed state from Read so the
+// handler-level Read test can assert the #634 state gate. fakeLPClient
+// returns (nil, nil), which Read treats as out-of-band removal.
+type lpReadWOClient struct {
+	fakeLPClient
+	readOut *winclient.LegacyPackageState
+}
+
+func (f *lpReadWOClient) Read(_ context.Context, _ string) (*winclient.LegacyPackageState, error) {
+	return f.readOut, nil
+}
+
+// #634 C2: Read never resurrects environment_wo into state — even a
+// (poisoned) state that somehow carried the write-only map has it
+// nulled on refresh, while environment_wo_version and the plain
+// environment survive untouched.
+func TestLegacyPackageRead_EnvironmentWONulled(t *testing.T) {
+	ctx := context.Background()
+	str := tftypes.String
+	num := tftypes.Number
+	fake := &lpReadWOClient{readOut: &winclient.LegacyPackageState{
+		ID:               "{01234567-89AB-CDEF-0123-456789ABCDEF}",
+		ProductID:        "{01234567-89AB-CDEF-0123-456789ABCDEF}",
+		InstalledVersion: "1.0.0",
+		Installed:        true,
+		InstallDate:      "2026-01-15",
+	}}
+	r := &windowsLegacyPackageResource{lp: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(ctx, resource.SchemaRequest{}, schemaResp)
+
+	raw := lpStateWith(map[string]tftypes.Value{
+		"id":                     tftypes.NewValue(str, "{01234567-89AB-CDEF-0123-456789ABCDEF}"),
+		"name":                   tftypes.NewValue(str, "pkg"),
+		"installer_type":         tftypes.NewValue(str, "msi"),
+		"source_path":            tftypes.NewValue(str, `C:\inst.msi`),
+		"environment":            tftypes.NewValue(tftypes.Map{ElementType: str}, map[string]tftypes.Value{"PLAINONLY": tftypes.NewValue(str, "plain-value")}),
+		"environment_wo":         tftypes.NewValue(tftypes.Map{ElementType: str}, map[string]tftypes.Value{"SECRET": tftypes.NewValue(str, "canary-env-wo-634")}),
+		"environment_wo_version": tftypes.NewValue(num, 1),
+	})
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: raw.Copy()}}
+	r.Read(ctx, resource.ReadRequest{State: tfsdk.State{Schema: schemaResp.Schema, Raw: raw}}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diags: %v", resp.Diagnostics)
+	}
+	var m windowsLegacyPackageModel
+	if d := resp.State.Get(ctx, &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if !m.EnvironmentWO.IsNull() {
+		t.Errorf("Read must null environment_wo in state, got %v", m.EnvironmentWO)
+	}
+	if m.EnvironmentWOVersion.IsNull() || m.EnvironmentWOVersion.ValueInt64() != 1 {
+		t.Errorf("Read must preserve environment_wo_version=1, got %v", m.EnvironmentWOVersion)
+	}
+	var env map[string]string
+	if d := m.Environment.ElementsAs(ctx, &env, false); d.HasError() {
+		t.Fatalf("Environment ElementsAs: %v", d)
+	}
+	if env["PLAINONLY"] != "plain-value" {
+		t.Errorf("Read must preserve the plain environment, got %v", env)
+	}
+	if _, leaked := env["SECRET"]; leaked {
+		t.Errorf("write-only secret must not appear in the plain environment after Read: %v", env)
+	}
+}
