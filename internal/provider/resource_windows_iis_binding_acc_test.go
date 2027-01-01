@@ -22,6 +22,8 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -617,4 +619,338 @@ resource "windows_iis_binding" "ssh" {
 			},
 		},
 	})
+}
+
+// testAccReadIISBindingSslFlagsXML reads one binding's sslFlags attribute
+// directly from applicationHost.config on the target (raw XML, independent
+// of the WebAdministration object model and of any client Read). It
+// returns the parsed attribute value and whether the matching <binding>
+// element exists; a present element whose sslFlags attribute is missing
+// or unparseable reports flags -1 so callers fail loud instead of reading
+// it as 0. Site and bindingInformation are test-owned constants with a
+// safe charset (no quotes or $ sequences), matched exactly like
+// testAccSetIISBindingSslFlags matches them.
+func testAccReadIISBindingSslFlagsXML(ctx context.Context, c *winclient.Client, site, bindingInformation string) (int64, bool, error) {
+	script := fmt.Sprintf(`
+$ErrorActionPreference = 'Stop'
+$cfgPath = Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config'
+[xml]$cfgXml = Get-Content -Path $cfgPath -Raw -ErrorAction Stop
+$siteNode = @($cfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq '%s' }) | Select-Object -First 1
+if (-not $siteNode) {
+  [Console]::Out.WriteLine('TFACC_SSLFLAGS_XML_NOTFOUND')
+} else {
+  $found = $false
+  foreach ($be in @($siteNode.bindings.binding)) {
+    if ([string]$be.protocol -eq 'https' -and [string]$be.bindingInformation -eq '%s') {
+      [Console]::Out.WriteLine('TFACC_SSLFLAGS_XML=' + [string]$be.GetAttribute('sslFlags'))
+      $found = $true
+      break
+    }
+  }
+  if (-not $found) { [Console]::Out.WriteLine('TFACC_SSLFLAGS_XML_NOTFOUND') }
+}
+`, site, bindingInformation)
+	stdout, stderr, err := c.RunPowerShell(ctx, script)
+	if err != nil {
+		return -1, false, fmt.Errorf("read sslFlags from applicationHost.config: %w (stderr: %s)", err, stderr)
+	}
+	if strings.Contains(stdout, "TFACC_SSLFLAGS_XML_NOTFOUND") {
+		return -1, false, nil
+	}
+	m := regexp.MustCompile(`TFACC_SSLFLAGS_XML=(-?\d*)`).FindStringSubmatch(stdout)
+	if m == nil {
+		return -1, false, fmt.Errorf("sslFlags XML marker missing from output %q (stderr: %s)", stdout, stderr)
+	}
+	if m[1] == "" {
+		return -1, true, nil
+	}
+	n, perr := strconv.ParseInt(m[1], 10, 64)
+	if perr != nil {
+		return -1, true, fmt.Errorf("parse sslFlags XML attribute %q: %w", m[1], perr)
+	}
+	return n, true, nil
+}
+
+// testAccNilRequireSNISite is the disposable site of the #632 C3 probe
+// (TestAccWindowsIISBinding_NilRequireSNIPreservesSslFlags); the XML
+// assertion helper below is specific to that probe's single site.
+const testAccNilRequireSNISite = "tfacc-632nil-site"
+
+// testAccAssertIISBindingSslFlagsXML asserts the host
+// applicationHost.config sslFlags attribute of one binding equals want,
+// failing loud with the phase label (never a waived assertion).
+func testAccAssertIISBindingSslFlagsXML(t *testing.T, c *winclient.Client, bindingInformation, phase string, want int64) {
+	t.Helper()
+	const site = testAccNilRequireSNISite
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	got, found, err := testAccReadIISBindingSslFlagsXML(ctx, c, site, bindingInformation)
+	if err != nil {
+		t.Fatalf("%s: read sslFlags XML for %s|https|%s: %v", phase, site, bindingInformation, err)
+	}
+	if !found {
+		t.Fatalf("%s: binding %s|https|%s not found in applicationHost.config, want sslFlags=%d", phase, site, bindingInformation, want)
+	}
+	if got != want {
+		t.Fatalf("%s: host applicationHost.config sslFlags = %d, want %d (binding %s|https|%s)", phase, got, want, site, bindingInformation)
+	}
+}
+
+// testAccReadIISBindingState reads one binding back through winclient and
+// fails loud when the read errors or the binding is missing.
+func testAccReadIISBindingState(t *testing.T, bindings *winclient.IISBindingClient, site, bindingInformation, phase string) *winclient.IISBindingState {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	got, err := bindings.Read(ctx, site, "https", bindingInformation)
+	if err != nil {
+		t.Fatalf("%s: winclient Read binding %s|https|%s: %v", phase, site, bindingInformation, err)
+	}
+	if got == nil {
+		t.Fatalf("%s: winclient Read binding %s|https|%s: not found, want present", phase, site, bindingInformation)
+	}
+	return got
+}
+
+// TestAccWindowsIISBinding_NilRequireSNIPreservesSslFlags — #632 C3 probe:
+// proves C3 ONLY, the winclient-level nil-RequireSNI contract on a real IIS
+// host: Update with RequireSNI=nil leaves SslFlags bit-for-bit unchanged
+// (here sslFlags=3, the SNI bit plus the central-certificate-store bit)
+// across the whole remove+re-add Update script, in both keep mode
+// (CertificateThumbprint=nil) and bind mode (CertificateThumbprint=certB).
+//
+// The Terraform CLI route structurally cannot deliver nil to the winclient
+// (F632-6: a conditional expression resolves to a known value before the
+// Update RPC), so this probe calls the winclient API directly. Every core
+// assertion is on the host itself — the applicationHost.config sslFlags XML
+// attribute and the winclient Read/Update return values — never on
+// Terraform state (no Terraform involved). It proves nothing about
+// provider-layer behaviour; the Terraform-level managed-bit behaviour is
+// covered by TestAccWindowsIISBinding_PreservesUnmanagedSslFlags (#632 C2).
+func TestAccWindowsIISBinding_NilRequireSNIPreservesSslFlags(t *testing.T) {
+	testAccIISBindingPreCheck(t)
+	accEnsureIIS(t)
+
+	certA := testAccCertificateMint(t, "pfx", true)
+	certB := testAccCertificateMint(t, "pfx", true)
+
+	const site = testAccNilRequireSNISite
+	const host = "tfacc-632nil.example.com"
+	const port = 18647
+	bindingInfo := fmt.Sprintf("*:%d:%s", port, host)
+
+	cfg := winclient.Config{Timeout: 60 * time.Second}
+	if err := winclient.ResolveFromEnv(&cfg, nil); err != nil {
+		t.Fatalf("winclient.ResolveFromEnv: %v", err)
+	}
+	if cfg.KnownHostsPath == "" && cfg.HostKey == "" {
+		cfg.InsecureIgnoreHostKey = winclient.BoolPtr(true)
+	}
+	c, err := winclient.New(cfg)
+	if err != nil {
+		t.Fatalf("winclient.New: %v", err)
+	}
+	// Cleanup order (t.Cleanup runs LIFO): the client close registered
+	// here runs after the binding/site deletion registered below and
+	// before the minted certificates' own cleanups (registered earlier
+	// by testAccCertificateMint, so they run last). The deletion runs
+	// even when an assertion fails: t.Fatalf unwinds through cleanups,
+	// it does not skip them.
+	t.Cleanup(func() { _ = c.Close() })
+	sites := winclient.NewIISSiteClient(c)
+	bindings := winclient.NewIISBindingClient(c)
+	// Created-flags gate the cleanup deletions below (R1, and with them
+	// the binding-absence verification): each is set only after the
+	// corresponding winclient Create succeeds, so a failed Create (e.g.
+	// already_exists for a pre-existing object) never deletes a
+	// site/binding this run did not create.
+	var siteCreated, bindingCreated bool
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		if bindingCreated {
+			if err := bindings.Delete(ctx, site, "https", bindingInfo); err != nil {
+				t.Logf("cleanup: delete binding %s|https|%s: %v", site, bindingInfo, err)
+			}
+		}
+		cancel()
+		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Minute)
+		if siteCreated {
+			if err := sites.Delete(ctx, site); err != nil {
+				t.Logf("cleanup: delete site %s: %v", site, err)
+			}
+		}
+		cancel()
+		if bindingCreated {
+			ctx, cancel = context.WithTimeout(context.Background(), 2*time.Minute)
+			got, rerr := bindings.Read(ctx, site, "https", bindingInfo)
+			readProvedAbsent := rerr == nil && got == nil
+			switch {
+			case rerr != nil:
+				t.Logf("cleanup: verify binding %s|https|%s absent: read: %v", site, bindingInfo, rerr)
+			case got != nil:
+				t.Errorf("cleanup: binding %s|https|%s still present after delete (sslFlags=%d)", site, bindingInfo, got.SslFlags)
+			}
+			_, found, xerr := testAccReadIISBindingSslFlagsXML(ctx, c, site, bindingInfo)
+			xmlProvedAbsent := xerr == nil && !found
+			if xerr != nil {
+				t.Logf("cleanup: verify binding %s|https|%s absent in applicationHost.config: %v", site, bindingInfo, xerr)
+			} else if found {
+				t.Errorf("cleanup: binding %s|https|%s still present in applicationHost.config after delete", site, bindingInfo)
+			}
+			// R2: when both channels error, neither could prove the
+			// binding absent — fail loud instead of passing with a
+			// potentially orphaned binding unverified. When at least
+			// one channel positively proves absence this stays
+			// Logf-only; when a channel proves presence the Errorf
+			// above already failed the test, so no duplicate is added.
+			if !readProvedAbsent && !xmlProvedAbsent && rerr != nil && xerr != nil {
+				t.Errorf("cleanup: neither verification channel could prove binding %s|https|%s absent after delete; possible orphan unverified (read: %v; applicationHost.config: %v)", site, bindingInfo, rerr, xerr)
+			}
+			cancel()
+		}
+	})
+
+	callCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 2*time.Minute)
+	}
+
+	// Site + https binding created directly through winclient (a stopped
+	// site with zero bindings is fine; no Terraform state involved).
+	physicalPath := `C:\inetpub\wwwroot`
+	ctx, cancel := callCtx()
+	siteState, err := sites.Create(ctx, winclient.IISSiteInput{
+		Name:     site,
+		Settings: winclient.IISSiteSettings{PhysicalPath: &physicalPath},
+	})
+	cancel()
+	if err != nil {
+		t.Fatalf("create site %s: %v", site, err)
+	}
+	siteCreated = true
+	if siteState == nil {
+		t.Fatalf("create site %s: nil state", site)
+	}
+
+	ctx, cancel = callCtx()
+	created, err := bindings.Create(ctx, winclient.IISBindingInput{
+		SiteName:              site,
+		Protocol:              "https",
+		IPAddress:             "*",
+		Port:                  port,
+		HostHeader:            host,
+		RequireSNI:            winclient.BoolPtr(true),
+		CertificateThumbprint: &certA.Thumbprint,
+	})
+	cancel()
+	if err != nil {
+		t.Fatalf("create https binding %s|https|%s: %v", site, bindingInfo, err)
+	}
+	bindingCreated = true
+	if created == nil {
+		t.Fatalf("create https binding %s|https|%s: nil state, want sslFlags=1", site, bindingInfo)
+	}
+	if created.SslFlags != 1 {
+		t.Fatalf("after create: winclient Create sslFlags = %d, want 1", created.SslFlags)
+	}
+	if !strings.EqualFold(created.CertificateThumbprint, certA.Thumbprint) {
+		t.Fatalf("after create: winclient Create certificateThumbprint = %q, want %q", created.CertificateThumbprint, certA.Thumbprint)
+	}
+	testAccAssertIISBindingSslFlagsXML(t, c, bindingInfo, "after create", 1)
+	if got := testAccReadIISBindingState(t, bindings, site, bindingInfo, "after create"); got.SslFlags != 1 {
+		t.Fatalf("after create: winclient Read sslFlags = %d, want 1", got.SslFlags)
+	}
+
+	// Fixture: sslFlags=3 out-of-band (bit 1 = central certificate store),
+	// the same applicationHost.config XML edit the C2 test uses; the
+	// helper polls the winclient Read until the host reports 3 and fails
+	// loud when it never becomes visible. From here on IIS legitimately
+	// reads certificateHash empty under the CCS bit, so no thumbprint is
+	// asserted from Read in this state.
+	testAccSetIISBindingSslFlags(t, site, bindingInfo, 3)
+	testAccAssertIISBindingSslFlagsXML(t, c, bindingInfo, "after fixture", 3)
+
+	// R3: the fixture helper polled sslFlags=3 through its own fresh
+	// client/session, but the nil legs below run on this probe's older
+	// persistent session (created before the out-of-band XML edit). Poll
+	// this session's own bindings.Read until it also reports SslFlags==3
+	// (bounded, fail loud) so a lagging WebAdministration view cannot make
+	// Update read the pre-edit flags and spuriously rewrite them.
+	pollCtx, pollCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	for {
+		got, rerr := bindings.Read(pollCtx, site, "https", bindingInfo)
+		if rerr == nil && got != nil && got.SslFlags == 3 {
+			break
+		}
+		if pollCtx.Err() != nil {
+			pollCancel()
+			t.Fatalf("sslFlags=3 never became visible through the probe session (last read %+v, err %v) (#632 C3 precondition)", got, rerr)
+		}
+		select {
+		case <-pollCtx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+	pollCancel()
+
+	// Nil-keep leg (whole Update script runs: remove + re-add with
+	// $NewFlags=$OldFlags): returned and host sslFlags must stay 3.
+	ctx, cancel = callCtx()
+	kept, err := bindings.Update(ctx, winclient.IISBindingInput{
+		SiteName:              site,
+		Protocol:              "https",
+		IPAddress:             "*",
+		Port:                  port,
+		HostHeader:            host,
+		RequireSNI:            nil,
+		CertificateThumbprint: nil,
+	})
+	cancel()
+	if err != nil {
+		t.Fatalf("nil-keep Update (RequireSNI=nil, CertificateThumbprint=nil) binding %s|https|%s: %v", site, bindingInfo, err)
+	}
+	if kept == nil {
+		t.Fatalf("nil-keep Update: nil returned state, want sslFlags=3")
+	}
+	if kept.SslFlags != 3 {
+		t.Fatalf("nil-keep Update: returned sslFlags = %d, want 3 bit-for-bit (#632 C3)", kept.SslFlags)
+	}
+	testAccAssertIISBindingSslFlagsXML(t, c, bindingInfo, "after nil-keep update", 3)
+	if got := testAccReadIISBindingState(t, bindings, site, bindingInfo, "after nil-keep update"); got.SslFlags != 3 {
+		t.Fatalf("after nil-keep update: winclient Read sslFlags = %d, want 3", got.SslFlags)
+	}
+
+	// Nil-bind leg: a new certificate is bound while RequireSNI stays
+	// nil; host sslFlags must still be 3 and the returned state must
+	// report the just-bound certificate (CCS read-back projection).
+	ctx, cancel = callCtx()
+	bound, err := bindings.Update(ctx, winclient.IISBindingInput{
+		SiteName:              site,
+		Protocol:              "https",
+		IPAddress:             "*",
+		Port:                  port,
+		HostHeader:            host,
+		RequireSNI:            nil,
+		CertificateThumbprint: &certB.Thumbprint,
+	})
+	cancel()
+	if err != nil {
+		t.Fatalf("nil-bind Update (RequireSNI=nil, CertificateThumbprint=certB) binding %s|https|%s: %v", site, bindingInfo, err)
+	}
+	if bound == nil {
+		t.Fatalf("nil-bind Update: nil returned state, want sslFlags=3")
+	}
+	if bound.SslFlags != 3 {
+		t.Fatalf("nil-bind Update: returned sslFlags = %d, want 3 bit-for-bit (#632 C3)", bound.SslFlags)
+	}
+	if !strings.EqualFold(bound.CertificateThumbprint, certB.Thumbprint) {
+		t.Fatalf("nil-bind Update: returned certificateThumbprint = %q, want %q (CCS read-back projection)", bound.CertificateThumbprint, certB.Thumbprint)
+	}
+	testAccAssertIISBindingSslFlagsXML(t, c, bindingInfo, "after nil-bind update", 3)
+	// Only sslFlags is asserted from this Read: under the CCS bit the
+	// host-read certificateHash is legitimately empty, so the bound
+	// thumbprint is proven by the Update return projection above, never
+	// by asserting (or waiving) the Read thumbprint here.
+	if got := testAccReadIISBindingState(t, bindings, site, bindingInfo, "after nil-bind update"); got.SslFlags != 3 {
+		t.Fatalf("after nil-bind update: winclient Read sslFlags = %d, want 3", got.SslFlags)
+	}
 }
