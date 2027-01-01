@@ -1428,7 +1428,7 @@ func TestLocalUserClient_DisableDelete_LastAdminGuardPrecedesMutation(t *testing
 				"Get-LocalUser -SID $__laMSID",
 				"sole remaining enabled local administrator",
 				"step = 'last_admin_guard'",
-				"unsafe_allow_last_admin_removal = true to proceed anyway",
+				"unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply",
 			} {
 				if !strings.Contains(script, want) {
 					t.Errorf("%s script missing last-admin guard fragment %q", tc.name, want)
@@ -1836,7 +1836,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:     "1",
 			checkUnresolved: true,
 			wantUnresolved:  "0",
-			wantMsg:         []string{"'alice'", aliceSID, "Administrators", administratorsGroupSID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:         []string{"'alice'", aliceSID, "Administrators", administratorsGroupSID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 		},
 		{
 			name:        "second-admin-proceeds",
@@ -1869,7 +1869,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:          "1",
 			checkUnresolved:      true,
 			wantUnresolved:       "3",
-			wantMsg:              []string{"'alice'", aliceSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:              []string{"'alice'", aliceSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 			wantUnresolvedList:   []string{domainSID, nestedSID, orphanSID},
 			wantUnresolvedAbsent: []string{carolSID, aliceSID},
 		},
@@ -1899,7 +1899,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:     "",
 			checkUnresolved: true,
 			wantUnresolved:  "",
-			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 		},
 		{
 			// F1-adjacent narrowing: a generic "... was not found"
@@ -2016,7 +2016,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:     "",
 			checkUnresolved: true,
 			wantUnresolved:  "",
-			wantMsg:         []string{aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:         []string{aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 			wantCtx:         map[string]string{"ctx_sid": aliceSID, "ctx_name": aliceSID},
 		}
 		t.Run(op+"/"+lookupFail.name, func(t *testing.T) {
@@ -2042,7 +2042,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:        "",
 			checkUnresolved:    true,
 			wantUnresolved:     "",
-			wantMsg:            []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:            []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 			wantCtx:            map[string]string{"ctx_sid": aliceSID, "ctx_name": "alice"},
 		}
 		t.Run(op+"/"+inLoop.name, func(t *testing.T) {
@@ -2068,7 +2068,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 		wantEnabled:     "",
 		checkUnresolved: true,
 		wantUnresolved:  "",
-		wantMsg:         []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+		wantMsg:         []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 		wantCtx:         map[string]string{"ctx_member_sid": aliceSID, "ctx_member_name": "alice"},
 	}
 	t.Run("remove/"+lgmInLoop.name, func(t *testing.T) {
@@ -2092,7 +2092,7 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantEnabled:     "1",
 			checkUnresolved: true,
 			wantUnresolved:  "0",
-			wantMsg:         []string{"'Administrator'", admin500SID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantMsg:         []string{"'Administrator'", admin500SID, "sole remaining enabled local administrator", "unsafe_allow_last_admin_removal = true to proceed anyway", "intervening terraform apply"},
 		},
 		{
 			name:        "rid500-with-other-admin-proceeds",
