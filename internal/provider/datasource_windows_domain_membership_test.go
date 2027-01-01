@@ -56,6 +56,10 @@ func (f *fakeDomainMembershipClientDS) Unjoin(_ context.Context, _ winclient.Dom
 	panic("Unjoin not used in data source")
 }
 
+func (f *fakeDomainMembershipClientDS) MoveComputerAccount(_ context.Context, _ winclient.DomainComputerMoveInput) (*winclient.DomainMembershipState, error) {
+	panic("MoveComputerAccount not used in data source")
+}
+
 // ---------------------------------------------------------------------------
 // tftypes helpers
 // ---------------------------------------------------------------------------
@@ -71,6 +75,8 @@ func domainMembershipDSObjType() tftypes.Object {
 		"fqdn":                 tftypes.String,
 		"netbios_domain":       tftypes.String,
 		"domain_role":          tftypes.String,
+		"distinguished_name":   tftypes.String,
+		"ou_path":              tftypes.String,
 		"pending_reboot":       tftypes.Bool,
 		"secure_channel_ok":    tftypes.Bool,
 		"check_secure_channel": tftypes.Bool,
@@ -94,6 +100,8 @@ func domainMembershipDSConfig(checkSecureChannel tftypes.Value) tfsdk.Config {
 			"fqdn":                 tftypes.NewValue(tftypes.String, nil),
 			"netbios_domain":       tftypes.NewValue(tftypes.String, nil),
 			"domain_role":          tftypes.NewValue(tftypes.String, nil),
+			"distinguished_name":   tftypes.NewValue(tftypes.String, nil),
+			"ou_path":              tftypes.NewValue(tftypes.String, nil),
 			"pending_reboot":       tftypes.NewValue(tftypes.Bool, nil),
 			"secure_channel_ok":    tftypes.NewValue(tftypes.Bool, nil),
 			"check_secure_channel": checkSecureChannel,
@@ -136,6 +144,7 @@ func TestDomainMembershipDSSchema_AllAttributes(t *testing.T) {
 	want := []string{
 		"id", "part_of_domain", "domain", "workgroup", "computer_name",
 		"dns_host_name", "fqdn", "netbios_domain", "domain_role",
+		"distinguished_name", "ou_path",
 		"pending_reboot", "secure_channel_ok", "check_secure_channel",
 		"timeouts",
 	}
@@ -225,6 +234,25 @@ func TestDomainMembershipDSSchema_CheckSecureChannelDefault(t *testing.T) {
 	}
 }
 
+// TestDomainMembershipDSSchema_DNAttrsComputedOnly pins the #646
+// data-source projection shape: distinguished_name and ou_path are
+// Computed-only (observed, never configured).
+func TestDomainMembershipDSSchema_DNAttrsComputedOnly(t *testing.T) {
+	d := &windowsDomainMembershipDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	for _, name := range []string{"distinguished_name", "ou_path"} {
+		sa, ok := resp.Schema.Attributes[name].(dsschema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s must be a StringAttribute, got %T", name, resp.Schema.Attributes[name])
+		}
+		if !sa.Computed || sa.Optional || sa.Required {
+			t.Errorf("%s must be Computed-only, got Computed=%v Optional=%v Required=%v",
+				name, sa.Computed, sa.Optional, sa.Required)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -265,15 +293,18 @@ func TestDomainMembershipDSConfigure_CorrectType(t *testing.T) {
 
 func joinedDMState() *winclient.DomainMembershipState {
 	return &winclient.DomainMembershipState{
-		Domain:          "corp.example.com",
-		PartOfDomain:    true,
-		ComputerName:    "WIN01",
-		DNSHostName:     "win01.corp.example.com",
-		NetBIOSDomain:   "CORP",
-		DomainRole:      "MemberServer",
-		MachineID:       "machine-guid-123",
-		PendingReboot:   false,
-		SecureChannelOk: true,
+		Domain:                    "corp.example.com",
+		PartOfDomain:              true,
+		ComputerName:              "WIN01",
+		DNSHostName:               "win01.corp.example.com",
+		NetBIOSDomain:             "CORP",
+		DomainRole:                "MemberServer",
+		MachineID:                 "machine-guid-123",
+		PendingReboot:             false,
+		SecureChannelOk:           true,
+		ComputerDistinguishedName: `CN=WIN01,OU=Servers,DC=corp,DC=example,DC=com`,
+		OUPath:                    "OU=Servers,DC=corp,DC=example,DC=com",
+		OUPathKnown:               true,
 	}
 }
 
@@ -316,6 +347,12 @@ func TestDomainMembershipDSRead_Joined(t *testing.T) {
 	}
 	if state.DomainRole.ValueString() != "MemberServer" {
 		t.Errorf("DomainRole = %q", state.DomainRole.ValueString())
+	}
+	if state.DistinguishedName.ValueString() != "CN=WIN01,OU=Servers,DC=corp,DC=example,DC=com" {
+		t.Errorf("DistinguishedName = %q, want computer DN (#646)", state.DistinguishedName.ValueString())
+	}
+	if state.OUPath.ValueString() != "OU=Servers,DC=corp,DC=example,DC=com" {
+		t.Errorf("OUPath = %q, want parent DN (#646)", state.OUPath.ValueString())
 	}
 	if state.SecureChannelOk.IsNull() || !state.SecureChannelOk.ValueBool() {
 		t.Errorf("SecureChannelOk should be true, got null=%v", state.SecureChannelOk.IsNull())
@@ -365,6 +402,14 @@ func TestDomainMembershipDSRead_Workgroup(t *testing.T) {
 	}
 	if state.NetBIOSDomain.ValueString() != "" {
 		t.Errorf("NetBIOSDomain = %q, want empty when not joined", state.NetBIOSDomain.ValueString())
+	}
+	// #646: a workgroup host has no computer account, so both AD
+	// location attributes are empty (never a stale/projected DN).
+	if state.DistinguishedName.ValueString() != "" {
+		t.Errorf("DistinguishedName = %q, want empty for a workgroup host", state.DistinguishedName.ValueString())
+	}
+	if state.OUPath.ValueString() != "" {
+		t.Errorf("OUPath = %q, want empty for a workgroup host", state.OUPath.ValueString())
 	}
 	if state.DomainRole.ValueString() != "StandaloneWorkstation" {
 		t.Errorf("DomainRole = %q", state.DomainRole.ValueString())
@@ -446,6 +491,26 @@ func TestDomainMembershipDSRead_Error(t *testing.T) {
 	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error from read failure")
+	}
+}
+
+// TestDomainMembershipDSRead_ADUnavailableFailsLoud pins the typed
+// failure leg of the #646 DS projection: a joined host whose AD read
+// fails (ad_unavailable) surfaces the kind in the diagnostic instead
+// of reporting an empty distinguished_name/ou_path.
+func TestDomainMembershipDSRead_ADUnavailableFailsLoud(t *testing.T) {
+	d := &windowsDomainMembershipDataSource{dm: &fakeDomainMembershipClientDS{
+		readErr: winclient.NewDomainMembershipError(
+			winclient.DomainMembershipErrorADUnavailable, "DC unreachable", nil, nil),
+	}}
+	cfg := domainMembershipDSNullConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic from AD read failure")
+	}
+	if !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "ad_unavailable") {
+		t.Errorf("diagnostic must carry the typed kind: %s", resp.Diagnostics.Errors()[0].Detail())
 	}
 }
 

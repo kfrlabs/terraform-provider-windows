@@ -2,9 +2,9 @@
 //
 // Singleton data source — no lookup keys. Reads the current domain-membership
 // state of the remote Windows host (join state, DNS/NetBIOS domain names,
-// workgroup, computer/DNS-host names, domain role, reboot flag,
-// secure-channel result, machine ID). Write-only resource attributes (the
-// join credential) are absent from this data source.
+// workgroup, computer/DNS-host names, domain role, computer account DN and
+// its parent OU, reboot flag, secure-channel result, machine ID). Write-only
+// resource attributes (the join credential) are absent from this data source.
 package provider
 
 import (
@@ -55,6 +55,8 @@ type windowsDomainMembershipDataSourceModel struct {
 	FQDN               types.String     `tfsdk:"fqdn"`
 	NetBIOSDomain      types.String     `tfsdk:"netbios_domain"`
 	DomainRole         types.String     `tfsdk:"domain_role"`
+	DistinguishedName  types.String     `tfsdk:"distinguished_name"`
+	OUPath             types.String     `tfsdk:"ou_path"`
 	PendingReboot      types.Bool       `tfsdk:"pending_reboot"`
 	SecureChannelOk    types.Bool       `tfsdk:"secure_channel_ok"`
 	CheckSecureChannel types.Bool       `tfsdk:"check_secure_channel"`
@@ -77,6 +79,11 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			"the NetBIOS `netbios_domain`, the `domain_role`, `pending_reboot`, the `secure_channel_ok` " +
 			"result (`null` when the host is not joined or when `check_secure_channel` is `false`), and " +
 			"the stable `machine_id` (HKLM MachineGuid).\n\n" +
+			"For a domain-joined host it also exposes the computer account location in Active Directory: " +
+			"`distinguished_name` (the AD-canonical escaped spelling, mirroring the `windows_ad_*` data sources) " +
+			"and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT " +
+			"ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails " +
+			"loudly instead of reporting an empty location (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`).\n\n" +
 			"The Terraform data source ID is the `machine_id`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -114,6 +121,14 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			"domain_role": schema.StringAttribute{
 				Computed:    true,
 				Description: "Win32_ComputerSystem.DomainRole mapped to its name: StandaloneWorkstation, MemberWorkstation, StandaloneServer, MemberServer, BackupDomainController or PrimaryDomainController.",
+			},
+			"distinguished_name": schema.StringAttribute{
+				Computed:    true,
+				Description: "Distinguished name of the computer account in Active Directory (Get-ADComputer), in the AD-canonical escaped spelling. Empty when the host is not domain-joined.",
+			},
+			"ou_path": schema.StringAttribute{
+				Computed:    true,
+				Description: "Parent DN of distinguished_name: the OU/container holding the computer account. Empty when the host is not domain-joined.",
 			},
 			"pending_reboot": schema.BoolAttribute{
 				Computed:    true,
@@ -226,6 +241,8 @@ func (d *windowsDomainMembershipDataSource) Read(ctx context.Context, req dataso
 		FQDN:               types.StringValue(live.DNSHostName),
 		NetBIOSDomain:      types.StringValue(live.NetBIOSDomain),
 		DomainRole:         types.StringValue(live.DomainRole),
+		DistinguishedName:  types.StringValue(live.ComputerDistinguishedName),
+		OUPath:             types.StringValue(live.OUPath),
 		PendingReboot:      types.BoolValue(live.PendingReboot),
 		SecureChannelOk:    secureChannelOk,
 		CheckSecureChannel: types.BoolValue(checkSecure),
