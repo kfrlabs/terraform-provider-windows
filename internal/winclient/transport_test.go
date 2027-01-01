@@ -1628,6 +1628,9 @@ func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	if !strings.Contains(err.Error(), "stdin delivery") {
 		t.Fatalf("err = %v, want the stdin-delivery surface (the writer failure must win over the remote's exit 0)", err)
 	}
+	if !strings.Contains(err.Error(), "stdin delivery (correlation os-") {
+		t.Fatalf("err = %v, want the delivery wrap to name the correlation id (client.go stdin-delivery wrap; orphan-census attribution)", err)
+	}
 	t.Logf("undelivered-payload error: %v", err)
 }
 
