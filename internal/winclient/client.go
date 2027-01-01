@@ -43,10 +43,18 @@ import (
 // back, permanently for its lifetime, to one `powershell.exe` process per
 // call (the pre-#81 transport): slower (cold module import per call) but
 // sound: the one-shot stdin payload is delivered over an explicit
-// StdinPipe in small paced chunks (see writeOneShotStdin, F06 attempt 2 —
-// the previous session.Stdin + io.Pipe copy stalled forever on
-// Win32-OpenSSH for payloads above the ~64KB server channel window at
-// full burst speed). The one-shot path borrows the same pool slot, so it
+// StdinPipe (see writeOneShotStdin) with the base64 script framed as
+// <=6144-char lines terminated by an empty line (see
+// composeOneShotStdin and oneShotBootstrap, F06 attempt 3). Lab triage
+// (run 2701012237, F12) showed the Go writer never blocks — every
+// channel Write returns in <1ms in healthy and stalled calls alike,
+// accepting the full ~101KB payload in ~300ms — while a single >64KB
+// [Console]::In.ReadLine() in the bootstrap stalls entry-parked; the
+// split-line framing discriminated clean (56/56 raw probes, interleaved
+// against the single-line form). The paced 8KB/2ms chunking is retained
+// unchanged from attempt 2 as delivery hygiene isolating that framing
+// change, not as the cure: write-delay and slower-pacing probes still
+// stalled 0/8. The one-shot path borrows the same pool slot, so it
 // is bounded by MaxSessions too (option A).
 //
 // Lifetime: the provider builds one shared Client in Configure and never
@@ -457,8 +465,16 @@ func (c *Client) inOneShot() bool {
 }
 
 // oneShotBootstrap is the constant script for the fallback transport: one
-// powershell.exe process per call. It reads a single base64 (UTF-16LE) line
-// from stdin, decodes it to the real script, and executes it. Because the
+// powershell.exe process per call. It reads the base64 (UTF-16LE) script
+// from stdin as successive <=6144-char lines (see composeOneShotStdin),
+// accumulating them until an empty-line terminator, decodes the
+// concatenated base64 to the real script, and executes it. EOF (a null
+// ReadLine) before the terminator throws instead of executing a
+// truncated script. Short lines are the F06 attempt-3 stall fix (lab
+// triage run 2701012237, F12): a single >64KB ReadLine line parks
+// entry-phase while the client writer has already completed every byte
+// (<1ms per Write in healthy and stalled calls alike), whereas the
+// repeated short-line ReadLine loop never stalled in 56 probes. Because the
 // large payload travels on stdin rather than the command line, the command
 // line stays fixed and small — well under Windows' ~8191-char limit (#39).
 // The stdin remainder (any caller-supplied input) is buffered and rebound
@@ -476,11 +492,15 @@ func (c *Client) inOneShot() bool {
 // the campaign target), so every multi-byte UTF-8 sequence was decoded
 // byte-by-byte in cp850 (U+00E8 -> U+251C U+00BF) before JSON ever saw it.
 // The JSON framing itself is pure ASCII, so no error was raised and the
-// mojibake was silently written through. The script line is base64 (pure
-// ASCII), so UTF-8 decoding is identity for it — pinning is ASCII-safe.
-// Scripts work unmodified under both transports. A fresh process performs a bounded stdin read sequence,
-// which is why this path is immune to the Win32-OpenSSH multi-write stdin
-// stall that affects reused powershell.exe (5.1) sessions (see ADR-0010).
+// mojibake was silently written through. The script lines are base64
+// (pure ASCII), so UTF-8 decoding is identity for them — pinning is
+// ASCII-safe.
+// Scripts work unmodified under both transports. A fresh process performs a bounded stdin read sequence
+// (the short-line framing loop, then ReadToEnd, then invoke), which is
+// why this path is not subject to the Win32-OpenSSH multi-write stdin
+// stall that affects reused powershell.exe (5.1) sessions (see ADR-0010);
+// the framing loop itself must nevertheless stay short-line, because the
+// single-long-line form stalls even in a fresh process (F12 above).
 //
 // The first statements after $ErrorActionPreference force the console
 // encoding to UTF-8 (#102, F01). Every response byte reaches Go through
@@ -506,7 +526,13 @@ $__wcUtf8NoBom = New-Object Text.UTF8Encoding $false
 try { [Console]::OutputEncoding = $__wcUtf8NoBom } catch { }
 try { $OutputEncoding = $__wcUtf8NoBom } catch { }
 try { [Console]::InputEncoding = $__wcUtf8NoBom } catch { }
-$b64=[Console]::In.ReadLine()
+$b64=''
+while ($true) {
+  $ln=[Console]::In.ReadLine()
+  if ($null -eq $ln) { throw 'winclient one-shot bootstrap: EOF before base64 terminator' }
+  if ($ln -eq '') { break }
+  $b64+=$ln
+}
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 $__wcSecret=[Console]::In.ReadToEnd()
 if ($null -eq $__wcSecret) { $__wcSecret='' }
@@ -530,21 +556,24 @@ func oneShotCommand() string {
 //
 // oneShotBootstrapMarkersEnv gates the diagnostic marker variant of the
 // one-shot bootstrap. The pre-header stall (11 bytes, then silence) sits
-// somewhere inside the bootstrap sequence — process start, first
-// [Console]::In.ReadLine, ReadToEnd, ScriptBlock::Create — and the wire
-// carries nothing that distinguishes those points. When the env var is
-// set to "1" or "true" (WINDOWS_* convention, cf. WINDOWS_USE_AGENT),
-// runOneShot renders oneShotBootstrapWithMarkers instead of the const
-// bootstrap: the variant appends best-effort `phase=<name> pid=<pid>
-// corr=<id> ts=<utc>` lines to $env:TEMP\tfbootstrap-<corr>-<pid>.marker
-// at entry / after-readline / after-readtoend / before-create /
-// after-create (heartbeat-file conventions, iis_heartbeat.go), and
-// removes the file best-effort when the script completes (a hung or
-// aborted call never reaches the removal, so its marker file keeps the
-// last sub-phase reached — exactly the F06 census evidence the lab
-// factorial matrix collects). When unset (the default) the const
-// bootstrap is used byte-identically: zero marker writes, zero protocol
-// change.
+// somewhere inside the bootstrap sequence — process start, the
+// [Console]::In.ReadLine framing loop, ReadToEnd, ScriptBlock::Create —
+// and the wire carries nothing that distinguishes those points. When the
+// env var is set to "1" or "true" (WINDOWS_* convention, cf.
+// WINDOWS_USE_AGENT), runOneShot renders oneShotBootstrapWithMarkers
+// instead of the const bootstrap: the variant appends best-effort
+// `phase=<name> pid=<pid> corr=<id> ts=<utc>` lines to
+// $env:TEMP\tfbootstrap-<corr>-<pid>.marker at entry / after-readline /
+// after-readtoend / before-create / after-create (heartbeat-file
+// conventions, iis_heartbeat.go), where after-readline now means the
+// empty-line terminator was consumed and the full base64 script is
+// accumulated (an EOF before the terminator throws before that marker,
+// so a last phase of entry still localises a framing stall). It removes
+// the file best-effort when the script completes (a hung or aborted call
+// never reaches the removal, so its marker file keeps the last sub-phase
+// reached — exactly the F06 census evidence the lab factorial matrix
+// collects). When unset (the default) the const bootstrap is used:
+// zero marker writes and no marker-variant protocol change.
 const oneShotBootstrapMarkersEnv = "WINDOWS_BOOTSTRAP_MARKERS"
 
 // oneShotBootstrapMarkersEnabled reports whether bootstrap sub-phase
@@ -577,13 +606,16 @@ func newOneShotCorrelationID() string {
 // oneShotBootstrapWithMarkers renders the marker variant of
 // oneShotBootstrap for correlation id corr (diagnostic only; see
 // oneShotBootstrapMarkersEnv). It mirrors the const bootstrap statement
-// for statement (same stdin protocol: ReadLine -> decode -> ReadToEnd ->
-// rebind -> ScriptBlock::Create -> invoke) with best-effort file-only
-// marker writes between the sub-phases; the ScriptBlock is bound to
-// $wcSb so 'after-create' can be recorded after creation but before
-// invocation. Marker writes never touch stdout/stderr (the JSON envelope
-// bytes are untouched) and are all try/catch-guarded under
-// $ErrorActionPreference='Stop'. corr is interpolated only via psQuote.
+// for statement (same stdin protocol: short-line ReadLine loop until the
+// empty-line terminator, EOF throws -> decode -> ReadToEnd -> rebind ->
+// ScriptBlock::Create -> invoke) with best-effort file-only marker
+// writes between the sub-phases; 'after-readline' is written once after
+// the loop (terminator consumed, full script accumulated); the
+// ScriptBlock is bound to $wcSb so 'after-create' can be recorded after
+// creation but before invocation. Marker writes never touch
+// stdout/stderr (the JSON envelope bytes are untouched) and are all
+// try/catch-guarded under $ErrorActionPreference='Stop'. corr is
+// interpolated only via psQuote.
 func oneShotBootstrapWithMarkers(corr string) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
 $__wcUtf8NoBom = New-Object Text.UTF8Encoding $false
@@ -599,7 +631,13 @@ function Write-BootstrapMarker([string]$Phase) {
   } catch {}
 }
 try { Write-BootstrapMarker 'entry' } catch {}
-$b64=[Console]::In.ReadLine()
+$b64=''
+while ($true) {
+  $ln=[Console]::In.ReadLine()
+  if ($null -eq $ln) { throw 'winclient one-shot bootstrap: EOF before base64 terminator' }
+  if ($ln -eq '') { break }
+  $b64+=$ln
+}
 try { Write-BootstrapMarker 'after-readline' } catch {}
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 $__wcSecret=[Console]::In.ReadToEnd()
@@ -628,64 +666,93 @@ func oneShotCommandFor(corr string, markers bool) string {
 	return fmt.Sprintf("powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand %s", encodePowerShell(bootstrap))
 }
 
+// oneShotScriptLineSize bounds each base64 line of the framed one-shot
+// stdin payload (F06 attempt 3, issue #615). 6144 is the line size the
+// lab raw probes validated (run 2701012237, F12): repeated ReadLine()
+// calls over lines of at most this size never stalled (56/56 probes,
+// interleaved against the single-line form), while one >64KB ReadLine
+// line stalls entry-parked even though the client writer completes
+// every byte. It is a framing bound, not a channel-write bound — the
+// paced writer below may split or coalesce these lines arbitrarily on
+// the wire; only the bootstrap's ReadLine boundaries see them.
+const oneShotScriptLineSize = 6144
+
 // composeOneShotStdin lays out the stdin stream the one-shot bootstrap
-// expects: the base64 (UTF-16LE) script as the first line, then any
-// caller-supplied input as the remainder. The bootstrap consumes the first
-// line, buffers the remainder and rebinds it onto [Console]::In (via
-// [Console]::SetIn, mirroring the persistent session), so the script then
-// reads input via [Console]::In.
-// base64 uses the standard alphabet (no newlines), so it is always exactly
-// one line. The payload is returned as a string so runOneShot can stream
-// it in bounded paced chunks via writeOneShotStdin (F06 attempt 2): the
-// previous io.Reader form let x/crypto/ssh's session stdin copy take the
-// strings.Reader WriterTo shortcut — one giant Write into an unbuffered
-// io.Pipe — whose >64KB payloads stall forever against Win32-OpenSSH
-// (see writeOneShotStdin).
+// expects: the base64 (UTF-16LE) script split into lines of at most
+// oneShotScriptLineSize chars, each terminated by "\n", followed by an
+// empty-line terminator (a bare "\n"), then any caller-supplied input
+// byte-identical as the remainder. The bootstrap loops ReadLine()
+// accumulating lines until the empty terminator (EOF before it throws),
+// decodes the concatenation, then ReadToEnd()s the remainder — so the
+// secret bytes after the terminator are exactly input, including an
+// empty secret and a secret starting with "\n". The empty-script edge
+// frames as just the terminator ("\n"+input): zero script lines, the
+// first ReadLine sees the empty line, and the remainder is still input
+// byte-identical (emitting "\n\n"+input there would leak one newline
+// into the secret). base64 uses the standard alphabet (no newlines), so
+// no encoded line can be empty or contain a line break of its own. The
+// payload is returned as a string so runOneShot can stream it via
+// writeOneShotStdin; secrets still travel only on stdin, after the
+// terminator, exactly as the caller supplied them.
 func composeOneShotStdin(script, input string) string {
-	return encodePowerShell(script) + "\n" + input
+	b64 := encodePowerShell(script)
+	if b64 == "" {
+		return "\n" + input
+	}
+	var sb strings.Builder
+	sb.Grow(len(b64) + (len(b64)+oneShotScriptLineSize-1)/oneShotScriptLineSize + 1 + len(input))
+	for i := 0; i < len(b64); i += oneShotScriptLineSize {
+		end := min(i+oneShotScriptLineSize, len(b64))
+		sb.WriteString(b64[i:end])
+		sb.WriteByte('\n')
+	}
+	// Empty-line terminator: the bootstrap's loop breaks on the next
+	// (empty) ReadLine, and its ReadToEnd then starts exactly at input.
+	sb.WriteByte('\n')
+	sb.WriteString(input)
+	return sb.String()
 }
 
 // oneShotStdinChunkSize bounds each SSH channel write of the one-shot
-// stdin payload (F06 attempt 2, lab triage run 2701011849, issue #615).
-// 8KB keeps every channel data packet at or below the quantum the
-// Win32-OpenSSH session input path drains to the child's stdin pipe, far
-// under the ~64KB initial channel window the size ladder stalls at
-// (0/5 stalls up to 65.9KB stdin, 1/5 at 87.6KB, 2/5 at 101KB; identical
-// 101KB payload via the OpenSSH CLI: 6/6 clean). x/crypto/ssh splits
-// larger Writes into maxRemotePayload packets anyway, so the packet size
-// on the wire is unchanged only when the peer advertises a smaller
-// maximum; the bound matters because it caps how much a single Write can
-// push into the pipe before the paced writer yields (below).
+// stdin payload. It is retained unchanged from F06 attempt 2 (issue
+// #615) as delivery hygiene — attempt-3 triage (run 2701012237, F12)
+// refuted the original channel-window rationale: raw-probe
+// instrumentation showed every StdinPipe Write returning in <1ms and
+// the writer completing all 101,389 bytes in ~300ms in stalled calls
+// exactly as in healthy ones, so client write size/rate cannot be the
+// stall locus (delayed and slower-pacing probes stalled 0/8). Keeping
+// the attempt-2 chunking isolates the attempt-3 split-line framing as
+// the single changed variable; pacing is not claimed as the cure.
 const oneShotStdinChunkSize = 8 << 10
 
 // oneShotStdinPace is the pause between consecutive stdin chunks in
-// writeOneShotStdin. The previous delivery path (session.Stdin =
-// strings.Reader, copied by x/crypto/ssh through an unbuffered io.Pipe
-// fed by the Reader's WriterTo single giant Write) presents the server
-// with a >64KB payload as a full-speed burst of 32KB channel packets
-// before the freshly exec'd powershell.exe has read a byte: once the
-// burst exceeds the server-advertised initial window (~64KB on the lab
-// host) the delivery intermittently never completes — the bootstrap
-// parks forever in [Console]::In.ReadLine() waiting for the newline at
-// the end of the payload (marker phase=entry only, ~40% at 101KB,
-// serial calls included; trivial and <=65.9KB payloads never stall).
-// Pacing 8KB chunks by 2ms caps the burst rate at ~4MB/s with a total
-// added latency of ~25ms on a 100KB binding-create payload — noise
-// against the ~0.75s healthy call. Honest limit: the in-process sshtest
-// tier proves byte-exact delivery, never the Win32-OpenSSH window
-// behaviour; the lab harness ladder (37KB/48KB script, serial + conc4)
-// is the validator for the stall itself, and a stall there means this
-// candidate does not converge and the transport needs an ADR instead
-// (follow-up options are recorded in the attempt-2 status report).
+// writeOneShotStdin, retained unchanged from F06 attempt 2 as delivery
+// hygiene, not as the stall cure. Attempt-2 triage hypothesized that a
+// full-speed burst exceeding the server channel window parked the
+// bootstrap in its single ReadLine; attempt-3 triage (run 2701012237,
+// F12) refuted that mechanism: the writer completes every byte in
+// <1ms-per-Write in stalled calls too, a 1s write-start delay stalled
+// 0/8, and 1KB/10ms pacing stalled 0/8, while the identical payload
+// framed as <=6144-char ReadLine lines never stalled (56/56, pace0
+// included). The discriminated locus is the child's single >64KB
+// ReadLine itself, so the fix is the split-line framing in
+// composeOneShotStdin/oneShotBootstrap. Pacing 8KB chunks by 2ms adds
+// ~25ms on a 100KB binding-create payload — noise against the ~0.75s
+// healthy call — and keeping it isolates framing as the single variable
+// versus the attempt-2 code. Honest limit: the in-process sshtest tier
+// proves byte-exact framed delivery, never the Win32-OpenSSH stall; the
+// lab harness ladder (37KB/48KB script, serial + conc4, >=20 calls per
+// phase) is the validator, and a stall there is the ADR-escalation
+// trigger recorded in F12.
 const oneShotStdinPace = 2 * time.Millisecond
 
 // writeOneShotStdin streams payload to w (the session StdinPipe) in
 // bounded paced chunks and closes w exactly once — the close is the
 // channel EOF (CloseWrite) the bootstrap's ReadToEnd depends on, sent
 // only after every payload byte was accepted. Payload secrecy is
-// unchanged: the script line and any secret remainder travel on stdin
-// exactly as composeOneShotStdin laid them out; nothing is added to the
-// command line or logged here.
+// unchanged: the framed script lines and any secret remainder travel
+// on stdin exactly as composeOneShotStdin laid them out; nothing is
+// added to the command line or logged here.
 //
 // stop aborts delivery between chunks (runOneShot closes it on the
 // ctx/idle-watchdog abort path; a nil stop disables that case). A write
@@ -883,18 +950,20 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	}
 	session.Stdout = stdoutW
 	session.Stderr = stderrW
-	// F06 attempt 2 (#615, lab triage 2701011849): deliver stdin over an
-	// explicit StdinPipe instead of session.Stdin + session.Run. The old
-	// path made x/crypto/ssh copy session.Stdin through an unbuffered io.Pipe
-	// fed by strings.Reader's WriterTo shortcut (one giant Write): a
-	// >~64KB payload (every binding create, ~100KB stdin) arrived at
-	// Win32-OpenSSH as a full-speed 32KB-packet burst and intermittently
-	// never completed — powershell.exe parked in the bootstrap's first
-	// ReadLine forever (see oneShotStdinPace). The pipe writer below
-	// streams the identical payload (same framing, secrets still only
-	// on stdin) in paced 8KB chunks and half-closes (CloseWrite) after
-	// the last byte, started only once Start reports the exec accepted,
-	// mirroring the ordering the old copyFuncs had.
+	// F06 (#615): deliver stdin over an explicit StdinPipe instead of
+	// session.Stdin + session.Run, so delivery failures surface on the
+	// writer path below instead of inside x/crypto/ssh's copy. The
+	// payload is the attempt-3 split-line framing (composeOneShotStdin:
+	// <=6144-char base64 lines + empty-line terminator + secret
+	// remainder; the bootstrap loops ReadLine over them): lab triage
+	// run 2701012237 (F12) discriminated that framing — not write
+	// pacing, which it refuted (writer completes every byte <1ms/Write
+	// in stalled calls too; delay/slow probes 0/8) — as the stall fix.
+	// The pipe writer below therefore keeps the attempt-2 paced 8KB
+	// chunking unchanged as delivery hygiene and half-closes
+	// (CloseWrite) after the last byte, started only once Start reports
+	// the exec accepted, mirroring the ordering the old copyFuncs had.
+	// Secrets still travel only on stdin, after the terminator.
 	stdinPipe, err := session.StdinPipe()
 	if err != nil {
 		return "", "", fmt.Errorf("winclient: one-shot stdin pipe: %w", err)

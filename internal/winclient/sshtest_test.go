@@ -482,9 +482,12 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 }
 
 // serveOneShot plays the role of the one-shot bootstrap
-// (oneShotBootstrap in client.go): it reads a single base64 script line plus
-// the raw stdin remainder, serves the canned response once, and exits with
-// the canned status.
+// (oneShotBootstrap in client.go): it reads base64 script lines
+// (<= oneShotScriptLineSize chars each) in a loop until the empty-line
+// terminator, then the raw stdin remainder, serves the canned response
+// once, and exits with the canned status. EOF before the terminator
+// records no request and serves nothing, mirroring the bootstrap's
+// throw-on-null guard (a truncated script must never execute).
 func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts testServerOptions) {
 	if opts.oneShotExitEarly {
 		// Remote died before consuming stdin: exit 0 without reading a
@@ -493,15 +496,26 @@ func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts
 		return
 	}
 	in := bufio.NewReader(ch)
-	scriptLine, err := in.ReadString('\n')
-	if err != nil {
-		return
+	var scriptB64 strings.Builder
+	for {
+		scriptLine, err := in.ReadString('\n')
+		if err != nil {
+			// EOF before the empty-line terminator: the real
+			// bootstrap throws here and never executes, so the
+			// mirror records nothing and serves nothing.
+			return
+		}
+		trimmed := strings.TrimRight(scriptLine, "\r\n")
+		if trimmed == "" {
+			break
+		}
+		scriptB64.WriteString(trimmed)
 	}
 	remainder, _ := io.ReadAll(in)
 
 	s.mu.Lock()
 	s.requests = append(s.requests, testRequest{
-		scriptB64: strings.TrimRight(scriptLine, "\r\n"),
+		scriptB64: scriptB64.String(),
 		secretB64: string(remainder),
 	})
 	s.active++

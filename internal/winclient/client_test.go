@@ -80,7 +80,7 @@ func TestBootstrapsForceUTF8OutputEncoding(t *testing.T) {
 		// stdin reader must not be read before the encoding is settled either.
 		before string
 	}{
-		{"oneShotBootstrap", oneShotBootstrap, "$b64=[Console]::In.ReadLine()"},
+		{"oneShotBootstrap", oneShotBootstrap, "$ln=[Console]::In.ReadLine()"},
 		{"psReplBootstrap", psReplBootstrap, "[Console]::Out.WriteLine('" + replReadyPrefix + "'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,6 +181,58 @@ func TestOneShotBootstrapForcesUTF8InputEncoding(t *testing.T) {
 	}
 	if !strings.Contains(oneShotBootstrap, "New-Object IO.StreamReader($__wcSecretStream,$__wcUtf8NoBom)") {
 		t.Error("oneShotBootstrap rebinds the secret stream without the explicit UTF-8 decoder in a separate StreamReader statement")
+	}
+}
+
+// TestOneShotBootstrapEOFBeforeTerminatorThrows is the source-level pin
+// for the F06 attempt-3 framing guard (issue #615, lab triage run
+// 2701012237 F12): both one-shot bootstraps accumulate short ReadLine
+// lines until the empty-line terminator, and a null ReadLine (EOF before
+// the terminator) must throw — never fall through to decode/execute a
+// truncated script. The corruption/stall this guards happens inside
+// Windows, so no pure-Go test can execute the bootstrap; asserting the
+// guard's presence and ordering relative to the decode is the strongest
+// guard this side offers (the Go-level framing simulation pin lives in
+// TestComposeOneShotStdinFramingRoundTrip, transport_test.go).
+func TestOneShotBootstrapEOFBeforeTerminatorThrows(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script string
+	}{
+		{"oneShotBootstrap", oneShotBootstrap},
+		{"oneShotBootstrapWithMarkers", oneShotBootstrapWithMarkers("os-abc123-1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readLine := strings.Index(tc.script, "$ln=[Console]::In.ReadLine()")
+			throw := strings.Index(tc.script, "if ($null -eq $ln) { throw 'winclient one-shot bootstrap: EOF before base64 terminator' }")
+			breakAt := strings.Index(tc.script, "if ($ln -eq '') { break }")
+			accum := strings.Index(tc.script, "$b64+=$ln")
+			decode := strings.Index(tc.script, "[Convert]::FromBase64String($b64)")
+			for _, anchor := range []struct {
+				name string
+				idx  int
+			}{{"ReadLine", readLine}, {"EOF throw", throw}, {"empty-line break", breakAt}, {"accumulate", accum}, {"decode", decode}} {
+				if anchor.idx < 0 {
+					t.Fatalf("%s missing %s anchor in:\n%s", tc.name, anchor.name, tc.script)
+				}
+			}
+			if !(readLine < throw && throw < breakAt && breakAt < accum && accum < decode) {
+				t.Errorf("%s framing order = readline:%d throw:%d break:%d accum:%d decode:%d, want strictly increasing (EOF must throw before any decode/execute)", tc.name, readLine, throw, breakAt, accum, decode)
+			}
+			// The pre-attempt-3 single-line form must not creep back:
+			// a lone $b64=...ReadLine() assignment is the stalling shape.
+			if strings.Contains(tc.script, "$b64=[Console]::In.ReadLine()") {
+				t.Errorf("%s regained the single-line $b64=[Console]::In.ReadLine() form (the F12 stall locus)", tc.name)
+			}
+		})
+	}
+	// Marker variant: 'after-readline' now means terminator consumed /
+	// full script accumulated, so it must sit after the accumulation.
+	marker := oneShotBootstrapWithMarkers("os-abc123-1")
+	accum := strings.Index(marker, "$b64+=$ln")
+	after := strings.Index(marker, "Write-BootstrapMarker 'after-readline'")
+	if after < 0 || after < accum {
+		t.Errorf("marker 'after-readline' (idx %d) must follow the framing accumulation (idx %d)", after, accum)
 	}
 }
 

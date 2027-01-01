@@ -1235,21 +1235,118 @@ func TestOneShotCommandStaysSmallAndFixed(t *testing.T) {
 	}
 }
 
-// One-shot stdin layout: base64 script line, then the raw secret remainder
-// the script reads back via [Console]::In.
+// simulateOneShotBootstrapFraming mirrors the one-shot bootstrap's
+// framing loop in Go: ReadLine-accumulate until the empty-line
+// terminator, then the remainder is what ReadToEnd returns. terminated
+// is false when EOF is reached before any empty line (the bootstrap
+// throws there — see TestOneShotBootstrapEOFBeforeTerminatorThrows);
+// b64/remainder are then meaningless. Lines are split on "\n" only,
+// matching composeOneShotStdin's framing (PowerShell ReadLine also
+// strips "\r", which never occurs in base64 or the terminator).
+func simulateOneShotBootstrapFraming(raw string) (b64 string, remainder string, terminated bool) {
+	var sb strings.Builder
+	rest := raw
+	for {
+		if rest == "" {
+			return sb.String(), "", false
+		}
+		line, next, found := strings.Cut(rest, "\n")
+		if !found {
+			// Unterminated final line: ReadLine would return it,
+			// then the next ReadLine is null (EOF) — still no
+			// terminator, so the bootstrap throws either way.
+			return sb.String(), "", false
+		}
+		if line == "" {
+			return sb.String(), next, true
+		}
+		sb.WriteString(line)
+		rest = next
+	}
+}
+
+// One-shot stdin layout (F06 attempt 3 framing): base64 script lines of
+// at most oneShotScriptLineSize chars, an empty-line terminator, then
+// the raw secret remainder the script reads back via [Console]::In.
 func TestComposeOneShotStdinLayout(t *testing.T) {
 	script := "Write-Output 'héllo ✓'"
 	secret := "s3cr3t-pÄss"
 	raw := composeOneShotStdin(script, secret)
-	line1, rest, found := strings.Cut(raw, "\n")
-	if !found {
-		t.Fatal("stdin has no newline separating script from secret")
+	b64, remainder, terminated := simulateOneShotBootstrapFraming(raw)
+	if !terminated {
+		t.Fatalf("framed stdin has no empty-line terminator: %q", raw)
 	}
-	if got := decodePowerShell(t, line1); got != script {
-		t.Errorf("line 1 decodes to %q, want %q", got, script)
+	if got := decodePowerShell(t, b64); got != script {
+		t.Errorf("concatenated framed lines decode to %q, want %q", got, script)
 	}
-	if rest != secret {
-		t.Errorf("remainder = %q, want %q", rest, secret)
+	if remainder != secret {
+		t.Errorf("remainder = %q, want %q", remainder, secret)
+	}
+}
+
+// Framing roundtrip at representative sizes (F06 attempt 3, #615): for
+// every case the composed stdin must (a) split the base64 into lines of
+// at most oneShotScriptLineSize chars, (b) carry the empty-line
+// terminator, (c) concatenate back to exactly encodePowerShell(script)
+// — byte-identical to the pre-framing single-line payload's base64 —
+// and decode to the exact script, and (d) leave the secret remainder
+// byte-identical after the terminator, including empty secrets and
+// secrets starting with a newline. The exactly-6144 case pins the
+// boundary: 2304 ASCII runes encode to 4608 UTF-16LE bytes = 6144
+// base64 chars, exactly one full line plus the terminator.
+func TestComposeOneShotStdinFramingRoundTrip(t *testing.T) {
+	bindingScale := strings.Repeat("# binding-create-scale padding line 0123456789\n", 800)        // ~37KB script
+	updateScale := strings.Repeat("# binding-update-scale padding line 0123456789 abcdef\n", 1600) // ~80KB script, >200KB stdin
+	cases := []struct {
+		name   string
+		script string
+		secret string
+	}{
+		{"empty script empty secret", "", ""},
+		{"empty script leading-newline secret", "", "\ns3cr3t-after-empty"},
+		{"small script", "Write-Output 'héllo ✓'", "s3cr3t-pÄss"},
+		{"small script empty secret", "Get-Service", ""},
+		{"small script leading-newline secret", "Get-Service", "\nsecond-read-starts-here"},
+		{"small script multi-line secret", "Get-Service", "line1\nline2\n"},
+		{"exactly one full 6144 line", strings.Repeat("a", 2304), "s"},
+		{"one line plus a short tail", strings.Repeat("a", 2305), "s"},
+		{"binding-create scale ~37KB script", bindingScale, "s3cr3t-binding"},
+		{"binding-update scale >200KB stdin", updateScale, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := composeOneShotStdin(tc.script, tc.secret)
+			// (a)+(b): every script line <= the bound, terminator present.
+			b64, remainder, terminated := simulateOneShotBootstrapFraming(raw)
+			if !terminated {
+				t.Fatalf("framed stdin (%d bytes) has no empty-line terminator", len(raw))
+			}
+			for i, line := range strings.Split(strings.TrimSuffix(raw[:len(raw)-len(remainder)], "\n\n"), "\n") {
+				if len(line) > oneShotScriptLineSize {
+					t.Errorf("script line %d length = %d, want <= oneShotScriptLineSize %d", i, len(line), oneShotScriptLineSize)
+				}
+			}
+			// (c): concatenation is the pre-change payload byte-identical.
+			if want := encodePowerShell(tc.script); b64 != want {
+				t.Errorf("concatenated lines = %d chars, want encodePowerShell(script) = %d chars (pre-change payload)", len(b64), len(want))
+			}
+			if got := decodePowerShell(t, b64); got != tc.script {
+				t.Errorf("decoded framed script = %d bytes, want the exact %d-byte script", len(got), len(tc.script))
+			}
+			// (d): secret remainder byte-identical.
+			if remainder != tc.secret {
+				t.Errorf("remainder = %q, want %q (byte-identical after terminator)", remainder, tc.secret)
+			}
+			t.Logf("script %d bytes -> framed stdin %d bytes (delta vs single-line %+d)", len(tc.script), len(raw), len(raw)-(len(encodePowerShell(tc.script))+1+len(tc.secret)))
+		})
+	}
+	// EOF before the terminator: the Go mirror of the bootstrap loop
+	// must report unterminated (the real bootstrap throws there —
+	// pinned at source level in TestOneShotBootstrapEOFBeforeTerminatorThrows).
+	for _, raw := range []string{"", "abc", "abc\n", "abc\ndef\n", "abc\ndef"} {
+		if _, _, terminated := simulateOneShotBootstrapFraming(raw); terminated {
+			t.Errorf("truncated stream %q reported terminated, want EOF-before-terminator", raw)
+		}
 	}
 }
 
@@ -1450,17 +1547,22 @@ func TestWriteOneShotStdin_WriteErrorPropagatesAndClosesOnce(t *testing.T) {
 	}
 }
 
-// End to end through the in-process SSH tier (F06 attempt 2): a script
-// whose stdin payload (~213KB) exceeds every current IIS envelope —
-// binding create ~100KB, binding update ~206KB (measured in
+// End to end through the in-process SSH tier (F06 attempts 2+3): a script
+// whose framed stdin payload (~213KB) exceeds every current IIS
+// envelope — binding create ~100KB, binding update ~206KB (measured in
 // TestIISBindingCreate_PayloadSizePin) — must arrive byte-exact at the
-// server (script line decodes to the exact script, secret remainder
-// intact, secret never on the command line) and the canned response
-// must come back. Honest limit: the x/crypto/ssh test server has no
-// Win32-OpenSSH ~64KB channel-window stall, so this proves delivery
-// integrity and the paced-writer plumbing, never the Windows stall
-// itself — the lab harness ladder on rerun is the validator for that.
+// server (the sshtest mirror's ReadLine loop concatenates the
+// <= oneShotScriptLineSize lines back to the exact script, secret
+// remainder after the terminator intact, secret never on the command
+// line) and the canned response must come back. Markers are pinned
+// disabled, so this also pins the markers-disabled (const bootstrap)
+// path executing end to end through sshtest. Honest limit: the
+// x/crypto/ssh test server has no Win32-OpenSSH single-long-line
+// ReadLine stall, so this proves framed delivery integrity and the
+// paced-writer plumbing, never the Windows stall itself — the lab
+// harness ladder on rerun is the validator for that.
 func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "")
 	noAgent(t)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
@@ -1498,11 +1600,20 @@ func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
 	if len(reqs) != 1 {
 		t.Fatalf("requests = %d, want 1", len(reqs))
 	}
+	if strings.Contains(reqs[0].scriptB64, "\n") {
+		t.Error("server script payload still contains a newline: the framing loop must have concatenated the split lines")
+	}
 	if got := decodePowerShell(t, reqs[0].scriptB64); got != script {
-		t.Errorf("server script line decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
+		t.Errorf("server concatenated script decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
 	}
 	if reqs[0].secretB64 != secret {
 		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
+	}
+	// Markers disabled: the exec command must be the const bootstrap
+	// (loop form), never the marker variant.
+	cmd := srv.Command()
+	if fields := strings.Fields(cmd); len(fields) == 0 || decodePowerShell(t, fields[len(fields)-1]) != oneShotBootstrap {
+		t.Errorf("markers-disabled exec command does not decode to the const oneShotBootstrap")
 	}
 }
 
@@ -1595,8 +1706,8 @@ func TestOneShotStartRejectedWriterDoesNotPark(t *testing.T) {
 // failure"): the call must return the stdin-delivery error, never a
 // success with whatever (here: no) stdout the dead remote left behind.
 // Honest limit remains: the in-process server has no Win32-OpenSSH
-// window behaviour; this pins the client's own error propagation, the
-// stall itself stays for the lab harness ladder.
+// single-long-line ReadLine behaviour; this pins the client's own
+// error propagation, the stall itself stays for the lab harness ladder.
 func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	noAgent(t)
 	keyPEM, pub, _ := newClientKeypair(t)
@@ -2649,9 +2760,13 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 		}
 		prev = idx
 	}
-	// Protocol anchors unchanged vs the const bootstrap.
+	// Protocol anchors of the attempt-3 framing loop (F12), mirroring
+	// the const bootstrap.
 	for _, anchor := range []string{
-		"$b64=[Console]::In.ReadLine()",
+		"$ln=[Console]::In.ReadLine()",
+		"if ($null -eq $ln) { throw 'winclient one-shot bootstrap: EOF before base64 terminator' }",
+		"if ($ln -eq '') { break }",
+		"$b64+=$ln",
 		"$__wcSecret=[Console]::In.ReadToEnd()",
 		"[ScriptBlock]::Create($code)",
 		"[Console]::SetIn($__wcPrevIn)",
@@ -2661,13 +2776,22 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 			t.Errorf("marker bootstrap must keep protocol anchor %q:\n%s", anchor, script)
 		}
 	}
+	if strings.Contains(script, "$b64=[Console]::In.ReadLine()") {
+		t.Errorf("marker bootstrap regained the single-line ReadLine form (the F12 stall locus):\n%s", script)
+	}
 	// Marker sites sit at the right protocol points: entry before the
-	// first ReadLine, after-readtoend before the stdin rebind, create
-	// markers straddling ScriptBlock::Create.
-	readLine := strings.Index(script, "$b64=[Console]::In.ReadLine()")
+	// framing loop, after-readline after the loop (terminator consumed,
+	// full script accumulated), after-readtoend before the stdin
+	// rebind, create markers straddling ScriptBlock::Create.
+	readLine := strings.Index(script, "$ln=[Console]::In.ReadLine()")
 	entry := strings.Index(script, "Write-BootstrapMarker 'entry'")
 	if entry > readLine {
 		t.Errorf("'entry' marker must precede the first ReadLine (entry=%d readline=%d)", entry, readLine)
+	}
+	accum := strings.Index(script, "$b64+=$ln")
+	afterReadline := strings.Index(script, "Write-BootstrapMarker 'after-readline'")
+	if afterReadline < accum {
+		t.Errorf("'after-readline' marker must follow the framing loop accumulation (after=%d accum=%d)", afterReadline, accum)
 	}
 	create := strings.Index(script, "[ScriptBlock]::Create($code)")
 	before := strings.Index(script, "Write-BootstrapMarker 'before-create'")
