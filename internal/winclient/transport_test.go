@@ -1647,7 +1647,7 @@ func TestOneShotLargePayloadStdinIntegrityWithMarkers(t *testing.T) {
 		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
 	}
 	script := sb.String() + "Write-Output 'héllo ✓'\n"
-	const secret = "s3cr3t-markers-variant"
+	const secret = "s3cr3t-markers-variant" // gitleaks:allow -- deliberate fake fixture, not a real credential
 	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
 		t.Fatalf("test payload stdin = %d bytes, want > 206000 (above the largest IIS envelope)", n)
 	}
