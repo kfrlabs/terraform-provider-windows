@@ -2207,7 +2207,7 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	create := strings.Index(script, "[ScriptBlock]::Create($code)")
 	before := strings.Index(script, "Write-BootstrapMarker 'before-create'")
 	after := strings.Index(script, "Write-BootstrapMarker 'after-create'")
-	if !(before < create && create < after) {
+	if before >= create || create >= after {
 		t.Errorf("create markers must straddle ScriptBlock::Create (before=%d create=%d after=%d)", before, create, after)
 	}
 	if got := oneShotCommandFor("os-abc123-1", true); got == oneShotCommand() {

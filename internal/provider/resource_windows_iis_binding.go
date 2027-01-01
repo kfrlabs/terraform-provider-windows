@@ -162,8 +162,9 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 			"worst-case wall time queued behind other IIS writers can reach about 2x the configured " +
 			"value; the lock-wait timeout error suggests retrying with `-parallelism=1`. Once the " +
 			"lock is acquired, execution runs on a fresh budget of the configured " +
-			"value rather than the time remaining on the original deadline, and cancelling the " +
-			"Terraform operation during execution does not interrupt it — execution remains bounded " +
+			"value rather than the time remaining on the original deadline (the original " +
+			"deadline no longer bounds execution); cancelling the Terraform operation " +
+			"explicitly still aborts execution promptly — execution remains bounded " +
 			"by that fresh budget and, for IIS envelope calls, by the 60-second no-output watchdog.\n\n" +
 			"Import format: `<site>|<protocol>|<bindingInformation>` (e.g. `web|https|*:443:example.com`).",
 

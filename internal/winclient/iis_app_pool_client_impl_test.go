@@ -1940,7 +1940,6 @@ func TestIISGlobalWriteLock_FIFOGrantOrder(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for id := 1; id <= 3; id++ {
-		id := id
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

@@ -468,7 +468,7 @@ func TestIISHeartbeat_AppPoolTimeout_AttachesLastPhase(t *testing.T) {
 			hbIdx := strings.Index(gotScript, "$HeartbeatFile")
 			scriptIdx := strings.Index(gotScript, "$x = 1")
 			trailerIdx := strings.Index(gotScript, "Remove-Item -Path $HeartbeatFile")
-			if hbIdx < 0 || scriptIdx < 0 || trailerIdx < 0 || !(hbIdx < scriptIdx && scriptIdx < trailerIdx) {
+			if hbIdx < 0 || scriptIdx < 0 || trailerIdx < 0 || hbIdx >= scriptIdx || scriptIdx >= trailerIdx {
 				t.Errorf("app-pool script must order heartbeat prelude < script < trailer (hb=%d script=%d trailer=%d):\n%s", hbIdx, scriptIdx, trailerIdx, gotScript)
 			}
 		})
