@@ -669,8 +669,7 @@ All notable changes to this project will be documented in this file.
   operation explicitly still aborts execution promptly — execution
   remains bounded by that fresh budget and, for IIS envelope calls, by
   the 60-second no-output watchdog. One-shot stdin delivery is paced in
-  small chunks so payloads above the SSH channel window no longer stall
-  at the bootstrap.
+  small chunks to stay below the SSH channel window.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept
