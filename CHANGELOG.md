@@ -388,7 +388,14 @@ All notable changes to this project will be documented in this file.
   writes exactly `0`/`1`. The resource deliberately exposes no
   computed `ssl_flags` attribute: the full observed `sslFlags` value
   remains available read-only via the `windows_iis_binding` data
-  source (`ssl_flags`).
+  source (`ssl_flags`). Finally, under the central-certificate-store
+  bit the host reports no per-binding hash, so refresh now preserves
+  the configured `certificate_thumbprint` in state instead of clearing
+  it (no perpetual diff), and the certificate bind in Create/Update
+  is followed by a post-bind `SslFlags` re-assertion whose read-back
+  must equal the effective flags or the operation fails loud
+  (rolling back on Create) rather than succeeding with manufactured
+  bits.
 - `windows_local_group_member` (#631): the group SID is no longer
   interpolated raw into the WQL `-Filter "SID='…'"` strings of the
   tier-2 (CIM) and tier-3 (`net localgroup`) member-enumeration
