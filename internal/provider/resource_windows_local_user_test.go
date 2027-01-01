@@ -1280,6 +1280,7 @@ func TestLocalUserUpdate_DisableUnsafeAllowThreaded(t *testing.T) {
 		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true, false},
 		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false, true},
 		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false, true},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1345,6 +1346,7 @@ func TestLocalUserDelete_UnsafeAllowThreaded(t *testing.T) {
 		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true},
 		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false},
 		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1399,6 +1401,54 @@ func TestLocalUserDelete_LastAdministratorDiagnostic(t *testing.T) {
 	r.Delete(context.Background(), req, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected last_administrator diagnostic")
+	}
+	joined := strings.Join(luDiagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"last_administrator", "alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic missing %q:\n%s", want, joined)
+		}
+	}
+}
+
+// TestLocalUserUpdate_DisableLastAdministratorDiagnostic pins C5 on the
+// Disable path (the Delete path is covered above): a last_administrator
+// client error from the enabled=false Update leg surfaces naming the
+// account, the Administrators group and the opt-out attribute.
+func TestLocalUserUpdate_DisableLastAdministratorDiagnostic(t *testing.T) {
+	fake := &fakeLocalUserClient{
+		readOut: okUserState("alice"),
+		disableErr: winclient.NewLocalUserError(winclient.LocalUserErrorLastAdministrator,
+			"refusing to disable local user 'alice' (SID: S-1-5-21-111-222-333-1001): it is the sole remaining enabled local administrator of the Administrators group (S-1-5-32-544). Set unsafe_allow_last_admin_removal = true to proceed anyway. Nothing was applied.",
+			nil, map[string]string{"group_sid": "S-1-5-32-544", "sid": "S-1-5-21-111-222-333-1001", "name": "alice"}),
+	}
+	r := &windowsLocalUserResource{user: fake}
+	s := windowsLocalUserSchemaDefinition(context.Background())
+
+	rawPlan := luObj(map[string]tftypes.Value{
+		"sid":                             tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":                              tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"enabled":                         tftypes.NewValue(tftypes.Bool, false),
+		"unsafe_allow_last_admin_removal": tftypes.NewValue(tftypes.Bool, false),
+	})
+	rawState := luObj(map[string]tftypes.Value{
+		"sid":     tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"id":      tftypes.NewValue(tftypes.String, "S-1-5-21-111-222-333-1001"),
+		"name":    tftypes.NewValue(tftypes.String, "alice"),
+		"enabled": tftypes.NewValue(tftypes.Bool, true),
+	})
+
+	req := resource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: s, Raw: rawPlan},
+		State: tfsdk.State{Schema: s, Raw: rawState},
+	}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: s, Raw: rawState}}
+
+	r.Update(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected last_administrator diagnostic from the Disable leg")
+	}
+	if !fake.disableCalled {
+		t.Fatal("Disable must have been called")
 	}
 	joined := strings.Join(luDiagDetails(resp.Diagnostics), "\n")
 	for _, want := range []string{"last_administrator", "alice", "S-1-5-21-111-222-333-1001", "Administrators", "S-1-5-32-544", "unsafe_allow_last_admin_removal"} {

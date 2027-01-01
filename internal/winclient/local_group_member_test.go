@@ -1936,6 +1936,7 @@ func TestLGMRemove_LastAdminGuardAdministratorsOnly(t *testing.T) {
 		wantGuard bool
 	}{
 		{"AdministratorsDefaultGuarded", "S-1-5-32-544", false, true},
+		{"AdministratorsLowercaseSIDGuarded", "s-1-5-32-544", false, true},
 		{"AdministratorsUnsafeOmitsGuard", "S-1-5-32-544", true, false},
 		{"OtherGroupNeverGuarded", "S-1-5-32-555", false, false},
 		{"OtherGroupUnsafeStillUnguarded", "S-1-5-32-555", true, false},

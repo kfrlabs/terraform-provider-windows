@@ -1024,6 +1024,7 @@ func TestLocalGroupMemberDelete_UnsafeAllowThreaded(t *testing.T) {
 		{"explicit_true", tftypes.NewValue(tftypes.Bool, true), true},
 		{"explicit_false", tftypes.NewValue(tftypes.Bool, false), false},
 		{"unknown_fails_closed", tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue), false},
+		{"null_fails_closed", tftypes.NewValue(tftypes.Bool, nil), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
