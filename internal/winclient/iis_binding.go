@@ -1197,6 +1197,51 @@ try {
             throw
           }
         }
+        # F632-3 (Create mirror): AddSslCertificate can manufacture
+        # SslFlags bit 0 from the host header after New-WebBinding already
+        # wrote the exact managed flags, so re-assert $SslFlags (exactly
+        # 0/1 on Create, never a derived-flags variable) as the last mutation
+        # before read-back, via the same parsed-tuple
+        # applicationHost.config SetAttribute pattern as Update. Guarded
+        # on $fresh still standing: a hostile-throwing bind drops $fresh
+        # and takes the netsh path below instead, which never touches the
+        # IIS sslFlags config.
+        if ($fresh) {
+          $pbCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+          [xml]$pbCfgXml = Get-Content -Path $pbCfgPath -Raw -ErrorAction Stop
+          $pbSite = @($pbCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+          if (-not $pbSite) { throw 'the site could not be located in applicationHost.config while re-asserting sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }
+          $pbFound = $false
+          if ($pbSite.bindings -and $pbSite.bindings.binding) {
+            foreach ($pbBe in @($pbSite.bindings.binding)) {
+              $pbParts = Get-BindingParts ([string]$pbBe.bindingInformation)
+              if ($null -eq $pbParts) { continue }
+              if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {
+                $pbBe.SetAttribute('sslFlags', "$SslFlags")
+                $pbFound = $true
+                break
+              }
+            }
+          }
+          if (-not $pbFound) { throw 'the new binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase create-bind, post-bind flag re-assertion)' }
+          $pbSaveAttempts = 0
+          $pbSaved = $false
+          while (-not $pbSaved) {
+            $pbSaveAttempts += 1
+            try {
+              try { Write-Heartbeat 'save' } catch {}
+              $pbCfgXml.Save($pbCfgPath)
+              $pbSaved = $true
+            } catch {
+              $pbSaveErr = [string]$_.Exception.Message
+              if ($pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5) {
+                Start-Sleep -Milliseconds (500 * $pbSaveAttempts)
+              } else {
+                throw
+              }
+            }
+          }
+        }
       }
       if ($freshHostile) {
         # No MWA object is obtainable for this header (or the MWA bind
@@ -1318,6 +1363,15 @@ try {
         site_start_failed = $siteStartFailed
         site_start_error = $siteStartError
       }
+    }
+    # F632-3 (Create mirror): the verified read-back must equal the exact
+    # managed $SslFlags (0/1) bit-for-bit; a mismatch means the certificate
+    # bind manufactured a bit the re-assertion could not correct. Throw
+    # into the rollback catch below (step create-readback, classified from
+    # the message) instead of Emit-OKing wrong flags, so the partial
+    # create is rolled back or disclosed, never stranded silently.
+    if ([int]$readBack['ssl_flags'] -ne [int]$SslFlags) {
+      throw ('the new binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified ssl_flags=' + [int]$readBack['ssl_flags'] + ' after the certificate bind, which does not equal the effective flags ' + [int]$SslFlags + ' (phase create-readback, post-bind flag verification)')
     }
     Emit-OK ($readBack)
   } catch {
@@ -2149,6 +2203,50 @@ try {
       }
       if ($fresh) {
         $fresh.AddSslCertificate($EffThumb, $EffStore)
+        # F632-3: AddSslCertificate can manufacture SslFlags bit 0 (observed
+        # 2 -> host 3 live): the MWA bind derives the SNI bit from the host
+        # header when binding the certificate to the fresh object, after
+        # the re-add above already wrote $NewFlags. Re-assert the effective
+        # flags on the binding now, as the last mutation before read-back,
+        # so the correction covers both candidate orderings (a flip at the
+        # cmdlet re-add or at this bind). An object-property commit is not
+        # verifiable offline, so reuse the proven parsed-tuple
+        # applicationHost.config SetAttribute pattern from the re-add XML
+        # fallback above, with the same bounded lock-tolerant Save.
+        $pbCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
+        [xml]$pbCfgXml = Get-Content -Path $pbCfgPath -Raw -ErrorAction Stop
+        $pbSite = @($pbCfgXml.configuration.'system.applicationHost'.sites.site | Where-Object { $_.name -eq $Name }) | Select-Object -First 1
+        if (-not $pbSite) { throw 'the site could not be located in applicationHost.config while re-asserting sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }
+        $pbFound = $false
+        if ($pbSite.bindings -and $pbSite.bindings.binding) {
+          foreach ($pbBe in @($pbSite.bindings.binding)) {
+            $pbParts = Get-BindingParts ([string]$pbBe.bindingInformation)
+            if ($null -eq $pbParts) { continue }
+            if ([string]$pbBe.protocol -eq $Protocol -and [string]$pbParts.ip -eq [string]$wantedBI.ip -and [int]$pbParts.port -eq [int]$wantedBI.port -and [string]$pbParts.host_header -eq [string]$wantedBI.host_header) {
+              $pbBe.SetAttribute('sslFlags', "$NewFlags")
+              $pbFound = $true
+              break
+            }
+          }
+        }
+        if (-not $pbFound) { throw 'the re-added binding could not be located in applicationHost.config while re-asserting its sslFlags after the certificate bind (phase update-bind, post-bind flag re-assertion)' }
+        $pbSaveAttempts = 0
+        $pbSaved = $false
+        while (-not $pbSaved) {
+          $pbSaveAttempts += 1
+          try {
+            try { Write-Heartbeat 'save' } catch {}
+            $pbCfgXml.Save($pbCfgPath)
+            $pbSaved = $true
+          } catch {
+            $pbSaveErr = [string]$_.Exception.Message
+            if ($pbSaveErr -match 'being used by another process|process cannot access the file' -and $pbSaveAttempts -lt 5) {
+              Start-Sleep -Milliseconds (500 * $pbSaveAttempts)
+            } else {
+              throw
+            }
+          }
+        }
       } elseif ($freshHostile) {
         # B1: gate the skip on non-SNI, or on an SNI hostname match when the
         # SslBindings entry exposes one; otherwise fail loud (see above).
@@ -2207,6 +2305,18 @@ try {
         if ($readErr -notmatch 'Value does not fall within the expected range|Input string was not in a correct format') { throw }
         $readBack = $null
       }
+    }
+    # F632-2: under the central certificate store bit (SslFlags bit 1) IIS
+    # legitimately reports certificateHash as empty for the binding, so a
+    # bind-mode live read-back thumbprint of '' is unobservable-by-design,
+    # not "no certificate". Treating it as unavailable sends the read-back
+    # through the XML-verified fallback below, whose bind-mode projection
+    # reports the just-bound pair. Scoped to bind mode only: keep mode has
+    # no just-bound pair to project, and its correctness comes from the
+    # provider-layer CCS echo plus the keep gate below, which is
+    # deliberately not widened for CCS emptiness.
+    if ($null -ne $readBack -and $Protocol -eq 'https' -and $ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq '') {
+      $readBack = $null
     }
     if ($null -eq $readBack) {
       $vCfgPath = (Join-Path $env:WINDIR 'System32\inetsrv\config\applicationHost.config')
@@ -2344,6 +2454,16 @@ try {
     # unverified, in both flip directions.
     if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '') {
       Emit-Err 'unknown' ('the keep-mode update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified no certificate thumbprint although a certificate was bound before the update (phase update-readback, keep verification): the re-added binding may be serving TLS without its certificate under the new SNI key; inspect the HTTP.sys sslcert entry before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
+      return
+    }
+    # F632-3: fail loud instead of Emit-OKing wrong flags. The post-bind
+    # re-assertion above is the last flags mutation, so the verified
+    # read-back (live object, or the XML-verified fallback flags) must now
+    # equal the effective $NewFlags bit-for-bit; a mismatch means the bind
+    # manufactured a bit the re-assertion could not correct, and reporting
+    # success would silently persist it.
+    if ([int]$readBack['ssl_flags'] -ne [int]$NewFlags) {
+      Emit-Err 'unknown' ('the update-readback for binding ''' + $BindingInfo + ''' (' + $Protocol + ') on site ''' + $Name + ''' verified ssl_flags=' + [int]$readBack['ssl_flags'] + ' which does not equal the effective flags ' + [int]$NewFlags + ' (phase update-readback, post-bind flag verification); inspect the binding before retrying') @{ site_name = $Name; protocol = $Protocol; binding_information = $BindingInfo; step = 'update-readback' }
       return
     }
     Emit-OK ($readBack)

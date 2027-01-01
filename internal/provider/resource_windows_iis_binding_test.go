@@ -642,6 +642,7 @@ func TestIISBindingProjectThumbprint(t *testing.T) {
 		name     string
 		plan     types.String
 		observed string
+		sslFlags int64
 		want     types.String
 	}{
 		{name: "null plan and empty observed stays null", plan: types.StringNull(), observed: "", want: types.StringNull()},
@@ -653,11 +654,22 @@ func TestIISBindingProjectThumbprint(t *testing.T) {
 		{name: "genuine drift surfaces observed canonical", plan: types.StringValue(bound), observed: other, want: types.StringValue(other)},
 		{name: "null plan with bound certificate surfaces observed", plan: types.StringNull(), observed: bound, want: types.StringValue(bound)},
 		{name: "empty plan with bound certificate surfaces observed", plan: types.StringValue(""), observed: bound, want: types.StringValue(bound)},
+		// F632-4 CCS arm: bit 1 set + empty observed + known non-empty plan
+		// echoes the plan (verbatim spelling). Every other arm above and
+		// below is unchanged.
+		{name: "CCS flags=2 and empty observed echoes known plan", plan: types.StringValue(bound), observed: "", sslFlags: 2, want: types.StringValue(bound)},
+		{name: "CCS flags=3 and empty observed echoes known plan", plan: types.StringValue(bound), observed: "", sslFlags: 3, want: types.StringValue(bound)},
+		{name: "CCS flags=3 echoes spaced plan spelling verbatim", plan: types.StringValue(boundLowerSpaced), observed: "", sslFlags: 3, want: types.StringValue(boundLowerSpaced)},
+		{name: "CCS flags=3 and unknown plan stays null", plan: types.StringUnknown(), observed: "", sslFlags: 3, want: types.StringNull()},
+		{name: "CCS flags=3 and null plan stays null", plan: types.StringNull(), observed: "", sslFlags: 3, want: types.StringNull()},
+		{name: "CCS flags=3 and explicit empty plan stays empty", plan: types.StringValue(""), observed: "", sslFlags: 3, want: types.StringValue("")},
+		{name: "non-CCS flags=1 and empty observed still surfaces null", plan: types.StringValue(bound), observed: "", sslFlags: 1, want: types.StringNull()},
+		{name: "CCS flags=3 with observed certificate still surfaces drift", plan: types.StringValue(bound), observed: other, sslFlags: 3, want: types.StringValue(other)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := iisBindingProjectThumbprint(tc.plan, tc.observed); !got.Equal(tc.want) {
-				t.Errorf("iisBindingProjectThumbprint(%v, %q) = %v, want %v", tc.plan, tc.observed, got, tc.want)
+			if got := iisBindingProjectThumbprint(tc.plan, tc.observed, tc.sslFlags); !got.Equal(tc.want) {
+				t.Errorf("iisBindingProjectThumbprint(%v, %q, %d) = %v, want %v", tc.plan, tc.observed, tc.sslFlags, got, tc.want)
 			}
 		})
 	}
@@ -1102,6 +1114,91 @@ func TestWindowsIISBindingResource_Read_HTTPProjectsNullThumbprint(t *testing.T)
 	}
 	if model.CertificateStoreName.ValueString() != "My" {
 		t.Errorf("empty observed store must fall back to My, got %q", model.CertificateStoreName.ValueString())
+	}
+}
+
+// F632-4 (Read leg): under the CCS bit (SslFlags=3) the host reports an
+// empty certificateHash by design. Read passes prior state as the plan
+// model, so the CCS echo must preserve the prior thumbprint verbatim —
+// projecting null here would invent a perpetual diff on every refresh.
+func TestWindowsIISBindingResource_Read_CCSPreservesPriorThumbprint(t *testing.T) {
+	out := okIISBindingState()
+	out.CertificateThumbprint = ""
+	out.CertificateStoreName = ""
+	out.SslFlags = 3
+	fc := &fakeIISBindingClient{readOut: out}
+	r := &windowsIISBindingResource{binding: fc}
+	req := resource.ReadRequest{State: bindingState(t, nil)} // prior thumbprint = A*40
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	r.Read(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsIISBindingModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.CertificateThumbprint.ValueString() != strings.Repeat("A", 40) {
+		t.Errorf("CCS refresh must echo the prior thumbprint, got %q", model.CertificateThumbprint.ValueString())
+	}
+	if model.ID.ValueString() != "web|https|*:443:example.com" {
+		t.Errorf("id must be preserved, got %q", model.ID.ValueString())
+	}
+}
+
+// F632-4 (Update leg): a rotated thumbprint (plan B vs prior A) whose
+// bind-mode read-back reports empty under CCS (SslFlags=3) must echo the
+// real plan value, not null — projecting null is the live
+// inconsistent-result failure (was certB, now null).
+func TestWindowsIISBindingResource_Update_CCSPreservesPlannedThumbprint(t *testing.T) {
+	rotated := strings.Repeat("B", 40)
+	out := okIISBindingState()
+	out.CertificateThumbprint = ""
+	out.CertificateStoreName = ""
+	out.SslFlags = 3
+	fc := &fakeIISBindingClient{updateOut: out}
+	r := &windowsIISBindingResource{binding: fc}
+	plan := tfsdk.Plan{Raw: bindingObj(map[string]tftypes.Value{
+		"certificate_thumbprint": tftypes.NewValue(tftypes.String, rotated),
+	}), Schema: windowsIISBindingSchemaDefinition(context.Background())}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: bindingState(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.updateCalled {
+		t.Fatal("a rotated thumbprint must reach the client Update call")
+	}
+	var model windowsIISBindingModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.CertificateThumbprint.ValueString() != rotated {
+		t.Errorf("CCS update must echo the planned thumbprint, got %q", model.CertificateThumbprint.ValueString())
+	}
+}
+
+// F632-4 (unknown-plan arm unchanged): with an unknown plan thumbprint the
+// CCS echo must not fire — the projection keeps its current behaviour
+// (empty observed projects to null) even under SslFlags=3.
+func TestWindowsIISBindingResource_Update_CCSUnknownPlanStaysNull(t *testing.T) {
+	out := okIISBindingState()
+	out.CertificateThumbprint = ""
+	out.CertificateStoreName = ""
+	out.SslFlags = 3
+	fc := &fakeIISBindingClient{updateOut: out}
+	r := &windowsIISBindingResource{binding: fc}
+	plan := tfsdk.Plan{Raw: bindingObj(map[string]tftypes.Value{
+		"certificate_thumbprint": tftypes.NewValue(tftypes.String, tftypes.UnknownValue),
+	}), Schema: windowsIISBindingSchemaDefinition(context.Background())}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: windowsIISBindingSchemaDefinition(context.Background())}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: bindingState(t, nil)}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", bindingDiagSummaries(resp.Diagnostics))
+	}
+	if !fc.updateCalled {
+		t.Fatal("unknown plan thumbprint must reach the client Update call")
+	}
+	var model windowsIISBindingModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if !model.CertificateThumbprint.IsNull() {
+		t.Errorf("unknown plan under CCS must stay null (unchanged arm), got %q", model.CertificateThumbprint.ValueString())
 	}
 }
 

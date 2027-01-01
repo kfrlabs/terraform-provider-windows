@@ -107,7 +107,7 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 			},
 			"certificate_hash": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat.",
+				MarkdownDescription: "Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat, et vide aussi sous le bit central certificate store (`SslFlags` bit 1, voir `ssl_flags`), l'hote ne portant alors aucune empreinte par binding.",
 			},
 			"certificate_store_name": datasourceschema.StringAttribute{
 				Computed:            true,

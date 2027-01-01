@@ -2840,6 +2840,100 @@ func TestIISBindingCreate_HTTPSFalseAndNilExactlyZero(t *testing.T) {
 	}
 }
 
+// F632-3/F632-2 (Update script pins): AddSslCertificate must be followed
+// by a post-bind re-assertion of the effective $NewFlags (parsed-tuple
+// applicationHost.config SetAttribute + bounded Save, the re-add XML
+// fallback pattern), the CCS empty-thumbprint live read-back must fall
+// through to the XML-verified bind-mode fallback projection, and the
+// final read-back must assert ssl_flags == $NewFlags (unknown-kind
+// update-readback gate) instead of Emit-OKing manufactured flags. Script
+// pins prove text and order only; host behaviour is the regress-F632-2
+// lab leg.
+func TestIISBindingUpdate_PostBindFlagReassertCCSAndReadbackEquality(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingUpdateScript(t, c, iisBindingCreateInput())
+	for _, want := range []string{
+		"$fresh.AddSslCertificate($EffThumb, $EffStore)",
+		"$pbBe.SetAttribute('sslFlags', \"$NewFlags\")", // post-bind re-assert to effective flags
+		"$pbCfgXml.Save($pbCfgPath)",                    // bounded lock-tolerant config save
+		"$ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq ''", // F632-2 CCS gate
+		"if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }",                                             // fallback bind projection
+		"[int]$readBack['ssl_flags'] -ne [int]$NewFlags",                                                                      // F632-3 read-back equality
+		"post-bind flag verification",
+		// F632-2: the keep gate is deliberately unchanged (not widened for
+		// CCS emptiness — keep mode has no just-bound pair to project).
+		"if ($Protocol -eq 'https' -and $ThumbMode -eq 'keep' -and ($OldThumb -ne '' -or $KeepMigrate -or ($KeepFlipPlanned -and -not $OldPairProven)) -and [string]$readBack['certificate_thumbprint'] -eq '')",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("update script missing %q (F632-2/F632-3)", want)
+		}
+	}
+	// Order pin: bind -> re-assert -> live read-back -> CCS fallthrough ->
+	// fallback projection -> flags equality -> Emit-OK. A re-assert placed
+	// before AddSslCertificate could not correct a bit manufactured by the
+	// bind; a CCS gate after the fallback could not reach it.
+	steps := []struct{ name, needle string }{
+		{"AddSslCertificate bind", "$fresh.AddSslCertificate($EffThumb, $EffStore)"},
+		{"post-bind sslFlags re-assert", "$pbBe.SetAttribute('sslFlags', \"$NewFlags\")"},
+		{"post-bind config save", "$pbCfgXml.Save($pbCfgPath)"},
+		{"live read-back", "$readBack = Get-BindingData $Name $Protocol $BindingInfo"},
+		{"CCS empty-thumb fallthrough gate", "$ThumbMode -eq 'bind' -and (([int]$NewFlags -band 2) -ne 0) -and [string]$readBack['certificate_thumbprint'] -eq ''"},
+		{"fallback bind projection", "if ($ThumbMode -eq 'bind') { $vThumbOut = $Thumb; $vStoreOut = $Store }"},
+		{"read-back ssl_flags equality", "[int]$readBack['ssl_flags'] -ne [int]$NewFlags"},
+		{"Emit-OK readBack", "Emit-OK ($readBack)"},
+	}
+	prev := -1
+	for _, st := range steps {
+		rel := strings.Index(script[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("update script missing %q (%s, F632-2/F632-3 order pin)", st.needle, st.name)
+		}
+		prev = prev + 1 + rel
+	}
+}
+
+// F632-3 (Create mirror, script pins): the Create bind block must
+// re-assert the exact managed $SslFlags (0/1) after AddSslCertificate,
+// and the verified read-back must assert ssl_flags equals it before
+// Emit-OK. Create keeps no $NewFlags derivation (#632 C4 pins above
+// assert its absence), so the re-assert targets $SslFlags verbatim.
+func TestIISBindingCreate_PostBindFlagReassertAndReadbackEquality(t *testing.T) {
+	defer stubIISBindingManagementPath(22)()
+	c := iisBindingNewClient(t)
+	script := captureIISBindingCreateScript(t, c, iisBindingCreateInput())
+	for _, want := range []string{
+		"$fresh.AddSslCertificate($Thumb, $Store)",
+		"$pbBe.SetAttribute('sslFlags', \"$SslFlags\")", // post-bind re-assert to exact 0/1
+		"$pbCfgXml.Save($pbCfgPath)",
+		"[int]$readBack['ssl_flags'] -ne [int]$SslFlags", // read-back equality
+		"post-bind flag verification",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("create script missing %q (F632-3 mirror)", want)
+		}
+	}
+	if strings.Contains(script, "$NewFlags") {
+		t.Error("create script must keep exact 0/1 flags (no $NewFlags derivation, #632 C4)")
+	}
+	steps := []struct{ name, needle string }{
+		{"AddSslCertificate bind", "$fresh.AddSslCertificate($Thumb, $Store)"},
+		{"post-bind sslFlags re-assert", "$pbBe.SetAttribute('sslFlags', \"$SslFlags\")"},
+		{"post-bind config save", "$pbCfgXml.Save($pbCfgPath)"},
+		{"live read-back", "$readBack = Get-BindingData $Name $Protocol $BindingInfo"},
+		{"read-back ssl_flags equality", "[int]$readBack['ssl_flags'] -ne [int]$SslFlags"},
+		{"Emit-OK readBack", "Emit-OK ($readBack)"},
+	}
+	prev := -1
+	for _, st := range steps {
+		rel := strings.Index(script[prev+1:], st.needle)
+		if rel < 0 {
+			t.Fatalf("create script missing %q (%s, F632-3 mirror order pin)", st.needle, st.name)
+		}
+		prev = prev + 1 + rel
+	}
+}
+
 // #632 (C2 observability half, behavioural via fake runner): a host
 // binding carrying unmanaged bits must project them faithfully through
 // Read — ssl_flags=3 (SNI + unmanaged bit) reads back SslFlags=3 with
