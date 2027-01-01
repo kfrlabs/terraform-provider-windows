@@ -661,14 +661,14 @@ All notable changes to this project will be documented in this file.
   budgets lock wait and execution separately, so worst-case wall time
   queued behind other IIS writers can reach about 2x the configured
   value (the lock-wait timeout error still suggests retrying with
-  `-parallelism=1`); site/binding writes can additionally spend up to
-  the existing <=30s in-lock heartbeat probe. After lock acquisition,
-  execution runs on a fresh budget of the configured value
-  (`WithoutCancel`-derived) rather than the time remaining on the
-  original deadline, so cancelling the Terraform operation during
-  execution does not interrupt it — execution remains bounded by that
-  fresh budget and, for IIS envelope calls, by the 60-second
-  no-output watchdog.
+  `-parallelism=1`); app-pool/site/binding writes can additionally spend
+  up to the existing <=30s in-lock heartbeat probe. After lock
+  acquisition, execution runs on a fresh budget of the configured value
+  rather than the time remaining on the original deadline (the original
+  deadline no longer bounds execution); cancelling the Terraform
+  operation explicitly still aborts execution promptly — execution
+  remains bounded by that fresh budget and, for IIS envelope calls, by
+  the 60-second no-output watchdog.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept
