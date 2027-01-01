@@ -1659,7 +1659,7 @@ func TestOneShotConcurrentLargePayloadsIntegrity(t *testing.T) {
 	for i := range scripts {
 		var sb strings.Builder
 		for sb.Len() < 80*1024 {
-			sb.WriteString(fmt.Sprintf("# large payload padding worker-%d: the quick brown fox 0123456789\n", i))
+			fmt.Fprintf(&sb, "# large payload padding worker-%d: the quick brown fox 0123456789\n", i)
 		}
 		scripts[i] = sb.String() + fmt.Sprintf("Write-Output 'héllo-%d ✓'\n", i)
 		secrets[i] = fmt.Sprintf("s3cr3t-concurrent-%d", i)
