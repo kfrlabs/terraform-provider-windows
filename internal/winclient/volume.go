@@ -308,7 +308,9 @@ const psVolumeReadBody = `
 // partition and disk resolve from the volume (Get-Partition -Volume /
 // Get-Disk) and the protected-storage guards refuse boot/system/EFI/MSR/
 // recovery/pagefile placement fail-closed before Set-Volume, mirroring the
-// format path so an imported C: cannot be relabeled.
+// format path. Lookup already refuses to adopt a protected volume (#643),
+// but one imported before that refusal still refreshes via the lenient
+// Read, and this guard keeps it from being relabeled.
 const psVolumeLabelBody = `
 & {
   try { Update-HostStorageCache -ErrorAction Stop } catch { }

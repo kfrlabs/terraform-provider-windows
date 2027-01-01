@@ -617,6 +617,52 @@ func TestVolumeRead_Handler_DriftRemoved(t *testing.T) {
 	}
 }
 
+// #643 / C3: Read is deliberately lenient at the resource layer too — a
+// protected volume that was imported before Lookup started refusing
+// protected volumes still refreshes into state (here the C: system-volume
+// fixture) so it can be destroyed via the state-only Delete, instead of
+// erroring every plan until manual state surgery. The winclient Read body
+// carries no guard (TestVolumeReadBody_NoProtectedGuards); this pins the
+// provider handler applying no letter-based refusal of its own.
+func TestVolumeRead_Handler_ProtectedLenient(t *testing.T) {
+	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
+	protected := okVolumeInfo()
+	protected.UniqueID = cUID
+	protected.Path = cUID
+	protected.DriveLetter = "C"
+	protected.FileSystemLabel = ""
+	fake := &fakeVolumeClient{readOut: protected}
+	r := &windowsVolumeResource{volumes: fake}
+	schemaDef := windowsVolumeSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: volumeObj(map[string]tftypes.Value{
+			"id":           tftypes.NewValue(tftypes.String, cUID),
+			"partition_id": tftypes.NewValue(tftypes.String, okVolumePartitionID),
+		}),
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read of a protected volume must stay lenient (#643), got %v", resp.Diagnostics)
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatal("protected volume must stay in state on refresh so the state-only Delete can release it")
+	}
+	var m windowsVolumeModel
+	if d := resp.State.Get(context.Background(), &m); d.HasError() {
+		t.Fatalf("State.Get: %v", d)
+	}
+	if m.ID.ValueString() != cUID || m.DriveLetter.ValueString() != "C" {
+		t.Errorf("refreshed protected volume = id %q letter %q, want %q/C", m.ID.ValueString(), m.DriveLetter.ValueString(), cUID)
+	}
+	if len(fake.calls) != 1 || fake.calls[0] != "read" {
+		t.Errorf("lenient Read must be observational only (read call, no mutation), calls=%v", fake.calls)
+	}
+}
+
 func TestVolumeUpdate_Handler_Relabel(t *testing.T) {
 	renamed := okVolumeInfo()
 	renamed.FileSystemLabel = "RENAMED"
@@ -686,6 +732,64 @@ func TestVolumeUpdate_Handler_NullLabelNoRemoteWrite(t *testing.T) {
 	}
 	if len(fake.calls) != 1 || fake.calls[0] != "read" {
 		t.Errorf("null label must leave the volume unmanaged (read only), calls=%v", fake.calls)
+	}
+}
+
+// #643 / C3: lenient Read never implies lenient mutation — relabelling a
+// pre-existing protected volume goes through the lenient Read first and is
+// then refused by SetLabel's protected-storage guard, surfacing
+// protected_storage at the provider layer. Pins the documented choice that
+// only refresh (and the state-only Delete) remain available for a protected
+// entry imported before Lookup refused them.
+func TestVolumeUpdate_Handler_ProtectedRefused(t *testing.T) {
+	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
+	protected := okVolumeInfo()
+	protected.UniqueID = cUID
+	protected.DriveLetter = "C"
+	fake := &fakeVolumeClient{
+		readOut: protected,
+		labelErr: winclient.NewVolumeError(winclient.VolumeErrorProtected,
+			"Refusing to manage protected storage: the disk is the boot disk.", nil,
+			map[string]string{"unique_id": cUID, "reason": "the disk is the boot disk"}),
+	}
+	r := &windowsVolumeResource{volumes: fake}
+	schemaDef := windowsVolumeSchemaDefinition(context.Background())
+	prior := tfsdk.State{
+		Schema: schemaDef,
+		Raw: volumeObj(map[string]tftypes.Value{
+			"id":                tftypes.NewValue(tftypes.String, cUID),
+			"partition_id":      tftypes.NewValue(tftypes.String, okVolumePartitionID),
+			"file_system":       tftypes.NewValue(tftypes.String, "NTFS"),
+			"file_system_label": tftypes.NewValue(tftypes.String, "TFDATA"),
+		}),
+	}
+	plan := tfsdk.Plan{
+		Schema: schemaDef,
+		Raw: volumeObj(map[string]tftypes.Value{
+			"id":                tftypes.NewValue(tftypes.String, cUID),
+			"partition_id":      tftypes.NewValue(tftypes.String, okVolumePartitionID),
+			"file_system":       tftypes.NewValue(tftypes.String, "NTFS"),
+			"file_system_label": tftypes.NewValue(tftypes.String, "NOPE"),
+		}),
+	}
+	resp := &resource.UpdateResponse{
+		State: tfsdk.State{Schema: schemaDef, Raw: prior.Raw.Copy()},
+	}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan, State: prior}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("relabelling a protected volume must error")
+	}
+	joined := strings.Join(diagDetails(resp.Diagnostics), "\n")
+	for _, want := range []string{"protected_storage", "the disk is the boot disk"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("diagnostic must carry %q, got: %s", want, joined)
+		}
+	}
+	if len(fake.calls) != 2 || fake.calls[0] != "read" || fake.calls[1] != "set_label" {
+		t.Errorf("expected lenient read then refused set_label, calls=%v", fake.calls)
+	}
+	if fake.labelID != cUID || fake.labelValue != "NOPE" {
+		t.Errorf("set_label target = %q/%q, want the protected volume and the planned label", fake.labelID, fake.labelValue)
 	}
 }
 
@@ -828,23 +932,39 @@ func TestVolumeImportState_EmptyID(t *testing.T) {
 
 // #643: a protected volume refused by Lookup (protected_storage) must
 // surface as an import diagnostic and adopt no state, for both the drive
-// letter (C:) and UniqueId coordinates.
+// letter (C:) and UniqueId coordinates — including the fail-closed
+// undeterminable-placement refusals (hosting partition and hosting disk),
+// which the provider layer must propagate unchanged rather than adopting a
+// volume whose placement is unknown.
 func TestVolumeImportState_ProtectedStorage(t *testing.T) {
+	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
 	for _, tc := range []struct {
-		name   string
-		id     string
-		letter string // expected fake lookup drive letter, "" for UniqueId mode
+		name    string
+		id      string
+		letter  string // expected fake lookup drive letter, "" for UniqueId mode
+		message string
+		reason  string
 	}{
-		{"letter C", "C:", "C"},
-		{"unique_id", `\\?\Volume{99999999-8888-7777-6666-555555555555}\`, ""},
+		{"letter C hosting partition undeterminable", "C:", "C",
+			"Refusing to look up protected storage: the hosting partition could not be determined.",
+			"hosting partition could not be determined"},
+		{"unique_id hosting partition undeterminable", cUID, "",
+			"Refusing to look up protected storage: the hosting partition could not be determined.",
+			"hosting partition could not be determined"},
+		{"unique_id hosting disk undeterminable", cUID, "",
+			"Refusing to look up protected storage: the hosting disk could not be determined.",
+			"hosting disk could not be determined"},
+		{"letter C hosting disk undeterminable", "C:", "C",
+			"Refusing to look up protected storage: the hosting disk could not be determined.",
+			"hosting disk could not be determined"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeVolumeClient{
 				lookupErr: winclient.NewVolumeError(winclient.VolumeErrorProtected,
-					"Refusing to look up protected storage: the hosting partition could not be determined.",
+					tc.message,
 					nil, map[string]string{
-						"unique_id": `\\?\Volume{99999999-8888-7777-6666-555555555555}\`,
-						"reason":    "hosting partition could not be determined",
+						"unique_id": cUID,
+						"reason":    tc.reason,
 					}),
 			}
 			r := &windowsVolumeResource{volumes: fake}
@@ -857,7 +977,7 @@ func TestVolumeImportState_ProtectedStorage(t *testing.T) {
 				t.Fatal("import of a protected volume must error")
 			}
 			joined := strings.Join(diagDetails(resp.Diagnostics), "\n")
-			for _, want := range []string{"protected_storage", "hosting partition could not be determined"} {
+			for _, want := range []string{"protected_storage", tc.message, tc.reason} {
 				if !strings.Contains(joined, want) {
 					t.Errorf("diagnostic must carry %q, got: %s", want, joined)
 				}

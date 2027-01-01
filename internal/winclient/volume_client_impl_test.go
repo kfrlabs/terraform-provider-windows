@@ -927,6 +927,9 @@ func TestVolumeLookup_AmbiguousLabel_Unknown(t *testing.T) {
 // envelope instead and the typed-error assertions below fail. The envelope
 // shapes mirror the script's real Emit-Err payloads (disk guard, partition
 // guard, and the fail-closed hosting partition/disk resolution failures).
+// The fixtures enumerate every guard reason C1 names — boot, system, EFI,
+// MSR, recovery and pagefile — so each branch's payload shape is pinned
+// through Lookup, not only the boot-disk branch a real C: triggers first.
 func TestVolumeLookup_ProtectedStorage(t *testing.T) {
 	const cUID = `\\?\Volume{99999999-8888-7777-6666-555555555555}\`
 	cases := []struct {
@@ -949,6 +952,36 @@ func TestVolumeLookup_ProtectedStorage(t *testing.T) {
 			wantMode: "$lookupMode = 'unique_id'",
 			message:  "Refusing to manage a protected partition: the partition is the system partition.",
 			reason:   "the partition is the system partition",
+		},
+		{
+			name:     "unique_id EFI partition protected",
+			lookup:   VolumeLookup{UniqueID: cUID},
+			wantMode: "$lookupMode = 'unique_id'",
+			message:  "Refusing to manage a protected partition: the partition is the EFI system partition.",
+			reason:   "the partition is the EFI system partition",
+		},
+		{
+			name:     "label MSR partition protected",
+			lookup:   VolumeLookup{FileSystemLabel: "SYSTEM"},
+			wantMode: "$lookupMode = 'label'",
+			message:  "Refusing to manage a protected partition: the partition is a Microsoft reserved (MSR) partition.",
+			reason:   "the partition is a Microsoft reserved (MSR) partition",
+		},
+		{
+			name:     "letter recovery partition protected",
+			lookup:   VolumeLookup{DriveLetter: "C"},
+			wantMode: "$lookupMode = 'letter'",
+			message:  "Refusing to manage a protected partition: the partition is a recovery partition.",
+			reason:   "the partition is a recovery partition",
+		},
+		{
+			name:     "unique_id pagefile disk protected",
+			lookup:   VolumeLookup{UniqueID: cUID},
+			wantMode: "$lookupMode = 'unique_id'",
+			// The disk guard's pagefile reason itself ends in ':'; the
+			// script appends its own '.' after the reason.
+			message: "Refusing to manage protected storage: the disk hosts the active pagefile on drive D:.",
+			reason:  "the disk hosts the active pagefile on drive D:",
 		},
 		{
 			name:     "label hosting partition undeterminable fails closed",

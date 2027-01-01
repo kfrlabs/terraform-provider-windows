@@ -69,8 +69,9 @@ func testAccVolumeCreatePartition(t *testing.T, diskUniqueID, letter string) str
 // UniqueId and one by the fixture partition's drive letter. (The system
 // volume on C: is deliberately not read here: Lookup refuses protected
 // storage (#643), so a data.windows_volume over C: now fails with
-// protected_storage by design; that refusal is proven by the lab
-// acceptance scenario for #643, not by this lifecycle test.)
+// protected_storage by design; that data-source refusal is proven by the
+// lab acceptance scenario for #643, while the import refusal is proven
+// by the final step of the lifecycle test below.)
 //
 // The by-letter data source carries an explicit depends_on on the managed
 // volume (precedent: datasource_windows_pagefile_acc_test.go): its drive
@@ -158,9 +159,10 @@ func captureVolumeID(id *string) resource.TestCheckFunc {
 // to GPT, carve a 32 MiB partition with a letter out of band, format it to
 // NTFS, prove idempotency, relabel in place, refuse a hostile reformat
 // (already_formatted without allow_format_existing), import by UniqueId and
-// by drive letter, read the data volume back via the data source by UniqueId
-// and by drive letter, and assert destroy only releases the adoption
-// (volume and disk untouched).
+// by drive letter, refuse import of the protected system volume on C:
+// with protected_storage (#643/C2), read the data volume back via the data
+// source by UniqueId and by drive letter, and assert destroy only releases
+// the adoption (volume and disk untouched).
 func TestAccWindowsVolume_NTFSLifecycle(t *testing.T) {
 	testAccDiskPreCheck(t)
 	fix := testAccDiskCreateVHDX(t)
@@ -305,6 +307,17 @@ func TestAccWindowsVolume_NTFSLifecycle(t *testing.T) {
 						}),
 					resource.TestCheckResourceAttr("windows_volume.acc", "partition_id", partitionID),
 				),
+			},
+			{
+				// Import of the protected system volume is refused (#643/C2):
+				// importing C: by drive letter fails with protected_storage
+				// via the shared Lookup guard and adopts no state. The data
+				// volume imports above (by UniqueId and by letter) prove
+				// unprotected adoption is unchanged.
+				ResourceName:  "windows_volume.acc",
+				ImportState:   true,
+				ImportStateId: "C:",
+				ExpectError:   regexp.MustCompile(`protected_storage`),
 			},
 		},
 	})
