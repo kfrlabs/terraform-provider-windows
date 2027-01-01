@@ -139,9 +139,18 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 			"fail-closed with `last_administrator` before `Remove-LocalGroupMember` runs. Domain, " +
 			"AzureAD/MicrosoftAccount and nested-group principals in Administrators are **never** " +
 			"counted as remaining administrators, and if the Administrators membership cannot be " +
-			"enumerated the removal is refused fail-closed. Removal from any other group is never " +
+			"enumerated the removal is refused fail-closed. Nested-group-mediated Administrators " +
+			"membership is outside this guard entirely, including on the target side: removing a " +
+			"nested group from Administrators, or a principal whose only Administrators path is via a " +
+			"nested group, is not treated as removing the sole enabled local administrator, so the " +
+			"removal proceeds (recursive group expansion is not performed). Counting is enabled-only: " +
+			"an expired or locked-out account that remains enabled still counts as an enabled local " +
+			"administrator. Removal from any other group is never " +
 			"guarded. Set `unsafe_allow_last_admin_removal = true` to bypass the guard; the host may " +
-			"then be left with no enabled local administrator.\n\n" +
+			"then be left with no enabled local administrator. For `terraform destroy`, set it to " +
+			"`true` and run an intervening `terraform apply` to persist it in state before destroying — " +
+			"setting it only in configuration and immediately destroying still refuses, because destroy " +
+			"reads the opt-out from state.\n\n" +
 			"~> **Non-authoritative:** do **not** use this resource concurrently with a " +
 			"future authoritative membership resource on the same group (EC-12).\n\n" +
 			"~> **Domain controllers:** Not supported on domain controllers: operations fail with " +
@@ -288,9 +297,15 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 					"only Administrators member resolving via `Get-LocalUser -SID` to an enabled local account " +
 					"(the built-in Administrator counts when enabled). Domain, AzureAD/MicrosoftAccount and " +
 					"nested-group principals in Administrators are never counted as remaining administrators, " +
-					"and membership that cannot be enumerated refuses fail-closed. Removal from any other group " +
+					"and membership that cannot be enumerated refuses fail-closed. Nested-group-mediated " +
+					"Administrators membership is outside this guard entirely, including on the target side, " +
+					"and counting is enabled-only (an expired or locked-out enabled account still counts). " +
+					"Removal from any other group " +
 					"is never guarded, with or without this attribute. When `true`, the removal proceeds anyway " +
-					"and may leave the host with no enabled local administrator. Defaults to `false`.",
+					"and may leave the host with no enabled local administrator. For destroy, set it to " +
+					"`true` and run an intervening `terraform apply` to persist it in state before destroying — " +
+					"destroy reads the opt-out from state, so setting it only in configuration and immediately " +
+					"destroying still refuses. Defaults to `false`.",
 			},
 
 			// Per-operation timeouts (terraform-plugin-framework-timeouts).

@@ -1596,6 +1596,7 @@ type la645Case struct {
 	members              []la645MemberFixture
 	users                []la645UserFixture
 	userThrows           map[string]string
+	userThrowsFromCall   map[string]int // SID -> 1-based Get-LocalUser call number from which userThrows fires (LU in-loop pin: pre-check is call 1)
 	enumThrow            string
 	wantMutated          bool
 	wantKind             string
@@ -1605,6 +1606,7 @@ type la645Case struct {
 	checkUnresolved      bool
 	wantUnresolved       string
 	wantMsg              []string
+	wantCtx              map[string]string
 	wantUnresolvedList   []string
 	wantUnresolvedAbsent []string
 }
@@ -1705,6 +1707,15 @@ func la645FixturePS(tc la645Case) string {
 	for _, sid := range throwSIDs {
 		fmt.Fprintf(&b, " %s = %s;", psQuote(sid), psQuote(tc.userThrows[sid]))
 	}
+	b.WriteString(" }\n$global:LaUserThrowFromCall = @{")
+	fromCallSIDs := make([]string, 0, len(tc.userThrowsFromCall))
+	for sid := range tc.userThrowsFromCall {
+		fromCallSIDs = append(fromCallSIDs, sid)
+	}
+	sort.Strings(fromCallSIDs)
+	for _, sid := range fromCallSIDs {
+		fmt.Fprintf(&b, " %s = %d;", psQuote(sid), tc.userThrowsFromCall[sid])
+	}
 	b.WriteString(" }\n")
 	fmt.Fprintf(&b, "$global:LaEnumThrow = %s\n", psQuote(tc.enumThrow))
 	return b.String()
@@ -1720,6 +1731,7 @@ $global:LaEmitKind = ''
 $global:LaEmitMsg = ''
 $global:LaEmitCtx = @{}
 $global:LaMutated = $false
+$global:LaUserCallCount = @{}
 function Emit-Err { param([string]$Kind, [string]$Message, [hashtable]$Context) $global:LaEmitKind = $Kind; $global:LaEmitMsg = $Message; $global:LaEmitCtx = $Context }
 ` + la645FixturePS(tc) + `
 function Get-LocalGroupMember { [CmdletBinding()] param([string]$SID)
@@ -1727,7 +1739,14 @@ function Get-LocalGroupMember { [CmdletBinding()] param([string]$SID)
   return $global:LaMembers
 }
 function Get-LocalUser { [CmdletBinding()] param([string]$SID)
-  if ($global:LaUserThrow.ContainsKey($SID)) { throw [string]$global:LaUserThrow[$SID] }
+  $call = 1
+  if ($global:LaUserCallCount.ContainsKey($SID)) { $call = $global:LaUserCallCount[$SID] + 1 }
+  $global:LaUserCallCount[$SID] = $call
+  if ($global:LaUserThrow.ContainsKey($SID)) {
+    if ($global:LaUserThrowFromCall.ContainsKey($SID)) {
+      if ($call -ge $global:LaUserThrowFromCall[$SID]) { throw [string]$global:LaUserThrow[$SID] }
+    } else { throw [string]$global:LaUserThrow[$SID] }
+  }
   if ($global:LaUsers.ContainsKey($SID)) { return $global:LaUsers[$SID] }
   throw ("User '" + $SID + "' was not found.")
 }
@@ -1744,6 +1763,10 @@ Write-Output ('group_name=' + (Get-LaCtx 'group_name'))
 Write-Output ('enabled=' + (Get-LaCtx 'enabled_administrator_count'))
 Write-Output ('unresolved=' + (Get-LaCtx 'unresolved_member_count'))
 Write-Output ('unresolved_list=' + (Get-LaCtx 'unresolved_members'))
+Write-Output ('ctx_sid=' + (Get-LaCtx 'sid'))
+Write-Output ('ctx_name=' + (Get-LaCtx 'name'))
+Write-Output ('ctx_member_sid=' + (Get-LaCtx 'member_sid'))
+Write-Output ('ctx_member_name=' + (Get-LaCtx 'member_name'))
 Write-Output ('msg=' + $global:LaEmitMsg)
 `
 	dir := t.TempDir()
@@ -1759,7 +1782,7 @@ Write-Output ('msg=' + $global:LaEmitMsg)
 	}
 	got := map[string]string{}
 	for _, line := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
-		for _, key := range []string{"kind=", "mutated=", "reason=", "group_sid=", "group_name=", "enabled=", "unresolved=", "unresolved_list=", "msg="} {
+		for _, key := range []string{"kind=", "mutated=", "reason=", "group_sid=", "group_name=", "enabled=", "unresolved=", "unresolved_list=", "ctx_sid=", "ctx_name=", "ctx_member_sid=", "ctx_member_name=", "msg="} {
 			if strings.HasPrefix(line, key) {
 				got[strings.TrimSuffix(key, "=")] = strings.TrimPrefix(line, key)
 			}
@@ -1865,14 +1888,81 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			wantMutated: true,
 		},
 		{
-			name:       "enumeration-failure-fail-closed",
-			targetSID:  aliceSID,
-			members:    []la645MemberFixture{aliceMember},
-			users:      []la645UserFixture{aliceUser},
-			enumThrow:  "Access is denied while enumerating Administrators",
-			wantKind:   "last_administrator",
-			wantReason: "enumeration_failed",
-			wantMsg:    []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			name:            "enumeration-failure-fail-closed",
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			enumThrow:       "Access is denied while enumerating Administrators",
+			wantKind:        "last_administrator",
+			wantReason:      "enumeration_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+		},
+		{
+			// F1-adjacent narrowing: a generic "... was not found"
+			// enumeration error that does not name the group must NOT
+			// be classified group_missing (which would skip the guard
+			// fail-open); it refuses fail-closed instead.
+			name:            "enumeration-generic-not-found-fail-closed",
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			enumThrow:       "A member principal was not found on this host.",
+			wantKind:        "last_administrator",
+			wantReason:      "enumeration_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "Administrators", administratorsGroupSID, "could not be determined"},
+		},
+		{
+			// Non-target lookup failures stay unresolved and are never
+			// counted: bob's RPC failure does not count as a remaining
+			// administrator, so alice stays sole (not target_lookup_failed).
+			name:               "nontarget-lookup-failure-unresolved",
+			targetSID:          aliceSID,
+			members:            []la645MemberFixture{aliceMember, bobMember},
+			users:              []la645UserFixture{aliceUser},
+			userThrows:         map[string]string{bobSID: "The RPC server is unavailable."},
+			wantKind:           "last_administrator",
+			wantReason:         "sole_enabled_administrator",
+			checkEnabled:       true,
+			wantEnabled:        "1",
+			checkUnresolved:    true,
+			wantUnresolved:     "1",
+			wantMsg:            []string{"'alice'", aliceSID, "sole remaining enabled local administrator"},
+			wantUnresolvedList: []string{bobSID},
+		},
+		{
+			// Domain target: Get-LocalUser throws UserNotFound for a
+			// domain principal, which is not a local user — the
+			// operation proceeds (existing semantics).
+			name:      "domain-target-not-found-proceeds",
+			targetSID: domainSID,
+			members: []la645MemberFixture{
+				{sid: domainSID, name: "DOMAIN\\bob", source: "ActiveDirectory", objectClass: "User"},
+				bobMember,
+			},
+			users:       []la645UserFixture{bobUser},
+			wantMutated: true,
+		},
+		{
+			// Nested-group target (F2 pin): a target whose only
+			// Administrators presence is a nested group is outside
+			// the guard on the target side too — Get-LocalUser throws
+			// UserNotFound for the group SID and the operation proceeds.
+			name:      "nested-target-proceeds",
+			targetSID: nestedSID,
+			members: []la645MemberFixture{
+				{sid: nestedSID, name: "helpdesk", source: "Local", objectClass: "Group"},
+				bobMember,
+			},
+			users:       []la645UserFixture{bobUser},
+			wantMutated: true,
 		},
 		{
 			// group_not_found keeps idempotent semantics: the guard is
@@ -1914,25 +2004,77 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 			la645Assert(t, la645RunCase(t, pwshPath, fragment, absent), absent)
 		})
 		lookupFail := la645Case{
-			name:       "target-lookup-failure-fail-closed",
-			op:         op,
-			targetSID:  aliceSID,
-			members:    []la645MemberFixture{aliceMember},
-			users:      []la645UserFixture{aliceUser},
-			userThrows: map[string]string{aliceSID: "The RPC server is unavailable."},
-			wantKind:   "last_administrator",
-			wantReason: "target_lookup_failed",
-			// The group is named via the error context (group_sid /
-			// group_name, asserted for every refusal in la645Assert),
-			// which the provider diagnostic renders; this message
-			// sentence itself names only the account and the opt-out.
-			wantMsg: []string{aliceSID, "could not be verified", "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			name:            "target-lookup-failure-fail-closed",
+			op:              op,
+			targetSID:       aliceSID,
+			members:         []la645MemberFixture{aliceMember},
+			users:           []la645UserFixture{aliceUser},
+			userThrows:      map[string]string{aliceSID: "The RPC server is unavailable."},
+			wantKind:        "last_administrator",
+			wantReason:      "target_lookup_failed",
+			checkEnabled:    true,
+			wantEnabled:     "",
+			checkUnresolved: true,
+			wantUnresolved:  "",
+			wantMsg:         []string{aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantCtx:         map[string]string{"ctx_sid": aliceSID, "ctx_name": aliceSID},
 		}
 		t.Run(op+"/"+lookupFail.name, func(t *testing.T) {
 			fragment := la645CaptureFragment(t, op, lookupFail.targetSID)
 			la645Assert(t, la645RunCase(t, pwshPath, fragment, lookupFail), lookupFail)
 		})
+		// F1 in-loop pin (LU): the pre-check (Get-LocalUser call 1 for
+		// alice) succeeds, then the per-member lookup for the target
+		// (call 2) throws a non-not-found error — the in-loop catch must
+		// refuse fail-closed with target_lookup_failed before the
+		// mutation, instead of leaving the target uncounted.
+		inLoop := la645Case{
+			name:               "inloop-target-lookup-failure-fail-closed",
+			op:                 op,
+			targetSID:          aliceSID,
+			members:            []la645MemberFixture{aliceMember, bobMember},
+			users:              []la645UserFixture{aliceUser, bobUser},
+			userThrows:         map[string]string{aliceSID: "The RPC server is unavailable."},
+			userThrowsFromCall: map[string]int{aliceSID: 2},
+			wantKind:           "last_administrator",
+			wantReason:         "target_lookup_failed",
+			checkEnabled:       true,
+			wantEnabled:        "",
+			checkUnresolved:    true,
+			wantUnresolved:     "",
+			wantMsg:            []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+			wantCtx:            map[string]string{"ctx_sid": aliceSID, "ctx_name": "alice"},
+		}
+		t.Run(op+"/"+inLoop.name, func(t *testing.T) {
+			fragment := la645CaptureFragment(t, op, inLoop.targetSID)
+			la645Assert(t, la645RunCase(t, pwshPath, fragment, inLoop), inLoop)
+		})
 	}
+
+	// F1 in-loop pin (LGM): Remove has no lookupTarget pre-check, so the
+	// per-member catch is the only target protection — a non-not-found
+	// throw for the target member must refuse with target_lookup_failed
+	// (member_sid/member_name context) before Remove-LocalGroupMember.
+	lgmInLoop := la645Case{
+		name:            "inloop-target-lookup-failure-fail-closed",
+		op:              "remove",
+		targetSID:       aliceSID,
+		members:         []la645MemberFixture{aliceMember, bobMember},
+		users:           []la645UserFixture{aliceUser, bobUser},
+		userThrows:      map[string]string{aliceSID: "The RPC server is unavailable."},
+		wantKind:        "last_administrator",
+		wantReason:      "target_lookup_failed",
+		checkEnabled:    true,
+		wantEnabled:     "",
+		checkUnresolved: true,
+		wantUnresolved:  "",
+		wantMsg:         []string{"'alice'", aliceSID, "could not be verified", "Administrators", administratorsGroupSID, "unsafe_allow_last_admin_removal = true to proceed anyway"},
+		wantCtx:         map[string]string{"ctx_member_sid": aliceSID, "ctx_member_name": "alice"},
+	}
+	t.Run("remove/"+lgmInLoop.name, func(t *testing.T) {
+		fragment := la645CaptureFragment(t, "remove", lgmInLoop.targetSID)
+		la645Assert(t, la645RunCase(t, pwshPath, fragment, lgmInLoop), lgmInLoop)
+	})
 
 	// C3: RID 500 (built-in Administrator) counts like any enabled local
 	// administrator on the Disable path — refused while sole, proceeds
@@ -1997,6 +2139,11 @@ func la645Assert(t *testing.T, got map[string]string, tc la645Case) {
 	}
 	if tc.checkUnresolved && got["unresolved"] != tc.wantUnresolved {
 		t.Errorf("unresolved_member_count = %q, want %q; result: %v", got["unresolved"], tc.wantUnresolved, got)
+	}
+	for key, want := range tc.wantCtx {
+		if got[key] != want {
+			t.Errorf("ctx %s = %q, want %q; result: %v", key, got[key], want, got)
+		}
 	}
 	for _, want := range tc.wantMsg {
 		if !strings.Contains(got["msg"], want) {

@@ -301,11 +301,20 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 			"`last_administrator` before `Remove-LocalUser`/`Disable-LocalUser` runs. Domain, " +
 			"AzureAD/MicrosoftAccount and nested-group principals in Administrators are **never** " +
 			"counted as remaining administrators, and if the Administrators membership cannot be " +
-			"enumerated the operation is refused fail-closed. Disabling the built-in Administrator " +
+			"enumerated the operation is refused fail-closed. Nested-group-mediated Administrators " +
+			"membership is outside this guard entirely, including on the target side: a target whose " +
+			"only Administrators membership is via a nested group is not treated as the sole enabled " +
+			"local administrator, so the operation proceeds (recursive group expansion is not " +
+			"performed). Counting is enabled-only: an expired or locked-out account that remains " +
+			"enabled still counts, so setting `account_expires` in the past is an unguarded " +
+			"disable-equivalent. Disabling the built-in Administrator " +
 			"(RID 500) is refused only while it is the sole enabled local administrator; with another " +
 			"enabled local administrator present it proceeds. Set " +
 			"`unsafe_allow_last_admin_removal = true` to bypass the guard; the host may then be left " +
-			"with no enabled local administrator.\n\n" +
+			"with no enabled local administrator. For `terraform destroy`, set it to `true` and run " +
+			"an intervening `terraform apply` to persist it in state before destroying — setting it " +
+			"only in configuration and immediately destroying still refuses, because destroy reads " +
+			"the opt-out from state.\n\n" +
 			"**Partial failures:** if creation fails after the account was already registered in SAM, " +
 			"the provider persists the observed state before reporting the error, so the resource is marked " +
 			"tainted. If update fails after Windows applied part of the change (rename, attributes, password " +
@@ -542,8 +551,14 @@ func windowsLocalUserSchemaDefinition(ctx context.Context) schema.Schema {
 					"Administrators group (`S-1-5-32-544`) resolving via `Get-LocalUser -SID` to an enabled local " +
 					"account (the built-in Administrator counts when enabled). Domain, AzureAD/MicrosoftAccount " +
 					"and nested-group principals in Administrators are never counted as remaining administrators, " +
-					"and membership that cannot be enumerated refuses fail-closed. When `true`, the operation proceeds " +
-					"anyway and may leave the host with no enabled local administrator. This attribute does NOT " +
+					"and membership that cannot be enumerated refuses fail-closed. Nested-group-mediated " +
+					"Administrators membership is outside this guard entirely, including on the target side, " +
+					"and counting is enabled-only (an expired or locked-out enabled account still counts, so " +
+					"an expiry in the past is an unguarded disable-equivalent). When `true`, the operation proceeds " +
+					"anyway and may leave the host with no enabled local administrator. For destroy, set it to " +
+					"`true` and run an intervening `terraform apply` to persist it in state before destroying — " +
+					"destroy reads the opt-out from state, so setting it only in configuration and immediately " +
+					"destroying still refuses. This attribute does NOT " +
 					"bypass the built-in-account destroy refusal (RID 500/501/503/504). Defaults to `false`.",
 			},
 
