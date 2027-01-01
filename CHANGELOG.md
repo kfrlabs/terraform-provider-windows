@@ -668,8 +668,9 @@ All notable changes to this project will be documented in this file.
   deadline no longer bounds execution); cancelling the Terraform
   operation explicitly still aborts execution promptly — execution
   remains bounded by that fresh budget and, for IIS envelope calls, by
-  the 60-second no-output watchdog. One-shot stdin delivery is paced in
-  small chunks to stay below the SSH channel window.
+  the 60-second no-output watchdog. One-shot stdin delivery frames the
+  script as short lines below the size that stalls a single PowerShell
+  `ReadLine`, and is paced in small chunks on the wire.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept
