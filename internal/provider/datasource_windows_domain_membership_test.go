@@ -234,6 +234,25 @@ func TestDomainMembershipDSSchema_CheckSecureChannelDefault(t *testing.T) {
 	}
 }
 
+// TestDomainMembershipDSSchema_DNAttrsComputedOnly pins the #646
+// data-source projection shape: distinguished_name and ou_path are
+// Computed-only (observed, never configured).
+func TestDomainMembershipDSSchema_DNAttrsComputedOnly(t *testing.T) {
+	d := &windowsDomainMembershipDataSource{}
+	resp := &datasource.SchemaResponse{}
+	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	for _, name := range []string{"distinguished_name", "ou_path"} {
+		sa, ok := resp.Schema.Attributes[name].(dsschema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s must be a StringAttribute, got %T", name, resp.Schema.Attributes[name])
+		}
+		if !sa.Computed || sa.Optional || sa.Required {
+			t.Errorf("%s must be Computed-only, got Computed=%v Optional=%v Required=%v",
+				name, sa.Computed, sa.Optional, sa.Required)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Configure
 // ---------------------------------------------------------------------------
@@ -384,6 +403,14 @@ func TestDomainMembershipDSRead_Workgroup(t *testing.T) {
 	if state.NetBIOSDomain.ValueString() != "" {
 		t.Errorf("NetBIOSDomain = %q, want empty when not joined", state.NetBIOSDomain.ValueString())
 	}
+	// #646: a workgroup host has no computer account, so both AD
+	// location attributes are empty (never a stale/projected DN).
+	if state.DistinguishedName.ValueString() != "" {
+		t.Errorf("DistinguishedName = %q, want empty for a workgroup host", state.DistinguishedName.ValueString())
+	}
+	if state.OUPath.ValueString() != "" {
+		t.Errorf("OUPath = %q, want empty for a workgroup host", state.OUPath.ValueString())
+	}
 	if state.DomainRole.ValueString() != "StandaloneWorkstation" {
 		t.Errorf("DomainRole = %q", state.DomainRole.ValueString())
 	}
@@ -464,6 +491,26 @@ func TestDomainMembershipDSRead_Error(t *testing.T) {
 	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error from read failure")
+	}
+}
+
+// TestDomainMembershipDSRead_ADUnavailableFailsLoud pins the typed
+// failure leg of the #646 DS projection: a joined host whose AD read
+// fails (ad_unavailable) surfaces the kind in the diagnostic instead
+// of reporting an empty distinguished_name/ou_path.
+func TestDomainMembershipDSRead_ADUnavailableFailsLoud(t *testing.T) {
+	d := &windowsDomainMembershipDataSource{dm: &fakeDomainMembershipClientDS{
+		readErr: winclient.NewDomainMembershipError(
+			winclient.DomainMembershipErrorADUnavailable, "DC unreachable", nil, nil),
+	}}
+	cfg := domainMembershipDSNullConfig()
+	resp := &datasource.ReadResponse{State: tfsdk.State{Schema: cfg.Schema}}
+	d.Read(context.Background(), datasource.ReadRequest{Config: cfg}, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic from AD read failure")
+	}
+	if !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "ad_unavailable") {
+		t.Errorf("diagnostic must carry the typed kind: %s", resp.Diagnostics.Errors()[0].Detail())
 	}
 }
 

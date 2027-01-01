@@ -1029,3 +1029,235 @@ func TestDomainMembershipMove_Validation(t *testing.T) {
 		t.Errorf("validation failures must not reach the AD transport (calls=%d)", *adCalls)
 	}
 }
+
+// TestDomainMembershipRead_ADFailureKinds pins the remaining joined-host
+// read failure cells end-to-end through the AD envelope (#646, C3):
+// each foundation remote kind maps to its typed DomainMembership kind
+// on the "read" operation — permission_denied in particular must stay
+// the shared access_denied, never move_access_denied (the operation
+// split is pinned here at the integration layer, complementing the
+// direct mapDomainMembershipADKind table).
+func TestDomainMembershipRead_ADFailureKinds(t *testing.T) {
+	cases := []struct {
+		name     string
+		remote   string
+		want     DomainMembershipErrorKind
+		notKind  DomainMembershipErrorKind
+		contains string
+	}{
+		{"server unreachable", "server_unreachable", DomainMembershipErrorADUnavailable, "", "could not be contacted"},
+		{"computer not found", "not_found", DomainMembershipErrorComputerAccountNotFound, "", "not found in Active Directory"},
+		{"permission denied stays read access_denied", "permission_denied", DomainMembershipErrorAccessDenied, DomainMembershipErrorMoveAccessDenied, "read computer accounts"},
+		{"authentication failed", "authentication_failed", DomainMembershipErrorBadCredentials, "", "rejected"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDMTestClient(t)
+			restore, _, _, _ := stubDMADRun(t,
+				func(_, _ string) (string, string, error) {
+					return dmOK(t, fakeDMState("corp.example.com", true)), "", nil
+				},
+				func(_, _ string) (string, string, error) {
+					return dmErr(t, tc.remote, "simulated AD failure"), "", nil
+				})
+			defer restore()
+
+			dm := NewDomainMembershipClient(c)
+			_, err := dm.Read(context.Background())
+			if err == nil {
+				t.Fatal("joined read with a failing AD projection must error, never report an empty OU")
+			}
+			if !IsDomainMembershipError(err, tc.want) {
+				t.Errorf("kind = %v, want %s", err, tc.want)
+			}
+			if tc.notKind != "" && IsDomainMembershipError(err, tc.notKind) {
+				t.Errorf("read failure must not classify as %s: %v", tc.notKind, err)
+			}
+			if !strings.Contains(err.Error(), tc.contains) {
+				t.Errorf("error must carry the operator hint %q: %q", tc.contains, err.Error())
+			}
+		})
+	}
+}
+
+// TestDomainMembershipRead_ADMalformedPayload pins the malformed-host
+// cells of the projection: an AD answer with no distinguished_name, or
+// a parentless (single-RDN) DN, fails loud as unknown instead of
+// projecting an empty ou_path for a joined host.
+func TestDomainMembershipRead_ADMalformedPayload(t *testing.T) {
+	cases := []struct {
+		name     string
+		payload  map[string]any
+		contains string
+	}{
+		{"missing distinguished_name", map[string]any{}, "missing its distinguished_name"},
+		{"parentless DN", map[string]any{"distinguished_name": "DC=com"}, "has no parent OU/container"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDMTestClient(t)
+			restore, _, _, _ := stubDMADRun(t,
+				func(_, _ string) (string, string, error) {
+					return dmOK(t, fakeDMState("corp.example.com", true)), "", nil
+				},
+				func(_, _ string) (string, string, error) {
+					return dmOK(t, tc.payload), "", nil
+				})
+			defer restore()
+
+			dm := NewDomainMembershipClient(c)
+			_, err := dm.Read(context.Background())
+			if !IsDomainMembershipError(err, DomainMembershipErrorUnknown) {
+				t.Fatalf("malformed AD payload must fail as unknown, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.contains) {
+				t.Errorf("error must mention %q: %q", tc.contains, err.Error())
+			}
+		})
+	}
+}
+
+// TestDomainMembershipMove_ADFailureKinds pins the remaining move
+// failure cells end-to-end: module missing, computer not found and DC
+// unreachable on the "move" operation surface their typed kinds (not
+// the join-phase kinds).
+func TestDomainMembershipMove_ADFailureKinds(t *testing.T) {
+	cases := []struct {
+		name   string
+		remote string
+		want   DomainMembershipErrorKind
+	}{
+		{"module missing", "module_missing", DomainMembershipErrorADModuleMissing},
+		{"computer not found", "not_found", DomainMembershipErrorComputerAccountNotFound},
+		{"server unreachable", "server_unreachable", DomainMembershipErrorADUnavailable},
+		{"authentication failed", "authentication_failed", DomainMembershipErrorBadCredentials},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDMTestClient(t)
+			restore, _, _, _ := stubDMADRun(t,
+				func(_, _ string) (string, string, error) { return "", "", errors.New("unused") },
+				func(_, _ string) (string, string, error) {
+					return dmErr(t, tc.remote, "simulated AD failure"), "", nil
+				})
+			defer restore()
+
+			dm := NewDomainMembershipClient(c)
+			_, err := dm.MoveComputerAccount(context.Background(), DomainComputerMoveInput{
+				ComputerName: "WIN01", TargetOUPath: "OU=New,DC=corp,DC=com",
+			})
+			if !IsDomainMembershipError(err, tc.want) {
+				t.Errorf("kind = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestDomainMembershipResolveADConfig_Precedence pins the move
+// credential/server resolution (#646): an explicit join credential
+// wins (with the foundation server, else the resource server pin, as
+// the -Server value); without one the foundation settings are used
+// as-is with the resource server only as a fallback pin.
+func TestDomainMembershipResolveADConfig_Precedence(t *testing.T) {
+	cases := []struct {
+		name       string
+		foundation ActiveDirectoryConfig
+		in         DomainComputerMoveInput
+		want       ActiveDirectoryConfig
+	}{
+		{
+			name:       "explicit credential with foundation server",
+			foundation: ActiveDirectoryConfig{Server: "dc.foundation.local", Username: "foundation-user", Password: "foundation-pw"},
+			in:         DomainComputerMoveInput{Server: "dc.resource.local", Username: "joiner@corp.local", Password: "joiner-pw"},
+			want:       ActiveDirectoryConfig{Server: "dc.foundation.local", Username: "joiner@corp.local", Password: "joiner-pw"},
+		},
+		{
+			name:       "explicit credential falls back to resource server pin",
+			foundation: ActiveDirectoryConfig{Username: "foundation-user", Password: "foundation-pw"},
+			in:         DomainComputerMoveInput{Server: "dc.resource.local", Username: "joiner@corp.local", Password: "joiner-pw"},
+			want:       ActiveDirectoryConfig{Server: "dc.resource.local", Username: "joiner@corp.local", Password: "joiner-pw"},
+		},
+		{
+			name:       "explicit credential with no server anywhere",
+			foundation: ActiveDirectoryConfig{},
+			in:         DomainComputerMoveInput{Username: "joiner@corp.local", Password: "joiner-pw"},
+			want:       ActiveDirectoryConfig{Username: "joiner@corp.local", Password: "joiner-pw"},
+		},
+		{
+			name:       "foundation as-is when no explicit credential",
+			foundation: ActiveDirectoryConfig{Server: "dc.foundation.local", Username: "foundation-user", Password: "foundation-pw"},
+			in:         DomainComputerMoveInput{Server: "dc.resource.local"},
+			want:       ActiveDirectoryConfig{Server: "dc.foundation.local", Username: "foundation-user", Password: "foundation-pw"},
+		},
+		{
+			name:       "foundation credential with resource server pin fallback",
+			foundation: ActiveDirectoryConfig{Username: "foundation-user", Password: "foundation-pw"},
+			in:         DomainComputerMoveInput{Server: "dc.resource.local"},
+			want:       ActiveDirectoryConfig{Server: "dc.resource.local", Username: "foundation-user", Password: "foundation-pw"},
+		},
+		{
+			name:       "nothing configured anywhere",
+			foundation: ActiveDirectoryConfig{},
+			in:         DomainComputerMoveInput{},
+			want:       ActiveDirectoryConfig{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDMTestClient(t)
+			c.cfg.ActiveDirectory = tc.foundation
+			dm := NewDomainMembershipClient(c)
+			if got := dm.resolveDomainMembershipADConfig(tc.in); got != tc.want {
+				t.Errorf("resolved config = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDomainMembershipMove_FoundationFallbackCredential pins the
+// no-explicit-credential move end-to-end: the foundation server wins
+// over the resource pin, the foundation password travels on stdin
+// (never in the script), and the post-move DN is projected.
+func TestDomainMembershipMove_FoundationFallbackCredential(t *testing.T) {
+	c := newDMTestClient(t)
+	c.cfg.ActiveDirectory = ActiveDirectoryConfig{
+		Server:   "dc.foundation.local",
+		Username: "foundation@corp.local",
+		Password: "foundation-pw",
+	}
+	restore, gotADScript, gotADStdin, _ := stubDMADRun(t,
+		func(_, _ string) (string, string, error) {
+			return "", "", errors.New("CIM path must not be used by move")
+		},
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, map[string]any{
+				"distinguished_name": "CN=WIN01,OU=New,DC=corp,DC=example,DC=com",
+			}), "", nil
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	st, err := dm.MoveComputerAccount(context.Background(), DomainComputerMoveInput{
+		ComputerName: "WIN01",
+		TargetOUPath: "OU=New,DC=corp,DC=example,DC=com",
+		Server:       "dc.resource.local", // must lose to the foundation server
+	})
+	if err != nil {
+		t.Fatalf("MoveComputerAccount: %v", err)
+	}
+	if !strings.Contains(*gotADScript, "$__AdServer = 'dc.foundation.local'") {
+		t.Errorf("move script must pin the foundation server:\n%s", *gotADScript)
+	}
+	if strings.Contains(*gotADScript, "dc.resource.local") {
+		t.Error("resource server pin must not override the foundation server")
+	}
+	if strings.Contains(*gotADScript, "foundation-pw") {
+		t.Error("foundation password must never appear in the script body")
+	}
+	if *gotADStdin != "foundation-pw" {
+		t.Errorf("foundation password must travel on stdin, got %q", *gotADStdin)
+	}
+	if st == nil || st.OUPath != "OU=New,DC=corp,DC=example,DC=com" || !st.OUPathKnown {
+		t.Errorf("post-move state = %+v, want observed new OU", st)
+	}
+}
