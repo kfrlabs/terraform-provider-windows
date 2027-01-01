@@ -496,16 +496,18 @@ func (r *windowsLocalGroupMemberResource) Read(
 }
 
 // ---------------------------------------------------------------------------
-// Update — no-op (all attributes are ForceNew, EC-11)
+// Update — no-op for identity attributes (EC-11)
 // ---------------------------------------------------------------------------
 
-// Update is a no-op because all user-visible attributes carry the
-// RequiresReplace plan modifier. The framework will never call Update in
-// practice; this implementation is required by the resource.Resource interface.
+// Update is a no-op for the identity attributes (they carry RequiresReplace,
+// EC-11), so the framework only routes here for guard-control/timeout-only
+// changes (unsafe_allow_last_admin_removal, timeouts): persist the plan
+// as-is — the opt-out is not a host setting, so no remote I/O is needed.
 func (r *windowsLocalGroupMemberResource) Update(
 	ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse,
 ) {
-	// All attributes are RequiresReplace — this handler should never be invoked.
+	// Identity attributes are RequiresReplace; only guard-control/timeout-only
+	// changes (unsafe_allow_last_admin_removal, timeouts) reach this handler.
 	tflog.Debug(ctx, "windows_local_group_member Update: no-op (all attributes are ForceNew, EC-11)")
 	var plan windowsLocalGroupMemberModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -521,6 +523,9 @@ func (r *windowsLocalGroupMemberResource) Update(
 	}
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
+	// Guard control is not host-observed: normalize like Create/Read so an
+	// unknown/null plan value stores the fail-closed false (#645).
+	plan.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

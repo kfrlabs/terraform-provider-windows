@@ -1089,7 +1089,8 @@ func TestLocalGroupMemberDelete_LastAdministratorDiagnostic(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestLocalGroupMemberUpdate_Noop_EC11(t *testing.T) {
-	// All attributes are RequiresReplace so Update is never called in practice.
+	// The identity attributes are RequiresReplace (EC-11); Update also receives
+	// unsafe_allow_last_admin_removal/timeout-only changes (#645).
 	// The implementation should copy plan → state without calling any client method.
 	fake := &fakeLocalGroupMemberClient{}
 	r := &windowsLocalGroupMemberResource{member: fake}

@@ -1962,7 +1962,6 @@ func TestLocalUserClient_LastAdminGuardPwshExecutable(t *testing.T) {
 		},
 	}
 	for _, tc := range rid500Cases {
-		tc := tc
 		t.Run(tc.op+"/"+tc.name, func(t *testing.T) {
 			fragment := la645CaptureFragment(t, tc.op, tc.targetSID)
 			la645Assert(t, la645RunCase(t, pwshPath, fragment, tc), tc)
