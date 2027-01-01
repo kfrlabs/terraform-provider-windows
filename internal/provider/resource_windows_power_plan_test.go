@@ -432,6 +432,119 @@ func TestPowerPlanStateToModel_PreservesPlanSpelling(t *testing.T) {
 	}
 }
 
+// regress-F04: after a successful /duplicatescheme the observed GUID
+// is fresh while the configured spelling resolves to the template
+// GUID. When the observed GUID is the recorded owned duplicate, the
+// projection must preserve the configured spelling in plan while
+// plan_guid carries the fresh GUID. Any other observed GUID keeps
+// the existing drift behaviour.
+func TestPowerPlanStateToModelWithOwnedPlan_F04(t *testing.T) {
+	const freshDup = "b2c3d4e5-f6a7-48b9-9c0d-e2f3a4b5c6d7"
+	const otherDup = "c3d4e5f6-a7b8-49c0-9d0e-f3a4b5c6d7e8"
+	newPrior := func(plan string) windowsPowerPlanModel {
+		return windowsPowerPlanModel{
+			Plan:             types.StringValue(plan),
+			CreateIfMissing:  types.BoolValue(true),
+			RestoreOnDestroy: types.BoolValue(false),
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		prior    string
+		observed string
+		owned    string
+		want     string
+	}{
+		{"alias preserved for owned duplicate", "ultimate_performance", freshDup, freshDup, "ultimate_performance"},
+		{"template guid preserved for owned duplicate", winclient.PowerPlanUltimatePerformanceGUID, freshDup, freshDup, winclient.PowerPlanUltimatePerformanceGUID},
+		{"drift surfaces observed guid", "ultimate_performance", winclient.PowerPlanBalancedGUID, freshDup, winclient.PowerPlanBalancedGUID},
+		{"owned mismatch surfaces observed guid", "ultimate_performance", otherDup, freshDup, otherDup},
+		{"no owned duplicate surfaces observed guid", "ultimate_performance", freshDup, "", freshDup},
+		{"template observed still preserved without owned", "ultimate_performance", winclient.PowerPlanUltimatePerformanceGUID, "", "ultimate_performance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := okPowerPlanState()
+			st.PlanGUID = tc.observed
+			m, diags := powerPlanStateToModelWithOwnedPlan(st, newPrior(tc.prior), tc.owned)
+			if diags.HasError() {
+				t.Fatalf("stateToModelWithOwnedPlan: %v", diags)
+			}
+			if m.Plan.ValueString() != tc.want {
+				t.Errorf("plan = %q, want %q", m.Plan.ValueString(), tc.want)
+			}
+			if m.PlanGUID.ValueString() != tc.observed {
+				t.Errorf("plan_guid = %q, want observed %q", m.PlanGUID.ValueString(), tc.observed)
+			}
+		})
+	}
+}
+
+// regress-F04 (Create): Apply succeeds on a freshly duplicated plan
+// (observed GUID == duplicated GUID); the resulting state must keep
+// the configured alias in plan, carry the fresh GUID in plan_guid,
+// and still record the duplicate in private state.
+func TestWindowsPowerPlanResource_CreateF04_DuplicatedPreservesConfiguredSpelling(t *testing.T) {
+	const freshDup = "b2c3d4e5-f6a7-48b9-9c0d-e2f3a4b5c6d7"
+	applied := okPowerPlanState()
+	applied.PlanGUID = freshDup
+	applied.PlanName = "Ultimate Performance"
+	applied.DuplicatedPlanGUID = freshDup
+	fc := &fakePowerPlanClient{applyOut: applied}
+	r := &windowsPowerPlanResource{pp: fc}
+	resp := &resource.CreateResponse{State: tfsdk.State{Schema: windowsPowerPlanSchemaDefinition(context.Background())}}
+	allocPowerPlanPrivate(t, resp)
+	r.Create(context.Background(), resource.CreateRequest{Plan: ppPlan(t, map[string]tftypes.Value{
+		"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+		"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+	})}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsPowerPlanModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.Plan.ValueString() != "ultimate_performance" || model.PlanGUID.ValueString() != freshDup {
+		t.Errorf("plan/plan_guid = %q/%q, want ultimate_performance/%s", model.Plan.ValueString(), model.PlanGUID.ValueString(), freshDup)
+	}
+	snap, ok := getPowerPlanSnapshot(context.Background(), resp.Private.GetKey)
+	if !ok || snap == nil || snap.OwnedPlanGUID != freshDup {
+		t.Errorf("owned duplicate not recorded: %+v", snap)
+	}
+}
+
+// regress-F04 (Read companion): refresh with state plan=<template
+// spelling> and the recorded owned duplicate active must project the
+// spelling again (no perpetual diff / re-duplication churn).
+func TestWindowsPowerPlanResource_ReadF04_OwnedDuplicatePreservesSpelling(t *testing.T) {
+	const freshDup = "b2c3d4e5-f6a7-48b9-9c0d-e2f3a4b5c6d7"
+	live := okPowerPlanState()
+	live.PlanGUID = freshDup
+	live.PlanName = "Ultimate Performance"
+	fc := &fakePowerPlanClient{readOut: live}
+	r := &windowsPowerPlanResource{pp: fc}
+
+	state := ppState(t, map[string]tftypes.Value{
+		"plan":              tftypes.NewValue(tftypes.String, "ultimate_performance"),
+		"create_if_missing": tftypes.NewValue(tftypes.Bool, true),
+		"plan_guid":         tftypes.NewValue(tftypes.String, freshDup),
+	})
+	req := resource.ReadRequest{State: state}
+	allocPowerPlanPrivate(t, &req)
+	seedRaw, _ := json.Marshal(winclient.PowerPlanSnapshot{OwnedPlanGUID: freshDup})
+	if diags := req.Private.SetKey(context.Background(), powerPlanPrivateKey, seedRaw); diags.HasError() {
+		t.Fatalf("seed owned-only snapshot: %v", diags)
+	}
+	resp := &resource.ReadResponse{State: ppState(t, nil)}
+	r.Read(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", ppDiagSummaries(resp.Diagnostics))
+	}
+	var model windowsPowerPlanModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &model)...)
+	if model.Plan.ValueString() != "ultimate_performance" || model.PlanGUID.ValueString() != freshDup {
+		t.Errorf("plan/plan_guid = %q/%q, want ultimate_performance/%s", model.Plan.ValueString(), model.PlanGUID.ValueString(), freshDup)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Config validator
 // ---------------------------------------------------------------------------
