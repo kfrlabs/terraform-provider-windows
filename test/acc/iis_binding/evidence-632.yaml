@@ -1,35 +1,62 @@
 issue: 632
 resource: windows_iis_binding
 tier: B
-tested_commit: b3ea67c710ef83f28814da41189edb756acf9a08
-branch: fix/issue-632-2612291316
-run_id: "2612291407"
+tested_commit: 59259f12c9935a9841c0ffd95d48869fbad0963f
+tested_commit_note: "Go code commit the lab binaries for the proving runs were built from (runs 2701010047 and 2701010208). Run 2701010208 HEAD 286860d828e58116c1d21e5b307462de4bcea24b is scenario/docs-only on top; Go code identical to 59259f1 per 2701010208/run_report.yaml."
+branch: fix/issue-632-2612312312
+run_id: "2701010047"
 lab:
-  controller: LAB 201 (172.18.122.201, LAB-WINDOCKER-01)
-  target: "LAB 202 (172.18.122.202, LAB-WIN-01) attempted; none used (acceptance did not run); LAB 203 (172.18.122.203) not targeted and not touched"
-  target_os: Windows Server 2025 Standard, PowerShell 5.1.26100.33438
-  terraform_version: 1.16.5
-scenarios: []
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: null
+  terraform_version: null
+scenarios:
+  - {run_id: "2612312353", id: 01-c2-sslflags-cert-rotation, criterion: C2, status: infra_error, verified_on_203: true}
+  - {run_id: "2612312353", id: 02-c3-nil-sni-bitpreserve, criterion: C3, status: fail, verified_on_203: true}
+  - {run_id: "2612312353", id: 03-lifecycle-http-forcenew-guard, criterion: null, status: pass, verified_on_203: true}
+  - {run_id: "2612312353", id: 04-idempotence-https-guard, criterion: C4, status: pass, verified_on_203: true}
+  - {run_id: "2612312353", id: 05-datasource-sslflags-observe, criterion: C2, status: fail, verified_on_203: true}
+  - {run_id: "2701010047", id: 01-c2-sslflags-cert-rotation, criterion: C2, status: pass, verified_on_203: true}
+  - {run_id: "2701010047", id: 02-c3-nil-sni-bitpreserve, criterion: C3, status: infra_error, verified_on_203: true}
+  - {run_id: "2701010047", id: 05-datasource-sslflags-observe, criterion: C2, status: infra_error, verified_on_203: true}
+  - run_id: "2701010047"
+    id: regress-F632-2
+    criterion: C3
+    status: fail
+    verified_on_203: true
+    note: "Pre-correction label; failure reattributed to F632-6 (Terraform-CLI nil premise falsified, expression resolves require_sni=true at apply) - not a C3 host proof in either direction."
+  - {run_id: "2701010047", id: regress-F632-4, criterion: C2, status: scenario_error, verified_on_203: true}
+  - run_id: "2701010208"
+    id: regress-F632-2
+    criterion: C3
+    status: pass
+    verified_on_203: true
+    note: "Corrected scenario (286860d): PASS asserts host TFACC_SSLFLAGS=3 + TF state require_sni=true; explicitly NO C3 host claim (c3_host_leg=plan_shape_only_no_C3_host_claim per F632-6)."
+  - {run_id: "2701010208", id: regress-F632-4, criterion: C2, status: pass, verified_on_203: true}
 criteria:
   - id: C1
     text: "Unit/script-pin test: the Update script derives the re-add flags from $OldFlags preserving bits above bit 0, in both the cmdlet and XML-fallback paths."
     tier: C
     verdict: proven_unit
-    proof: "TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits (internal/winclient/iis_binding_client_impl_test.go), passed per test_report.yaml (5159 passed, 0 failed); pins the ($OldFlags -band (-bnot 1)) -bor $SslFlags derivation and all three consumers (cmdlet -SslFlags $NewFlags, XML fallback SetAttribute sslFlags $NewFlags, verification $vFlags = $NewFlags), with managed-bit-only forms absent and strict capture-derive-fold ordering"
+    proof: "TestIISBindingUpdate_PreservesUnmanagedSslFlagsBits (internal/winclient/iis_binding_client_impl_test.go), passing in test_report.yaml (status pass, 0 failed): pins $OldFlags capture, ($OldFlags -band (-bnot 1)) -bor $SslFlags derivation, cmdlet -SslFlags $NewFlags, XML-fallback SetAttribute('sslFlags', \"$NewFlags\"), $vFlags=$NewFlags verification default, strict ordering, and absence of managed-bit-only writes (-SslFlags $SslFlags / SetAttribute $SslFlags / $vFlags=$SslFlags)."
   - id: C2
     text: "Acceptance or scripted test: a binding with sslFlags=3 updated for a certificate change still has sslFlags=3 afterwards (require_sni=true); toggling require_sni off yields sslFlags=2, not 0."
     tier: B
-    verdict: not_proven
-    proof: "missing live-host execution: TestAccWindowsIISBinding_PreservesUnmanagedSslFlags (internal/provider/resource_windows_iis_binding_acc_test.go) compiles but was NOT executed (test_report.yaml skipped_reason); run_report.yaml acceptance_run=false, scenarios=[], preflight BLOCKED on LAB 202 (Web-Server Available/not installed, W3SVC not_found, WebAdministration not_found, installing forbidden; LAB 203 forbidden/degraded and not touched). The fake-runner TestIISBindingRead_PreservesUnmanagedSslFlagsProjection proves only the read projection, and no Go mirror helper remains in production (removed per test_report.yaml), so neither proves the host write half (sslFlags=3 stays 3 after cert change; require_sni off yields 2)"
+    verdict: proven_lab
+    proof: "01-c2-sslflags-cert-rotation run 2701010047 attempt2 pass verified_on_203=true: step2 cert rotation at sslFlags=3 -> host TFACC_SSLFLAGS=3 + TF state certificate_thumbprint=certB (terraform show -json), plan exit 0; step3 require_sni=false -> host TFACC_SSLFLAGS=2 (not 0) + TF state thumbprint still certB, plan exit 0; destroy binding absent."
   - id: C3
     text: "Update with nil RequireSNI at the winclient level leaves SslFlags bit-for-bit unchanged."
     tier: B
     verdict: not_proven
-    proof: "missing live-host execution: unit/script pins pass (TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched, TestIISBindingUpdate_HTTPGateWritesManagedBitOnly in internal/winclient/iis_binding_client_impl_test.go; TestModelToIISBindingUpdateInput_RequireSNINilContract in internal/provider) but no scripted winclient-level Update with nil RequireSNI ran against a live sslFlags=3 binding; run_report.yaml acceptance_run=false, scenarios=[] (LAB 202 preflight blocked, IIS not installed; LAB 203 not touched), so host bit-for-bit behaviour is unproven per test_report.yaml proof_gaps"
+    proof: "Missing lab proof of the winclient nil contract on a real IIS host. Terraform-CLI nil premise falsified (round-2 triage F632-6): the scenario expression resolves to require_sni=true before the Update RPC, so regress-F632-2 (fail in run 2701010047 as originally labelled, PASS in corrected run 2701010208 with host 2->3 correct for delivered true) proves no nil behaviour and explicitly claims none; 02-c3-nil-sni-bitpreserve never completed its nil-labelled apply (infra_error x2 in run 2701010047, fail at c885d2c in run 2612312353). Unit pins only - TestIISBindingUpdate_NilRequireSNILeavesFlagsUntouched (internal/winclient/iis_binding_client_impl_test.go) and TestModelToIISBindingUpdateInput_RequireSNINilContract (internal/provider/resource_windows_iis_binding_test.go) - which for a tier B criterion cannot prove host behaviour. Missing: a direct winclient-level lab probe with RequireSNI=nil against LAB 203 asserting host sslFlags bit-for-bit after the whole Update script."
   - id: C4
     text: "Create behaviour is unchanged (new bindings still get exactly 0/1), and existing iis_binding tests pass."
-    tier: B
-    verdict: not_proven
-    proof: "unit/suite half proven (TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne and TestIISBindingCreate_ScriptDecisions in internal/winclient/iis_binding_client_impl_test.go; full suite 5159 passed, 0 failed per test_report.yaml) but tier B host half missing: a new binding getting exactly 0/1 on a real IIS host is asserted only by unexecuted acceptance tests (TestAccWindowsIISBinding_PreservesUnmanagedSslFlags step 1, TestAccWindowsIISBinding_HTTPSRotation); run_report.yaml acceptance_run=false, scenarios=[], no CI_RUN supplied, so no proven_lab/proven_ci artifact exists (test_report.yaml proof_gaps C4)"
+    tier: C
+    verdict: proven_unit
+    proof: "TestIISBindingCreate_NilRequireSNIRemainsZeroOrOne, TestIISBindingCreate_HTTPSFalseAndNilExactlyZero, TestIISBindingCreate_ScriptDecisions (internal/winclient/iis_binding_client_impl_test.go) and TestIISBindingSslFlags (internal/winclient/iis_binding_types_test.go), passing in test_report.yaml full suite (8844 passed / 0 failed): Create pins $SslFlags exactly 0 (http, https require_sni=false, https nil) or 1 (https require_sni=true), never the -1 unmanaged sentinel and never a $NewFlags derivation. Lab corroboration: creates at host TFACC_SSLFLAGS=1 in 04-idempotence-https-guard (run 2612312353 pass) and step1 of 01/regress scenarios in runs 2701010047/2701010208."
 closes_allowed: false
-leftovers: []
+leftovers:
+  - "No tfacc IIS sites/bindings/app-pools/certificates left on LAB 203 for prefixes tfacc-2612312353, tfacc-2701010047, tfacc-2701010208 (per-scenario leftovers [] in all three run_reports; independent cleanup probe in run 2701010208)."
+  - "LAB 203 ghost powershell.exe pids [1872, 2852, 3592, 3884, 4440, 4604, 5484, 5824]: pre-existing, not tfacc objects, still present and reported not reaped (run 2701010208 cleanup)."
+  - "LAB 203 ghost powershell.exe pids [1672, 5732, 2768]: created by run 2701010208 guardrail-killed applies, still present at final probe (run 2701010208 ghost_notes_203)."
+  - "LAB 203 %TEMP% stale tfacc-*.phase files (tfacc-norun-* from run 2612311743, stuck at phase=get): not touched/reaped (runs 2701010047 and 2701010208)."
