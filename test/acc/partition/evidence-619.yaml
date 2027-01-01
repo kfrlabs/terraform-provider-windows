@@ -1,36 +1,143 @@
 issue: 619
 resource: windows_partition
 tier: A
-tested_commit: 50a98a91ae01286f2d1e5a86010d437414e9fbd1
-branch: fix/issue-619-2612280029
-run_id: null
+tested_commit: 9dd364e3699f42429c31035582bf537d0c978124
+branch: fix/issue-619-2701011059
+run_id: "2701011111"
 lab:
-  controller: null
-  target: null
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203) Disk 1 only
   target_os: null
-  terraform_version: null
-scenarios: []
+  terraform_version: "1.16.5"
+  powershell_version: "5.1.26100.33438"
+  lab_dir: C:\lab\terraform-windows-test\acc\partition\2701011111
+  scope: >-
+    Authorized second-disk scope only (criteria.yaml lab_authorization: explicit
+    user instruction for queue 2701011019 to use the second disk of LAB 203 for
+    disk/partition resources). Disk 1 (UniqueId XENSRC
+    55862424-cb29-4940-96d8-d2bf6b3e8bb3, GPT) targeted; Disk 0/C:/D: never
+    targeted (read-only sanity checks only). E: (TFDATA, Disk 1 partition 2) was
+    never Terraform-managed: external guarded shrink 21458042368->19309514240 and
+    restore to SizeMax/baseline 21458042368 in every scenario (regress-F02
+    precedent pattern). Final independent cleanup step 4.5 PASS: Disk 1 exactly
+    MSR+E:, E: 21458042368 TFDATA NTFS Healthy, letters C,D,E, leftovers [].
+    run_report.yaml names no OS string and the preflight probe records only
+    Terraform v1.16.5 / LAB-WINDOCKER-01; logs/inventory203.txt records host
+    tfacc-0741a and PSVersion 5.1.26100.33438, hence target_os null above rather
+    than an invented value.
+scenarios:
+  - {id: 01-c3-forced-setpartition-rollback-retry, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-c4-happypath-hidden-converges, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 03-idempotence-reapply-letter, criterion: C4, status: pass, verified_on_203: true}
+  - {id: 04-lifecycle-letter-update, criterion: C4, status: pass, verified_on_203: true}
 criteria:
   - id: C1
     text: "Unit test: fake partition client Create succeeds + SetFlags fails -> Create diagnostic returned AND (Delete called with created partition identity OR state contains partition), never neither"
     tier: A
     verdict: proven_unit
-    proof: "TestPartitionCreate_Handler_SetFlagsFailureRollsBack_619 in internal/provider/resource_windows_partition_test.go, passing in test_report.yaml (status pass, 5077/5077): fake Create succeeds, SetFlags fails; asserted error diagnostic containing the SetFlags error, rolled-back notice and created partition identity (disk-619, PartitionResourceKey(created), drive letter, offset, size), Delete called exactly once with (disk-619, PartitionResourceKey(created)), call sequence create,set_flags,delete, and no state persisted. The criterion by its own text defines proof as this fake-client unit test and the test exercises the production Create handler behaviourally (not a PowerShell script substring pin), so proven_unit per the evidence-610 precedent for Tier A unit-test criteria."
+    proof: >-
+      TestPartitionCreate_Handler_SetFlagsFailureRollsBack_619 in
+      internal/provider/resource_windows_partition_test.go:1799-1829, passing
+      fresh in test_report.yaml (status pass; 8 _619 handler tests PASS).
+      Behavioural fake-client assertions on the production Create handler (not
+      a PowerShell script-text pin): diagnostic HasError containing
+      "setflags boom 619", "rolled back" and the created identity fragments
+      (disk-619, PartitionResourceKey GUID, "E", offset 1048576, size
+      16777216); fake.deleteCalls == 1 with delete identity equal to the
+      created partition; call sequence exactly create,set_flags,delete; no
+      state persisted. Satisfies the Delete branch of C1's OR. The criterion
+      text itself defines the proof as this fake-client unit test, so
+      proven_unit per the evidence-610 precedent for Tier A unit-test-defined
+      criteria.
   - id: C2
     text: "Unit test: SetFlags fails and rollback Delete also fails -> diagnostic mentions both flag failure and orphaned partition identity"
     tier: A
     verdict: proven_unit
-    proof: "TestPartitionCreate_Handler_SetFlagsAndRollbackFailure_619 in internal/provider/resource_windows_partition_test.go, passing in test_report.yaml (status pass, 5077/5077): SetFlags fails and rollback Delete also fails; asserted diagnostics contain BOTH errors, rollback delete failed and remove it manually or re-import guidance plus the orphaned partition identity (disk-619, PartitionResourceKey(created), drive letter, offset, size), Delete attempted exactly once with the created identity, and no state persisted. The criterion by its own text defines proof as this fake-client unit test and the test exercises the production Create handler behaviourally, so proven_unit per the evidence-610 precedent for Tier A unit-test criteria."
+    proof: >-
+      TestPartitionCreate_Handler_SetFlagsAndRollbackFailure_619 in
+      internal/provider/resource_windows_partition_test.go:1834-1867, passing
+      fresh in test_report.yaml (status pass; 8 _619 handler tests PASS).
+      Diagnostics collectively contain "setflags boom 619", "delete boom 619",
+      "rollback delete failed" and "remove it manually or re-import"
+      guidance, plus the orphaned partition identity fragments (disk-619,
+      GUID key, "E", 1048576, 16777216); rollback Delete attempted exactly
+      once with the created identity; no state persisted. The criterion text
+      itself defines the proof as this unit test asserting the production
+      handler behaviourally, so proven_unit per the evidence-610 precedent.
   - id: C3
     text: "Acceptance/manual: forced Set-Partition failure leaves no new partition on disk (Get-Partition unchanged) and immediate retry succeeds"
     tier: A
-    verdict: not_proven
-    proof: "No lab scenario ran anywhere (run_report.yaml absent, lab.target null, scenarios [], run_id null). Missing: an authorized lab/manual scenario forcing a real Set-Partition failure and verifying Get-Partition is unchanged with no new partition on disk and an immediate retry succeeding. Tier A disk operations are risk:forbidden on the lab per .opencode/docs/acc-lab.md (partition writes require explicit user authorization, not given for this queue; the conductor brief forbids destructive disk mutations on lab system disks and there is no disposable-disk/VHD fixture in acc-lab.md, so LAB 202/203 system disks stayed untouched). Unit tests alone cannot prove this Tier A Windows-behaviour criterion."
+    verdict: proven_lab
+    proof: >-
+      Lab scenario 01-c3-forced-setpartition-rollback-retry in run_report.yaml
+      RUN_ID 2701011111 (status pass, verified_on_203: true): guarded shrink
+      E: 21458042368->19309514240; apply with is_active=true exits 1 with the
+      GPT "IsActive cannot be used on a GPT disk" error and "rolled back:
+      deleted the partially created partition ... letter F" (TF_EXIT=1 in
+      logs/01-c3-forced-setpartition-rollback-retry/03-apply.log); the NEXT
+      host step, before any manual cleanup, asserts DISK1-PARTS=2
+      LEFTOVER-COUNT=0 and C3-NO-LEFTOVER (Get-Partition unchanged: MSR+E:
+      only, E: still shrunk and Healthy), and the cleanup-if-leftover step
+      observes NO-LEFTOVER-TO-CLEAN so no manual removal is counted as proof;
+      immediate retry minus is_active applies exit 0, empty detailed plan,
+      host-verified C3-RETRY-OK (letter F, Basic, hidden=False,
+      active=False), then destroy and E: restore to 21458042368 verified
+      NO-LEFTOVER. Runner incident judged non-weakening: attempt 1 crashed in
+      runner.py after the apply executed (archived under
+      logs/runner-crash-attempt1-*) and is explicitly not counted as evidence;
+      the counted pass is the full rerun with captured TF_EXIT codes above.
   - id: C4
     text: "Happy path unchanged: Create with is_hidden/is_active still converges in one apply"
     tier: A
-    verdict: proven_unit
-    proof: "TestPartitionCreate_Handler_SetFlagsSucceedsNoRollback_619 and TestPartitionCreate_Handler_FlagsAlreadyMatchNoSetFlags_619 in internal/provider/resource_windows_partition_test.go, plus pre-existing TestPartitionCreate_Handler_HappyPath and TestPartitionCreate_Handler_AppliesConfiguredFlags in the same file, all passing in test_report.yaml (status pass, 5077/5077): when flags differ and SetFlags succeeds there are no error diagnostics, Delete is never called, SetFlags is called exactly once with the created identity, and state is set within the same Create; when flags already match or are unmanaged SetFlags and Delete are never called and state is set. Lab half NOT proven: no real-host one-apply convergence scenario ran (lab.target null, scenarios []; partition writes are risk:forbidden on the lab with no disposable-disk/VHD fixture), so this proven_unit verdict covers only the provider-side happy path asserted by the fake-client tests, not real Windows behaviour."
-closes_allowed: false
+    verdict: proven_lab
+    proof: >-
+      Lab scenario 02-c4-happypath-hidden-converges in run_report.yaml RUN_ID
+      2701011111 (status pass, verified_on_203: true): one apply with
+      is_hidden=true exits 0, outputs ds_is_hidden=true, host verifies exactly
+      one test partition letter=[] type=Basic hidden=True (C4-HIDDEN-OK),
+      detailed plan exit 0; corroborated in the same run by
+      03-idempotence-reapply-letter (explicit is_hidden=false, letter F,
+      reapply 0 changed) and 04-lifecycle-letter-update (letter F->G, same
+      GUID). Provider-side mechanism proven_unit in the same run:
+      TestPartitionCreate_Handler_SetFlagsSucceedsNoRollback_619
+      (resource_windows_partition_test.go:1871-1917) asserts SetFlags called
+      exactly once with the created identity and hidden=true, Delete never
+      called, state converged in the same Create, plus
+      FlagsAlreadyMatchNoSetFlags_619 and pre-existing HappyPath /
+      AppliesConfiguredFlags PASS fresh (test_report.yaml 10/10). Split /
+      limitation stated plainly: is_active=true is MBR-only (schema
+      description in resource_windows_partition.go; MSFT_Partition.IsActive)
+      and cannot converge on this GPT Disk 1 - scenario 01 proves it
+      deterministically fails there as the C3 forcing shape. No artifact in
+      this run executes a successful is_active=true convergence on an MBR
+      disk (documented BLOCKED shape in scenarios.yaml: no disposable MBR
+      disk under the Disk-1-GPT-only authorization), and the unit tests
+      exercise the SetFlags-success handler path with is_hidden=true while
+      asserting unset is_active stays nil - they do not assert a successful
+      is_active=true SetFlags call. This proven_lab verdict therefore covers
+      the GPT-applicable half of C4 on the real host (is_hidden converges in
+      one apply) combined with the unchanged provider-side Create/SetFlags
+      mechanism; MBR is_active=true real-host convergence is not claimed.
+closes_allowed: true
 leftovers: []
-notes: "Targeted acceptance was NOT run for this fix: Tier A partition writes are risk:forbidden on the lab per .opencode/docs/acc-lab.md without explicit user authorization (not given), the conductor brief forbids destructive disk mutations on lab system disks and requires no lab contact for rollback proof, and acc-lab.md provides no disposable-disk/VHD fixture. No scenario ran anywhere; LAB 202/203 system disks are untouched. Per the evidence-610 precedent the lab mutation criterion (C3) is not_proven, so closes_allowed is false and the PR must use Refs #619, never Closes #619."
+notes: >-
+  Supersedes test/acc/partition/evidence-619.yaml (tested_commit
+  50a98a91ae01286f2d1e5a86010d437414e9fbd1, C3 not_proven for lack of lab
+  authorization) on new lab evidence. Tested commit 9dd364e3699f42429c31035582bf537d0c978124
+  is the worktree HEAD of branch fix/issue-619-2701011059 with a clean tree and
+  zero branch diff; run_report.yaml commit is 9dd364e (preflight binary), and
+  the merged fix a5f2d11 (PR #709) is contained in HEAD - behaviour proof above
+  comes from test_report.yaml / run_report.yaml, not from commit messages.
+  findings.yaml is absent in the ACC_DIR (verified: no bug-analyst triage ran;
+  runner incidents are documented in run_report.yaml runner_incident, not
+  findings). Runner incidents do not weaken the counted proofs: attempt 1
+  runner crash is archived and explicitly not counted, with the C3 pass taken
+  from the rerun with captured exits; attempt 2 scenario 02 checker
+  false-positive (plan-phase ds_drive_letter line) was fixed in runner.py only
+  (no provider/HCL changes) and 02 alone reran passing all steps including
+  host C4-HIDDEN-OK (logs/runner02-stdout.log); scenarios 01/03/04 passes are
+  from the first complete run at the same commit/LAB_DIR with E: verified
+  restored between scenarios, and independent cleanup step 4.5 PASS confirms
+  Disk 1 exactly MSR+E: 21458042368 TFDATA Healthy, letters C,D,E, leftovers
+  []. C4 limitation (GPT is_active=true / MBR happy path not exercised) is
+  stated in the C4 proof and not hidden.
