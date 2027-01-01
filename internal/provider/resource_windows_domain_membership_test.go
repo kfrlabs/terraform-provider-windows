@@ -1983,7 +1983,10 @@ func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
 	}
 	// Descriptions must not retain create-only wording (#646, C6).
 	for _, name := range []string{"ou_path", "server"} {
-		sa := s.Attributes[name].(schema.StringAttribute)
+		sa, ok := s.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			t.Fatalf("%s must be a StringAttribute, got %T", name, s.Attributes[name])
+		}
 		for _, desc := range []string{sa.Description, sa.MarkdownDescription} {
 			if strings.Contains(strings.ToLower(desc), "create-only") {
 				t.Errorf("%s description must not claim create-only since #646: %q", name, desc)

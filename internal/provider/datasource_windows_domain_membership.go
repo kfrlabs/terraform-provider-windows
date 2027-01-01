@@ -83,7 +83,7 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			"`distinguished_name` (the AD-canonical escaped spelling, mirroring the `windows_ad_*` data sources) " +
 			"and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT " +
 			"ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails " +
-			"loudly instead of reporting an empty location.\n\n" +
+			"loudly instead of reporting an empty location (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`).\n\n" +
 			"The Terraform data source ID is the `machine_id`.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{

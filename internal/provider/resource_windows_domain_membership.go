@@ -152,13 +152,13 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 			"observed account location on the first refresh and cannot be cleared; set it explicitly (including `CN=Computers,...` for the " +
 			"default container) to move the account there. Respelling the same DN (value case, spacing after separators, escaped vs unescaped " +
 			"specials) is not a change. `server` is an execution means only (the `Add-Computer -Server` value at join, and a fallback `-Server` " +
-			"pin for the AD read/move): changing or removing it has no remote effect by itself and never forces replacement. Only `domain` " +
+			"pin for the account move): changing or removing it has no remote effect by itself and never forces replacement. Only `domain` " +
 			"forces replacement.\n\n" +
 			"**State migration (#646):** state written before this schema recorded the *declared* `ou_path` (and `server` forced replacement). " +
 			"On the first refresh after upgrading, `ou_path` is replaced by the observed parent DN of the computer account; if the declared " +
 			"value disagrees, the next plan proposes an in-place move (not a replacement). Existing `server` state values are kept as-is.\n\n" +
 			"Reading or moving the computer account needs the RSAT ActiveDirectory module on the target host; when it (or DC access/the read " +
-			"credential) is unavailable, refresh fails with a typed diagnostic instead of keeping a declared `ou_path`. Hosts that are not " +
+			"credential) is unavailable, refresh fails with a typed diagnostic instead of keeping a declared `ou_path` (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`; on move, `move_access_denied` when the move credential lacks rights). Hosts that are not " +
 			"domain-joined are unaffected.\n\n" +
 			"**Destroy semantics:** by default destroy is a no-op (the host stays domain-joined). With " +
 			"`unjoin_on_destroy = true` the host is unjoined into `unjoin_workgroup_name` on destroy. The unjoin " +
@@ -207,8 +207,8 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 			},
 			"server": schema.StringAttribute{
 				Optional:            true,
-				Description:         "Optional domain controller (or domain) name passed to Add-Computer -Server at join and, as a fallback -Server pin, to the AD read/move when the provider active_directory.server is unset. Execution means only: changing or removing it has no remote effect by itself and never forces replacement (a change that also changes ou_path moves the account using the new value as the pin).",
-				MarkdownDescription: "Optional domain controller (or domain) name passed to `Add-Computer -Server` at join and, as a fallback `-Server` pin, to the AD read/move when the provider `active_directory.server` is unset. **Execution means only:** changing or removing it has no remote effect by itself and never forces replacement (a change that also changes `ou_path` moves the account using the new value as the pin).",
+				Description:         "Optional domain controller (or domain) name passed to Add-Computer -Server at join and, as a fallback -Server pin for the account move, when the provider active_directory.server is unset. Execution means only: changing or removing it has no remote effect by itself and never forces replacement (a change that also changes ou_path moves the account using the new value as the pin).",
+				MarkdownDescription: "Optional domain controller (or domain) name passed to `Add-Computer -Server` at join and, as a fallback `-Server` pin for the account move, when the provider `active_directory.server` is unset. **Execution means only:** changing or removing it has no remote effect by itself and never forces replacement (a change that also changes `ou_path` moves the account using the new value as the pin).",
 			},
 			"join_credential": schema.SingleNestedAttribute{
 				Required:            true,
