@@ -58,6 +58,30 @@ const (
 	// invalid_parameter and must not be remapped to ou_not_found.
 	DomainMembershipErrorInvalidParameter = "invalid_parameter"
 
+	// DomainMembershipErrorADModuleMissing is returned when the read or
+	// move path needs the RSAT ActiveDirectory module (Get-ADComputer /
+	// Move-ADObject via the ADR-0015 foundation prelude) and the module
+	// is not installed on the target host. The read path fails with this
+	// kind instead of silently keeping a declared ou_path (#646).
+	DomainMembershipErrorADModuleMissing = "ad_module_missing"
+
+	// DomainMembershipErrorADUnavailable is returned when the Active
+	// Directory server (pinned or discovered) cannot be contacted from
+	// the read/move path (foundation server_unreachable).
+	DomainMembershipErrorADUnavailable = "ad_unavailable"
+
+	// DomainMembershipErrorComputerAccountNotFound is returned when the
+	// computer account cannot be located in Active Directory by its
+	// sAMAccountName ("<NAME>$") on the read or move path.
+	DomainMembershipErrorComputerAccountNotFound = "computer_account_not_found"
+
+	// DomainMembershipErrorMoveAccessDenied is returned when the move
+	// credential lacks permission to move the computer account to the
+	// target OU (foundation permission_denied on the move operation).
+	// Distinct from the join-phase access_denied kind so operators can
+	// tell a move-rights problem from a join-rights problem (#646).
+	DomainMembershipErrorMoveAccessDenied = "move_access_denied"
+
 	// DomainMembershipErrorUnknown is the catch-all for unmapped PowerShell
 	// or SSH failures.
 	DomainMembershipErrorUnknown = "unknown"
@@ -90,6 +114,10 @@ var (
 	ErrDomainMembershipRebootPending       = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorRebootPending}
 	ErrDomainMembershipTimeout             = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorTimeout}
 	ErrDomainMembershipInvalidParameter    = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorInvalidParameter}
+	ErrDomainMembershipADModuleMissing     = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorADModuleMissing}
+	ErrDomainMembershipADUnavailable       = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorADUnavailable}
+	ErrDomainMembershipComputerNotFound    = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorComputerAccountNotFound}
+	ErrDomainMembershipMoveAccessDenied    = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorMoveAccessDenied}
 	ErrDomainMembershipUnknown             = &DomainMembershipError{Resource: "windows_domain_membership", Kind: DomainMembershipErrorUnknown}
 )
 
@@ -124,6 +152,35 @@ type DomainUnjoinInput struct {
 	WorkgroupName string
 	// Restart gates the deferred reboot, mirroring Join.
 	Restart bool
+}
+
+// DomainComputerMoveInput carries the desired configuration for
+// MoveComputerAccount (#646): move the computer account, in place, to
+// TargetOUPath. Username/Password are the explicit move credential
+// (the resource join_credential, resolved provider-side including
+// password_wo from Config); when Username is empty the provider
+// active_directory foundation settings (winclient.Config.ActiveDirectory,
+// i.e. the SSH identity and/or pinned -Server) are used as-is, exactly
+// like every windows_ad_* client. Server is a fallback -Server pin
+// (the resource `server` execution value) applied only when the
+// foundation settings carry no server.
+type DomainComputerMoveInput struct {
+	// ComputerName is the host's NetBIOS name (Win32_ComputerSystem.Name);
+	// the account is addressed by sAMAccountName "<ComputerName>$".
+	ComputerName string
+	// TargetOUPath is the distinguished name of the destination
+	// OU/container, passed verbatim (through psQuote) as -TargetPath.
+	TargetOUPath string
+	// Server is an optional fallback domain controller pin. Empty omits
+	// it (foundation server, then default DC discovery).
+	Server string
+	// Username is the explicit move account (UPN or DOMAIN\user). Empty
+	// selects the foundation credential / SSH identity.
+	Username string
+	// Password is the plaintext password for Username. It travels on
+	// stdin and never appears in the script body or logs. Ignored when
+	// Username is empty.
+	Password string
 }
 
 // DomainMembershipState is the observed domain-membership state of a host.
@@ -170,6 +227,23 @@ type DomainMembershipState struct {
 	// MachineID is the stable per-machine identifier
 	// (HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid).
 	MachineID string
+	// ComputerDistinguishedName is the distinguished name of the
+	// computer account in Active Directory, projected by the read path
+	// via Get-ADComputer (ADR-0015 foundation, #646). Empty when the
+	// host is not domain-joined, and on the Join/Unjoin lenient
+	// projections (which stay CIM-only).
+	ComputerDistinguishedName string
+	// OUPath is the parent DN of ComputerDistinguishedName (the
+	// OU/container holding the account), or "" when no OU projection
+	// was performed. When the host is domain-joined the read path
+	// either populates this or fails — it never silently reports an
+	// empty OU for a joined host.
+	OUPath string
+	// OUPathKnown reports that OUPath/ComputerDistinguishedName were
+	// actually projected from Active Directory by this read/move, as
+	// opposed to remaining at their zero values (workgroup host,
+	// Join/Unjoin lenient projection, or a test fake).
+	OUPathKnown bool
 }
 
 // DomainJoinResult is the side-channel returned by Join.
@@ -219,4 +293,11 @@ type WindowsDomainMembershipClient interface {
 	// AlreadyAbsent=true. Returns the observed state plus the reboot
 	// side-channel.
 	Unjoin(ctx context.Context, in DomainUnjoinInput) (*DomainMembershipState, *DomainUnjoinResult, error)
+
+	// MoveComputerAccount moves the computer account in place to
+	// in.TargetOUPath via Move-ADObject (no unjoin/rejoin, no reboot)
+	// and returns the post-move observed location (DN + parent OU).
+	// The account is resolved fresh by sAMAccountName in the same
+	// script, mirroring the windows_ad_* move bodies.
+	MoveComputerAccount(ctx context.Context, in DomainComputerMoveInput) (*DomainMembershipState, error)
 }

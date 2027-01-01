@@ -31,19 +31,28 @@ import (
 // -----------------------------------------------------------------------------
 
 type fakeDomainMembershipClient struct {
-	readOut     *winclient.DomainMembershipState
-	readErr     error
-	joinOut     *winclient.DomainMembershipState
-	joinRes     *winclient.DomainJoinResult
-	joinErr     error
-	joinInput   *winclient.DomainJoinInput
-	unjoinOut   *winclient.DomainMembershipState
-	unjoinRes   *winclient.DomainUnjoinResult
-	unjoinErr   error
-	unjoinIn    *winclient.DomainUnjoinInput
-	readCalls   int
-	joinCalls   int
-	unjoinCalls int
+	readOut   *winclient.DomainMembershipState
+	readErr   error
+	joinOut   *winclient.DomainMembershipState
+	joinRes   *winclient.DomainJoinResult
+	joinErr   error
+	joinInput *winclient.DomainJoinInput
+	unjoinOut *winclient.DomainMembershipState
+	unjoinRes *winclient.DomainUnjoinResult
+	unjoinErr error
+	unjoinIn  *winclient.DomainUnjoinInput
+	moveOut   *winclient.DomainMembershipState
+	moveErr   error
+	moveIn    *winclient.DomainComputerMoveInput
+	// moveUpdatesRead makes MoveComputerAccount rewrite readOut's OU
+	// to the move target, simulating a landed move for the verify
+	// re-read in Update. Without it the verify re-read still observes
+	// the pre-move OU (the mismatch path).
+	moveUpdatesRead bool
+	readCalls       int
+	joinCalls       int
+	unjoinCalls     int
+	moveCalls       int
 }
 
 func (f *fakeDomainMembershipClient) Read(_ context.Context) (*winclient.DomainMembershipState, error) {
@@ -70,6 +79,25 @@ func (f *fakeDomainMembershipClient) Unjoin(_ context.Context, in winclient.Doma
 	return f.unjoinOut, f.unjoinRes, f.unjoinErr
 }
 
+func (f *fakeDomainMembershipClient) MoveComputerAccount(_ context.Context, in winclient.DomainComputerMoveInput) (*winclient.DomainMembershipState, error) {
+	f.moveCalls++
+	f.moveIn = &in
+	if f.moveUpdatesRead && f.readOut != nil {
+		f.readOut.OUPath = in.TargetOUPath
+		f.readOut.OUPathKnown = true
+		f.readOut.ComputerDistinguishedName = "CN=" + f.readOut.ComputerName + "," + in.TargetOUPath
+	}
+	if f.moveOut != nil {
+		return f.moveOut, f.moveErr
+	}
+	return &winclient.DomainMembershipState{
+		ComputerName:              in.ComputerName,
+		ComputerDistinguishedName: "CN=" + in.ComputerName + "," + in.TargetOUPath,
+		OUPath:                    in.TargetOUPath,
+		OUPathKnown:               true,
+	}, f.moveErr
+}
+
 // fakeDMState builds a realistic DomainMembershipState for tests.
 func fakeDMState(domain string, partOfDomain bool, pendingReboot bool) *winclient.DomainMembershipState {
 	return &winclient.DomainMembershipState{
@@ -93,17 +121,18 @@ func dmCredentialObjectType() tftypes.Object {
 // dmObjectType mirrors the domain_membership schema attribute set.
 func dmObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
-		"id":                    tftypes.String,
-		"domain":                tftypes.String,
-		"ou_path":               tftypes.String,
-		"server":                tftypes.String,
-		"join_credential":       dmCredentialObjectType(),
-		"restart":               tftypes.Bool,
-		"unjoin_on_destroy":     tftypes.Bool,
-		"unjoin_workgroup_name": tftypes.String,
-		"computer_name":         tftypes.String,
-		"pending_reboot":        tftypes.Bool,
-		"secure_channel_ok":     tftypes.Bool,
+		"id":                          tftypes.String,
+		"domain":                      tftypes.String,
+		"ou_path":                     tftypes.String,
+		"server":                      tftypes.String,
+		"join_credential":             dmCredentialObjectType(),
+		"restart":                     tftypes.Bool,
+		"unjoin_on_destroy":           tftypes.Bool,
+		"unjoin_workgroup_name":       tftypes.String,
+		"computer_name":               tftypes.String,
+		"computer_distinguished_name": tftypes.String,
+		"pending_reboot":              tftypes.Bool,
+		"secure_channel_ok":           tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 			"create": tftypes.String,
 			"read":   tftypes.String,
@@ -160,18 +189,19 @@ func dmCredentialValue(username, password, passwordWO string) tftypes.Value {
 
 func dmObj(overrides map[string]tftypes.Value) tftypes.Value {
 	base := map[string]tftypes.Value{
-		"id":                    tftypes.NewValue(tftypes.String, nil),
-		"domain":                tftypes.NewValue(tftypes.String, nil),
-		"ou_path":               tftypes.NewValue(tftypes.String, nil),
-		"server":                tftypes.NewValue(tftypes.String, nil),
-		"join_credential":       tftypes.NewValue(dmCredentialObjectType(), nil),
-		"restart":               tftypes.NewValue(tftypes.Bool, false),
-		"unjoin_on_destroy":     tftypes.NewValue(tftypes.Bool, false),
-		"unjoin_workgroup_name": tftypes.NewValue(tftypes.String, nil),
-		"computer_name":         tftypes.NewValue(tftypes.String, nil),
-		"pending_reboot":        tftypes.NewValue(tftypes.Bool, nil),
-		"secure_channel_ok":     tftypes.NewValue(tftypes.Bool, nil),
-		"timeouts":              dmNullTimeoutsValue(),
+		"id":                          tftypes.NewValue(tftypes.String, nil),
+		"domain":                      tftypes.NewValue(tftypes.String, nil),
+		"ou_path":                     tftypes.NewValue(tftypes.String, nil),
+		"server":                      tftypes.NewValue(tftypes.String, nil),
+		"join_credential":             tftypes.NewValue(dmCredentialObjectType(), nil),
+		"restart":                     tftypes.NewValue(tftypes.Bool, false),
+		"unjoin_on_destroy":           tftypes.NewValue(tftypes.Bool, false),
+		"unjoin_workgroup_name":       tftypes.NewValue(tftypes.String, nil),
+		"computer_name":               tftypes.NewValue(tftypes.String, nil),
+		"computer_distinguished_name": tftypes.NewValue(tftypes.String, nil),
+		"pending_reboot":              tftypes.NewValue(tftypes.Bool, nil),
+		"secure_channel_ok":           tftypes.NewValue(tftypes.Bool, nil),
+		"timeouts":                    dmNullTimeoutsValue(),
 	}
 	for k, v := range overrides {
 		base[k] = v
@@ -202,7 +232,7 @@ func TestDomainMembershipMetadata(t *testing.T) {
 func TestDomainMembershipSchema_HasRequiredAttributes(t *testing.T) {
 	s := windowsDomainMembershipSchemaDefinition(context.Background())
 	want := []string{"id", "domain", "ou_path", "server", "join_credential", "restart",
-		"unjoin_on_destroy", "unjoin_workgroup_name", "computer_name", "pending_reboot", "secure_channel_ok", "timeouts"}
+		"unjoin_on_destroy", "unjoin_workgroup_name", "computer_name", "computer_distinguished_name", "pending_reboot", "secure_channel_ok", "timeouts"}
 	for _, k := range want {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
@@ -777,6 +807,241 @@ func TestDomainMembershipUpdate_RefreshesComputedFromLive(t *testing.T) {
 	}
 	if !m.Restart.ValueBool() {
 		t.Error("Update must apply the planned restart value")
+	}
+}
+
+// dmObservedState builds a joined fake state with a projected OU (#646).
+func dmObservedState(ouPath string) *winclient.DomainMembershipState {
+	return &winclient.DomainMembershipState{
+		Domain:                    "corp.example.com",
+		PartOfDomain:              true,
+		ComputerName:              "WIN01",
+		SecureChannelOk:           true,
+		ComputerDistinguishedName: "CN=WIN01," + ouPath,
+		OUPath:                    ouPath,
+		OUPathKnown:               true,
+	}
+}
+
+// runDMUpdate drives Update with plan/prior ou_path values and the given
+// fake, returning the fake, the response and the resulting model.
+func runDMUpdate(t *testing.T, fake *fakeDomainMembershipClient, planOU, priorOU string) (*resource.UpdateResponse, windowsDomainMembershipModel) {
+	t.Helper()
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	mk := func(ou string) tftypes.Value {
+		return dmObj(map[string]tftypes.Value{
+			"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+			"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+			"ou_path":         tftypes.NewValue(tftypes.String, ou),
+			"join_credential": dmCredentialValue("joiner", "S3cret!", ""),
+			"computer_name":   tftypes.NewValue(tftypes.String, "WIN01"),
+		})
+	}
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: mk(planOU)}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: mk(priorOU)}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: plan, State: priorState, Config: dmConfig(t, *schemaResp, plan.Raw),
+	}, resp)
+	var m windowsDomainMembershipModel
+	if !resp.Diagnostics.HasError() {
+		if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+			t.Fatalf("State.Get: %v", diags)
+		}
+	}
+	return resp, m
+}
+
+// TestDomainMembershipUpdate_MovesAccountWhenOUChanges pins C3: desired
+// != observed issues exactly one move (never join/unjoin), the move
+// carries the join credential, and Update verifies via a second read.
+func TestDomainMembershipUpdate_MovesAccountWhenOUChanges(t *testing.T) {
+	const ouA = "OU=A,DC=corp,DC=example,DC=com"
+	const ouB = "OU=B,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(ouA), moveUpdatesRead: true}
+	resp, m := runDMUpdate(t, fake, ouB, ouA)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	if fake.moveCalls != 1 {
+		t.Errorf("moveCalls = %d, want 1", fake.moveCalls)
+	}
+	if fake.joinCalls+fake.unjoinCalls != 0 {
+		t.Errorf("move must not join/unjoin (join=%d unjoin=%d)", fake.joinCalls, fake.unjoinCalls)
+	}
+	if fake.readCalls != 2 {
+		t.Errorf("Update must read, move, then re-read to verify (read=%d)", fake.readCalls)
+	}
+	if fake.moveIn == nil || fake.moveIn.TargetOUPath != ouB || fake.moveIn.ComputerName != "WIN01" {
+		t.Errorf("unexpected move input: %+v", fake.moveIn)
+	}
+	if fake.moveIn.Password != "S3cret!" || fake.moveIn.Username != "joiner" {
+		t.Errorf("move must carry the join credential, got user=%q password-set=%v", fake.moveIn.Username, fake.moveIn.Password != "")
+	}
+	if m.OUPath.ValueString() != ouB {
+		t.Errorf("state ou_path = %q, want verified %q", m.OUPath.ValueString(), ouB)
+	}
+	if m.ComputerDN.ValueString() != "CN=WIN01,"+ouB {
+		t.Errorf("state computer_distinguished_name = %q, want post-move DN", m.ComputerDN.ValueString())
+	}
+}
+
+// TestDomainMembershipUpdate_MoveUsesPasswordWOFromConfig pins the
+// credential resolution for the move: password_wo is null in the plan,
+// so the move password must come from Config (the Create pattern).
+func TestDomainMembershipUpdate_MoveUsesPasswordWOFromConfig(t *testing.T) {
+	const ouA = "OU=A,DC=corp,DC=example,DC=com"
+	const ouB = "OU=B,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(ouA), moveUpdatesRead: true}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	mk := func(ou, cred string, wo bool) tftypes.Value {
+		var c tftypes.Value
+		if wo {
+			c = dmCredentialValue("joiner", "", "wo-move-secret")
+		} else {
+			c = dmCredentialValue("joiner", cred, "")
+		}
+		return dmObj(map[string]tftypes.Value{
+			"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+			"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+			"ou_path":         tftypes.NewValue(tftypes.String, ou),
+			"join_credential": c,
+			"computer_name":   tftypes.NewValue(tftypes.String, "WIN01"),
+			"pending_reboot":  tftypes.NewValue(tftypes.Bool, false),
+		})
+	}
+	plan := tfsdk.Plan{Schema: schemaResp.Schema, Raw: mk(ouB, "", true)}
+	priorState := tfsdk.State{Schema: schemaResp.Schema, Raw: mk(ouA, "old-secret", false)}
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: priorState.Raw.Copy()}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan: plan, State: priorState,
+		Config: dmConfig(t, *schemaResp, mk(ouB, "", true)),
+	}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	if fake.moveCalls != 1 || fake.moveIn == nil {
+		t.Fatalf("move must run once (calls=%d)", fake.moveCalls)
+	}
+	if fake.moveIn.Password != "wo-move-secret" {
+		t.Errorf("move password = %q, want password_wo from Config", fake.moveIn.Password)
+	}
+}
+
+// TestDomainMembershipUpdate_MoveVerificationMismatchFails pins the
+// fail-loud verification leg of C3: when the post-move read still
+// observes the old OU, Update errors instead of recording success.
+func TestDomainMembershipUpdate_MoveVerificationMismatchFails(t *testing.T) {
+	const ouA = "OU=A,DC=corp,DC=example,DC=com"
+	const ouB = "OU=B,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(ouA)}
+	resp, _ := runDMUpdate(t, fake, ouB, ouA)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("post-move verification mismatch must error")
+	}
+	if fake.moveCalls != 1 {
+		t.Errorf("moveCalls = %d, want 1 attempted move", fake.moveCalls)
+	}
+	if !strings.Contains(resp.Diagnostics.Errors()[0].Detail(), "verified parent DN") {
+		t.Errorf("diagnostic must name the verification failure: %s", resp.Diagnostics.Errors()[0].Detail())
+	}
+}
+
+// TestDomainMembershipUpdate_SpellingOnlyNoMove pins C1/C3 at the
+// apply layer: a respelled-but-equal desired OU against the observed
+// DN issues no move.
+func TestDomainMembershipUpdate_SpellingOnlyNoMove(t *testing.T) {
+	const ouA = "OU=A,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(ouA)}
+	resp, m := runDMUpdate(t, fake, "ou=a, dc=CORP,dc=example,dc=com", ouA)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	if fake.moveCalls != 0 {
+		t.Errorf("spelling-only difference must not move (move=%d)", fake.moveCalls)
+	}
+	if fake.readCalls != 1 {
+		t.Errorf("no-move Update reads once (read=%d)", fake.readCalls)
+	}
+	// Planned spelling is echoed into state when canonically equal.
+	if m.OUPath.ValueString() != "ou=a, dc=CORP,dc=example,dc=com" {
+		t.Errorf("state ou_path = %q, want planned spelling preserved", m.OUPath.ValueString())
+	}
+}
+
+// TestDomainMembershipRead_ProjectsObservedOU pins C3/C4 at the
+// resource layer: refresh records the observed parent DN (never the
+// silently-kept declared value) and an AD read failure surfaces as a
+// typed diagnostic.
+func TestDomainMembershipRead_ProjectsObservedOU(t *testing.T) {
+	const observedOU = "OU=Observed,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(observedOU)}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	prior := tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"ou_path":         tftypes.NewValue(tftypes.String, "OU=StaleDeclared,DC=corp,DC=example,DC=com"),
+		"join_credential": dmCredentialValue("joiner", "S3cret!", ""),
+	})}
+	resp := &resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw.Copy()}}
+	r.Read(context.Background(), resource.ReadRequest{State: prior}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	var m windowsDomainMembershipModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if m.OUPath.ValueString() != observedOU {
+		t.Errorf("Read must project observed ou_path %q, got %q", observedOU, m.OUPath.ValueString())
+	}
+	if m.ComputerDN.ValueString() != "CN=WIN01,"+observedOU {
+		t.Errorf("Read must project computer DN, got %q", m.ComputerDN.ValueString())
+	}
+
+	// Missing AD capability on a joined host: typed loud failure.
+	fakeErr := &fakeDomainMembershipClient{readErr: winclient.NewDomainMembershipError(
+		winclient.DomainMembershipErrorADModuleMissing, "RSAT missing", nil, nil)}
+	rErr := &windowsDomainMembershipResource{dm: fakeErr}
+	respErr := &resource.ReadResponse{State: tfsdk.State{Schema: schemaResp.Schema, Raw: prior.Raw.Copy()}}
+	rErr.Read(context.Background(), resource.ReadRequest{State: prior}, respErr)
+	if !respErr.Diagnostics.HasError() {
+		t.Fatal("AD module missing on a joined host must error, never silently keep declared ou_path")
+	}
+	if !strings.Contains(respErr.Diagnostics.Errors()[0].Detail(), "ad_module_missing") {
+		t.Errorf("diagnostic must carry the typed kind: %s", respErr.Diagnostics.Errors()[0].Detail())
+	}
+}
+
+// TestDomainMembershipImportState_PopulatesOU pins C4 for import.
+func TestDomainMembershipImportState_PopulatesOU(t *testing.T) {
+	const observedOU = "OU=Imported,DC=corp,DC=example,DC=com"
+	fake := &fakeDomainMembershipClient{readOut: dmObservedState(observedOU)}
+	r := &windowsDomainMembershipResource{dm: fake}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	resp := &resource.ImportStateResponse{
+		State: tfsdk.State{Schema: schemaResp.Schema, Raw: dmObj(nil)},
+	}
+	r.ImportState(context.Background(), resource.ImportStateRequest{ID: "corp.example.com"}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
+	}
+	var m windowsDomainMembershipModel
+	if diags := resp.State.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	if m.OUPath.ValueString() != observedOU {
+		t.Errorf("import ou_path = %q, want observed %q", m.OUPath.ValueString(), observedOU)
+	}
+	if m.ComputerDN.ValueString() != "CN=WIN01,"+observedOU {
+		t.Errorf("import computer_distinguished_name = %q, want observed DN", m.ComputerDN.ValueString())
 	}
 }
 
@@ -1384,7 +1649,7 @@ func TestDomainMembershipImportState_DomainMismatch(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Schema ForceNew (ou_path / server create-only)
+// Schema ForceNew (#646: only domain forces replacement)
 // -----------------------------------------------------------------------------
 
 // dmAttrRequiresReplace reports whether a schema string attribute carries
@@ -1403,6 +1668,10 @@ func dmAttrRequiresReplace(attr schema.Attribute) bool {
 	return false
 }
 
+// TestDomainMembershipSchema_OUPathServerRequireReplace is inverted by
+// #646: ou_path is Optional+Computed without RequiresReplace (a change
+// moves the account in place) and server is an execution means without
+// RequiresReplace; domain keeps RequiresReplace (C2).
 func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
 	s := windowsDomainMembershipSchemaDefinition(context.Background())
 	for _, name := range []string{"ou_path", "server"} {
@@ -1410,9 +1679,128 @@ func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
 		if !ok {
 			t.Fatalf("schema missing attribute %q", name)
 		}
-		if !dmAttrRequiresReplace(a) {
-			t.Errorf("%s must be ForceNew (RequiresReplace)", name)
+		if dmAttrRequiresReplace(a) {
+			t.Errorf("%s must not be ForceNew since #646 (in-place move / execution means)", name)
 		}
+	}
+	ou, ok := s.Attributes["ou_path"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("ou_path must be a StringAttribute, got %T", s.Attributes["ou_path"])
+	}
+	if !ou.Optional || !ou.Computed {
+		t.Errorf("ou_path must be Optional+Computed, got Optional=%v Computed=%v", ou.Optional, ou.Computed)
+	}
+	dom, ok := s.Attributes["domain"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("domain must be a StringAttribute, got %T", s.Attributes["domain"])
+	}
+	if !dom.Required {
+		t.Error("domain must stay Required")
+	}
+	if !dmAttrRequiresReplace(s.Attributes["domain"]) {
+		t.Error("domain must keep ForceNew (RequiresReplace)")
+	}
+	if len(ou.Validators) == 0 {
+		t.Error("ou_path must carry the DN validator (invalid DN rejected at plan time)")
+	}
+	// Descriptions must not retain create-only wording (#646, C6).
+	for _, name := range []string{"ou_path", "server"} {
+		sa := s.Attributes[name].(schema.StringAttribute)
+		for _, desc := range []string{sa.Description, sa.MarkdownDescription} {
+			if strings.Contains(strings.ToLower(desc), "create-only") {
+				t.Errorf("%s description must not claim create-only since #646: %q", name, desc)
+			}
+		}
+	}
+}
+
+// TestDomainMembershipDNValidator pins C1 at the validator layer:
+// valid DNs (including respellings) pass; empty components, missing
+// "=" and bare names are rejected at plan time.
+func TestDomainMembershipDNValidator(t *testing.T) {
+	v := domainMembershipDNValidator{}
+	for _, tc := range []struct {
+		val     string
+		wantErr bool
+	}{
+		{"OU=Servers,DC=corp,DC=example,DC=com", false},
+		{"ou=servers, dc=corp,dc=example,dc=com", false}, // case/spacing respelling is still a DN
+		{`OU=A \#B,DC=corp,DC=com`, false},               // escaped canonical spelling
+		{"CN=Computers,DC=corp,DC=com", false},
+		{"DC=corp,DC=com", false},
+		{"", true},
+		{"   ", true},
+		{"Servers", true},
+		{"OU=,DC=corp,DC=com", true},
+		{"OU Servers,DC=corp,DC=com", true},
+		{"OU=Servers,,DC=com", true},
+		{",DC=com", true},
+	} {
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{
+			Path:        path.Root("ou_path"),
+			ConfigValue: types.StringValue(tc.val),
+		}, resp)
+		if resp.Diagnostics.HasError() != tc.wantErr {
+			t.Errorf("DN %q: HasError=%v, want %v (diags: %v)", tc.val, resp.Diagnostics.HasError(), tc.wantErr, resp.Diagnostics)
+		}
+	}
+	for _, val := range []types.String{types.StringNull(), types.StringUnknown()} {
+		resp := &validator.StringResponse{}
+		v.ValidateString(context.Background(), validator.StringRequest{
+			Path:        path.Root("ou_path"),
+			ConfigValue: val,
+		}, resp)
+		if resp.Diagnostics.HasError() {
+			t.Errorf("null/unknown DN must be skipped, got %v", resp.Diagnostics)
+		}
+	}
+}
+
+// TestDomainMembershipModifyPlan_SpellingOnlyFoldsToPrior pins C1 at
+// the plan layer: a case/spacing/escape respelling of ou_path folds
+// back to the prior-state spelling, so the plan is empty for ou_path.
+func TestDomainMembershipModifyPlan_SpellingOnlyFoldsToPrior(t *testing.T) {
+	r := &windowsDomainMembershipResource{}
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	const priorOU = `OU=Servers,DC=corp,DC=example,DC=com`
+	planRaw := dmObj(map[string]tftypes.Value{
+		"id":                          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":                      tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"ou_path":                     tftypes.NewValue(tftypes.String, "ou=servers, dc=CORP,dc=example,dc=com"),
+		"join_credential":             dmCredentialValue("joiner", "S3cret!", ""),
+		"computer_name":               tftypes.NewValue(tftypes.String, "WIN01"),
+		"computer_distinguished_name": tftypes.NewValue(tftypes.String, "CN=WIN01,"+priorOU),
+		"pending_reboot":              tftypes.NewValue(tftypes.Bool, false),
+		"secure_channel_ok":           tftypes.NewValue(tftypes.Bool, true),
+	})
+	stateRaw := dmObj(map[string]tftypes.Value{
+		"id":                          tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"domain":                      tftypes.NewValue(tftypes.String, "corp.example.com"),
+		"ou_path":                     tftypes.NewValue(tftypes.String, priorOU),
+		"join_credential":             dmCredentialValue("joiner", "S3cret!", ""),
+		"computer_name":               tftypes.NewValue(tftypes.String, "WIN01"),
+		"computer_distinguished_name": tftypes.NewValue(tftypes.String, "CN=WIN01,"+priorOU),
+		"pending_reboot":              tftypes.NewValue(tftypes.Bool, false),
+		"secure_channel_ok":           tftypes.NewValue(tftypes.Bool, true),
+	})
+	req := resource.ModifyPlanRequest{
+		Plan:   tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw},
+		State:  tfsdk.State{Schema: schemaResp.Schema, Raw: stateRaw},
+		Config: tfsdk.Config{Schema: schemaResp.Schema, Raw: planRaw},
+	}
+	resp := &resource.ModifyPlanResponse{Plan: req.Plan}
+	r.ModifyPlan(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("ModifyPlan diags: %v", resp.Diagnostics)
+	}
+	var m windowsDomainMembershipModel
+	if diags := resp.Plan.Get(context.Background(), &m); diags.HasError() {
+		t.Fatalf("Plan.Get: %v", diags)
+	}
+	if m.OUPath.ValueString() != priorOU {
+		t.Errorf("spelling-only ou_path must fold to prior %q, got %q", priorOU, m.OUPath.ValueString())
 	}
 }
 
@@ -1420,12 +1808,12 @@ func TestDomainMembershipSchema_OUPathServerRequireReplace(t *testing.T) {
 // #541: the join credential is an action input, not desired host state,
 // so rotating username/password/password_wo must be an in-place
 // update, never a replacement (which would re-join an already-joined
-// host and fail with already_joined). domain/ou_path/server keep
-// RequiresReplace.
+// host and fail with already_joined). Since #646 only domain keeps
+// RequiresReplace; ou_path/server no longer do.
 func TestDomainMembershipSchema_CredentialDoesNotRequireReplace(t *testing.T) {
 	s := windowsDomainMembershipSchemaDefinition(context.Background())
-	// domain, ou_path and server still force replacement.
-	for _, name := range []string{"domain", "ou_path", "server"} {
+	// Only domain still forces replacement (#646).
+	for _, name := range []string{"domain"} {
 		a, ok := s.Attributes[name]
 		if !ok {
 			t.Fatalf("schema missing attribute %q", name)

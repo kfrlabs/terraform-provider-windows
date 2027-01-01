@@ -38,11 +38,17 @@ func newDMTestClient(t *testing.T) *Client {
 }
 
 // stubDMRun replaces runPowerShell and runPSInput for the duration of a test,
-// capturing the script and stdin the client sends.
+// capturing the script and stdin the client sends. Since #646 a joined-host
+// Read also runs the AD projection through runActiveDirectoryPowerShell;
+// stubDMRun stubs that seam too with a default successful Get-ADComputer
+// answer (computer in OU=Servers) so pre-existing CIM-focused tests keep
+// passing. Tests that exercise the AD path itself replace the AD stub via
+// stubDMADRun or by assigning runActiveDirectoryPowerShell directly.
 func stubDMRun(t *testing.T, fn func(script, stdin string) (string, string, error)) (func(), *string, *string) {
 	t.Helper()
 	prevRun := runPowerShell
 	prevInput := runPSInput
+	prevAD := runActiveDirectoryPowerShell
 	var gotScript, gotStdin string
 	runPowerShell = func(_ context.Context, _ *Client, script string) (string, string, error) {
 		gotScript = script
@@ -53,10 +59,49 @@ func stubDMRun(t *testing.T, fn func(script, stdin string) (string, string, erro
 		gotStdin = stdin
 		return fn(script, stdin)
 	}
+	runActiveDirectoryPowerShell = func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		return dmOK(t, map[string]any{
+			"distinguished_name": "CN=WIN01,OU=Servers,DC=corp,DC=example,DC=com",
+		}), "", nil
+	}
 	return func() {
 		runPowerShell = prevRun
 		runPSInput = prevInput
+		runActiveDirectoryPowerShell = prevAD
 	}, &gotScript, &gotStdin
+}
+
+// stubDMADRun replaces all three DM transports with script-aware handlers:
+// cimFn serves the persistent-session CIM/Join/Unjoin scripts, adFn serves
+// the PS 5.1 AD foundation scripts (Get-ADComputer / Move-ADObject). The
+// returned pointers capture the AD script/stdin and the AD call count.
+func stubDMADRun(t *testing.T,
+	cimFn func(script, stdin string) (string, string, error),
+	adFn func(script, stdin string) (string, string, error),
+) (func(), *string, *string, *int) {
+	t.Helper()
+	prevRun := runPowerShell
+	prevInput := runPSInput
+	prevAD := runActiveDirectoryPowerShell
+	var gotADScript, gotADStdin string
+	adCalls := 0
+	runPowerShell = func(_ context.Context, _ *Client, script string) (string, string, error) {
+		return cimFn(script, "")
+	}
+	runPSInput = func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		return cimFn(script, stdin)
+	}
+	runActiveDirectoryPowerShell = func(_ context.Context, _ *Client, script, stdin string) (string, string, error) {
+		adCalls++
+		gotADScript = script
+		gotADStdin = stdin
+		return adFn(script, stdin)
+	}
+	return func() {
+		runPowerShell = prevRun
+		runPSInput = prevInput
+		runActiveDirectoryPowerShell = prevAD
+	}, &gotADScript, &gotADStdin, &adCalls
 }
 
 func dmOK(t *testing.T, data any) string {
@@ -149,18 +194,22 @@ func TestDomainMembershipError_Is_And_IsDomainMembershipError(t *testing.T) {
 
 func TestMapDomainMembershipKind(t *testing.T) {
 	cases := map[string]DomainMembershipErrorKind{
-		"already_joined":         DomainMembershipErrorAlreadyJoined,
-		"joined_to_other_domain": DomainMembershipErrorJoinedToOtherDomain,
-		"domain_not_found":       DomainMembershipErrorDomainNotFound,
-		"bad_credentials":        DomainMembershipErrorBadCredentials,
-		"account_exists":         DomainMembershipErrorAccountExists,
-		"ou_not_found":           DomainMembershipErrorOuNotFound,
-		"access_denied":          DomainMembershipErrorAccessDenied,
-		"reboot_pending":         DomainMembershipErrorRebootPending,
-		"timeout":                DomainMembershipErrorTimeout,
-		"invalid_parameter":      DomainMembershipErrorInvalidParameter,
-		"bogus":                  DomainMembershipErrorUnknown,
-		"":                       DomainMembershipErrorUnknown,
+		"already_joined":             DomainMembershipErrorAlreadyJoined,
+		"joined_to_other_domain":     DomainMembershipErrorJoinedToOtherDomain,
+		"domain_not_found":           DomainMembershipErrorDomainNotFound,
+		"bad_credentials":            DomainMembershipErrorBadCredentials,
+		"account_exists":             DomainMembershipErrorAccountExists,
+		"ou_not_found":               DomainMembershipErrorOuNotFound,
+		"access_denied":              DomainMembershipErrorAccessDenied,
+		"reboot_pending":             DomainMembershipErrorRebootPending,
+		"timeout":                    DomainMembershipErrorTimeout,
+		"invalid_parameter":          DomainMembershipErrorInvalidParameter,
+		"ad_module_missing":          DomainMembershipErrorADModuleMissing,
+		"ad_unavailable":             DomainMembershipErrorADUnavailable,
+		"computer_account_not_found": DomainMembershipErrorComputerAccountNotFound,
+		"move_access_denied":         DomainMembershipErrorMoveAccessDenied,
+		"bogus":                      DomainMembershipErrorUnknown,
+		"":                           DomainMembershipErrorUnknown,
 	}
 	for in, want := range cases {
 		if got := mapDomainMembershipKind(in); got != want {
@@ -758,5 +807,225 @@ func TestDomainMembershipUnjoin_UnknownKindFallsThrough(t *testing.T) {
 	})
 	if !IsDomainMembershipError(err, DomainMembershipErrorUnknown) {
 		t.Errorf("unmapped kind must fall through to unknown, got %v", err)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// AD OU projection + move (#646)
+// -----------------------------------------------------------------------------
+
+// TestDomainMembershipRead_ProjectsComputerOU pins the joined-host read:
+// CIM state plus a Get-ADComputer projection under @__AdCommon addressed
+// by sAMAccountName, deriving ou_path as the parent DN.
+func TestDomainMembershipRead_ProjectsComputerOU(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, gotADScript, _, adCalls := stubDMADRun(t,
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, fakeDMState("corp.example.com", true)), "", nil
+		},
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, map[string]any{
+				"distinguished_name": `CN=WIN01,OU=Sales\, EMEA,DC=corp,DC=example,DC=com`,
+			}), "", nil
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	st, err := dm.Read(context.Background())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if *adCalls != 1 {
+		t.Fatalf("joined read must run exactly one AD projection, got %d", *adCalls)
+	}
+	for _, want := range []string{
+		"Get-ADComputer @__AdCommon -Identity 'WIN01$'",
+		"Import-Module ActiveDirectory",
+	} {
+		if !strings.Contains(*gotADScript, want) {
+			t.Errorf("AD script must contain %q:\n%s", want, *gotADScript)
+		}
+	}
+	if st.ComputerDistinguishedName != `CN=WIN01,OU=Sales\, EMEA,DC=corp,DC=example,DC=com` {
+		t.Errorf("ComputerDistinguishedName = %q", st.ComputerDistinguishedName)
+	}
+	if st.OUPath != `OU=Sales\, EMEA,DC=corp,DC=example,DC=com` {
+		t.Errorf("OUPath = %q, want parent DN respecting escaped comma", st.OUPath)
+	}
+	if !st.OUPathKnown {
+		t.Error("OUPathKnown must be true after a successful projection")
+	}
+}
+
+// TestDomainMembershipRead_WorkgroupSkipsAD pins the workgroup carve-out:
+// no AD call, no new failure mode without RSAT.
+func TestDomainMembershipRead_WorkgroupSkipsAD(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, _, _, adCalls := stubDMADRun(t,
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, fakeDMState("WORKGROUP", false)), "", nil
+		},
+		func(_, _ string) (string, string, error) {
+			t.Error("workgroup read must not touch the AD path")
+			return "", "", errors.New("ad must not be called")
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	st, err := dm.Read(context.Background())
+	if err != nil {
+		t.Fatalf("workgroup Read must keep working exactly as before: %v", err)
+	}
+	if *adCalls != 0 || st.OUPathKnown || st.OUPath != "" || st.ComputerDistinguishedName != "" {
+		t.Errorf("workgroup read must not project an OU (calls=%d state=%+v)", *adCalls, st)
+	}
+}
+
+// TestDomainMembershipRead_ADModuleMissingFailsLoud pins C3 at the
+// winclient layer: a joined host without the RSAT module fails with the
+// typed ad_module_missing kind naming the missing capability.
+func TestDomainMembershipRead_ADModuleMissingFailsLoud(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, _, _, _ := stubDMADRun(t,
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, fakeDMState("corp.example.com", true)), "", nil
+		},
+		func(_, _ string) (string, string, error) {
+			return dmErr(t, "module_missing", "__AD_MODULE_MISSING__: the ActiveDirectory PowerShell module (RSAT-AD-PowerShell) is not installed on this host"), "", nil
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	_, err := dm.Read(context.Background())
+	if err == nil {
+		t.Fatal("joined read without the AD module must fail, never silently keep a declared ou_path")
+	}
+	if !IsDomainMembershipError(err, DomainMembershipErrorADModuleMissing) {
+		t.Errorf("kind = %v, want ad_module_missing", err)
+	}
+	if !strings.Contains(err.Error(), "RSAT-AD-PowerShell") {
+		t.Errorf("error must name the missing capability: %q", err.Error())
+	}
+}
+
+// TestDomainMembershipMapADKind pins the operation split of AD kind
+// mapping: permission_denied is move_access_denied on move and the
+// shared access_denied on read (#646, C6/task 6).
+func TestDomainMembershipMapADKind(t *testing.T) {
+	cases := []struct {
+		adKind string
+		op     string
+		want   DomainMembershipErrorKind
+	}{
+		{"module_missing", "read", DomainMembershipErrorADModuleMissing},
+		{"module_missing", "move", DomainMembershipErrorADModuleMissing},
+		{"not_found", "read", DomainMembershipErrorComputerAccountNotFound},
+		{"not_found", "move", DomainMembershipErrorComputerAccountNotFound},
+		{"permission_denied", "move", DomainMembershipErrorMoveAccessDenied},
+		{"permission_denied", "read", DomainMembershipErrorAccessDenied},
+		{"authentication_failed", "move", DomainMembershipErrorBadCredentials},
+		{"server_unreachable", "read", DomainMembershipErrorADUnavailable},
+		{"invalid_input", "move", DomainMembershipErrorInvalidParameter},
+		{"bogus", "move", DomainMembershipErrorUnknown},
+	}
+	for _, tc := range cases {
+		if got := mapDomainMembershipADKind(tc.adKind, tc.op); got != tc.want {
+			t.Errorf("mapDomainMembershipADKind(%q,%q) = %q, want %q", tc.adKind, tc.op, got, tc.want)
+		}
+	}
+}
+
+// TestDomainMembershipMove_HappyPath pins the move script shape
+// (fresh resolution, Move-ADObject by DN, re-read), the stdin credential
+// hygiene and the resolved foundation fallback server.
+func TestDomainMembershipMove_HappyPath(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, gotADScript, gotADStdin, _ := stubDMADRun(t,
+		func(_, _ string) (string, string, error) {
+			return "", "", errors.New("CIM path must not be used by move")
+		},
+		func(_, _ string) (string, string, error) {
+			return dmOK(t, map[string]any{
+				"distinguished_name": "CN=WIN01,OU=New,DC=corp,DC=example,DC=com",
+			}), "", nil
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	st, err := dm.MoveComputerAccount(context.Background(), DomainComputerMoveInput{
+		ComputerName: "WIN01",
+		TargetOUPath: "OU=New,DC=corp,DC=example,DC=com",
+		Username:     `CORP\joiner`,
+		Password:     "move-secret",
+	})
+	if err != nil {
+		t.Fatalf("MoveComputerAccount: %v", err)
+	}
+	for _, want := range []string{
+		"Get-ADComputer @__AdCommon -Identity 'WIN01$'",
+		"Move-ADObject @__AdCommon -Identity $__c.DistinguishedName -TargetPath 'OU=New,DC=corp,DC=example,DC=com'",
+	} {
+		if !strings.Contains(*gotADScript, want) {
+			t.Errorf("move script must contain %q:\n%s", want, *gotADScript)
+		}
+	}
+	if strings.Contains(*gotADScript, "move-secret") {
+		t.Error("move password must never appear in the script body")
+	}
+	if *gotADStdin != "move-secret" {
+		t.Errorf("move password must travel on stdin, got %q", *gotADStdin)
+	}
+	if st == nil || st.OUPath != "OU=New,DC=corp,DC=example,DC=com" || !st.OUPathKnown {
+		t.Errorf("post-move state = %+v, want observed new OU", st)
+	}
+	if st.ComputerDistinguishedName != "CN=WIN01,OU=New,DC=corp,DC=example,DC=com" {
+		t.Errorf("post-move DN = %q", st.ComputerDistinguishedName)
+	}
+}
+
+// TestDomainMembershipMove_PermissionDeniedKind pins task 6: a denied
+// move is distinguishable from join failures by its typed kind.
+func TestDomainMembershipMove_PermissionDeniedKind(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, _, _, _ := stubDMADRun(t,
+		func(_, _ string) (string, string, error) { return "", "", errors.New("unused") },
+		func(_, _ string) (string, string, error) {
+			return dmErr(t, "permission_denied", "Access is denied"), "", nil
+		})
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	_, err := dm.MoveComputerAccount(context.Background(), DomainComputerMoveInput{
+		ComputerName: "WIN01", TargetOUPath: "OU=New,DC=corp,DC=com",
+	})
+	if !IsDomainMembershipError(err, DomainMembershipErrorMoveAccessDenied) {
+		t.Errorf("denied move kind = %v, want move_access_denied", err)
+	}
+	if errors.Is(err, ErrDomainMembershipAccessDenied) {
+		t.Error("move_access_denied must not match the join access_denied sentinel")
+	}
+}
+
+// TestDomainMembershipMove_Validation pins the empty-input guards: no
+// script runs for an empty identity/target or a line-break password.
+func TestDomainMembershipMove_Validation(t *testing.T) {
+	c := newDMTestClient(t)
+	restore, _, _, adCalls := stubDMADRun(t,
+		func(_, _ string) (string, string, error) { return "", "", errors.New("unused") },
+		func(_, _ string) (string, string, error) { return "", "", errors.New("must not run") })
+	defer restore()
+
+	dm := NewDomainMembershipClient(c)
+	for _, in := range []DomainComputerMoveInput{
+		{ComputerName: "", TargetOUPath: "OU=X,DC=corp,DC=com"},
+		{ComputerName: "WIN01", TargetOUPath: ""},
+		{ComputerName: "WIN01", TargetOUPath: "OU=X,DC=corp,DC=com", Username: "u", Password: "bad\npw"},
+	} {
+		if _, err := dm.MoveComputerAccount(context.Background(), in); !IsDomainMembershipError(err, DomainMembershipErrorInvalidParameter) {
+			t.Errorf("input %+v: err = %v, want invalid_parameter", in, err)
+		}
+	}
+	if *adCalls != 0 {
+		t.Errorf("validation failures must not reach the AD transport (calls=%d)", *adCalls)
 	}
 }

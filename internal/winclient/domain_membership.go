@@ -19,6 +19,11 @@
 //     long-lived, reused PowerShell session, where "exit" would kill that
 //     session instead of just this call. Early returns use "return" after
 //     Emit-Err instead.
+//   - The ou_path projection and the in-place move (#646) run through
+//     the ADR-0015 AD foundation (buildActiveDirectoryScript, PS 5.1
+//     one-shot): Get-ADComputer by sAMAccountName and Move-ADObject
+//     under the $__AdCommon splat. An explicit move credential travels
+//     on stdin exactly like the join password.
 package winclient
 
 import (
@@ -181,6 +186,256 @@ func (d *DomainMembershipClient) runDomainMembershipEnvelopeWithInput(ctx contex
 	return resp, mapDomainMembershipEnvelopeError(eerr)
 }
 
+// -----------------------------------------------------------------------------
+// Active Directory read/move path (#646, ADR-0015 foundation)
+//
+// The CIM read above cannot see where the computer account lives in AD.
+// For a domain-joined host the read path therefore additionally resolves
+// the account with Get-ADComputer through buildActiveDirectoryScript
+// (Windows PowerShell 5.1, $__AdCommon -Server/-Credential splat, module
+// check) — exactly like the windows_ad_* clients — and derives ou_path
+// as the parent DN. A host that is NOT domain-joined never touches this
+// path and keeps working without RSAT. When the host IS joined and the
+// module/DC/credential needed for the projection is unavailable, the
+// read fails with a typed kind instead of silently keeping a declared
+// ou_path.
+// -----------------------------------------------------------------------------
+
+// mapDomainMembershipADKind translates a foundation
+// (Classify-ActiveDirectory) remote kind onto a DomainMembership kind
+// for the given operation ("read" or "move"). permission_denied is
+// operation-split: on move it becomes the distinct move_access_denied
+// kind so a move-rights problem is never confused with a join failure;
+// on read it stays the shared access_denied kind.
+func mapDomainMembershipADKind(k, op string) DomainMembershipErrorKind {
+	switch k {
+	case string(ActiveDirectoryErrorModuleMissing):
+		return DomainMembershipErrorADModuleMissing
+	case string(ActiveDirectoryErrorNotFound):
+		return DomainMembershipErrorComputerAccountNotFound
+	case string(ActiveDirectoryErrorPermission):
+		if op == "move" {
+			return DomainMembershipErrorMoveAccessDenied
+		}
+		return DomainMembershipErrorAccessDenied
+	case string(ActiveDirectoryErrorAuthentication):
+		return DomainMembershipErrorBadCredentials
+	case string(ActiveDirectoryErrorServerUnreachable):
+		return DomainMembershipErrorADUnavailable
+	case string(ActiveDirectoryErrorInvalidInput):
+		return DomainMembershipErrorInvalidParameter
+	default:
+		return DomainMembershipErrorUnknown
+	}
+}
+
+// domainMembershipADHint appends the operator-actionable hint for the
+// typed AD kinds. The credential material is never part of any message.
+func domainMembershipADHint(kind DomainMembershipErrorKind, op string) string {
+	switch kind {
+	case DomainMembershipErrorADModuleMissing:
+		return " windows_domain_membership needs the RSAT ActiveDirectory module (RSAT-AD-PowerShell) on this host to read or move the computer account in Active Directory; install RSAT-AD-PowerShell on the host (or target a domain controller that has it) and retry."
+	case DomainMembershipErrorComputerAccountNotFound:
+		return " The computer account was not found in Active Directory; verify the host is joined and the account still exists (check replication to the contacted domain controller)."
+	case DomainMembershipErrorMoveAccessDenied:
+		return " (The move credential — the join credential when configured, otherwise the provider active_directory credential or SSH identity — needs permission to move computer accounts into the target OU.)"
+	case DomainMembershipErrorAccessDenied:
+		return " (The credential used for the Active Directory read needs permission to read computer accounts.)"
+	case DomainMembershipErrorADUnavailable:
+		return " The configured Active Directory server could not be contacted; check the provider active_directory server setting and network reachability to a domain controller."
+	case DomainMembershipErrorBadCredentials:
+		if op == "move" {
+			return " (The move credential was rejected by Active Directory.)"
+		}
+		return " (The Active Directory credential was rejected.)"
+	default:
+		return ""
+	}
+}
+
+// runDomainMembershipADEnvelope executes body under the ADR-0015 AD
+// prelude (buildActiveDirectoryScript) through the shared PS 5.1
+// transport seam runActiveDirectoryPowerShell, mapping failures onto
+// *DomainMembershipError. cfg carries the resolved -Server/-Credential
+// pair; its password (when a username is set) travels on stdin as the
+// first line, consumed by the foundation header.
+func (d *DomainMembershipClient) runDomainMembershipADEnvelope(ctx context.Context, op string, cfg ActiveDirectoryConfig, body string) (*Envelope, error) {
+	script := buildActiveDirectoryScript(cfg, body)
+	stdin := ""
+	if cfg.Username != "" {
+		stdin = cfg.Password
+	}
+	baseContext := map[string]string{
+		"host":      d.c.cfg.Host,
+		"port":      fmt.Sprintf("%d", d.c.cfg.Port),
+		"transport": "ssh",
+	}
+	if cfg.Server != "" {
+		baseContext["ad_server"] = cfg.Server
+	}
+	resp, eerr := runEnvelope(ctx,
+		func(ctx context.Context, full, stdin string) (string, string, error) {
+			return runActiveDirectoryPowerShell(ctx, d.c, full, stdin)
+		},
+		op, script, stdin, baseContext)
+	if eerr == nil {
+		return resp, nil
+	}
+	if eerr.Stage == EnvelopeStageTimeout {
+		return resp, NewDomainMembershipError(DomainMembershipErrorTimeout, eerr.Message, eerr.Cause, eerr.Context)
+	}
+	if eerr.Stage != EnvelopeStageRemote {
+		return resp, NewDomainMembershipError(DomainMembershipErrorUnknown, eerr.Message, eerr.Cause, eerr.Context)
+	}
+	kind := mapDomainMembershipADKind(eerr.RemoteKind, op)
+	msg := eerr.Message + domainMembershipADHint(kind, op)
+	return resp, NewDomainMembershipError(kind, msg, nil, eerr.Context)
+}
+
+// domainMembershipADPayload mirrors the JSON object emitted by the
+// Get-ADComputer read/move bodies below.
+type domainMembershipADPayload struct {
+	DistinguishedName string `json:"distinguished_name"`
+}
+
+// computerAccountIdentity derives the Get-ADComputer -Identity value
+// (the computer sAMAccountName) from the CIM computer name: NetBIOS
+// name plus the trailing "$" every machine account carries.
+func computerAccountIdentity(computerName string) string {
+	name := strings.TrimSpace(computerName)
+	if name == "" || strings.HasSuffix(name, "$") {
+		return name
+	}
+	return name + "$"
+}
+
+// buildDomainMembershipADReadBody renders the Get-ADComputer read of
+// the computer account by sAMAccountName, mirroring the windows_ad_*
+// read bodies (fresh -Identity resolution under @__AdCommon).
+func buildDomainMembershipADReadBody(identity string) string {
+	return fmt.Sprintf(`
+$__c = Get-ADComputer @__AdCommon -Identity %s -ErrorAction Stop
+Emit-OK ([ordered]@{ distinguished_name = [string]$__c.DistinguishedName })
+`, psQuote(identity))
+}
+
+// buildDomainMembershipADMoveBody renders Move-ADObject. The account
+// is resolved fresh by sAMAccountName in the same script and moved by
+// its freshly read DN (never a stale planned DN), then re-read so the
+// caller receives the post-move location, mirroring buildADUserMoveBody.
+func buildDomainMembershipADMoveBody(identity, targetPath string) string {
+	return fmt.Sprintf(`
+$__c = Get-ADComputer @__AdCommon -Identity %s -ErrorAction Stop
+Move-ADObject @__AdCommon -Identity $__c.DistinguishedName -TargetPath %s -ErrorAction Stop
+$__c2 = Get-ADComputer @__AdCommon -Identity %s -ErrorAction Stop
+Emit-OK ([ordered]@{ distinguished_name = [string]$__c2.DistinguishedName })
+`, psQuote(identity), psQuote(targetPath), psQuote(identity))
+}
+
+// projectComputerAccountLocation fills st.ComputerDistinguishedName,
+// st.OUPath and st.OUPathKnown from Active Directory. Callers invoke
+// it only for domain-joined hosts; any failure is returned typed and
+// loud — a joined host must never refresh to a silently-declared OU.
+func (d *DomainMembershipClient) projectComputerAccountLocation(ctx context.Context, st *DomainMembershipState) error {
+	dn, err := d.readComputerDistinguishedName(ctx, st.ComputerName, d.c.cfg.ActiveDirectory)
+	if err != nil {
+		return err
+	}
+	parent := adUserParentDN(dn)
+	if parent == "" {
+		return NewDomainMembershipError(DomainMembershipErrorUnknown,
+			fmt.Sprintf("computer account distinguished name %q has no parent OU/container", dn),
+			nil, map[string]string{"computer_name": st.ComputerName})
+	}
+	st.ComputerDistinguishedName = dn
+	st.OUPath = parent
+	st.OUPathKnown = true
+	return nil
+}
+
+// readComputerDistinguishedName resolves the computer account DN via
+// Get-ADComputer under cfg.
+func (d *DomainMembershipClient) readComputerDistinguishedName(ctx context.Context, computerName string, cfg ActiveDirectoryConfig) (string, error) {
+	identity := computerAccountIdentity(computerName)
+	if identity == "" {
+		return "", NewDomainMembershipError(DomainMembershipErrorInvalidParameter,
+			"computer name is empty, so the computer account cannot be located in Active Directory", nil, nil)
+	}
+	resp, err := d.runDomainMembershipADEnvelope(ctx, "read", cfg, buildDomainMembershipADReadBody(identity))
+	if err != nil {
+		return "", err
+	}
+	var payload domainMembershipADPayload
+	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+		return "", NewDomainMembershipError(DomainMembershipErrorUnknown, "failed to parse computer account location", jerr, map[string]string{"computer_name": computerName})
+	}
+	if strings.TrimSpace(payload.DistinguishedName) == "" {
+		return "", NewDomainMembershipError(DomainMembershipErrorUnknown, "computer account location is missing its distinguished_name", nil, map[string]string{"computer_name": computerName})
+	}
+	return payload.DistinguishedName, nil
+}
+
+// resolveDomainMembershipADConfig picks the -Server/-Credential pair
+// for a move: an explicit join credential (in.Username) wins, with the
+// foundation server as the pin unless in.Server supplies one; with no
+// explicit credential the foundation settings are used as-is (SSH
+// identity when unconfigured), with in.Server as fallback pin only.
+func (d *DomainMembershipClient) resolveDomainMembershipADConfig(in DomainComputerMoveInput) ActiveDirectoryConfig {
+	foundation := d.c.cfg.ActiveDirectory
+	server := foundation.Server
+	if server == "" {
+		server = in.Server
+	}
+	if in.Username != "" {
+		return ActiveDirectoryConfig{Server: server, Username: in.Username, Password: in.Password}
+	}
+	cfg := foundation
+	cfg.Server = server
+	return cfg
+}
+
+// MoveComputerAccount moves the computer account in place to
+// in.TargetOUPath via Move-ADObject (no unjoin/rejoin, no reboot) and
+// returns the post-move observed location.
+func (d *DomainMembershipClient) MoveComputerAccount(ctx context.Context, in DomainComputerMoveInput) (*DomainMembershipState, error) {
+	identity := computerAccountIdentity(in.ComputerName)
+	if identity == "" {
+		return nil, NewDomainMembershipError(DomainMembershipErrorInvalidParameter, "computer name is empty", nil, nil)
+	}
+	if strings.TrimSpace(in.TargetOUPath) == "" {
+		return nil, NewDomainMembershipError(DomainMembershipErrorInvalidParameter, "target OU path is empty", nil, map[string]string{"computer_name": in.ComputerName})
+	}
+	if strings.ContainsAny(in.Password, "\r\n") {
+		return nil, NewDomainMembershipError(DomainMembershipErrorInvalidParameter,
+			"password must not contain carriage return or line feed characters: secrets are read with ReadLine().",
+			nil, map[string]string{"computer_name": in.ComputerName})
+	}
+	cfg := d.resolveDomainMembershipADConfig(in)
+	resp, err := d.runDomainMembershipADEnvelope(ctx, "move", cfg, buildDomainMembershipADMoveBody(identity, in.TargetOUPath))
+	if err != nil {
+		return nil, err
+	}
+	var payload domainMembershipADPayload
+	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
+		return nil, NewDomainMembershipError(DomainMembershipErrorUnknown, "failed to parse computer account location after move", jerr, map[string]string{"computer_name": in.ComputerName})
+	}
+	if strings.TrimSpace(payload.DistinguishedName) == "" {
+		return nil, NewDomainMembershipError(DomainMembershipErrorUnknown, "post-move computer account location is missing its distinguished_name", nil, map[string]string{"computer_name": in.ComputerName})
+	}
+	parent := adUserParentDN(payload.DistinguishedName)
+	if parent == "" {
+		return nil, NewDomainMembershipError(DomainMembershipErrorUnknown,
+			fmt.Sprintf("computer account distinguished name %q has no parent OU/container after move", payload.DistinguishedName),
+			nil, map[string]string{"computer_name": in.ComputerName})
+	}
+	return &DomainMembershipState{
+		ComputerName:              in.ComputerName,
+		ComputerDistinguishedName: payload.DistinguishedName,
+		OUPath:                    parent,
+		OUPathKnown:               true,
+	}, nil
+}
+
 // mapDomainMembershipEnvelopeError converts an *EnvelopeError to a
 // *DomainMembershipError. Context cancellation keeps a timeout kind; remote
 // Emit-Err kinds map through mapDomainMembershipKind.
@@ -212,6 +467,10 @@ func mapDomainMembershipKind(k string) DomainMembershipErrorKind {
 		string(DomainMembershipErrorAccessDenied),
 		string(DomainMembershipErrorRebootPending),
 		string(DomainMembershipErrorTimeout),
+		string(DomainMembershipErrorADModuleMissing),
+		string(DomainMembershipErrorADUnavailable),
+		string(DomainMembershipErrorComputerAccountNotFound),
+		string(DomainMembershipErrorMoveAccessDenied),
 		string(DomainMembershipErrorInvalidParameter):
 		return DomainMembershipErrorKind(k)
 	default:
@@ -440,7 +699,22 @@ func (d *DomainMembershipClient) ReadWithOptions(ctx context.Context, opts Domai
 	if jerr := json.Unmarshal(resp.Data, &payload); jerr != nil {
 		return nil, NewDomainMembershipError(DomainMembershipErrorUnknown, "failed to parse domain membership state", jerr, map[string]string{"host": d.c.cfg.Host})
 	}
-	return toDomainMembershipState(&payload)
+	st, err := toDomainMembershipState(&payload)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil && st.PartOfDomain {
+		// Joined host: project the observed OU/computer DN from AD
+		// (#646). Failure here is loud by design — the RSAT module,
+		// DC reachability or read credential is part of what this
+		// read path needs, and a declared ou_path must never be
+		// silently kept in its place. Workgroup hosts skip this
+		// entirely and keep working without RSAT.
+		if err := d.projectComputerAccountLocation(ctx, st); err != nil {
+			return nil, err
+		}
+	}
+	return st, nil
 }
 
 // psDomainJoinBody runs the join pre-flight, consumes the credential from

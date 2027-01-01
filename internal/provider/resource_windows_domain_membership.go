@@ -55,6 +55,7 @@ var (
 	_ resource.ResourceWithConfigure        = (*windowsDomainMembershipResource)(nil)
 	_ resource.ResourceWithImportState      = (*windowsDomainMembershipResource)(nil)
 	_ resource.ResourceWithConfigValidators = (*windowsDomainMembershipResource)(nil)
+	_ resource.ResourceWithModifyPlan       = (*windowsDomainMembershipResource)(nil)
 )
 
 // NewWindowsDomainMembershipResource is the constructor registered in
@@ -81,6 +82,7 @@ type windowsDomainMembershipModel struct {
 	UnjoinOnDestroy types.Bool     `tfsdk:"unjoin_on_destroy"`
 	UnjoinWorkgroup types.String   `tfsdk:"unjoin_workgroup_name"`
 	ComputerName    types.String   `tfsdk:"computer_name"`
+	ComputerDN      types.String   `tfsdk:"computer_distinguished_name"`
 	PendingReboot   types.Bool     `tfsdk:"pending_reboot"`
 	SecureChannelOk types.Bool     `tfsdk:"secure_channel_ok"`
 	Timeouts        timeouts.Value `tfsdk:"timeouts"`
@@ -145,8 +147,19 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 			"and when `restart = true` a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), " +
 			"so the reboot lands after Terraform records state. With `restart = false` (default), `pending_reboot` records " +
 			"the requirement and the host must be rebooted out-of-band.\n\n" +
-			"`ou_path` and `server` are **create-only**: they are used for the initial `Add-Computer` call and never read back. Changing either " +
-			"later forces replacement (a new join) — the computer account is never moved in place.\n\n" +
+			"`ou_path` is declarative (#646): it is read back on every refresh as the parent DN of the computer account, and changing it moves the " +
+			"computer account in place (`Move-ADObject`) — no unjoin/rejoin and no reboot. When `ou_path` is omitted it is populated from the " +
+			"observed account location on the first refresh and cannot be cleared; set it explicitly (including `CN=Computers,...` for the " +
+			"default container) to move the account there. Respelling the same DN (value case, spacing after separators, escaped vs unescaped " +
+			"specials) is not a change. `server` is an execution means only (the `Add-Computer -Server` value at join, and a fallback `-Server` " +
+			"pin for the AD read/move): changing or removing it has no remote effect by itself and never forces replacement. Only `domain` " +
+			"forces replacement.\n\n" +
+			"**State migration (#646):** state written before this schema recorded the *declared* `ou_path` (and `server` forced replacement). " +
+			"On the first refresh after upgrading, `ou_path` is replaced by the observed parent DN of the computer account; if the declared " +
+			"value disagrees, the next plan proposes an in-place move (not a replacement). Existing `server` state values are kept as-is.\n\n" +
+			"Reading or moving the computer account needs the RSAT ActiveDirectory module on the target host; when it (or DC access/the read " +
+			"credential) is unavailable, refresh fails with a typed diagnostic instead of keeping a declared `ou_path`. Hosts that are not " +
+			"domain-joined are unaffected.\n\n" +
 			"**Destroy semantics:** by default destroy is a no-op (the host stays domain-joined). With " +
 			"`unjoin_on_destroy = true` the host is unjoined into `unjoin_workgroup_name` on destroy. The unjoin " +
 			"credential must come from the state-persisted `join_credential.password`: `password_wo` is WriteOnly and " +
@@ -182,24 +195,25 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 			},
 			"ou_path": schema.StringAttribute{
 				Optional:            true,
-				Description:         "Distinguished name of the OU for the computer account (e.g. \"OU=Servers,DC=corp,DC=example,DC=com\"). Create-only: used for the initial Add-Computer call, never read back; changing it later forces replacement.",
-				MarkdownDescription: "Distinguished name of the OU for the computer account (e.g. `\"OU=Servers,DC=corp,DC=example,DC=com\"`). **Create-only:** used for the initial `Add-Computer` call and never read back. Changing it later forces replacement (the computer account is never moved in place).",
+				Computed:            true,
+				Description:         "Distinguished name of the OU/container holding the computer account (e.g. \"OU=Servers,DC=corp,DC=example,DC=com\"; -OUPath at join). Derived on read as the parent DN of the computer account. A change moves the account in place via Move-ADObject (no rejoin, no reboot); the move uses the join credential when configured, otherwise the provider active_directory settings. Cannot be cleared: omitting it populates the observed location. Equivalent spellings (value case, spacing, escaped vs unescaped specials) are treated as equal. Requires the RSAT ActiveDirectory module on the host.",
+				MarkdownDescription: "Distinguished name of the OU/container holding the computer account (e.g. `\"OU=Servers,DC=corp,DC=example,DC=com\"`; `-OUPath` at join). Derived on read as the parent DN of the computer account (`Get-ADComputer`). A change moves the account in place via `Move-ADObject` (no rejoin, no reboot); the move uses the join credential when configured, otherwise the provider `active_directory` settings. Cannot be cleared: omitting it populates the observed location on the first refresh. Equivalent spellings (value case, spacing after separators, escaped vs unescaped specials) are treated as equal — no diff, no move. Invalid DNs are rejected at plan time. Requires the RSAT ActiveDirectory module (`RSAT-AD-PowerShell`) on the host; without it (or DC access) refresh fails loudly instead of keeping a declared value.",
+				Validators: []validator.String{
+					domainMembershipDNValidator{},
+				},
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"server": schema.StringAttribute{
 				Optional:            true,
-				Description:         "Optional domain controller (or domain) name passed to Add-Computer -Server. Create-only: changing it later forces replacement.",
-				MarkdownDescription: "Optional domain controller (or domain) name passed to `Add-Computer -Server`. **Create-only:** changing it later forces replacement.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
+				Description:         "Optional domain controller (or domain) name passed to Add-Computer -Server at join and, as a fallback -Server pin, to the AD read/move when the provider active_directory.server is unset. Execution means only: changing or removing it has no remote effect by itself and never forces replacement (a change that also changes ou_path moves the account using the new value as the pin).",
+				MarkdownDescription: "Optional domain controller (or domain) name passed to `Add-Computer -Server` at join and, as a fallback `-Server` pin, to the AD read/move when the provider `active_directory.server` is unset. **Execution means only:** changing or removing it has no remote effect by itself and never forces replacement (a change that also changes `ou_path` moves the account using the new value as the pin).",
 			},
 			"join_credential": schema.SingleNestedAttribute{
 				Required:            true,
-				Description:         "Domain credential used for the join (and for the unjoin when unjoin_on_destroy is true). Exactly one of password / password_wo must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot.",
-				MarkdownDescription: "Domain credential used for the join (and for the unjoin when `unjoin_on_destroy` is `true`). Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it is an in-place, state-only update with no remote change or reboot.",
+				Description:         "Domain credential used for the join, for the unjoin when unjoin_on_destroy is true, and (when ou_path changes) for the Move-ADObject of the computer account. Exactly one of password / password_wo must be set. This credential is an action input, not desired host state: rotating it on its own is an in-place, state-only update with no remote change or reboot.",
+				MarkdownDescription: "Domain credential used for the join, for the unjoin when `unjoin_on_destroy` is `true`, and (when `ou_path` changes) for the `Move-ADObject` of the computer account — resolved from configuration including `password_wo`, taking precedence over the provider `active_directory` credential for the move. Exactly one of `password` / `password_wo` must be set. This credential is an action input, not desired host state: rotating it on its own is an in-place, state-only update with no remote change or reboot.",
 				Attributes: map[string]schema.Attribute{
 					"username": schema.StringAttribute{
 						Required:            true,
@@ -288,6 +302,11 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 				Computed:            true,
 				Description:         "Active computer name (Win32_ComputerSystem.Name). Informational only.",
 				MarkdownDescription: "Active computer name (`Win32_ComputerSystem.Name`). Informational only — never drives a diff.",
+			},
+			"computer_distinguished_name": schema.StringAttribute{
+				Computed:            true,
+				Description:         "Distinguished name of the computer account in Active Directory (Get-ADComputer), derived on read. ou_path is its parent DN. Null until first observed. Informational only.",
+				MarkdownDescription: "Distinguished name of the computer account in Active Directory (`Get-ADComputer`), derived on read. `ou_path` is its parent DN. Null until first observed. Informational only — never drives a diff.",
 			},
 			"pending_reboot": schema.BoolAttribute{
 				Computed:            true,
@@ -380,6 +399,99 @@ func (domainMembershipUnjoinValidator) ValidateResource(
 	)
 }
 
+// domainMembershipDNValidator rejects ou_path values that do not parse
+// as a distinguished name, at plan time (#646, C1). Parsing reuses the
+// windows_ad_* DN canonicalisation helper (winclient.CanonicalADUserDN):
+// a value is a valid DN when every comma has an attribute=value
+// component with a non-empty value. Null/unknown values are skipped
+// (unknowns are re-validated once known).
+type domainMembershipDNValidator struct{}
+
+// Description returns a plain-text description.
+func (domainMembershipDNValidator) Description(_ context.Context) string {
+	return "must be a valid distinguished name (e.g. OU=Servers,DC=corp,DC=example,DC=com)"
+}
+
+// MarkdownDescription returns the Markdown variant.
+func (v domainMembershipDNValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+// ValidateString validates the configured ou_path as a DN.
+func (domainMembershipDNValidator) ValidateString(
+	_ context.Context,
+	req validator.StringRequest,
+	resp *validator.StringResponse,
+) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	val := req.ConfigValue.ValueString()
+	if strings.TrimSpace(val) == "" {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid distinguished name",
+			"ou_path must be a valid distinguished name (e.g. \"OU=Servers,DC=corp,DC=example,DC=com\"); an empty value is not a DN. Omit ou_path to record the observed location instead.",
+		)
+		return
+	}
+	if _, ok := winclient.CanonicalADUserDN(val); !ok {
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid distinguished name",
+			"ou_path must be a valid distinguished name of comma-separated attribute=value components (e.g. \"OU=Servers,DC=corp,DC=example,DC=com\" or \"CN=Computers,DC=corp,DC=example,DC=com\").",
+		)
+	}
+}
+
+// ModifyPlan folds a spelling-only ou_path difference back to the
+// prior-state spelling (#646, mirroring the windows_ad_user F19
+// mechanism): AD returns DNs in escaped canonical form while
+// configuration may spell the same DN with different value case,
+// spacing after separators or unescaped specials. Those denote the
+// same location, so the planned value is folded to the prior state
+// spelling (which Terraform core accepts), producing an empty plan —
+// no move, no diff. Genuinely different DNs are left planned, and
+// Update moves the account. A plan-modifier rewrite of a known
+// configured value to canonical form is deliberately NOT used: core
+// rejects it as an invalid plan on create (windows_ad_user precedent);
+// the apply-time spelling echo in domainMembershipModelFromState is
+// the matching second leg.
+func (r *windowsDomainMembershipResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy
+	}
+	if req.State.Raw.IsNull() {
+		return // create: no prior spelling to fold to
+	}
+	var plan, prior windowsDomainMembershipModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.OUPath.IsNull() && !plan.OUPath.IsUnknown() &&
+		!prior.OUPath.IsNull() && !prior.OUPath.IsUnknown() &&
+		plan.OUPath.ValueString() != prior.OUPath.ValueString() &&
+		winclient.ADUserDNSEqual(plan.OUPath.ValueString(), prior.OUPath.ValueString()) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("ou_path"), prior.OUPath)...)
+	}
+}
+
+// domainMembershipEchoPreferredOUSpelling preserves the preferred
+// (planned or prior-state) spelling of ou_path in a model built from
+// observed state when the observed DN is canonically equal to it
+// (windows_ad_user F19 mechanism B). A null/unknown/empty preference,
+// or a genuinely different observed DN, keeps the observed value so
+// drift still surfaces in the next plan.
+func domainMembershipEchoPreferredOUSpelling(m *windowsDomainMembershipModel, preferred types.String) {
+	if !preferred.IsNull() && !preferred.IsUnknown() && preferred.ValueString() != "" &&
+		!m.OUPath.IsNull() && !m.OUPath.IsUnknown() && m.OUPath.ValueString() != "" &&
+		winclient.ADUserDNSEqual(preferred.ValueString(), m.OUPath.ValueString()) {
+		m.OUPath = preferred
+	}
+}
+
 // Configure extracts the shared *winclient.Client from provider data.
 func (r *windowsDomainMembershipResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	c := configuredClient(req.ProviderData, &resp.Diagnostics)
@@ -446,7 +558,24 @@ func (r *windowsDomainMembershipResource) Create(ctx context.Context, req resour
 		addDomainMembershipDiag(&resp.Diagnostics, "Create windows_domain_membership failed", err)
 		return
 	}
-	final := domainMembershipModelFromState(ctx, state, plan)
+	// The join projection is CIM-only, so it cannot report where the
+	// account landed. When it carries no OU projection, refresh once
+	// through the AD read path (#646) so ou_path /
+	// computer_distinguished_name record the observed location (and
+	// the configured spelling is echoed when canonically equal). A
+	// read failure after a successful join is loud: silently keeping
+	// the declared ou_path would hide exactly the drift #646 fixes.
+	// A nil read (test fakes) falls back to the join state.
+	observed := state
+	if state == nil || !state.OUPathKnown {
+		if live, rerr := r.dm.Read(ctx); rerr != nil {
+			addDomainMembershipDiag(&resp.Diagnostics, "Create windows_domain_membership failed", rerr)
+			return
+		} else if live != nil {
+			observed = live
+		}
+	}
+	final := domainMembershipModelFromState(ctx, observed, plan)
 	final.ID = types.StringValue(domain)
 	final.Domain = plan.Domain
 	if result != nil && result.RebootScheduled {
@@ -508,15 +637,17 @@ func (r *windowsDomainMembershipResource) Read(ctx context.Context, req resource
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
 
-// Update applies in-place, state-only changes and then re-reads the live
-// host to refresh the Computed attributes (computer_name, pending_reboot,
-// secure_channel_ok). Only restart, timeouts (and the unjoin_* destroy
-// behaviour) are mutable in place; no remote mutation is performed.
-// Credential changes are also in-place: join_credential is an action
-// input, not desired host state, so rotating username/password/password_wo
-// updates state only — no join, unjoin or reboot. domain, ou_path and
-// server force replacement via RequiresReplace, so Update only ever sees
-// in-place fields drift.
+// Update refreshes the live host, moves the computer account in place
+// when the desired ou_path differs (canonically) from the observed
+// parent DN, then re-reads and verifies the post-move location.
+// Everything else stays state-only: restart, timeouts, the unjoin_*
+// destroy behaviour and join_credential rotation (an action input —
+// rotating it alone sends nothing to the host, no join/unjoin/reboot).
+// A server-only change is likewise no remote mutation: server is an
+// execution means (join-time -Server, fallback AD pin), so Update only
+// records the new value in state. domain still forces replacement, so
+// Update never sees a domain change. A move never unjoins/rejoins and
+// never flags a reboot.
 func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, prior, config windowsDomainMembershipModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -536,15 +667,10 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 
-	tflog.Debug(ctx, "windows_domain_membership Update (state-only, refresh computed from live)", map[string]interface{}{
+	tflog.Debug(ctx, "windows_domain_membership Update (refresh from live, move account when ou_path differs)", map[string]interface{}{
 		"domain": plan.Domain.ValueString(),
 	})
 
-	// No remote mutation: project the plan through. The credential is an
-	// action input, so a rotated username/password is persisted to state
-	// for a future unjoin and nothing is sent to the host. ou_path/server
-	// carry RequiresReplace, so any change to them replaces instead of
-	// reaching Update — plan values are authoritative here.
 	final := plan
 	final.ID = prior.ID
 	// The WriteOnly password is never in state; keep it null even if a test
@@ -554,11 +680,11 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 		return
 	}
 
-	// Refresh Computed attributes from the live host instead of copying
-	// prior values, so a reboot (or any out-of-band change) that flipped
-	// pending_reboot / secure_channel_ok / computer_name is reflected.
-	// Update requires host reachability: a refresh failure errors instead
-	// of silently keeping prior values. Unlike Read, Update cannot remove
+	// Refresh Computed attributes (and the observed ou_path / computer
+	// DN) from the live host instead of copying prior values, so a
+	// reboot or any out-of-band move/rename is reflected. Update
+	// requires host reachability: a refresh failure errors instead of
+	// silently keeping prior values. Unlike Read, Update cannot remove
 	// the resource from state, so out-of-band drift is an error.
 	live, err := r.dm.Read(ctx)
 	if err != nil {
@@ -591,15 +717,107 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 			return
 		}
 	}
+	// Move the account in place when the desired ou_path differs
+	// (canonically) from the observed parent DN (#646). Spelling-only
+	// differences never reach here as a move: ModifyPlan folds them to
+	// the prior spelling, and the canonical comparison below is the
+	// second leg. An omitted/null/unknown desired ou_path means "keep
+	// the observed location" (Computed populate), never a move. An
+	// observed location that was not projected (legacy Join
+	// projections / test fakes) also skips the move — the real read
+	// path either projects or fails loud, so this never silently
+	// keeps a declared value against a real host.
+	observed := live
+	if !plan.OUPath.IsNull() && !plan.OUPath.IsUnknown() && plan.OUPath.ValueString() != "" &&
+		live.OUPathKnown && live.OUPath != "" &&
+		!winclient.ADUserDNSEqual(plan.OUPath.ValueString(), live.OUPath) {
+		// Resolve the explicit move credential from configuration
+		// first (including password_wo, which is null in the plan —
+		// the Create/credential-rotation pattern), falling back to
+		// the plan password. With no usable explicit credential the
+		// winclient move uses the provider active_directory
+		// foundation settings (or the SSH identity).
+		cred, credDiags := domainMembershipCredentialFromModel(ctx, &plan)
+		resp.Diagnostics.Append(credDiags...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		password, _ := effectiveDomainPassword(ctx, config, cred)
+		username := cred.Username.ValueString()
+		if username == "" {
+			if cfgCred, cfgDiags := domainMembershipCredentialFromModel(ctx, &config); !cfgDiags.HasError() {
+				username = cfgCred.Username.ValueString()
+			}
+		}
+		tflog.Debug(ctx, "windows_domain_membership Update moving computer account", map[string]interface{}{
+			"computer_name":     live.ComputerName,
+			"observed_ou":       live.OUPath,
+			"desired_ou":        plan.OUPath.ValueString(),
+			"password_resolved": password != "",
+			"username_set":      username != "",
+		})
+		if _, merr := r.dm.MoveComputerAccount(ctx, winclient.DomainComputerMoveInput{
+			ComputerName: live.ComputerName,
+			TargetOUPath: plan.OUPath.ValueString(),
+			Server:       plan.Server.ValueString(),
+			Username:     username,
+			Password:     password,
+		}); merr != nil {
+			addDomainMembershipDiag(&resp.Diagnostics, "Update windows_domain_membership failed: moving computer account", merr)
+			return
+		}
+		// Re-read and verify the post-move parent DN before recording
+		// state: a move that silently did not land (replication lag
+		// against the pinned DC, rights quirk) must fail loud here so
+		// the next plan retries the move instead of converging on a
+		// wrong location.
+		verified, verr := r.dm.Read(ctx)
+		if verr != nil {
+			addDomainMembershipDiag(&resp.Diagnostics, "Update windows_domain_membership failed", verr)
+			return
+		}
+		if verified == nil || !verified.PartOfDomain {
+			resp.Diagnostics.AddError(
+				"Update windows_domain_membership failed",
+				"The host is not joined to a domain (PartOfDomain=false) after moving the computer account, so the post-move location cannot be verified.",
+			)
+			return
+		}
+		if !verified.OUPathKnown || verified.OUPath == "" || !winclient.ADUserDNSEqual(plan.OUPath.ValueString(), verified.OUPath) {
+			resp.Diagnostics.AddError(
+				"Update windows_domain_membership failed: move verification mismatch",
+				fmt.Sprintf("Moved the computer account toward %q but the verified parent DN is %q. The account may not have landed (replication or rights); the next plan will retry the move.",
+					plan.OUPath.ValueString(), verified.OUPath),
+			)
+			return
+		}
+		observed = verified
+	}
+
 	// final.ID came from prior.ID above; heal a null/unknown/empty prior
 	// ID (e.g. state persisted by an earlier Read bug) from the joined
 	// domain so Update never persists a null id for a joined host.
 	if final.ID.IsNull() || final.ID.IsUnknown() || strings.TrimSpace(final.ID.ValueString()) == "" {
-		final.ID = domainMembershipFallbackID(plan.Domain, live)
+		final.ID = domainMembershipFallbackID(plan.Domain, observed)
 	}
-	final.ComputerName = types.StringValue(live.ComputerName)
-	final.PendingReboot = types.BoolValue(live.PendingReboot)
-	final.SecureChannelOk = types.BoolValue(live.SecureChannelOk)
+	final.ComputerName = types.StringValue(observed.ComputerName)
+	final.PendingReboot = types.BoolValue(observed.PendingReboot)
+	final.SecureChannelOk = types.BoolValue(observed.SecureChannelOk)
+	// Record the observed location (post-move verified state when a
+	// move ran), echoing the planned spelling when canonically equal.
+	// Without a projection the planned value is kept (legacy fakes);
+	// a null plan with no projection stays null until first refresh.
+	if observed.OUPathKnown && observed.OUPath != "" {
+		final.OUPath = types.StringValue(observed.OUPath)
+		domainMembershipEchoPreferredOUSpelling(&final, plan.OUPath)
+	}
+	if observed.ComputerDistinguishedName != "" {
+		final.ComputerDN = types.StringValue(observed.ComputerDistinguishedName)
+	} else if !prior.ComputerDN.IsNull() && !prior.ComputerDN.IsUnknown() && prior.ComputerDN.ValueString() != "" {
+		final.ComputerDN = prior.ComputerDN
+	} else {
+		final.ComputerDN = types.StringNull()
+	}
 	warnDomainReboot(&resp.Diagnostics, final.PendingReboot.ValueBool(), plan.Restart.ValueBool(), "update")
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
@@ -751,16 +969,30 @@ func (r *windowsDomainMembershipResource) ImportState(ctx context.Context, req r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// Populate the observed account location (#646) so declaring the
+	// current ou_path right after import plans empty, and declaring a
+	// different one proposes the in-place move. The real read path
+	// either projects or has already failed loud above; null here only
+	// covers projections a fake/legacy read did not perform.
+	ouPath := types.StringNull()
+	if live.OUPathKnown && live.OUPath != "" {
+		ouPath = types.StringValue(live.OUPath)
+	}
+	computerDN := types.StringNull()
+	if live.ComputerDistinguishedName != "" {
+		computerDN = types.StringValue(live.ComputerDistinguishedName)
+	}
 	m := windowsDomainMembershipModel{
 		ID:              types.StringValue(domain),
 		Domain:          types.StringValue(domain),
-		OUPath:          types.StringNull(),
+		OUPath:          ouPath,
 		Server:          types.StringNull(),
 		JoinCredential:  credObj,
 		Restart:         types.BoolValue(false),
 		UnjoinOnDestroy: types.BoolValue(false),
 		UnjoinWorkgroup: types.StringValue("WORKGROUP"),
 		ComputerName:    types.StringValue(live.ComputerName),
+		ComputerDN:      computerDN,
 		PendingReboot:   types.BoolValue(live.PendingReboot),
 		SecureChannelOk: types.BoolValue(live.SecureChannelOk),
 		Timeouts:        domainMembershipNullTimeouts(),
@@ -899,12 +1131,19 @@ func domainMembershipFallbackID(priorDomain types.String, live *winclient.Domain
 
 // domainMembershipModelFromState projects a winclient.DomainMembershipState
 // onto a windowsDomainMembershipModel, preserving operator-managed fields
-// (domain spelling, ou_path, server, credential, restart, unjoin behaviour,
-// timeouts) from the prior plan/state. The ID is preserved from the prior
-// plan/state; only when it is null/unknown/empty is it synthesized from
-// the domain (see domainMembershipFallbackID), so a joined host never
-// refreshes to a null id. Callers that legitimately remove the resource
-// (Read on a workgroup/drifted host) return before this projection.
+// (domain spelling, server, credential, restart, unjoin behaviour,
+// timeouts) from the prior plan/state. ou_path is the exception (#646):
+// when the read projected the observed parent DN it wins (echoing the
+// prior/planned spelling when canonically equal, so a respelling or an
+// AD-escaped canonical form never flips state), and computer DN is
+// likewise observed. Without a projection (legacy Join projections,
+// test fakes) the prior ou_path is kept — the real joined-host read
+// path either projects or fails loud before reaching this projection.
+// The ID is preserved from the prior plan/state; only when it is
+// null/unknown/empty is it synthesized from the domain (see
+// domainMembershipFallbackID), so a joined host never refreshes to a
+// null id. Callers that legitimately remove the resource (Read on a
+// workgroup/drifted host) return before this projection.
 func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMembershipState, prior windowsDomainMembershipModel) windowsDomainMembershipModel {
 	out := windowsDomainMembershipModel{
 		ID:              prior.ID,
@@ -916,6 +1155,17 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 		UnjoinOnDestroy: prior.UnjoinOnDestroy,
 		UnjoinWorkgroup: prior.UnjoinWorkgroup,
 		Timeouts:        prior.Timeouts,
+	}
+	if live != nil && live.OUPathKnown && live.OUPath != "" {
+		out.OUPath = types.StringValue(live.OUPath)
+		domainMembershipEchoPreferredOUSpelling(&out, prior.OUPath)
+	}
+	if live != nil && live.ComputerDistinguishedName != "" {
+		out.ComputerDN = types.StringValue(live.ComputerDistinguishedName)
+	} else if !prior.ComputerDN.IsNull() && !prior.ComputerDN.IsUnknown() && prior.ComputerDN.ValueString() != "" {
+		out.ComputerDN = prior.ComputerDN
+	} else {
+		out.ComputerDN = types.StringNull()
 	}
 	if out.ID.IsNull() || out.ID.IsUnknown() || strings.TrimSpace(out.ID.ValueString()) == "" {
 		out.ID = domainMembershipFallbackID(prior.Domain, live)
