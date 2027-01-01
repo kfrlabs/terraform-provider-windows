@@ -1,0 +1,55 @@
+issue: 646
+resource: windows_domain_membership
+tier: B
+tested_commit: a47e4551827d489cd945b6d319f892ac0348235a
+branch: fix/issue-646-2701010755
+run_id: "2701010828"
+lab:
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203) + LAB-AD-01 (172.18.122.204)
+  target_os: Windows Server 2025, PowerShell 5.1
+  terraform_version: null
+scenarios:
+  - {id: 01-workgroup-ds-read, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 02-workgroup-ds-repeat-plan, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 03-workgroup-resource-import-refused, criterion: C3, status: pass, verified_on_203: true}
+  - {id: 04-dc204-ds-read, criterion: C4, status: pass, verified_on_203: false}
+  - {id: 05-dc204-import-projection, criterion: C4, status: pass, verified_on_203: false}
+  - {id: 06-dc204-import-respelling-plan, criterion: C5, status: pass, verified_on_203: false}
+  - {id: 07-forbidden-join-203-to-labpriv, criterion: C5, status: skipped, verified_on_203: false}
+  - {id: 08-forbidden-ou-move-and-manual-drift, criterion: C5, status: skipped, verified_on_203: false}
+  - {id: 09-forbidden-ou-ab-create-delete-unjoin, criterion: C5, status: skipped, verified_on_203: false}
+  - {id: 10-forbidden-dc204-resource-apply-and-ad-sabotage, criterion: C5, status: skipped, verified_on_203: false}
+criteria:
+  - id: C1
+    text: "Unit tests: DN normalization/equivalence (case, spacing, escapes) produces no diff; invalid DN rejected at plan time."
+    tier: C
+    verdict: proven_unit
+    proof: "TestADUserDNSEqual + TestCanonicalADUserDN (internal/winclient/ad_user_client_impl_test.go); TestDomainMembershipDNValidator, TestDomainMembershipModifyPlan_SpellingOnlyFoldsToPrior, TestDomainMembershipModifyPlan_EscapesFoldAndDifferentStays, TestDomainMembershipUpdate_SpellingOnlyNoMove, TestDomainMembershipUpdate_EscapeOnlyNoMove (internal/provider/resource_windows_domain_membership_test.go) — all pass in test_report.yaml (784 passed, 0 failed)"
+  - id: C2
+    text: "Unit tests: schema — ou_path Optional+Computed without RequiresReplace; server without RequiresReplace; domain still RequiresReplace."
+    tier: C
+    verdict: proven_unit
+    proof: "TestDomainMembershipSchema_OUPathServerRequireReplace, TestDomainMembershipSchema_OUPathModifiersAndFlags, TestDomainMembershipSchema_CredentialDoesNotRequireReplace (internal/provider/resource_windows_domain_membership_test.go) — all pass in test_report.yaml"
+  - id: C3
+    text: "Mocked winclient tests: Read projects observed OU/DN into state; Update issues a move (not join/unjoin) when desired != observed, and verifies the post-move DN; missing AD access yields a clear diagnostic, not silent declared state."
+    tier: B
+    verdict: not_proven
+    proof: "Partial lab legs only: Read projection on joined host proven (04-dc204-ds-read, 05-dc204-import-projection, verified_on_target lab204) and workgroup-skip proven on 203 (01-workgroup-ds-read, 02-workgroup-ds-repeat-plan, 03-workgroup-resource-import-refused). Missing: live Update move (not join/unjoin), post-move DN verification, and missing-AD diagnostic legs on a real host — write legs 07-10 were forbidden and skipped_forbidden, never executed. Mocked winclient/provider tests pass (test_report.yaml) but tier B is not proven by unit tests alone."
+  - id: C4
+    text: "Import populates ou_path (and data source exposes OU/DN) — covered by tests."
+    tier: B
+    verdict: proven_lab
+    proof: "05-dc204-import-projection (state-only import on LAB-AD-01/204 populates ou_path=OU=Domain Controllers,DC=lab,DC=priv and computer_distinguished_name in state exact; ou_path absent from follow-up plan diff, in-place update only) + 04-dc204-ds-read (DS distinguished_name/ou_path string-identical to independent Get-ADComputer read on 204); both status pass in run_report.yaml, verified_on_target lab204"
+  - id: C5
+    text: "Acceptance on the lab domain: join into OU A; change config to OU B → in-place update moves account, host stays joined, no reboot, secure_channel_ok stays true, follow-up plan empty. Manual ADUC move → next plan proposes move back; apply converges. Import already-joined host, declare current ou_path → empty plan; declare different OU → in-place move. Case/spacing-only respelling → empty plan; server change → no replacement."
+    tier: B
+    verdict: not_proven
+    proof: "Partial plan-only legs passed: 06-dc204-import-respelling-plan (respelled ou_path folded out of diff; server set proposes in-place update, no replacement) and 05-dc204-import-projection (import + declare current ou_path: ou_path absent from plan diff). Missing: the write legs — join into OU A, ou_path change to OU B with in-place move/no-reboot/secure_channel_ok/empty follow-up plan, manual ADUC drift + move-back apply, and import-declare-different-OU move — scenarios 07-forbidden-join-203-to-labpriv, 08-forbidden-ou-move-and-manual-drift, 09-forbidden-ou-ab-create-delete-unjoin, 10-forbidden-dc204-resource-apply-and-ad-sabotage were documented risk:forbidden and skipped (status skipped, no steps executed); domain_membership writes are forbidden without explicit user authorization, 203 is WORKGROUP and 204 is the sole DC."
+  - id: C6
+    text: "Docs regenerated; create-only wording removed from resource and data source pages."
+    tier: C
+    verdict: proven_unit
+    proof: "TestDomainMembershipSchema_OUPathServerRequireReplace create-only description scan (internal/provider/resource_windows_domain_membership_test.go:1984-1995) passes in test_report.yaml; diff removes all create-only/**Create-only:** wording from docs/resources/domain_membership.md and docs/data-sources/domain_membership.md (ForceNew remains only on domain); audit_report.yaml records coder-generated docs verified byte-identical on regeneration (go generate ./...) with only the two domain_membership pages changed"
+closes_allowed: false
+leftovers: []
