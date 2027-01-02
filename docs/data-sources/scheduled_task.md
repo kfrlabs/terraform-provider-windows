@@ -77,9 +77,9 @@ Optional:
 
 Read-Only:
 
-- `arguments` (String)
-- `execute` (String)
-- `working_directory` (String)
+- `arguments` (String) Command-line arguments.
+- `execute` (String) Executable path.
+- `working_directory` (String) Working directory.
 
 
 <a id="nestedatt--principal"></a>
@@ -97,16 +97,16 @@ Read-Only:
 
 Read-Only:
 
-- `allow_demand_start` (Boolean)
-- `allow_hard_terminate` (Boolean)
-- `disallow_start_if_on_batteries` (Boolean)
-- `execution_time_limit` (String)
-- `multiple_instances` (String)
-- `run_only_if_idle` (Boolean)
-- `run_only_if_network_available` (Boolean)
-- `start_when_available` (Boolean)
-- `stop_if_going_on_batteries` (Boolean)
-- `wake_to_run` (Boolean)
+- `allow_demand_start` (Boolean) Allow on-demand start.
+- `allow_hard_terminate` (Boolean) Allow forcible termination.
+- `disallow_start_if_on_batteries` (Boolean) Do not start on battery.
+- `execution_time_limit` (String) Max runtime (ISO 8601). `PT0S` runs indefinitely. Converted to a `TimeSpan` on apply because the cmdlet requires one; compared by value, so an equivalent re-read spelling does not drift.
+- `multiple_instances` (String) Concurrent instance policy. `StopExisting` is reported on read for tasks created outside Terraform, but the ScheduledTasks cmdlets (`New-ScheduledTaskSettingsSet -MultipleInstances`) only accept `Parallel`, `Queue` and `IgnoreNew`, so it cannot be set.
+- `run_only_if_idle` (Boolean) Only run when idle.
+- `run_only_if_network_available` (Boolean) Only start with network.
+- `start_when_available` (Boolean) Start on next opportunity if missed.
+- `stop_if_going_on_batteries` (Boolean) Stop on battery switch.
+- `wake_to_run` (Boolean) Wake machine to run.
 
 
 <a id="nestedatt--triggers"></a>
@@ -114,14 +114,14 @@ Read-Only:
 
 Read-Only:
 
-- `days_interval` (Number)
-- `days_of_week` (Set of String)
-- `delay` (String)
-- `enabled` (Boolean)
-- `end_boundary` (String)
-- `execution_time_limit` (String)
-- `start_boundary` (String)
-- `subscription` (String)
-- `type` (String)
-- `user_id` (String)
-- `weeks_interval` (Number)
+- `days_interval` (Number) Daily recurrence interval. Only valid for `Daily`. Windows default: 1.
+- `days_of_week` (Set of String) Weekday names. Required non-empty for `Weekly`.
+- `delay` (String) ISO 8601 delay before task start (AtStartup/AtLogon/OnEvent). Assigned to Windows as an XSD string and compared verbatim.
+- `enabled` (Boolean) Whether this trigger is enabled. Defaults to `true`.
+- `end_boundary` (String) RFC 3339 deactivation datetime.
+- `execution_time_limit` (String) ISO 8601 per-trigger time cap. Assigned to Windows as an XSD string and compared verbatim.
+- `start_boundary` (String) RFC 3339 activation datetime. Required for Once/Daily/Weekly (EC-7).
+- `subscription` (String) XPath event query. Required for `OnEvent` (ADR-ST-5).
+- `type` (String) Trigger type discriminator.
+- `user_id` (String) Restrict `AtLogon` trigger to a specific user.
+- `weeks_interval` (Number) Weekly recurrence interval. Only valid for `Weekly`. Windows default: 1.

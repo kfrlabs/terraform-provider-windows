@@ -13,6 +13,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,91 @@ func TestSTDataSource_Schema_HasRequiredAttributes(t *testing.T) {
 	for _, k := range wantAttrs {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("data source schema missing attribute %q", k)
+		}
+	}
+}
+
+// TestSTDataSource_Schema_NestedAttributesHaveDescriptions_Issue763 guards
+// issue #763: every attribute of this data source (except the
+// framework-generated `timeouts` block) must carry a non-empty Description
+// or MarkdownDescription, so docs/data-sources/scheduled_task.md never
+// renders blank description rows again. The nested blocks actions (3),
+// triggers (11) and settings (10) are pinned by name so the walk cannot
+// silently shrink.
+func TestSTDataSource_Schema_NestedAttributesHaveDescriptions_Issue763(t *testing.T) {
+	ds := &windowsScheduledTaskDataSource{}
+	resp := &datasource.SchemaResponse{}
+	ds.Schema(context.Background(), datasource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+
+	type describer interface {
+		GetDescription() string
+		GetMarkdownDescription() string
+	}
+	var check func(path string, a dsschema.Attribute)
+	check = func(path string, a dsschema.Attribute) {
+		d, ok := a.(describer)
+		if !ok {
+			t.Fatalf("%s: attribute %T does not expose a description", path, a)
+		}
+		if strings.TrimSpace(d.GetDescription()+d.GetMarkdownDescription()) == "" {
+			t.Errorf("%s: empty Description and MarkdownDescription (issue #763)", path)
+		}
+		switch v := a.(type) {
+		case dsschema.SingleNestedAttribute:
+			for name, sub := range v.Attributes {
+				check(path+"."+name, sub)
+			}
+		case dsschema.ListNestedAttribute:
+			for name, sub := range v.NestedObject.Attributes {
+				check(path+"."+name, sub)
+			}
+		case dsschema.SetNestedAttribute:
+			for name, sub := range v.NestedObject.Attributes {
+				check(path+"."+name, sub)
+			}
+		case dsschema.MapNestedAttribute:
+			for name, sub := range v.NestedObject.Attributes {
+				check(path+"."+name, sub)
+			}
+		}
+	}
+	for name, a := range resp.Schema.Attributes {
+		if name == "timeouts" {
+			// Framework-generated block (terraform-plugin-framework-timeouts):
+			// its parent carries no description by design, as in the
+			// windows_ssh_server data source tests.
+			continue
+		}
+		check(name, a)
+	}
+
+	wantNested := map[string][]string{
+		"actions":  {"execute", "arguments", "working_directory"},
+		"triggers": {"type", "enabled", "start_boundary", "end_boundary", "execution_time_limit", "delay", "days_interval", "days_of_week", "weeks_interval", "user_id", "subscription"},
+		"settings": {"allow_demand_start", "allow_hard_terminate", "start_when_available", "run_only_if_network_available", "execution_time_limit", "multiple_instances", "disallow_start_if_on_batteries", "stop_if_going_on_batteries", "wake_to_run", "run_only_if_idle"},
+	}
+	for block, want := range wantNested {
+		var got map[string]dsschema.Attribute
+		switch v := resp.Schema.Attributes[block].(type) {
+		case dsschema.ListNestedAttribute:
+			got = v.NestedObject.Attributes
+		case dsschema.SetNestedAttribute:
+			got = v.NestedObject.Attributes
+		case dsschema.SingleNestedAttribute:
+			got = v.Attributes
+		default:
+			t.Fatalf("%s: unexpected attribute type %T", block, resp.Schema.Attributes[block])
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: %d nested attributes, want %d (%v)", block, len(got), len(want), want)
+		}
+		for _, name := range want {
+			if _, ok := got[name]; !ok {
+				t.Errorf("%s.%s: missing from schema (issue #763 guard)", block, name)
+			}
 		}
 	}
 }

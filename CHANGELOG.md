@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `windows_scheduled_task` data source (#763): the nested `actions`,
+  `triggers` and `settings` attributes now carry the same descriptions
+  as the twin resource, so the generated data source documentation no
+  longer shows blank description rows. A schema test guards against
+  attributes without descriptions for this data source. Descriptions
+  only — no behaviour, attribute name, type or validation change.
+
 ## [0.8.0] - 2027-01-02
 
 ### Added
