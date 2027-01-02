@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -523,6 +525,76 @@ func TestOneShotStreamLatchesSurviveTailEvictionScale(t *testing.T) {
 	feedFiller(l2)
 	if !l2.sentinelSeen() {
 		t.Fatal("early sentinel latch was lost after >16MiB of later stderr")
+	}
+}
+
+// TestOneShotDeliveryTimeoutProductionDefault pins the production
+// value behind the var seam (ADR-0016): the sshtest retry tests
+// shorten oneShotDeliveryTimeout to milliseconds and restore it, so
+// without this pin a change to the production default (15s, >18x the
+// max observed EOF->sentinel latency) would pass every seam test
+// silently. No test in this package runs parallel, and every seam
+// user restores via t.Cleanup, so the default is observable here.
+func TestOneShotDeliveryTimeoutProductionDefault(t *testing.T) {
+	if oneShotDeliveryTimeout != 15*time.Second {
+		t.Errorf("oneShotDeliveryTimeout = %v, want the production 15s (tests shorten via shortenOneShotDeliveryTimeout and restore)", oneShotDeliveryTimeout)
+	}
+	if oneShotMaxAttempts != 3 {
+		t.Errorf("oneShotMaxAttempts = %d, want 3 (initial + 2 retries, ADR-0016)", oneShotMaxAttempts)
+	}
+}
+
+// TestOneShotStreamLatchesRetryPreconditionMatrix pins the EXACT
+// retry precondition function (ADR-0016) leg by leg at unit tier.
+// The sshtest tier proves the same legs end-to-end (hang-first
+// retry, hang-after-sentinel/stdout/ctx/writer-error no-retry); this
+// matrix pins canRetryAttempt itself so a refactor dropping one leg
+// fails here even for combinations the SSH tier cannot synthesise
+// (e.g. a delivery-kind failure with a failed writer).
+func TestOneShotStreamLatchesRetryPreconditionMatrix(t *testing.T) {
+	writerErr := errors.New("writer boom")
+	clean := func() (bool, error) { return true, nil }
+
+	cases := []struct {
+		name      string
+		kind      oneShotFailKind
+		reported  bool
+		errFn     func() (bool, error)
+		sentinel  bool
+		stdout    bool
+		wantRetry bool
+	}{
+		{"delivery kind, writer clean, no latches retries", oneShotFailDeliveryWatchdog, true, clean, false, false, true},
+		{"idle kind, writer clean, no latches retries", oneShotFailIdleWatchdog, true, clean, false, false, true},
+		{"none kind never retries", oneShotFailNone, true, clean, false, false, false},
+		{"other kind never retries", oneShotFailOther, true, clean, false, false, false},
+		{"context kind never retries", oneShotFailContext, true, clean, false, false, false},
+		{"unreported writer never retries", oneShotFailDeliveryWatchdog, false, func() (bool, error) { return false, nil }, false, false, false},
+		{"writer error never retries (delivery)", oneShotFailDeliveryWatchdog, true, func() (bool, error) { return true, writerErr }, false, false, false},
+		{"writer error never retries (idle)", oneShotFailIdleWatchdog, true, func() (bool, error) { return true, writerErr }, false, false, false},
+		{"sentinel latched never retries (delivery)", oneShotFailDeliveryWatchdog, true, clean, true, false, false},
+		{"sentinel latched never retries (idle)", oneShotFailIdleWatchdog, true, clean, true, false, false},
+		{"stdout latched never retries (delivery)", oneShotFailDeliveryWatchdog, true, clean, false, true, false},
+		{"stdout latched never retries (idle)", oneShotFailIdleWatchdog, true, clean, false, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newOneShotStreamLatches()
+			if tc.sentinel {
+				l.noteStderr([]byte(oneShotEOFSentinel))
+			}
+			if tc.stdout {
+				l.noteStdout([]byte("x"))
+			}
+			reported, werr := tc.errFn()
+			if reported != tc.reported {
+				t.Fatalf("fixture mismatch: errFn reported=%v, case wants %v", reported, tc.reported)
+			}
+			if got := l.canRetryAttempt(tc.kind, reported, werr); got != tc.wantRetry {
+				t.Errorf("canRetryAttempt(kind=%d, reported=%v, err=%v, sentinel=%v, stdout=%v) = %v, want %v",
+					tc.kind, reported, werr, l.sentinelSeen(), l.stdoutSeen(), got, tc.wantRetry)
+			}
+		})
 	}
 }
 

@@ -1850,6 +1850,12 @@ func TestOneShotStartRejectedWriterDoesNotPark(t *testing.T) {
 		}
 	}
 
+	// Exactly one dialled connection per rejected call (2 calls):
+	// a Start failure is never a retryable failure kind.
+	if got := srv.Connections(); got != 2 {
+		t.Errorf("server saw %d connections, want 2 (one per start-rejected call, no retry)", got)
+	}
+
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		n := runtime.NumGoroutine()
@@ -3344,6 +3350,27 @@ func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T)
 		t.Errorf("elapsed %v: the shortened 300ms delivery watchdog did not actually wait out its window on the stalled attempt", elapsed)
 	}
 	t.Logf("pre-sentinel stall retried to success after %v", elapsed)
+
+	// Slot released exactly once on the success-after-retry exit: a
+	// follow-up call on the same MaxSessions=1 client must acquire
+	// the slot and run (the server now serves normally). A leaked
+	// slot would park this call in acquire until its ctx expires.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	start = time.Now()
+	stdout, _, err = c.RunPowerShell5WithInput(ctx2, "Get-Second", "")
+	if err != nil {
+		t.Fatalf("follow-up call after retry-success must proceed (pool slot leaked otherwise): %v", err)
+	}
+	if !strings.Contains(stdout, "retry-ok") {
+		t.Errorf("follow-up stdout = %q, want the canned response", stdout)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("follow-up call took %v, want prompt completion (slot released on retry-success exit)", elapsed)
+	}
+	if got := srv.Connections(); got != 3 {
+		t.Errorf("server saw %d connections, want 3 (stalled attempt + retry + follow-up call)", got)
+	}
 }
 
 // Retry exhaustion (F13 attempt 2): every session parks
@@ -3475,6 +3502,59 @@ func TestOneShotNoRetryWhenStdoutSeenHang(t *testing.T) {
 		t.Errorf("server saw %d connections, want exactly 1 (stdout seen: script may have executed, no retry)", got)
 	}
 	t.Logf("stdout-seen hang abort (no retry): %v", err)
+}
+
+// No retry when the idle watchdog fires mid-write (F13 attempt 2
+// precondition, writer leg): a >206KB payload needs ~27 paced
+// 8KB/2ms chunks (>=52ms of pace sleeps alone), so a 20ms idle
+// budget deterministically aborts while the writer is still running
+// — the writer then reports the abort (never a clean completion),
+// so canRetryAttempt must refuse and exactly 1 session is dialled.
+// The server emits no bytes before the writer completes stdin (it
+// reads the framed script + remainder first), so no activity byte
+// can reset the 20ms window before the abort.
+func TestOneShotIdleAbortDuringWriteDoesNotRetry(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "ok",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'idle-during-write'\n"
+	const secret = "s3cr3t-idle-during-write"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (paced writer must still be running at 20ms)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 20*time.Millisecond)
+
+	start := time.Now()
+	_, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("idle abort during write must return an error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("idle abort during write must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (writer not cleanly reported: no retry)", got)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("call took %v, want prompt abort well before the caller deadline", elapsed)
+	}
+	t.Logf("idle-during-write abort (no retry): %v (elapsed %v)", err, elapsed)
 }
 
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must
