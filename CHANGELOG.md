@@ -12,6 +12,11 @@ All notable changes to this project will be documented in this file.
   longer shows blank description rows. A schema test guards against
   attributes without descriptions for this data source. Descriptions
   only — no behaviour, attribute name, type or validation change.
+- `windows_iis_binding` data source (#762): the nine attribute
+  descriptions were in unaccented French, the only non-English
+  descriptions in the provider; they are now in English (matching the
+  `windows_iis_binding` resource wording) and `docs/data-sources/iis_binding.md`
+  was regenerated with `make docs`. Documentation only, no behaviour change.
 
 ## [0.8.0] - 2027-01-02
 
