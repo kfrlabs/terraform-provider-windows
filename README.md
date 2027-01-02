@@ -109,12 +109,14 @@ trusted network.
 
 ### Environment variables
 
-Every connection attribute has an environment fallback, which keeps secrets out
-of `.tf` files and out of Terraform state. Precedence is explicit HCL >
-set environment variable > built-in default; a set-but-malformed
-`WINDOWS_PORT`, `WINDOWS_TIMEOUT`, `WINDOWS_MAX_SESSIONS`, `WINDOWS_USE_AGENT`
-or `WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather than a silent
-fallback:
+Every connection attribute has an environment fallback, as do the
+`active_directory` block attributes; `WINDOWS_REQUIRE_CHECKSUM` is a
+`windows_legacy_package` validation toggle (last row below). Falling back to
+the environment keeps secrets out of `.tf` files and out of Terraform state.
+Precedence is explicit HCL > set environment variable > built-in default; a
+set-but-malformed `WINDOWS_PORT`, `WINDOWS_TIMEOUT`, `WINDOWS_MAX_SESSIONS`,
+`WINDOWS_USE_AGENT` or `WINDOWS_INSECURE_IGNORE_HOST_KEY` is an error rather
+than a silent fallback:
 
 | Variable | Purpose |
 | --- | --- |
@@ -131,6 +133,10 @@ fallback:
 | `WINDOWS_HOST_KEY` | Expected host public key, pinned inline |
 | `WINDOWS_INSECURE_IGNORE_HOST_KEY` | `true` to disable host key verification (`false` explicitly keeps it on even when the variable is `true`) |
 | `WINDOWS_MAX_SESSIONS` | Maximum concurrent sessions (default `4`, max `32`) |
+| `WINDOWS_AD_SERVER` | Active Directory domain controller pinned with `-Server` on every AD cmdlet (`active_directory.server`); an explicit empty HCL value blocks the fallback |
+| `WINDOWS_AD_USERNAME` | AD service-account user name for the `-Credential` second hop (`active_directory.username`); must be set together with `WINDOWS_AD_PASSWORD` |
+| `WINDOWS_AD_PASSWORD` | AD service-account password (secret) for the `-Credential` second hop (`active_directory.password`); sent on stdin only, never in a script or state; must be set together with `WINDOWS_AD_USERNAME` |
+| `WINDOWS_REQUIRE_CHECKSUM` | `1`/`true`/`yes` (case-insensitive) for `windows_legacy_package`: a missing `checksum` is an error even over HTTPS, and `md5`/`sha1` checksums are rejected |
 
 Never commit credentials to source control. Use a secret manager (Azure Key
 Vault, HashiCorp Vault, AWS SSM, CI/CD secret store).
