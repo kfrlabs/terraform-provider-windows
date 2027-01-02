@@ -6,7 +6,7 @@ description: |-
   Reads the current domain-membership state of the remote Windows host without managing it. This is a singleton data source — no lookup keys are required.
   Exposes part_of_domain, the DNS domain (empty when workgroup-joined), the workgroup (empty when domain-joined), computer_name, dns_host_name (with fqdn as its alias), the NetBIOS netbios_domain, the domain_role, pending_reboot, the secure_channel_ok result (null when the host is not joined or when check_secure_channel is false), and the stable machine_id (HKLM MachineGuid).
   For a domain-joined host it also exposes the computer account location in Active Directory: distinguished_name (the AD-canonical escaped spelling, mirroring the windows_ad_* data sources) and its parent DN ou_path. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location (kinds ad_module_missing, ad_unavailable, computer_account_not_found).
-  The Terraform data source ID is the machine_id.
+  The Terraform data source ID is the machine_id (HKLM MachineGuid) — deliberately different from the twin resource ID (the lower-cased domain DNS name); see the id attribute description and the ADR-0017 amendment (#774).
 ---
 
 # windows_domain_membership (Data Source)
@@ -17,7 +17,7 @@ Exposes `part_of_domain`, the DNS `domain` (empty when workgroup-joined), the `w
 
 For a domain-joined host it also exposes the computer account location in Active Directory: `distinguished_name` (the AD-canonical escaped spelling, mirroring the `windows_ad_*` data sources) and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails loudly instead of reporting an empty location (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`).
 
-The Terraform data source ID is the `machine_id`.
+The Terraform data source ID is the `machine_id` (HKLM MachineGuid) — deliberately different from the twin resource ID (the lower-cased domain DNS name); see the `id` attribute description and the ADR-0017 amendment (#774).
 
 ## Example Usage
 
@@ -87,7 +87,7 @@ resource "windows_local_group_member" "domain_admins" {
 - `domain` (String) DNS name of the joined domain. Empty when the host is workgroup-joined (never the workgroup name).
 - `domain_role` (String) Win32_ComputerSystem.DomainRole mapped to its name: StandaloneWorkstation, MemberWorkstation, StandaloneServer, MemberServer, BackupDomainController or PrimaryDomainController.
 - `fqdn` (String) Alias of dns_host_name.
-- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid).
+- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017). Deliberately different from the twin resource ID, the lower-cased domain DNS name: this data source observes this machine's membership state — including a workgroup-joined host, which has no domain — so its identity is the host, not a managed domain, and consumers read it as machine_id (ADR-0017 amendment, #774). This id-value divergence is distinct from the attribute-name divergence of #760 (ADR-0018).
 - `netbios_domain` (String) NetBIOS (short) domain name. Empty when the host is workgroup-joined.
 - `ou_path` (String) Parent DN of distinguished_name: the OU/container holding the computer account. Empty when the host is not domain-joined.
 - `part_of_domain` (Boolean) True when the host is joined to an Active Directory domain.

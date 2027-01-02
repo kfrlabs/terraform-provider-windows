@@ -90,6 +90,18 @@ All notable changes to this project will be documented in this file.
   The twin data source descriptions mirror this. Descriptions and docs
   only — no ID, import or behaviour change, so existing state and
   import blocks keep working unchanged.
+- `windows_domain_membership` twin IDs (#774): the resource/data
+  source `id` divergence is decided and documented — the resource
+  keeps the lower-cased domain DNS name as its ID (it manages
+  membership in one specific domain; `domain` forces replacement
+  and import takes the domain DNS name), while the data source
+  keeps the host `MachineGuid` (it observes this machine's
+  membership state, including workgroup hosts with no domain).
+  Both `id` descriptions now state the value, the rationale and the
+  twin/ADR cross-reference; ADR-0017 records the decision, the
+  rejected harmonisations and the backward-compatibility assessment
+  (no ID, import or behaviour change). Distinct from the #760
+  attribute-name divergence (ADR-0018); no attribute renamed.
 
 ## [0.8.0] - 2027-01-02
 

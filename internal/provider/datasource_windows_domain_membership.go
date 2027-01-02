@@ -88,11 +88,11 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			"and its parent DN `ou_path`. Both are empty for a workgroup host. Projecting them needs the RSAT " +
 			"ActiveDirectory module on the host; when a joined host lacks it (or DC access), the read fails " +
 			"loudly instead of reporting an empty location (kinds `ad_module_missing`, `ad_unavailable`, `computer_account_not_found`).\n\n" +
-			"The Terraform data source ID is the `machine_id`.",
+			"The Terraform data source ID is the `machine_id` (HKLM MachineGuid) — deliberately different from the twin resource ID (the lower-cased domain DNS name); see the `id` attribute description and the ADR-0017 amendment (#774).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
-				Description: "Data source ID; the stable machine ID (HKLM MachineGuid).",
+				Description: "Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017). Deliberately different from the twin resource ID, the lower-cased domain DNS name: this data source observes this machine's membership state — including a workgroup-joined host, which has no domain — so its identity is the host, not a managed domain, and consumers read it as machine_id (ADR-0017 amendment, #774). This id-value divergence is distinct from the attribute-name divergence of #760 (ADR-0018).",
 			},
 			"part_of_domain": schema.BoolAttribute{
 				Computed:    true,

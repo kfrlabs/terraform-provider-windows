@@ -144,7 +144,7 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 	return schema.Schema{
 		MarkdownDescription: "Joins a remote Windows host to an Active Directory domain " +
 			"(`Add-Computer`) over SSH and PowerShell, and optionally unjoins it on destroy (`Remove-Computer`).\n\n" +
-			"The Terraform resource ID is the lower-cased domain DNS name. The join credential travels to the host on " +
+			"The Terraform resource ID is the lower-cased domain DNS name — deliberately different from the twin data source ID (the host MachineGuid); see the `id` attribute description and the ADR-0017 amendment (#774). The join credential travels to the host on " +
 			"stdin and never appears in the script body or logs.\n\n" +
 			"A domain join only takes full effect after a reboot: `Add-Computer` is invoked **without** `-Restart`, " +
 			"and when `restart = true` a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), " +
@@ -175,8 +175,8 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Terraform resource ID. Equal to the lower-cased domain DNS name.",
-				MarkdownDescription: "Terraform resource ID. Equal to the lower-cased domain DNS name.",
+				Description:         "Terraform resource ID. Equal to the lower-cased domain DNS name: this resource manages membership in one specific domain, so the managed value is the identity (changing domain forces replacement, and import takes the domain DNS name). Deliberately different from the twin data source ID, the host MachineGuid, which observes this machine's membership state instead of managing a domain (ADR-0017 amendment, #774). This id-value divergence is distinct from the attribute-name divergence of #760 (ADR-0018).",
+				MarkdownDescription: "Terraform resource ID. Equal to the lower-cased domain DNS name: this resource manages membership in one specific domain, so the managed value is the identity (changing `domain` forces replacement, and import takes the domain DNS name). Deliberately different from the twin data source ID, the host `MachineGuid`, which observes this machine's membership state instead of managing a domain (ADR-0017 amendment, #774). This `id`-value divergence is distinct from the attribute-name divergence of #760 (ADR-0018).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
