@@ -3,7 +3,7 @@
 // Reads the observed metadata of an existing file without managing it.
 // All declarative input attributes of the resource (content,
 // content_base64, write-only content, source, source_url, encoding,
-// overwrite, create_parent_directories, attributes) are absent from this
+// overwrite, create_parents, attributes) are absent from this
 // data source: the observed metadata is exposed read-only instead.
 //
 // DESIGN DECISION (issue #206, final quarter of the file/data-source
@@ -92,7 +92,7 @@ func (d *windowsFileDataSource) Schema(ctx context.Context, _ datasource.SchemaR
 			"pre-deploy reads.\n\n" +
 			"Declarative attributes of the sibling resource (`content`, " +
 			"`source`, `source_url`, `encoding`, `overwrite`, " +
-			"`create_parent_directories`, `attributes`) are intentionally absent: " +
+			"`create_parents`, `attributes`) are intentionally absent: " +
 			"the observed metadata is exposed read-only instead.\n\n" +
 			"Returns an error when the file does not exist on the target host.",
 		Attributes: map[string]schema.Attribute{

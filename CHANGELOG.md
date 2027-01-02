@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Twin attribute aliases (#760, ADR-0018): resources and data sources
+  that named the same concept differently now also expose the twin's
+  name as a Computed alias carrying exactly the primary attribute's
+  value — `certificate_hash` on `windows_iis_binding` (resource) and
+  `certificate_thumbprint` on its data source; `group_name` on
+  `windows_local_group_member` (resource) and `group`/`member` on its
+  data source; `distinguished_name` on `windows_domain_membership`
+  (resource) and `computer_distinguished_name` on its data source.
+  `windows_power_plan` already uses `plan_name`/`plan_guid` on both
+  twins, so no alias was needed there (documented in ADR-0018), and
+  `create_parents` vs `create_parent_directories` is kept with a
+  recorded rationale. ADR-0018 also writes the convention for future
+  twins: for the same concept, the resource attribute name equals the
+  data source attribute name, with primaries harmonised at the next
+  major version. No existing attribute was removed or renamed.
+
 ### Fixed
 
 - Documentation pages (#767): every resource and data source page now

@@ -46,21 +46,25 @@ const domainMembershipDSDefaultTimeout = 2 * time.Minute
 // windowsDomainMembershipDataSourceModel is the Terraform state model for
 // the windows_domain_membership data source.
 type windowsDomainMembershipDataSourceModel struct {
-	ID                 types.String     `tfsdk:"id"`
-	PartOfDomain       types.Bool       `tfsdk:"part_of_domain"`
-	Domain             types.String     `tfsdk:"domain"`
-	Workgroup          types.String     `tfsdk:"workgroup"`
-	ComputerName       types.String     `tfsdk:"computer_name"`
-	DNSHostName        types.String     `tfsdk:"dns_host_name"`
-	FQDN               types.String     `tfsdk:"fqdn"`
-	NetBIOSDomain      types.String     `tfsdk:"netbios_domain"`
-	DomainRole         types.String     `tfsdk:"domain_role"`
-	DistinguishedName  types.String     `tfsdk:"distinguished_name"`
-	OUPath             types.String     `tfsdk:"ou_path"`
-	PendingReboot      types.Bool       `tfsdk:"pending_reboot"`
-	SecureChannelOk    types.Bool       `tfsdk:"secure_channel_ok"`
-	CheckSecureChannel types.Bool       `tfsdk:"check_secure_channel"`
-	Timeouts           dstimeouts.Value `tfsdk:"timeouts"`
+	ID                types.String `tfsdk:"id"`
+	PartOfDomain      types.Bool   `tfsdk:"part_of_domain"`
+	Domain            types.String `tfsdk:"domain"`
+	Workgroup         types.String `tfsdk:"workgroup"`
+	ComputerName      types.String `tfsdk:"computer_name"`
+	DNSHostName       types.String `tfsdk:"dns_host_name"`
+	FQDN              types.String `tfsdk:"fqdn"`
+	NetBIOSDomain     types.String `tfsdk:"netbios_domain"`
+	DomainRole        types.String `tfsdk:"domain_role"`
+	DistinguishedName types.String `tfsdk:"distinguished_name"`
+	// ComputerDistinguishedName is the Computed alias of
+	// DistinguishedName under the twin resource's name (#760); always
+	// the exact same value.
+	ComputerDistinguishedName types.String     `tfsdk:"computer_distinguished_name"`
+	OUPath                    types.String     `tfsdk:"ou_path"`
+	PendingReboot             types.Bool       `tfsdk:"pending_reboot"`
+	SecureChannelOk           types.Bool       `tfsdk:"secure_channel_ok"`
+	CheckSecureChannel        types.Bool       `tfsdk:"check_secure_channel"`
+	Timeouts                  dstimeouts.Value `tfsdk:"timeouts"`
 }
 
 // Metadata sets the data source type name ("windows_domain_membership").
@@ -125,6 +129,10 @@ func (d *windowsDomainMembershipDataSource) Schema(ctx context.Context, _ dataso
 			"distinguished_name": schema.StringAttribute{
 				Computed:    true,
 				Description: "Distinguished name of the computer account in Active Directory (Get-ADComputer), in the AD-canonical escaped spelling. Empty when the host is not domain-joined.",
+			},
+			"computer_distinguished_name": schema.StringAttribute{
+				Computed:    true,
+				Description: "Computed alias of `distinguished_name` under the name used by the twin `windows_domain_membership` resource (#760). Always carries exactly the same value as `distinguished_name`: the AD-canonical escaped spelling, empty when the host is not domain-joined.",
 			},
 			"ou_path": schema.StringAttribute{
 				Computed:    true,
@@ -231,22 +239,25 @@ func (d *windowsDomainMembershipDataSource) Read(ctx context.Context, req dataso
 		secureChannelOk = types.BoolValue(live.SecureChannelOk)
 	}
 
+	computerDN := types.StringValue(live.ComputerDistinguishedName)
 	state := windowsDomainMembershipDataSourceModel{
-		ID:                 types.StringValue(id),
-		PartOfDomain:       types.BoolValue(live.PartOfDomain),
-		Domain:             types.StringValue(live.Domain),
-		Workgroup:          types.StringValue(live.Workgroup),
-		ComputerName:       types.StringValue(live.ComputerName),
-		DNSHostName:        types.StringValue(live.DNSHostName),
-		FQDN:               types.StringValue(live.DNSHostName),
-		NetBIOSDomain:      types.StringValue(live.NetBIOSDomain),
-		DomainRole:         types.StringValue(live.DomainRole),
-		DistinguishedName:  types.StringValue(live.ComputerDistinguishedName),
-		OUPath:             types.StringValue(live.OUPath),
-		PendingReboot:      types.BoolValue(live.PendingReboot),
-		SecureChannelOk:    secureChannelOk,
-		CheckSecureChannel: types.BoolValue(checkSecure),
-		Timeouts:           config.Timeouts,
+		ID:                types.StringValue(id),
+		PartOfDomain:      types.BoolValue(live.PartOfDomain),
+		Domain:            types.StringValue(live.Domain),
+		Workgroup:         types.StringValue(live.Workgroup),
+		ComputerName:      types.StringValue(live.ComputerName),
+		DNSHostName:       types.StringValue(live.DNSHostName),
+		FQDN:              types.StringValue(live.DNSHostName),
+		NetBIOSDomain:     types.StringValue(live.NetBIOSDomain),
+		DomainRole:        types.StringValue(live.DomainRole),
+		DistinguishedName: computerDN,
+		// #760: exact copy under the resource's name.
+		ComputerDistinguishedName: computerDN,
+		OUPath:                    types.StringValue(live.OUPath),
+		PendingReboot:             types.BoolValue(live.PendingReboot),
+		SecureChannelOk:           secureChannelOk,
+		CheckSecureChannel:        types.BoolValue(checkSecure),
+		Timeouts:                  config.Timeouts,
 	}
 
 	tflog.Debug(ctx, "windows_domain_membership data source Read end", map[string]interface{}{

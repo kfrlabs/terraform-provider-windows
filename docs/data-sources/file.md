@@ -5,7 +5,7 @@ subcategory: "Storage"
 description: |-
   Reads the observed metadata of an existing file on a remote Windows host without managing it.
   Metadata only by design: the data source exposes the file digest (content_sha256), size and last write time, never the file content itself, so host secrets are not persisted into Terraform state. Use the digest for existence checks, triggers blocks and pre-deploy reads.
-  Declarative attributes of the sibling resource (content, source, source_url, encoding, overwrite, create_parent_directories, attributes) are intentionally absent: the observed metadata is exposed read-only instead.
+  Declarative attributes of the sibling resource (content, source, source_url, encoding, overwrite, create_parents, attributes) are intentionally absent: the observed metadata is exposed read-only instead.
   Returns an error when the file does not exist on the target host.
 ---
 
@@ -15,7 +15,7 @@ Reads the observed metadata of an existing file on a remote Windows host without
 
 Metadata only by design: the data source exposes the file digest (`content_sha256`), size and last write time, never the file content itself, so host secrets are not persisted into Terraform state. Use the digest for existence checks, `triggers` blocks and pre-deploy reads.
 
-Declarative attributes of the sibling resource (`content`, `source`, `source_url`, `encoding`, `overwrite`, `create_parent_directories`, `attributes`) are intentionally absent: the observed metadata is exposed read-only instead.
+Declarative attributes of the sibling resource (`content`, `source`, `source_url`, `encoding`, `overwrite`, `create_parents`, `attributes`) are intentionally absent: the observed metadata is exposed read-only instead.
 
 Returns an error when the file does not exist on the target host.
 

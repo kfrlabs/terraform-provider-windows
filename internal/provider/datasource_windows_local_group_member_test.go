@@ -49,7 +49,7 @@ func TestLocalGroupMemberDSSchema_AllAttributes(t *testing.T) {
 	resp := &datasource.SchemaResponse{}
 	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
 	want := []string{
-		"id", "group_name", "member_name",
+		"id", "group_name", "group", "member_name", "member",
 		"group_sid", "member_sid", "member_principal_source",
 		"timeouts",
 	}
@@ -100,7 +100,7 @@ func TestLocalGroupMemberDSSchema_ComputedAttributes(t *testing.T) {
 	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
 
 	type computedChecker interface{ IsComputed() bool }
-	for _, k := range []string{"id", "group_sid", "member_sid", "member_principal_source"} {
+	for _, k := range []string{"id", "group", "member", "group_sid", "member_sid", "member_principal_source"} {
 		attr := resp.Schema.Attributes[k]
 		cc, ok := attr.(computedChecker)
 		if !ok || !cc.IsComputed() {

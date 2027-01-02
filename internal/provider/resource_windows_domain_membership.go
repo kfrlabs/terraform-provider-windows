@@ -73,19 +73,22 @@ type windowsDomainMembershipResource struct {
 // windowsDomainMembershipModel is the Terraform state/plan model for the
 // windows_domain_membership resource.
 type windowsDomainMembershipModel struct {
-	ID              types.String   `tfsdk:"id"`
-	Domain          types.String   `tfsdk:"domain"`
-	OUPath          types.String   `tfsdk:"ou_path"`
-	Server          types.String   `tfsdk:"server"`
-	JoinCredential  types.Object   `tfsdk:"join_credential"`
-	Restart         types.Bool     `tfsdk:"restart"`
-	UnjoinOnDestroy types.Bool     `tfsdk:"unjoin_on_destroy"`
-	UnjoinWorkgroup types.String   `tfsdk:"unjoin_workgroup_name"`
-	ComputerName    types.String   `tfsdk:"computer_name"`
-	ComputerDN      types.String   `tfsdk:"computer_distinguished_name"`
-	PendingReboot   types.Bool     `tfsdk:"pending_reboot"`
-	SecureChannelOk types.Bool     `tfsdk:"secure_channel_ok"`
-	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+	ID              types.String `tfsdk:"id"`
+	Domain          types.String `tfsdk:"domain"`
+	OUPath          types.String `tfsdk:"ou_path"`
+	Server          types.String `tfsdk:"server"`
+	JoinCredential  types.Object `tfsdk:"join_credential"`
+	Restart         types.Bool   `tfsdk:"restart"`
+	UnjoinOnDestroy types.Bool   `tfsdk:"unjoin_on_destroy"`
+	UnjoinWorkgroup types.String `tfsdk:"unjoin_workgroup_name"`
+	ComputerName    types.String `tfsdk:"computer_name"`
+	ComputerDN      types.String `tfsdk:"computer_distinguished_name"`
+	// DistinguishedName is the Computed alias of ComputerDN under the
+	// twin data source's name (#760); always the exact same value.
+	DistinguishedName types.String   `tfsdk:"distinguished_name"`
+	PendingReboot     types.Bool     `tfsdk:"pending_reboot"`
+	SecureChannelOk   types.Bool     `tfsdk:"secure_channel_ok"`
+	Timeouts          timeouts.Value `tfsdk:"timeouts"`
 }
 
 // windowsDomainMembershipCredentialModel is the nested join_credential model.
@@ -307,6 +310,11 @@ func windowsDomainMembershipSchemaDefinition(ctx context.Context) schema.Schema 
 				Computed:            true,
 				Description:         "Distinguished name of the computer account in Active Directory (Get-ADComputer), derived on read. ou_path is its parent DN. Null until first observed. Informational only.",
 				MarkdownDescription: "Distinguished name of the computer account in Active Directory (`Get-ADComputer`), derived on read. `ou_path` is its parent DN. Null until first observed. Informational only — never drives a diff.",
+			},
+			"distinguished_name": schema.StringAttribute{
+				Computed:            true,
+				Description:         "Computed alias of `computer_distinguished_name` under the name used by the twin `windows_domain_membership` data source (#760). Always carries exactly the same value as `computer_distinguished_name` (null until first observed). Informational only — never drives a diff.",
+				MarkdownDescription: "Computed alias of `computer_distinguished_name` under the name used by the twin `windows_domain_membership` data source (#760). Always carries exactly the same value as `computer_distinguished_name` (null until first observed). Informational only — never drives a diff.",
 			},
 			"pending_reboot": schema.BoolAttribute{
 				Computed:            true,
@@ -818,6 +826,8 @@ func (r *windowsDomainMembershipResource) Update(ctx context.Context, req resour
 	} else {
 		final.ComputerDN = types.StringNull()
 	}
+	// #760: distinguished_name mirrors computer_distinguished_name exactly.
+	final.DistinguishedName = final.ComputerDN
 	warnDomainReboot(&resp.Diagnostics, final.PendingReboot.ValueBool(), plan.Restart.ValueBool(), "update")
 	resp.Diagnostics.Append(resp.State.Set(ctx, &final)...)
 }
@@ -993,9 +1003,11 @@ func (r *windowsDomainMembershipResource) ImportState(ctx context.Context, req r
 		UnjoinWorkgroup: types.StringValue("WORKGROUP"),
 		ComputerName:    types.StringValue(live.ComputerName),
 		ComputerDN:      computerDN,
-		PendingReboot:   types.BoolValue(live.PendingReboot),
-		SecureChannelOk: types.BoolValue(live.SecureChannelOk),
-		Timeouts:        domainMembershipNullTimeouts(),
+		// #760: exact copy under the data source's name.
+		DistinguishedName: computerDN,
+		PendingReboot:     types.BoolValue(live.PendingReboot),
+		SecureChannelOk:   types.BoolValue(live.SecureChannelOk),
+		Timeouts:          domainMembershipNullTimeouts(),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &m)...)
 }
@@ -1188,6 +1200,9 @@ func domainMembershipModelFromState(_ context.Context, live *winclient.DomainMem
 		out.PendingReboot = types.BoolValue(false)
 		out.SecureChannelOk = types.BoolValue(false)
 	}
+	// #760: distinguished_name mirrors computer_distinguished_name exactly
+	// on every path through this projection (Create/Read).
+	out.DistinguishedName = out.ComputerDN
 	return out
 }
 

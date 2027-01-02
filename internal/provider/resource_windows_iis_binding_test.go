@@ -127,6 +127,7 @@ func bindingObjType() tftypes.Object {
 		"host_header":            tftypes.String,
 		"require_sni":            tftypes.Bool,
 		"certificate_thumbprint": tftypes.String,
+		"certificate_hash":       tftypes.String,
 		"certificate_store_name": tftypes.String,
 		"binding_information":    tftypes.String,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
@@ -159,6 +160,7 @@ func bindingObjBase() map[string]tftypes.Value {
 		"host_header":            tftypes.NewValue(tftypes.String, "example.com"),
 		"require_sni":            tftypes.NewValue(tftypes.Bool, true),
 		"certificate_thumbprint": tftypes.NewValue(tftypes.String, strings.Repeat("A", 40)),
+		"certificate_hash":       tftypes.NewValue(tftypes.String, strings.Repeat("A", 40)),
 		"certificate_store_name": tftypes.NewValue(tftypes.String, "My"),
 		"binding_information":    bindingNullStr(),
 		"timeouts":               bindingNullTimeouts(),
@@ -271,6 +273,11 @@ func TestWindowsIISBindingResource_Schema(t *testing.T) {
 	}
 	if a := strAttr("certificate_thumbprint"); a.Computed || !a.Optional {
 		t.Error("certificate_thumbprint must be Optional without Computed (null = no certificate)")
+	}
+	// #760: certificate_hash is the Computed-only alias under the twin
+	// data source's name.
+	if a := strAttr("certificate_hash"); !a.Computed || a.Optional || a.Required {
+		t.Error("certificate_hash must be a Computed-only alias (#760)")
 	}
 	if a := strAttr("certificate_store_name"); !a.Optional || !a.Computed {
 		t.Error("certificate_store_name must be Optional+Computed")
@@ -1782,6 +1789,7 @@ func TestWindowsIISBindingResource_ModifyPlan_HostileForcesReplacement(t *testin
 			"host_header":            tftypes.NewValue(tftypes.String, host),
 			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
 			"certificate_thumbprint": bindingNullStr(),
+			"certificate_hash":       bindingNullStr(),
 			"certificate_store_name": tftypes.NewValue(tftypes.String, "My"),
 			"binding_information":    tftypes.NewValue(tftypes.String, "*:18409:"+host),
 			"timeouts":               bindingNullTimeouts(),
@@ -1840,6 +1848,7 @@ func TestWindowsIISBindingResource_ModifyPlan_PlainStaysInPlace(t *testing.T) {
 			"host_header":            tftypes.NewValue(tftypes.String, host),
 			"require_sni":            tftypes.NewValue(tftypes.Bool, sni),
 			"certificate_thumbprint": bindingNullStr(),
+			"certificate_hash":       bindingNullStr(),
 			"certificate_store_name": tftypes.NewValue(tftypes.String, "My"),
 			"binding_information":    tftypes.NewValue(tftypes.String, "*:18409:"+host),
 			"timeouts":               bindingNullTimeouts(),

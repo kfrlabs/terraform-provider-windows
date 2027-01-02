@@ -18,6 +18,7 @@ Index:
 - [ADR-0015](ADR-0015-active-directory-execution-model.md) — Active Directory execution model: one-shot PS 5.1, `active_directory` provider block (second-hop `-Server`/`-Credential`), shared error taxonomy (issue #531).
 - [ADR-0016](ADR-0016-one-shot-delivery-retry.md) — sentinel-gated bounded retry for the one-shot transport: streaming EOF-sentinel latch, 15s post-writer delivery watchdog, max 5 attempts with full-jitter backoff under a non-execution precondition (issue #615, updates ADR-0010).
 - [ADR-0017](ADR-0017-singleton-id-convention.md) — singleton resource identity: host MachineGuid preferred for future singletons; the fixed markers `"sshd"` / `"windows_update_settings"` grandfathered for backward compatibility (issue #766).
+- [ADR-0018](ADR-0018-twin-attribute-naming.md) — twin attribute naming convention: for the same concept the resource name equals the data source name; pre-existing divergent pairs keep their primaries and gain Computed aliases under the twin's name until the next major version (issue #760).
 
 These records live outside `docs/` on purpose: `docs/` is generated from
 schemas + examples by `make docs` and guarded by the blocking drift gate,

@@ -85,8 +85,11 @@ const localGroupMemberDefaultTimeout = 10 * time.Minute
 // Composite resource ID = "<group_sid>/<member_sid>" (ADR-LGM-1).
 // member is stored as-supplied (ADR-LGM-4); member_sid is the source of truth.
 type windowsLocalGroupMemberModel struct {
-	ID                          types.String   `tfsdk:"id"`
-	Group                       types.String   `tfsdk:"group"`
+	ID    types.String `tfsdk:"id"`
+	Group types.String `tfsdk:"group"`
+	// GroupName is the Computed alias of Group under the twin data
+	// source's name (#760); always the exact same value.
+	GroupName                   types.String   `tfsdk:"group_name"`
 	GroupSID                    types.String   `tfsdk:"group_sid"`
 	Member                      types.String   `tfsdk:"member"`
 	MemberSID                   types.String   `tfsdk:"member_sid"`
@@ -199,6 +202,21 @@ func windowsLocalGroupMemberSchemaDefinition(ctx context.Context) schema.Schema 
 				},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
+				},
+			},
+
+			// group_name — Computed alias of group under the twin data
+			// source's name (#760). member_name already existed on this
+			// resource (canonical Windows-reported name): no alias needed
+			// there, but its value is canonical, not the as-supplied member.
+			"group_name": schema.StringAttribute{
+				Computed: true,
+				Description: "Computed alias of `group` under the name used by the twin " +
+					"`windows_local_group_member` data source (#760). Always carries " +
+					"exactly the same value as `group` (the name or SID as supplied). " +
+					"Configure `group`, never this attribute.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 
@@ -417,6 +435,7 @@ func (r *windowsLocalGroupMemberResource) Create(
 	state := windowsLocalGroupMemberModel{
 		ID:                    types.StringValue(groupSID + "/" + memberState.MemberSID),
 		Group:                 plan.Group,
+		GroupName:             plan.Group,
 		GroupSID:              types.StringValue(groupSID),
 		Member:                plan.Member,
 		MemberSID:             types.StringValue(memberState.MemberSID),
@@ -500,6 +519,8 @@ func (r *windowsLocalGroupMemberResource) Read(
 	}
 
 	// Refresh only computed attributes (ADR-LGM-4: member preserved as-supplied).
+	// #760: group_name is an exact alias of the as-supplied group in state.
+	state.GroupName = state.Group
 	state.MemberSID = types.StringValue(memberState.MemberSID)
 	state.MemberName = types.StringValue(memberState.MemberName)
 	state.MemberPrincipalSource = types.StringValue(memberState.PrincipalSource)
@@ -541,6 +562,9 @@ func (r *windowsLocalGroupMemberResource) Update(
 	// Guard control is not host-observed: normalize like Create/Read so an
 	// unknown/null plan value stores the fail-closed false (#645).
 	plan.UnsafeAllowLastAdminRemoval = lastAdminOptOutValue(plan.UnsafeAllowLastAdminRemoval)
+	// #760: group_name mirrors group exactly (group is ForceNew, so the
+	// planned alias value can only ever be the prior one here).
+	plan.GroupName = plan.Group
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -706,6 +730,7 @@ func (r *windowsLocalGroupMemberResource) ImportState(
 	state := windowsLocalGroupMemberModel{
 		ID:                    types.StringValue(groupSID + "/" + found.MemberSID),
 		Group:                 types.StringValue(groupStr),
+		GroupName:             types.StringValue(groupStr),
 		GroupSID:              types.StringValue(groupSID),
 		Member:                types.StringValue(memberStr),
 		MemberSID:             types.StringValue(found.MemberSID),

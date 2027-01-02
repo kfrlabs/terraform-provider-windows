@@ -80,6 +80,7 @@ resource "windows_local_group_member" "domain_admins" {
 
 ### Read-Only
 
+- `computer_distinguished_name` (String) Computed alias of `distinguished_name` under the name used by the twin `windows_domain_membership` resource (#760). Always carries exactly the same value as `distinguished_name`: the AD-canonical escaped spelling, empty when the host is not domain-joined.
 - `computer_name` (String) Active computer name (Win32_ComputerSystem.Name).
 - `distinguished_name` (String) Distinguished name of the computer account in Active Directory (Get-ADComputer), in the AD-canonical escaped spelling. Empty when the host is not domain-joined.
 - `dns_host_name` (String) Fully qualified host name (Win32_ComputerSystem.DNSHostName).

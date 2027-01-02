@@ -86,17 +86,20 @@ const iisBindingDefaultTimeout = 10 * time.Minute
 // windows_iis_binding. Every tfsdk tag matches an attribute key in
 // windowsIISBindingSchemaDefinition.
 type windowsIISBindingModel struct {
-	ID                    types.String   `tfsdk:"id"`
-	SiteName              types.String   `tfsdk:"site_name"`
-	Protocol              types.String   `tfsdk:"protocol"`
-	IPAddress             types.String   `tfsdk:"ip_address"`
-	Port                  types.Int64    `tfsdk:"port"`
-	HostHeader            types.String   `tfsdk:"host_header"`
-	RequireSNI            types.Bool     `tfsdk:"require_sni"`
-	CertificateThumbprint types.String   `tfsdk:"certificate_thumbprint"`
-	CertificateStoreName  types.String   `tfsdk:"certificate_store_name"`
-	BindingInformation    types.String   `tfsdk:"binding_information"`
-	Timeouts              timeouts.Value `tfsdk:"timeouts"`
+	ID                    types.String `tfsdk:"id"`
+	SiteName              types.String `tfsdk:"site_name"`
+	Protocol              types.String `tfsdk:"protocol"`
+	IPAddress             types.String `tfsdk:"ip_address"`
+	Port                  types.Int64  `tfsdk:"port"`
+	HostHeader            types.String `tfsdk:"host_header"`
+	RequireSNI            types.Bool   `tfsdk:"require_sni"`
+	CertificateThumbprint types.String `tfsdk:"certificate_thumbprint"`
+	// CertificateHash is the Computed alias of CertificateThumbprint under
+	// the twin data source's name (#760); always the exact same value.
+	CertificateHash      types.String   `tfsdk:"certificate_hash"`
+	CertificateStoreName types.String   `tfsdk:"certificate_store_name"`
+	BindingInformation   types.String   `tfsdk:"binding_information"`
+	Timeouts             timeouts.Value `tfsdk:"timeouts"`
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +256,11 @@ func windowsIISBindingSchemaDefinition(ctx context.Context) schema.Schema {
 				Validators: []validator.String{
 					iisBindingThumbprintValidator{},
 				},
+			},
+
+			"certificate_hash": schema.StringAttribute{
+				Computed:    true,
+				Description: "Computed alias of `certificate_thumbprint` under the name used by the twin `windows_iis_binding` data source (#760). Always carries exactly the same value as `certificate_thumbprint` in state: null when no certificate is bound, the configured spelling while it matches the bound certificate, and the observed canonical thumbprint (upper-case without spaces) on out-of-band drift. Configure `certificate_thumbprint`, never this attribute.",
 			},
 
 			"certificate_store_name": schema.StringAttribute{
@@ -991,6 +999,11 @@ func iisBindingStateToModel(plan windowsIISBindingModel, s *winclient.IISBinding
 		Timeouts:           plan.Timeouts,
 	}
 	m.CertificateThumbprint = iisBindingProjectThumbprint(plan.CertificateThumbprint, s.CertificateThumbprint, s.SslFlags)
+	// #760: certificate_hash is a Computed alias of certificate_thumbprint
+	// under the twin data source's name — copy the projected value verbatim
+	// (including null and the explicit-"" detach spelling) on every path
+	// through this projection (Create/Read/Update/Import).
+	m.CertificateHash = m.CertificateThumbprint
 	if strings.TrimSpace(s.CertificateThumbprint) == "" {
 		// No certificate is bound: the store carries no host meaning (the
 		// config validator warns as much), so the planned spelling is

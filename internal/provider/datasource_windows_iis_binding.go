@@ -41,17 +41,20 @@ type windowsIISBindingDataSource struct {
 // windowsIISBindingDataSourceModel is the Terraform state/config model for the
 // windows_iis_binding data source.
 type windowsIISBindingDataSourceModel struct {
-	ID                   types.String     `tfsdk:"id"`
-	SiteName             types.String     `tfsdk:"site_name"`
-	BindingInformation   types.String     `tfsdk:"binding_information"`
-	Protocol             types.String     `tfsdk:"protocol"`
-	IPAddress            types.String     `tfsdk:"ip_address"`
-	Port                 types.Int64      `tfsdk:"port"`
-	HostHeader           types.String     `tfsdk:"host_header"`
-	CertificateHash      types.String     `tfsdk:"certificate_hash"`
-	CertificateStoreName types.String     `tfsdk:"certificate_store_name"`
-	SSLFlags             types.Int64      `tfsdk:"ssl_flags"`
-	Timeouts             dstimeouts.Value `tfsdk:"timeouts"`
+	ID                 types.String `tfsdk:"id"`
+	SiteName           types.String `tfsdk:"site_name"`
+	BindingInformation types.String `tfsdk:"binding_information"`
+	Protocol           types.String `tfsdk:"protocol"`
+	IPAddress          types.String `tfsdk:"ip_address"`
+	Port               types.Int64  `tfsdk:"port"`
+	HostHeader         types.String `tfsdk:"host_header"`
+	CertificateHash    types.String `tfsdk:"certificate_hash"`
+	// CertificateThumbprint is the Computed alias of CertificateHash under
+	// the twin resource's name (#760); always the exact same value.
+	CertificateThumbprint types.String     `tfsdk:"certificate_thumbprint"`
+	CertificateStoreName  types.String     `tfsdk:"certificate_store_name"`
+	SSLFlags              types.Int64      `tfsdk:"ssl_flags"`
+	Timeouts              dstimeouts.Value `tfsdk:"timeouts"`
 }
 
 // Metadata sets the data source type name ("windows_iis_binding").
@@ -108,6 +111,10 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 			"certificate_hash": datasourceschema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "Thumbprint of the bound certificate, normalized to 40 upper-case hexadecimal characters; empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`), as the host then carries no per-binding thumbprint.",
+			},
+			"certificate_thumbprint": datasourceschema.StringAttribute{
+				Computed:            true,
+				MarkdownDescription: "Computed alias of `certificate_hash` under the name used by the twin `windows_iis_binding` resource (#760). Always carries exactly the same value as `certificate_hash`: empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`).",
 			},
 			"certificate_store_name": datasourceschema.StringAttribute{
 				Computed:            true,
@@ -261,17 +268,19 @@ func (d *windowsIISBindingDataSource) Read(ctx context.Context, req datasource.R
 	}
 
 	state := windowsIISBindingDataSourceModel{
-		ID:                   types.StringValue(winclient.IISBindingID(observed.SiteName, observed.Protocol, observed.BindingInformation)),
-		SiteName:             types.StringValue(observed.SiteName),
-		BindingInformation:   types.StringValue(observed.BindingInformation),
-		Protocol:             types.StringValue(observed.Protocol),
-		IPAddress:            types.StringValue(observed.IPAddress),
-		Port:                 types.Int64Value(observed.Port),
-		HostHeader:           types.StringValue(observed.HostHeader),
-		CertificateHash:      types.StringValue(observed.CertificateThumbprint),
-		CertificateStoreName: types.StringValue(observed.CertificateStoreName),
-		SSLFlags:             types.Int64Value(observed.SslFlags),
-		Timeouts:             config.Timeouts,
+		ID:                 types.StringValue(winclient.IISBindingID(observed.SiteName, observed.Protocol, observed.BindingInformation)),
+		SiteName:           types.StringValue(observed.SiteName),
+		BindingInformation: types.StringValue(observed.BindingInformation),
+		Protocol:           types.StringValue(observed.Protocol),
+		IPAddress:          types.StringValue(observed.IPAddress),
+		Port:               types.Int64Value(observed.Port),
+		HostHeader:         types.StringValue(observed.HostHeader),
+		CertificateHash:    types.StringValue(observed.CertificateThumbprint),
+		// #760: exact copy of certificate_hash under the resource's name.
+		CertificateThumbprint: types.StringValue(observed.CertificateThumbprint),
+		CertificateStoreName:  types.StringValue(observed.CertificateStoreName),
+		SSLFlags:              types.Int64Value(observed.SslFlags),
+		Timeouts:              config.Timeouts,
 	}
 
 	tflog.Debug(ctx, "windows_iis_binding data source Read end", map[string]interface{}{

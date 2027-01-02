@@ -95,6 +95,7 @@ func lgmObjectType() tftypes.Object {
 	return tftypes.Object{AttributeTypes: map[string]tftypes.Type{
 		"id":                              tftypes.String,
 		"group":                           tftypes.String,
+		"group_name":                      tftypes.String,
 		"group_sid":                       tftypes.String,
 		"member":                          tftypes.String,
 		"member_sid":                      tftypes.String,
@@ -148,6 +149,7 @@ func lgmObj(overrides map[string]tftypes.Value) tftypes.Value {
 	base := map[string]tftypes.Value{
 		"id":                              tftypes.NewValue(tftypes.String, nil),
 		"group":                           tftypes.NewValue(tftypes.String, nil),
+		"group_name":                      tftypes.NewValue(tftypes.String, nil),
 		"group_sid":                       tftypes.NewValue(tftypes.String, nil),
 		"member":                          tftypes.NewValue(tftypes.String, nil),
 		"member_sid":                      tftypes.NewValue(tftypes.String, nil),
@@ -171,6 +173,7 @@ func lgmState(groupSID, group string) tfsdk.State {
 		Raw: lgmObj(map[string]tftypes.Value{
 			"id":                      tftypes.NewValue(tftypes.String, groupSID+"/"+memberSID),
 			"group":                   tftypes.NewValue(tftypes.String, group),
+			"group_name":              tftypes.NewValue(tftypes.String, group),
 			"group_sid":               tftypes.NewValue(tftypes.String, groupSID),
 			"member":                  tftypes.NewValue(tftypes.String, "DOMAIN\\alice"),
 			"member_sid":              tftypes.NewValue(tftypes.String, memberSID),
@@ -215,14 +218,14 @@ func TestNewWindowsLocalGroupMemberResource_NotNil(t *testing.T) {
 
 func TestLocalGroupMemberSchema_HasAllAttributes(t *testing.T) {
 	s := windowsLocalGroupMemberSchemaDefinition(context.Background())
-	want := []string{"id", "group", "group_sid", "member", "member_sid", "member_name", "member_principal_source", "unsafe_allow_last_admin_removal", "timeouts"}
+	want := []string{"id", "group", "group_name", "group_sid", "member", "member_sid", "member_name", "member_principal_source", "unsafe_allow_last_admin_removal", "timeouts"}
 	for _, k := range want {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
 		}
 	}
-	if len(s.Attributes) != 9 {
-		t.Errorf("schema has %d attributes, want 9", len(s.Attributes))
+	if len(s.Attributes) != len(want) {
+		t.Errorf("schema has %d attributes, want %d", len(s.Attributes), len(want))
 	}
 }
 

@@ -69,8 +69,10 @@ output "admin_user_principal_source" {
 
 ### Read-Only
 
+- `group` (String) Computed alias of `group_name` under the name used by the twin `windows_local_group_member` resource (#760). Always carries exactly the same value as `group_name`.
 - `group_sid` (String) Security Identifier of the group, resolved from group_name.
 - `id` (String) Composite data source ID: "<group_sid>/<member_sid>".
+- `member` (String) Computed alias of `member_name` under the name used by the twin `windows_local_group_member` resource (#760). Always carries exactly the same value as `member_name` here: the lookup key echoed as written, not the canonical Windows-reported name (on the resource, `member` is likewise the as-supplied identity and `member_name` the canonical reported form).
 - `member_principal_source` (String) Account origin: Local, ActiveDirectory, AzureAD, MicrosoftAccount, or Unknown (orphaned SID).
 - `member_sid` (String) Security Identifier of the member account.
 
