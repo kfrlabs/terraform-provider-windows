@@ -543,10 +543,10 @@ const oneShotMaxAttempts = 5
 
 // oneShotRetryBackoffBase and oneShotRetryBackoffCap bound the
 // full-jitter exponential backoff slept in runOneShot before retry
-// attempt k>=2 (F15): the delay is drawn Uniform[0, bound(k)] with
+// attempt k>=2 (F15): the delay is drawn Uniform[0, bound(k)) with
 // bound(k) = min(oneShotRetryBackoffCap, oneShotRetryBackoffBase *
-// 2^(k-2)) — attempt 2 [0,5s], attempt 3 [0,10s], attempts 4 and 5
-// [0,20s]. The jitter is not politeness: without it, attempts
+// 2^(k-2)) — attempt 2 [0,5s), attempt 3 [0,10s), attempts 4 and 5
+// [0,20s). The jitter is not politeness: without it, attempts
 // stalled in the same synchronized first wave (near-deterministic
 // ~20.4s cost each) re-dial in lockstep waves and recreate the
 // simultaneous-delivery condition that stalled them (conditional
@@ -557,9 +557,10 @@ const (
 	oneShotRetryBackoffCap  = 20 * time.Second
 )
 
-// oneShotRetryBackoffCapForAttempt returns the inclusive upper bound
-// of the full-jitter delay before attempt nextAttempt (1-based): 0
-// for the initial attempt, otherwise min(cap, base*2^(k-2))
+// oneShotRetryBackoffCapForAttempt returns the exclusive upper bound
+// of the full-jitter delay before attempt nextAttempt (1-based): the
+// production draw lands in [0, bound), never returning the bound
+// itself; 0 for the initial attempt, otherwise min(cap, base*2^(k-2))
 // doubling from the base and saturating at the cap — no shift, so a
 // large k cannot overflow.
 func oneShotRetryBackoffCapForAttempt(nextAttempt int) time.Duration {
@@ -1303,9 +1304,14 @@ type oneShotAttemptOutcome struct {
 // (canRetryAttempt, evaluated after teardown drain) AND attempt <
 // oneShotMaxAttempts AND ctx.Err() == nil. Before attempt k>=2 the
 // loop sleeps the full-jitter delay from oneShotRetryBackoff(k) on a
-// timer selecting ctx.Done: a ctx cancelled during the delay
-// returns the PREVIOUS attempt's outcome promptly and starts no new
-// dial (the ctx.Err() recheck below covers the fire/cancel race).
+// timer selecting ctx.Done: a ctx cancelled before the seam is
+// consulted, during the delay, or by the time a zero delay completes
+// returns the PREVIOUS attempt's outcome promptly instead of
+// proceeding to the next attempt (ctx.Err() rechecks cover the
+// pre-consult point, the fire/cancel race, and the zero-delay path).
+// A cancellation landing after the final recheck still races the
+// next attempt's dial — which is itself ctx-bound — so the rechecks
+// narrow, but cannot wholly close, that check-to-dial window.
 // The caller's semaphore slot — acquired by run /
 // RunPowerShell5WithInput before runOneShot and released by their
 // defers — is HELD across the whole loop, delay included: never
@@ -1330,10 +1336,17 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		if out.err == nil {
 			return out.stdout, out.stderr, nil
 		}
-		if !out.retryable || attempt >= oneShotMaxAttempts || ctx.Err() != nil {
+		if !out.retryable || attempt >= oneShotMaxAttempts {
 			return out.stdout, out.stderr, out.err
 		}
 		nextAttempt := attempt + 1
+		// Pre-consult recheck, immediately before the seam: the
+		// retryable/max-attempt legs above do not observe a
+		// cancellation that lands after they pass, and a cancelled
+		// ctx must not consult the seam at all.
+		if ctx.Err() != nil {
+			return out.stdout, out.stderr, out.err
+		}
 		delay := oneShotRetryBackoff(nextAttempt)
 		tflog.Debug(ctx, "One-shot attempt parked before EOF sentinel; retrying on a fresh connection after jittered backoff", map[string]interface{}{
 			"attempt":      attempt,
@@ -1351,9 +1364,15 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 				return out.stdout, out.stderr, out.err
 			case <-timer.C:
 			}
-			if ctx.Err() != nil {
-				return out.stdout, out.stderr, out.err
-			}
+		}
+		// Post-delay recheck, unconditional: it covers the
+		// timer-fire/cancel race above AND the zero-delay path
+		// (a jitter draw of 0, the entropy-fallback 0, or a test
+		// seam returning 0 after cancelling ctx), where no timer
+		// ever runs. Returning the previous outcome here is
+		// exactly the positive-delay cancel path's behaviour.
+		if ctx.Err() != nil {
+			return out.stdout, out.stderr, out.err
 		}
 	}
 }

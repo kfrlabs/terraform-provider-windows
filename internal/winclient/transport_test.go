@@ -3566,6 +3566,65 @@ func TestOneShotRetryBackoffCtxCancelReturnsPreviousError(t *testing.T) {
 	t.Logf("cancel during backoff returned previous error promptly (no new dial): %v", err)
 }
 
+// Ctx cancel on the zero-delay backoff path (reviewer LOW, attempt
+// 3): the seam cancels ctx synchronously and then returns 0, so no
+// timer ever runs and only the unconditional post-delay ctx.Err()
+// recheck can stop the loop. The cancellation is therefore fully
+// synchronised with the seam return — the recheck deterministically
+// observes a cancelled ctx before the next attempt starts, with no
+// real sleep and no check-to-dial race in play. The call must return
+// the PREVIOUS attempt's error (attempt 1/5, delivery unconfirmed,
+// DeadlineExceeded — not the ctx's Canceled and not a fresh dial
+// error) after exactly one seam consultation, and the server must
+// have seen exactly 1 connection (it would have served the retry
+// successfully had the loop proceeded).
+func TestOneShotRetryBackoffZeroDelayCtxCancelReturnsPreviousError(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	var backoffAttempts []int
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		cancel()
+		return 0
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("cancel at a zero backoff delay must return the previous attempt's error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("previous-attempt error must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("zero-delay cancel must preserve the previous attempt's error, not surface ctx Canceled or a fresh dial error, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "eof-unconfirmed", "attempt 1/5"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("previous-attempt error %q must contain %q", err.Error(), want)
+		}
+	}
+	if got := fmt.Sprint(backoffAttempts); got != "[2]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2] (consulted once, before the ctx state left by the seam is rechecked)", got)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (no next attempt after a cancelled zero-delay recheck)", got)
+	}
+	t.Logf("cancel at zero backoff delay returned previous error (no next attempt): %v", err)
+}
+
 // Dial-path attempt label (ADR-0016 review): a one-shot dial failure
 // never reaches the writer, so it is not retried, but its surfaced
 // error must still carry the attempt label (attempt 1/5 here, the

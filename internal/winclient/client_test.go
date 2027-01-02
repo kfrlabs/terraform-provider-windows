@@ -535,6 +535,17 @@ func TestOneShotStreamLatchesSurviveTailEvictionScale(t *testing.T) {
 // max observed EOF->sentinel latency) would pass every seam test
 // silently. No test in this package runs parallel, and every seam
 // user restores via t.Cleanup, so the default is observable here.
+//
+// This test also pins the production wiring of the oneShotRetryBackoff
+// var seam itself — not merely the Base/Cap constants and not merely
+// oneShotRetryBackoffForAttempt (which TestOneShotRetryBackoffBounds
+// exercises directly). Go func values are not comparable, so identity
+// against oneShotRetryBackoffForAttempt cannot be asserted; instead
+// the var is drawn through behaviourally. The draws only read the
+// var (no setter is called and nothing is mutated or left behind),
+// and they fail if the production var were accidentally initialised
+// to a zero or constant stub: such a stub stays in bounds but yields
+// a single distinct value where the production draw varies.
 func TestOneShotDeliveryTimeoutProductionDefault(t *testing.T) {
 	if oneShotDeliveryTimeout != 15*time.Second {
 		t.Errorf("oneShotDeliveryTimeout = %v, want the production 15s (tests shorten via shortenOneShotDeliveryTimeout and restore)", oneShotDeliveryTimeout)
@@ -545,11 +556,30 @@ func TestOneShotDeliveryTimeoutProductionDefault(t *testing.T) {
 	if oneShotRetryBackoffBase != 5*time.Second || oneShotRetryBackoffCap != 20*time.Second {
 		t.Errorf("oneShotRetryBackoffBase/Cap = %v/%v, want the production 5s/20s (F15 full-jitter bounds)", oneShotRetryBackoffBase, oneShotRetryBackoffCap)
 	}
+	for _, tc := range []struct {
+		nextAttempt int
+		bound       time.Duration
+	}{
+		{2, 5 * time.Second},
+		{3, 10 * time.Second},
+	} {
+		seen := make(map[time.Duration]struct{})
+		for i := 0; i < 200; i++ {
+			d := oneShotRetryBackoff(tc.nextAttempt)
+			if d < 0 || d >= tc.bound {
+				t.Fatalf("production var oneShotRetryBackoff(%d) = %v, want within [0, %v) (the production draw through the var seam itself, not oneShotRetryBackoffForAttempt called directly)", tc.nextAttempt, d, tc.bound)
+			}
+			seen[d] = struct{}{}
+		}
+		if len(seen) < 2 {
+			t.Errorf("production var oneShotRetryBackoff(%d) returned a constant value over 200 draws, want jittered values within [0, %v) (a zero/constant production stub would pass the constants check above but recreate the lockstep waves the jitter exists to destroy)", tc.nextAttempt, tc.bound)
+		}
+	}
 }
 
 // TestOneShotRetryBackoffBounds pins the F15 full-jitter schedule:
 // the cap for attempt k>=2 is min(20s, 5s*2^(k-2)) (attempt 2
-// [0,5s], 3 [0,10s], 4/5+ [0,20s], initial attempt 0), and the
+// [0,5s), 3 [0,10s), 4/5+ [0,20s), initial attempt 0), and the
 // production draw (crypto/rand behind the seam) stays inside
 // [0, bound) — the implementation is rand.Int over the bound in
 // nanoseconds, so the bound endpoint itself is never returned —
