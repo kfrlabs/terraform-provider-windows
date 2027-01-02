@@ -193,7 +193,7 @@ func TestIISBindingDSSchema_Attributes(t *testing.T) {
 	if !ok {
 		t.Fatalf("ssl_flags is %T, want Int64Attribute", resp.Schema.Attributes["ssl_flags"])
 	}
-	for _, want := range []string{"bit 0", "`require_sni`", "preserve les bits superieurs", "invisibles sur la ressource"} {
+	for _, want := range []string{"bit 0", "`require_sni`", "preserves unmanaged upper bits", "invisible on the resource"} {
 		if !strings.Contains(sfAttr.MarkdownDescription, want) {
 			t.Errorf("ssl_flags description must mention %q (#632 DS observability), got %q", want, sfAttr.MarkdownDescription)
 		}

@@ -73,14 +73,14 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 			},
 			"site_name": datasourceschema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Nom du site IIS proprietaire du binding.",
+				MarkdownDescription: "Owning IIS site.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
 			},
 			"binding_information": datasourceschema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Chaine canonique \"IP:port:hostheader\" (ex \"*:80:example.com\").",
+				MarkdownDescription: "Canonical binding information (`IP:port:hostheader`, e.g. `*:80:example.com`).",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -91,31 +91,31 @@ func (d *windowsIISBindingDataSource) Schema(ctx context.Context, _ datasource.S
 				Validators: []validator.String{
 					stringvalidator.OneOf("http", "https"),
 				},
-				MarkdownDescription: "Protocole du binding (http ou https). Optionnel en entree comme filtre de verification ; toujours renseigne en sortie.",
+				MarkdownDescription: "Binding protocol (http or https). Optional on input as a verification filter; always populated on output.",
 			},
 			"ip_address": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Adresse IP du binding (\"*\" = toutes les adresses non assignees).",
+				MarkdownDescription: "IP address of the binding (\"*\" = all unassigned addresses).",
 			},
 			"port": datasourceschema.Int64Attribute{
 				Computed:            true,
-				MarkdownDescription: "Port TCP du binding (1-65535).",
+				MarkdownDescription: "TCP port of the binding (1-65535).",
 			},
 			"host_header": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "En-tete d'hote (host header), chaine vide = catch-all.",
+				MarkdownDescription: "Host header, empty string means the catch-all binding.",
 			},
 			"certificate_hash": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat, et vide aussi sous le bit central certificate store (`SslFlags` bit 1, voir `ssl_flags`), l'hote ne portant alors aucune empreinte par binding.",
+				MarkdownDescription: "Thumbprint of the bound certificate, normalized to 40 upper-case hexadecimal characters; empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`), as the host then carries no per-binding thumbprint.",
 			},
 			"certificate_store_name": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Magasin LocalMachine du certificat (My ou WebHosting) ; vide si aucun certificat.",
+				MarkdownDescription: "LocalMachine store holding the certificate (My or WebHosting); empty when there is no certificate.",
 			},
 			"ssl_flags": datasourceschema.Int64Attribute{
 				Computed:            true,
-				MarkdownDescription: "Valeur SslFlags complete observee sur l'hote (bit 0 = SNI via `require_sni` sur la ressource). La ressource ne gere que le bit 0 et preserve les bits superieurs non geres lors des mises a jour en place ; les derives de ces bits superieurs sont invisibles sur la ressource et ne sont observables que via cette valeur `ssl_flags` du data source.",
+				MarkdownDescription: "Full `SslFlags` value observed on the host (bit 0 = SNI via `require_sni` on the resource). The resource manages only bit 0 and preserves unmanaged upper bits during in-place updates; drift in those upper bits is invisible on the resource and is only observable through this `ssl_flags` value on the data source.",
 			},
 			"timeouts": dsTimeoutsAttribute(ctx),
 		},

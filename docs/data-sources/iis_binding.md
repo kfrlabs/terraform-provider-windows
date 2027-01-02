@@ -44,23 +44,23 @@ output "iis_binding_info" {
 
 ### Required
 
-- `binding_information` (String) Chaine canonique "IP:port:hostheader" (ex "*:80:example.com").
-- `site_name` (String) Nom du site IIS proprietaire du binding.
+- `binding_information` (String) Canonical binding information (`IP:port:hostheader`, e.g. `*:80:example.com`).
+- `site_name` (String) Owning IIS site.
 
 ### Optional
 
-- `protocol` (String) Protocole du binding (http ou https). Optionnel en entree comme filtre de verification ; toujours renseigne en sortie.
+- `protocol` (String) Binding protocol (http or https). Optional on input as a verification filter; always populated on output.
 - `timeouts` (Attributes) (see [below for nested schema](#nestedatt--timeouts))
 
 ### Read-Only
 
-- `certificate_hash` (String) Empreinte (thumbprint) du certificat lie, normalisee en hexaddecimal majuscules 40 caracteres ; vide si aucun certificat, et vide aussi sous le bit central certificate store (`SslFlags` bit 1, voir `ssl_flags`), l'hote ne portant alors aucune empreinte par binding.
-- `certificate_store_name` (String) Magasin LocalMachine du certificat (My ou WebHosting) ; vide si aucun certificat.
-- `host_header` (String) En-tete d'hote (host header), chaine vide = catch-all.
+- `certificate_hash` (String) Thumbprint of the bound certificate, normalized to 40 upper-case hexadecimal characters; empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`), as the host then carries no per-binding thumbprint.
+- `certificate_store_name` (String) LocalMachine store holding the certificate (My or WebHosting); empty when there is no certificate.
+- `host_header` (String) Host header, empty string means the catch-all binding.
 - `id` (String) Synthetic ID `"<site>|<protocol>|<binding_information>"`. Populated by the provider.
-- `ip_address` (String) Adresse IP du binding ("*" = toutes les adresses non assignees).
-- `port` (Number) Port TCP du binding (1-65535).
-- `ssl_flags` (Number) Valeur SslFlags complete observee sur l'hote (bit 0 = SNI via `require_sni` sur la ressource). La ressource ne gere que le bit 0 et preserve les bits superieurs non geres lors des mises a jour en place ; les derives de ces bits superieurs sont invisibles sur la ressource et ne sont observables que via cette valeur `ssl_flags` du data source.
+- `ip_address` (String) IP address of the binding ("*" = all unassigned addresses).
+- `port` (Number) TCP port of the binding (1-65535).
+- `ssl_flags` (Number) Full `SslFlags` value observed on the host (bit 0 = SNI via `require_sni` on the resource). The resource manages only bit 0 and preserves unmanaged upper bits during in-place updates; drift in those upper bits is invisible on the resource and is only observable through this `ssl_flags` value on the data source.
 
 <a id="nestedatt--timeouts"></a>
 ### Nested Schema for `timeouts`
