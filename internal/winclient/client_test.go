@@ -399,6 +399,133 @@ func TestOneShotEOFToken(t *testing.T) {
 	}
 }
 
+// TestOneShotStreamLatchesSentinelSplitAcrossChunks pins the F14
+// streaming latch at unit tier (synthetic chunks through the latch
+// writer/scanner directly — honest tier label: this proves the
+// scanner, not wire surfacing, which the sshtest tier and the lab
+// ladder prove): the sentinel token split across chunk boundaries —
+// including byte-at-a-time — must latch; a near-miss diverted by one
+// byte must not latch until the real token arrives; and the latch
+// must be readable on the grace-expiry pattern (buffers never read).
+func TestOneShotStreamLatchesSentinelSplitAcrossChunks(t *testing.T) {
+	// Byte-at-a-time: every possible split point is exercised.
+	l := newOneShotStreamLatches()
+	for i := 0; i < len(oneShotEOFSentinel); i++ {
+		l.noteStderr([]byte{oneShotEOFSentinel[i]})
+		if i < len(oneShotEOFSentinel)-1 && l.sentinelSeen() {
+			t.Fatalf("sentinel latched early after %d of %d bytes", i+1, len(oneShotEOFSentinel))
+		}
+	}
+	if !l.sentinelSeen() {
+		t.Fatal("sentinel split byte-at-a-time across chunks did not latch")
+	}
+
+	// Split mid-token across two writes, embedded in other stderr.
+	l2 := newOneShotStreamLatches()
+	l2.noteStderr([]byte("#< CLIXML\r\nwarn tfwinclient-eof-"))
+	if l2.sentinelSeen() {
+		t.Fatal("half-token must not latch")
+	}
+	l2.noteStderr([]byte("confirmed\r\nmore warnings\n"))
+	if !l2.sentinelSeen() {
+		t.Fatal("token straddling the chunk boundary did not latch")
+	}
+
+	// Near miss: token prefix diverted by one byte, then the real
+	// token in a later chunk still latches.
+	l3 := newOneShotStreamLatches()
+	l3.noteStderr([]byte("tfwinclient-eof-confirmeX"))
+	if l3.sentinelSeen() {
+		t.Fatal("diverted near-miss token must not latch")
+	}
+	l3.noteStderr([]byte(oneShotEOFSentinel + "\n"))
+	if !l3.sentinelSeen() {
+		t.Fatal("real token after a near miss did not latch")
+	}
+
+	// Grace-expiry pattern (F14): bytes arrive through the latch
+	// writer wrapping the capped buffer, the buffer is NEVER read
+	// (the grace path deliberately leaves it unread), and the token
+	// must still derive eof-confirmed from the latch alone.
+	var buf cappedTailBuffer
+	l4 := newOneShotStreamLatches()
+	w := &latchWriter{next: &buf, latches: l4, stderrStream: true}
+	if _, err := w.Write([]byte("prologue tfwinclient-eof-")); err != nil {
+		t.Fatalf("latch writer: %v", err)
+	}
+	if _, err := w.Write([]byte("confirmed\n")); err != nil {
+		t.Fatalf("latch writer: %v", err)
+	}
+	if got := l4.token("", false); got != oneShotEOFConfirmed {
+		t.Errorf("grace-path token (buffers unread) = %q, want %q from the latch", got, oneShotEOFConfirmed)
+	}
+	// Latch wins over the readable-buffer scan, and the scan remains
+	// the fallback only on buffer-stable paths.
+	if got := l4.token("", false); got != oneShotEOFConfirmed {
+		t.Errorf("latch token = %q, want %q", got, oneShotEOFConfirmed)
+	}
+	l5 := newOneShotStreamLatches()
+	if got := l5.token(oneShotEOFSentinel, true); got != oneShotEOFConfirmed {
+		t.Errorf("buffer-stable scan fallback token = %q, want %q", got, oneShotEOFConfirmed)
+	}
+	if got := l5.token(oneShotEOFSentinel, false); got != oneShotEOFUnconfirmed {
+		t.Errorf("unreadable-buffers token without latch = %q, want %q (scan must not run)", got, oneShotEOFUnconfirmed)
+	}
+
+	// Stdout latch: empty writes prove nothing, any byte latches.
+	l6 := newOneShotStreamLatches()
+	l6.noteStdout(nil)
+	l6.noteStdout([]byte{})
+	if l6.stdoutSeen() {
+		t.Fatal("empty stdout writes must not latch stdoutSeen")
+	}
+	l6.noteStdout([]byte{0})
+	if !l6.stdoutSeen() {
+		t.Fatal("a single stdout byte must latch stdoutSeen")
+	}
+}
+
+// TestOneShotStreamLatchesSurviveTailEvictionScale proves at scanner
+// unit tier (synthetic chunks, not a wire test) that the latch does
+// not depend on retained stderr: more than replMaxRetainedBytes
+// (16MiB) of filler — before the sentinel, or after it — cannot
+// evict or hide the proof, unlike the post-hoc capped-buffer scan
+// (F14 mode 2).
+func TestOneShotStreamLatchesSurviveTailEvictionScale(t *testing.T) {
+	chunk := make([]byte, 64<<10)
+	for i := range chunk {
+		chunk[i] = 'x'
+	}
+	total := int64(0)
+	feedFiller := func(l *oneShotStreamLatches) {
+		for total <= int64(replMaxRetainedBytes)+int64(len(chunk)) {
+			l.noteStderr(chunk)
+			total += int64(len(chunk))
+		}
+	}
+
+	// Sentinel AFTER >16MiB of stderr, itself split across chunks.
+	l := newOneShotStreamLatches()
+	feedFiller(l)
+	if l.sentinelSeen() {
+		t.Fatal("filler alone must not latch the sentinel")
+	}
+	l.noteStderr([]byte("tail tfwinclient-eof-"))
+	l.noteStderr([]byte("confirmed\n"))
+	if !l.sentinelSeen() {
+		t.Fatalf("sentinel after >16MiB of stderr (fed %d bytes) did not latch", total)
+	}
+
+	// Sentinel BEFORE >16MiB of later stderr stays latched.
+	total = 0
+	l2 := newOneShotStreamLatches()
+	l2.noteStderr([]byte(oneShotEOFSentinel + "\n"))
+	feedFiller(l2)
+	if !l2.sentinelSeen() {
+		t.Fatal("early sentinel latch was lost after >16MiB of later stderr")
+	}
+}
+
 // TestExtractLastJSONLinePreservesNonASCII pins the Go half of the #102 fix:
 // once the remote host emits UTF-8, the envelope must reach encoding/json
 // byte-for-byte. extractLastJSONLine only picks and trims lines, it never

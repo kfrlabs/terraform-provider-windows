@@ -97,6 +97,13 @@ type testServerOptions struct {
 	// stalled one-shot call (F01/F02, #615 acceptance).
 	oneShotHangPrefix string
 
+	// oneShotHangStdoutPrefix, when non-empty, is written to STDOUT
+	// before the oneShotHangUntilClose hang below (#615 attempt 2):
+	// models a script that emitted progress on stdout and then hung —
+	// the stdoutSeen latch must block the sentinel-gated retry
+	// exactly like a latched sentinel does.
+	oneShotHangStdoutPrefix string
+
 	// oneShotHangUntilClose, when true in one-shot mode, writes the
 	// optional prefix and then hangs until the client closes the channel
 	// (the channel request stream ends) instead of sleeping a fixed 30s,
@@ -561,6 +568,9 @@ func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts
 		// cleanup would have to wait out.
 		if opts.oneShotHangPrefix != "" {
 			_, _ = fmt.Fprintf(ch.Stderr(), "%s", opts.oneShotHangPrefix)
+		}
+		if opts.oneShotHangStdoutPrefix != "" {
+			_, _ = fmt.Fprintf(ch, "%s", opts.oneShotHangStdoutPrefix)
 		}
 		for range reqs {
 		}

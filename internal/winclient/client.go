@@ -60,8 +60,14 @@ import (
 // the bootstrap's ReadToEnd (remainder/EOF delivery) at after-readline
 // with the writer complete in every case — which framing does not cure;
 // both one-shot bootstraps therefore emit an EOF-confirmation sentinel
-// on stderr once ReadToEnd returns (see oneShotEOFSentinel): attribution
-// for abort errors only, never a success gate and not a stall fix.
+// on stderr once ReadToEnd returns (see oneShotEOFSentinel). Packet
+// tracing (run 2701020031, F13) exonerated the client writer, channel
+// EOF and window grants — the park sits in Win32-OpenSSH session stdin
+// forwarding downstream of the SSH channel — so runOneShot latches the
+// sentinel streaming at receipt and, only under the precondition in
+// runOneShot, retries a pre-sentinel parked attempt on a fresh
+// connection (bounded, maxAttempts=3; see ADR-0016). The sentinel is
+// never a success gate: success remains proven by the envelope/exit.
 //
 // Lifetime: the provider builds one shared Client in Configure and never
 // closes it — there is no framework shutdown hook, and closing it would
@@ -483,7 +489,12 @@ func (c *Client) inOneShot() bool {
 // onto the wire mid-process — mirroring the persistent REPL bootstrap's
 // post-marker flushes (session.go) — so it surfaces even if the process
 // then hangs after ReadToEnd, which is exactly the attribution case the
-// sentinel exists for.
+// sentinel exists for. runOneShot additionally latches it streaming at
+// receipt (oneShotStreamLatches, F14): the latch — never the post-hoc
+// capped-buffer scan — is the safety-relevant read for the bounded
+// retry precondition, because the grace-expiry abort path deliberately
+// never reads the buffers and the 16MiB tail can evict an early
+// sentinel (see oneShotStreamLatches).
 const oneShotEOFSentinel = "tfwinclient-eof-confirmed"
 
 // Attribution tokens surfaced beside the correlation id in runOneShot
@@ -501,11 +512,240 @@ const (
 // park. The token is attribution, not a safety claim: eof-confirmed only
 // proves stdin delivery completed; the script may then have been
 // legitimately executing when the abort fired.
+//
+// POST-HOC SCAN ONLY (F14): this helper is retained solely to classify
+// a captured buffer on paths where session teardown has already
+// synchronised with the copy goroutines (buffer-stable reads). It must
+// NEVER gate the retry precondition: on the grace-expiry abort path
+// the buffers are deliberately unread (token would hard-default to
+// eof-unconfirmed) and the 16MiB capped tail can evict an early
+// sentinel. The safety read is the streaming latch below; where both
+// exist the latch wins (see oneShotStreamLatches.token).
 func oneShotEOFToken(capturedStderr string) string {
 	if strings.Contains(capturedStderr, oneShotEOFSentinel) {
 		return oneShotEOFConfirmed
 	}
 	return oneShotEOFUnconfirmed
+}
+
+// oneShotMaxAttempts bounds the sentinel-gated retry in runOneShot
+// (F13 attempt 2, ADR-0016): the initial attempt plus two retries,
+// each on a fresh dial/session/correlation id, the caller's semaphore
+// slot held across all of them. A retry is permitted only when
+// canRetryAttempt's precondition holds (see its safety argument);
+// blind or unconditional retry remains banned (deep-dive 5.5 as
+// narrowly superseded by ADR-0016).
+const oneShotMaxAttempts = 3
+
+// oneShotDeliveryTimeout bounds, per attempt, how long runOneShot
+// waits after the stdin writer completes (all payload bytes accepted
+// + pipe CloseWrite/EOF sent) for the EOF sentinel to latch. It is a
+// var (not a const) solely as a test seam, mirroring
+// replMaxRetainedBytes: transport tests shorten it to milliseconds
+// and restore it with defer. Production value justification (pktprobe
+// run 2701020031, n=77 OK calls): EOF->sentinel receipt latency max
+// 802ms (medians 353-733ms by cell), so 15s is >18x the max observed
+// and also covers a cold powershell.exe start recorded in the same
+// traces. The timer is pre-sentinel only: once the sentinel (or any
+// stdout byte) latches, delivery expiry disarms instead of aborting
+// and post-sentinel execution is governed by ctx plus the existing
+// 60s IIS idle watchdog (see runOneShotAttempt for precedence).
+var oneShotDeliveryTimeout = 15 * time.Second
+
+// oneShotFailKind classifies how a one-shot attempt failed, for the
+// retry precondition: only the delivery-watchdog and idle-watchdog
+// aborts can ever be retryable (and then only under the full
+// precondition in canRetryAttempt); ctx aborts, remote exits and
+// writer/delivery failures on the success path are never retried.
+type oneShotFailKind int
+
+const (
+	oneShotFailNone oneShotFailKind = iota
+	oneShotFailDeliveryWatchdog
+	oneShotFailIdleWatchdog
+	oneShotFailContext
+	oneShotFailOther
+)
+
+// oneShotStreamLatches is the streaming, per-attempt latch pair that
+// replaces the post-hoc captured-stderr scan for every SAFETY
+// decision (F14): the stderr stream is scanned as bytes arrive and
+// sentinelSeen latches the moment the sentinel byte sequence passes,
+// with a carry tail of len(sentinel)-1 bytes so a token split across
+// chunk boundaries still matches; stdoutSeen latches on any stdout
+// byte. State is bounded (one bool per latch plus the carry tail) —
+// the stderr stream itself is never retained for this; the existing
+// 16MiB capped tail buffers keep serving diagnostics only. Both
+// latches are readable safely on every abort path, including grace
+// expiry where the buffers are deliberately unread: the sentinel
+// bool is atomic and the stderr scanner's tail is mutex-guarded
+// (the x/crypto copy goroutine feeding stderr is the only writer in
+// production, but the mutex keeps the type correct under any
+// concurrent Write). A latch, once set, is never cleared within the
+// attempt, so post-sentinel stderr volume cannot evict the proof the
+// way the capped tail evicts the sentinel bytes.
+type oneShotStreamLatches struct {
+	sentinelLatched atomic.Bool
+	stdoutLatched   atomic.Bool
+
+	mu   sync.Mutex
+	tail []byte // last len(oneShotEOFSentinel)-1 stderr bytes seen
+}
+
+// newOneShotStreamLatches returns empty per-attempt latches.
+func newOneShotStreamLatches() *oneShotStreamLatches {
+	return &oneShotStreamLatches{}
+}
+
+// noteStderr scans one arrived stderr chunk for the EOF sentinel,
+// carrying the last len-1 bytes across chunk boundaries so a token
+// split between writes still latches. Once latched it returns
+// immediately: the proof is recorded and no further scanning (or
+// copying) is needed for the safety decision.
+func (l *oneShotStreamLatches) noteStderr(p []byte) {
+	if l == nil || len(p) == 0 || l.sentinelLatched.Load() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.sentinelLatched.Load() {
+		return
+	}
+	combined := make([]byte, 0, len(l.tail)+len(p))
+	combined = append(combined, l.tail...)
+	combined = append(combined, p...)
+	if bytes.Contains(combined, []byte(oneShotEOFSentinel)) {
+		l.sentinelLatched.Store(true)
+		l.tail = l.tail[:0]
+		return
+	}
+	keep := len(oneShotEOFSentinel) - 1
+	if len(combined) > keep {
+		l.tail = append(l.tail[:0], combined[len(combined)-keep:]...)
+	} else {
+		l.tail = append(l.tail[:0], combined...)
+	}
+}
+
+// noteStdout records that at least one stdout byte arrived: stdout
+// is produced only by the user script after ScriptBlock::Create, so
+// its presence proves execution may have started (retry must never
+// fire). Empty writes prove nothing and do not latch.
+func (l *oneShotStreamLatches) noteStdout(p []byte) {
+	if l == nil || len(p) == 0 {
+		return
+	}
+	l.stdoutLatched.Store(true)
+}
+
+// sentinelSeen reports whether the EOF sentinel has latched.
+func (l *oneShotStreamLatches) sentinelSeen() bool {
+	return l != nil && l.sentinelLatched.Load()
+}
+
+// stdoutSeen reports whether any stdout byte has latched.
+func (l *oneShotStreamLatches) stdoutSeen() bool {
+	return l != nil && l.stdoutLatched.Load()
+}
+
+// token derives the abort/delivery attribution token (see
+// oneShotEOFToken): the streaming latch wins on every path —
+// including grace expiry, where buffersReadable is false and the
+// captured stderr must not be read at all (F14: there the latch is
+// the ONLY safe source, and it is correct because it latched at
+// receipt, not at scan time). The post-hoc scan runs only when the
+// caller guarantees the buffers are stable (readable=true) as a
+// belt-and-braces fallback for attribution text.
+func (l *oneShotStreamLatches) token(capturedStderr string, buffersReadable bool) string {
+	if l.sentinelSeen() {
+		return oneShotEOFConfirmed
+	}
+	if buffersReadable {
+		return oneShotEOFToken(capturedStderr)
+	}
+	return oneShotEOFUnconfirmed
+}
+
+// canRetryAttempt is the EXACT retry precondition (F13 attempt 2;
+// ADR-0016 supersedes deep-dive 5.5 only for this precondition —
+// blind retry remains banned). An attempt may be retried IFF:
+//
+//   - it failed by delivery-watchdog expiry OR idle-watchdog abort
+//     (kind), AND
+//   - the stdin writer completed without error (writerReported &&
+//     writerErr == nil: every payload byte accepted + CloseWrite/EOF
+//     sent), AND
+//   - sentinelSeen is false — rechecked by the caller AFTER session
+//     teardown drain (or grace expiry), so a sentinel packet still
+//     in flight at abort time latches before this is consulted, AND
+//   - stdoutSeen is false.
+//
+// The loop in runOneShot adds: attempt < oneShotMaxAttempts AND
+// ctx.Err() == nil. Markers are deliberately NOT part of this
+// production precondition (WINDOWS_BOOTSTRAP_MARKERS is lab
+// diagnostics only); the two streaming latches are the
+// production-usable proof.
+//
+// Safety argument: in both bootstraps the sentinel is emitted after
+// [Console]::In.ReadToEnd() returns and before ScriptBlock::Create.
+// Latch-absent at abort therefore proves Create was not reached —
+// no user-script mutation can have run — and stdoutSeen=false
+// corroborates (the script's first possible output is after Create).
+// writerOK proves the retry re-sends a payload the first attempt
+// demonstrably finished delivering to a peer that parked before
+// executing it. Re-issuing on a fresh connection therefore cannot
+// double-apply.
+//
+// Residual false-negative modes, stated honestly (F13/F14): (1) the
+// sentinel WriteLine+Flush is try/catch-guarded in the bootstrap —
+// a write/flush failure swallowed while the channel stays alive
+// would leave the latch unset although Create was reached; observed
+// surfacing on completed calls was 386/386 (309 diagnostic-run OK +
+// 77 pktprobe OK, 0 misses, emission-to-receipt <=802ms vs the >=15s
+// decision delay), so this mode needs a stderr-channel failure that
+// somehow spares later stdout — possible in principle, unobserved.
+// (2) A latch scan miss (e.g. a split token lost across a chunk
+// boundary) — the carry tail exists precisely to close this, and it
+// is unit-tested byte-at-a-time. (3) 16MiB tail eviction and (4) the
+// grace-expiry unread-buffers path — both are post-hoc-scan defects
+// that the streaming latch is immune to by construction. Every
+// DETECTABLE doubt fails safe: sentinel or stdout latched, any
+// writer error, a dead ctx, or a failure cause outside the two
+// watchdog kinds each independently block the retry (unknown-outcome
+// no-replay semantics are preserved for exactly those cases).
+func (l *oneShotStreamLatches) canRetryAttempt(kind oneShotFailKind, writerReported bool, writerErr error) bool {
+	if kind != oneShotFailDeliveryWatchdog && kind != oneShotFailIdleWatchdog {
+		return false
+	}
+	if !writerReported || writerErr != nil {
+		return false
+	}
+	if l.sentinelSeen() || l.stdoutSeen() {
+		return false
+	}
+	return true
+}
+
+// latchWriter feeds arrived stream bytes to the per-attempt latches
+// before forwarding them unchanged to the next writer (the probe /
+// capped-tail writers): byte counts, watchdog activity signals and
+// diagnostics are exactly as before. It is safe for the concurrent
+// use x/crypto/ssh makes of a session's Stdout/Stderr writers (one
+// copy goroutine per stream; latch state is atomic/mutex-guarded).
+type latchWriter struct {
+	next         io.Writer
+	latches      *oneShotStreamLatches
+	stderrStream bool
+}
+
+// Write notes p on the latches, then forwards it to the next writer.
+func (w *latchWriter) Write(p []byte) (int, error) {
+	if w.stderrStream {
+		w.latches.noteStderr(p)
+	} else {
+		w.latches.noteStdout(p)
+	}
+	return w.next.Write(p)
 }
 
 // oneShotBootstrap is the constant script for the fallback transport: one
@@ -546,7 +786,8 @@ func oneShotEOFToken(capturedStderr string) string {
 // the framing loop itself must nevertheless stay short-line, because the
 // single-long-line form stalls even in a fresh process (F12 above).
 //
-// Delivery-confirmation sentinel (F13 option 1, attribution step only):
+// Delivery-confirmation sentinel (F13 option 1; #615 resume attempt 1
+// attribution, attempt 2 retry precondition per ADR-0016):
 // immediately after ReadToEnd returns — i.e. after stdin EOF was
 // consumed — and before ScriptBlock::Create, the bootstrap writes the
 // oneShotEOFSentinel line to stderr and immediately flushes stderr
@@ -557,18 +798,21 @@ func oneShotEOFToken(capturedStderr string) string {
 // buffered until process exit. Lab triage run 2701012324 (F13)
 // isolated the residual stall to this ReadToEnd/remainder locus
 // (after-readline parks; the client writer completes all bytes +
-// CloseWrite in every case), so on an abort runOneShot scans the
-// captured stderr post-hoc and reports eof-confirmed vs
-// eof-unconfirmed beside the correlation id: an unconfirmed abort
-// proves the remote never got past ReadToEnd, a confirmed one proves
-// delivery completed and the park (if any) was in script execution.
-// The sentinel is a precondition candidate for a future safe-retry
-// decision, NOT a stall fix and not a retry gate: success remains
-// proven by the JSON envelope alone, and the sentinel's presence or
-// absence never gates finish(nil) (see runOneShot). The write and its
-// flush are try/catch-guarded like the encoding pins above: a broken stderr must
-// degrade to missing attribution, never fail an otherwise healthy
-// call. The const bootstrap carries no marker write between decode and
+// CloseWrite in every case), and packet tracing (run 2701020031)
+// placed it downstream of the SSH channel in Win32-OpenSSH session
+// stdin forwarding. runOneShot therefore latches the sentinel
+// streaming at receipt (oneShotStreamLatches): on an abort the latch
+// (latch-or-scan on buffer-stable paths) reports eof-confirmed vs
+// eof-unconfirmed beside the correlation id, and — under the full
+// precondition in canRetryAttempt — gates the bounded retry of a
+// pre-sentinel parked attempt. The sentinel is never a success gate
+// and not a stall fix: success remains proven by the JSON envelope
+// alone, and its presence or absence never gates finish(nil) (see
+// runOneShotAttempt). The write and its flush are try/catch-guarded
+// like the encoding pins above: a broken stderr must degrade to
+// missing attribution (the documented residual false-negative mode
+// in canRetryAttempt), never fail an otherwise healthy call. The
+// const bootstrap carries no marker write between decode and
 // ReadToEnd — the after-decode phase exists only in the diagnostic
 // marker variant (oneShotBootstrapWithMarkers).
 //
@@ -968,17 +1212,80 @@ func (w *probeWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-// runOneShot dials a fresh SSH connection, opens a session running the
+// oneShotAttemptOutcome is one runOneShotAttempt's result: the
+// stdout/stderr strings and error exactly as the pre-retry transport
+// returned them, plus whether the loop may retry it (the intrinsic
+// precondition evaluated inside the attempt, after teardown drain;
+// see canRetryAttempt) and its correlation id for logging. On a
+// retry the outcome is discarded except for the final attempt's,
+// whose error (correlation id + eof token + attempt count) is the
+// one surfaced to callers.
+type oneShotAttemptOutcome struct {
+	stdout    string
+	stderr    string
+	err       error
+	retryable bool
+	corrID    string
+}
+
+// runOneShot runs the one-shot transport with the bounded
+// sentinel-gated retry (F13 attempt 2, ADR-0016): up to
+// oneShotMaxAttempts total attempts, each a fresh dial/session/
+// correlation id via runOneShotAttempt, retrying IFF the attempt's
+// precondition holds (canRetryAttempt, evaluated after teardown
+// drain) AND attempt < oneShotMaxAttempts AND ctx.Err() == nil. The
+// caller's semaphore slot — acquired by run / RunPowerShell5WithInput
+// before runOneShot and released by their defers — is HELD across
+// the whole loop: never re-acquired between attempts (with
+// MaxSessions=1 a re-acquire would deadlock against itself), so slot
+// release happens exactly once, on the final exit, in the caller.
+// Success on any attempt returns through the normal envelope path,
+// indistinguishable to callers except timing; the error surfaced
+// after exhaustion is the LAST attempt's abort/delivery error, with
+// errors.Is chains unchanged. Each stalled attempt may leave one
+// parked pre-Create powershell.exe husk on the target (session.Close
+// does not kill the remote process; pre-existing F06 orphan hygiene,
+// see ADR-0016): worst case one leaked husk per retried attempt.
+//
+// This loop is the ONLY retry layer for the one-shot path: no
+// pacing/framing change, no runner/envelope duplication. The
+// persistent REPL transport (session.go) is untouched and never
+// reaches this code.
+func (c *Client) runOneShot(ctx context.Context, script, secret string) (string, string, error) {
+	for attempt := 1; ; attempt++ {
+		out := c.runOneShotAttempt(ctx, script, secret, attempt)
+		if out.err == nil {
+			return out.stdout, out.stderr, nil
+		}
+		if !out.retryable || attempt >= oneShotMaxAttempts || ctx.Err() != nil {
+			return out.stdout, out.stderr, out.err
+		}
+		tflog.Debug(ctx, "One-shot attempt parked before EOF sentinel; retrying on a fresh connection", map[string]interface{}{
+			"attempt":      attempt,
+			"next_attempt": attempt + 1,
+			"max_attempts": oneShotMaxAttempts,
+			"correlation":  out.corrID,
+			"eof_token":    oneShotEOFUnconfirmed,
+		})
+	}
+}
+
+// runOneShotAttempt dials a fresh SSH connection, opens a session running the
 // fixed one-shot bootstrap command with the script piped on stdin, and
 // returns its stdout/stderr. Used when no pwsh.exe is available for the
 // persistent session. When ctx carries an idle budget (see
 // iisOneShotIdleTimeout, set only by the IIS envelope runners) a silent
 // peer is aborted through the same session.Close + grace path as ctx
-// expiry, with a DeadlineExceeded-derived error.
-func (c *Client) runOneShot(ctx context.Context, script, secret string) (string, string, error) {
+// expiry, with a DeadlineExceeded-derived error. attempt (1-based)
+// only labels errors (attempt N/oneShotMaxAttempts) and evaluates
+// nothing: the retry decision itself lives in runOneShot +
+// canRetryAttempt. The deferred session/client closes run at this
+// function's return, so between attempts the failed attempt's
+// connection is explicitly torn down before the next dial.
+func (c *Client) runOneShotAttempt(ctx context.Context, script, secret string, attempt int) oneShotAttemptOutcome {
 	client, localAddr, err := c.dial(ctx)
 	if err != nil {
-		return "", "", err
+		return oneShotAttemptOutcome{err: err}
 	}
 	defer func() { _ = client.Close() }()
 	// Render the management-path placeholder with this connection's own
@@ -988,7 +1295,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 
 	session, err := client.NewSession()
 	if err != nil {
-		return "", "", fmt.Errorf("winclient: new ssh session: %w", err)
+		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: new ssh session: %w", err)}
 	}
 	defer func() { _ = session.Close() }()
 
@@ -1036,6 +1343,14 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		stdoutW = &probeWriter{buf: &stdout, probe: probe, activity: activity}
 		stderrW = &probeWriter{buf: &stderr, probe: probe, activity: activity}
 	}
+	// Streaming sentinel/stdout latches (F14, ADR-0016): outermost
+	// writers, so the safety proof latches at receipt — before the
+	// capped tail/probe plumbing, and independently of whether the
+	// buffers are ever readable on an abort path. Forwarding is
+	// unchanged (byte counts, activity signals, diagnostics).
+	latches := newOneShotStreamLatches()
+	stdoutW = &latchWriter{next: stdoutW, latches: latches}
+	stderrW = &latchWriter{next: stderrW, latches: latches, stderrStream: true}
 	session.Stdout = stdoutW
 	session.Stderr = stderrW
 	// F06 (#615): deliver stdin over an explicit StdinPipe instead of
@@ -1054,7 +1369,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	// Secrets still travel only on stdin, after the terminator.
 	stdinPipe, err := session.StdinPipe()
 	if err != nil {
-		return "", "", fmt.Errorf("winclient: one-shot stdin pipe: %w", err)
+		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: one-shot stdin pipe: %w", err)}
 	}
 	payload := composeOneShotStdin(script, secret)
 
@@ -1070,7 +1385,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	// between chunks; started gates the writer on the exec request
 	// being accepted (channel data must not precede it). stdinDone is
 	// buffered so the writer goroutine can never block on exit, even
-	// when runOneShot has already returned via the grace path.
+	// when runOneShotAttempt has already returned via the grace path.
 	stopStdin := make(chan struct{})
 	// closeStopStdin fires the stop exactly once: abort() and the
 	// Start-error path below both need it (a failed Start never closes
@@ -1112,44 +1427,89 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		idleC = idleTimer.C
 	}
 
+	// Writer outcome, recorded by the main loop below as stdinDone
+	// reports arrive (and by the done-nil branch's grace wait). Only
+	// this goroutine touches the vars; abort() runs in it too.
+	writerReported := false
+	var writerErr error
+	// retryableAttempt is set by abort() after teardown drain (see
+	// evalRetry) and read by the loop cases that return through it.
+	retryableAttempt := false
+	// evalRetry evaluates the retry precondition at the last safe
+	// moment: after abort()'s teardown drain (or grace expiry), so a
+	// sentinel/stdout byte still in flight at abort time has latched
+	// before the decision. A writer result already buffered in
+	// stdinDone but not yet received by the loop (both channels ready
+	// when a watchdog fired) is drained non-blockingly first — a
+	// completed writer must not be misread as unreported. Any doubt
+	// (unreported/failed writer, latched stream, wrong failure kind)
+	// fails safe: canRetryAttempt returns false.
+	evalRetry := func(kind oneShotFailKind) bool {
+		if !writerReported {
+			select {
+			case werr := <-stdinDone:
+				writerReported = true
+				writerErr = werr
+			default:
+			}
+		}
+		return latches.canRetryAttempt(kind, writerReported, writerErr)
+	}
+	// tokenFor derives the attribution token: latch first (correct on
+	// every path, grace expiry included), post-hoc buffer scan only
+	// when the caller guarantees buffer stability.
+	tokenFor := func(buffersReadable bool) string {
+		if buffersReadable {
+			return latches.token(stderr.String(), true)
+		}
+		return latches.token("", false)
+	}
+	ret := func(o, se string, err error) oneShotAttemptOutcome {
+		return oneShotAttemptOutcome{stdout: o, stderr: se, err: err, corrID: corrID}
+	}
+
 	// abort tears the per-call session down exactly as the ctx.Done path
 	// always has (session.Close, then a bounded grace wait) and reports
-	// err. It is shared by ctx expiry and watchdog expiry so both surface
-	// identically downstream (a DeadlineExceeded-derived error maps to
-	// EnvelopeStageTimeout in runEnvelope, probe context intact). No
-	// replay happens here or in callers: a timed-out write's outcome is
-	// unknown and must not be retried (reads keep their F15 retry).
-	abort := func(err error) (string, string, error) {
+	// err. It is shared by ctx expiry and both watchdog expiries so all
+	// surface identically downstream (a DeadlineExceeded-derived error
+	// maps to EnvelopeStageTimeout in runEnvelope, probe context
+	// intact). Replay happens ONLY through runOneShot's loop and ONLY
+	// when evalRetry's precondition holds after teardown (kind, writer
+	// completion, and both latches rechecked there; the loop adds the
+	// attempt bound and ctx liveness): a timed-out write whose outcome
+	// is unknown (sentinel or stdout latched — the script may have
+	// run) is never retried, preserving the unknown-outcome no-replay
+	// semantics for exactly those cases (reads keep their F15 retry).
+	abort := func(err error, kind oneShotFailKind) (string, string, error) {
 		// Correlation + EOF-confirmation attribution (F06/F13, #615):
 		// every abort — ctx expiry or idle watchdog — names the
 		// per-call correlation id, so the lab can match this call to
 		// leftover marker files (tfbootstrap-<corr>-<pid>.marker) and
 		// leftover powershell.exe processes after a watchdog abort.
-		// Beside it, the eof-confirmed/eof-unconfirmed token (see
-		// oneShotEOFToken) attributes whether the remote bootstrap
-		// got past ReadToEnd before the abort: the flag reflects
-		// reality at abort time — a confirmed call may have been
-		// legitimately executing its script — and is never a safety
-		// claim or a retry gate. The session is closed here
-		// (unchanged): session.Close asks the server to terminate the
-		// channel, and the deferred client/session closes above
+		// Beside it, the eof-confirmed/eof-unconfirmed token attributes
+		// whether the remote bootstrap got past ReadToEnd before the
+		// abort: the flag reflects reality at abort time — a confirmed
+		// call may have been legitimately executing its script. The
+		// token TEXT is attribution; the retry SAFETY decision reads
+		// the streaming latches (evalRetry below), never this text and
+		// never a post-hoc buffer scan (F14). The session is closed
+		// here (unchanged): session.Close asks the server to terminate
+		// the channel, and the deferred client/session closes above
 		// remain the backstop — abort never leaves the session open.
 		//
-		// The sentinel scan is deliberately buffered/post-hoc: it
-		// runs only after session teardown below has synchronised
-		// with the session's stdout/stderr copy goroutines (the done
-		// receive — the same point finish may read the buffers), so
-		// the captured stderr it scans is stable and complete up to
-		// the drain. Streaming detection (acting on the sentinel
-		// mid-call) is unnecessary for attribution after the fact and
-		// would add concurrent writer state to this path; it becomes
-		// a concern only if a future attempt gates a safe retry on
-		// the token while the call is still live.
+		// The latch is evaluated only after the teardown below
+		// synchronises with the session's copy goroutines (the done
+		// receive — the same point finish may read the buffers), or
+		// after grace expiry where the latch (atomic, fed at receipt
+		// by the still-running copy goroutine) remains the only safe
+		// source. That post-teardown recheck is what makes
+		// latch-absent a proof at decision time rather than at
+		// watchdog-fire time.
 		// Halt a pacing stdin writer between chunks (F06 attempt 2):
 		// it also owns the single pipe Close on its own exit paths, so
 		// abort never closes the pipe itself. A writer blocked inside
 		// a channel Write is released by the session/connection
-		// teardown below and by runOneShot's deferred closes; its
+		// teardown below and by runOneShotAttempt's deferred closes; its
 		// result goes to the buffered stdinDone, never to the buffers
 		// read here, so no new race opens on this path.
 		closeStopStdin()
@@ -1175,30 +1535,102 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		select {
 		case <-done: //nolint:errcheck // receive synchronises with the copy goroutines; the value is intentionally discarded
 			// Copy goroutines have finished (see above), so the
-			// captured stderr is stable to scan for the sentinel.
-			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), err)
+			// captured stderr is stable and the latch is final:
+			// evaluate the precondition now (post-teardown recheck).
+			retryableAttempt = evalRetry(kind)
+			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s, attempt %d/%d): %w", corrID, tokenFor(true), attempt, oneShotMaxAttempts, err)
 			return finish(err)
 		case <-timer.C:
 			// Grace expiry: the buffers are deliberately not read
-			// (concurrent-write hazard, see above), so the sentinel
-			// cannot be scanned safely here; the token defaults to
-			// eof-unconfirmed, meaning "not confirmed in readable
-			// captured stderr", and the correlation id remains the
-			// orphan-census key on this path.
-			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFUnconfirmed, err)
+			// (concurrent-write hazard, see above). The token and
+			// the precondition both read the streaming latch (F14),
+			// which is safe to consult here — unlike the buffers it
+			// was fed at receipt under atomic/mutex guard — and the
+			// correlation id remains the orphan-census key.
+			retryableAttempt = evalRetry(kind)
+			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s, attempt %d/%d): %w", corrID, tokenFor(false), attempt, oneShotMaxAttempts, err)
 			return "", "", err
+		}
+	}
+
+	// Post-writer delivery watchdog (F13 attempt 2, ADR-0016): armed
+	// when the stdin writer reports success (every payload byte
+	// accepted + CloseWrite/EOF sent) and the sentinel has not
+	// latched yet; fires oneShotDeliveryTimeout later. It is a
+	// pre-sentinel-only guard: at expiry, a latched sentinel OR any
+	// stdout byte disarms it (execution demonstrably reached or may
+	// have reached ScriptBlock::Create) and the call continues under
+	// ctx + idle watchdog alone. Precedence vs the 60s IIS idle
+	// watchdog: the two compose, neither double-teeth — delivery
+	// (15s post-writer, pre-sentinel) fires first for the F13
+	// pre-sentinel park under the production 60s idle budget, while
+	// idle (any-byte silence, armed only by the IIS runners) remains
+	// the only guard for a post-sentinel silent script; in tests
+	// with a shortened idle budget idle may fire first, and both
+	// paths evaluate the identical precondition in abort(). When no
+	// idle budget is armed, delivery is the sole stall detector for
+	// a writer-complete/sentinel-absent park.
+	var deliveryTimer *time.Timer
+	var deliveryC <-chan time.Time
+	defer func() {
+		if deliveryTimer != nil {
+			deliveryTimer.Stop()
+		}
+	}()
+	armDelivery := func() {
+		if deliveryTimer == nil && writerReported && writerErr == nil && !latches.sentinelSeen() {
+			deliveryTimer = time.NewTimer(oneShotDeliveryTimeout)
+			deliveryC = deliveryTimer.C
+		}
+	}
+	disarmDelivery := func() {
+		if deliveryTimer != nil {
+			deliveryTimer.Stop()
+			deliveryTimer = nil
+			deliveryC = nil
 		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return abort(ctx.Err())
+			o, se, aerr := abort(ctx.Err(), oneShotFailContext)
+			out := ret(o, se, aerr)
+			out.retryable = retryableAttempt
+			return out
 		case <-idleC:
 			// Silence for the whole idle budget: the remote is parked
 			// (pre-execution stall or wedged script), not merely slow —
 			// any byte on either stream would have reset this timer.
-			return abort(fmt.Errorf("winclient: one-shot call idle (no remote byte) for %s: %w", idleTimeout, context.DeadlineExceeded))
+			o, se, aerr := abort(fmt.Errorf("winclient: one-shot call idle (no remote byte) for %s: %w", idleTimeout, context.DeadlineExceeded), oneShotFailIdleWatchdog)
+			out := ret(o, se, aerr)
+			out.retryable = retryableAttempt
+			return out
+		case <-deliveryC:
+			// Writer completed oneShotDeliveryTimeout ago with no
+			// sentinel. Bail out through abort() ONLY if neither
+			// latch proves execution may have started; otherwise
+			// disarm permanently for this attempt and let ctx/idle
+			// govern the (possibly legitimately executing) script.
+			deliveryTimer = nil
+			deliveryC = nil
+			if latches.sentinelSeen() || latches.stdoutSeen() {
+				continue
+			}
+			o, se, aerr := abort(fmt.Errorf("winclient: one-shot delivery unconfirmed (no EOF sentinel within %s): %w", oneShotDeliveryTimeout, context.DeadlineExceeded), oneShotFailDeliveryWatchdog)
+			out := ret(o, se, aerr)
+			out.retryable = retryableAttempt
+			return out
+		case werr := <-stdinDone:
+			// Record the writer outcome for the precondition and the
+			// success path, and arm the delivery watchdog on a clean
+			// completion. A writer error alone does not abort here:
+			// existing semantics surface it only once the remote
+			// exits (done case below) or a watchdog/ctx abort fires.
+			writerReported = true
+			writerErr = werr
+			armDelivery()
+			continue
 		case <-activity:
 			// Remote bytes arrived: restart the silence window. The
 			// timer is owned by this goroutine, so the standard
@@ -1210,6 +1642,13 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 				}
 			}
 			idleTimer.Reset(idleTimeout)
+			// Execution proof arriving opportunistically disarms the
+			// delivery watchdog early; the expiry case rechecks the
+			// latches regardless (activity is nil without an idle
+			// budget, so this is only the fast path).
+			if latches.sentinelSeen() || latches.stdoutSeen() {
+				disarmDelivery()
+			}
 			continue
 		case runErr := <-done:
 			if runErr == nil {
@@ -1247,48 +1686,61 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 				// error already explains the failure, and the
 				// ctx/watchdog abort paths above never reach here.
 				// The EOF sentinel plays no part in this success
-				// decision (F13 attempt 1): finish(nil) below stays
-				// gated only on the writer report and the exit
-				// status — the envelope remains the success proof —
-				// and the sentinel token appears solely in this
-				// branch's delivery-failure errors.
-				var werr error
-				reported := false
-				select {
-				case werr = <-stdinDone:
-					reported = true
-				default:
+				// decision: finish(nil) below stays gated only on
+				// the writer report and the exit status — the
+				// envelope remains the success proof — and the
+				// sentinel token appears solely in this branch's
+				// delivery-failure errors. A writer failure here is
+				// NEVER retryable (writerErr != nil fails the
+				// precondition): the remote exited, so the failure
+				// cause is outside the two watchdog kinds.
+				if !writerReported {
+					select {
+					case writerErr = <-stdinDone:
+						writerReported = true
+					default:
+					}
 				}
-				if !reported {
+				if !writerReported {
 					timer := time.NewTimer(oneShotCancelGrace)
 					select {
-					case werr = <-stdinDone:
+					case writerErr = <-stdinDone:
+						writerReported = true
 						timer.Stop()
 					case <-ctx.Done():
 						timer.Stop()
 						closeStopStdin()
-						// Buffer-stable sentinel scan (Wait already
-						// returned above): see abort()'s attribution
-						// comment. Text only — ctx.Err() still wraps.
-						return finish(fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), ctx.Err()))
+						// Buffer-stable token (Wait already returned
+						// above; latch wins): see abort()'s
+						// attribution comment. Text only — ctx.Err()
+						// still wraps, and kind is context (never
+						// retried).
+						o, se, ferr := finish(fmt.Errorf("winclient: one-shot aborted (correlation %s, %s, attempt %d/%d): %w", corrID, tokenFor(true), attempt, oneShotMaxAttempts, ctx.Err()))
+						return ret(o, se, ferr)
 					case <-timer.C:
 						closeStopStdin()
-						return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s): writer did not report within %s (delivery unconfirmed after remote exit 0): %w", corrID, oneShotEOFToken(stderr.String()), oneShotCancelGrace, context.DeadlineExceeded))
+						o, se, ferr := finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s, attempt %d/%d): writer did not report within %s (delivery unconfirmed after remote exit 0): %w", corrID, tokenFor(true), attempt, oneShotMaxAttempts, oneShotCancelGrace, context.DeadlineExceeded))
+						return ret(o, se, ferr)
 					}
 				}
-				if werr != nil {
-					return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), werr))
+				if writerErr != nil {
+					o, se, ferr := finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s, attempt %d/%d): %w", corrID, tokenFor(true), attempt, oneShotMaxAttempts, writerErr))
+					return ret(o, se, ferr)
 				}
-				return finish(nil)
+				o, se, ferr := finish(nil)
+				return ret(o, se, ferr)
 			}
 			if runErr != nil {
 				var exitErr *ssh.ExitError
 				if errors.As(runErr, &exitErr) {
-					return finish(fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus()))
+					o, se, ferr := finish(fmt.Errorf("winclient: powershell exited with code %d", exitErr.ExitStatus()))
+					return ret(o, se, ferr)
 				}
-				return finish(fmt.Errorf("winclient: powershell run: %w", runErr))
+				o, se, ferr := finish(fmt.Errorf("winclient: powershell run: %w", runErr))
+				return ret(o, se, ferr)
 			}
-			return finish(nil)
+			o, se, ferr := finish(nil)
+			return ret(o, se, ferr)
 		}
 	}
 }

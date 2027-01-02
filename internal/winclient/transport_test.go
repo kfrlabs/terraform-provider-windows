@@ -1915,6 +1915,12 @@ func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
 		t.Fatalf("err = %v, want the eof-unconfirmed attribution token (no sentinel was emitted)", err)
 	}
+	// Attempt 2 (#615): a writer failure is never retryable (the
+	// precondition requires a cleanly completed writer) — exactly
+	// one session must have been dialled despite the delivery error.
+	if got := srv.Connections(); got != 1 {
+		t.Fatalf("server saw %d connections, want 1 (no retry on writer error)", got)
+	}
 	t.Logf("undelivered-payload error: %v", err)
 }
 
@@ -2782,8 +2788,14 @@ func TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline(t *testing.T)
 	if elapsed >= callerTimeout/2 {
 		t.Errorf("watchdog abort took %v, want well before the %v caller deadline", elapsed, callerTimeout)
 	}
-	if got := eerr.Context["bytes_before_stall"]; got != "11" {
-		t.Errorf("bytes_before_stall = %q, want 11 (the CLIXML prologue bytes must survive the abort in the probe)", got)
+	// Attempt 2 (#615): the idle abort is retryable (writer complete,
+	// no sentinel/stdout latched), so the silent server is attempted
+	// oneShotMaxAttempts times — each attempt's 11-byte CLIXML
+	// prologue lands in the shared timing probe (11 x 3 = 33). The
+	// probe-total-across-attempts semantics is the honest one: it
+	// counts every remote byte observed during the call.
+	if got := eerr.Context["bytes_before_stall"]; got != "33" {
+		t.Errorf("bytes_before_stall = %q, want 33 (11-byte CLIXML prologue per attempt x %d attempts, surviving in the probe)", got, oneShotMaxAttempts)
 	}
 	ttfb, err := strconv.Atoi(eerr.Context["time_to_first_byte_ms"])
 	if err != nil {
@@ -3030,10 +3042,15 @@ func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
 // MaxSessions=1, a first one-shot call aborted by the idle watchdog
 // (silent server) must release its semaphore slot (deferred release in
 // RunPowerShell5WithInput) so the NEXT call on the same client can
-// acquire and run. The test server hangs only the first session
-// (oneShotHangFirstSessions) and serves the canned response afterwards,
-// so a leaked slot shows up as the second call blocking in acquire
-// until its own ctx expires instead of succeeding promptly.
+// acquire and run. Attempt-2 semantics (#615): the first call's idle
+// abort is retryable (writer complete, no sentinel/stdout latched),
+// so the server hangs the first oneShotMaxAttempts sessions — the
+// first call exhausts its bounded retry and surfaces the last
+// attempt's abort — and serves the canned response afterwards, so a
+// leaked slot shows up as the second call blocking in acquire until
+// its own ctx expires instead of succeeding promptly. The slot is
+// held across all attempts of the first call and released exactly
+// once, at its final exit.
 func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 	noAgent(t)
 	keyPEM, pub, _ := newClientKeypair(t)
@@ -3041,7 +3058,7 @@ func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 		authorizedKey: pub, oneShot: true,
 		stdout:                   "second-call-ok",
 		oneShotHangUntilClose:    true,
-		oneShotHangFirstSessions: 1,
+		oneShotHangFirstSessions: oneShotMaxAttempts,
 		oneShotHangPrefix:        "#< CLIXML\r\n",
 	})
 
@@ -3083,8 +3100,9 @@ func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("second call took %v, want prompt completion (slot released by the abort)", elapsed)
 	}
-	if got := len(srv.Requests()); got != 2 {
-		t.Errorf("server recorded %d one-shot requests, want 2 (both calls reached the server)", got)
+	// 3 retry-exhausted attempts of the first call + the second call.
+	if got := len(srv.Requests()); got != oneShotMaxAttempts+1 {
+		t.Errorf("server recorded %d one-shot requests, want %d (%d exhausted attempts + second call)", got, oneShotMaxAttempts+1, oneShotMaxAttempts)
 	}
 	t.Logf("second call after watchdog abort completed in %v", time.Since(start))
 }
@@ -3144,6 +3162,11 @@ func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
 	// the errors.Is contract).
 	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
 		t.Errorf("ctx-cancel abort error must report eof-unconfirmed, got %q", err.Error())
+	}
+	// Attempt 2 (#615): a dead ctx blocks the retry precondition
+	// outright — exactly one session must have been dialled.
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want 1 (no retry on ctx cancel)", got)
 	}
 	t.Logf("ctx-cancel abort attribution: %v", err)
 }
@@ -3264,6 +3287,194 @@ func TestOneShotSuccessCarriesEOFSentinelOnStderrOnly(t *testing.T) {
 	if got := len(srv.Requests()); got != 1 {
 		t.Errorf("server recorded %d one-shot requests, want 1 (the call ran end to end)", got)
 	}
+}
+
+// shortenOneShotDeliveryTimeout shrinks the per-attempt post-writer
+// delivery watchdog for one test (the var seam mirroring
+// replMaxRetainedBytes) and restores the production 15s afterwards.
+func shortenOneShotDeliveryTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := oneShotDeliveryTimeout
+	oneShotDeliveryTimeout = d
+	t.Cleanup(func() { oneShotDeliveryTimeout = old })
+}
+
+// Sentinel-gated bounded retry (F13 attempt 2, ADR-0016): the first
+// session accepts every stdin byte + EOF, emits only the CLIXML
+// prologue, and never produces the EOF sentinel (the pre-sentinel
+// park mirror). With no idle budget armed, the post-writer delivery
+// watchdog (shortened via the var seam) must fire, the precondition
+// (writerOK && !sentinel && !stdout && ctx alive) must pass after
+// teardown, and the retry on a fresh connection must succeed —
+// exactly 2 dialled sessions, indistinguishable from a one-shot
+// success to the caller. MaxSessions=1 also proves the semaphore
+// slot is held across attempts (a re-acquire would deadlock).
+func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 300*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("pre-sentinel stall must be transparently retried to success, got: %v", err)
+	}
+	if !strings.Contains(stdout, "retry-ok") {
+		t.Errorf("stdout = %q, want the successful retry's canned response", stdout)
+	}
+	if got := srv.Connections(); got != 2 {
+		t.Errorf("server saw %d connections, want exactly 2 (stalled attempt + one retry)", got)
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("elapsed %v: the shortened 300ms delivery watchdog did not actually wait out its window on the stalled attempt", elapsed)
+	}
+	t.Logf("pre-sentinel stall retried to success after %v", elapsed)
+}
+
+// Retry exhaustion (F13 attempt 2): every session parks
+// pre-sentinel, so the call must dial exactly oneShotMaxAttempts
+// sessions and surface the LAST attempt's delivery-watchdog abort —
+// DeadlineExceeded-wrapping, carrying that attempt's correlation id,
+// the latch-derived eof-unconfirmed token, and the attempt count —
+// each attempt bounded by the shortened delivery watchdog (no idle
+// budget armed: delivery is the only stall detector here).
+func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("hang-on-every-session call must exhaust the bounded retry and fail, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exhausted abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "correlation os-", "eof-unconfirmed", "attempt 3/3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("exhausted abort error %q must contain %q (last attempt's corr/token/attempt attribution)", err.Error(), want)
+		}
+	}
+	if got := srv.Connections(); got != oneShotMaxAttempts {
+		t.Errorf("server saw %d connections, want exactly %d (maxAttempts, no more)", got, oneShotMaxAttempts)
+	}
+	if elapsed < 600*time.Millisecond {
+		t.Errorf("elapsed %v: 3 attempts x 250ms delivery watchdog did not elapse", elapsed)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("elapsed %v: exhausted call must stay bounded near 3 x (delivery + teardown)", elapsed)
+	}
+	t.Logf("exhausted delivery abort: %v (elapsed %v)", err, elapsed)
+}
+
+// No retry after the sentinel (F13 attempt 2 precondition): the
+// mirror emits the EOF sentinel at its simulated post-ReadToEnd
+// point and then hangs — ScriptBlock::Create may have been reached,
+// so the failure is unknown-outcome and must NEVER be replayed. The
+// shortened delivery watchdog fires first but disarms on the latched
+// sentinel; the idle budget then aborts, and the latched sentinel
+// blocks the retry: exactly 1 dialled session, token eof-confirmed
+// from the latch.
+func TestOneShotNoRetryAfterSentinelHang(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose:    true,
+		oneShotEmitEOFSentinel:   true,
+		oneShotHangFirstSessions: 0,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 600*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("hang-after-sentinel call must abort, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("hang-after-sentinel abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "eof-confirmed") || strings.Contains(err.Error(), "eof-unconfirmed") {
+		t.Errorf("hang-after-sentinel abort must report eof-confirmed (latched sentinel), got %q", err.Error())
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (sentinel latched: script may have executed, no retry)", got)
+	}
+	t.Logf("hang-after-sentinel abort (no retry): %v", err)
+}
+
+// No retry when stdout was seen (F13 attempt 2 precondition): the
+// mirror emits progress on stdout (which only a running script —
+// past ScriptBlock::Create — can produce) and then hangs, never
+// emitting the sentinel. The delivery watchdog disarms on the
+// stdout latch; the idle abort that follows must not retry:
+// exactly 1 dialled session.
+func TestOneShotNoRetryWhenStdoutSeenHang(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose:   true,
+		oneShotHangPrefix:       "#< CLIXML\r\n",
+		oneShotHangStdoutPrefix: "progress-before-hang\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 600*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("stdout-seen hang must abort, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("stdout-seen abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (stdout seen: script may have executed, no retry)", got)
+	}
+	t.Logf("stdout-seen hang abort (no retry): %v", err)
 }
 
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must
