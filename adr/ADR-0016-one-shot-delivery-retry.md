@@ -131,8 +131,8 @@ Inside `runOneShot` only (persistent REPL untouched), per attempt:
    cancelled while the loop sleeps between attempts returns the
    previous attempt's outcome with its error chain intact.
 4. **Full-jitter exponential backoff between attempts (F15)**: before
-   attempt k≥2, sleep Uniform[0, min(20s, 5s·2^(k−2))] — attempt 2
-   [0,5s], attempt 3 [0,10s], attempts 4 and 5 [0,20s] — drawn from
+   attempt k≥2, sleep Uniform[0, min(20s, 5s·2^(k−2))) — attempt 2
+   [0,5s), attempt 3 [0,10s), attempts 4 and 5 [0,20s) — drawn from
    `crypto/rand` behind the `oneShotRetryBackoff` var seam (tests pin
    it deterministically; production bounds are pinned in
    `TestOneShotRetryBackoffBounds`). The wait is a timer selecting on
