@@ -236,6 +236,124 @@ func TestOneShotBootstrapEOFBeforeTerminatorThrows(t *testing.T) {
 	}
 }
 
+// TestOneShotBootstrapEOFSentinelShape is the source-shape pin for the
+// F13 delivery-confirmation sentinel and the after-decode marker phase
+// (#615 resume attempt 1; F13 options 1+2 attribution/diagnostic step).
+// As with TestOneShotBootstrapEOFBeforeTerminatorThrows, the real
+// bootstrap runs only inside Windows powershell.exe, so no pure-Go test
+// can execute it on the lab shapes: asserting the sentinel's emission
+// point, stream and uniqueness, and the after-decode phase ordering, is
+// the strongest guard this side offers (parse validity of the new
+// bootstrap bytes is covered by the psparse corpus entries for both
+// bootstraps; the lab ladder is the validator for real surfacing).
+//
+// Pinned contract:
+//   - BOTH bootstraps emit exactly one oneShotEOFSentinel line, via
+//     [Console]::Error.WriteLine (stderr channel — never stdout, where
+//     the JSON envelope lives), try/catch-guarded, strictly after
+//     ReadToEnd and strictly before ScriptBlock::Create.
+//   - The marker variant (only) writes 'after-decode' after the
+//     FromBase64String decode and before ReadToEnd, so a husk parked at
+//     after-decode formally localises the stall to ReadToEnd, never to
+//     decode. The const bootstrap carries no marker writes at all.
+func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
+	// Common prefix of both variants' guarded sentinel statements (the
+	// const bootstrap spells the empty catch `{ }`, the marker variant
+	// `{}` — each matching its sibling lines).
+	sentinelLine := "try { [Console]::Error.WriteLine('" + oneShotEOFSentinel + "') }"
+	bootstraps := []struct {
+		name   string
+		script string
+	}{
+		{"oneShotBootstrap", oneShotBootstrap},
+		{"oneShotBootstrapWithMarkers", oneShotBootstrapWithMarkers("os-abc123-1")},
+	}
+	for _, tc := range bootstraps {
+		t.Run(tc.name, func(t *testing.T) {
+			readToEnd := strings.Index(tc.script, "$__wcSecret=[Console]::In.ReadToEnd()")
+			sentinel := strings.Index(tc.script, sentinelLine)
+			create := strings.Index(tc.script, "[ScriptBlock]::Create($code)")
+			for _, anchor := range []struct {
+				name string
+				idx  int
+			}{{"ReadToEnd", readToEnd}, {"EOF sentinel line", sentinel}, {"ScriptBlock::Create", create}} {
+				if anchor.idx < 0 {
+					t.Fatalf("%s missing %s anchor in:\n%s", tc.name, anchor.name, tc.script)
+				}
+			}
+			if !(readToEnd < sentinel && sentinel < create) {
+				t.Errorf("%s sentinel must sit after ReadToEnd (%d) and before ScriptBlock::Create (%d), got sentinel idx %d", tc.name, readToEnd, sentinel, create)
+			}
+			if n := strings.Count(tc.script, oneShotEOFSentinel); n != 1 {
+				t.Errorf("%s emits the EOF sentinel %d times, want exactly 1", tc.name, n)
+			}
+			if strings.Contains(tc.script, "[Console]::Out.WriteLine('"+oneShotEOFSentinel) {
+				t.Errorf("%s writes the EOF sentinel to stdout ([Console]::Out), where it would pollute the JSON envelope; want [Console]::Error (stderr)", tc.name)
+			}
+		})
+	}
+
+	// Marker-only after-decode phase, in full protocol order.
+	marker := oneShotBootstrapWithMarkers("os-abc123-1")
+	anchors := []struct {
+		name string
+		idx  int
+	}{
+		{"decode", strings.Index(marker, "[Convert]::FromBase64String($b64)")},
+		{"after-decode marker", strings.Index(marker, "try { Write-BootstrapMarker 'after-decode' } catch {}")},
+		{"ReadToEnd", strings.Index(marker, "$__wcSecret=[Console]::In.ReadToEnd()")},
+	}
+	for _, a := range anchors {
+		if a.idx < 0 {
+			t.Fatalf("marker bootstrap missing %s anchor in:\n%s", a.name, marker)
+		}
+	}
+	if !(anchors[0].idx < anchors[1].idx && anchors[1].idx < anchors[2].idx) {
+		t.Errorf("after-decode must sit between decode (%d) and ReadToEnd (%d), got idx %d", anchors[0].idx, anchors[2].idx, anchors[1].idx)
+	}
+	phases := []string{"'entry'", "'after-readline'", "'after-decode'", "'after-readtoend'", "'before-create'", "'after-create'"}
+	prev := -1
+	for _, p := range phases {
+		idx := strings.Index(marker, "Write-BootstrapMarker "+p)
+		if idx < 0 {
+			t.Fatalf("marker bootstrap missing phase %s in:\n%s", p, marker)
+		}
+		if idx <= prev {
+			t.Errorf("phase %s out of order (idx %d <= prev %d) in:\n%s", p, idx, prev, marker)
+		}
+		prev = idx
+	}
+	if strings.Contains(oneShotBootstrap, "after-decode") || strings.Contains(oneShotBootstrap, "Write-BootstrapMarker") {
+		t.Errorf("const bootstrap must stay marker-free (after-decode is diagnostic-variant only):\n%s", oneShotBootstrap)
+	}
+}
+
+// TestOneShotEOFToken pins the abort/delivery attribution token text
+// (F13 attempt 1): the sentinel anywhere in captured stderr classifies
+// eof-confirmed; its absence — including empty stderr, the F13
+// pre-sentinel park — classifies eof-unconfirmed. The literals here pin
+// the surfaced error text (corpus/README greps match it), independent of
+// the const values the helper returns.
+func TestOneShotEOFToken(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		want   string
+	}{
+		{"empty stderr", "", "eof-unconfirmed"},
+		{"clixml prologue only", "#< CLIXML\r\n", "eof-unconfirmed"},
+		{"sentinel line", oneShotEOFSentinel + "\n", "eof-confirmed"},
+		{"sentinel among warnings", "warn one\r\n" + oneShotEOFSentinel + "\r\nwarn two\n", "eof-confirmed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := oneShotEOFToken(tc.stderr); got != tc.want {
+				t.Errorf("oneShotEOFToken(%q) = %q, want %q", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestExtractLastJSONLinePreservesNonASCII pins the Go half of the #102 fix:
 // once the remote host emits UTF-8, the envelope must reach encoding/json
 // byte-for-byte. extractLastJSONLine only picks and trims lines, it never

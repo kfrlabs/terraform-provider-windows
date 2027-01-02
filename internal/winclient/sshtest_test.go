@@ -104,6 +104,16 @@ type testServerOptions struct {
 	// without the test server cleanup waiting out a sleep.
 	oneShotHangUntilClose bool
 
+	// oneShotEmitEOFSentinel, when true in one-shot mode, writes the
+	// oneShotEOFSentinel line to stderr at the simulated post-ReadToEnd
+	// point (immediately after the mirror's remainder ReadAll returns,
+	// before serving or hanging), modelling the real bootstraps'
+	// [Console]::Error.WriteLine sentinel (F13 option 1 attribution
+	// step, #615 resume attempt 1). Default off preserves the historical
+	// canned stderr shapes (e.g. the 11-byte CLIXML hang-prologue byte
+	// counts some watchdog tests pin).
+	oneShotEmitEOFSentinel bool
+
 	// oneShotHangFirstSessions, when > 0, limits the hang-until-close
 	// behaviour to the first N one-shot sessions; later sessions serve
 	// the canned response normally. Zero keeps the historical
@@ -487,7 +497,12 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 // terminator, then the raw stdin remainder, serves the canned response
 // once, and exits with the canned status. EOF before the terminator
 // records no request and serves nothing, mirroring the bootstrap's
-// throw-on-null guard (a truncated script must never execute).
+// throw-on-null guard (a truncated script must never execute). With
+// oneShotEmitEOFSentinel set it also writes the EOF-confirmation
+// sentinel to stderr at the simulated post-ReadToEnd point (right after
+// the remainder ReadAll returns). It simulates no marker files — the
+// marker variant's file writes (including the after-decode phase) have
+// no mirror equivalent and are pinned at source-shape level only.
 func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts testServerOptions) {
 	if opts.oneShotExitEarly {
 		// Remote died before consuming stdin: exit 0 without reading a
@@ -512,6 +527,13 @@ func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts
 		scriptB64.WriteString(trimmed)
 	}
 	remainder, _ := io.ReadAll(in)
+
+	if opts.oneShotEmitEOFSentinel {
+		// Simulated post-ReadToEnd point: the real bootstraps emit
+		// the sentinel here (after ReadToEnd returns, before
+		// ScriptBlock::Create) on stderr — never on stdout.
+		_, _ = fmt.Fprintf(ch.Stderr(), "%s\n", oneShotEOFSentinel)
+	}
 
 	s.mu.Lock()
 	s.requests = append(s.requests, testRequest{

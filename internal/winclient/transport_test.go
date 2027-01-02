@@ -1908,6 +1908,13 @@ func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	if !strings.Contains(err.Error(), "stdin delivery (correlation os-") {
 		t.Fatalf("err = %v, want the delivery wrap to name the correlation id (client.go stdin-delivery wrap; orphan-census attribution)", err)
 	}
+	// F13 attempt 1: the early-exit server never emits the EOF sentinel
+	// (it dies before the simulated post-ReadToEnd point), so the
+	// delivery-failure wrap must classify eof-unconfirmed beside the
+	// correlation id.
+	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
+		t.Fatalf("err = %v, want the eof-unconfirmed attribution token (no sentinel was emitted)", err)
+	}
 	t.Logf("undelivered-payload error: %v", err)
 }
 
@@ -2887,7 +2894,7 @@ func TestOneShotNoIdleBudgetSilentGapsUnaffected(t *testing.T) {
 // Bootstrap sub-phase markers (F06, #615 deep-dive): env-gated
 // (WINDOWS_BOOTSTRAP_MARKERS=1/true). Disabled must keep the const
 // bootstrap byte-identical (zero marker writes, unchanged behaviour);
-// enabled renders the marker variant with all five sub-phase sites in
+// enabled renders the marker variant with all six sub-phase sites in
 // protocol order and the per-call correlation id psQuote'd in.
 func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	t.Setenv(oneShotBootstrapMarkersEnv, "")
@@ -2913,7 +2920,7 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	if !strings.Contains(script, psQuote("os-abc123-1")) {
 		t.Errorf("marker bootstrap must carry the correlation id via psQuote, got:\n%s", script)
 	}
-	phases := []string{"'entry'", "'after-readline'", "'after-readtoend'", "'before-create'", "'after-create'"}
+	phases := []string{"'entry'", "'after-readline'", "'after-decode'", "'after-readtoend'", "'before-create'", "'after-create'"}
 	prev := -1
 	for _, p := range phases {
 		idx := strings.Index(script, "Write-BootstrapMarker "+p)
@@ -2947,8 +2954,11 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	}
 	// Marker sites sit at the right protocol points: entry before the
 	// framing loop, after-readline after the loop (terminator consumed,
-	// full script accumulated), after-readtoend before the stdin
-	// rebind, create markers straddling ScriptBlock::Create.
+	// full script accumulated), after-decode after the base64 decode
+	// and before ReadToEnd (F13 option-2 granularity: a last phase of
+	// after-decode parks in ReadToEnd, never in decode), after-readtoend
+	// before the stdin rebind, create markers straddling
+	// ScriptBlock::Create.
 	readLine := strings.Index(script, "$ln=[Console]::In.ReadLine()")
 	entry := strings.Index(script, "Write-BootstrapMarker 'entry'")
 	if entry > readLine {
@@ -2958,6 +2968,12 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	afterReadline := strings.Index(script, "Write-BootstrapMarker 'after-readline'")
 	if afterReadline < accum {
 		t.Errorf("'after-readline' marker must follow the framing loop accumulation (after=%d accum=%d)", afterReadline, accum)
+	}
+	decode := strings.Index(script, "[Convert]::FromBase64String($b64)")
+	afterDecode := strings.Index(script, "Write-BootstrapMarker 'after-decode'")
+	readToEnd := strings.Index(script, "$__wcSecret=[Console]::In.ReadToEnd()")
+	if !(decode < afterDecode && afterDecode < readToEnd) {
+		t.Errorf("'after-decode' marker must sit between decode (%d) and ReadToEnd (%d), got idx %d", decode, readToEnd, afterDecode)
 	}
 	create := strings.Index(script, "[ScriptBlock]::Create($code)")
 	before := strings.Index(script, "Write-BootstrapMarker 'before-create'")
@@ -3123,6 +3139,124 @@ func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
 		t.Errorf("ctx-cancel abort error must carry the correlation id, got %q", err.Error())
 	}
 	t.Logf("ctx-cancel abort attribution: %v", err)
+}
+
+// EOF-confirmation attribution on abort (F13 option 1, #615 resume
+// attempt 1): the idle watchdog aborts a silent one-shot call, and the
+// abort error must say whether the remote bootstrap got past ReadToEnd.
+// The sshtest mirror models the two F13 shapes at its simulated
+// post-ReadToEnd point: hang-before-sentinel = the mirror never emits
+// the sentinel (the real bootstrap parked in ReadToEnd) →
+// eof-unconfirmed; hang-after-sentinel = the mirror emits the sentinel
+// at that point, then hangs (the real bootstrap past ReadToEnd,
+// legitimately executing or parked in the script) → eof-confirmed.
+// Honest limit: the mirror writes the sentinel itself instead of
+// executing the real [Console]::Error.WriteLine bootstrap — that
+// surfacing on a real Win32-OpenSSH stderr channel is pinned at
+// source-shape level (TestOneShotBootstrapEOFSentinelShape + psparse
+// corpus) and validated by the lab ladder, never by this tier.
+func TestOneShotWatchdogAbortReportsEOFAttribution(t *testing.T) {
+	cases := []struct {
+		name         string
+		emitSentinel bool
+		hangPrefix   string
+		wantToken    string
+		otherToken   string
+	}{
+		{
+			name:         "hang before sentinel reports eof-unconfirmed",
+			emitSentinel: false,
+			hangPrefix:   "#< CLIXML\r\n",
+			wantToken:    "eof-unconfirmed",
+			otherToken:   "eof-confirmed",
+		},
+		{
+			name:         "hang after sentinel reports eof-confirmed",
+			emitSentinel: true,
+			hangPrefix:   "",
+			wantToken:    "eof-confirmed",
+			otherToken:   "eof-unconfirmed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			noAgent(t)
+			keyPEM, pub, _ := newClientKeypair(t)
+			srv := startTestServer(t, testServerOptions{
+				authorizedKey: pub, oneShot: true,
+				oneShotHangUntilClose:  true,
+				oneShotHangPrefix:      tc.hangPrefix,
+				oneShotEmitEOFSentinel: tc.emitSentinel,
+			})
+
+			c := newTransportTestClient(t, Config{
+				Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+				PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+
+			_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+			if err == nil {
+				t.Fatal("silent one-shot call must abort via the idle watchdog, got nil error")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("watchdog abort must still wrap context.DeadlineExceeded (token is attribution only), got %v", err)
+			}
+			if !strings.Contains(err.Error(), "one-shot aborted (correlation os-") {
+				t.Errorf("watchdog abort error must carry the correlation id, got %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), tc.wantToken) {
+				t.Errorf("watchdog abort error must report %q, got %q", tc.wantToken, err.Error())
+			}
+			if strings.Contains(err.Error(), tc.otherToken) {
+				t.Errorf("watchdog abort error must not report %q, got %q", tc.otherToken, err.Error())
+			}
+			t.Logf("watchdog abort EOF attribution: %v", err)
+		})
+	}
+}
+
+// Success path with the EOF sentinel present (F13 attempt 1): when the
+// mirror emits the sentinel at the simulated post-ReadToEnd point and
+// then serves normally, the call must still succeed — the sentinel
+// neither gates finish(nil) nor pollutes stdout (the envelope stream);
+// it is carried on the returned stderr only. This pins the attempt-1
+// contract that sentinel presence/absence never changes the success
+// decision (success is proven by the envelope/exit, not the sentinel).
+func TestOneShotSuccessCarriesEOFSentinelOnStderrOnly(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, stdout: "ok", oneShot: true,
+		oneShotEmitEOFSentinel: true,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, stderr, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err != nil {
+		t.Fatalf("one-shot call with EOF sentinel must succeed, got: %v", err)
+	}
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
+	}
+	if strings.Contains(stdout, oneShotEOFSentinel) {
+		t.Errorf("stdout = %q polluted by the EOF sentinel; it belongs on stderr only", stdout)
+	}
+	if !strings.Contains(stderr, oneShotEOFSentinel) {
+		t.Errorf("stderr = %q, want the EOF sentinel carried on stderr", stderr)
+	}
+	if got := len(srv.Requests()); got != 1 {
+		t.Errorf("server recorded %d one-shot requests, want 1 (the call ran end to end)", got)
+	}
 }
 
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must

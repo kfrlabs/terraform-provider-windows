@@ -55,7 +55,13 @@ import (
 // unchanged from attempt 2 as delivery hygiene isolating that framing
 // change, not as the cure: write-delay and slower-pacing probes still
 // stalled 0/8. The one-shot path borrows the same pool slot, so it
-// is bounded by MaxSessions too (option A).
+// is bounded by MaxSessions too (option A). Lab triage run 2701012324
+// (F13) found a residual stall downstream of the writer — parked in
+// the bootstrap's ReadToEnd (remainder/EOF delivery) at after-readline
+// with the writer complete in every case — which framing does not cure;
+// both one-shot bootstraps therefore emit an EOF-confirmation sentinel
+// on stderr once ReadToEnd returns (see oneShotEOFSentinel): attribution
+// for abort errors only, never a success gate and not a stall fix.
 //
 // Lifetime: the provider builds one shared Client in Configure and never
 // closes it — there is no framework shutdown hook, and closing it would
@@ -464,6 +470,39 @@ func (c *Client) inOneShot() bool {
 	return c.oneShot
 }
 
+// oneShotEOFSentinel is the fixed line both one-shot bootstraps write to
+// stderr (via [Console]::Error.WriteLine) immediately after
+// [Console]::In.ReadToEnd() returns and before ScriptBlock::Create — the
+// F13 delivery-confirmation sentinel (#615 resume, attempt 1; F13 option
+// 1 attribution step). It is spelled as a literal inside both bootstrap
+// scripts; TestOneShotBootstrapEOFSentinelShape pins that literal to this
+// const, so the client-side scan below can never drift from the wire
+// token. The line travels on the stderr channel only: it must never
+// pollute stdout, where the JSON envelope lives.
+const oneShotEOFSentinel = "tfwinclient-eof-confirmed"
+
+// Attribution tokens surfaced beside the correlation id in runOneShot
+// abort/delivery-failure errors (text only: the %w chain, and therefore
+// every errors.Is match downstream, is unchanged by the token).
+const (
+	oneShotEOFConfirmed   = "eof-confirmed"
+	oneShotEOFUnconfirmed = "eof-unconfirmed"
+)
+
+// oneShotEOFToken classifies captured stderr for the abort/delivery
+// attribution token: eof-confirmed when the remote bootstrap demonstrably
+// got past ReadToEnd (its sentinel arrived), eof-unconfirmed otherwise —
+// including the empty-stderr case, which is exactly the F13 pre-sentinel
+// park. The token is attribution, not a safety claim: eof-confirmed only
+// proves stdin delivery completed; the script may then have been
+// legitimately executing when the abort fired.
+func oneShotEOFToken(capturedStderr string) string {
+	if strings.Contains(capturedStderr, oneShotEOFSentinel) {
+		return oneShotEOFConfirmed
+	}
+	return oneShotEOFUnconfirmed
+}
+
 // oneShotBootstrap is the constant script for the fallback transport: one
 // powershell.exe process per call. It reads the base64 (UTF-16LE) script
 // from stdin as successive <=6144-char lines (see composeOneShotStdin),
@@ -502,6 +541,27 @@ func (c *Client) inOneShot() bool {
 // the framing loop itself must nevertheless stay short-line, because the
 // single-long-line form stalls even in a fresh process (F12 above).
 //
+// Delivery-confirmation sentinel (F13 option 1, attribution step only):
+// immediately after ReadToEnd returns — i.e. after stdin EOF was
+// consumed — and before ScriptBlock::Create, the bootstrap writes the
+// oneShotEOFSentinel line to stderr. Lab triage run 2701012324 (F13)
+// isolated the residual stall to this ReadToEnd/remainder locus
+// (after-readline parks; the client writer completes all bytes +
+// CloseWrite in every case), so on an abort runOneShot scans the
+// captured stderr post-hoc and reports eof-confirmed vs
+// eof-unconfirmed beside the correlation id: an unconfirmed abort
+// proves the remote never got past ReadToEnd, a confirmed one proves
+// delivery completed and the park (if any) was in script execution.
+// The sentinel is a precondition candidate for a future safe-retry
+// decision, NOT a stall fix and not a retry gate: success remains
+// proven by the JSON envelope alone, and the sentinel's presence or
+// absence never gates finish(nil) (see runOneShot). The write is
+// try/catch-guarded like the encoding pins above: a broken stderr must
+// degrade to missing attribution, never fail an otherwise healthy
+// call. The const bootstrap carries no marker write between decode and
+// ReadToEnd — the after-decode phase exists only in the diagnostic
+// marker variant (oneShotBootstrapWithMarkers).
+//
 // The first statements after $ErrorActionPreference force the console
 // encoding to UTF-8 (#102, F01). Every response byte reaches Go through
 // [Console]::Out.WriteLine (see the Emit-OK emitters), and with a redirected
@@ -535,6 +595,7 @@ while ($true) {
 }
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 $__wcSecret=[Console]::In.ReadToEnd()
+try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed') } catch { }
 if ($null -eq $__wcSecret) { $__wcSecret='' }
 $__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)
 $__wcSecretStream=New-Object IO.MemoryStream(,$__wcSecretBytes)
@@ -564,11 +625,18 @@ func oneShotCommand() string {
 // instead of the const bootstrap: the variant appends best-effort
 // `phase=<name> pid=<pid> corr=<id> ts=<utc>` lines to
 // $env:TEMP\tfbootstrap-<corr>-<pid>.marker at entry / after-readline /
-// after-readtoend / before-create / after-create (heartbeat-file
-// conventions, iis_heartbeat.go), where after-readline now means the
-// empty-line terminator was consumed and the full base64 script is
-// accumulated (an EOF before the terminator throws before that marker,
-// so a last phase of entry still localises a framing stall). It removes
+// after-decode / after-readtoend / before-create / after-create
+// (heartbeat-file conventions, iis_heartbeat.go), where after-readline
+// means the empty-line terminator was consumed and the full base64
+// script is accumulated (an EOF before the terminator throws before
+// that marker, so a last phase of entry still localises a framing
+// stall), after-decode means the FromBase64String decode completed
+// (a last phase of after-decode therefore parks the process inside
+// the following ReadToEnd — the F13 option-2 granularity that formally
+// splits decode vs ReadToEnd in stall censuses), and after-readtoend
+// means ReadToEnd returned (stdin EOF consumed; the stderr
+// EOF-confirmation sentinel is emitted at that same point, in both
+// bootstrap variants). It removes
 // the file best-effort when the script completes (a hung or aborted call
 // never reaches the removal, so its marker file keeps the last sub-phase
 // reached — exactly the F06 census evidence the lab factorial matrix
@@ -593,7 +661,7 @@ var oneShotCorrSeq uint64
 // runOneShot invocation (low 24 bits of unix nanos plus a 16-bit atomic
 // sequence, hex — same honest uniqueness class as iisHeartbeatNewSuffix,
 // not a GUID). It is ALWAYS generated: watchdog/ctx abort errors carry it
-// ("one-shot aborted (correlation <id>)") so a lab orphan census can
+// ("one-shot aborted (correlation <id>, <eof-token>)") so a lab orphan census can
 // match a leftover powershell.exe to the aborted call via the marker
 // file name/content (pid= lines, <corr> in the file name) when markers
 // are enabled, and via the abort error text alone otherwise. The id is
@@ -609,13 +677,20 @@ func newOneShotCorrelationID() string {
 // for statement (same stdin protocol: short-line ReadLine loop until the
 // empty-line terminator, EOF throws -> decode -> ReadToEnd -> rebind ->
 // ScriptBlock::Create -> invoke) with best-effort file-only marker
-// writes between the sub-phases; 'after-readline' is written once after
-// the loop (terminator consumed, full script accumulated); the
-// ScriptBlock is bound to $wcSb so 'after-create' can be recorded after
-// creation but before invocation. Marker writes never touch
-// stdout/stderr (the JSON envelope bytes are untouched) and are all
-// try/catch-guarded under $ErrorActionPreference='Stop'. corr is
-// interpolated only via psQuote.
+// writes between the sub-phases, in protocol order: 'entry' before the
+// framing loop; 'after-readline' once after the loop (terminator
+// consumed, full script accumulated); 'after-decode' after the
+// FromBase64String decode and before ReadToEnd, so a husk whose last
+// phase is after-decode is formally parked in ReadToEnd, never in
+// decode (F13 option 2); the oneShotEOFSentinel stderr line immediately
+// after ReadToEnd returns, before the 'after-readtoend' marker (the
+// sentinel is emitted by both variants and is not a marker phase);
+// 'after-readtoend' (EOF consumed); 'before-create'; the ScriptBlock
+// bound to $wcSb and created; 'after-create' recorded after creation
+// but before invocation. Marker writes never touch stdout/stderr (the
+// JSON envelope bytes are untouched) and are all try/catch-guarded
+// under $ErrorActionPreference='Stop'. corr is interpolated only via
+// psQuote.
 func oneShotBootstrapWithMarkers(corr string) string {
 	return fmt.Sprintf(`$ErrorActionPreference='Stop'
 $__wcUtf8NoBom = New-Object Text.UTF8Encoding $false
@@ -640,7 +715,9 @@ while ($true) {
 }
 try { Write-BootstrapMarker 'after-readline' } catch {}
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
+try { Write-BootstrapMarker 'after-decode' } catch {}
 $__wcSecret=[Console]::In.ReadToEnd()
+try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed') } catch {}
 try { Write-BootstrapMarker 'after-readtoend' } catch {}
 if ($null -eq $__wcSecret) { $__wcSecret='' }
 $__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)
@@ -1032,15 +1109,31 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 	// replay happens here or in callers: a timed-out write's outcome is
 	// unknown and must not be retried (reads keep their F15 retry).
 	abort := func(err error) (string, string, error) {
-		// Correlation attribution (F06, #615): every abort — ctx expiry
-		// or idle watchdog — names the per-call correlation id, so the
-		// lab can match this call to leftover marker files
-		// (tfbootstrap-<corr>-<pid>.marker) and leftover powershell.exe
-		// processes after a watchdog abort. The session is closed here
+		// Correlation + EOF-confirmation attribution (F06/F13, #615):
+		// every abort — ctx expiry or idle watchdog — names the
+		// per-call correlation id, so the lab can match this call to
+		// leftover marker files (tfbootstrap-<corr>-<pid>.marker) and
+		// leftover powershell.exe processes after a watchdog abort.
+		// Beside it, the eof-confirmed/eof-unconfirmed token (see
+		// oneShotEOFToken) attributes whether the remote bootstrap
+		// got past ReadToEnd before the abort: the flag reflects
+		// reality at abort time — a confirmed call may have been
+		// legitimately executing its script — and is never a safety
+		// claim or a retry gate. The session is closed here
 		// (unchanged): session.Close asks the server to terminate the
-		// channel, and the deferred client/session closes above remain
-		// the backstop — abort never leaves the session open.
-		err = fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, err)
+		// channel, and the deferred client/session closes above
+		// remain the backstop — abort never leaves the session open.
+		//
+		// The sentinel scan is deliberately buffered/post-hoc: it
+		// runs only after session teardown below has synchronised
+		// with the session's stdout/stderr copy goroutines (the done
+		// receive — the same point finish may read the buffers), so
+		// the captured stderr it scans is stable and complete up to
+		// the drain. Streaming detection (acting on the sentinel
+		// mid-call) is unnecessary for attribution after the fact and
+		// would add concurrent writer state to this path; it becomes
+		// a concern only if a future attempt gates a safe retry on
+		// the token while the call is still live.
 		// Halt a pacing stdin writer between chunks (F06 attempt 2):
 		// it also owns the single pipe Close on its own exit paths, so
 		// abort never closes the pipe itself. A writer blocked inside
@@ -1070,8 +1163,18 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		defer timer.Stop()
 		select {
 		case <-done: //nolint:errcheck // receive synchronises with the copy goroutines; the value is intentionally discarded
+			// Copy goroutines have finished (see above), so the
+			// captured stderr is stable to scan for the sentinel.
+			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), err)
 			return finish(err)
 		case <-timer.C:
+			// Grace expiry: the buffers are deliberately not read
+			// (concurrent-write hazard, see above), so the sentinel
+			// cannot be scanned safely here; the token defaults to
+			// eof-unconfirmed, meaning "not confirmed in readable
+			// captured stderr", and the correlation id remains the
+			// orphan-census key on this path.
+			err = fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFUnconfirmed, err)
 			return "", "", err
 		}
 	}
@@ -1132,6 +1235,12 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 				// previous behaviour — no wait: the remote/transport
 				// error already explains the failure, and the
 				// ctx/watchdog abort paths above never reach here.
+				// The EOF sentinel plays no part in this success
+				// decision (F13 attempt 1): finish(nil) below stays
+				// gated only on the writer report and the exit
+				// status — the envelope remains the success proof —
+				// and the sentinel token appears solely in this
+				// branch's delivery-failure errors.
 				var werr error
 				reported := false
 				select {
@@ -1147,14 +1256,17 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 					case <-ctx.Done():
 						timer.Stop()
 						closeStopStdin()
-						return finish(fmt.Errorf("winclient: one-shot aborted (correlation %s): %w", corrID, ctx.Err()))
+						// Buffer-stable sentinel scan (Wait already
+						// returned above): see abort()'s attribution
+						// comment. Text only — ctx.Err() still wraps.
+						return finish(fmt.Errorf("winclient: one-shot aborted (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), ctx.Err()))
 					case <-timer.C:
 						closeStopStdin()
-						return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s): writer did not report within %s (delivery unconfirmed after remote exit 0): %w", corrID, oneShotCancelGrace, context.DeadlineExceeded))
+						return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s): writer did not report within %s (delivery unconfirmed after remote exit 0): %w", corrID, oneShotEOFToken(stderr.String()), oneShotCancelGrace, context.DeadlineExceeded))
 					}
 				}
 				if werr != nil {
-					return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s): %w", corrID, werr))
+					return finish(fmt.Errorf("winclient: one-shot stdin delivery (correlation %s, %s): %w", corrID, oneShotEOFToken(stderr.String()), werr))
 				}
 				return finish(nil)
 			}
