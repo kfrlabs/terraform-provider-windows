@@ -397,3 +397,62 @@ func TestResolveApplyBytes_FileWriteOnlyBranches(t *testing.T) {
 		t.Errorf("invalid content_base64_wo must error, ok=%v diags=%v", ok, diags)
 	}
 }
+
+// #761: content_wo_version is a free-form String token (unlike the
+// validated Int64 *_wo_version counters elsewhere), so at minimum an
+// empty token must be rejected — it would otherwise silently skip or
+// mishandle the write-only content update. Any non-empty token
+// ("1", "v1", ...) stays valid; null/unknown are skipped (the
+// attribute is Optional and the AlsoRequires validators on content_wo
+// / content_base64_wo already enforce presence where required). The
+// description must keep documenting the exception and the planned
+// Int64 alignment at the next major version.
+func TestWindowsFileContentWOVersion_LengthAtLeastOneBehavioural(t *testing.T) {
+	ctx := context.Background()
+	s := fileSchema(t)
+	a, ok := s.Attributes["content_wo_version"].(schema.StringAttribute)
+	if !ok {
+		t.Fatalf("content_wo_version is %T, want StringAttribute", s.Attributes["content_wo_version"])
+	}
+	if len(a.Validators) == 0 {
+		t.Fatal("content_wo_version must carry validators (#761: LengthAtLeast(1))")
+	}
+	cfg := tfsdk.Config{Schema: s, Raw: fileWOObj("", map[string]tftypes.Value{
+		"content_wo":         fileWOStr(fileWOCanary),
+		"content_wo_version": fileWOStr("1"),
+	})}
+	run := func(v types.String) diag.Diagnostics {
+		var diags diag.Diagnostics
+		for _, val := range a.Validators {
+			resp := &validator.StringResponse{}
+			val.ValidateString(ctx, validator.StringRequest{
+				Path:           path.Root("content_wo_version"),
+				PathExpression: path.MatchRoot("content_wo_version"),
+				ConfigValue:    v,
+				Config:         cfg,
+			}, resp)
+			diags.Append(resp.Diagnostics...)
+		}
+		return diags
+	}
+	for _, tc := range []struct {
+		name    string
+		v       types.String
+		wantErr bool
+	}{
+		{"empty", types.StringValue(""), true},
+		{"numeric token", types.StringValue("1"), false},
+		{"v-prefixed token", types.StringValue("v1"), false},
+		{"arbitrary token", types.StringValue("release-2027-01"), false},
+		{"null", types.StringNull(), false},
+		{"unknown", types.StringUnknown(), false},
+	} {
+		if d := run(tc.v); d.HasError() != tc.wantErr {
+			t.Errorf("content_wo_version %s (%v) error=%v, want error=%v (diags: %v)", tc.name, tc.v, d.HasError(), tc.wantErr, d)
+		}
+	}
+	desc := a.GetDescription()
+	if !strings.Contains(desc, "free-form string token") || !strings.Contains(desc, "`Int64`") || !strings.Contains(desc, "next major version") {
+		t.Errorf("content_wo_version description must document the free-form exception vs Int64 counters and the planned alignment (#761), got: %q", desc)
+	}
+}

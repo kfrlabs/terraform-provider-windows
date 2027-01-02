@@ -6,6 +6,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `windows_file` / `windows_powershell_profile` (#761):
+  `content_wo_version` now rejects an empty string
+  (`LengthAtLeast(1)`). It remains a free-form string token — unlike
+  the validated `Int64` counters used by the other `*_wo_version`
+  attributes in this provider — so existing tokens such as `"1"` or
+  `"v1"` keep working unchanged; alignment on an `Int64` counter is
+  planned for the next major version (or via a new attribute) and is
+  documented on both resources. No configuration is silently broken
+  by this change beyond rejecting the previously-accepted empty
+  token.
 - `windows_scheduled_task` data source (#763): the nested `actions`,
   `triggers` and `settings` attributes now carry the same descriptions
   as the twin resource, so the generated data source documentation no

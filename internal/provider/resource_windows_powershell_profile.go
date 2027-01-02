@@ -254,9 +254,20 @@ func (r *windowsPowershellProfileResource) Schema(ctx context.Context, _ resourc
 
 			"content_wo_version": schema.StringAttribute{
 				Optional: true,
+				Validators: []validator.String{
+					// #761: an empty token would silently skip / mishandle
+					// the write-only content update it is meant to drive.
+					stringvalidator.LengthAtLeast(1),
+				},
 				Description: "Arbitrary version token for write-only content. Terraform cannot diff a " +
 					"write-only value, so bumping this token is what triggers a rewrite; an unchanged " +
-					"token carries the observed state over in ModifyPlan.",
+					"token carries the observed state over in ModifyPlan. Unlike the validated `Int64` " +
+					"counters used by the other `*_wo_version` attributes in this provider (for example " +
+					"`password_wo_version = 1`), `content_wo_version` is a free-form string token — an " +
+					"intentional exception kept for compatibility: existing tokens such as `\"1\"` or " +
+					"`\"v1\"` keep working unchanged. An empty string is rejected. Alignment on an " +
+					"`Int64` counter is planned for the next major version (or via a new attribute); " +
+					"until then, treat any non-empty string change as a version bump.",
 			},
 
 			"source": schema.StringAttribute{
