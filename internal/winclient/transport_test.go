@@ -2972,7 +2972,7 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 	decode := strings.Index(script, "[Convert]::FromBase64String($b64)")
 	afterDecode := strings.Index(script, "Write-BootstrapMarker 'after-decode'")
 	readToEnd := strings.Index(script, "$__wcSecret=[Console]::In.ReadToEnd()")
-	if !(decode < afterDecode && afterDecode < readToEnd) {
+	if decode >= afterDecode || afterDecode >= readToEnd {
 		t.Errorf("'after-decode' marker must sit between decode (%d) and ReadToEnd (%d), got idx %d", decode, readToEnd, afterDecode)
 	}
 	create := strings.Index(script, "[ScriptBlock]::Create($code)")
@@ -3137,6 +3137,13 @@ func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "correlation os-") {
 		t.Errorf("ctx-cancel abort error must carry the correlation id, got %q", err.Error())
+	}
+	// The silent server never emits the EOF sentinel, so the shared
+	// abort() attribution must classify eof-unconfirmed beside the
+	// correlation id here too (text only; the Canceled wrap above is
+	// the errors.Is contract).
+	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
+		t.Errorf("ctx-cancel abort error must report eof-unconfirmed, got %q", err.Error())
 	}
 	t.Logf("ctx-cancel abort attribution: %v", err)
 }

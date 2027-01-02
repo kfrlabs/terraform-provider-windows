@@ -281,7 +281,7 @@ func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
 					t.Fatalf("%s missing %s anchor in:\n%s", tc.name, anchor.name, tc.script)
 				}
 			}
-			if !(readToEnd < sentinel && sentinel < create) {
+			if readToEnd >= sentinel || sentinel >= create {
 				t.Errorf("%s sentinel must sit after ReadToEnd (%d) and before ScriptBlock::Create (%d), got sentinel idx %d", tc.name, readToEnd, sentinel, create)
 			}
 			if n := strings.Count(tc.script, oneShotEOFSentinel); n != 1 {
@@ -308,7 +308,7 @@ func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
 			t.Fatalf("marker bootstrap missing %s anchor in:\n%s", a.name, marker)
 		}
 	}
-	if !(anchors[0].idx < anchors[1].idx && anchors[1].idx < anchors[2].idx) {
+	if anchors[0].idx >= anchors[1].idx || anchors[1].idx >= anchors[2].idx {
 		t.Errorf("after-decode must sit between decode (%d) and ReadToEnd (%d), got idx %d", anchors[0].idx, anchors[2].idx, anchors[1].idx)
 	}
 	phases := []string{"'entry'", "'after-readline'", "'after-decode'", "'after-readtoend'", "'before-create'", "'after-create'"}
@@ -335,6 +335,14 @@ func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
 // the surfaced error text (corpus/README greps match it), independent of
 // the const values the helper returns.
 func TestOneShotEOFToken(t *testing.T) {
+	// Pin the wire sentinel literal itself, independent of the const:
+	// TestOneShotBootstrapEOFSentinelShape pins const<->bootstrap drift,
+	// but a joint rename of the const and both bootstrap literals would
+	// stay internally consistent while silently changing the fixed
+	// token the lab harness greps for on the stderr channel.
+	if oneShotEOFSentinel != "tfwinclient-eof-confirmed" {
+		t.Errorf("oneShotEOFSentinel = %q, want the fixed wire literal %q", oneShotEOFSentinel, "tfwinclient-eof-confirmed")
+	}
 	cases := []struct {
 		name   string
 		stderr string
