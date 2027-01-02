@@ -4,7 +4,7 @@ page_title: "windows_domain_membership Resource - windows"
 subcategory: "Active Directory"
 description: |-
   Joins a remote Windows host to an Active Directory domain (Add-Computer) over SSH and PowerShell, and optionally unjoins it on destroy (Remove-Computer).
-  The Terraform resource ID is the lower-cased domain DNS name. The join credential travels to the host on stdin and never appears in the script body or logs.
+  The Terraform resource ID is the lower-cased domain DNS name — deliberately different from the twin data source ID (the host MachineGuid); see the id attribute description and the ADR-0017 amendment (#774). The join credential travels to the host on stdin and never appears in the script body or logs.
   A domain join only takes full effect after a reboot: Add-Computer is invoked without -Restart, and when restart = true a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), so the reboot lands after Terraform records state. With restart = false (default), pending_reboot records the requirement and the host must be rebooted out-of-band.
   ou_path is declarative (#646): it is read back on every refresh as the parent DN of the computer account, and changing it moves the computer account in place (Move-ADObject) — no unjoin/rejoin and no reboot. When ou_path is omitted it is populated from the observed account location on the first refresh and cannot be cleared; set it explicitly (including CN=Computers,... for the default container) to move the account there. Respelling the same DN (value case, spacing after separators, escaped vs unescaped specials) is not a change. server is an execution means only (the Add-Computer -Server value at join, and a fallback -Server pin for the account move): changing or removing it has no remote effect by itself and never forces replacement. Only domain forces replacement.
   State migration (#646): state written before this schema recorded the declared ou_path (and server forced replacement). On the first refresh after upgrading, ou_path is replaced by the observed parent DN of the computer account; if the declared value disagrees, the next plan proposes an in-place move (not a replacement). Existing server state values are kept as-is.
@@ -18,7 +18,7 @@ description: |-
 
 Joins a remote Windows host to an Active Directory domain (`Add-Computer`) over SSH and PowerShell, and optionally unjoins it on destroy (`Remove-Computer`).
 
-The Terraform resource ID is the lower-cased domain DNS name. The join credential travels to the host on stdin and never appears in the script body or logs.
+The Terraform resource ID is the lower-cased domain DNS name — deliberately different from the twin data source ID (the host MachineGuid); see the `id` attribute description and the ADR-0017 amendment (#774). The join credential travels to the host on stdin and never appears in the script body or logs.
 
 A domain join only takes full effect after a reboot: `Add-Computer` is invoked **without** `-Restart`, and when `restart = true` a detached host reboot is scheduled ~60s after the join (likewise for the unjoin), so the reboot lands after Terraform records state. With `restart = false` (default), `pending_reboot` records the requirement and the host must be rebooted out-of-band.
 
@@ -161,7 +161,7 @@ output "domain_pending_reboot" {
 - `computer_distinguished_name` (String) Distinguished name of the computer account in Active Directory (`Get-ADComputer`), derived on read. `ou_path` is its parent DN. Null until first observed. Informational only — never drives a diff.
 - `computer_name` (String) Active computer name (`Win32_ComputerSystem.Name`). Informational only — never drives a diff.
 - `distinguished_name` (String) Computed alias of `computer_distinguished_name` under the name used by the twin `windows_domain_membership` data source (#760). Always carries exactly the same value as `computer_distinguished_name` (null until first observed). Informational only — never drives a diff.
-- `id` (String) Terraform resource ID. Equal to the lower-cased domain DNS name.
+- `id` (String) Terraform resource ID. Equal to the lower-cased domain DNS name: this resource manages membership in one specific domain, so the managed value is the identity (changing `domain` forces replacement, and import takes the domain DNS name). Deliberately different from the twin data source ID, the host `MachineGuid`, which observes this machine's membership state instead of managing a domain (ADR-0017 amendment, #774). This `id`-value divergence is distinct from the attribute-name divergence of #760 (ADR-0018).
 - `pending_reboot` (Boolean) True when the OS exposes a pending reboot flag. Informational only — never drives a diff.
 - `secure_channel_ok` (Boolean) `Test-ComputerSecureChannel` result. Informational only — never drives a diff (may be `false` while a join reboot is pending).
 
