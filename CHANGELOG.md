@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
 ### Added
 
 - Active Directory foundation (#531, ADR-0015): an optional
