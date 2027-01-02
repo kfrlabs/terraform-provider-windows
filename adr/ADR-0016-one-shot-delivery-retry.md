@@ -1,9 +1,18 @@
 # ADR-0016 — Sentinel-gated bounded retry for the one-shot transport
 
 - Status: Accepted (implementation in `internal/winclient/client.go`;
-  lab ladder validation pending — see Validation below)
+  attempt-2 lab ladder STOPped on correlated retry exhaustion (F15);
+  attempt-3 parameters below, lab ladder validation pending rerun —
+  see Validation below)
 - Date: 2027-01-02
-- Issue: #615 (residual transport stall F13/F14)
+- Amended: 2027-01-02 (F15, attempt 3): `oneShotMaxAttempts` 3 → 5 and
+  full-jitter exponential backoff between attempts. The original
+  drained-contention residual estimate (first version of
+  Consequences) is **superseded and refuted** — see Context and
+  Consequences. Everything else (precondition, latches, 15s delivery
+  watchdog, 5s grace, pacing/framing, slot-held semantics) is
+  unchanged and was lab-verified at gate shapes in run 2701020131.
+- Issue: #615 (residual transport stall F13/F14, exhaustion F15)
 - Updates: ADR-0010 (one-shot `powershell.exe` fallback transport)
 - Supersedes: deep-dive §5.5 (pre-header retry ban) — narrowly, only
   under the precondition below. Blind/unconditional retry remains banned.
@@ -46,6 +55,41 @@ pooled samples (95% upper bound ≈1.9%); 131KB empty-remainder ≈0.5%;
 ≥16KB stdin remainder 15–25% conc4 / ≈5% serial (no current IIS op has
 such a remainder; DSC stdin is the unbounded-remainder surface).
 
+**Attempt-2 lab evidence — correlated lockstep exhaustion (F15, run
+2701020131, HEAD `b1260dc`, triage of the attempt-2 rerun).** The
+attempt-2 retry (maxAttempts=3, immediate re-dial) was final-clean at
+every gate shape (37KB empty-remainder OFF 40/40; 48KB empty 80/80,
+one internal stall recovered; sentinel latched on 178/178 completed
+non-final ladder calls, 215/215 pooled with probes) but STOPped in
+the kb32-remainder conc4 cell with 2 final errors at attempt 3/3,
+replicated independently by a triage probe (3 finals). The mechanism
+is measured, not inferred: (a) stall probability rises sharply with
+*concurrent delivery overlap* — first simultaneous waves stalled
+6/8 pooled (retry era; 6/12=50% vs 5/48=10% later dials pre-retry,
+hypergeometric p=0.005) while later singly-dispatched deliveries
+stalled 1/32 and fully serial deliveries 2/80 pooled; (b) a stalled
+attempt costs a near-deterministic ~20.4s (15s watchdog + 5s grace +
+~0.4s dial/writer), so same-wave calls re-dialled attempt 2 within
+1.5–43ms of each other and attempt 3 ~20.4s later — the retry waves
+**recreated** the simultaneous-delivery condition that stalled them
+(spreads ≤4.7ms intra-wave), giving conditional stall 6/7=86% on
+attempt 2 and 5/6=83% on attempt 3 pooled (independence at p=0.175
+predicts 0.54% finals; observed 5/40=12.5%, P(≥5)≈2.5e-06). The sole
+singleton retry in the ladder (attempt 2 delivered alone while other
+slots sat in watchdog wait) succeeded. This refutes the original
+assumption below that "retries execute after first-wave contention
+drains": slots are held across attempts by design, and identical
+watchdog+grace timers synchronise the parked calls. Fresh dial per
+attempt already happens and did not decorrelate anything (pktprobe
+fresh-dial replicas stalled identically) — **temporal**
+decorrelation is the missing lever. Husk accumulation (one leaked
+pre-Create process per stalled attempt) is a secondary confounder:
+the highest stall rate is the first wave at zero husks, and the
+singleton retry succeeded with 4 husks present; a husk-present
+singleton rate is carried as the ps=0.25 stress bound below. No
+precondition breach occurred in any of the 18 pooled stalled
+attempts (all pre-sentinel, `cpuDelta=0`, zero target mutation).
+
 The bootstraps already emit a delivery-confirmation sentinel on stderr
 after `ReadToEnd` returns and before `ScriptBlock::Create` (flushed,
 both variants). Completed-call surfacing was 386/386 (309 diagnostic-run
@@ -76,13 +120,32 @@ Inside `runOneShot` only (persistent REPL untouched), per attempt:
    first aborts; both evaluate the same precondition. In production
    (idle 60s) delivery fires first for the pre-sentinel park; the idle
    watchdog remains the only guard once the sentinel has latched.
-3. **Bounded retry**: `oneShotMaxAttempts = 3` total attempts, fresh
+3. **Bounded retry**: `oneShotMaxAttempts = 5` total attempts
+   (initial + 4 retries; raised from 3 by F15 attempt 3), fresh
    dial/session/correlation id per attempt, the caller's semaphore slot
    held across the loop (acquired once by `run()` /
    `RunPowerShell5WithInput` — re-acquiring would self-deadlock at
    `MaxSessions=1`). The final error after exhaustion is the last
    attempt's abort/delivery error (its correlation id, latch-derived
-   eof token, attempt count); `errors.Is` chains are unchanged.
+   eof token, attempt count); `errors.Is` chains are unchanged. A ctx
+   cancelled while the loop sleeps between attempts returns the
+   previous attempt's outcome with its error chain intact.
+4. **Full-jitter exponential backoff between attempts (F15)**: before
+   attempt k≥2, sleep Uniform[0, min(20s, 5s·2^(k−2))] — attempt 2
+   [0,5s], attempt 3 [0,10s], attempts 4 and 5 [0,20s] — drawn from
+   `crypto/rand` behind the `oneShotRetryBackoff` var seam (tests pin
+   it deterministically; production bounds are pinned in
+   `TestOneShotRetryBackoffBounds`). The wait is a timer selecting on
+   `ctx.Done`; cancellation returns the previous attempt's error and
+   starts **no new dial**. The semaphore slot — and, for IIS writes,
+   the global write lock — remain **held across the delay** (same
+   design as the attempts themselves; the delay is inside the
+   caller's ctx/lock budget). Purpose: destroy the lockstep
+   simultaneity measured in run 2701020131 so retries execute as
+   singleton deliveries, where the conditional stall rate is 3–10%,
+   not the 83–86% of synchronised waves. Depth alone (5 attempts,
+   no jitter) was rejected: at ~0.85 conditional stall per
+   synchronised wave the ladder still fails with near-certainty.
 
 **Precondition (exact).** Retry an attempt IFF all of: `attempt <
 maxAttempts`; `ctx.Err() == nil` (rechecked in the loop); the attempt
@@ -90,7 +153,10 @@ failed by delivery-watchdog expiry **or** idle-watchdog abort; the
 writer completed without error; `sentinelSeen == false` **rechecked
 after session teardown drain** (or grace expiry); `stdoutSeen ==
 false`. Markers are not part of the production precondition
-(`WINDOWS_BOOTSTRAP_MARKERS` is lab diagnostics only).
+(`WINDOWS_BOOTSTRAP_MARKERS` is lab diagnostics only). If ctx dies
+during the backoff following a retryable attempt, the previous
+attempt's outcome is returned unchanged and no further dial is made
+(Decision 4).
 
 **Safety argument.** In both bootstraps the sentinel is written after
 `ReadToEnd` returns and before `ScriptBlock::Create`. Latch-absent plus
@@ -110,26 +176,52 @@ are the proxy evidence. No DSC-specific code.
 - The retry works **around** the Win32-OpenSSH forwarding park; it does
   not cure sshd. The per-attempt stall rate is expected unchanged —
   stalls become transparent (fresh connection succeeds), so the metric
-  that matters is the **final-error rate**: at gate-shape rates
-  (≤1.9% upper bound per attempt) residual ≈0.001% worst-case bounded;
-  kb32 conc4 (p≈0.15–0.20) residual ≤p³ ≈0.3–0.8% independent,
-  ≈0.02% estimated once first-wave contention drains.
-- Added wall per stalled attempt ≈20s (15s delivery timeout
-  (`oneShotDeliveryTimeout`) + 5s abort grace (`oneShotCancelGrace`);
-  `session.Close` only sends channel-close and a parked server sends
-  no close, so stall teardown normally burns the full grace), plus
-  dial time; 3 stalled attempts ≈60s plus 3 dials, all inside the
-  caller's ctx and — for IIS writes — inside the bridged `timeouts{}`
-  budget while the lock and semaphore slot are held. A stalling
-  write's lock hold drops from ~60s (idle-watchdog fail) to ≈20s for
-  the stalled attempt plus dial and the successful retry's execution
-  time (delivery fail + successful retry).
+  that matters is the **final-error rate**. **Superseding the original
+  estimate:** "≈0.02% once first-wave contention drains" is refuted by
+  run 2701020131 — immediate retries re-synchronise in lockstep waves
+  (conditional stall 83–86%, finals 5/40=12.5% at kb32 conc4; see
+  Context). The attempt-3 model assumes full jitter drops retries to
+  the **singleton conditional regime** ps: serial pooled 0.033,
+  later-wave conc4 0.03–0.10 (conservative range ps=0.033–0.10, with
+  ps=0.25 as a husk-confounded stress bound). Final rate per call at
+  attempt 5 is then p1·ps⁴: at gate-shape rates (≤1.9% upper bound per
+  attempt) residual is negligible even correlated; for the mixed
+  80-call kb32 ladder shape (4 first-wave calls at p1=0.5 + 16 later
+  at 0.10 per conc4 cell, 20 serial at 0.025) P(≥1 final) ≈0.01% at
+  ps=0.05, ≈0.11% at ps=0.10, and 4.3% even at ps=0.25 stress.
+  Attempt 4 + jitter (0.14–1.1%, 16% stress) is the named fallback if
+  the wall/husk cost of depth 5 is judged unacceptable; attempt 3 +
+  jitter (2.8–10.7%) and attempt 5 without jitter (lockstep
+  conditional ~0.85 persists) are rejected. These are projections
+  under the stated ps assumptions — **not lab results** (attempt-3
+  ladder pending, see Validation).
+- Added wall per stalled attempt ≈20.4s measured (15s delivery timeout
+  (`oneShotDeliveryTimeout`) + 5s abort grace (`oneShotCancelGrace`) +
+  ~0.4s dial/writer; `session.Close` only sends channel-close and a
+  parked server sends no close, so stall teardown normally burns the
+  full grace), plus jitter before attempts 2–5 (max 5+10+20+20=55s,
+  expected sum 27.5s). Worst all-stall wall at attempt 5 ≈ 5×20.4s +
+  55s ≈ **157s**; success on attempt 5 after four stalls ≈138s. All
+  inside the caller's ctx and — for IIS writes — inside the bridged
+  `timeouts{}` budget while the lock and semaphore slot are held: the
+  IIS default budget (600s) fits with ≥440s margin, at the accepted
+  tradeoff that a stalling write's lock hold rises from ~60s
+  (idle-watchdog fail) to ≤~160s worst case, on stalled ops only.
+  User `timeouts{}` below ~180s truncate retries safely via the
+  ctx-alive precondition and the backoff `ctx.Done` select. DSC
+  defaults (30m create/update/delete, 10m read) fit trivially, and
+  DSC retries are singleton by per-host serialisation. Short-ctx
+  callers (heartbeat-class probes) are unaffected: backoff aborts on
+  `ctx.Done` and returns the previous attempt's error.
 - **Husk accounting:** `session.Close` does not kill the remote process,
   so each stalled attempt may leak one parked pre-Create
   `powershell.exe` husk on the target (pre-existing F06 orphan hygiene);
   a successful retry exits cleanly and leaks none: 1 leaked husk on an
-  operation that succeeds after one stall, 2 after two stalls, 3 on
-  exhaustion. They are provably non-mutating (pre-Create).
+  operation that succeeds after one stall, 4 after four stalls, **5 on
+  exhaustion** (attempt-2 accounting was 1/2/3 at depth 3). They are
+  provably non-mutating (pre-Create). Production husk reaping remains
+  out of scope: there is no safe correlation→pid mapping in production
+  (markers are lab-only) and census-kill is dangerous.
 - **Residual false-negative modes.** (1) The sentinel `WriteLine`+`Flush`
   is try/catch-guarded: a write failure swallowed while the channel
   stays alive would leave the latch unset although `Create` was reached
@@ -159,23 +251,74 @@ are the proxy evidence. No DSC-specific code.
   auth/host-key/binary parity costs.
 - **Pacing/framing changes:** refuted again by the packet trace; the
   8KB/2ms pacing and ≤6144-char split-line framing stay unchanged.
+- **More attempts without jitter (clustered immediate retry):**
+  rejected — measured conditional stall ~0.85 per synchronised wave
+  (run 2701020131) means depth 5 alone still exhausts ~52% of
+  attempt-1-stalled calls that stay wave-synchronised; the wave must
+  be *decorrelated*, not merely deepened. Superseded attempt-2
+  rationale ("clusters execute after contention drains") is refuted
+  by the wave timestamps in Context.
+- **Attempt 3 or 4 + jitter instead of 5:** evaluated in the rate
+  model above; attempt 4 + jitter (0.14–1.1% ladder failure) is the
+  documented fallback if depth-5 wall (~157s worst) or husk cost (≤5
+  per exhausted op) becomes unacceptable; attempt 3 + jitter
+  (2.8–10.7%) is too thin for the mandatory kb32 ladder.
+- **Shortening the 15s delivery watchdog or 5s grace:** rejected —
+  erodes the in-flight-sentinel safety margin (observed EOF→sentinel
+  max 802ms vs ≥20s decision delay is the safety proof) and the
+  grace dominates the per-attempt cycle anyway.
+- **Releasing the semaphore slot / IIS lock between attempts:**
+  rejected — re-acquisition semantics (self-deadlock at
+  `MaxSessions=1`, starvation/order inversion under the global IIS
+  write lock) are exactly what the slot-held design avoids; the
+  delay is charged to the caller's existing ctx budget instead.
+- **Production husk reaping:** rejected — markers are lab-only, there
+  is no safe correlation→pid mapping in production, and census-kill
+  risks unrelated processes; husk lifecycle design is follow-up
+  scope only if the attempt-3 ladder STOPs again.
 
 ## Validation
 
-Lab ladder on the new HEAD (harness rebuilt via provider path,
-`BURST_CTX_S=60` so retries have budget), **pending at adoption**:
+**Attempt 2 (depth 3, no backoff) DID NOT PASS**: run 2701020131
+STOPped in Phase 1 (f05a kb32 conc4: 2 finals at attempt 3/3;
+gate shapes final-clean; Phases 2–4 not executed, C3 `not_proven`).
+**Attempt 3 (this amendment) validation is pending rerun — no lab
+success is claimed.** Lab ladder on the new HEAD (harness rebuilt
+via provider path, `BURST_CTX_S=240` for all Phase-1 cells so an
+attempt-5 success (~138s) or exhaustion (~157s) fits the per-call
+ctx; harness ceiling 900s for kb32 conc4 cells, 600s elsewhere):
 required 0 *final* errors — trivial serial+conc4 20ea; 37KB
 serial+conc4 markers-OFF 20ea + ON 20ea (gate shape); 48KB empty
 serial ON 20 + conc4 ON ≥40 + conc4 OFF ≥20; 77KB serial+conc4 20ea
-(206KB class); kb32-remainder cells 48KB+32KB conc4 ON+OFF 20ea +
-serial 20, 37KB+32KB conc4 ON 20 (attempt-stall counts reported from
-husk census, not STOP-triggering — final errors are). Phase-1 STOP
-iff (1) any final (retry-exhausted) error in any cell, or (2) any
-stall husk marker reaches `before-create`/`after-create` (a
-precondition breach — safety stop regardless of final outcome).
-The unchanged C3 gate (10 create/empty-plan/destroy cycles, zero
-`config_locked`/`already_exists`/aborted/timeout, zero ghost delta,
-`.phase=0`) follows. Unit tier: latch split/eviction/grace unit tests
-plus sshtest shapes (hang-first→retry-ok, hang-all→exhaustion,
+(206KB class, never executed on a retry HEAD — mandatory now);
+kb32-remainder cells 48KB+32KB conc4 ON+OFF 20ea + serial 20,
+37KB+32KB conc4 ON 20 (**kb32 cells remain mandatory** — demoting
+them would require an explicit criteria+ADR amendment and would
+rest C3 on gate shapes alone). Attempt-stall counts are reported
+from the husk census as data, not STOP-triggering — final errors
+are. Phase-1 STOP iff (1) any final (retry-exhausted) error in any
+cell, (2) any stall husk marker reaches
+`before-create`/`after-create` (a precondition breach — safety stop
+regardless of final outcome), (3) any tfacc mismatch, (4) baseline
+ghost delta ≠ [] after reap or any baseline PID missing, or (5) any
+timeout-kill (infra_error — finish cell census only if safe, then
+stop). The unchanged C3 gate (10 create/empty-plan/destroy cycles,
+zero `config_locked`/`already_exists`/aborted/timeout, zero ghost
+delta, `tfacc` present-then-absent, `.phase=0`) follows, only after
+a fully clean Phase 1. 0 finals in 80 kb32 calls bounds the
+per-call final rate <3.7% (95% rule of three); with the
+conditional-rate mechanism and the Phase-2 gate that is the C3
+proof — not the ladder alone. If the attempt-3 ladder STOPs on any
+final error: no attempt 4 in this invocation; follow-up scope is a
+husk-present singleton probe (bounds the husk confounder),
+production husk-lifecycle design, binding-update payload shrink to
+the ≤131KB class, and DSC-shaped evidence with ≥32KB remainder.
+Unit tier: latch split/eviction/grace tests, precondition matrix,
+production pins (delivery 15s, maxAttempts=5, backoff bounds/jitter
+draws), plus sshtest shapes (hang-first→retry-ok, hang-all→
+exhaustion at attempt 5/5 with backoff consulted for attempts
+2,3,4,5, ctx-cancel-during-backoff→previous error with no new dial,
 hang-after-sentinel→no retry, stdout-seen→no retry, ctx-cancel and
-writer-error→no retry).
+writer-error→no retry). Retry-exercising tests pin the backoff seam
+to zero/recorded values so the suite never sleeps production-scale
+jitter.

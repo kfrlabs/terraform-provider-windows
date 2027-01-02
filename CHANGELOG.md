@@ -671,7 +671,8 @@ All notable changes to this project will be documented in this file.
   the 60-second no-output watchdog. One-shot stdin delivery frames the
   script as short lines below the size that stalls a single PowerShell
   `ReadLine`, and is paced in small chunks on the wire. One-shot calls
-  also retry a bounded number of times (at most 3 attempts) when — and
+  also retry a bounded number of times (at most 5 attempts, with
+  full-jitter exponential backoff between attempts) when — and
   only when — the stdin writer completed yet no EOF-confirmation
   sentinel or stdout byte latched, proving the remote script never
   started; blind retry remains prohibited (see ADR-0016), lab ladder
