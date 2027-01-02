@@ -5,6 +5,7 @@ subcategory: "System"
 description: |-
   Reads the active power plan of the remote Windows host without managing it. This is a singleton data source — no lookup keys are required.
   Exposes the active plan's resolved plan_guid and its localised plan_name (informational only), plus the full plans list (guid, name, is_active). Plan identity is GUID-only everywhere: names are localised and never used for matching.
+  Twin naming (#760): the top-level plan_name and plan_guid match the twin resource exactly, so no alias attribute is needed here. The nested plans element keys (guid, name) are intentionally element-scoped per-plan inventory names and differ from the top-level names on purpose.
   The Terraform data source ID is the stable machine_id (HKLM MachineGuid).
 ---
 
@@ -13,6 +14,8 @@ description: |-
 Reads the active power plan of the remote Windows host without managing it. This is a **singleton** data source — no lookup keys are required.
 
 Exposes the active plan's resolved `plan_guid` and its localised `plan_name` (informational only), plus the full `plans` list (`guid`, `name`, `is_active`). Plan identity is GUID-only everywhere: names are localised and never used for matching.
+
+**Twin naming (#760):** the top-level `plan_name` and `plan_guid` match the twin resource exactly, so no alias attribute is needed here. The nested `plans` element keys (`guid`, `name`) are intentionally element-scoped per-plan inventory names and differ from the top-level names on purpose.
 
 The Terraform data source ID is the stable `machine_id` (HKLM MachineGuid).
 

@@ -160,6 +160,7 @@ output "domain_pending_reboot" {
 
 - `computer_distinguished_name` (String) Distinguished name of the computer account in Active Directory (`Get-ADComputer`), derived on read. `ou_path` is its parent DN. Null until first observed. Informational only — never drives a diff.
 - `computer_name` (String) Active computer name (`Win32_ComputerSystem.Name`). Informational only — never drives a diff.
+- `distinguished_name` (String) Computed alias of `computer_distinguished_name` under the name used by the twin `windows_domain_membership` data source (#760). Always carries exactly the same value as `computer_distinguished_name` (null until first observed). Informational only — never drives a diff.
 - `id` (String) Terraform resource ID. Equal to the lower-cased domain DNS name.
 - `pending_reboot` (Boolean) True when the OS exposes a pending reboot flag. Informational only — never drives a diff.
 - `secure_channel_ok` (Boolean) `Test-ComputerSecureChannel` result. Informational only — never drives a diff (may be `false` while a join reboot is pending).

@@ -7,6 +7,7 @@ description: |-
   The active plan is a singleton: the host always has exactly one, so creating this resource never provisions anything new — it only writes the configured AC/DC setting values in place (powercfg /setacvalueindex / /setdcvalueindex) and activates the plan (powercfg /setactive), and deleting it makes no remote change unless restore_on_destroy is set.
   plan takes a GUID or an alias (balanced, high_performance, power_saver, ultimate_performance), resolved to the canonical GUID at apply time; the configured spelling is preserved in state. Plan names are never accepted: ElementName is localised. When the desired plan is absent from the host (e.g. ultimate_performance), create_if_missing duplicates the well-known template (powercfg /duplicatescheme); custom plan GUIDs have no template source and still fail with plan_not_found. Otherwise a missing plan is an error. Only the listed settings are managed. Identity is GUID-only everywhere: powercfg /query text is never parsed.
   Destroy is a no-op by default: a Windows machine cannot exist without an active plan; terraform destroy only removes the resource from state unless restore_on_destroy re-applies the pre-existing plan and values. A plan duplicated by create_if_missing is deleted on destroy whenever it is inactive (powercfg /delete).
+  Twin naming (#760): plan_name and plan_guid carry the same names on the twin windows_power_plan data source, so no alias attribute is needed here. The data source's nested plans elements (guid, name, is_active) are element-scoped inventory keys with no resource counterpart.
   Import format: any non-empty ID (its value is ignored; the live active plan is adopted, e.g. current).
 ---
 
@@ -19,6 +20,8 @@ The active plan is a **singleton**: the host always has exactly one, so creating
 `plan` takes a GUID or an alias (`balanced`, `high_performance`, `power_saver`, `ultimate_performance`), resolved to the canonical GUID at apply time; the configured spelling is preserved in state. Plan names are never accepted: `ElementName` is localised. When the desired plan is absent from the host (e.g. `ultimate_performance`), `create_if_missing` duplicates the well-known template (`powercfg /duplicatescheme`); custom plan GUIDs have no template source and still fail with `plan_not_found`. Otherwise a missing plan is an error. Only the listed `settings` are managed. Identity is GUID-only everywhere: `powercfg /query` text is never parsed.
 
 **Destroy is a no-op by default:** a Windows machine cannot exist without an active plan; `terraform destroy` only removes the resource from state unless `restore_on_destroy` re-applies the pre-existing plan and values. A plan duplicated by `create_if_missing` is deleted on destroy whenever it is inactive (`powercfg /delete`).
+
+**Twin naming (#760):** `plan_name` and `plan_guid` carry the same names on the twin `windows_power_plan` data source, so no alias attribute is needed here. The data source's nested `plans` elements (`guid`, `name`, `is_active`) are element-scoped inventory keys with no resource counterpart.
 
 Import format: any non-empty ID (its value is ignored; the live active plan is adopted, e.g. `current`).
 

@@ -56,6 +56,7 @@ output "iis_binding_info" {
 
 - `certificate_hash` (String) Thumbprint of the bound certificate, normalized to 40 upper-case hexadecimal characters; empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`), as the host then carries no per-binding thumbprint.
 - `certificate_store_name` (String) LocalMachine store holding the certificate (My or WebHosting); empty when there is no certificate.
+- `certificate_thumbprint` (String) Computed alias of `certificate_hash` under the name used by the twin `windows_iis_binding` resource (#760). Always carries exactly the same value as `certificate_hash`: empty when there is no certificate, and also empty under the central certificate store bit (`SslFlags` bit 1, see `ssl_flags`).
 - `host_header` (String) Host header, empty string means the catch-all binding.
 - `id` (String) Synthetic ID `"<site>|<protocol>|<binding_information>"`. Populated by the provider.
 - `ip_address` (String) IP address of the binding ("*" = all unassigned addresses).

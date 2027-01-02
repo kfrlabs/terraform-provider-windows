@@ -73,6 +73,7 @@ func iisBindDSObjType() tftypes.Object {
 		"port":                   tftypes.Number,
 		"host_header":            tftypes.String,
 		"certificate_hash":       tftypes.String,
+		"certificate_thumbprint": tftypes.String,
 		"certificate_store_name": tftypes.String,
 		"ssl_flags":              tftypes.Number,
 		"timeouts":               dsTimeoutsObjType(),
@@ -147,7 +148,7 @@ func TestIISBindingDSSchema_Attributes(t *testing.T) {
 	d.Schema(context.Background(), datasource.SchemaRequest{}, resp)
 	for _, k := range []string{"id", "site_name", "binding_information", "protocol",
 		"ip_address", "port", "host_header", "certificate_hash",
-		"certificate_store_name", "ssl_flags", "timeouts"} {
+		"certificate_thumbprint", "certificate_store_name", "ssl_flags", "timeouts"} {
 		if _, ok := resp.Schema.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)
 		}
@@ -164,7 +165,7 @@ func TestIISBindingDSSchema_Attributes(t *testing.T) {
 		}
 	}
 	for _, k := range []string{"id", "ip_address", "port", "host_header",
-		"certificate_hash", "certificate_store_name", "ssl_flags"} {
+		"certificate_hash", "certificate_thumbprint", "certificate_store_name", "ssl_flags"} {
 		a := resp.Schema.Attributes[k]
 		if a == nil {
 			t.Fatalf("attribute %q not found", k)

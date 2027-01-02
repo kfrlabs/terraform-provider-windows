@@ -75,6 +75,7 @@ func (d *windowsPowerPlanDataSource) Schema(ctx context.Context, _ datasource.Sc
 			"Exposes the active plan's resolved `plan_guid` and its localised `plan_name` (informational only), " +
 			"plus the full `plans` list (`guid`, `name`, `is_active`). Plan identity is GUID-only everywhere: " +
 			"names are localised and never used for matching.\n\n" +
+			"**Twin naming (#760):** the top-level `plan_name` and `plan_guid` match the twin resource exactly, so no alias attribute is needed here. The nested `plans` element keys (`guid`, `name`) are intentionally element-scoped per-plan inventory names and differ from the top-level names on purpose.\n\n" +
 			"The Terraform data source ID is the stable `machine_id` (HKLM MachineGuid).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{

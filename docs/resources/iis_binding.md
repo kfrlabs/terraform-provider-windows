@@ -125,6 +125,7 @@ resource "windows_iis_binding" "https" {
 ### Read-Only
 
 - `binding_information` (String) Canonical binding information (`IP:port:hostheader`, e.g. `*:443:example.com`; IPv6 addresses are bracketed).
+- `certificate_hash` (String) Computed alias of `certificate_thumbprint` under the name used by the twin `windows_iis_binding` data source (#760). Always carries exactly the same value as `certificate_thumbprint` in state: null when no certificate is bound, the configured spelling while it matches the bound certificate, and the observed canonical thumbprint (upper-case without spaces) on out-of-band drift. Configure `certificate_thumbprint`, never this attribute.
 - `id` (String) Resource identifier: `<site>|<protocol>|<bindingInformation>`.
 
 <a id="nestedatt--timeouts"></a>

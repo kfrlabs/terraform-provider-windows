@@ -179,7 +179,7 @@ func TestFileDSSchema_NoDeclarativeInputs(t *testing.T) {
 	for _, k := range []string{
 		"content", "content_base64", "content_wo", "content_base64_wo",
 		"content_wo_version", "source", "source_url", "encoding",
-		"overwrite", "create_parent_directories", "attributes",
+		"overwrite", "create_parents", "attributes",
 	} {
 		if _, ok := resp.Schema.Attributes[k]; ok {
 			t.Errorf("data source must NOT expose declarative input attribute %q", k)

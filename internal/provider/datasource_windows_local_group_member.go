@@ -48,9 +48,16 @@ const localGroupMemberDSDefaultTimeout = 10 * time.Minute
 // windowsLocalGroupMemberDataSourceModel is the Terraform state model for the
 // windows_local_group_member data source.
 type windowsLocalGroupMemberDataSourceModel struct {
-	ID                    types.String     `tfsdk:"id"`
-	GroupName             types.String     `tfsdk:"group_name"`
-	MemberName            types.String     `tfsdk:"member_name"`
+	ID        types.String `tfsdk:"id"`
+	GroupName types.String `tfsdk:"group_name"`
+	// Group is the Computed alias of GroupName under the twin resource's
+	// name (#760); always the exact same value.
+	Group      types.String `tfsdk:"group"`
+	MemberName types.String `tfsdk:"member_name"`
+	// Member is the Computed alias of MemberName under the twin
+	// resource's name (#760); always the exact same value (the lookup
+	// key echoed as written, like member_name here).
+	Member                types.String     `tfsdk:"member"`
 	GroupSID              types.String     `tfsdk:"group_sid"`
 	MemberSID             types.String     `tfsdk:"member_sid"`
 	MemberPrincipalSource types.String     `tfsdk:"member_principal_source"`
@@ -96,6 +103,21 @@ func (d *windowsLocalGroupMemberDataSource) Schema(ctx context.Context, _ dataso
 					"case-insensitively against the name Windows reports, either bare " +
 					"(\"alice\") or host-qualified (\"HOST\\\\alice\"). Echoed back as " +
 					"written; see member_sid for the resolved identity.",
+			},
+			"group": schema.StringAttribute{
+				Computed: true,
+				Description: "Computed alias of `group_name` under the name used by the twin " +
+					"`windows_local_group_member` resource (#760). Always carries exactly " +
+					"the same value as `group_name`.",
+			},
+			"member": schema.StringAttribute{
+				Computed: true,
+				Description: "Computed alias of `member_name` under the name used by the twin " +
+					"`windows_local_group_member` resource (#760). Always carries exactly " +
+					"the same value as `member_name` here: the lookup key echoed as " +
+					"written, not the canonical Windows-reported name (on the resource, " +
+					"`member` is likewise the as-supplied identity and `member_name` " +
+					"the canonical reported form).",
 			},
 			"group_sid": schema.StringAttribute{
 				Computed:    true,
@@ -217,6 +239,9 @@ func (d *windowsLocalGroupMemberDataSource) Read(ctx context.Context, req dataso
 	state := windowsLocalGroupMemberDataSourceModel{
 		ID:        types.StringValue(compositeID),
 		GroupName: types.StringValue(groupName),
+		// #760: exact copies under the resource's names.
+		Group:  types.StringValue(groupName),
+		Member: config.MemberName,
 		// member_name is a Required lookup key, so it echoes back what the
 		// configuration asked for. Windows returns the host-qualified form
 		// ("HOST\name"), and since memberNameMatches accepts either, writing

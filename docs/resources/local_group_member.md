@@ -128,6 +128,7 @@ Accepted formats:
 
 ### Read-Only
 
+- `group_name` (String) Computed alias of `group` under the name used by the twin `windows_local_group_member` data source (#760). Always carries exactly the same value as `group` (the name or SID as supplied). Configure `group`, never this attribute.
 - `group_sid` (String) Security Identifier of the group, resolved at Create time from the group attribute. Stable across group renames (ADR-LGM-1).
 - `id` (String) Composite Terraform resource ID: "<group_sid>/<member_sid>" (e.g. "S-1-5-32-544/S-1-5-21-123456789-1001"). Both SIDs are stable across renames.
 - `member_name` (String) Canonical display name of the member as returned by Windows (Get-LocalGroupMember .Name). Set to member_sid for orphaned AD SIDs (EC-6).

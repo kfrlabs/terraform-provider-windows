@@ -133,6 +133,7 @@ func dmObjectType() tftypes.Object {
 		"unjoin_workgroup_name":       tftypes.String,
 		"computer_name":               tftypes.String,
 		"computer_distinguished_name": tftypes.String,
+		"distinguished_name":          tftypes.String,
 		"pending_reboot":              tftypes.Bool,
 		"secure_channel_ok":           tftypes.Bool,
 		"timeouts": tftypes.Object{AttributeTypes: map[string]tftypes.Type{
@@ -201,6 +202,7 @@ func dmObj(overrides map[string]tftypes.Value) tftypes.Value {
 		"unjoin_workgroup_name":       tftypes.NewValue(tftypes.String, nil),
 		"computer_name":               tftypes.NewValue(tftypes.String, nil),
 		"computer_distinguished_name": tftypes.NewValue(tftypes.String, nil),
+		"distinguished_name":          tftypes.NewValue(tftypes.String, nil),
 		"pending_reboot":              tftypes.NewValue(tftypes.Bool, nil),
 		"secure_channel_ok":           tftypes.NewValue(tftypes.Bool, nil),
 		"timeouts":                    dmNullTimeoutsValue(),
@@ -234,7 +236,7 @@ func TestDomainMembershipMetadata(t *testing.T) {
 func TestDomainMembershipSchema_HasRequiredAttributes(t *testing.T) {
 	s := windowsDomainMembershipSchemaDefinition(context.Background())
 	want := []string{"id", "domain", "ou_path", "server", "join_credential", "restart",
-		"unjoin_on_destroy", "unjoin_workgroup_name", "computer_name", "computer_distinguished_name", "pending_reboot", "secure_channel_ok", "timeouts"}
+		"unjoin_on_destroy", "unjoin_workgroup_name", "computer_name", "computer_distinguished_name", "distinguished_name", "pending_reboot", "secure_channel_ok", "timeouts"}
 	for _, k := range want {
 		if _, ok := s.Attributes[k]; !ok {
 			t.Errorf("schema missing attribute %q", k)

@@ -177,6 +177,7 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 			"**Destroy is a no-op by default:** a Windows machine cannot exist without an active plan; `terraform destroy` only removes " +
 			"the resource from state unless `restore_on_destroy` re-applies the pre-existing plan and values. A plan duplicated by " +
 			"`create_if_missing` is deleted on destroy whenever it is inactive (`powercfg /delete`).\n\n" +
+			"**Twin naming (#760):** `plan_name` and `plan_guid` carry the same names on the twin `windows_power_plan` data source, so no alias attribute is needed here. The data source's nested `plans` elements (`guid`, `name`, `is_active`) are element-scoped inventory keys with no resource counterpart.\n\n" +
 			"Import format: any non-empty ID (its value is ignored; the live active plan is adopted, e.g. `current`).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
