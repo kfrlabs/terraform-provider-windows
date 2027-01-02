@@ -250,17 +250,23 @@ func TestOneShotBootstrapEOFBeforeTerminatorThrows(t *testing.T) {
 // Pinned contract:
 //   - BOTH bootstraps emit exactly one oneShotEOFSentinel line, via
 //     [Console]::Error.WriteLine (stderr channel — never stdout, where
-//     the JSON envelope lives), try/catch-guarded, strictly after
-//     ReadToEnd and strictly before ScriptBlock::Create.
+//     the JSON envelope lives), immediately followed by
+//     [Console]::Error.Flush() inside the same try block (before its
+//     catch), try/catch-guarded, strictly after ReadToEnd and strictly
+//     before ScriptBlock::Create. The flush — mirroring the persistent
+//     REPL bootstrap's post-marker flushes (session.go) — forces the
+//     sentinel onto the wire mid-process, so it surfaces even if the
+//     process then hangs after ReadToEnd (the attribution case).
 //   - The marker variant (only) writes 'after-decode' after the
 //     FromBase64String decode and before ReadToEnd, so a husk parked at
 //     after-decode formally localises the stall to ReadToEnd, never to
 //     decode. The const bootstrap carries no marker writes at all.
 func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
 	// Common prefix of both variants' guarded sentinel statements (the
-	// const bootstrap spells the empty catch `{ }`, the marker variant
+	// [Console]::Error.Flush() follows the WriteLine inside the same try;
+	// the const bootstrap spells the empty catch `{ }`, the marker variant
 	// `{}` — each matching its sibling lines).
-	sentinelLine := "try { [Console]::Error.WriteLine('" + oneShotEOFSentinel + "') }"
+	sentinelLine := "try { [Console]::Error.WriteLine('" + oneShotEOFSentinel + "')"
 	bootstraps := []struct {
 		name   string
 		script string
@@ -289,6 +295,37 @@ func TestOneShotBootstrapEOFSentinelShape(t *testing.T) {
 			}
 			if strings.Contains(tc.script, "[Console]::Out.WriteLine('"+oneShotEOFSentinel) {
 				t.Errorf("%s writes the EOF sentinel to stdout ([Console]::Out), where it would pollute the JSON envelope; want [Console]::Error (stderr)", tc.name)
+			}
+			// Flush pin: [Console]::Error.Flush() must follow the sentinel
+			// WriteLine inside the same try block (no catch intervening),
+			// mirroring the REPL bootstrap's post-marker flushes
+			// (session.go) — otherwise the sentinel can stay buffered
+			// while the process hangs after ReadToEnd, defeating the
+			// attribution it exists for.
+			writeCall := "[Console]::Error.WriteLine('" + oneShotEOFSentinel + "')"
+			flushCall := "[Console]::Error.Flush()"
+			writeIdx := strings.Index(tc.script, writeCall)
+			flushIdx := -1
+			tryIdx := -1
+			catchIdx := -1
+			if writeIdx >= 0 {
+				tryIdx = strings.LastIndex(tc.script[:writeIdx], "try {")
+				if rel := strings.Index(tc.script[writeIdx:], flushCall); rel >= 0 {
+					flushIdx = writeIdx + rel
+				}
+			}
+			if flushIdx >= 0 {
+				if rel := strings.Index(tc.script[flushIdx:], "} catch"); rel >= 0 {
+					catchIdx = flushIdx + rel
+				}
+			}
+			if writeIdx < 0 || flushIdx < 0 || tryIdx < 0 || catchIdx < 0 {
+				t.Errorf("%s sentinel flush shape incomplete (write=%d flush=%d try=%d catch=%d), want [Console]::Error.Flush() after the sentinel WriteLine inside its try:\n%s", tc.name, writeIdx, flushIdx, tryIdx, catchIdx, tc.script)
+			} else if tryIdx >= writeIdx || writeIdx >= flushIdx || flushIdx >= catchIdx || strings.Contains(tc.script[writeIdx:flushIdx], "} catch") {
+				t.Errorf("%s sentinel flush must sit after the WriteLine (%d) and before the try's catch (%d), inside the same try (try=%d flush=%d):\n%s", tc.name, writeIdx, catchIdx, tryIdx, flushIdx, tc.script)
+			}
+			if n := strings.Count(tc.script, flushCall); n != 1 {
+				t.Errorf("%s flushes stderr %d times, want exactly 1 (the sentinel flush)", tc.name, n)
 			}
 		})
 	}

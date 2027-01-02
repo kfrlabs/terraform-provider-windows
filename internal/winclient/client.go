@@ -471,14 +471,19 @@ func (c *Client) inOneShot() bool {
 }
 
 // oneShotEOFSentinel is the fixed line both one-shot bootstraps write to
-// stderr (via [Console]::Error.WriteLine) immediately after
+// stderr (via [Console]::Error.WriteLine, immediately followed by
+// [Console]::Error.Flush() inside the same try/catch) immediately after
 // [Console]::In.ReadToEnd() returns and before ScriptBlock::Create — the
 // F13 delivery-confirmation sentinel (#615 resume, attempt 1; F13 option
 // 1 attribution step). It is spelled as a literal inside both bootstrap
 // scripts; TestOneShotBootstrapEOFSentinelShape pins that literal to this
 // const, so the client-side scan below can never drift from the wire
 // token. The line travels on the stderr channel only: it must never
-// pollute stdout, where the JSON envelope lives.
+// pollute stdout, where the JSON envelope lives. The Flush() forces it
+// onto the wire mid-process — mirroring the persistent REPL bootstrap's
+// post-marker flushes (session.go) — so it surfaces even if the process
+// then hangs after ReadToEnd, which is exactly the attribution case the
+// sentinel exists for.
 const oneShotEOFSentinel = "tfwinclient-eof-confirmed"
 
 // Attribution tokens surfaced beside the correlation id in runOneShot
@@ -544,7 +549,12 @@ func oneShotEOFToken(capturedStderr string) string {
 // Delivery-confirmation sentinel (F13 option 1, attribution step only):
 // immediately after ReadToEnd returns — i.e. after stdin EOF was
 // consumed — and before ScriptBlock::Create, the bootstrap writes the
-// oneShotEOFSentinel line to stderr. Lab triage run 2701012324 (F13)
+// oneShotEOFSentinel line to stderr and immediately flushes stderr
+// ([Console]::Error.Flush(), inside the same try/catch), mirroring the
+// persistent REPL bootstrap's post-marker flushes (session.go). The
+// flush matters: the sentinel must surface while the process may still
+// hang afterwards (the hang-after-ReadToEnd attribution case), not sit
+// buffered until process exit. Lab triage run 2701012324 (F13)
 // isolated the residual stall to this ReadToEnd/remainder locus
 // (after-readline parks; the client writer completes all bytes +
 // CloseWrite in every case), so on an abort runOneShot scans the
@@ -555,8 +565,8 @@ func oneShotEOFToken(capturedStderr string) string {
 // The sentinel is a precondition candidate for a future safe-retry
 // decision, NOT a stall fix and not a retry gate: success remains
 // proven by the JSON envelope alone, and the sentinel's presence or
-// absence never gates finish(nil) (see runOneShot). The write is
-// try/catch-guarded like the encoding pins above: a broken stderr must
+// absence never gates finish(nil) (see runOneShot). The write and its
+// flush are try/catch-guarded like the encoding pins above: a broken stderr must
 // degrade to missing attribution, never fail an otherwise healthy
 // call. The const bootstrap carries no marker write between decode and
 // ReadToEnd — the after-decode phase exists only in the diagnostic
@@ -595,7 +605,7 @@ while ($true) {
 }
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 $__wcSecret=[Console]::In.ReadToEnd()
-try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed') } catch { }
+try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed'); [Console]::Error.Flush() } catch { }
 if ($null -eq $__wcSecret) { $__wcSecret='' }
 $__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)
 $__wcSecretStream=New-Object IO.MemoryStream(,$__wcSecretBytes)
@@ -635,8 +645,8 @@ func oneShotCommand() string {
 // the following ReadToEnd — the F13 option-2 granularity that formally
 // splits decode vs ReadToEnd in stall censuses), and after-readtoend
 // means ReadToEnd returned (stdin EOF consumed; the stderr
-// EOF-confirmation sentinel is emitted at that same point, in both
-// bootstrap variants). It removes
+// EOF-confirmation sentinel is emitted and flushed at that same point,
+// in both bootstrap variants). It removes
 // the file best-effort when the script completes (a hung or aborted call
 // never reaches the removal, so its marker file keeps the last sub-phase
 // reached — exactly the F06 census evidence the lab factorial matrix
@@ -682,9 +692,10 @@ func newOneShotCorrelationID() string {
 // consumed, full script accumulated); 'after-decode' after the
 // FromBase64String decode and before ReadToEnd, so a husk whose last
 // phase is after-decode is formally parked in ReadToEnd, never in
-// decode (F13 option 2); the oneShotEOFSentinel stderr line immediately
-// after ReadToEnd returns, before the 'after-readtoend' marker (the
-// sentinel is emitted by both variants and is not a marker phase);
+// decode (F13 option 2); the oneShotEOFSentinel stderr line (written and
+// flushed, in the same try/catch) immediately after ReadToEnd returns,
+// before the 'after-readtoend' marker (the sentinel is emitted by both
+// variants and is not a marker phase);
 // 'after-readtoend' (EOF consumed); 'before-create'; the ScriptBlock
 // bound to $wcSb and created; 'after-create' recorded after creation
 // but before invocation. Marker writes never touch stdout/stderr (the
@@ -717,7 +728,7 @@ try { Write-BootstrapMarker 'after-readline' } catch {}
 $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64))
 try { Write-BootstrapMarker 'after-decode' } catch {}
 $__wcSecret=[Console]::In.ReadToEnd()
-try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed') } catch {}
+try { [Console]::Error.WriteLine('tfwinclient-eof-confirmed'); [Console]::Error.Flush() } catch {}
 try { Write-BootstrapMarker 'after-readtoend' } catch {}
 if ($null -eq $__wcSecret) { $__wcSecret='' }
 $__wcSecretBytes=[Text.Encoding]::UTF8.GetBytes($__wcSecret)

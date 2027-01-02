@@ -305,7 +305,12 @@ const accSSHServerUniqueRuleName = "Terraform.windows_ssh_server.sshd"
 // stderr text, or (b) ErrorRecord entries inside the CLIXML (serialized
 // pipeline binding/terminating errors — e.g. piping a rule object into
 // Set-NetFirewall*Filter, lab-verified iteration 2 — which still exit
-// 0). Fail loudly on either, with the full stderr in the message.
+// 0). Fail loudly on either, with the full stderr in the message. The
+// sole non-CLIXML line stripped before that check is the one-shot
+// EOF-confirmation sentinel ("tfwinclient-eof-confirmed", #615): on
+// 5.1-only hosts RunPowerShell pins the one-shot transport, whose
+// bootstrap emits that exact line on every successful call; any other
+// stderr remainder stays loud.
 // Read-back assertions after seeds are kept regardless (defense in depth).
 func accSSHServerRunPS(t *testing.T, script string) string {
 	t.Helper()
@@ -326,8 +331,9 @@ func accSSHServerRunPS(t *testing.T, script string) string {
 	if err != nil {
 		t.Fatalf("RunPowerShell(%q): %v", script, err)
 	}
-	// Strip every CLIXML span (#< CLIXML … #_CLIXML inclusive); fail on
-	// a non-empty remainder or an ErrorRecord inside any span.
+	// Strip every CLIXML span (#< CLIXML … #_CLIXML inclusive) and the
+	// one-shot EOF-confirmation sentinel line; fail on a non-empty
+	// remainder or an ErrorRecord inside any span.
 	hasErrorRecord := false
 	remainder := stderr
 	for {
@@ -349,6 +355,26 @@ func accSSHServerRunPS(t *testing.T, script string) string {
 			remainder = remainder[:start]
 			break
 		}
+	}
+	// Strip the exact one-shot EOF-confirmation sentinel line (#615):
+	// on 5.1-only hosts RunPowerShell pins one-shot, so every successful
+	// bootstrap leaves this line on stderr. Remove just that line (the
+	// token plus its terminator when present); any other remainder —
+	// the token embedded in a longer warning included — stays loud
+	// for the emptiness check below.
+	for {
+		start := strings.Index(remainder, "tfwinclient-eof-confirmed")
+		if start < 0 {
+			break
+		}
+		end := start + len("tfwinclient-eof-confirmed")
+		switch {
+		case strings.HasPrefix(remainder[end:], "\r\n"):
+			end += len("\r\n")
+		case strings.HasPrefix(remainder[end:], "\n"), strings.HasPrefix(remainder[end:], "\r"):
+			end++
+		}
+		remainder = remainder[:start] + remainder[end:]
 	}
 	if hasErrorRecord || strings.TrimSpace(remainder) != "" {
 		t.Fatalf("RunPowerShell(%q) wrote to stderr: %s", script, strings.TrimSpace(stderr))
