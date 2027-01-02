@@ -1285,7 +1285,7 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 func (c *Client) runOneShotAttempt(ctx context.Context, script, secret string, attempt int) oneShotAttemptOutcome {
 	client, localAddr, err := c.dial(ctx)
 	if err != nil {
-		return oneShotAttemptOutcome{err: err}
+		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: one-shot dial (attempt %d/%d): %w", attempt, oneShotMaxAttempts, err)}
 	}
 	defer func() { _ = client.Close() }()
 	// Render the management-path placeholder with this connection's own
@@ -1295,7 +1295,7 @@ func (c *Client) runOneShotAttempt(ctx context.Context, script, secret string, a
 
 	session, err := client.NewSession()
 	if err != nil {
-		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: new ssh session: %w", err)}
+		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: new ssh session (attempt %d/%d): %w", attempt, oneShotMaxAttempts, err)}
 	}
 	defer func() { _ = session.Close() }()
 
@@ -1369,7 +1369,7 @@ func (c *Client) runOneShotAttempt(ctx context.Context, script, secret string, a
 	// Secrets still travel only on stdin, after the terminator.
 	stdinPipe, err := session.StdinPipe()
 	if err != nil {
-		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: one-shot stdin pipe: %w", err)}
+		return oneShotAttemptOutcome{err: fmt.Errorf("winclient: one-shot stdin pipe (attempt %d/%d): %w", attempt, oneShotMaxAttempts, err)}
 	}
 	payload := composeOneShotStdin(script, secret)
 

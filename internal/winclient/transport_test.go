@@ -3423,6 +3423,35 @@ func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
 	t.Logf("exhausted delivery abort: %v (elapsed %v)", err, elapsed)
 }
 
+// Dial-path attempt label (ADR-0016 review): a one-shot dial failure
+// never reaches the writer, so it is not retried, but its surfaced
+// error must still carry the attempt label (attempt 1/3 here, the
+// first and final attempt) instead of a raw dial error — an
+// exhaustion whose last attempt failed at dial would otherwise lose
+// the attempt context the abort paths carry. errors.Is chains are
+// preserved by the %w wrap (connection-refused carries no sentinel,
+// so the pin is the label text plus the underlying dial cause).
+func TestOneShotDialFailureCarriesAttemptLabel(t *testing.T) {
+	noAgent(t)
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: closedPort(t), Username: "tester",
+		Password: "secret", InsecureIgnoreHostKey: BoolPtr(true), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("dialling a closed port must fail, got nil")
+	}
+	for _, want := range []string{"one-shot dial", "attempt 1/3", "dial"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("dial failure error %q must contain %q (attempt label over the raw dial cause)", err.Error(), want)
+		}
+	}
+	t.Logf("one-shot dial failure (attempt-labelled, not retried): %v", err)
+}
+
 // No retry after the sentinel (F13 attempt 2 precondition): the
 // mirror emits the EOF sentinel at its simulated post-ReadToEnd
 // point and then hangs — ScriptBlock::Create may have been reached,
