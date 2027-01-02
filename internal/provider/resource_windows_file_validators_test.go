@@ -89,8 +89,8 @@ func TestFileSourceValidator_UnknownDigestDefersToPlan(t *testing.T) {
 	const (
 		httpsURL    = "https://mirror.internal/file.bin"
 		httpURL     = "http://mirror.internal/file.bin"
-		cv4Summary  = "source_url_sha256 is required"
-		httpSummary = "source_url_sha256 is required for http:// source_url"
+		cv4Summary  = "Source_url_sha256 is required"
+		httpSummary = "Source_url_sha256 is required for http:// source_url"
 		target      = fileDownloadOnTarget
 		terraformDL = fileDownloadOnTerraform
 	)

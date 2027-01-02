@@ -851,7 +851,7 @@ func (v wingetVersionNotLatestValidator) ValidateString(_ context.Context, req v
 func addWPDiag(diags *diag.Diagnostics, err error, op string) {
 	var we *winclient.WingetPackageError
 	if errors.As(err, &we) {
-		summary := fmt.Sprintf("windows_winget_package %s error [%s]", op, we.Kind)
+		summary := fmt.Sprintf("%s [%s]", operationFailedTitle(op, "windows_winget_package"), we.Kind)
 		detail := we.Message
 		if we.Cause != nil {
 			detail += ": " + we.Cause.Error()
@@ -872,7 +872,7 @@ func addWPDiag(diags *diag.Diagnostics, err error, op string) {
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("windows_winget_package %s unexpected error", op),
+		operationFailedTitle(op, "windows_winget_package"),
 		err.Error(),
 	)
 }

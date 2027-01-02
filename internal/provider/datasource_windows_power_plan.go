@@ -155,7 +155,7 @@ func (d *windowsPowerPlanDataSource) Read(ctx context.Context, req datasource.Re
 
 	live, err := d.pp.List(ctx)
 	if err != nil {
-		addPowerPlanDiag(&resp.Diagnostics, "Read windows_power_plan data source failed", err)
+		addPowerPlanDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_power_plan"), err)
 		return
 	}
 
@@ -163,7 +163,7 @@ func (d *windowsPowerPlanDataSource) Read(ctx context.Context, req datasource.Re
 	// present; an unreadable value is an error, never a placeholder ID.
 	if live.MachineID == "" {
 		resp.Diagnostics.AddError(
-			"Read windows_power_plan data source failed",
+			operationFailedTitle("Read", "windows_power_plan"),
 			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
 		)
 		return

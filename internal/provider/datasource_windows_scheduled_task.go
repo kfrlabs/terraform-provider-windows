@@ -200,7 +200,7 @@ func (d *windowsScheduledTaskDataSource) Read(ctx context.Context, req datasourc
 
 	state, err := d.stClient.Read(ctx, id)
 	if err != nil {
-		resp.Diagnostics.Append(scheduledTaskErrDiag("DataSource.Read", err)...)
+		resp.Diagnostics.Append(scheduledTaskErrDiag("Read", err)...)
 		return
 	}
 	if state == nil {

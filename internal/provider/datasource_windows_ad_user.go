@@ -405,7 +405,7 @@ func (d *windowsADUserDataSource) Read(ctx context.Context, req datasource.ReadR
 	keyName, identity := adUserDSLookupIdentity(config)
 	if identity == "" {
 		resp.Diagnostics.AddError(
-			"no lookup key configured",
+			"No lookup key configured",
 			"Exactly one of sam_account_name, distinguished_name or object_guid must be set to read a windows_ad_user data source.",
 		)
 		return
@@ -418,7 +418,7 @@ func (d *windowsADUserDataSource) Read(ctx context.Context, req datasource.ReadR
 
 	st, err := d.client.Read(ctx, identity)
 	if err != nil && !winclient.IsADUserError(err, winclient.ADUserErrorNotFound) {
-		addADUserDiag(&resp.Diagnostics, "Read windows_ad_user data source failed", err)
+		addADUserDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_ad_user"), err)
 		return
 	}
 	if err != nil || st == nil {

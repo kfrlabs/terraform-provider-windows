@@ -233,7 +233,7 @@ func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.
 	}
 	result, err := d.dsc.Read(ctx, input)
 	if err != nil {
-		addDSCDiag(&resp.Diagnostics, "Read data source windows_dsc_resource failed", err)
+		addDSCDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_dsc_resource"), err)
 		return
 	}
 	if result == nil {
@@ -247,7 +247,7 @@ func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.
 	}
 	if result.ID == "" {
 		resp.Diagnostics.AddError(
-			"windows_dsc_resource data source read returned no ID",
+			"DSC data source read returned no ID",
 			"The DSC read completed but returned no resource ID. This is a provider bug: "+
 				"report it with the module and resource names.",
 		)
@@ -261,7 +261,7 @@ func (d *windowsDSCResourceDataSource) Read(ctx context.Context, req datasource.
 	stateJSON, err := json.Marshal(currentState)
 	if err != nil {
 		resp.Diagnostics.AddError(
-			"windows_dsc_resource failed to encode observed state",
+			"Failed to encode DSC observed state",
 			"The DSC Get output could not be encoded as JSON: "+err.Error(),
 		)
 		return

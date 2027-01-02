@@ -8,7 +8,6 @@ package provider
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	dstimeouts "github.com/hashicorp/terraform-plugin-framework-timeouts/datasource/timeouts"
@@ -217,7 +216,7 @@ func (d *windowsVolumeDataSource) Read(ctx context.Context, req datasource.ReadR
 
 	info, err := d.volumes.Lookup(ctx, lookup)
 	if err != nil {
-		addVolumeDiag(&resp.Diagnostics, fmt.Sprintf("Read data source windows_volume (%s) failed", lookup.Describe()), err)
+		addVolumeDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_volume"), err)
 		return
 	}
 

@@ -179,7 +179,7 @@ func (d *windowsEventLogDataSource) Read(ctx context.Context, req datasource.Rea
 			)
 			return
 		}
-		addEventLogDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_eventlog %q failed", target), err)
+		addEventLogDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_eventlog"), err)
 		return
 	}
 	if observed == nil {

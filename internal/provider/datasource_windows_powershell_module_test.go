@@ -559,7 +559,7 @@ func TestPowershellModuleDataSourceRead_OtherErrors(t *testing.T) {
 		{"timeout", winclient.NewPowershellModuleError(winclient.PowershellModuleErrorTimeout, "deadline exceeded", nil, nil), "timeout", true},
 		{"unknown", winclient.NewPowershellModuleError(winclient.PowershellModuleErrorUnknown, "engine exploded", nil, nil), "unknown", true},
 		{"invalid_parameter", winclient.NewPowershellModuleError(winclient.PowershellModuleErrorInvalidParameter, "bad version range", nil, nil), "invalid_parameter", true},
-		{"plain transport error", errors.New("dial tcp: connection refused"), "unexpected error", false},
+		{"plain transport error", errors.New("dial tcp: connection refused"), "Read windows_powershell_module failed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakePowershellModuleClient{readErr: tc.err}
@@ -576,14 +576,14 @@ func TestPowershellModuleDataSourceRead_OtherErrors(t *testing.T) {
 			if tc.notFoundSub && strings.Contains(joined, "Data source not found") {
 				t.Errorf("non-not_found errors must not be re-labelled as not_found:\n%s", joined)
 			}
-			if tc.wantSubstr == "unexpected error" && !strings.Contains(joined, "dial tcp: connection refused") {
+			if tc.wantSubstr == "Read windows_powershell_module failed" && !strings.Contains(joined, "dial tcp: connection refused") {
 				t.Errorf("plain error text must be preserved:\n%s", joined)
 			}
 			// Typed errors go through addPowershellModuleDiag with the
-			// "data source Read" operation label.
-			if tc.err != nil && strings.Contains(joined, "[") && tc.wantSubstr != "unexpected error" &&
-				!strings.Contains(joined, "data source Read error") {
-				t.Errorf("typed diag must carry the data source Read label:\n%s", joined)
+			// "Read" operation label.
+			if tc.err != nil && strings.Contains(joined, "[") && tc.wantSubstr != "Read windows_powershell_module failed" &&
+				!strings.Contains(joined, "Read windows_powershell_module failed") {
+				t.Errorf("typed diag must carry the canonical Read title:\n%s", joined)
 			}
 		})
 	}

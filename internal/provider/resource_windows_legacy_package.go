@@ -659,7 +659,7 @@ func (v legacyPackageSourceValidator) ValidateResource(ctx context.Context, req 
 	if strings.HasPrefix(strings.ToLower(rawURL), "http://") {
 		if checksumMissing {
 			resp.Diagnostics.AddAttributeError(path.Root("checksum"),
-				"checksum is required for http:// source_url",
+				"Checksum is required for http:// source_url",
 				"An installer fetched over plaintext HTTP without a pinned checksum can be substituted by "+
 					"anyone on the network path and is then executed as the SSH user (typically an administrator). "+
 					"Set checksum (prefer sha256 or sha512) or switch source_url to https://.")
@@ -668,7 +668,7 @@ func (v legacyPackageSourceValidator) ValidateResource(ctx context.Context, req 
 	} else if checksumMissing {
 		if strictChecksumMode() {
 			resp.Diagnostics.AddAttributeError(path.Root("source_url"),
-				"checksum is required when WINDOWS_REQUIRE_CHECKSUM is set",
+				"Checksum is required when WINDOWS_REQUIRE_CHECKSUM is set",
 				"WINDOWS_REQUIRE_CHECKSUM opts into strict mode: source_url without checksum is rejected "+
 					"even over HTTPS. Pin checksum (sha256 or sha512).")
 		} else {
@@ -741,7 +741,7 @@ func (v legacyPackageDisplayNameMatchValidator) ValidateResource(ctx context.Con
 	patternSet := !pattern.IsNull() && !pattern.IsUnknown() && strings.TrimSpace(pattern.ValueString()) != ""
 	if matchSet && !patternSet {
 		resp.Diagnostics.AddAttributeError(path.Root("display_name_match"),
-			"display_name_match requires display_name_pattern",
+			"Display_name_match requires display_name_pattern",
 			"display_name_match selects how display_name_pattern is evaluated, so it must not be set when display_name_pattern is null. Either set display_name_pattern or remove display_name_match.")
 		return
 	}
@@ -1066,7 +1066,7 @@ func (r *windowsLegacyPackageResource) Create(ctx context.Context, req resource.
 	}
 	if state == nil {
 		resp.Diagnostics.AddError(
-			"windows_legacy_package Create returned no state",
+			operationFailedTitleWithReason("Create", "windows_legacy_package", "package not detected after install"),
 			"The installer reported success but the package could not be detected in the Uninstall registry hives.",
 		)
 		return
@@ -1419,7 +1419,7 @@ func (r *windowsLegacyPackageResource) applyState(m *windowsLegacyPackageModel, 
 func addLPDiag(diags *diag.Diagnostics, err error, op string) {
 	var le *winclient.LegacyPackageError
 	if errors.As(err, &le) {
-		summary := fmt.Sprintf("windows_legacy_package %s error [%s]", op, le.Kind)
+		summary := fmt.Sprintf("%s [%s]", operationFailedTitle(op, "windows_legacy_package"), le.Kind)
 		detail := le.Message
 		if le.Cause != nil {
 			detail += ": " + le.Cause.Error()
@@ -1440,7 +1440,7 @@ func addLPDiag(diags *diag.Diagnostics, err error, op string) {
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("windows_legacy_package %s unexpected error", op),
+		operationFailedTitle(op, "windows_legacy_package"),
 		err.Error(),
 	)
 }

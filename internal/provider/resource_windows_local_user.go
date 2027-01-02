@@ -764,7 +764,7 @@ func (r *windowsLocalUserResource) Create(
 			if err == nil && t.Before(time.Now().UTC()) {
 				resp.Diagnostics.AddAttributeError(
 					path.Root("account_expires"),
-					"account_expires must be in the future at Create time (EC-13)",
+					"Account_expires must be in the future at Create time (EC-13)",
 					fmt.Sprintf(
 						"account_expires %q is already in the past. "+
 							"To create an immediately-expired account, create without account_expires then update.",
@@ -786,7 +786,7 @@ func (r *windowsLocalUserResource) Create(
 	if password == "" {
 		resp.Diagnostics.AddAttributeError(
 			attrPath,
-			"password is required at Create time",
+			"Password is required at Create time",
 			"Windows requires a password for local user accounts. "+
 				"Set either `password` (deprecated, persisted in state) or "+
 				"`password_wo` (WriteOnly, never persisted) in your configuration.",
@@ -1000,7 +1000,7 @@ func (r *windowsLocalUserResource) Update(
 	if !strings.EqualFold(plan.Name.ValueString(), prior.Name.ValueString()) {
 		if err := r.user.Rename(ctx, sid, plan.Name.ValueString()); err != nil {
 			r.persistLocalUserUpdatePartial(ctx, resp, sid, plan, prior)
-			addLocalUserDiag(&resp.Diagnostics, "Rename windows_local_user failed", err)
+			addLocalUserDiag(&resp.Diagnostics, operationFailedTitle("Rename", "windows_local_user"), err)
 			return
 		}
 	}
@@ -1010,7 +1010,7 @@ func (r *windowsLocalUserResource) Update(
 		input := planToUserInput(plan)
 		if _, err := r.user.Update(ctx, sid, input); err != nil {
 			r.persistLocalUserUpdatePartial(ctx, resp, sid, plan, prior)
-			addLocalUserDiag(&resp.Diagnostics, "Update windows_local_user (Set-LocalUser) failed", err)
+			addLocalUserDiag(&resp.Diagnostics, operationFailedTitleWithReason("Update", "windows_local_user", "Set-LocalUser step"), err)
 			return
 		}
 	}
@@ -1040,7 +1040,7 @@ func (r *windowsLocalUserResource) Update(
 		if pw == "" {
 			resp.Diagnostics.AddAttributeError(
 				attrPath,
-				"password required for rotation",
+				"Password required for rotation",
 				"password_wo_version changed or password value changed, "+
 					"but neither `password` nor `password_wo` is set. "+
 					"Provide a non-empty value on one of them.",
@@ -1049,7 +1049,7 @@ func (r *windowsLocalUserResource) Update(
 		}
 		if err := r.user.SetPassword(ctx, sid, pw); err != nil {
 			r.persistLocalUserUpdatePartial(ctx, resp, sid, plan, prior)
-			addLocalUserDiag(&resp.Diagnostics, "SetPassword windows_local_user failed", err)
+			addLocalUserDiag(&resp.Diagnostics, operationFailedTitle("SetPassword", "windows_local_user"), err)
 			return
 		}
 	}
@@ -1066,7 +1066,7 @@ func (r *windowsLocalUserResource) Update(
 		}
 		if err != nil {
 			r.persistLocalUserUpdatePartial(ctx, resp, sid, plan, prior)
-			addLocalUserDiag(&resp.Diagnostics, "Enable/Disable windows_local_user failed", err)
+			addLocalUserDiag(&resp.Diagnostics, operationFailedTitle("Enable/Disable", "windows_local_user"), err)
 			return
 		}
 	}
@@ -1091,7 +1091,7 @@ func (r *windowsLocalUserResource) Update(
 			}
 			resp.Diagnostics.Append(resp.State.Set(ctx, &next)...)
 		}
-		addLocalUserDiag(&resp.Diagnostics, "Read after Update windows_local_user failed", err)
+		addLocalUserDiag(&resp.Diagnostics, operationFailedTitleWithReason("Read", "windows_local_user", "after update"), err)
 		return
 	}
 	if us == nil {

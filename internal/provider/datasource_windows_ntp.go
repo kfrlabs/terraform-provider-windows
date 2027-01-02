@@ -182,7 +182,7 @@ func (d *windowsNTPDataSource) Read(ctx context.Context, req datasource.ReadRequ
 
 	live, err := d.ntp.Read(ctx)
 	if err != nil {
-		addNTPDiag(&resp.Diagnostics, "Read windows_ntp data source failed", err)
+		addNTPDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_ntp"), err)
 		return
 	}
 
@@ -190,7 +190,7 @@ func (d *windowsNTPDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	// present; an unreadable value is an error, never a placeholder ID.
 	if live.MachineID == "" {
 		resp.Diagnostics.AddError(
-			"Read windows_ntp data source failed",
+			operationFailedTitle("Read", "windows_ntp"),
 			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
 		)
 		return

@@ -587,17 +587,17 @@ func addRKDiag(diags *diag.Diagnostics, op string, err error) {
 		switch rke.Kind {
 		case winclient.RegistryKeyErrorPermission:
 			diags.AddError(
-				fmt.Sprintf("Registry key %s failed: permission denied", op),
+				operationFailedTitleWithReason(op, "windows_registry_key", "permission denied"),
 				rke.Message+" (Local Administrator on the target host is required for HKLM/HKCR/HKU/HKCC).",
 			)
 		case winclient.RegistryKeyErrorInvalidInput:
-			diags.AddError(fmt.Sprintf("Registry key %s failed: invalid input", op), rke.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_registry_key", "invalid input"), rke.Message)
 		case winclient.RegistryKeyErrorNotFound:
-			diags.AddError(fmt.Sprintf("Registry key %s failed: not found", op), rke.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_registry_key", "not found"), rke.Message)
 		default:
-			diags.AddError(fmt.Sprintf("Registry key %s failed", op), rke.Error())
+			diags.AddError(operationFailedTitle(op, "windows_registry_key"), rke.Error())
 		}
 		return
 	}
-	diags.AddError(fmt.Sprintf("Registry key %s failed", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_registry_key"), err.Error())
 }

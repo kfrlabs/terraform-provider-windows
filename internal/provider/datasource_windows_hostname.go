@@ -128,7 +128,7 @@ func (d *windowsHostnameDataSource) Read(ctx context.Context, req datasource.Rea
 
 	live, err := d.hn.Read(ctx, "")
 	if err != nil {
-		addHostnameDiag(&resp.Diagnostics, "Read windows_hostname data source failed", err)
+		addHostnameDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_hostname"), err)
 		return
 	}
 
@@ -136,7 +136,7 @@ func (d *windowsHostnameDataSource) Read(ctx context.Context, req datasource.Rea
 	// present; an unreadable value is an error, never a placeholder ID.
 	if live.MachineID == "" {
 		resp.Diagnostics.AddError(
-			"Read windows_hostname data source failed",
+			operationFailedTitle("Read", "windows_hostname"),
 			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
 		)
 		return

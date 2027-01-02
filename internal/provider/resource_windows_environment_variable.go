@@ -364,14 +364,14 @@ func addEnvVarDiag(diags *diag.Diagnostics, op string, err error) {
 			)
 		default:
 			diags.AddError(
-				fmt.Sprintf("Error during windows_environment_variable %s", op),
+				operationFailedTitle(op, "windows_environment_variable"),
 				eve.Message,
 			)
 		}
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("Error during windows_environment_variable %s", op),
+		operationFailedTitle(op, "windows_environment_variable"),
 		err.Error(),
 	)
 }

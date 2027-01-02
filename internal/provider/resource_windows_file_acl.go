@@ -449,7 +449,7 @@ func (v fileACLCrossFieldValidator) ValidateResource(ctx context.Context, req re
 		!cfg.InheritanceEnabled.IsNull() && !cfg.InheritanceEnabled.ValueBool() &&
 		!cfg.PreserveInheritedOnProtect.IsNull() && cfg.PreserveInheritedOnProtect.ValueBool() {
 		resp.Diagnostics.AddAttributeWarning(path.Root("preserve_inherited_on_protect"),
-			"preserve_inherited_on_protect is ignored in authoritative mode",
+			"Preserve_inherited_on_protect is ignored in authoritative mode",
 			"Windows converts the inherited entries into explicit ones only when the descriptor is "+
 				"committed, so they cannot be reconciled by the apply that creates them: the next apply "+
 				"would remove them and no plan would ever be empty. Authoritative mode therefore protects "+
@@ -734,7 +734,7 @@ func (r *windowsFileACLResource) applyACL(ctx context.Context, plan *windowsFile
 		return
 	}
 	if observed == nil {
-		diags.AddError(fmt.Sprintf("ACL %s failed: target not found", op),
+		diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "target not found"),
 			fmt.Sprintf("%q does not exist on the target host. windows_file_acl secures an existing "+
 				"file or directory and never creates it.", input.Path))
 		return
@@ -1163,36 +1163,36 @@ func addFileACLDiag(diags *diag.Diagnostics, op string, err error) {
 	if errors.As(err, &fe) {
 		switch fe.Kind {
 		case winclient.FileACLErrorNotFound:
-			diags.AddError(fmt.Sprintf("ACL %s failed: target not found", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "target not found"),
 				fe.Message+" — windows_file_acl secures an existing file or directory and never creates it. "+
 					"Use windows_file, or depends_on, to make sure the target exists first.")
 		case winclient.FileACLErrorPathNotFound:
-			diags.AddError(fmt.Sprintf("ACL %s failed: parent directory not found", op), fe.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "parent directory not found"), fe.Message)
 		case winclient.FileACLErrorTypeConflict:
-			diags.AddError(fmt.Sprintf("ACL %s failed: target type conflict", op), fe.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "target type conflict"), fe.Message)
 		case winclient.FileACLErrorPermission:
-			diags.AddError(fmt.Sprintf("ACL %s failed: permission denied", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "permission denied"),
 				fe.Message+" — reading or writing a security descriptor requires ReadPermissions and "+
 					"ChangePermissions on the target, which an unelevated account rarely holds under "+
 					"C:\\Windows or C:\\Program Files.")
 		case winclient.FileACLErrorPrivilegeNotHeld:
-			diags.AddError(fmt.Sprintf("ACL %s failed: missing privilege", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "missing privilege"),
 				fe.Message+" — changing the owner requires SeTakeOwnershipPrivilege and "+
 					"SeRestorePrivilege. Connect with an account that holds them, or drop the owner "+
 					"attribute to leave ownership untouched.")
 		case winclient.FileACLErrorIdentityNotFound:
-			diags.AddError(fmt.Sprintf("ACL %s failed: unknown identity", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "unknown identity"),
 				fe.Message+" — the trustee could not be resolved on the target host. Use a SID, or a name "+
 					"qualified with the domain or machine it belongs to.")
 		case winclient.FileACLErrorInvalidInput:
-			diags.AddError(fmt.Sprintf("ACL %s failed: invalid input", op), fe.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "invalid input"), fe.Message)
 		case winclient.FileACLErrorLocked:
-			diags.AddError(fmt.Sprintf("ACL %s failed: target is locked", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file_acl", "target is locked"),
 				fe.Message+" — another process holds the target open.")
 		default:
-			diags.AddError(fmt.Sprintf("ACL %s failed", op), fe.Error())
+			diags.AddError(operationFailedTitle(op, "windows_file_acl"), fe.Error())
 		}
 		return
 	}
-	diags.AddError(fmt.Sprintf("ACL %s failed", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_file_acl"), err.Error())
 }

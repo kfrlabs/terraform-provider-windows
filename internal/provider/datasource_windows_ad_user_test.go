@@ -879,7 +879,7 @@ func TestADUserDataSource_Read_NoLookupKey(t *testing.T) {
 				t.Fatal("Read without a lookup key must error")
 			}
 			joined := dsADUserJoinedDiags(resp)
-			if !strings.Contains(joined, "no lookup key") {
+			if !strings.Contains(joined, "No lookup key") {
 				t.Errorf("diagnostic must explain the missing lookup key, got: %q", joined)
 			}
 			if fake.readCalls != 0 {

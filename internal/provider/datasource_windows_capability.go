@@ -161,7 +161,7 @@ func (d *windowsCapabilityDataSource) Read(ctx context.Context, req datasource.R
 	defer cancel()
 
 	if d.client == nil {
-		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 

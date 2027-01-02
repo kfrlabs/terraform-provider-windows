@@ -158,7 +158,7 @@ func (d *windowsLocalGroupDataSource) Read(ctx context.Context, req datasource.R
 			)
 			return
 		}
-		addLocalGroupDiag(&resp.Diagnostics, "Read windows_local_group data source failed", err)
+		addLocalGroupDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_local_group"), err)
 		return
 	}
 	if gs == nil {

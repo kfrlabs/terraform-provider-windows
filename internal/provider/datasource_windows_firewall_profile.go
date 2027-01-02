@@ -193,7 +193,7 @@ func (d *windowsFirewallProfileDataSource) Read(ctx context.Context, req datasou
 	tflog.Debug(ctx, "windows_firewall_profile data source Read start", map[string]interface{}{"name": target})
 
 	if err := winclient.ValidateFirewallProfileName(target); err != nil {
-		addFirewallProfileDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_firewall_profile %q failed", target), err)
+		addFirewallProfileDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_firewall_profile"), err)
 		return
 	}
 
@@ -207,7 +207,7 @@ func (d *windowsFirewallProfileDataSource) Read(ctx context.Context, req datasou
 			)
 			return
 		}
-		addFirewallProfileDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_firewall_profile %q failed", target), err)
+		addFirewallProfileDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_firewall_profile"), err)
 		return
 	}
 	if observed == nil {

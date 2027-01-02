@@ -771,7 +771,7 @@ func TestSSHServerDS_Read_TransportError(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error from transport failure")
 	}
-	if !strings.Contains(resp.Diagnostics[0].Summary(), "Error during windows_ssh_server") {
+	if !strings.Contains(resp.Diagnostics[0].Summary(), "Read windows_ssh_server failed") {
 		t.Errorf("unexpected summary: %q", resp.Diagnostics[0].Summary())
 	}
 }

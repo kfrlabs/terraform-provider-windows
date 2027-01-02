@@ -483,7 +483,7 @@ func (r *windowsServiceResource) Create(ctx context.Context, req resource.Create
 		if acct := strings.TrimSpace(plan.ServiceAccount.ValueString()); acct != "" && !builtinAccountRe.MatchString(acct) {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("service_password_wo_version"),
-				"service_password_wo_version is set but no password supplied",
+				"Service_password_wo_version is set but no password supplied",
 				"`service_password_wo_version` is set but neither `service_password_wo` nor "+
 					"`service_password` is set. Provide a non-empty value on one of them "+
 					"(fail-closed: the service is not created with a blank credential).",
@@ -652,7 +652,7 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 		if servicePassword == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("service_password_wo_version"),
-				"service_password_wo_version changed but no password supplied",
+				"Service_password_wo_version changed but no password supplied",
 				"service_password_wo_version changed between prior state and plan, "+
 					"but neither `service_password_wo` nor `service_password` is set. "+
 					"Provide a non-empty value on one of them (fail-closed: the stored "+
@@ -694,7 +694,7 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 	if accountChanged && servicePassword == "" && !builtinAccountRe.MatchString(planAccount) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("service_account"),
-			"service_account changed to a non-built-in account without a password",
+			"Service_account changed to a non-built-in account without a password",
 			"`service_account` changed to '"+planAccount+"' but no password will be sent on this apply. "+
 				"Changing to a non-built-in account requires its password: set `service_password_wo` and "+
 				"bump `service_password_wo_version` (or change the legacy `service_password` value). "+
@@ -721,7 +721,7 @@ func (r *windowsServiceResource) Update(ctx context.Context, req resource.Update
 			// rule in validateServiceAccountPassword (Create + Update).
 			resp.Diagnostics.AddAttributeError(
 				path.Root("service_account"),
-				"service_account is required when a password is sent",
+				"Service_account is required when a password is sent",
 				"A password will be sent on this apply (rotation or legacy `service_password` change) "+
 					"but `service_account` is empty in both plan and prior state. Set an explicit "+
 					"`service_account` so the credential can be applied to it. "+
@@ -1004,7 +1004,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 		}
 		resp.Diagnostics.AddAttributeError(
 			path.Root("service_password_wo_version"),
-			"service_password_wo_version is set but no password supplied",
+			"Service_password_wo_version is set but no password supplied",
 			"`service_password_wo_version` is set but neither `service_password_wo` nor "+
 				"`service_password` is set. Provide a non-empty value on one of them "+
 				"(fail-closed: the service is not created with a blank credential).",
@@ -1015,7 +1015,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 	if data.ServiceAccount.IsNull() || data.ServiceAccount.IsUnknown() || strings.TrimSpace(data.ServiceAccount.ValueString()) == "" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root(pwAttr),
-			pwAttr+" requires service_account (EC-4)",
+			"Password attribute requires service_account (EC-4)",
 			pwAttr+" is set but service_account is null or empty. Provide a non-built-in service_account (e.g. DOMAIN\\svc-app or .\\localuser) when using "+pwAttr+".",
 		)
 		return
@@ -1024,7 +1024,7 @@ func (v serviceAccountPasswordValidator) ValidateResource(ctx context.Context, r
 	if builtinAccountRe.MatchString(strings.TrimSpace(data.ServiceAccount.ValueString())) {
 		resp.Diagnostics.AddAttributeError(
 			path.Root(pwAttr),
-			pwAttr+" must not be used with built-in accounts (EC-11)",
+			"Password attribute must not be used with built-in accounts (EC-11)",
 			"service_account '"+data.ServiceAccount.ValueString()+"' is a built-in account. Built-in accounts (LocalSystem, NT AUTHORITY\\*) do not accept a password; passing one causes SCM error 87.",
 		)
 	}
@@ -1087,7 +1087,7 @@ func (serviceDependencyNameValidator) ValidateString(
 	if v == "" {
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
-			"dependencies must not contain empty names",
+			"Dependencies must not contain empty names",
 			"Remove the empty entry: an empty dependency name has no meaning "+
 				"to SCM and would be forwarded to sc.exe as an empty depend= element.",
 		)
@@ -1096,7 +1096,7 @@ func (serviceDependencyNameValidator) ValidateString(
 	if v != strings.TrimSpace(v) {
 		resp.Diagnostics.AddAttributeError(
 			req.Path,
-			"dependencies must not contain leading or trailing whitespace",
+			"Dependencies must not contain leading or trailing whitespace",
 			"Remove the surrounding whitespace: SCM stores dependency names trimmed, "+
 				"so a padded entry would produce \"inconsistent result after apply\" and a "+
 				"perpetual diff. Use the trimmed name instead.",
@@ -1151,7 +1151,7 @@ func (binaryPathNoOuterQuotesValidator) ValidateString(
 	}
 	resp.Diagnostics.AddAttributeError(
 		req.Path,
-		"binary_path must not be wrapped in quotes (EC-14)",
+		"Binary_path must not be wrapped in quotes (EC-14)",
 		"Remove the surrounding quotes: binary_path is passed to New-Service verbatim and "+
 			"SCM stores the quotes literally in BINARY_PATH_NAME. Quote arguments inside the "+
 			"value instead of wrapping the whole value.",

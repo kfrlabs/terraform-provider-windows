@@ -190,7 +190,7 @@ func (d *windowsLocalGroupMemberDataSource) Read(ctx context.Context, req dataso
 			)
 			return
 		}
-		addLocalGroupDiag(&resp.Diagnostics, "windows_local_group_member data source: resolve group failed", err)
+		addLocalGroupDiag(&resp.Diagnostics, operationFailedTitleWithReason("Read", "windows_local_group_member", "resolve group failed"), err)
 		return
 	}
 
@@ -204,7 +204,7 @@ func (d *windowsLocalGroupMemberDataSource) Read(ctx context.Context, req dataso
 			)
 			return
 		}
-		addLocalGroupMemberDiag(&resp.Diagnostics, "windows_local_group_member data source: list members failed", err)
+		addLocalGroupMemberDiag(&resp.Diagnostics, operationFailedTitleWithReason("Read", "windows_local_group_member", "list members failed"), err)
 
 		return
 	}

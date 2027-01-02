@@ -442,9 +442,9 @@ func TestFileSourceValidator(t *testing.T) {
 		wantWarns  int
 		wantSubstr string // expected in an error/warning summary or detail
 	}{
-		{"http without digest fails", "http://mirror.internal/file.bin", "", "", false, 1, 0, "source_url_sha256 is required for http://"},
-		{"HTTP uppercase scheme without digest fails", "HTTP://mirror.internal/file.bin", "", "", false, 1, 0, "source_url_sha256 is required for http://"},
-		{"http without digest fails regardless of download_on", "http://mirror.internal/file.bin", "", "target", false, 2, 0, "source_url_sha256 is required for http://"},
+		{"http without digest fails", "http://mirror.internal/file.bin", "", "", false, 1, 0, "Source_url_sha256 is required for http://"},
+		{"HTTP uppercase scheme without digest fails", "HTTP://mirror.internal/file.bin", "", "", false, 1, 0, "Source_url_sha256 is required for http://"},
+		{"http without digest fails regardless of download_on", "http://mirror.internal/file.bin", "", "target", false, 2, 0, "Source_url_sha256 is required for http://"},
 		{"http with digest is clean", "http://mirror.internal/file.bin", digest, "", false, 0, 0, ""},
 		{"https without digest warns", "https://mirror.internal/file.bin", "", "", false, 0, 1, "Unpinned source_url"},
 		{"https without digest warns integrity-first", "https://mirror.internal/file.bin", "", "", false, 0, 1, "compromised mirror"},
@@ -1419,7 +1419,7 @@ func TestWindowsFileSetFile_HTTPDigestBackstop(t *testing.T) {
 	payload := []byte("payload-518")
 	digest := sha256Hex(payload)
 	wrongDigest := sha256Hex([]byte("other-payload"))
-	const httpSummary = "source_url_sha256 is required for http:// source_url"
+	const httpSummary = "Source_url_sha256 is required for http:// source_url"
 
 	cases := []struct {
 		name           string

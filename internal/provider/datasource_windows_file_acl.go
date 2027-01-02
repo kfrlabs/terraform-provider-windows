@@ -163,7 +163,7 @@ func (d *windowsFileACLDataSource) Read(ctx context.Context, req datasource.Read
 			)
 			return
 		}
-		addFileACLDiag(&resp.Diagnostics, "Read data source", err)
+		addFileACLDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if observed == nil {

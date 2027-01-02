@@ -729,7 +729,7 @@ func TestIISBindingConfigValidator(t *testing.T) {
 	} else {
 		found := false
 		for _, e := range d.Errors() {
-			if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) && dp.Summary() == "https needs a certificate" {
+			if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) && dp.Summary() == "HTTPS needs a certificate" {
 				found = true
 			}
 		}
@@ -786,7 +786,7 @@ func TestIISBindingConfigValidator(t *testing.T) {
 			t.Errorf("%s must defer, got %v", name, bindingDiagSummaries(d))
 		}
 		for _, e := range d.Errors() {
-			if e.Summary() == "https needs a certificate" {
+			if e.Summary() == "HTTPS needs a certificate" {
 				t.Errorf("%s must not raise the https-needs-a-certificate error, got %v", name, bindingDiagSummaries(d))
 			}
 		}
@@ -1293,7 +1293,7 @@ func TestWindowsIISBindingResource_Update_HTTPSDetachGuard(t *testing.T) {
 	found := false
 	for _, e := range resp.Diagnostics.Errors() {
 		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
-			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			e.Summary() == "HTTPS needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
 			found = true
 		}
 	}
@@ -1380,7 +1380,7 @@ func TestWindowsIISBindingResource_Update_HTTPSDetachGuard(t *testing.T) {
 	found = false
 	for _, e := range resp.Diagnostics.Errors() {
 		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
-			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			e.Summary() == "HTTPS needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
 			found = true
 		}
 	}
@@ -1527,7 +1527,7 @@ func TestWindowsIISBindingResource_Update_HTTPSExplicitEmptyDetachGuard(t *testi
 	found := false
 	for _, e := range resp.Diagnostics.Errors() {
 		if dp, ok := e.(diag.DiagnosticWithPath); ok && dp.Path().Equal(path.Root("certificate_thumbprint")) &&
-			e.Summary() == "https needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
+			e.Summary() == "HTTPS needs a certificate" && e.Detail() == iisBindingHTTPSNeedsCertificateDetail {
 			found = true
 		}
 	}
@@ -1625,7 +1625,7 @@ func TestIISBindingConfigValidator_RequireSNIHostOmission(t *testing.T) {
 		t.Error("require_sni with omitted (null) host_header must fail like the explicit-empty spelling (F19)")
 	} else {
 		joined := strings.Join(bindingDiagSummaries(d), "\n")
-		if !strings.Contains(joined, "require_sni needs a host header") {
+		if !strings.Contains(joined, "Require_sni needs a host header") {
 			t.Errorf("null-host rejection must name the SNI rule, got:\n%s", joined)
 		}
 	}
@@ -1675,7 +1675,7 @@ func TestIISBindingConfigValidator_HostileSNICertReject(t *testing.T) {
 			t.Errorf("hostile SNI hostname with a certificate %q must fail, got no error", hostile)
 		} else {
 			joined := strings.Join(bindingDiagSummaries(d), "\n")
-			if !strings.Contains(joined, "hostile SNI host header cannot carry a certificate") {
+			if !strings.Contains(joined, "Hostile SNI host header cannot carry a certificate") {
 				t.Errorf("hostile SNI rejection for %q must name the limitation, got:\n%s", hostile, joined)
 			}
 		}

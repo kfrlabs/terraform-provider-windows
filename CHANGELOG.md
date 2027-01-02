@@ -24,6 +24,28 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Diagnostic titles (#764): a single title convention is documented
+  in `internal/provider/diag_titles.go` and enforced by
+  `TestDiagTitles764_ConventionEnforced`; the migrated families build
+  titles through the shared `operationFailedTitle` /
+  `operationFailedTitleWithReason` / `addProviderNotConfiguredDiag`
+  helpers, used by both resources and data sources — operation
+  failures are titled
+  `<Operation> windows_<resource> failed` (optional `: <reason>`
+  suffix), every title starts with an uppercase letter, and a missing
+  provider client is always `Provider not configured`. The divergent
+  formats from the coherence audit are migrated: `Read windows_X data
+  source failed` and `Read windows_X %q failed` read titles, the
+  noun-first `File`/`Registry key`/`Registry value`/`ACL`/`SMB share`
+  helper titles, the lowercase `windows_X …` operation titles
+  (powershell_module, powershell_profile, winget_package,
+  legacy_package, scheduled_task, dsc_resource), `no lookup key
+  configured`, `https needs a certificate`, and the
+  `windows_<r> client is not configured` variants of capability,
+  powershell_module and powershell_profile (resource and data
+  source). `TestDiagTitles764_ConventionEnforced` scans the provider
+  package and fails on any new non-conforming title. Title wording
+  only — no behaviour, attribute or state change.
 - Documentation pages (#767): every resource and data source page now
   carries a non-empty Registry `subcategory` instead of `""`, so the
   Terraform Registry can group the 95 pages by theme. The mapping lives

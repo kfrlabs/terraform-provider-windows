@@ -234,7 +234,7 @@ func (d *windowsPagefileDataSource) Read(ctx context.Context, req datasource.Rea
 
 	live, err := d.client.Read(ctx)
 	if err != nil {
-		addPagefileDiag(&resp.Diagnostics, "Read windows_pagefile data source failed", err)
+		addPagefileDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_pagefile"), err)
 		return
 	}
 
@@ -268,7 +268,7 @@ func pagefileDataSourceStateToModel(state *winclient.PagefileState, timeouts dst
 	var diags diag.Diagnostics
 	if state == nil || strings.TrimSpace(state.MachineID) == "" {
 		diags.AddError(
-			"Read windows_pagefile data source failed",
+			operationFailedTitle("Read", "windows_pagefile"),
 			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
 		)
 		return windowsPagefileDataSourceModel{}, diags

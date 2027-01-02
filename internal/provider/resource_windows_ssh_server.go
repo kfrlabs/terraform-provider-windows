@@ -853,7 +853,7 @@ func (v sshServerConfigValidator) ValidateResource(ctx context.Context, req reso
 		if strings.EqualFold(e.Type.ValueString(), winclient.SSHServerHostKeyTypeED25519) {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("host_keys"),
-				"host_keys bits must be unset for ed25519",
+				"Host_keys bits must be unset for ed25519",
 				fmt.Sprintf("host_keys[%d].bits is set for an ed25519 key: ed25519 key size is fixed, so remove `bits` from that element (the winclient also rejects it pre-flight).", i),
 			)
 		}
@@ -1106,14 +1106,14 @@ func addSSHServerDiag(diags *diag.Diagnostics, op string, err error) {
 			)
 		default:
 			diags.AddError(
-				fmt.Sprintf("Error during windows_ssh_server %s", op),
+				operationFailedTitle(op, "windows_ssh_server"),
 				rerr.Message,
 			)
 		}
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("Error during windows_ssh_server %s", op),
+		operationFailedTitle(op, "windows_ssh_server"),
 		err.Error(),
 	)
 }
@@ -1934,7 +1934,7 @@ func (r *windowsSSHServerResource) Delete(ctx context.Context, req resource.Dele
 			}
 			tflog.Debug(ctx, "windows_ssh_server Delete: clearing managed authorized_keys", map[string]interface{}{"users": len(cleared)})
 			if _, err := r.ssh.Update(ctx, winclient.SSHServerInput{AuthorizedKeys: cleared}); err != nil {
-				addSSHServerDiag(&resp.Diagnostics, "Delete (clear authorized_keys)", err)
+				addSSHServerDiag(&resp.Diagnostics, "Delete", err)
 				return
 			}
 		}

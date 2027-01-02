@@ -205,7 +205,7 @@ func (d *windowsWingetPackageDataSource) Read(ctx context.Context, req datasourc
 
 	remote, err := d.client.Read(ctx, packageID, source)
 	if err != nil {
-		addWPDiag(&resp.Diagnostics, err, "data source Read")
+		addWPDiag(&resp.Diagnostics, err, "Read")
 		return
 	}
 
@@ -214,7 +214,7 @@ func (d *windowsWingetPackageDataSource) Read(ctx context.Context, req datasourc
 	// which removes the resource on EC-3).
 	if remote == nil {
 		resp.Diagnostics.AddError(
-			fmt.Sprintf("windows_winget_package not_found: %s:%s", source, packageID),
+			fmt.Sprintf("Data source not found: windows_winget_package %s:%s", source, packageID),
 			fmt.Sprintf(
 				"Winget package %q is not installed on the target host "+
 					"(no matching entry reported by `winget list` from source %q).",

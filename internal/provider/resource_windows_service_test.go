@@ -2706,7 +2706,7 @@ func TestUpdate_ChangedToNonBuiltinWithoutPassword_FailsClosed_Issue624(t *testi
 			if !ok {
 				t.Fatalf("expected an error diagnostic on service_account, got: %s", diagSummary(resp.Diagnostics))
 			}
-			if !strings.Contains(d.Summary(), "service_account changed to a non-built-in account without a password") {
+			if !strings.Contains(d.Summary(), "Service_account changed to a non-built-in account without a password") {
 				t.Errorf("summary = %q, want the #624 fail-closed summary", d.Summary())
 			}
 			if !strings.Contains(d.Detail(), "fail-closed") {
@@ -2976,7 +2976,7 @@ func TestUpdate_PasswordSentEmptyAccount_FailsClosed_Issue624(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected an error diagnostic on service_account, got: %s", diagSummary(resp.Diagnostics))
 			}
-			if !strings.Contains(d.Summary(), "service_account is required when a password is sent") {
+			if !strings.Contains(d.Summary(), "Service_account is required when a password is sent") {
 				t.Errorf("summary = %q, want the LOW-3 fail-closed summary", d.Summary())
 			}
 			if !strings.Contains(d.Detail(), "fail-closed") || !strings.Contains(d.Detail(), "silently no-op") {

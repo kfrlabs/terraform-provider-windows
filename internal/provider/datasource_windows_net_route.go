@@ -214,7 +214,7 @@ func (d *windowsNetRouteDataSource) Read(ctx context.Context, req datasource.Rea
 			)
 			return
 		}
-		addNetRouteDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_net_route %q failed", prefix), err)
+		addNetRouteDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_net_route"), err)
 		return
 	}
 	if len(observed) == 0 {

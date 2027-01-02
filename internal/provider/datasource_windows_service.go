@@ -157,7 +157,7 @@ func (d *windowsServiceDataSource) Read(ctx context.Context, req datasource.Read
 			)
 			return
 		}
-		addServiceDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_service %q failed", name), err)
+		addServiceDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_service"), err)
 		return
 	}
 	if svcState == nil {

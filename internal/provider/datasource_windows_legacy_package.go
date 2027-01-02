@@ -159,7 +159,7 @@ func (d *windowsLegacyPackageDataSource) Read(ctx context.Context, req datasourc
 
 	remote, err := d.lp.Read(ctx, key)
 	if err != nil {
-		addLPDiag(&resp.Diagnostics, err, "Read data source")
+		addLPDiag(&resp.Diagnostics, err, "Read")
 		return
 	}
 	if remote == nil {

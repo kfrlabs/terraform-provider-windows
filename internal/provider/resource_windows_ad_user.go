@@ -950,7 +950,7 @@ func (r *windowsADUserResource) ModifyPlan(
 		effectiveADUserPassword(plan, config) == "" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("enabled"),
-			"enabled account requires a password at create time",
+			"Enabled account requires a password at create time",
 			"enabled = true at create requires either password_wo together with "+
 				"password_wo_version, or password_not_required = true. "+
 				"Otherwise set enabled = false and enable the account in a later apply "+
@@ -1071,7 +1071,7 @@ func (r *windowsADUserResource) Create(
 	if adUserEnabledWithoutPassword(plan.Enabled, plan.PasswordNotRequired) && password == "" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("enabled"),
-			"enabled account requires a password at create time",
+			"Enabled account requires a password at create time",
 			"enabled = true at create requires either password_wo together with "+
 				"password_wo_version, or password_not_required = true. "+
 				"Otherwise set enabled = false and enable the account in a later apply "+
@@ -1208,7 +1208,7 @@ func (r *windowsADUserResource) Update(
 		if rotationPassword == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("password_wo"),
-				"password rotation requested without password material",
+				"Password rotation requested without password material",
 				"password_wo_version changed, but password_wo is not set. "+
 					"Set password_wo together with the new password_wo_version before applying "+
 					"(right after terraform import, password_wo is null in state and must be supplied in configuration).",

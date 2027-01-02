@@ -477,12 +477,12 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 	thumbSet := !thumbprint.IsNull() && !thumbprint.IsUnknown() && strings.TrimSpace(thumbprint.ValueString()) != ""
 	if !thumbSet && !storeName.IsNull() && !storeName.IsUnknown() {
 		if canon, err := winclient.CanonicalizeIISBindingStoreName(storeName.ValueString()); err == nil && canon != winclient.IISBindingStoreMy {
-			resp.Diagnostics.AddAttributeWarning(path.Root("certificate_store_name"), "certificate_store_name without a certificate",
+			resp.Diagnostics.AddAttributeWarning(path.Root("certificate_store_name"), "Certificate_store_name without a certificate",
 				fmt.Sprintf("certificate_store_name = %q is ignored without certificate_thumbprint (no certificate is bound, so the store carries no host meaning); omit it or set certificate_thumbprint.", storeName.ValueString()))
 		}
 	}
 	if thumbSet && proto != winclient.IISBindingProtocolHTTPS {
-		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "certificate_thumbprint needs https",
+		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "Certificate_thumbprint needs HTTPS",
 			fmt.Sprintf("certificate_thumbprint requires protocol = \"https\" (SNI certificates cannot ride a clear-text binding); got protocol %q.", protocol.ValueString()))
 	}
 	// https needs a certificate (#571): a certless https binding serves no
@@ -501,7 +501,7 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 			winclient.IsIISBindingHostileHeader(hostHeader.ValueString())
 		hostileUnknown := !requireSNI.IsNull() && !requireSNI.IsUnknown() && requireSNI.ValueBool() && hostHeader.IsUnknown()
 		if !hostileSNI && !hostileUnknown && !requireSNI.IsUnknown() {
-			resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "https needs a certificate",
+			resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "HTTPS needs a certificate",
 				iisBindingHTTPSNeedsCertificateDetail)
 		}
 	}
@@ -512,7 +512,7 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 		return
 	}
 	if proto != winclient.IISBindingProtocolHTTPS {
-		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "require_sni needs https",
+		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "Require_sni needs HTTPS",
 			fmt.Sprintf("require_sni requires protocol = \"https\"; got protocol %q.", protocol.ValueString()))
 		return
 	}
@@ -524,7 +524,7 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 	// selects the certificate by server name, so there is no valid
 	// serverless spelling. Only unknown stays deferred (F19).
 	if hostHeader.IsNull() || strings.TrimSpace(hostHeader.ValueString()) == "" {
-		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "require_sni needs a host header",
+		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "Require_sni needs a host header",
 			"require_sni = true requires a non-empty host_header: SNI selects the certificate by server name.")
 		return
 	}
@@ -539,7 +539,7 @@ func (v iisBindingConfigValidator) ValidateResource(ctx context.Context, req res
 	// without SNI (ForceNew replacement path, F12). Unknown thumbprints
 	// defer to the apply-side check.
 	if thumbSet && winclient.IsIISBindingHostileHeader(hostHeader.ValueString()) {
-		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "hostile SNI host header cannot carry a certificate",
+		resp.Diagnostics.AddAttributeError(path.Root("require_sni"), "Hostile SNI host header cannot carry a certificate",
 			fmt.Sprintf("require_sni = true with host_header %q and certificate_thumbprint set cannot be bound: neither the WebAdministration AddSslCertificate call nor 'netsh http add sslcert hostnameport' accepts such an SNI hostname (backtick, '$()', '${}' or brackets) — HTTP.sys/MWA limitation. Use a plain hostname, drop the certificate, or set require_sni = false.", hostHeader.ValueString()))
 	}
 }
@@ -1230,7 +1230,7 @@ func (r *windowsIISBindingResource) Update(ctx context.Context, req resource.Upd
 		iisBindingEffectiveThumbprint(plan.CertificateThumbprint) == "" &&
 		iisBindingEffectiveThumbprint(prior.CertificateThumbprint) != "" &&
 		!hostileSNI {
-		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "https needs a certificate",
+		resp.Diagnostics.AddAttributeError(path.Root("certificate_thumbprint"), "HTTPS needs a certificate",
 			iisBindingHTTPSNeedsCertificateDetail)
 		return
 	}

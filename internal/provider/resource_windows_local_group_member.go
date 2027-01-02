@@ -676,7 +676,7 @@ func (r *windowsLocalGroupMemberResource) ImportState(
 	members, listErr := r.member.List(ctx, groupSID)
 	if listErr != nil {
 		addLocalGroupMemberDiag(&resp.Diagnostics,
-			"Cannot import windows_local_group_member: list members failed", listErr)
+			operationFailedTitleWithReason("ImportState", "windows_local_group_member", "could not list members"), listErr)
 		return
 	}
 

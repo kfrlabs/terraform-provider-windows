@@ -182,7 +182,7 @@ func (d *windowsLanguagePackDataSource) Read(ctx context.Context, req datasource
 			)
 			return
 		}
-		addLanguagePackDiag(&resp.Diagnostics, "data source Read", err)
+		addLanguagePackDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if st == nil {

@@ -430,7 +430,7 @@ func (registryValueTypeDataValidator) ValidateResource(ctx context.Context, req 
 	// three _wo siblings). Unknown version defers to a later stage.
 	woAnySet := !valueStringWO.IsNull() || !valueStringsWO.IsNull() || !valueBinaryWO.IsNull()
 	if !valueWOVersion.IsNull() && !valueWOVersion.IsUnknown() && !woAnySet {
-		resp.Diagnostics.AddAttributeError(path.Root("value_wo_version"), "value_wo_version requires a write-only value",
+		resp.Diagnostics.AddAttributeError(path.Root("value_wo_version"), "Value_wo_version requires a write-only value",
 			"value_wo_version must not be set without one of value_string_wo, value_strings_wo or value_binary_wo: the version counter only rotates the corresponding write-only value (#634).")
 	}
 
@@ -1163,20 +1163,20 @@ func addRVDiag(diags *diag.Diagnostics, op string, err error) {
 		switch rve.Kind {
 		case winclient.RegistryValueErrorTypeConflict:
 			diags.AddError(
-				fmt.Sprintf("Registry value %s failed: type conflict", op),
+				operationFailedTitleWithReason(op, "windows_registry_value", "type conflict"),
 				rve.Message+" — use terraform import to adopt the existing value, then plan a ForceNew type change.",
 			)
 		case winclient.RegistryValueErrorPermission:
 			diags.AddError(
-				fmt.Sprintf("Registry value %s failed: permission denied", op),
+				operationFailedTitleWithReason(op, "windows_registry_value", "permission denied"),
 				rve.Message+" (Local Administrator on the target host is required for HKLM/HKCR/HKU/HKCC).",
 			)
 		case winclient.RegistryValueErrorInvalidInput:
-			diags.AddError(fmt.Sprintf("Registry value %s failed: invalid input", op), rve.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_registry_value", "invalid input"), rve.Message)
 		default:
-			diags.AddError(fmt.Sprintf("Registry value %s failed", op), rve.Error())
+			diags.AddError(operationFailedTitle(op, "windows_registry_value"), rve.Error())
 		}
 		return
 	}
-	diags.AddError(fmt.Sprintf("Registry value %s failed", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_registry_value"), err.Error())
 }

@@ -520,10 +520,10 @@ func addPowershellProfileDiag(diags *diag.Diagnostics, op string, err error) {
 			}
 			detail += "\n\nContext: " + strings.Join(parts, ", ")
 		}
-		diags.AddError(fmt.Sprintf("windows_powershell_profile %s error [%s]", op, pe.Kind), detail)
+		diags.AddError(fmt.Sprintf("%s [%s]", operationFailedTitle(op, "windows_powershell_profile"), pe.Kind), detail)
 		return
 	}
-	diags.AddError(fmt.Sprintf("windows_powershell_profile %s error", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_powershell_profile"), err.Error())
 }
 
 // ---------------------------------------------------------------------------
@@ -727,7 +727,7 @@ func (r *windowsPowershellProfileResource) setPowershellProfile(ctx context.Cont
 	body, ok := resolvePowershellProfileApplyBytes(plan, config, diags)
 	if !ok {
 		if !diags.HasError() {
-			diags.AddError(fmt.Sprintf("windows_powershell_profile %s failed: no content", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_powershell_profile", "no content"),
 				"no usable content source was resolved; this is a provider bug if the configuration passed validation")
 		}
 		return
@@ -785,7 +785,7 @@ func (r *windowsPowershellProfileResource) Create(ctx context.Context, req resou
 	defer cancel()
 
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -823,7 +823,7 @@ func (r *windowsPowershellProfileResource) Read(ctx context.Context, req resourc
 	defer cancel()
 
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -876,7 +876,7 @@ func (r *windowsPowershellProfileResource) Update(ctx context.Context, req resou
 	defer cancel()
 
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -901,7 +901,7 @@ func (r *windowsPowershellProfileResource) Update(ctx context.Context, req resou
 			return
 		}
 		if st == nil {
-			resp.Diagnostics.AddError("windows_powershell_profile Update failed: profile not found",
+			resp.Diagnostics.AddError(operationFailedTitleWithReason("Update", "windows_powershell_profile", "profile not found"),
 				fmt.Sprintf("cannot update %s: the resolved profile file does not exist on the target host", powershellProfileCompositeID(edition, profileType)))
 			return
 		}
@@ -941,7 +941,7 @@ func (r *windowsPowershellProfileResource) Delete(ctx context.Context, req resou
 	defer cancel()
 
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -1007,7 +1007,7 @@ func (r *windowsPowershellProfileResource) ImportState(ctx context.Context, req 
 	content, err := r.client.ReadContent(ctx, edition, profileType, winclient.FileImportMaxBytes)
 	if err != nil {
 		if errors.Is(err, winclient.ErrPowershellProfileNotFound) {
-			resp.Diagnostics.AddError("cannot import: profile does not exist",
+			resp.Diagnostics.AddError("Cannot import: profile does not exist",
 				fmt.Sprintf("cannot import %q: profile does not exist on the target host for edition %q and profile_type %q", id, edition, profileType))
 			return
 		}
@@ -1015,7 +1015,7 @@ func (r *windowsPowershellProfileResource) ImportState(ctx context.Context, req 
 		return
 	}
 	if content == nil {
-		resp.Diagnostics.AddError("cannot import: profile does not exist",
+		resp.Diagnostics.AddError("Cannot import: profile does not exist",
 			fmt.Sprintf("cannot import %q: profile does not exist on the target host for edition %q and profile_type %q", id, edition, profileType))
 		return
 	}

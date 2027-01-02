@@ -166,13 +166,13 @@ func (d *windowsDNSClientDataSource) Read(ctx context.Context, req datasource.Re
 	tflog.Debug(ctx, "windows_dns_client data source Read start", map[string]interface{}{"interface_alias": target})
 
 	if err := winclient.ValidateDNSClientAlias(target); err != nil {
-		addDNSClientDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_dns_client %q failed", target), err)
+		addDNSClientDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_dns_client"), err)
 		return
 	}
 
 	observed, err := d.dns.Read(ctx, target)
 	if err != nil {
-		addDNSClientDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_dns_client %q failed", target), err)
+		addDNSClientDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_dns_client"), err)
 		return
 	}
 	if observed == nil {
