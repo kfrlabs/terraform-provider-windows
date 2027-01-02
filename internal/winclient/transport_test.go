@@ -2752,6 +2752,7 @@ func TestOneShotCancelServerNeverCloses(t *testing.T) {
 // the IIS seam itself: runEnvelope over RunPowerShell5WithInput.
 func TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline(t *testing.T) {
 	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
 		authorizedKey: pub, oneShot: true,
@@ -2797,11 +2798,12 @@ func TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline(t *testing.T)
 	// Attempt 2 (#615): the idle abort is retryable (writer complete,
 	// no sentinel/stdout latched), so the silent server is attempted
 	// oneShotMaxAttempts times — each attempt's 11-byte CLIXML
-	// prologue lands in the shared timing probe (11 x 3 = 33). The
-	// probe-total-across-attempts semantics is the honest one: it
-	// counts every remote byte observed during the call.
-	if got := eerr.Context["bytes_before_stall"]; got != "33" {
-		t.Errorf("bytes_before_stall = %q, want 33 (11-byte CLIXML prologue per attempt x %d attempts, surviving in the probe)", got, oneShotMaxAttempts)
+	// prologue lands in the shared timing probe (11 x
+	// oneShotMaxAttempts = 55). The probe-total-across-attempts
+	// semantics is the honest one: it counts every remote byte
+	// observed during the call.
+	if got, want := eerr.Context["bytes_before_stall"], strconv.Itoa(11*oneShotMaxAttempts); got != want {
+		t.Errorf("bytes_before_stall = %q, want %s (11-byte CLIXML prologue per attempt x %d attempts, surviving in the probe)", got, want, oneShotMaxAttempts)
 	}
 	ttfb, err := strconv.Atoi(eerr.Context["time_to_first_byte_ms"])
 	if err != nil {
@@ -3015,6 +3017,7 @@ func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
 // short injected budget.
 func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
 	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
 		authorizedKey: pub, oneShot: true,
@@ -3059,6 +3062,7 @@ func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
 // once, at its final exit.
 func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
 		authorizedKey: pub, oneShot: true,
@@ -3106,7 +3110,7 @@ func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("second call took %v, want prompt completion (slot released by the abort)", elapsed)
 	}
-	// 3 retry-exhausted attempts of the first call + the second call.
+	// oneShotMaxAttempts retry-exhausted attempts of the first call + the second call.
 	if got := len(srv.Requests()); got != oneShotMaxAttempts+1 {
 		t.Errorf("server recorded %d one-shot requests, want %d (%d exhausted attempts + second call)", got, oneShotMaxAttempts+1, oneShotMaxAttempts)
 	}
@@ -3217,6 +3221,7 @@ func TestOneShotWatchdogAbortReportsEOFAttribution(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			noAgent(t)
+			pinOneShotRetryBackoffZero(t)
 			keyPEM, pub, _ := newClientKeypair(t)
 			srv := startTestServer(t, testServerOptions{
 				authorizedKey: pub, oneShot: true,
@@ -3305,6 +3310,25 @@ func shortenOneShotDeliveryTimeout(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { oneShotDeliveryTimeout = old })
 }
 
+// pinOneShotRetryBackoff replaces the inter-attempt full-jitter
+// backoff seam (F15) for one test and restores the production
+// crypto/rand draw afterwards. Retry-exercising tests pin it
+// (usually to zero, or to a recording stub) so the suite never
+// sleeps through production-scale jitter (worst 55s per exhausted
+// call) and stays deterministic.
+func pinOneShotRetryBackoff(t *testing.T, fn func(nextAttempt int) time.Duration) {
+	t.Helper()
+	old := oneShotRetryBackoff
+	oneShotRetryBackoff = fn
+	t.Cleanup(func() { oneShotRetryBackoff = old })
+}
+
+// pinOneShotRetryBackoffZero makes retries immediate for one test.
+func pinOneShotRetryBackoffZero(t *testing.T) {
+	t.Helper()
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration { return 0 })
+}
+
 // Sentinel-gated bounded retry (F13 attempt 2, ADR-0016): the first
 // session accepts every stdin byte + EOF, emits only the CLIXML
 // prologue, and never produces the EOF sentinel (the pre-sentinel
@@ -3317,6 +3341,7 @@ func shortenOneShotDeliveryTimeout(t *testing.T, d time.Duration) {
 // slot is held across attempts (a re-acquire would deadlock).
 func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T) {
 	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
 	shortenOneShotDeliveryTimeout(t, 300*time.Millisecond)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
@@ -3382,6 +3407,11 @@ func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T)
 // budget armed: delivery is the only stall detector here).
 func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
 	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
 	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
@@ -3406,7 +3436,7 @@ func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("exhausted abort must wrap context.DeadlineExceeded, got %v", err)
 	}
-	for _, want := range []string{"delivery unconfirmed", "correlation os-", "eof-unconfirmed", "attempt 3/3"} {
+	for _, want := range []string{"delivery unconfirmed", "correlation os-", "eof-unconfirmed", "attempt 5/5"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("exhausted abort error %q must contain %q (last attempt's corr/token/attempt attribution)", err.Error(), want)
 		}
@@ -3414,18 +3444,101 @@ func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
 	if got := srv.Connections(); got != oneShotMaxAttempts {
 		t.Errorf("server saw %d connections, want exactly %d (maxAttempts, no more)", got, oneShotMaxAttempts)
 	}
-	if elapsed < 600*time.Millisecond {
-		t.Errorf("elapsed %v: 3 attempts x 250ms delivery watchdog did not elapse", elapsed)
+	if got := fmt.Sprint(backoffAttempts); got != "[2 3 4 5]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2 3 4 5] (full-jitter delay before attempts 2..5, in order)", got)
+	}
+	if elapsed < time.Second {
+		t.Errorf("elapsed %v: 5 attempts x 250ms delivery watchdog did not elapse", elapsed)
 	}
 	if elapsed > 10*time.Second {
-		t.Errorf("elapsed %v: exhausted call must stay bounded near 3 x (delivery + teardown)", elapsed)
+		t.Errorf("elapsed %v: exhausted call must stay bounded near 5 x (delivery + teardown)", elapsed)
 	}
 	t.Logf("exhausted delivery abort: %v (elapsed %v)", err, elapsed)
 }
 
+// Ctx cancel during the inter-attempt backoff (F15): the first
+// session parks pre-sentinel (retryable), the seam signals entry
+// and returns an hour, and the caller cancels while the loop is
+// parked in the delay. The call must return PROMPTLY with the
+// PREVIOUS attempt's error (attempt 1/5, delivery unconfirmed,
+// DeadlineExceeded — not the ctx's Canceled) and must not dial
+// again: the server would have served the retry successfully, so
+// exactly 1 connection proves no new dial started.
+func TestOneShotRetryBackoffCtxCancelReturnsPreviousError(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	entered := make(chan int, 1)
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		select {
+		case entered <- nextAttempt:
+		default:
+		}
+		return time.Hour
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+		done <- err
+	}()
+
+	select {
+	case nextAttempt := <-entered:
+		if nextAttempt != 2 {
+			t.Fatalf("backoff seam consulted for nextAttempt %d, want 2 (delay before the first retry)", nextAttempt)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("call never entered the retry backoff after the stalled first attempt")
+	}
+
+	start := time.Now()
+	cancel()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("call cancelled during backoff did not return within 5s")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("cancel-during-backoff return took %v, want prompt", elapsed)
+	}
+	if err == nil {
+		t.Fatal("cancel during backoff must return the previous attempt's error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("previous-attempt error must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("cancel during backoff must preserve the previous attempt's error, not surface ctx Canceled, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "eof-unconfirmed", "attempt 1/5"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("previous-attempt error %q must contain %q", err.Error(), want)
+		}
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (no new dial after cancel during backoff)", got)
+	}
+	t.Logf("cancel during backoff returned previous error promptly (no new dial): %v", err)
+}
+
 // Dial-path attempt label (ADR-0016 review): a one-shot dial failure
 // never reaches the writer, so it is not retried, but its surfaced
-// error must still carry the attempt label (attempt 1/3 here, the
+// error must still carry the attempt label (attempt 1/5 here, the
 // first and final attempt) instead of a raw dial error — an
 // exhaustion whose last attempt failed at dial would otherwise lose
 // the attempt context the abort paths carry. errors.Is chains are
@@ -3444,7 +3557,7 @@ func TestOneShotDialFailureCarriesAttemptLabel(t *testing.T) {
 	if err == nil {
 		t.Fatal("dialling a closed port must fail, got nil")
 	}
-	for _, want := range []string{"one-shot dial", "attempt 1/3", "dial"} {
+	for _, want := range []string{"one-shot dial", "attempt 1/5", "dial"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("dial failure error %q must contain %q (attempt label over the raw dial cause)", err.Error(), want)
 		}

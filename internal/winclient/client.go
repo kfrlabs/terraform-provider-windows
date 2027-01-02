@@ -5,11 +5,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"strconv"
@@ -66,7 +68,8 @@ import (
 // forwarding downstream of the SSH channel — so runOneShot latches the
 // sentinel streaming at receipt and, only under the precondition in
 // runOneShot, retries a pre-sentinel parked attempt on a fresh
-// connection (bounded, maxAttempts=3; see ADR-0016). The sentinel is
+// connection (bounded, maxAttempts=5 with full-jitter exponential
+// backoff between attempts; see ADR-0016, F15). The sentinel is
 // never a success gate: success remains proven by the envelope/exit.
 //
 // Lifetime: the provider builds one shared Client in Configure and never
@@ -529,13 +532,77 @@ func oneShotEOFToken(capturedStderr string) string {
 }
 
 // oneShotMaxAttempts bounds the sentinel-gated retry in runOneShot
-// (F13 attempt 2, ADR-0016): the initial attempt plus two retries,
-// each on a fresh dial/session/correlation id, the caller's semaphore
-// slot held across all of them. A retry is permitted only when
+// (F13 attempt 2, ADR-0016; depth raised 3 -> 5 by F15 attempt 3):
+// the initial attempt plus four retries, each on a fresh
+// dial/session/correlation id, the caller's semaphore slot held
+// across all of them. A retry is permitted only when
 // canRetryAttempt's precondition holds (see its safety argument);
 // blind or unconditional retry remains banned (deep-dive 5.5 as
 // narrowly superseded by ADR-0016).
-const oneShotMaxAttempts = 3
+const oneShotMaxAttempts = 5
+
+// oneShotRetryBackoffBase and oneShotRetryBackoffCap bound the
+// full-jitter exponential backoff slept in runOneShot before retry
+// attempt k>=2 (F15): the delay is drawn Uniform[0, bound(k)] with
+// bound(k) = min(oneShotRetryBackoffCap, oneShotRetryBackoffBase *
+// 2^(k-2)) — attempt 2 [0,5s], attempt 3 [0,10s], attempts 4 and 5
+// [0,20s]. The jitter is not politeness: without it, attempts
+// stalled in the same synchronized first wave (near-deterministic
+// ~20.4s cost each) re-dial in lockstep waves and recreate the
+// simultaneous-delivery condition that stalled them (conditional
+// stall 83-86% pooled, run 2701020131 F15); full jitter destroys
+// that simultaneity so retries execute as singleton deliveries.
+const (
+	oneShotRetryBackoffBase = 5 * time.Second
+	oneShotRetryBackoffCap  = 20 * time.Second
+)
+
+// oneShotRetryBackoffCapForAttempt returns the inclusive upper bound
+// of the full-jitter delay before attempt nextAttempt (1-based): 0
+// for the initial attempt, otherwise min(cap, base*2^(k-2))
+// doubling from the base and saturating at the cap — no shift, so a
+// large k cannot overflow.
+func oneShotRetryBackoffCapForAttempt(nextAttempt int) time.Duration {
+	if nextAttempt < 2 {
+		return 0
+	}
+	bound := oneShotRetryBackoffBase
+	for k := 2; k < nextAttempt && bound < oneShotRetryBackoffCap; k++ {
+		bound *= 2
+	}
+	if bound > oneShotRetryBackoffCap {
+		bound = oneShotRetryBackoffCap
+	}
+	return bound
+}
+
+// oneShotRetryBackoffForAttempt draws the production pre-retry delay
+// for attempt nextAttempt: Uniform[0, bound(nextAttempt)) from
+// crypto/rand (the bound is in nanoseconds, far inside int64). An
+// entropy failure falls back to an immediate retry rather than
+// failing an otherwise retryable call — a documented degradation
+// that only re-exposes the lockstep risk on a host whose OS entropy
+// source is broken.
+func oneShotRetryBackoffForAttempt(nextAttempt int) time.Duration {
+	bound := oneShotRetryBackoffCapForAttempt(nextAttempt)
+	if bound <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(bound)))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64())
+}
+
+// oneShotRetryBackoff is the seam runOneShot consults before every
+// retry; it is a var (not a const func) solely so tests can pin
+// deterministic delays (zero, recorded, or a ctx-blocking hour)
+// instead of sleeping through production-scale jitter, mirroring
+// oneShotDeliveryTimeout below. Production value:
+// oneShotRetryBackoffForAttempt. Implementations must return a
+// non-negative duration.
+var oneShotRetryBackoff = oneShotRetryBackoffForAttempt
 
 // oneShotDeliveryTimeout bounds, per attempt, how long runOneShot
 // waits after the stdin writer completes (all payload bytes accepted
@@ -1229,16 +1296,22 @@ type oneShotAttemptOutcome struct {
 }
 
 // runOneShot runs the one-shot transport with the bounded
-// sentinel-gated retry (F13 attempt 2, ADR-0016): up to
-// oneShotMaxAttempts total attempts, each a fresh dial/session/
-// correlation id via runOneShotAttempt, retrying IFF the attempt's
-// precondition holds (canRetryAttempt, evaluated after teardown
-// drain) AND attempt < oneShotMaxAttempts AND ctx.Err() == nil. The
-// caller's semaphore slot — acquired by run / RunPowerShell5WithInput
-// before runOneShot and released by their defers — is HELD across
-// the whole loop: never re-acquired between attempts (with
-// MaxSessions=1 a re-acquire would deadlock against itself), so slot
-// release happens exactly once, on the final exit, in the caller.
+// sentinel-gated retry (F13 attempt 2, ADR-0016; F15 attempt 3 adds
+// the inter-attempt backoff): up to oneShotMaxAttempts total
+// attempts, each a fresh dial/session/correlation id via
+// runOneShotAttempt, retrying IFF the attempt's precondition holds
+// (canRetryAttempt, evaluated after teardown drain) AND attempt <
+// oneShotMaxAttempts AND ctx.Err() == nil. Before attempt k>=2 the
+// loop sleeps the full-jitter delay from oneShotRetryBackoff(k) on a
+// timer selecting ctx.Done: a ctx cancelled during the delay
+// returns the PREVIOUS attempt's outcome promptly and starts no new
+// dial (the ctx.Err() recheck below covers the fire/cancel race).
+// The caller's semaphore slot — acquired by run /
+// RunPowerShell5WithInput before runOneShot and released by their
+// defers — is HELD across the whole loop, delay included: never
+// re-acquired between attempts (with MaxSessions=1 a re-acquire
+// would deadlock against itself), so slot release happens exactly
+// once, on the final exit, in the caller.
 // Success on any attempt returns through the normal envelope path,
 // indistinguishable to callers except timing; the error surfaced
 // after exhaustion is the LAST attempt's abort/delivery error, with
@@ -1260,13 +1333,28 @@ func (c *Client) runOneShot(ctx context.Context, script, secret string) (string,
 		if !out.retryable || attempt >= oneShotMaxAttempts || ctx.Err() != nil {
 			return out.stdout, out.stderr, out.err
 		}
-		tflog.Debug(ctx, "One-shot attempt parked before EOF sentinel; retrying on a fresh connection", map[string]interface{}{
+		nextAttempt := attempt + 1
+		delay := oneShotRetryBackoff(nextAttempt)
+		tflog.Debug(ctx, "One-shot attempt parked before EOF sentinel; retrying on a fresh connection after jittered backoff", map[string]interface{}{
 			"attempt":      attempt,
-			"next_attempt": attempt + 1,
+			"next_attempt": nextAttempt,
 			"max_attempts": oneShotMaxAttempts,
+			"backoff":      delay.String(),
 			"correlation":  out.corrID,
 			"eof_token":    oneShotEOFUnconfirmed,
 		})
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return out.stdout, out.stderr, out.err
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				return out.stdout, out.stderr, out.err
+			}
+		}
 	}
 }
 

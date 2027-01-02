@@ -539,8 +539,56 @@ func TestOneShotDeliveryTimeoutProductionDefault(t *testing.T) {
 	if oneShotDeliveryTimeout != 15*time.Second {
 		t.Errorf("oneShotDeliveryTimeout = %v, want the production 15s (tests shorten via shortenOneShotDeliveryTimeout and restore)", oneShotDeliveryTimeout)
 	}
-	if oneShotMaxAttempts != 3 {
-		t.Errorf("oneShotMaxAttempts = %d, want 3 (initial + 2 retries, ADR-0016)", oneShotMaxAttempts)
+	if oneShotMaxAttempts != 5 {
+		t.Errorf("oneShotMaxAttempts = %d, want 5 (initial + 4 retries, ADR-0016 as amended by F15)", oneShotMaxAttempts)
+	}
+	if oneShotRetryBackoffBase != 5*time.Second || oneShotRetryBackoffCap != 20*time.Second {
+		t.Errorf("oneShotRetryBackoffBase/Cap = %v/%v, want the production 5s/20s (F15 full-jitter bounds)", oneShotRetryBackoffBase, oneShotRetryBackoffCap)
+	}
+}
+
+// TestOneShotRetryBackoffBounds pins the F15 full-jitter schedule:
+// the cap for attempt k>=2 is min(20s, 5s*2^(k-2)) (attempt 2
+// [0,5s], 3 [0,10s], 4/5+ [0,20s], initial attempt 0), and the
+// production draw (crypto/rand behind the seam) stays inside
+// [0, bound] while actually varying — a stub returning the bound
+// or 0 constantly would pass a pure bounds check but recreate the
+// lockstep waves the jitter exists to destroy.
+func TestOneShotRetryBackoffBounds(t *testing.T) {
+	caps := []struct {
+		nextAttempt int
+		wantCap     time.Duration
+	}{
+		{0, 0},
+		{1, 0},
+		{2, 5 * time.Second},
+		{3, 10 * time.Second},
+		{4, 20 * time.Second},
+		{5, 20 * time.Second},
+		{6, 20 * time.Second},
+		{12, 20 * time.Second},
+	}
+	for _, tc := range caps {
+		if got := oneShotRetryBackoffCapForAttempt(tc.nextAttempt); got != tc.wantCap {
+			t.Errorf("oneShotRetryBackoffCapForAttempt(%d) = %v, want %v", tc.nextAttempt, got, tc.wantCap)
+		}
+	}
+	for nextAttempt := 2; nextAttempt <= oneShotMaxAttempts; nextAttempt++ {
+		bound := oneShotRetryBackoffCapForAttempt(nextAttempt)
+		seen := make(map[time.Duration]struct{})
+		for i := 0; i < 200; i++ {
+			d := oneShotRetryBackoffForAttempt(nextAttempt)
+			if d < 0 || d > bound {
+				t.Fatalf("oneShotRetryBackoffForAttempt(%d) = %v, want within [0, %v]", nextAttempt, d, bound)
+			}
+			seen[d] = struct{}{}
+		}
+		if len(seen) < 2 {
+			t.Errorf("oneShotRetryBackoffForAttempt(%d) returned a constant value over 200 draws, want jittered values within [0, %v]", nextAttempt, bound)
+		}
+	}
+	if d := oneShotRetryBackoffForAttempt(1); d != 0 {
+		t.Errorf("oneShotRetryBackoffForAttempt(1) = %v, want 0 (initial attempt never backs off)", d)
 	}
 }
 

@@ -117,8 +117,9 @@ func (e *EnvelopeError) Unwrap() error { return e.Cause }
 // The probe is shared across the one-shot transport's retry attempts
 // (ADR-0016), so time_to_first_byte_ms and bytes_before_stall are
 // CUMULATIVE across attempts (on exhaustion, e.g., the 11-byte CLIXML
-// prologue of each of the 3 attempts sums to 33) and must be read
-// together with the attempt count / eof token in the cause.
+// prologue of each of the oneShotMaxAttempts (5) attempts sums to 55)
+// and must be read together with the attempt count / eof token in
+// the cause.
 //
 // Honest REPL limit (reviewer reserve, cycle 4) : on cancel the persistent
 // session REPL closes the session and returns "", "" -- the in-flight
@@ -326,9 +327,9 @@ func runEnvelope(
 			// when its line-observed output was abandoned on Close instead
 			// of an invented elapsed value. The probe is shared across
 			// one-shot retry attempts, so both Context values are
-			// CUMULATIVE across attempts (3x11-byte prologues on
-			// exhaustion) and must be read with the attempt count/eof
-			// token in the cause.
+			// CUMULATIVE across attempts (oneShotMaxAttempts x 11-byte
+			// prologues on exhaustion) and must be read with the attempt
+			// count/eof token in the cause.
 			timeoutNow := time.Now()
 			return nil, &EnvelopeError{
 				Stage:     EnvelopeStageTimeout,
