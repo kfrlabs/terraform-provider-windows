@@ -591,6 +591,40 @@ func TestPowershellProfileValidators_Encoding(t *testing.T) {
 	}
 }
 
+// #761: content_wo_version is a free-form String token (unlike the
+// validated Int64 *_wo_version counters elsewhere), so at minimum an
+// empty token must be rejected — it would otherwise silently skip or
+// mishandle the write-only content update. Any non-empty token
+// ("1", "v1", ...) stays valid; null/unknown are skipped (the
+// attribute is Optional and the AlsoRequires validator on content_wo
+// already enforces presence where required). The description must
+// keep documenting the exception and the planned Int64 alignment at
+// the next major version.
+func TestPowershellProfileValidators_ContentWOVersion(t *testing.T) {
+	for _, okVal := range []string{"1", "2", "v1", "release-2027-01"} {
+		if !pspUnitAttrValid(t, "content_wo_version", types.StringValue(okVal)) {
+			t.Errorf("content_wo_version %q must be valid (free-form token, #761)", okVal)
+		}
+	}
+	if pspUnitAttrValid(t, "content_wo_version", types.StringValue("")) {
+		t.Error("empty content_wo_version must be invalid (LengthAtLeast(1), #761)")
+	}
+	for _, skip := range []types.String{types.StringNull(), types.StringUnknown()} {
+		if !pspUnitAttrValid(t, "content_wo_version", skip) {
+			t.Errorf("content_wo_version %v (null/unknown) must be skipped by validators", skip)
+		}
+	}
+	s := pspUnitSchema(t)
+	a, ok := s.Attributes["content_wo_version"].(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("content_wo_version attr type = %T", s.Attributes["content_wo_version"])
+	}
+	desc := a.GetDescription()
+	if !strings.Contains(desc, "free-form string token") || !strings.Contains(desc, "`Int64`") || !strings.Contains(desc, "next major version") {
+		t.Errorf("content_wo_version description must document the free-form exception vs Int64 counters and the planned alignment (#761), got: %q", desc)
+	}
+}
+
 func TestPowershellProfileValidators_IDAndSHA256(t *testing.T) {
 	for _, okVal := range []string{
 		"pwsh:all_users_all_hosts", "pwsh:all_users_current_host",
