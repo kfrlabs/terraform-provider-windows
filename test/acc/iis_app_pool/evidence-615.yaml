@@ -1,30 +1,53 @@
 issue: 615
 resource: windows_iis_app_pool
 tier: B
-tested_commit: 276f904e2157688f96cbbea6727a62b140bc0991
-branch: fix/issue-615-2612282120
-run_id: null
+tested_commit: 57dae973851b47a20886c0d0e09b650da57fc528
+branch: fix/issue-615-2701011802
+run_id: "2701020228"
 lab:
-  controller: null
-  target: null
-  target_os: null
-  terraform_version: null
-scenarios: []
+  controller: LAB 201 (172.18.122.201)
+  target: LAB 203 (172.18.122.203)
+  target_os: Windows Server 2025 (NT 10.0.26100.0), PowerShell 5.1.26100.33438
+  terraform_version: 1.16.5
+scenarios:
+  - {id: f01-trivial-serial-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f02-trivial-conc4-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f03a-37k-serial-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f03b-37k-conc4-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f03c-37k-serial-off-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f03d-37k-conc4-off-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f04a-48k-serial-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f04b-48k-conc4-on-40, criterion: null, status: pass, verified_on_203: true}
+  - {id: f04c-48k-conc4-off-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f05a-48kplus32-conc4-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f05b-48kplus32-conc4-off-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f05c-48kplus32-serial-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f05d-37kplus32-conc4-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f06a-77k-serial-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: f06b-77k-conc4-on-20, criterion: null, status: pass, verified_on_203: true}
+  - {id: "regress-615-stall-default-par10 (Phase2 C3 gate)", criterion: C3, status: pass, verified_on_203: true}
+  - {id: "regress-615-stall-serial-s1p1 (Phase3)", criterion: null, status: pass, verified_on_203: true}
+  - {id: 01-guard-lifecycle, criterion: null, status: pass, verified_on_203: true}
+  - {id: 02-guard-idempotence, criterion: null, status: pass, verified_on_203: true}
+  - {id: 03-guard-datasource, criterion: null, status: pass, verified_on_203: true}
 criteria:
   - id: C1
-    text: "Unit: concurrent runAppPoolWrite and runSiteWrite (and two runAppPoolWrite calls) against same host never overlap inside fake transport; writes to different hosts still run in parallel; cancelled context while waiting for lock returns promptly with typed config_locked error"
+    text: "Unit: concurrent runAppPoolWrite and runSiteWrite (and two runAppPoolWrite calls) against the same host never overlap inside the fake transport; writes to different hosts still run in parallel; a cancelled context while waiting for the lock returns promptly with the typed config_locked error."
     tier: C
     verdict: proven_unit
-    proof: "TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite/AppPoolFirstSiteWaits, TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite/SiteFirstAppPoolWaits, TestIISAppPoolWrite_GlobalLockSerialisesTwoAppPoolWrites, TestIISAppPoolWrite_GlobalLockDifferentHostsRunInParallel, TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting in internal/winclient/iis_app_pool_client_impl_test.go (pass in work/fix-615/test_report.yaml, status pass, 2294/2294); behavioural assertions on observed fake-transport concurrency and typed config_locked error, not script substrings"
-  - id: C2
-    text: "Unit: app-pool reads do not take the lock (a read completes while a write holds the mutex)"
-    tier: C
-    verdict: proven_unit
-    proof: "TestIISAppPoolRead_DoesNotTakeGlobalWriteLock in internal/winclient/iis_app_pool_client_impl_test.go (pass in work/fix-615/test_report.yaml); read returns while writer parked inside transport, same-host concurrency 2 observed"
+    proof: >-
+      test_report.yaml criteria_coverage/resumed_attempt_3 FIFO-lock group PASS 20/20 at ee2f64c, incl. TestIISAppPoolWrite_GlobalLockSerialisesAgainstSiteWrite (AppPoolFirstSiteWaits + SiteFirstAppPoolWaits), TestIISAppPoolWrite_GlobalLockSerialisesTwoAppPoolWrites, TestIISAppPoolWrite_GlobalLockDifferentHostsRunInParallel and TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting, all in internal/winclient/iis_app_pool_client_impl_test.go (lines 1195/1229/1291 verified read-only at HEAD); assertions are behavioural on a fake transport (max per-host concurrency 1, different-host maxGlobal=2, prompt typed config_locked via errors.As/IsIISAppPoolError), not script pins. Carried to tested_commit 57dae97 by execution, not only inheritance: resumed_attempt_3_postreview_rerun records a full internal/winclient short-package PASS at 57dae97 (67.263s, coverage 91.5%), which re-executes these same-package tests; the full-suite PASS at parent 21021e1 (itself a test-only commit touching client_test.go/transport_test.go) is the baseline, and read-only git diff 21021e1..57dae97 shows production changes confined to internal/winclient/client.go runOneShot ctx rechecks (pre-consult + unconditional post-delay) and [0,bound) notation plus tests and ADR-0016 — no IIS lock/write-path file changed. The post-review round did not re-run full ./... (provider untouched by the delta), which does not bound this winclient-tier criterion.
   - id: C3
-    text: "Lab: apply stack of several app pools + sites + bindings with default parallelism repeatedly (e.g. 10 create/destroy cycles) with no config_locked/already_exists flakes"
+    text: "Lab: apply a stack of several app pools + sites + bindings with default parallelism repeatedly (e.g. 10 create/destroy cycles) with no config_locked/already_exists flakes."
     tier: B
-    verdict: not_proven
-    proof: "missing: lab scenario run report (run_report.yaml absent, no acceptance run). Tier B criterion requires proven_lab or proven_ci; unit tests in test_report.yaml assert lock behaviour in-process only and do not prove real IIS behaviour. Lab blocked for IIS per conductor notes in criteria.yaml (LAB 202 has no IIS and installing is forbidden for this queue; LAB 203 IIS site start broken 0x800710D8) - cited only as missing-proof reason, not as lab proof. No scenario ran on any lab target."
-closes_allowed: false
+    verdict: proven_lab
+    proof: >-
+      run_report.yaml (run 2701020228, tested_commit 57dae973851b47a20886c0d0e09b650da57fc528) scenario "regress-615-stall-default-par10 (Phase2 C3 gate)" status pass, verified_on_203=true: phase2_gate tally 10/10 tf-clean at default parallelism (port_base=18801, 4 pools/4 sites/4 bindings), every cycle apply exit 0, regular plan -detailed-exitcode exit 0 (empty plan), destroy exit 0, host-verified present 4/4/4 after apply then absent 0/0/0 after destroy, UTF-16-aware TF-log scans 0 for config_locked/already_exists/timed-out-or-cancelled/one-shot-aborted/idle/context-deadline-exceeded, phase residue 0, delta_after_reap [] every cycle. Contamination accounted, not counted: phase2_gate_attempt1_contaminated (tally_as_computed 0) is a runner launcher/census infra_error preserved in logs/gate-attempt1/ — cycle1 plan and cycle3 apply never launched TF (launcher ssh rc=-9 before Win32_Process.Create, afterapply census pools=0 proves it), cycle2 after-destroy census rc=-9 stranded husk 7772 causing accounting-only tf_clean=false in cycles 4-10 despite all TF exits 0/scan 0/present-absent ok; 7772 was reaped guarded post-attempt1. The counted C3 result is solely the clean rerun after the launcher fix. Internal recovered stalls do not breach C3 text: gate cycle4 husk 9932 (markers-off, cpuDelta=0) was reaped guarded between cycles with tf_clean=true and no TF-visible signature (apply/plan/destroy exit 0, scan 0), and Phase-1 kb32 cells show the same pattern at scale (320/320 calls sentinel=true, 0 final errors, 14 SLOW retried-recovered, 17 husks all after-decode/pre-create cpuDelta=0 non-mutating; findings.yaml F13 fixed_as_mitigated, F15 fixed). Guard02 refresh-only exit 2 is F11 scenario_error + expected_limitation (correct first-refresh computed-attr discovery, then convergence on no-op apply; regular plans exit 0) and does not alter C3, whose empty-plan leg is a regular plan exit 0 in 10/10 gate cycles. Residual boundaries are documented limitations outside C3's actual text/resources, not waived cores: the per-attempt kb32 park persists inside the bounded jittered retry (ADR-0016 accounts the production husk leak per stalled attempt, worst 5 per exhausted op; no final error, flake signature or tfacc residue resulted in 320 ladder calls + gate), DSC-direct >=32KB-remainder TF shapes are not among criteria.yaml resources (app_pool/site/binding; only the serial kb32 proxy cell f05c supports construction), and the actual binding-UPDATE TF operation is not in the create/destroy gate stack (77KB binding-update-size harness cells f06a/f06b 40/40 final-clean are supporting data only). C3 is therefore proven_lab for the gate shape and stack its text specifies; those residuals bound any broader claim.
+  - id: C2
+    text: "Unit: app-pool reads do not take the lock (a read completes while a write holds the mutex)."
+    tier: C
+    verdict: proven_unit
+    proof: >-
+      TestIISAppPoolRead_DoesNotTakeGlobalWriteLock (internal/winclient/iis_app_pool_client_impl_test.go:1372) PASS in test_report.yaml resumed_attempt_3 FIFO-lock group 20/20 at ee2f64c — read completes and returns parsed state while a writer is parked inside the fake transport, observed same-host transport concurrency 2 (read overlapped the parked write), a behavioural assertion of the criterion core, not a script pin. Same footing as C1 at tested_commit: re-executed inside the full internal/winclient short-package PASS at 57dae97 in resumed_attempt_3_postreview_rerun, with the 21021e1..57dae97 delta (client.go runOneShot rechecks/notation + tests + ADR) touching no lock or read-path file.
+closes_allowed: true
 leftovers: []
