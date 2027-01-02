@@ -675,9 +675,12 @@ All notable changes to this project will be documented in this file.
   full-jitter exponential backoff between attempts) when — and
   only when — the stdin writer completed yet no EOF-confirmation
   sentinel or stdout byte latched, proving the remote script never
-  started; blind retry remains prohibited (see ADR-0016), lab ladder
-  validation is pending, and no claim is made that the underlying
-  Win32-OpenSSH stdin-forwarding stall is eliminated.
+  started; blind retry remains prohibited (see ADR-0016). Lab
+  validation found the gate-shape deployments and the full ladder
+  final-error clean, while internal pre-sentinel attempts on
+  kb32-remainder shapes can still stall and are recovered by the
+  preconditioned jittered retry — no claim is made that the
+  underlying Win32-OpenSSH stdin-forwarding stall is eliminated.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept

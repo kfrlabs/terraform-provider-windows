@@ -2,8 +2,8 @@
 
 - Status: Accepted (implementation in `internal/winclient/client.go`;
   attempt-2 lab ladder STOPped on correlated retry exhaustion (F15);
-  attempt-3 parameters below, lab ladder validation pending rerun —
-  see Validation below)
+  attempt-3 parameters below validated on the lab in rerun
+  2701020228 at tested commit `57dae97` — see Validation below)
 - Date: 2027-01-02
 - Amended: 2027-01-02 (F15, attempt 3): `oneShotMaxAttempts` 3 → 5 and
   full-jitter exponential backoff between attempts. The original
@@ -192,9 +192,13 @@ are the proxy evidence. No DSC-specific code.
   Attempt 4 + jitter (0.14–1.1%, 16% stress) is the named fallback if
   the wall/husk cost of depth 5 is judged unacceptable; attempt 3 +
   jitter (2.8–10.7%) and attempt 5 without jitter (lockstep
-  conditional ~0.85 persists) are rejected. These are projections
-  under the stated ps assumptions — **not lab results** (attempt-3
-  ladder pending, see Validation).
+  conditional ~0.85 persists) are rejected. These were projections
+  under the stated ps assumptions before the attempt-3 rerun; run
+  2701020228 (tested commit `57dae97`) superseded that prospective
+  state with 0 finals in 320 ladder calls (see Validation), but the
+  projections remain a model, not a proof of a zero residual final
+  rate: 0/80 kb32 finals bounds the per-call rate at <3.7% (95%,
+  rule of three), and the per-attempt park itself persists.
 - Added wall per stalled attempt ≈20.4s measured (15s delivery timeout
   (`oneShotDeliveryTimeout`) + 5s abort grace (`oneShotCancelGrace`) +
   ~0.4s dial/writer; `session.Close` only sends channel-close and a
@@ -274,45 +278,81 @@ are the proxy evidence. No DSC-specific code.
   delay is charged to the caller's existing ctx budget instead.
 - **Production husk reaping:** rejected — markers are lab-only, there
   is no safe correlation→pid mapping in production, and census-kill
-  risks unrelated processes; husk lifecycle design is follow-up
-  scope only if the attempt-3 ladder STOPs again.
+  risks unrelated processes; husk lifecycle design was follow-up
+  scope only if the attempt-3 ladder STOPped again. It did not in
+  run 2701020228 (see Validation), so production reaping remains out
+  of scope and the per-stalled-attempt husk leak above is the
+  accounted residual.
 
 ## Validation
 
 **Attempt 2 (depth 3, no backoff) DID NOT PASS**: run 2701020131
 STOPped in Phase 1 (f05a kb32 conc4: 2 finals at attempt 3/3;
 gate shapes final-clean; Phases 2–4 not executed, C3 `not_proven`).
-**Attempt 3 (this amendment) validation is pending rerun — no lab
-success is claimed.** Lab ladder on the new HEAD (harness rebuilt
-via provider path, `BURST_CTX_S=240` for all Phase-1 cells so an
-attempt-5 success (~138s) or exhaustion (~157s) fits the per-call
-ctx; harness ceiling 900s for kb32 conc4 cells, 600s elsewhere):
-required 0 *final* errors — trivial serial+conc4 20ea; 37KB
-serial+conc4 markers-OFF 20ea + ON 20ea (gate shape); 48KB empty
-serial ON 20 + conc4 ON ≥40 + conc4 OFF ≥20; 77KB serial+conc4 20ea
-(206KB class, never executed on a retry HEAD — mandatory now);
-kb32-remainder cells 48KB+32KB conc4 ON+OFF 20ea + serial 20,
-37KB+32KB conc4 ON 20 (**kb32 cells remain mandatory** — demoting
-them would require an explicit criteria+ADR amendment and would
-rest C3 on gate shapes alone). Attempt-stall counts are reported
-from the husk census as data, not STOP-triggering — final errors
-are. Phase-1 STOP iff (1) any final (retry-exhausted) error in any
-cell, (2) any stall husk marker reaches
-`before-create`/`after-create` (a precondition breach — safety stop
-regardless of final outcome), (3) any tfacc mismatch, (4) baseline
-ghost delta ≠ [] after reap or any baseline PID missing, or (5) any
-timeout-kill (infra_error — finish cell census only if safe, then
-stop). The unchanged C3 gate (10 create/empty-plan/destroy cycles,
-zero `config_locked`/`already_exists`/aborted/timeout, zero ghost
-delta, `tfacc` present-then-absent, `.phase=0`) follows, only after
-a fully clean Phase 1. 0 finals in 80 kb32 calls bounds the
-per-call final rate <3.7% (95% rule of three); with the
-conditional-rate mechanism and the Phase-2 gate that is the C3
-proof — not the ladder alone. If the attempt-3 ladder STOPs on any
-final error: no attempt 4 in this invocation; follow-up scope is a
-husk-present singleton probe (bounds the husk confounder),
-production husk-lifecycle design, binding-update payload shrink to
-the ≤131KB class, and DSC-shaped evidence with ≥32KB remainder.
+**Attempt 3 (this amendment, maxAttempts=5 + full-jitter backoff)
+PASSED its lab validation in rerun 2701020228 at tested commit
+`57dae97`.** Phase 1 completed 15/15 cells and 320/320 calls with
+sentinel=true on 320/320 and 0 *final* errors (306 OK, 14 SLOW
+retried-recovered). The only stalled attempts were in the
+kb32-remainder cells: 80 calls, 17 stalled attempts (husks) in 14
+recovered calls (max 2 stalls per call), 0 finals; the trivial,
+37KB gate-shape, 48KB-empty and 77KB cells were clean with
+0 stalls. All 12 markers-ON husks were `after-decode`
+(pre-`ScriptBlock::Create`, `cpuDelta=0`), never
+`before-create`/`after-create`; no tfacc mismatch and no
+timeout-kill occurred. Phase 2 C3 gate on the clean rerun was
+10/10 tf-clean (the first gate attempt was runner-contaminated —
+launcher/census `infra_error`, preserved in logs and excluded
+from the tally, not a provider outcome); one internal
+markers-OFF husk in cycle 4 was recovered transparently and
+reaped guarded between cycles with no TF-visible signature.
+Phase 3 serial was 3/3 tf-clean.
+
+**Outcome boundaries.** The per-attempt park is mitigated, not
+eliminated: retries recovered every stalled attempt within
+budget, while the per-stalled-attempt production husk leak
+accounted in Consequences remains. The 77KB cells are
+binding-update-size harness payloads, not an executed
+binding-UPDATE Terraform operation, and DSC coverage remains by
+construction plus the serial kb32 proxy cell (f05c) — no direct
+DSC-shaped Terraform scenario with ≥32KB remainder ran. The
+validated criteria resources remain app pools, sites and
+bindings; 0/80 kb32 finals bounds the per-call final rate at
+<3.7% (95%, rule of three), so no zero-rate claim is made.
+
+**Protocol applied (retained for the record).** Lab ladder on
+the new HEAD (harness rebuilt via provider path,
+`BURST_CTX_S=240` for all Phase-1 cells so an attempt-5 success
+(~138s) or exhaustion (~157s) fits the per-call ctx; harness
+ceiling 900s for kb32 conc4 cells, 600s elsewhere): required
+0 *final* errors — trivial serial+conc4 20ea; 37KB serial+conc4
+markers-OFF 20ea + ON 20ea (gate shape); 48KB empty serial ON 20
++ conc4 ON ≥40 + conc4 OFF ≥20; 77KB serial+conc4 20ea (206KB
+class, never executed on a retry HEAD at that point —
+mandatory); kb32-remainder cells 48KB+32KB conc4 ON+OFF 20ea +
+serial 20, 37KB+32KB conc4 ON 20 (**kb32 cells remained
+mandatory** — demoting them would have required an explicit
+criteria+ADR amendment and would have rested C3 on gate shapes
+alone). Attempt-stall counts were reported from the husk census
+as data, not STOP-triggering — final errors were. Phase-1 STOP
+iff (1) any final (retry-exhausted) error in any cell, (2) any
+stall husk marker reaches `before-create`/`after-create` (a
+precondition breach — safety stop regardless of final outcome),
+(3) any tfacc mismatch, (4) baseline ghost delta ≠ [] after reap
+or any baseline PID missing, or (5) any timeout-kill
+(`infra_error` — finish cell census only if safe, then stop);
+none triggered. The unchanged C3 gate (10
+create/empty-plan/destroy cycles, zero
+`config_locked`/`already_exists`/aborted/timeout, zero ghost
+delta, `tfacc` present-then-absent, `.phase=0`) followed only
+after the fully clean Phase 1; with the conditional-rate
+mechanism that gate is the C3 proof within its text — not the
+ladder alone. Had the ladder STOPped on any final error, no
+attempt 4 would have followed in that invocation; the named
+follow-up scope was a husk-present singleton probe (bounds the
+husk confounder), production husk-lifecycle design,
+binding-update payload shrink to the ≤131KB class, and
+DSC-shaped evidence with ≥32KB remainder.
 Unit tier: latch split/eviction/grace tests, precondition matrix,
 production pins (delivery 15s, maxAttempts=5, backoff bounds/jitter
 draws), plus sshtest shapes (hang-first→retry-ok, hang-all→
