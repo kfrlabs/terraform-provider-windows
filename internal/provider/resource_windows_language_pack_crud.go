@@ -60,14 +60,14 @@ func addLanguagePackDiag(diags *diag.Diagnostics, op string, err error) {
 			)
 		default:
 			diags.AddError(
-				fmt.Sprintf("Error during windows_language_pack %s", op),
+				operationFailedTitle(op, "windows_language_pack"),
 				lpe.Message,
 			)
 		}
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("Error during windows_language_pack %s", op),
+		operationFailedTitle(op, "windows_language_pack"),
 		err.Error(),
 	)
 }

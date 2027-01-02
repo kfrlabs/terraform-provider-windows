@@ -247,7 +247,7 @@ func testAccCheckIISBindingCertificateStillBound(site, protocol, bindingInformat
 // TestAccWindowsIISBinding_HTTPSDetachRejected — an https binding whose
 // certificate comes from a counted windows_certificate: toggling the
 // count to zero would resolve certificate_thumbprint to null and detach
-// the last certificate, which #661 rejects ("https needs a certificate")
+// the last certificate, which #661 rejects ("HTTPS needs a certificate")
 // instead of applying a certless https binding. The binding must still
 // carry its certificate afterwards (verified by a direct read-back in
 // the restore step's PreConfig — after the rejected step, before the
@@ -302,7 +302,7 @@ resource "windows_iis_binding" "https" {
 				// null and the detach of the last https certificate
 				// is rejected instead of applied.
 				Config:      config(0),
-				ExpectError: regexp.MustCompile(`https needs a certificate`),
+				ExpectError: regexp.MustCompile(`HTTPS needs a certificate`),
 			},
 			{
 				// Restore the certificate. PreConfig runs before the

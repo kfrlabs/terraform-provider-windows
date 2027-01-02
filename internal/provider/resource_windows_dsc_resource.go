@@ -1162,7 +1162,7 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 		// bypass config validation.
 		diags.AddAttributeError(
 			path.Root("credential_properties_wo_version"),
-			"credential_properties_wo requires credential_properties_wo_version",
+			"Credential_properties_wo requires credential_properties_wo_version",
 			"credential_properties_wo is set but credential_properties_wo_version is not. "+
 				"Set the version counter (conventionally 1) alongside the credential map.",
 		)
@@ -1171,7 +1171,7 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 	if versionSet && len(creds) == 0 {
 		diags.AddAttributeError(
 			path.Root("credential_properties_wo_version"),
-			"credential_properties_wo_version is set but no credential supplied",
+			"Credential_properties_wo_version is set but no credential supplied",
 			"credential_properties_wo_version is set but credential_properties_wo carries no entry. "+
 				"Provide the credential map entry or remove the version (fail-closed: no blank credential is sent).",
 		)
@@ -1188,7 +1188,7 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 		// AlsoRequires validators normally catch this at plan time).
 		diags.AddAttributeError(
 			path.Root("properties_wo_version"),
-			"properties_wo* requires properties_wo_version",
+			"Properties_wo* requires properties_wo_version",
 			"A properties_wo* write-only channel is set but properties_wo_version is not. "+
 				"Set the version counter (conventionally 1) alongside the write-only values.",
 		)
@@ -1197,7 +1197,7 @@ func dscEnsureInputFromPlan(ctx context.Context, plan, config windowsDSCResource
 	if woVersionSet && woCount == 0 {
 		diags.AddAttributeError(
 			path.Root("properties_wo_version"),
-			"properties_wo_version is set but no write-only value supplied",
+			"Properties_wo_version is set but no write-only value supplied",
 			"properties_wo_version is set but no properties_wo* channel carries an entry. "+
 				"Provide a write-only value or remove the version (fail-closed: no blank secret is sent).",
 		)
@@ -1528,7 +1528,7 @@ func dscStoreWOPropNames(ctx context.Context, setKey func(context.Context, strin
 	raw, err := json.Marshal(sorted)
 	if err != nil {
 		diags.AddError(
-			"windows_dsc_resource failed to record write-only property names",
+			"Failed to record DSC write-only property names",
 			"The properties_wo property names could not be encoded for provider private state: "+err.Error(),
 		)
 		return diags
@@ -1701,7 +1701,7 @@ func dscModelFromResult(prior windowsDSCResourceModel, result *winclient.DSCEnsu
 
 	if result.ID == "" {
 		diags.AddError(
-			"windows_dsc_resource converge returned no ID",
+			"DSC converge returned no ID",
 			"The DSC converge completed but returned no resource ID. This is a provider bug: "+
 				"report it with the module and resource names.",
 		)
@@ -1712,7 +1712,7 @@ func dscModelFromResult(prior windowsDSCResourceModel, result *winclient.DSCEnsu
 	stateJSON, err := json.Marshal(result.CurrentState)
 	if err != nil {
 		diags.AddError(
-			"windows_dsc_resource failed to encode observed state",
+			"Failed to encode DSC observed state",
 			"The DSC Get output could not be encoded as JSON: "+err.Error(),
 		)
 		return windowsDSCResourceModel{}, diags

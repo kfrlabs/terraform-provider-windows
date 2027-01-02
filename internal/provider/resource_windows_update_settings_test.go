@@ -820,7 +820,7 @@ func TestUpdateSettingsConfigValidator_ScheduledRequiresAU4(t *testing.T) {
 	}
 	for _, sched := range scheduled {
 		// au_options null -> error.
-		if d := usValidateConfig(t, sched); !d.HasError() || !strings.Contains(usDiagText(d), "au_options = 4 required") {
+		if d := usValidateConfig(t, sched); !d.HasError() || !strings.Contains(usDiagText(d), "Au_options = 4 required") {
 			t.Errorf("scheduled %v without au_options: diag %q, want au_options=4 error", sched, usDiagText(d))
 		}
 		// au_options=3 -> error.

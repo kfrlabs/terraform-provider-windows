@@ -520,7 +520,7 @@ resource "windows_capability" "bad" {
   limit_access = true
 }
 `, capabilityName()),
-				ExpectError: regexp.MustCompile(`limit_access requires source`),
+				ExpectError: regexp.MustCompile(`Limit_access requires source`),
 			},
 		},
 	})

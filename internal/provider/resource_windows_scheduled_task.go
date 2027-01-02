@@ -386,7 +386,7 @@ func (r *windowsScheduledTaskResource) Update(ctx context.Context, req resource.
 	if planInput.Principal != nil && scheduledTaskPasswordFailClosed(planInput.Principal.LogonType, scheduledTaskEffectivePassword(planInput), pwBumped, priorHasPrincipal) {
 		resp.Diagnostics.AddAttributeError(
 			scheduledTaskPasswordDiagPath(ctx, &plan, &config),
-			"password required for rotation",
+			"Password required for rotation",
 			"password_wo_version changed but neither `password` nor `password_wo` is set. "+
 				"Provide a non-empty value on one of them.",
 		)
@@ -406,7 +406,7 @@ func (r *windowsScheduledTaskResource) Update(ctx context.Context, req resource.
 		scheduledTaskIdentityChangeRequiresPassword(planInput.Principal.LogonType, pwBumped) {
 		resp.Diagnostics.AddAttributeError(
 			scheduledTaskPasswordDiagPath(ctx, &plan, &config),
-			"principal identity changed without password_wo_version bump",
+			"Principal identity changed without password_wo_version bump",
 			"`principal.user_id` or `principal.logon_type` changed but `password_wo_version` was not bumped, "+
 				"so no password will be sent on this apply. The stored credential is bound to the prior "+
 				"principal identity and would be silently dropped for the new identity. "+
@@ -1244,7 +1244,7 @@ func scheduledTaskErrDiag(op string, err error) diag.Diagnostics {
 	var diags diag.Diagnostics
 	var ste *winclient.ScheduledTaskError
 	if errors.As(err, &ste) {
-		summary := fmt.Sprintf("windows_scheduled_task %s error [%s]", op, ste.Kind)
+		summary := fmt.Sprintf("%s [%s]", operationFailedTitle(op, "windows_scheduled_task"), ste.Kind)
 		detail := ste.Message
 		if ste.Cause != nil {
 			detail += ": " + ste.Cause.Error()
@@ -1255,7 +1255,7 @@ func scheduledTaskErrDiag(op string, err error) diag.Diagnostics {
 		diags.AddError(summary, detail)
 		return diags
 	}
-	diags.AddError(fmt.Sprintf("windows_scheduled_task %s error", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_scheduled_task"), err.Error())
 	return diags
 }
 

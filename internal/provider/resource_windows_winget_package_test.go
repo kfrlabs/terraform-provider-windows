@@ -327,8 +327,8 @@ func TestAddWPDiag_PlainError(t *testing.T) {
 	if !diags.HasError() {
 		t.Fatal("expected error diagnostic")
 	}
-	if !strings.Contains(diags[0].Summary(), "unexpected error") {
-		t.Errorf("summary should mention 'unexpected error': %q", diags[0].Summary())
+	if !strings.Contains(diags[0].Summary(), "Create windows_winget_package failed") {
+		t.Errorf("summary should be the canonical failed title: %q", diags[0].Summary())
 	}
 	if !strings.Contains(diags[0].Detail(), "plain error") {
 		t.Errorf("detail should contain error message: %q", diags[0].Detail())

@@ -629,7 +629,7 @@ func TestPowershellProfileDataSourceRead_OtherErrors(t *testing.T) {
 			}
 			// Typed errors go through addPowershellProfileDiag with the
 			// "Read" operation label and the kind in the summary.
-			if tc.name != "plain transport error" && !strings.Contains(joined, "windows_powershell_profile Read error ["+tc.wantSubstr+"]") {
+			if tc.name != "plain transport error" && !strings.Contains(joined, "Read windows_powershell_profile failed ["+tc.wantSubstr+"]") {
 				t.Errorf("typed diag must carry the Read label and kind:\n%s", joined)
 			}
 		})

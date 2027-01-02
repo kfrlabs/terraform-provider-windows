@@ -115,7 +115,7 @@ func (r *windowsIISAppPoolResource) Create(ctx context.Context, req resource.Cre
 		if plan.IdentityUsername.IsNull() || plan.IdentityUsername.ValueString() == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("identity_username"),
-				"identity_username is required for SpecificUser",
+				"Identity_username is required for SpecificUser",
 				"identity_type = \"SpecificUser\" requires identity_username (e.g. \"CONTOSO\\svc-web\").",
 			)
 			return
@@ -123,7 +123,7 @@ func (r *windowsIISAppPoolResource) Create(ctx context.Context, req resource.Cre
 		if password == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("identity_password_wo"),
-				"identity_password_wo is required for SpecificUser",
+				"Identity_password_wo is required for SpecificUser",
 				"identity_type = \"SpecificUser\" requires identity_password_wo together with "+
 					"identity_password_wo_version (fail-closed: the pool is not created with a blank credential).",
 			)
@@ -137,7 +137,7 @@ func (r *windowsIISAppPoolResource) Create(ctx context.Context, req resource.Cre
 		plan.IdentityType.ValueString() == "SpecificUser" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("identity_password_wo_version"),
-			"identity_password_wo_version is set but no password supplied",
+			"Identity_password_wo_version is set but no password supplied",
 			"`identity_password_wo_version` is set but `identity_password_wo` is not configured. Provide "+
 				"a non-empty value (fail-closed: the pool is not created with a blank credential).",
 		)
@@ -297,7 +297,7 @@ func (r *windowsIISAppPoolResource) Update(ctx context.Context, req resource.Upd
 		if password == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("identity_password_wo_version"),
-				"identity_password_wo_version changed but no password supplied",
+				"Identity_password_wo_version changed but no password supplied",
 				"`identity_password_wo_version` changed but `identity_password_wo` is not configured. "+
 					"Provide a non-empty value (fail-closed: the stored credential is never blanked).",
 			)

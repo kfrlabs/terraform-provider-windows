@@ -206,7 +206,7 @@ func (v capabilityConfigValidator) ValidateResource(ctx context.Context, req res
 		if cfg.Source.IsNull() || strings.TrimSpace(cfg.Source.ValueString()) == "" {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("limit_access"),
-				"limit_access requires source",
+				"Limit_access requires source",
 				"limit_access=true prevents DISM from contacting Windows Update, so `source` must name the Features on Demand payload location on the target host.",
 			)
 		}
@@ -392,7 +392,7 @@ func (r *windowsCapabilityResource) Create(ctx context.Context, req resource.Cre
 	ctx, cancel := context.WithTimeout(ctx, createTimeout)
 	defer cancel()
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 	in := capabilityInputFromModel(plan)
@@ -443,7 +443,7 @@ func (r *windowsCapabilityResource) Read(ctx context.Context, req resource.ReadR
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 	name := state.Name.ValueString()
@@ -502,7 +502,7 @@ func (r *windowsCapabilityResource) Update(ctx context.Context, req resource.Upd
 	ctx, cancel := context.WithTimeout(ctx, updateTimeout)
 	defer cancel()
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 	in := capabilityInputFromModel(plan)
@@ -554,7 +554,7 @@ func (r *windowsCapabilityResource) Delete(ctx context.Context, req resource.Del
 	ctx, cancel := context.WithTimeout(ctx, deleteTimeout)
 	defer cancel()
 	if r.client == nil {
-		resp.Diagnostics.AddError("windows_capability client is not configured", "The windows_capability client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 	name := state.Name.ValueString()

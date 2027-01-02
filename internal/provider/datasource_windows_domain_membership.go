@@ -212,12 +212,12 @@ func (d *windowsDomainMembershipDataSource) Read(ctx context.Context, req dataso
 
 	live, err := d.dm.ReadWithOptions(ctx, winclient.DomainMembershipReadOptions{CheckSecureChannel: checkSecure})
 	if err != nil {
-		addDomainMembershipDiag(&resp.Diagnostics, "Read windows_domain_membership data source failed", err)
+		addDomainMembershipDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_domain_membership"), err)
 		return
 	}
 	if live == nil {
 		resp.Diagnostics.AddError(
-			"Read windows_domain_membership data source failed",
+			operationFailedTitle("Read", "windows_domain_membership"),
 			"The host returned an empty domain-membership state.",
 		)
 		return
@@ -227,7 +227,7 @@ func (d *windowsDomainMembershipDataSource) Read(ctx context.Context, req dataso
 	// present; an unreadable value is an error, never a placeholder ID.
 	if live.MachineID == "" {
 		resp.Diagnostics.AddError(
-			"Read windows_domain_membership data source failed",
+			operationFailedTitle("Read", "windows_domain_membership"),
 			"The host did not report a MachineGuid (HKLM\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid), so the stable singleton ID cannot be determined. Verify the host is reachable and the MachineGuid value is readable, then retry.",
 		)
 		return

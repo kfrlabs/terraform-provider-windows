@@ -447,7 +447,7 @@ func TestSTDataSource_Read_ClientError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected client error")
 	}
-	diags := scheduledTaskErrDiag("DataSource.Read", err)
+	diags := scheduledTaskErrDiag("Read", err)
 	if !diags.HasError() {
 		t.Error("expected error diagnostic")
 	}
@@ -462,7 +462,7 @@ func TestSTDataSource_Read_PermissionDenied(t *testing.T) {
 	if !winclient.IsScheduledTaskError(err, winclient.ScheduledTaskErrorPermissionDenied) {
 		t.Errorf("expected permission_denied, got: %v", err)
 	}
-	diags := scheduledTaskErrDiag("DataSource.Read", err)
+	diags := scheduledTaskErrDiag("Read", err)
 	if !diags.HasError() {
 		t.Error("expected error diagnostic for permission denied")
 	}

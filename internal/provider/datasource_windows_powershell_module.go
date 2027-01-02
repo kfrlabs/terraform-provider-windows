@@ -195,7 +195,7 @@ func (d *windowsPowershellModuleDataSource) Read(ctx context.Context, req dataso
 	defer cancel()
 
 	if d.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -220,7 +220,7 @@ func (d *windowsPowershellModuleDataSource) Read(ctx context.Context, req dataso
 			)
 			return
 		}
-		addPowershellModuleDiag(&resp.Diagnostics, err, "data source Read")
+		addPowershellModuleDiag(&resp.Diagnostics, err, "Read")
 		return
 	}
 

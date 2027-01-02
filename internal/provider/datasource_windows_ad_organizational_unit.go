@@ -219,7 +219,7 @@ func (d *windowsADOrganizationalUnitDataSource) Read(ctx context.Context, req da
 	keyName, identity := adOrganizationalUnitDSLookupIdentity(config)
 	if identity == "" {
 		resp.Diagnostics.AddError(
-			"no lookup key configured",
+			"No lookup key configured",
 			"Exactly one of distinguished_name or object_guid must be set to read a windows_ad_organizational_unit data source.",
 		)
 		return
@@ -232,7 +232,7 @@ func (d *windowsADOrganizationalUnitDataSource) Read(ctx context.Context, req da
 
 	st, err := d.client.Read(ctx, identity)
 	if err != nil && !winclient.IsADOrganizationalUnitError(err, winclient.ADOrganizationalUnitErrorNotFound) {
-		addADOrganizationalUnitDiag(&resp.Diagnostics, "Read windows_ad_organizational_unit data source failed", err)
+		addADOrganizationalUnitDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_ad_organizational_unit"), err)
 		return
 	}
 	if err != nil || st == nil {

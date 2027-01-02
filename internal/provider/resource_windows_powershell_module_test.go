@@ -758,7 +758,7 @@ func TestAddPowershellModuleDiag_Structured(t *testing.T) {
 		t.Fatal("expected error diag")
 	}
 	d := diags[0]
-	if !strings.Contains(d.Summary(), "windows_powershell_module Create error [repository_not_found]") {
+	if !strings.Contains(d.Summary(), "Create windows_powershell_module failed [repository_not_found]") {
 		t.Errorf("summary = %q", d.Summary())
 	}
 	for _, want := range []string{"repo missing", "inner cause", "Pester", "Nope", "win01"} {
@@ -798,7 +798,7 @@ func TestAddPowershellModuleDiag_AllKindsAndPlain(t *testing.T) {
 
 	var diags diag.Diagnostics
 	addPowershellModuleDiag(&diags, errors.New("plain boom"), "Delete")
-	if !diags.HasError() || !strings.Contains(diags[0].Summary(), "unexpected error") ||
+	if !diags.HasError() || !strings.Contains(diags[0].Summary(), "Delete windows_powershell_module failed") ||
 		!strings.Contains(diags[0].Detail(), "plain boom") {
 		t.Errorf("plain error mapping wrong: %v", diags)
 	}
@@ -1202,13 +1202,13 @@ func TestPowershellModuleCreate_ErrorKinds(t *testing.T) {
 }
 
 func TestPowershellModuleCreate_PlainErrorAndBadStates(t *testing.T) {
-	// Plain (unstructured) client error -> "unexpected error" diag.
+	// Plain (unstructured) client error -> canonical failed-title diag.
 	fake := &fakePowershellModuleClient{createErr: errors.New("socket exploded")}
 	r := &windowsPowershellModuleResource{pm: fake}
 	plan := psmUnitPlan(t, map[string]tftypes.Value{"name": psmUnitStr("Pester")})
 	resp := &resource.CreateResponse{State: psmUnitState(t, nil)}
 	r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
-	if !resp.Diagnostics.HasError() || !strings.Contains(psmUnitJoinedDiags(resp.Diagnostics), "unexpected error") {
+	if !resp.Diagnostics.HasError() || !strings.Contains(psmUnitJoinedDiags(resp.Diagnostics), "Create windows_powershell_module failed") {
 		t.Errorf("plain error mapping wrong: %v", resp.Diagnostics)
 	}
 
@@ -1618,7 +1618,7 @@ func TestPowershellModuleDelete_ErrorsAndNilClient(t *testing.T) {
 	r2 := &windowsPowershellModuleResource{pm: fake2}
 	resp2 := &resource.DeleteResponse{}
 	r2.Delete(context.Background(), resource.DeleteRequest{State: prior}, resp2)
-	if !resp2.Diagnostics.HasError() || !strings.Contains(psmUnitJoinedDiags(resp2.Diagnostics), "unexpected error") {
+	if !resp2.Diagnostics.HasError() || !strings.Contains(psmUnitJoinedDiags(resp2.Diagnostics), "Delete windows_powershell_module failed") {
 		t.Errorf("plain delete error must surface as unexpected: %v", resp2.Diagnostics)
 	}
 

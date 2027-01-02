@@ -399,7 +399,7 @@ func (domainMembershipUnjoinValidator) ValidateResource(
 	}
 	resp.Diagnostics.AddAttributeError(
 		path.Root("join_credential").AtName("password"),
-		"password required for unjoin_on_destroy",
+		"Password required for unjoin_on_destroy",
 		"unjoin_on_destroy = true requires join_credential.password (persisted in state). "+
 			"password_wo is WriteOnly and therefore unavailable at destroy time: "+
 			"DeleteRequest carries no Config in terraform-plugin-framework v1.19, so the unjoin could never authenticate. "+
@@ -886,7 +886,7 @@ func (r *windowsDomainMembershipResource) Delete(ctx context.Context, req resour
 	if password == "" {
 		resp.Diagnostics.AddAttributeError(
 			path.Root("join_credential").AtName("password"),
-			"password required for unjoin_on_destroy",
+			"Password required for unjoin_on_destroy",
 			"unjoin_on_destroy = true but join_credential.password is not set in state. "+
 				"password_wo is WriteOnly and therefore unavailable at destroy time "+
 				"(DeleteRequest carries no Config in terraform-plugin-framework v1.19). "+

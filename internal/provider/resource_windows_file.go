@@ -376,7 +376,7 @@ func (r *windowsFileResource) Update(ctx context.Context, req resource.UpdateReq
 			return
 		}
 		if fs == nil {
-			resp.Diagnostics.AddError("File Update failed: file not found",
+			resp.Diagnostics.AddError(operationFailedTitleWithReason("Update", "windows_file", "file not found"),
 				fmt.Sprintf("cannot update %q: the file does not exist on the target host", plan.Path.ValueString()))
 			return
 		}
@@ -481,7 +481,7 @@ func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windows
 		if strings.HasPrefix(strings.ToLower(plan.SourceURL.ValueString()), "http://") &&
 			(effectiveDigest.IsNull() || effectiveDigest.IsUnknown() || effectiveDigest.ValueString() == "") {
 			diags.AddAttributeError(path.Root("source_url_sha256"),
-				"source_url_sha256 is required for http:// source_url",
+				"Source_url_sha256 is required for http:// source_url",
 				"A file fetched over plaintext HTTP without a pinned digest can be substituted by "+
 					"anyone on the network path before it is written to the host. "+
 					"Set source_url_sha256 or switch source_url to https://.")
@@ -500,12 +500,12 @@ func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windows
 		}
 		body, err := downloadSource(ctx, plan.SourceURL.ValueString(), headers, plan.SourceURLInsecureSkipVerify.ValueBool())
 		if err != nil {
-			diags.AddError(fmt.Sprintf("File %s failed: download error", op), err.Error())
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "download error"), err.Error())
 			return
 		}
 		if want := strings.ToLower(effectiveDigest.ValueString()); want != "" {
 			if got := sha256Hex(body); got != want {
-				diags.AddError(fmt.Sprintf("File %s failed: checksum mismatch", op),
+				diags.AddError(operationFailedTitleWithReason(op, "windows_file", "checksum mismatch"),
 					fmt.Sprintf("source_url_sha256 is %s but the downloaded payload hashes to %s", want, got))
 				return
 			}
@@ -517,7 +517,7 @@ func (r *windowsFileResource) setFile(ctx context.Context, plan, config *windows
 		body, ok := resolveApplyBytes(plan, config, diags)
 		if !ok {
 			if !diags.HasError() {
-				diags.AddError(fmt.Sprintf("File %s failed: no content", op),
+				diags.AddError(operationFailedTitleWithReason(op, "windows_file", "no content"),
 					"no usable content source was resolved; this is a provider bug if the configuration passed validation")
 			}
 			return
@@ -690,34 +690,34 @@ func addFileDiag(diags *diag.Diagnostics, op string, err error) {
 	if errors.As(err, &fe) {
 		switch fe.Kind {
 		case winclient.FileErrorTypeConflict:
-			diags.AddError(fmt.Sprintf("File %s failed: path is a directory", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "path is a directory"),
 				fe.Message+" — windows_file manages files only.")
 		case winclient.FileErrorAlreadyExists:
-			diags.AddError(fmt.Sprintf("File %s failed: file already exists", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "file already exists"),
 				fe.Message+" — set overwrite = true, or run terraform import to adopt the existing file.")
 		case winclient.FileErrorPathNotFound:
-			diags.AddError(fmt.Sprintf("File %s failed: parent directory not found", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "parent directory not found"),
 				fe.Message+" — set create_parents = true to create it.")
 		case winclient.FileErrorPermission:
-			diags.AddError(fmt.Sprintf("File %s failed: permission denied", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "permission denied"),
 				fe.Message+" (writing under C:\\Windows or C:\\Program Files requires an elevated account).")
 		case winclient.FileErrorLocked:
-			diags.AddError(fmt.Sprintf("File %s failed: file is locked", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "file is locked"),
 				fe.Message+" — another process holds the file open; the provider already retried three times.")
 		case winclient.FileErrorDiskFull:
-			diags.AddError(fmt.Sprintf("File %s failed: disk full", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "disk full"),
 				fe.Message+" — the target file was left untouched.")
 		case winclient.FileErrorDownloadFailed:
-			diags.AddError(fmt.Sprintf("File %s failed: download error", op), fe.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "download error"), fe.Message)
 		case winclient.FileErrorChecksumMismatch:
-			diags.AddError(fmt.Sprintf("File %s failed: checksum mismatch", op),
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "checksum mismatch"),
 				fe.Message+" — the payload does not match source_url_sha256.")
 		case winclient.FileErrorInvalidInput:
-			diags.AddError(fmt.Sprintf("File %s failed: invalid input", op), fe.Message)
+			diags.AddError(operationFailedTitleWithReason(op, "windows_file", "invalid input"), fe.Message)
 		default:
-			diags.AddError(fmt.Sprintf("File %s failed", op), fe.Error())
+			diags.AddError(operationFailedTitle(op, "windows_file"), fe.Error())
 		}
 		return
 	}
-	diags.AddError(fmt.Sprintf("File %s failed", op), err.Error())
+	diags.AddError(operationFailedTitle(op, "windows_file"), err.Error())
 }

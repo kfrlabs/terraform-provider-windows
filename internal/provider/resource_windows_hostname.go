@@ -526,7 +526,7 @@ func (r *windowsHostnameResource) Read(ctx context.Context, req resource.ReadReq
 			return
 		}
 		if winclient.IsHostnameError(err, winclient.HostnameErrorDomainJoined) {
-			addHostnameDiag(&resp.Diagnostics, "windows_hostname is domain-joined (EC-5)", err)
+			addHostnameDiag(&resp.Diagnostics, "Windows hostname is domain-joined (EC-5)", err)
 			return
 		}
 		addHostnameDiag(&resp.Diagnostics, "Read windows_hostname failed", err)
@@ -581,7 +581,7 @@ func (r *windowsHostnameResource) Update(ctx context.Context, req resource.Updat
 	state, err := r.hn.Update(ctx, id, in)
 	if err != nil {
 		if winclient.IsHostnameError(err, winclient.HostnameErrorMachineMismatch) {
-			addHostnameDiag(&resp.Diagnostics, "windows_hostname machine has been replaced (EC-10)", err)
+			addHostnameDiag(&resp.Diagnostics, "Windows hostname machine has been replaced (EC-10)", err)
 			return
 		}
 		addHostnameDiag(&resp.Diagnostics, "Update windows_hostname failed", err)

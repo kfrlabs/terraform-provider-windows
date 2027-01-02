@@ -214,7 +214,7 @@ func (d *windowsDiskDataSource) Read(ctx context.Context, req datasource.ReadReq
 
 	info, err := d.disks.Read(ctx, sel)
 	if err != nil {
-		addDiskDiag(&resp.Diagnostics, fmt.Sprintf("Read data source windows_disk (%s) failed", sel.Describe()), err)
+		addDiskDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_disk"), err)
 		return
 	}
 	if info == nil {

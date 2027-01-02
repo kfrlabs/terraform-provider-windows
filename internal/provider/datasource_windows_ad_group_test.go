@@ -606,7 +606,7 @@ func TestADGroupDataSource_Read_NoLookupKey(t *testing.T) {
 			if !resp.Diagnostics.HasError() {
 				t.Fatal("Read without a lookup key must error")
 			}
-			if !strings.Contains(dsADGroupJoinedDiags(resp), "no lookup key") {
+			if !strings.Contains(dsADGroupJoinedDiags(resp), "No lookup key") {
 				t.Errorf("diagnostic must explain the missing lookup key, got: %q", dsADGroupJoinedDiags(resp))
 			}
 			if fake.readCalls != 0 {

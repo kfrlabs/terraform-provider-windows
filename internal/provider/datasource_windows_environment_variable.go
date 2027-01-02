@@ -146,7 +146,7 @@ func (d *windowsEnvVarDataSource) Read(ctx context.Context, req datasource.ReadR
 
 	evState, err := d.client.Read(ctx, scope, name)
 	if err != nil {
-		addEnvVarDiag(&resp.Diagnostics, "data source Read", err)
+		addEnvVarDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if evState == nil {

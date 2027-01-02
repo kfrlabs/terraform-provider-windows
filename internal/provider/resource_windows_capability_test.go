@@ -470,7 +470,7 @@ func TestCapabilityConfigValidator_LimitAccessWithoutSource(t *testing.T) {
 				t.Fatal("limit_access=true without source must fail plan-time validation")
 			}
 			joined := capJoinedDiags(resp.Diagnostics)
-			if !strings.Contains(joined, "limit_access requires source") {
+			if !strings.Contains(joined, "Limit_access requires source") {
 				t.Errorf("diagnostic should name the rule, got:\n%s", joined)
 			}
 		})

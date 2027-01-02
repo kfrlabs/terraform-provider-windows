@@ -189,7 +189,7 @@ func (d *windowsNetIPAddressDataSource) Read(ctx context.Context, req datasource
 			)
 			return
 		}
-		addNetIPAddressDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_net_ip_address %q failed", canonical), err)
+		addNetIPAddressDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_net_ip_address"), err)
 		return
 	}
 	if len(observed) != 1 {

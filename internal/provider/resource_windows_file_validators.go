@@ -127,13 +127,13 @@ func (v fileCrossFieldValidator) ValidateResource(ctx context.Context, req resou
 		!cfg.SourceURLSHA256.IsUnknown() &&
 		(cfg.SourceURLSHA256.IsNull() || cfg.SourceURLSHA256.ValueString() == "") {
 		resp.Diagnostics.AddAttributeError(path.Root("source_url_sha256"),
-			"source_url_sha256 is required",
+			"Source_url_sha256 is required",
 			`download_on = "target" requires source_url_sha256: the provider never sees the payload, so a pinned digest is the only integrity check available.`)
 	}
 
 	if !cfg.DownloadOn.IsUnknown() && cfg.DownloadOn.ValueString() == fileDownloadOnTarget && cfg.SourceURL.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("download_on"),
-			"download_on requires source_url",
+			"Download_on requires source_url",
 			`download_on only applies to source_url.`)
 	}
 
@@ -174,7 +174,7 @@ func (v fileCrossFieldValidator) ValidateResource(ctx context.Context, req resou
 		// return here because CV-4 and this gate check distinct conditions.
 		if digestMissingKnown {
 			resp.Diagnostics.AddAttributeError(path.Root("source_url_sha256"),
-				"source_url_sha256 is required for http:// source_url",
+				"Source_url_sha256 is required for http:// source_url",
 				"A file fetched over plaintext HTTP without a pinned digest can be substituted by "+
 					"anyone on the network path before it is written to the host. "+
 					"Set source_url_sha256 or switch source_url to https://.")

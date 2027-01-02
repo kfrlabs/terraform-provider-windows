@@ -928,7 +928,7 @@ func TestAddPowershellProfileDiag_Structured(t *testing.T) {
 		t.Fatal("expected error diag")
 	}
 	d := diags[0]
-	if !strings.Contains(d.Summary(), "windows_powershell_profile Create error [already_exists]") {
+	if !strings.Contains(d.Summary(), "Create windows_powershell_profile failed [already_exists]") {
 		t.Errorf("summary = %q", d.Summary())
 	}
 	for _, want := range []string{"profile exists", "import the existing profile", "inner cause", "pwsh", "win01"} {
@@ -984,7 +984,7 @@ func TestAddPowershellProfileDiag_AllKindsAndPlain(t *testing.T) {
 
 	var diags diag.Diagnostics
 	addPowershellProfileDiag(&diags, "Delete", errors.New("plain boom"))
-	if !diags.HasError() || !strings.Contains(diags[0].Summary(), "windows_powershell_profile Delete error") ||
+	if !diags.HasError() || !strings.Contains(diags[0].Summary(), "Delete windows_powershell_profile failed") ||
 		!strings.Contains(diags[0].Detail(), "plain boom") {
 		t.Errorf("plain error mapping wrong: %v", diags)
 	}
@@ -2517,7 +2517,7 @@ func TestPowershellProfileImportState_Errors(t *testing.T) {
 				r := &windowsPowershellProfileResource{client: fake}
 				resp := pspUnitImportResponse(t)
 				r.ImportState(context.Background(), resource.ImportStateRequest{ID: "pwsh:all_users_all_hosts"}, resp)
-				if !resp.Diagnostics.HasError() || !strings.Contains(pspUnitJoinedDiags(resp.Diagnostics), "cannot import: profile does not exist") {
+				if !resp.Diagnostics.HasError() || !strings.Contains(pspUnitJoinedDiags(resp.Diagnostics), "Cannot import: profile does not exist") {
 					t.Errorf("expected cannot-import diag: %v", resp.Diagnostics)
 				}
 			})

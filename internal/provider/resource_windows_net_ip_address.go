@@ -392,7 +392,7 @@ func (v netIPAddressConfigValidator) ValidateResource(ctx context.Context, req r
 				fmt.Sprintf("prefix_length must be 1-128 for IPv6 address %q; got %d.", ip.ValueString(), p))
 		}
 		if !disable.IsNull() && !disable.IsUnknown() && disable.ValueBool() {
-			resp.Diagnostics.AddAttributeError(path.Root("disable_dhcp"), "disable_dhcp is IPv4 only",
+			resp.Diagnostics.AddAttributeError(path.Root("disable_dhcp"), "Disable_dhcp is IPv4 only",
 				"disable_dhcp must not be set for an IPv6 address.")
 		}
 	} else if p < 1 || p > 32 {

@@ -195,7 +195,7 @@ func (d *windowsPowershellProfileDataSource) Read(ctx context.Context, req datas
 	defer cancel()
 
 	if d.client == nil {
-		resp.Diagnostics.AddError("windows_powershell_profile client is not configured", "The windows_powershell_profile client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 

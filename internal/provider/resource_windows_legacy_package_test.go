@@ -606,8 +606,8 @@ func TestLegacyPackageSourceValidator(t *testing.T) {
 		wantWarns  int
 		wantSubstr string // expected in an error/warning detail
 	}{
-		{"http without checksum fails", "http://mirror.internal/pkg.msi", "", 1, 0, "checksum is required"},
-		{"HTTP uppercase scheme without checksum fails", "HTTP://mirror.internal/pkg.msi", "", 1, 0, "checksum is required"},
+		{"http without checksum fails", "http://mirror.internal/pkg.msi", "", 1, 0, "Checksum is required"},
+		{"HTTP uppercase scheme without checksum fails", "HTTP://mirror.internal/pkg.msi", "", 1, 0, "Checksum is required"},
 		{"https without checksum warns", "https://mirror.internal/pkg.msi", "", 0, 1, "Unpinned"},
 		{"https with whitespace-only checksum warns as missing", "https://mirror.internal/pkg.msi", "   ", 0, 1, "Unpinned"},
 		{"https with padded sha256 is clean", "https://mirror.internal/pkg.msi", " sha256:deadbeef", 0, 0, ""},

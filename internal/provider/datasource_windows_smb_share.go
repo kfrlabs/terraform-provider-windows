@@ -200,7 +200,7 @@ func (d *windowsSmbShareDataSource) Read(ctx context.Context, req datasource.Rea
 			)
 			return
 		}
-		addSmbShareDiag(&resp.Diagnostics, "Read data source", err)
+		addSmbShareDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if observed == nil {

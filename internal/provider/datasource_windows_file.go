@@ -172,7 +172,7 @@ func (d *windowsFileDataSource) Read(ctx context.Context, req datasource.ReadReq
 			)
 			return
 		}
-		addFileDiag(&resp.Diagnostics, "Read data source", err)
+		addFileDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if observed == nil {

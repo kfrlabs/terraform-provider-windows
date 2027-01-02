@@ -240,7 +240,7 @@ func (d *windowsFirewallRuleDataSource) Read(ctx context.Context, req datasource
 	// time, this is the defence-in-depth check on the handler path. The
 	// *FirewallRuleError maps through addFirewallDataSourceDiag below.
 	if err := winclient.ValidateFirewallRuleName(name); err != nil {
-		addFirewallDataSourceDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_firewall_rule %q failed", name), err)
+		addFirewallDataSourceDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_firewall_rule"), err)
 		return
 	}
 
@@ -258,7 +258,7 @@ func (d *windowsFirewallRuleDataSource) Read(ctx context.Context, req datasource
 			)
 			return
 		}
-		addFirewallDataSourceDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_firewall_rule %q failed", name), err)
+		addFirewallDataSourceDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_firewall_rule"), err)
 		return
 	}
 	if state == nil {

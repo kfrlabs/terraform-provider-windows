@@ -475,7 +475,7 @@ func TestLanguagePackDataSource_Read_UnknownError(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error diagnostic from unknown (timeout/transport) error")
 	}
-	if !strings.Contains(resp.Diagnostics[0].Summary(), "data source Read") {
+	if !strings.Contains(resp.Diagnostics[0].Summary(), "Read windows_language_pack failed") {
 		t.Errorf("unexpected summary: %s", resp.Diagnostics[0].Summary())
 	}
 }

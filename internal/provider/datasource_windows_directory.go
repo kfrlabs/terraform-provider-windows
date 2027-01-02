@@ -151,7 +151,7 @@ func (d *windowsDirectoryDataSource) Read(ctx context.Context, req datasource.Re
 			)
 			return
 		}
-		addDirectoryDiag(&resp.Diagnostics, "Read data source", err)
+		addDirectoryDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if observed == nil {

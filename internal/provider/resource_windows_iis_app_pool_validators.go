@@ -160,7 +160,7 @@ func (v iisAppPoolIdentityValidator) ValidateResource(ctx context.Context, req r
 			if !username.IsUnknown() {
 				resp.Diagnostics.AddAttributeError(
 					path.Root("identity_username"),
-					"identity_username is required for SpecificUser",
+					"Identity_username is required for SpecificUser",
 					"identity_type = \"SpecificUser\" requires identity_username (e.g. \"CONTOSO\\svc-web\").",
 				)
 			}
@@ -174,7 +174,7 @@ func (v iisAppPoolIdentityValidator) ValidateResource(ctx context.Context, req r
 			if !password.IsUnknown() {
 				resp.Diagnostics.AddAttributeError(
 					path.Root("identity_password_wo"),
-					"identity_password_wo is required for SpecificUser",
+					"Identity_password_wo is required for SpecificUser",
 					"identity_type = \"SpecificUser\" requires identity_password_wo together with "+
 						"identity_password_wo_version (rotation counter).",
 				)

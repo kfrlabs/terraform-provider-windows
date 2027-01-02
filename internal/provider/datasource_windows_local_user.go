@@ -205,7 +205,7 @@ func (d *windowsLocalUserDataSource) Read(ctx context.Context, req datasource.Re
 			)
 			return
 		}
-		addLocalUserDiag(&resp.Diagnostics, "Read windows_local_user data source failed", err)
+		addLocalUserDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_local_user"), err)
 		return
 	}
 	if us == nil {

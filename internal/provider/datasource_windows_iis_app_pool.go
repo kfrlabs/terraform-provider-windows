@@ -219,7 +219,7 @@ func (d *windowsIISAppPoolDataSource) Read(ctx context.Context, req datasource.R
 	tflog.Debug(ctx, "windows_iis_app_pool data source Read start", map[string]interface{}{"name": target})
 
 	if err := winclient.ValidateIISAppPoolName(target); err != nil {
-		addIISAppPoolDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_iis_app_pool %q failed", target), err)
+		addIISAppPoolDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_iis_app_pool"), err)
 		return
 	}
 
@@ -233,7 +233,7 @@ func (d *windowsIISAppPoolDataSource) Read(ctx context.Context, req datasource.R
 			)
 			return
 		}
-		addIISAppPoolDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_iis_app_pool %q failed", target), err)
+		addIISAppPoolDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_iis_app_pool"), err)
 		return
 	}
 	if observed == nil {

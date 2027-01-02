@@ -280,14 +280,14 @@ func addDirectoryDiag(diags *diag.Diagnostics, op string, err error) {
 			)
 		default:
 			diags.AddError(
-				fmt.Sprintf("Error during windows_directory %s", op),
+				operationFailedTitle(op, "windows_directory"),
 				de.Message,
 			)
 		}
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("Error during windows_directory %s", op),
+		operationFailedTitle(op, "windows_directory"),
 		err.Error(),
 	)
 }

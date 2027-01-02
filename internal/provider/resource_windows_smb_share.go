@@ -611,50 +611,50 @@ func addSmbShareDiag(diags *diag.Diagnostics, op string, err error) {
 		switch se.Kind {
 		case winclient.SmbShareErrorAlreadyExists:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: already exists", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "already exists"),
 				se.Message,
 			)
 		case winclient.SmbShareErrorNotFound:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: not found", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "not found"),
 				se.Message+" — the share was removed out-of-band; apply will recreate it, or remove the resource from configuration.",
 			)
 		case winclient.SmbShareErrorPathNotFound:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: share path not found", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "share path not found"),
 				se.Message+" — the shared directory must already exist on the target host. Manage it with windows_directory.",
 			)
 		case winclient.SmbShareErrorAccessDenied:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: permission denied", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "permission denied"),
 				se.Message+" — managing shares requires an elevated (administrator) connection.",
 			)
 		case winclient.SmbShareErrorInvalidName:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: invalid name", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "invalid name"),
 				se.Message,
 			)
 		case winclient.SmbShareErrorPrincipalNotFound:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: unknown trustee", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "unknown trustee"),
 				se.Message+" — the trustee could not be resolved on the target host. Use a SID, or a name "+
 					"qualified with the domain or machine it belongs to.",
 			)
 		case winclient.SmbShareErrorServerServiceUnavailable:
 			diags.AddError(
-				fmt.Sprintf("SMB share %s failed: Server service unavailable", op),
+				operationFailedTitleWithReason(op, "windows_smb_share", "Server service unavailable"),
 				se.Message+" — the LanmanServer service must be running on the target host to manage SMB shares.",
 			)
 		default:
 			diags.AddError(
-				fmt.Sprintf("Error during windows_smb_share %s", op),
+				operationFailedTitle(op, "windows_smb_share"),
 				se.Message,
 			)
 		}
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("Error during windows_smb_share %s", op),
+		operationFailedTitle(op, "windows_smb_share"),
 		err.Error(),
 	)
 }

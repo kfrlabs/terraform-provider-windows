@@ -640,7 +640,7 @@ func (v windowsUpdateSettingsConfigValidator) ValidateResource(ctx context.Conte
 			if isSet(name) && (auOptions.IsNull() || auOptions.ValueInt64() != 4) {
 				resp.Diagnostics.AddAttributeError(
 					path.Root(name),
-					"au_options = 4 required",
+					"Au_options = 4 required",
 					fmt.Sprintf("%s is only meaningful with au_options = 4 (scheduled install): set au_options = 4 or remove %s.", name, name),
 				)
 			}

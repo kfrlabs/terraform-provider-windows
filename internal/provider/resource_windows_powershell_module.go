@@ -470,7 +470,7 @@ func modelFromPowershellModuleState(st *winclient.PowershellModuleState, prior w
 func addPowershellModuleDiag(diags *diag.Diagnostics, err error, op string) {
 	var pe *winclient.PowershellModuleError
 	if errors.As(err, &pe) {
-		summary := fmt.Sprintf("windows_powershell_module %s error [%s]", op, pe.Kind)
+		summary := fmt.Sprintf("%s [%s]", operationFailedTitle(op, "windows_powershell_module"), pe.Kind)
 		detail := pe.Message
 		if pe.Cause != nil {
 			detail += ": " + pe.Cause.Error()
@@ -491,7 +491,7 @@ func addPowershellModuleDiag(diags *diag.Diagnostics, err error, op string) {
 		return
 	}
 	diags.AddError(
-		fmt.Sprintf("windows_powershell_module %s unexpected error", op),
+		operationFailedTitle(op, "windows_powershell_module"),
 		err.Error(),
 	)
 }
@@ -520,7 +520,7 @@ func (r *windowsPowershellModuleResource) Create(ctx context.Context, req resour
 	defer cancel()
 
 	if r.pm == nil {
-		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -567,7 +567,7 @@ func (r *windowsPowershellModuleResource) Read(ctx context.Context, req resource
 	defer cancel()
 
 	if r.pm == nil {
-		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -627,7 +627,7 @@ func (r *windowsPowershellModuleResource) Update(ctx context.Context, req resour
 	defer cancel()
 
 	if r.pm == nil {
-		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 
@@ -687,7 +687,7 @@ func (r *windowsPowershellModuleResource) Delete(ctx context.Context, req resour
 	defer cancel()
 
 	if r.pm == nil {
-		resp.Diagnostics.AddError("windows_powershell_module client is not configured", "The windows_powershell_module client has not been configured; check the provider configuration.")
+		addProviderNotConfiguredDiag(&resp.Diagnostics)
 		return
 	}
 

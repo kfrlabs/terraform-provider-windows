@@ -445,7 +445,7 @@ func TestFileACLDSRead_TypedError(t *testing.T) {
 	if !resp.Diagnostics.HasError() {
 		t.Fatal("expected error from typed client error")
 	}
-	if !strings.Contains(resp.Diagnostics[0].Summary(), "ACL") {
+	if !strings.Contains(resp.Diagnostics[0].Summary(), "Read windows_file_acl failed") {
 		t.Errorf("unexpected summary: %s", resp.Diagnostics[0].Summary())
 	}
 }

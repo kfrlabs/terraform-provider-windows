@@ -255,7 +255,7 @@ func (d *windowsCertificateDataSource) Read(ctx context.Context, req datasource.
 				)
 				return
 			}
-			addCertificateDiag(&resp.Diagnostics, "Read data source", err)
+			addCertificateDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_certificate"), err)
 			return
 		}
 		if info == nil {
@@ -281,7 +281,7 @@ func (d *windowsCertificateDataSource) Read(ctx context.Context, req datasource.
 				)
 				return
 			}
-			addCertificateDiag(&resp.Diagnostics, "Read data source", err)
+			addCertificateDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_certificate"), err)
 			return
 		}
 		if len(cands) == 0 {

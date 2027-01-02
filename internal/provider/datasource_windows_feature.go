@@ -172,7 +172,7 @@ func (d *windowsFeatureDataSource) Read(ctx context.Context, req datasource.Read
 			)
 			return
 		}
-		addFeatureDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_feature %q failed", name), err)
+		addFeatureDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_feature"), err)
 		return
 	}
 	if info == nil {

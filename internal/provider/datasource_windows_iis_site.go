@@ -199,7 +199,7 @@ func (d *windowsIISSiteDataSource) Read(ctx context.Context, req datasource.Read
 	tflog.Debug(ctx, "windows_iis_site data source Read start", map[string]interface{}{"name": target})
 
 	if err := winclient.ValidateIISSiteName(target); err != nil {
-		addIISSiteDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_iis_site %q failed", target), err)
+		addIISSiteDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_iis_site"), err)
 		return
 	}
 
@@ -213,7 +213,7 @@ func (d *windowsIISSiteDataSource) Read(ctx context.Context, req datasource.Read
 			)
 			return
 		}
-		addIISSiteDiag(&resp.Diagnostics, fmt.Sprintf("Read windows_iis_site %q failed", target), err)
+		addIISSiteDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_iis_site"), err)
 		return
 	}
 	if observed == nil {

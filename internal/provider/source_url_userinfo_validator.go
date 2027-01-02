@@ -57,7 +57,7 @@ func (v sourceURLNoUserinfoValidator) ValidateString(
 	}
 	resp.Diagnostics.AddAttributeError(
 		req.Path,
-		"source_url must not contain userinfo",
+		"Source_url must not contain userinfo",
 		detail,
 	)
 }

@@ -2002,7 +2002,7 @@ func TestAddSSHServerDiag_Kinds(t *testing.T) {
 		{"permission", winclient.NewSSHServerError(winclient.SSHServerErrorPermission, "denied", nil, nil), "Permission denied"},
 		{"invalid_config", winclient.NewSSHServerError(winclient.SSHServerErrorInvalidConfig, "bad", nil, nil), "Invalid sshd configuration"},
 		{"not_found", winclient.NewSSHServerError(winclient.SSHServerErrorNotFound, "gone", nil, nil), "not found"},
-		{"unknown", winclient.NewSSHServerError(winclient.SSHServerErrorUnknown, "boom", nil, nil), "Error during windows_ssh_server"},
+		{"unknown", winclient.NewSSHServerError(winclient.SSHServerErrorUnknown, "boom", nil, nil), "Create windows_ssh_server failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var diags diag.Diagnostics

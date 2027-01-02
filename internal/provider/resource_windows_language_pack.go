@@ -350,7 +350,7 @@ func (v languagePackConfigValidator) ValidateResource(ctx context.Context, req r
 		if cfg.AddInputMethod.IsNull() || !cfg.AddInputMethod.ValueBool() {
 			resp.Diagnostics.AddAttributeError(
 				path.Root("input_method"),
-				"input_method requires add_input_method",
+				"Input_method requires add_input_method",
 				"input_method is only applied when add_input_method is true; setting input_method alone is a silent no-op.",
 			)
 		}

@@ -424,7 +424,7 @@ func (d *windowsUpdateSettingsDataSource) Read(ctx context.Context, req datasour
 
 	state, err := d.client.GetConfig(ctx)
 	if err != nil {
-		addUpdateSettingsDiag(&resp.Diagnostics, "Read windows_update_settings data source failed", err)
+		addUpdateSettingsDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_update_settings"), err)
 		return
 	}
 
@@ -433,12 +433,12 @@ func (d *windowsUpdateSettingsDataSource) Read(ctx context.Context, req datasour
 	// never a fabricated pending_update_count of 0.
 	pending, err := d.client.GetPendingUpdates(ctx)
 	if err != nil {
-		addUpdateSettingsDiag(&resp.Diagnostics, "Read windows_update_settings data source failed", err)
+		addUpdateSettingsDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_update_settings"), err)
 		return
 	}
 	if pending == nil {
 		resp.Diagnostics.AddError(
-			"Read windows_update_settings data source failed",
+			operationFailedTitle("Read", "windows_update_settings"),
 			"The Windows Update Agent pending-update enumeration returned no result, so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.",
 		)
 		return
@@ -479,7 +479,7 @@ func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclien
 	}
 	if pending == nil {
 		diags.AddError(
-			"Read windows_update_settings data source failed",
+			operationFailedTitle("Read", "windows_update_settings"),
 			"The Windows Update Agent pending-update enumeration returned no result, so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.",
 		)
 		return windowsUpdateSettingsDataSourceModel{}, diags
@@ -532,7 +532,7 @@ func updateSettingsDataSourceModelFromState(ctx context.Context, state *winclien
 	}
 	if pending.Count != len(titles) {
 		diags.AddError(
-			"Read windows_update_settings data source failed",
+			operationFailedTitle("Read", "windows_update_settings"),
 			fmt.Sprintf("The Windows Update Agent pending-update enumeration returned an inconsistent result: pending_update_count (%d) does not equal the number of pending update titles (%d), so pending_update_count cannot be determined. Verify the Windows Update service (wuauserv) is running and reachable on the target host, then retry.", pending.Count, len(titles)),
 		)
 		return windowsUpdateSettingsDataSourceModel{}, diags

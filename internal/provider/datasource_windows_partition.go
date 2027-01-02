@@ -249,7 +249,7 @@ func (d *windowsPartitionDataSource) Read(ctx context.Context, req datasource.Re
 
 	info, err := d.partitions.Read(ctx, disk, key)
 	if err != nil {
-		addPartitionDiag(&resp.Diagnostics, fmt.Sprintf("Read data source windows_partition (%s|%s) failed", disk, key), err)
+		addPartitionDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_partition"), err)
 		return
 	}
 	if info == nil {
@@ -262,7 +262,7 @@ func (d *windowsPartitionDataSource) Read(ctx context.Context, req datasource.Re
 
 	id, err := winclient.BuildPartitionID(info.DiskUniqueID, winclient.PartitionResourceKey(info))
 	if err != nil {
-		addPartitionDiag(&resp.Diagnostics, "Read data source windows_partition failed", err)
+		addPartitionDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_partition"), err)
 		return
 	}
 

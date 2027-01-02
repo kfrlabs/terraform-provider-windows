@@ -724,7 +724,7 @@ func TestUpdateSettingsDataSourceRead_GetConfigErrorFailClosed(t *testing.T) {
 		t.Fatal("expected error diagnostic from GetConfig failure")
 	}
 	text := usDiagText(resp.Diagnostics)
-	for _, want := range []string{"Read windows_update_settings data source failed", "transport failed", "unknown"} {
+	for _, want := range []string{"Read windows_update_settings failed", "transport failed", "unknown"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("diag %q missing %q", text, want)
 		}

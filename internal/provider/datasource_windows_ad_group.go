@@ -220,7 +220,7 @@ func (d *windowsADGroupDataSource) Read(ctx context.Context, req datasource.Read
 	keyName, identity := adGroupDSLookupIdentity(config)
 	if identity == "" {
 		resp.Diagnostics.AddError(
-			"no lookup key configured",
+			"No lookup key configured",
 			"Exactly one of sam_account_name, distinguished_name or object_guid must be set to read a windows_ad_group data source.",
 		)
 		return
@@ -233,7 +233,7 @@ func (d *windowsADGroupDataSource) Read(ctx context.Context, req datasource.Read
 
 	st, err := d.client.Read(ctx, identity)
 	if err != nil && !winclient.IsADGroupError(err, winclient.ADGroupErrorNotFound) {
-		addADGroupDiag(&resp.Diagnostics, "Read windows_ad_group data source failed", err)
+		addADGroupDiag(&resp.Diagnostics, operationFailedTitle("Read", "windows_ad_group"), err)
 		return
 	}
 	if err != nil || st == nil {

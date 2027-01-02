@@ -483,12 +483,12 @@ func (d *windowsSSHServerDataSource) Read(ctx context.Context, req datasource.Re
 	}
 	st, err := d.ssh.Read(ctx)
 	if err != nil {
-		addSSHServerDiag(&resp.Diagnostics, "data source Read", err)
+		addSSHServerDiag(&resp.Diagnostics, "Read", err)
 		return
 	}
 	if st == nil {
 		resp.Diagnostics.AddError(
-			"OpenSSH Server not found during data source Read",
+			"OpenSSH Server not found during Read",
 			"sshd (service or sshd_config) does not exist on the target host. Install OpenSSH Server first, e.g. via "+
 				"windows_capability (name = \"OpenSSH.Server~~~~0.0.1.0\") or windows_feature; windows_ssh_server never "+
 				"provisions OpenSSH and requires sshd present before this provider can connect over SSH at all.",
