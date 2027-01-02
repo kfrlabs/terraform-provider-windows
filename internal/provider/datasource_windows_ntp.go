@@ -77,7 +77,7 @@ func (d *windowsNTPDataSource) Schema(ctx context.Context, _ datasource.SchemaRe
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
-				Description: "Data source ID; the stable machine ID (HKLM MachineGuid).",
+				Description: "Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.",
 			},
 			"type": schema.StringAttribute{
 				Computed:            true,

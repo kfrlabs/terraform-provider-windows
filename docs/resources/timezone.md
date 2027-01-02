@@ -89,7 +89,7 @@ output "current_utc_offset" {
 - `base_utc_offset` (String) Standard (non-DST) UTC offset of the zone, formatted as `+HH:mm` (e.g. `+01:00`).
 - `current_utc_offset` (String) Live effective UTC offset (base plus the active DST delta, if any), formatted as `+HH:mm` (e.g. `+02:00` in summer).
 - `display_name` (String) Localized display name of the configured time zone (e.g. `(UTC+01:00) Brussels, Copenhagen, Madrid, Paris`).
-- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`). Stable across time zone changes.
+- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`), the preferred singleton identity (ADR-0017). Stable across time zone changes; a different `MachineGuid` means a different host.
 - `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 - `supports_daylight_saving_time` (Boolean) Whether the zone definition includes daylight saving time.
 - `tzautoupdate_enabled` (Boolean) Whether the `tzautoupdate` service may change the time zone automatically. When `true`, every operation warns that Windows can move the zone out from under Terraform.

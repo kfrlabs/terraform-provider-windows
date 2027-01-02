@@ -95,7 +95,7 @@ output "last_install_time" {
 - `disable_windows_update_access` (Boolean) ROOT SetDisableUXWUAccess (DWORD).
 - `do_not_connect_to_windows_update_internet_locations` (Boolean) ROOT DoNotConnectToWindowsUpdateInternetLocations (DWORD).
 - `exclude_drivers_from_quality_updates` (Boolean) ROOT ExcludeWUDriversInQualityUpdate (DWORD).
-- `id` (String) Data source ID. Fixed singleton marker `"windows_update_settings"`.
+- `id` (String) Data source ID. Fixed singleton marker `"windows_update_settings"`, mirroring the twin resource. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.
 - `last_install_time` (String) Last update install time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).
 - `last_scan_time` (String) Last update scan time from update-agent history, verbatim ISO-8601-style value as reported by the update agent (zone not guaranteed UTC); null when unavailable (best effort).
 - `no_auto_reboot_with_logged_on_users` (Boolean) AU\NoAutoRebootWithLoggedOnUsers (DWORD).

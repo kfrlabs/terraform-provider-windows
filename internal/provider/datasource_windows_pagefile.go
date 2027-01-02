@@ -100,8 +100,8 @@ func (d *windowsPagefileDataSource) Schema(ctx context.Context, _ datasource.Sch
 		Attributes: map[string]datasourceschema.Attribute{
 			"id": datasourceschema.StringAttribute{
 				Computed:            true,
-				Description:         "Data source ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid), synthesised on every read; never a placeholder when the value is unreadable (that is an error).",
-				MarkdownDescription: "Data source ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`), synthesised on every read; never a placeholder when the value is unreadable (that is an error).",
+				Description:         "Data source ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid), synthesised on every read; never a placeholder when the value is unreadable (that is an error). This is the preferred singleton identity (ADR-0017), mirroring the twin resource.",
+				MarkdownDescription: "Data source ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`), synthesised on every read; never a placeholder when the value is unreadable (that is an error). This is the preferred singleton identity (ADR-0017), mirroring the twin resource.",
 			},
 			"automatic_managed": datasourceschema.BoolAttribute{
 				Computed:            true,

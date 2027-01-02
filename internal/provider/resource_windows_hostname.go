@@ -144,8 +144,8 @@ func windowsHostnameSchemaDefinition(ctx context.Context) schema.Schema {
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Terraform resource ID. Equal to machine_id (HKLM MachineGuid). Stable across renames.",
-				MarkdownDescription: "Terraform resource ID. Equal to `machine_id` (HKLM `MachineGuid`). Stable across renames; if it changes between two reads, the underlying machine has been replaced (EC-10).",
+				Description:         "Terraform resource ID. Equal to machine_id (HKLM MachineGuid), the preferred singleton identity (ADR-0017). Stable across renames; a change between reads means the underlying machine was replaced (EC-10).",
+				MarkdownDescription: "Terraform resource ID. Equal to `machine_id` (HKLM `MachineGuid`), the preferred singleton identity (ADR-0017). Stable across renames; if it changes between two reads, the underlying machine has been replaced (EC-10).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},

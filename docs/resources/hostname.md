@@ -94,7 +94,7 @@ Comparison against `current_name` / `pending_name` is **case-insensitive** (idem
 ### Read-Only
 
 - `current_name` (String) Active computer name as exposed by `Win32_ComputerSystem.Name`. May differ from `name` while a rename is pending a reboot (EC-3).
-- `id` (String) Terraform resource ID. Equal to `machine_id` (HKLM `MachineGuid`). Stable across renames; if it changes between two reads, the underlying machine has been replaced (EC-10).
+- `id` (String) Terraform resource ID. Equal to `machine_id` (HKLM `MachineGuid`), the preferred singleton identity (ADR-0017). Stable across renames; if it changes between two reads, the underlying machine has been replaced (EC-10).
 - `machine_id` (String) Stable per-machine identifier read from `HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`. Anchors the Terraform resource ID across renames (EC-10).
 - `pending_name` (String) Hostname queued to take effect on next reboot. Equal to `current_name` when no rename is pending. Drift comparison for `name` is performed against `pending_name` (NOT `current_name`) to avoid an apply loop while a reboot is pending (EC-3).
 - `reboot_pending` (Boolean) True when `pending_name` differs from `current_name` (case-insensitive). Drives downstream reboot triggers.

@@ -197,7 +197,7 @@ output "ssh_server_authorized_keys_paths" {
 - `authorized_keys_paths` (Map of String) Computed map username -> `authorized_keys` file path for every user with a Terraform-**MANAGED** marker block (admin users -> `<sshdir>\administrators_authorized_keys` shared path; non-admins -> `<profile>\.ssh\authorized_keys`). Drift signal only; unmanaged users/files are not listed and never touched. Empty map (not null) when no managed blocks exist.
 - `config_hash` (String) SHA256 of the effective global `sshd_config` directives, for drift detection and restart gating.
 - `host_key_fingerprints` (List of String) SHA256 fingerprint tokens of the host public keys (e.g. `"SHA256:..."`), parsed from `ssh-keygen -l` output. Changes iff the key material changes; `.pub` comment-only changes do not affect it.
-- `id` (String) Singleton identifier, always `"sshd"`.
+- `id` (String) Terraform resource ID. Fixed singleton marker `"sshd"`: the host has exactly one OpenSSH Server configuration. Kept for backward compatibility (ADR-0017): migrating to the preferred `MachineGuid` identity would break existing state and import blocks, so this is a documented grandfathered exception.
 
 <a id="nestedatt--host_keys"></a>
 ### Nested Schema for `host_keys`

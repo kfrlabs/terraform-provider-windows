@@ -63,7 +63,7 @@ output "id" {
 
 ### Read-Only
 
-- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid).
+- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.
 - `plan_guid` (String) Resolved GUID of the active power plan as observed on the host.
 - `plan_name` (String) Localised display name (`ElementName`) of the active power plan. Informational only.
 - `plans` (Attributes List) Every power plan known to the host, in host order (`guid`, `name`, `is_active`). (see [below for nested schema](#nestedatt--plans))

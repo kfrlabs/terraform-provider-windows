@@ -56,7 +56,7 @@ output "machine_id" {
 ### Read-Only
 
 - `current_name` (String) Active computer name as exposed by `Win32_ComputerSystem.Name`.
-- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid).
+- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.
 - `machine_id` (String) Stable per-machine identifier read from `HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`.
 - `pending_name` (String) Hostname queued to take effect on next reboot. Equal to `current_name` when no rename is pending.
 - `reboot_pending` (Boolean) True when `pending_name` differs from `current_name` (case-insensitive).

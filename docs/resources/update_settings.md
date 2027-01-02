@@ -120,7 +120,7 @@ resource "windows_update_settings" "this" {
 
 ### Read-Only
 
-- `id` (String) Terraform resource ID. Fixed singleton marker `"windows_update_settings"`.
+- `id` (String) Terraform resource ID. Fixed singleton marker `"windows_update_settings"`: exactly one such configuration exists per host. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.
 - `reboot_required` (Boolean) Pending reboot probe (CBS RebootPending key, WindowsUpdate Auto Update RebootRequired key, PendingFileRenameOperations). Advisory only — the provider never reboots.
 
 <a id="nestedatt--timeouts"></a>
