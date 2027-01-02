@@ -6,6 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Documentation pages (#767): every resource and data source page now
+  carries a non-empty Registry `subcategory` instead of `""`, so the
+  Terraform Registry can group the 95 pages by theme. The mapping lives
+  in the fallback tfplugindocs templates (`templates/resources.md.tmpl`,
+  `templates/data-sources.md.tmpl`) over a fixed six-category taxonomy
+  (Active Directory, IIS, Storage, Networking, Security, System); a
+  resource and its twin data source share the same subcategory. Docs
+  were regenerated with `make docs` (subcategory lines only, no content
+  change) and `TestDocsSubcategories` guards against empty, off-taxonomy
+  or twin-mismatched subcategories.
+
 - `windows_file` / `windows_powershell_profile` (#761):
   `content_wo_version` now rejects an empty string
   (`LengthAtLeast(1)`). It remains a free-form string token — unlike

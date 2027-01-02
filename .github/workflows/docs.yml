@@ -5,9 +5,12 @@
 #
 # Why no per-resource templates under templates/ are needed: the curated
 # per-page content lives in the schema MarkdownDescriptions and in
-# examples/ (resource.tf / data-source.tf / import.sh), which the
-# tfplugindocs built-in templates render. Only docs/index.md needs a custom
-# template (templates/index.md.tmpl) for the Authentication and Host key
+# examples/ (resource.tf / data-source.tf / import.sh). The two fallback
+# templates (templates/resources.md.tmpl, templates/data-sources.md.tmpl,
+# #767) reproduce the tfplugindocs built-in template verbatim except for
+# the subcategory line, which maps each name to one Registry category.
+# Only docs/index.md needs a further custom template
+# (templates/index.md.tmpl) for the Authentication and Host key
 # verification narrative. Verified by running `go generate ./...` on a clean
 # checkout: docs/ is byte-identical before and after, so flipping this gate
 # destroys no curated content.
