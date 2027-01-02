@@ -199,8 +199,7 @@ func TestDiagTitles764_ConventionEnforced(t *testing.T) {
 		failures = append(failures, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line, fmt.Sprintf(format, args...)))
 	}
 
-	var checkString func(s string, sprintf bool, pos token.Position)
-	checkString = func(s string, sprintf bool, pos token.Position) {
+	checkString := func(s string, sprintf bool, pos token.Position) {
 		if strings.Contains(s, " data source failed") || strings.HasPrefix(s, "Read data source windows_") {
 			fail(pos, "legacy divergent title %q: drop the \"data source\" qualifier, use \"<Op> windows_<resource> failed\" (#764)", s)
 			return
@@ -318,9 +317,9 @@ func TestDiagTitles764_ConventionEnforced(t *testing.T) {
 				// non-canonical title shape.
 				hasHelper := false
 				for _, a := range x.Args[1:] {
-					if isDiag764HelperCall(a) {
+					if hc, ok := a.(*ast.CallExpr); ok && isDiag764HelperCall(hc) {
 						hasHelper = true
-						validateHelperCall(a.(*ast.CallExpr), pos)
+						validateHelperCall(hc, pos)
 					}
 				}
 				if hasHelper {
@@ -405,8 +404,8 @@ func TestDiagTitles764_ConventionEnforced(t *testing.T) {
 							fail(pos, "diagnostic title starts with variable %q: titles must start uppercase (#764)", l.Name)
 						}
 					default:
-						if isDiag764HelperCall(op) {
-							validateHelperCall(op.(*ast.CallExpr), pos)
+						if hc, ok := op.(*ast.CallExpr); ok && isDiag764HelperCall(hc) {
+							validateHelperCall(hc, pos)
 						} else {
 							validateExpr(op, pos)
 						}
