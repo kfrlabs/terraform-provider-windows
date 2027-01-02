@@ -114,16 +114,22 @@ are the proxy evidence. No DSC-specific code.
   (≤1.9% upper bound per attempt) residual ≈0.001% worst-case bounded;
   kb32 conc4 (p≈0.15–0.20) residual ≤p³ ≈0.3–0.8% independent,
   ≈0.02% estimated once first-wave contention drains.
-- Added wall per retrying call ≈15s + teardown (≤17s); 3 attempts
-  ≤≈52s, all inside the caller's ctx and — for IIS writes — inside the
-  bridged `timeouts{}` budget while the lock and semaphore slot are
-  held. A stalling write's lock hold drops from ~60s (idle-watchdog
-  fail) to ~16s typical (delivery fail + successful retry).
+- Added wall per stalled attempt ≈20s (15s delivery timeout
+  (`oneShotDeliveryTimeout`) + 5s abort grace (`oneShotCancelGrace`);
+  `session.Close` only sends channel-close and a parked server sends
+  no close, so stall teardown normally burns the full grace), plus
+  dial time; 3 stalled attempts ≈60s plus 3 dials, all inside the
+  caller's ctx and — for IIS writes — inside the bridged `timeouts{}`
+  budget while the lock and semaphore slot are held. A stalling
+  write's lock hold drops from ~60s (idle-watchdog fail) to ≈20s for
+  the stalled attempt plus dial and the successful retry's execution
+  time (delivery fail + successful retry).
 - **Husk accounting:** `session.Close` does not kill the remote process,
   so each stalled attempt may leak one parked pre-Create
-  `powershell.exe` husk on the target (pre-existing F06 orphan hygiene):
-  worst case 2 leaked husks on an operation that succeeds after one
-  stall, 3 on exhaustion. They are provably non-mutating (pre-Create).
+  `powershell.exe` husk on the target (pre-existing F06 orphan hygiene);
+  a successful retry exits cleanly and leaks none: 1 leaked husk on an
+  operation that succeeds after one stall, 2 after two stalls, 3 on
+  exhaustion. They are provably non-mutating (pre-Create).
 - **Residual false-negative modes.** (1) The sentinel `WriteLine`+`Flush`
   is try/catch-guarded: a write failure swallowed while the channel
   stays alive would leave the latch unset although `Create` was reached
