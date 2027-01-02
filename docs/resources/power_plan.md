@@ -94,7 +94,7 @@ output "plan_name" {
 
 ### Read-Only
 
-- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`). Stable across power plan changes.
+- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`), the preferred singleton identity (ADR-0017). Stable across power plan changes; a different `MachineGuid` means a different host.
 - `plan_guid` (String) Resolved GUID of the active power plan as observed on the host.
 - `plan_name` (String) Localised display name (`ElementName`) of the active power plan as observed on the host. Informational only: never used for identity or drift.
 - `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.

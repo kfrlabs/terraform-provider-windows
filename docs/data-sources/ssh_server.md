@@ -102,7 +102,7 @@ output "host_public_keys" {
 - `host_key_fingerprints` (List of String) SHA256 fingerprint tokens of the host public keys (e.g. `"SHA256:..."`), parsed from `ssh-keygen -l` output for `ssh_host_*_key.pub` files in the ssh directory (empty list when none). Changes iff the key material changes; `.pub` comment-only changes do not affect it. Prefer `host_keys[].fingerprint` for managed/custom-path keys.
 - `host_keys` (Attributes List) Discovered host keys in deterministic order: `HostKey`-directive paths in file order when `HostKey` lines exist, else default `ssh_host_{rsa,ecdsa,ed25519}_key` files sorted by path. Each entry reports type, bits and SHA256 fingerprint parsed from `ssh-keygen -l`, the absolute private-key path and the full public key line. Empty list when no key files exist. (see [below for nested schema](#nestedatt--host_keys))
 - `host_public_keys` (List of String) Convenience list of full `.pub` contents for every discovered host key, in the same order as `host_keys`. Empty list when none.
-- `id` (String) Singleton identifier, always `"sshd"`.
+- `id` (String) Data source ID. Fixed singleton marker `"sshd"`, mirroring the twin resource. Kept for backward compatibility (ADR-0017): migrating to the preferred `MachineGuid` identity would break existing state and import blocks, so this is a documented grandfathered exception.
 - `kex_algorithms` (List of String) Effective `KexAlgorithms` tokens in file order; empty list when the directive is absent (built-in default applies).
 - `listen_addresses` (List of String) All `ListenAddress` values in file order (multi-value directive); empty list when absent (wildcard default).
 - `log_level` (String) Effective `LogLevel` (default `INFO`), normalized uppercase.

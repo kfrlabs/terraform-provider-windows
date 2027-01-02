@@ -79,7 +79,7 @@ func (d *windowsPowerPlanDataSource) Schema(ctx context.Context, _ datasource.Sc
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
-				Description: "Data source ID; the stable machine ID (HKLM MachineGuid).",
+				Description: "Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.",
 			},
 			"plan_guid": schema.StringAttribute{
 				Computed:            true,

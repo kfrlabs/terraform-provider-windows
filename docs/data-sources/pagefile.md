@@ -81,7 +81,7 @@ output "id" {
 
 - `active_volumes` (Attributes List) Active runtime pagefiles from `Win32_PageFileUsage`, sorted by drive letter: allocated, current and peak usage in MB since boot. Informational only; these differ from `volumes` while a reboot is pending. (see [below for nested schema](#nestedatt--active_volumes))
 - `automatic_managed` (Boolean) Actual pending mode: `true` when Windows automatically manages the pagefile size for all drives (`Win32_ComputerSystem AutomaticManagedPagefile`).
-- `id` (String) Data source ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`), synthesised on every read; never a placeholder when the value is unreadable (that is an error).
+- `id` (String) Data source ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`), synthesised on every read; never a placeholder when the value is unreadable (that is an error). This is the preferred singleton identity (ADR-0017), mirroring the twin resource.
 - `reboot_required` (Boolean) True when the pending configuration differs from the active runtime pagefile state (pending letter set vs `Win32_PageFileUsage`, allocated sizes outside the pending range), i.e. a reboot is needed for the pending configuration to take effect. Computed with the same semantics as the twin resource.
 - `total_initial_size_mb` (Number) Sum of `initial_size_mb` over pending volumes (`0`/`0` system-managed entries contribute `0`). Zero in automatic mode.
 - `total_maximum_size_mb` (Number) Sum of `maximum_size_mb` over pending volumes (`0`/`0` system-managed entries contribute `0`). Zero in automatic mode.

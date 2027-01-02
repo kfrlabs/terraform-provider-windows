@@ -27,6 +27,18 @@ All notable changes to this project will be documented in this file.
   descriptions in the provider; they are now in English (matching the
   `windows_iis_binding` resource wording) and `docs/data-sources/iis_binding.md`
   was regenerated with `make docs`. Documentation only, no behaviour change.
+- Singleton ID conventions (#766): the `id` descriptions of
+  `windows_hostname`, `windows_ntp`, `windows_pagefile`,
+  `windows_power_plan` and `windows_timezone` now state that the host
+  `MachineGuid` is the preferred singleton identity and why (stable
+  across managed-setting changes, specific to one host), and those of
+  `windows_ssh_server` (`"sshd"`) and `windows_update_settings`
+  (`"windows_update_settings"`) state that their fixed markers are kept
+  for backward compatibility as documented grandfathered exceptions.
+  ADR-0017 records the model future singleton resources must follow.
+  The twin data source descriptions mirror this. Descriptions and docs
+  only — no ID, import or behaviour change, so existing state and
+  import blocks keep working unchanged.
 
 ## [0.8.0] - 2027-01-02
 

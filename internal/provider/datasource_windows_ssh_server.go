@@ -145,8 +145,8 @@ func (d *windowsSSHServerDataSource) Schema(ctx context.Context, _ datasource.Sc
 		Attributes: map[string]datasourceschema.Attribute{
 			"id": datasourceschema.StringAttribute{
 				Computed:            true,
-				Description:         "Singleton identifier, always \"sshd\".",
-				MarkdownDescription: "Singleton identifier, always `\"sshd\"`.",
+				Description:         "Data source ID. Fixed singleton marker \"sshd\", mirroring the twin resource. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.",
+				MarkdownDescription: "Data source ID. Fixed singleton marker `\"sshd\"`, mirroring the twin resource. Kept for backward compatibility (ADR-0017): migrating to the preferred `MachineGuid` identity would break existing state and import blocks, so this is a documented grandfathered exception.",
 			},
 			"port": datasourceschema.Int64Attribute{
 				Computed:            true,

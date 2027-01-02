@@ -256,7 +256,7 @@ func windowsUpdateSettingsSchemaDefinition(ctx context.Context) schema.Schema {
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
-				MarkdownDescription: "Terraform resource ID. Fixed singleton marker `\"windows_update_settings\"`.",
+				MarkdownDescription: "Terraform resource ID. Fixed singleton marker `\"windows_update_settings\"`: exactly one such configuration exists per host. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.",
 			},
 
 			// --- Intranet update service (ROOT key) ---

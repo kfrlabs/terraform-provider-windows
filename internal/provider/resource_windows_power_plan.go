@@ -181,8 +181,8 @@ func windowsPowerPlanSchemaDefinition(ctx context.Context) schema.Schema {
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Terraform resource ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid). Stable across power plan changes.",
-				MarkdownDescription: "Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`). Stable across power plan changes.",
+				Description:         "Terraform resource ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid), the preferred singleton identity (ADR-0017). Stable across power plan changes; a different MachineGuid means a different host.",
+				MarkdownDescription: "Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`), the preferred singleton identity (ADR-0017). Stable across power plan changes; a different `MachineGuid` means a different host.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},

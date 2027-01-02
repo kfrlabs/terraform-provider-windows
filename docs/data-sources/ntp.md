@@ -65,7 +65,7 @@ output "id" {
 
 - `current_source` (String) Current time source as reported by `w32tm /query /source` (opaque peer name). Empty when the query fails.
 - `domain_joined` (Boolean) Whether the host is joined to an Active Directory domain as observed on the host.
-- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid).
+- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.
 - `max_neg_phase_correction_seconds` (Number) Largest backward clock correction the service may apply, in seconds, as observed on the host.
 - `max_pos_phase_correction_seconds` (Number) Largest forward clock correction the service may apply, in seconds, as observed on the host.
 - `ntp_server_enabled` (Boolean) Whether the host answers NTP requests as observed on the host.

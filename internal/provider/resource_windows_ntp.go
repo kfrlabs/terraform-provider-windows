@@ -152,8 +152,8 @@ func windowsNTPSchemaDefinition(ctx context.Context) schema.Schema {
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Terraform resource ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid). Stable across time-source changes.",
-				MarkdownDescription: "Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`). Stable across time-source changes.",
+				Description:         "Terraform resource ID. Equal to the host MachineGuid (HKLM Cryptography MachineGuid), the preferred singleton identity (ADR-0017). Stable across time-source changes; a different MachineGuid means a different host.",
+				MarkdownDescription: "Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\\SOFTWARE\\Microsoft\\Cryptography\\MachineGuid`), the preferred singleton identity (ADR-0017). Stable across time-source changes; a different `MachineGuid` means a different host.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},

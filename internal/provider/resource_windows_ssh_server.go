@@ -265,8 +265,8 @@ func (r *windowsSSHServerResource) Schema(ctx context.Context, _ resource.Schema
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				Description:         "Singleton identifier, always \"sshd\".",
-				MarkdownDescription: "Singleton identifier, always `\"sshd\"`.",
+				Description:         "Terraform resource ID. Fixed singleton marker \"sshd\": the host has exactly one OpenSSH Server configuration. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.",
+				MarkdownDescription: "Terraform resource ID. Fixed singleton marker `\"sshd\"`: the host has exactly one OpenSSH Server configuration. Kept for backward compatibility (ADR-0017): migrating to the preferred `MachineGuid` identity would break existing state and import blocks, so this is a documented grandfathered exception.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},

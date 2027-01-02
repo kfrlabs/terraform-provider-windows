@@ -107,7 +107,7 @@ output "total_maximum_size_mb" {
 ### Read-Only
 
 - `active_volumes` (Attributes List) Active runtime pagefiles from `Win32_PageFileUsage`, sorted by drive letter: the pagefiles actually in use since the last boot. These intentionally differ from `volumes` after an apply until the host reboots. Informational only: never used for drift (drift compares the pending configuration). (see [below for nested schema](#nestedatt--active_volumes))
-- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`). Stable across pagefile changes.
+- `id` (String) Terraform resource ID. Equal to the host `MachineGuid` (`HKLM:\SOFTWARE\Microsoft\Cryptography\MachineGuid`), the preferred singleton identity (ADR-0017). Stable across pagefile changes; a different `MachineGuid` means a different host.
 - `reboot_required` (Boolean) True when the pending configuration differs from the active runtime pagefile state or when the current apply changed the pending configuration. Pagefile changes only take effect after a reboot; the provider emits a warning diagnostic and never reboots.
 - `restore_snapshot_captured` (Boolean) Whether a usable restore snapshot is currently captured. `true` only when `restore_on_destroy` is `true` and a usable snapshot is present, so destroy will restore the captured values; `false` otherwise. If `restore_on_destroy` is `true` but no usable snapshot exists, the next apply re-baselines the snapshot from the current values.
 - `total_initial_size_mb` (Number) Sum of `initial_size_mb` over all sized pending volumes. System-managed `0`/`0` entries and `no_pagefile` volumes contribute `0`. Zero in automatic mode.

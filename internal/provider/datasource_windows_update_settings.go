@@ -128,7 +128,7 @@ func (d *windowsUpdateSettingsDataSource) Schema(ctx context.Context, _ datasour
 		Attributes: map[string]datasourceschema.Attribute{
 			"id": datasourceschema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Data source ID. Fixed singleton marker `\"windows_update_settings\"`.",
+				MarkdownDescription: "Data source ID. Fixed singleton marker `\"windows_update_settings\"`, mirroring the twin resource. Kept for backward compatibility (ADR-0017): migrating to the preferred MachineGuid identity would break existing state and import blocks, so this is a documented grandfathered exception.",
 			},
 
 			// --- Intranet update service (ROOT key) ---

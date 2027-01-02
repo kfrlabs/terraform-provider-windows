@@ -63,7 +63,7 @@ output "id" {
 - `current_utc_offset` (String) Live effective UTC offset (base plus the active DST delta, if any), formatted as `+HH:mm`.
 - `daylight_saving_disabled` (Boolean) Whether daylight saving time is disabled for the zone (`tzutil <id>_dstoff`).
 - `display_name` (String) Localized display name of the configured time zone.
-- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid).
+- `id` (String) Data source ID; the stable machine ID (HKLM MachineGuid), the preferred singleton identity (ADR-0017), mirroring the twin resource.
 - `supports_daylight_saving_time` (Boolean) Whether the zone definition includes daylight saving time.
 - `timezone_id` (String) Configured Windows time zone ID (e.g. `Romance Standard Time`).
 - `tzautoupdate_enabled` (Boolean) Whether the `tzautoupdate` service may change the time zone automatically.
