@@ -551,9 +551,14 @@ func TestOneShotDeliveryTimeoutProductionDefault(t *testing.T) {
 // the cap for attempt k>=2 is min(20s, 5s*2^(k-2)) (attempt 2
 // [0,5s], 3 [0,10s], 4/5+ [0,20s], initial attempt 0), and the
 // production draw (crypto/rand behind the seam) stays inside
-// [0, bound] while actually varying — a stub returning the bound
-// or 0 constantly would pass a pure bounds check but recreate the
-// lockstep waves the jitter exists to destroy.
+// [0, bound) — the implementation is rand.Int over the bound in
+// nanoseconds, so the bound endpoint itself is never returned —
+// while actually varying across both halves of the range: a stub
+// returning the bound, a constant, or a value confined to one half
+// would pass a pure bounds check but recreate the lockstep waves
+// the jitter exists to destroy. Over 200 uniform draws the chance
+// of missing either half is 2^-199 per half, so the half-presence
+// assertions cannot flake on a correct implementation.
 func TestOneShotRetryBackoffBounds(t *testing.T) {
 	caps := []struct {
 		nextAttempt int
@@ -576,15 +581,24 @@ func TestOneShotRetryBackoffBounds(t *testing.T) {
 	for nextAttempt := 2; nextAttempt <= oneShotMaxAttempts; nextAttempt++ {
 		bound := oneShotRetryBackoffCapForAttempt(nextAttempt)
 		seen := make(map[time.Duration]struct{})
+		seenLowerHalf, seenUpperHalf := false, false
 		for i := 0; i < 200; i++ {
 			d := oneShotRetryBackoffForAttempt(nextAttempt)
-			if d < 0 || d > bound {
-				t.Fatalf("oneShotRetryBackoffForAttempt(%d) = %v, want within [0, %v]", nextAttempt, d, bound)
+			if d < 0 || d >= bound {
+				t.Fatalf("oneShotRetryBackoffForAttempt(%d) = %v, want within [0, %v) (rand.Int never returns the bound)", nextAttempt, d, bound)
 			}
 			seen[d] = struct{}{}
+			if d < bound/2 {
+				seenLowerHalf = true
+			} else {
+				seenUpperHalf = true
+			}
 		}
 		if len(seen) < 2 {
-			t.Errorf("oneShotRetryBackoffForAttempt(%d) returned a constant value over 200 draws, want jittered values within [0, %v]", nextAttempt, bound)
+			t.Errorf("oneShotRetryBackoffForAttempt(%d) returned a constant value over 200 draws, want jittered values within [0, %v)", nextAttempt, bound)
+		}
+		if !seenLowerHalf || !seenUpperHalf {
+			t.Errorf("oneShotRetryBackoffForAttempt(%d) draws over 200 tries missed a half of [0, %v) (lower=%v upper=%v), want draws spanning the full jitter range", nextAttempt, bound, seenLowerHalf, seenUpperHalf)
 		}
 	}
 	if d := oneShotRetryBackoffForAttempt(1); d != 0 {

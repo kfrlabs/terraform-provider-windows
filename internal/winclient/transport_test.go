@@ -1882,6 +1882,11 @@ func TestOneShotStartRejectedWriterDoesNotPark(t *testing.T) {
 // error propagation, the stall itself stays for the lab harness ladder.
 func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
 		authorizedKey: pub, stdout: "ok", oneShot: true, oneShotExitEarly: true,
@@ -1926,6 +1931,9 @@ func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
 	// one session must have been dialled despite the delivery error.
 	if got := srv.Connections(); got != 1 {
 		t.Fatalf("server saw %d connections, want 1 (no retry on writer error)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Fatalf("backoff seam consulted for nextAttempts %v, want none (writer-error delivery failure must not consult the backoff)", backoffAttempts)
 	}
 	t.Logf("undelivered-payload error: %v", err)
 }
@@ -3124,6 +3132,11 @@ func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
 // cancel against the same silent-server shape.
 func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
 	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
 		authorizedKey: pub, oneShot: true,
@@ -3177,6 +3190,9 @@ func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
 	// outright — exactly one session must have been dialled.
 	if got := srv.Connections(); got != 1 {
 		t.Errorf("server saw %d connections, want 1 (no retry on ctx cancel)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (ctx-cancel abort must not consult the backoff)", backoffAttempts)
 	}
 	t.Logf("ctx-cancel abort attribution: %v", err)
 }
@@ -3341,7 +3357,14 @@ func pinOneShotRetryBackoffZero(t *testing.T) {
 // slot is held across attempts (a re-acquire would deadlock).
 func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T) {
 	noAgent(t)
-	pinOneShotRetryBackoffZero(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		// Positive delay: exercises the timer-fire + post-timer ctx
+		// recheck proceed path (the other retry stubs return 0, and
+		// the ctx-cancel-in-backoff test parks on an hour).
+		return 30 * time.Millisecond
+	})
 	shortenOneShotDeliveryTimeout(t, 300*time.Millisecond)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
@@ -3395,6 +3418,13 @@ func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T)
 	}
 	if got := srv.Connections(); got != 3 {
 		t.Errorf("server saw %d connections, want 3 (stalled attempt + retry + follow-up call)", got)
+	}
+	// The backoff seam is consulted exactly once for this call shape:
+	// before attempt 2 after the retryable stall — never on the
+	// initial attempt and never after the successful retry (the
+	// follow-up call also succeeds first-try, adding none).
+	if got := fmt.Sprint(backoffAttempts); got != "[2]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2] (one consultation before the single retry)", got)
 	}
 }
 
@@ -3575,6 +3605,11 @@ func TestOneShotDialFailureCarriesAttemptLabel(t *testing.T) {
 // from the latch.
 func TestOneShotNoRetryAfterSentinelHang(t *testing.T) {
 	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
 	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
@@ -3605,6 +3640,9 @@ func TestOneShotNoRetryAfterSentinelHang(t *testing.T) {
 	if got := srv.Connections(); got != 1 {
 		t.Errorf("server saw %d connections, want exactly 1 (sentinel latched: script may have executed, no retry)", got)
 	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (non-retryable sentinel-seen abort must not consult the backoff)", backoffAttempts)
+	}
 	t.Logf("hang-after-sentinel abort (no retry): %v", err)
 }
 
@@ -3616,6 +3654,11 @@ func TestOneShotNoRetryAfterSentinelHang(t *testing.T) {
 // exactly 1 dialled session.
 func TestOneShotNoRetryWhenStdoutSeenHang(t *testing.T) {
 	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
 	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
 	keyPEM, pub, _ := newClientKeypair(t)
 	srv := startTestServer(t, testServerOptions{
@@ -3642,6 +3685,9 @@ func TestOneShotNoRetryWhenStdoutSeenHang(t *testing.T) {
 	}
 	if got := srv.Connections(); got != 1 {
 		t.Errorf("server saw %d connections, want exactly 1 (stdout seen: script may have executed, no retry)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (non-retryable stdout-seen abort must not consult the backoff)", backoffAttempts)
 	}
 	t.Logf("stdout-seen hang abort (no retry): %v", err)
 }
