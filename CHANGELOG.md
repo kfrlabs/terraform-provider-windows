@@ -670,7 +670,13 @@ All notable changes to this project will be documented in this file.
   remains bounded by that fresh budget and, for IIS envelope calls, by
   the 60-second no-output watchdog. One-shot stdin delivery frames the
   script as short lines below the size that stalls a single PowerShell
-  `ReadLine`, and is paced in small chunks on the wire.
+  `ReadLine`, and is paced in small chunks on the wire. One-shot calls
+  also retry a bounded number of times (at most 3 attempts) when — and
+  only when — the stdin writer completed yet no EOF-confirmation
+  sentinel or stdout byte latched, proving the remote script never
+  started; blind retry remains prohibited (see ADR-0016), lab ladder
+  validation is pending, and no claim is made that the underlying
+  Win32-OpenSSH stdin-forwarding stall is eliminated.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept

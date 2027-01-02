@@ -16,6 +16,7 @@ Index:
 - [ADR-0013](ADR-0013-winclient-shared-prelude.md) — shared winclient envelope prelude, generic error and input conventions (issue #348, batch 1: hostname pilot).
 - [ADR-0014](ADR-0014-resource-identity-ephemeral-client-lifetime.md) — resource identity (pilot-only), ephemeral (rejected), SSH client lifetime (never closed) evaluation (issue #403).
 - [ADR-0015](ADR-0015-active-directory-execution-model.md) — Active Directory execution model: one-shot PS 5.1, `active_directory` provider block (second-hop `-Server`/`-Credential`), shared error taxonomy (issue #531).
+- [ADR-0016](ADR-0016-one-shot-delivery-retry.md) — sentinel-gated bounded retry for the one-shot transport: streaming EOF-sentinel latch, 15s post-writer delivery watchdog, max 3 attempts under a non-execution precondition (issue #615, updates ADR-0010).
 
 These records live outside `docs/` on purpose: `docs/` is generated from
 schemas + examples by `make docs` and guarded by the blocking drift gate,
