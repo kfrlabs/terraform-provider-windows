@@ -166,7 +166,8 @@ func iisHeartbeatFileName(op, site string) string {
 }
 
 // iisHeartbeatPrelude renders the PowerShell prelude shared by the IIS
-// envelope runners (runBindingEnvelope/runSiteEnvelope): it pins
+// envelope runners (runBindingEnvelope/runSiteEnvelope/runAppPoolEnvelope
+// incl. its stdin variant, #615): it pins
 // $HeartbeatFile, defines the best-effort Write-Heartbeat helper and
 // records the `header` phase (proof the script process started). It
 // returns the prelude and the file name the Go probe must read after a

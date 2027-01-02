@@ -14,6 +14,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1233,24 +1235,792 @@ func TestOneShotCommandStaysSmallAndFixed(t *testing.T) {
 	}
 }
 
-// One-shot stdin layout: base64 script line, then the raw secret remainder
-// the script reads back via [Console]::In.
+// simulateOneShotBootstrapFraming mirrors the one-shot bootstrap's
+// framing loop in Go: ReadLine-accumulate until the empty-line
+// terminator, then the remainder is what ReadToEnd returns. terminated
+// is false when EOF is reached before any empty line (the bootstrap
+// throws there — see TestOneShotBootstrapEOFBeforeTerminatorThrows);
+// b64/remainder are then meaningless. Lines are split on "\n" only,
+// matching composeOneShotStdin's framing (PowerShell ReadLine also
+// strips "\r", which never occurs in base64 or the terminator).
+func simulateOneShotBootstrapFraming(raw string) (b64 string, remainder string, terminated bool) {
+	var sb strings.Builder
+	rest := raw
+	for {
+		if rest == "" {
+			return sb.String(), "", false
+		}
+		line, next, found := strings.Cut(rest, "\n")
+		if !found {
+			// Unterminated final line: ReadLine would return it,
+			// then the next ReadLine is null (EOF) — still no
+			// terminator, so the bootstrap throws either way.
+			return sb.String(), "", false
+		}
+		if line == "" {
+			return sb.String(), next, true
+		}
+		sb.WriteString(line)
+		rest = next
+	}
+}
+
+// One-shot stdin layout (F06 attempt 3 framing): base64 script lines of
+// at most oneShotScriptLineSize chars, an empty-line terminator, then
+// the raw secret remainder the script reads back via [Console]::In.
 func TestComposeOneShotStdinLayout(t *testing.T) {
 	script := "Write-Output 'héllo ✓'"
 	secret := "s3cr3t-pÄss"
-	raw, err := io.ReadAll(composeOneShotStdin(script, secret))
+	raw := composeOneShotStdin(script, secret)
+	b64, remainder, terminated := simulateOneShotBootstrapFraming(raw)
+	if !terminated {
+		t.Fatalf("framed stdin has no empty-line terminator: %q", raw)
+	}
+	if got := decodePowerShell(t, b64); got != script {
+		t.Errorf("concatenated framed lines decode to %q, want %q", got, script)
+	}
+	if remainder != secret {
+		t.Errorf("remainder = %q, want %q", remainder, secret)
+	}
+}
+
+// Framing roundtrip at representative sizes (F06 attempt 3, #615): for
+// every case the composed stdin must (a) split the base64 into lines of
+// at most oneShotScriptLineSize chars, (b) carry the empty-line
+// terminator, (c) concatenate back to exactly encodePowerShell(script)
+// — byte-identical to the pre-framing single-line payload's base64 —
+// and decode to the exact script, and (d) leave the secret remainder
+// byte-identical after the terminator, including empty secrets and
+// secrets starting with a newline. The exactly-6144 case pins the
+// boundary: 2304 ASCII runes encode to 4608 UTF-16LE bytes = 6144
+// base64 chars, exactly one full line plus the terminator.
+func TestComposeOneShotStdinFramingRoundTrip(t *testing.T) {
+	bindingScale := strings.Repeat("# binding-create-scale padding line 0123456789\n", 800)        // ~37KB script
+	updateScale := strings.Repeat("# binding-update-scale padding line 0123456789 abcdef\n", 1600) // ~80KB script, >200KB stdin
+	cases := []struct {
+		name   string
+		script string
+		secret string
+	}{
+		{"empty script empty secret", "", ""},
+		{"empty script leading-newline secret", "", "\ns3cr3t-after-empty"},
+		{"small script", "Write-Output 'héllo ✓'", "s3cr3t-pÄss"},
+		{"small script empty secret", "Get-Service", ""},
+		{"small script leading-newline secret", "Get-Service", "\nsecond-read-starts-here"},
+		{"small script multi-line secret", "Get-Service", "line1\nline2\n"},
+		{"exactly one full 6144 line", strings.Repeat("a", 2304), "s"},
+		{"one line plus a short tail", strings.Repeat("a", 2305), "s"},
+		{"binding-create scale ~37KB script", bindingScale, "s3cr3t-binding"},
+		{"binding-update scale >200KB stdin", updateScale, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := composeOneShotStdin(tc.script, tc.secret)
+			// (a)+(b): every script line <= the bound, terminator present.
+			b64, remainder, terminated := simulateOneShotBootstrapFraming(raw)
+			if !terminated {
+				t.Fatalf("framed stdin (%d bytes) has no empty-line terminator", len(raw))
+			}
+			for i, line := range strings.Split(strings.TrimSuffix(raw[:len(raw)-len(remainder)], "\n\n"), "\n") {
+				if len(line) > oneShotScriptLineSize {
+					t.Errorf("script line %d length = %d, want <= oneShotScriptLineSize %d", i, len(line), oneShotScriptLineSize)
+				}
+			}
+			// (c): concatenation is the pre-change payload byte-identical.
+			if want := encodePowerShell(tc.script); b64 != want {
+				t.Errorf("concatenated lines = %d chars, want encodePowerShell(script) = %d chars (pre-change payload)", len(b64), len(want))
+			}
+			if got := decodePowerShell(t, b64); got != tc.script {
+				t.Errorf("decoded framed script = %d bytes, want the exact %d-byte script", len(got), len(tc.script))
+			}
+			// (d): secret remainder byte-identical.
+			if remainder != tc.secret {
+				t.Errorf("remainder = %q, want %q (byte-identical after terminator)", remainder, tc.secret)
+			}
+			t.Logf("script %d bytes -> framed stdin %d bytes (delta vs single-line %+d)", len(tc.script), len(raw), len(raw)-(len(encodePowerShell(tc.script))+1+len(tc.secret)))
+		})
+	}
+	// EOF before the terminator: the Go mirror of the bootstrap loop
+	// must report unterminated (the real bootstrap throws there —
+	// pinned at source level in TestOneShotBootstrapEOFBeforeTerminatorThrows).
+	for _, raw := range []string{"", "abc", "abc\n", "abc\ndef\n", "abc\ndef"} {
+		if _, _, terminated := simulateOneShotBootstrapFraming(raw); terminated {
+			t.Errorf("truncated stream %q reported terminated, want EOF-before-terminator", raw)
+		}
+	}
+}
+
+// recordingWriteCloser records every Write size and the concatenated
+// bytes for writeOneShotStdin unit tests (F06 attempt 2).
+type recordingWriteCloser struct {
+	buf    strings.Builder
+	sizes  []int
+	closes int
+}
+
+func (w *recordingWriteCloser) Write(p []byte) (int, error) {
+	w.sizes = append(w.sizes, len(p))
+	return w.buf.Write(p)
+}
+
+func (w *recordingWriteCloser) Close() error {
+	w.closes++
+	return nil
+}
+
+// writeOneShotStdin must deliver a payload well above the binding-create
+// size (~100KB stdin) in bounded chunks of at most oneShotStdinChunkSize
+// bytes, byte-exact and in order, closing the writer (channel EOF)
+// exactly once (F06 attempt 2). The paced pauses make this take
+// ~(len/chunk)*oneShotStdinPace; the test timeout budget absorbs that.
+func TestWriteOneShotStdin_ChunksAndClosesOnce(t *testing.T) {
+	payload := strings.Repeat("a", 100_000) + "\n" + "s3cr3t-remainder"
+	w := &recordingWriteCloser{}
+	stop := make(chan struct{})
+	if err := writeOneShotStdin(w, payload, context.Background(), stop); err != nil {
+		t.Fatalf("writeOneShotStdin: %v", err)
+	}
+	if got := w.buf.String(); got != payload {
+		t.Fatalf("delivered %d bytes, want %d byte-exact", len(got), len(payload))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 (single CloseWrite EOF)", w.closes)
+	}
+	if len(w.sizes) < 2 {
+		t.Fatalf("writes = %v, want the payload chunked into multiple writes", w.sizes)
+	}
+	for i, sz := range w.sizes {
+		if sz > oneShotStdinChunkSize {
+			t.Errorf("write %d size = %d, want <= oneShotStdinChunkSize %d", i, sz, oneShotStdinChunkSize)
+		}
+	}
+}
+
+// A closed stop channel must abort delivery between chunks (the
+// runOneShot abort path closes it on ctx/idle expiry): the error wraps
+// context.Canceled, delivery stops far short of the full payload, and
+// the writer is still closed exactly once so no half-close is lost.
+func TestWriteOneShotStdin_StopAbortsBetweenChunks(t *testing.T) {
+	payload := strings.Repeat("b", 100_000)
+	w := &recordingWriteCloser{}
+	stop := make(chan struct{})
+	close(stop)
+	err := writeOneShotStdin(w, payload, context.Background(), stop)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := w.buf.Len(); got >= len(payload) {
+		t.Errorf("delivered %d bytes despite stop, want a partial delivery", got)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on abort", w.closes)
+	}
+}
+
+// A cancelled context must abort delivery between chunks with the
+// context error (runOneShot relies on this when the caller's budget
+// expires mid-delivery) and still close the writer once.
+func TestWriteOneShotStdin_ContextCancelAbortsBetweenChunks(t *testing.T) {
+	payload := strings.Repeat("c", 100_000)
+	w := &recordingWriteCloser{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := writeOneShotStdin(w, payload, ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := w.buf.Len(); got >= len(payload) {
+		t.Errorf("delivered %d bytes despite cancellation, want a partial delivery", got)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on cancellation", w.closes)
+	}
+}
+
+// scriptedWriteCloser records writes like recordingWriteCloser and can
+// fire a hook after a chosen write (to close stop / cancel ctx truly
+// mid-stream, not before the first chunk) or fail a chosen write with a
+// sentinel error (a pure delivery failure, F06 attempt 2).
+type scriptedWriteCloser struct {
+	buf        strings.Builder
+	sizes      []int
+	closes     int
+	afterWrite func(nWrites int)
+	failAt     int // 1-based write number that fails; 0 = never
+	failErr    error
+}
+
+func (w *scriptedWriteCloser) Write(p []byte) (int, error) {
+	n := len(w.sizes) + 1
+	w.sizes = append(w.sizes, len(p))
+	if w.failAt > 0 && n == w.failAt {
+		return 0, w.failErr
+	}
+	written, err := w.buf.Write(p)
+	if w.afterWrite != nil {
+		w.afterWrite(n)
+	}
+	return written, err
+}
+
+func (w *scriptedWriteCloser) Close() error {
+	w.closes++
+	return nil
+}
+
+// A stop closed mid-stream (after several chunks already delivered, the
+// shape of the runOneShot abort path) must halt delivery at the next
+// between-chunks check: exactly the chunks written before the stop land,
+// the error wraps context.Canceled, and the writer still closes once.
+// The pre-closed-stop test above only proves the degenerate first-chunk
+// case; this pins the mid-stream stop.
+func TestWriteOneShotStdin_StopAfterSeveralChunks(t *testing.T) {
+	payload := strings.Repeat("b", 100_000)
+	w := &scriptedWriteCloser{}
+	stop := make(chan struct{})
+	w.afterWrite = func(n int) {
+		if n == 3 {
+			close(stop)
+		}
+	}
+	err := writeOneShotStdin(w, payload, context.Background(), stop)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got, want := w.buf.Len(), 3*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want exactly %d (3 chunks before the mid-stream stop)", got, want)
+	}
+	if len(w.sizes) != 3 {
+		t.Errorf("writes = %d, want exactly 3 (no chunk may be written after the stop)", len(w.sizes))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on abort", w.closes)
+	}
+}
+
+// A context cancelled mid-stream (caller's budget expiring while the
+// paced writer is still delivering) must halt delivery at the next
+// between-chunks check with the context error and a single close — the
+// mid-stream counterpart of the pre-cancelled test above.
+func TestWriteOneShotStdin_CtxCancelAfterSeveralChunks(t *testing.T) {
+	payload := strings.Repeat("c", 100_000)
+	w := &scriptedWriteCloser{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w.afterWrite = func(n int) {
+		if n == 3 {
+			cancel()
+		}
+	}
+	err := writeOneShotStdin(w, payload, ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got, want := w.buf.Len(), 3*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want exactly %d (3 chunks before the mid-stream cancel)", got, want)
+	}
+	if len(w.sizes) != 3 {
+		t.Errorf("writes = %d, want exactly 3 (no chunk may be written after cancellation)", len(w.sizes))
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on cancellation", w.closes)
+	}
+}
+
+// A write error from the underlying channel mid-delivery (peer went
+// away) must propagate verbatim (errors.Is) with the bytes accepted so
+// far left as the partial delivery, and the writer still closes exactly
+// once. This is the unit-level half of the runOneShot delivery-failure
+// surface; the run-level half is TestOneShotEarlyRemoteExitDeliveryFailureSurfaces.
+func TestWriteOneShotStdin_WriteErrorPropagatesAndClosesOnce(t *testing.T) {
+	sentinel := errors.New("channel closed during stdin delivery")
+	w := &scriptedWriteCloser{failAt: 3, failErr: sentinel}
+	err := writeOneShotStdin(w, strings.Repeat("d", 100_000), context.Background(), nil)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want the write sentinel via errors.Is", err)
+	}
+	if got, want := w.buf.Len(), 2*oneShotStdinChunkSize; got != want {
+		t.Errorf("delivered = %d bytes, want %d (only the chunks before the failing write)", got, want)
+	}
+	if w.closes != 1 {
+		t.Errorf("writer closes = %d, want exactly 1 even on write error", w.closes)
+	}
+}
+
+// End to end through the in-process SSH tier (F06 attempts 2+3): a script
+// whose framed stdin payload (~213KB) exceeds every current IIS
+// envelope — binding create ~100KB, binding update ~206KB (measured in
+// TestIISBindingCreate_PayloadSizePin) — must arrive byte-exact at the
+// server (the sshtest mirror's ReadLine loop concatenates the
+// <= oneShotScriptLineSize lines back to the exact script, secret
+// remainder after the terminator intact, secret never on the command
+// line) and the canned response must come back. Markers are pinned
+// disabled, so this also pins the markers-disabled (const bootstrap)
+// path executing end to end through sshtest. Honest limit: the
+// x/crypto/ssh test server has no Win32-OpenSSH single-long-line
+// ReadLine stall, so this proves framed delivery integrity and the
+// paced-writer plumbing, never the Windows stall itself — the lab
+// harness ladder on rerun is the validator for that.
+func TestOneShotLargePayloadStdinIntegrity(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "")
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	// ~80KB of comment padding (the harness ladder's large shape) plus a
+	// non-ASCII tail so UTF-16LE fidelity rides along.
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-large-payload"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (above the largest IIS envelope)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
 	if err != nil {
-		t.Fatalf("read stdin: %v", err)
+		t.Fatalf("RunPowerShell5WithInput (large payload): %v", err)
 	}
-	line1, rest, found := strings.Cut(string(raw), "\n")
-	if !found {
-		t.Fatal("stdin has no newline separating script from secret")
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
 	}
-	if got := decodePowerShell(t, line1); got != script {
-		t.Errorf("line 1 decodes to %q, want %q", got, script)
+	if strings.Contains(srv.Command(), "s3cr3t-large-payload") {
+		t.Error("secret leaked onto the command line")
 	}
-	if rest != secret {
-		t.Errorf("remainder = %q, want %q", rest, secret)
+	reqs := srv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	if strings.Contains(reqs[0].scriptB64, "\n") {
+		t.Error("server script payload still contains a newline: the framing loop must have concatenated the split lines")
+	}
+	if got := decodePowerShell(t, reqs[0].scriptB64); got != script {
+		t.Errorf("server concatenated script decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
+	}
+	if reqs[0].secretB64 != secret {
+		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
+	}
+	// Markers disabled: the exec command must be the const bootstrap
+	// (loop form), never the marker variant.
+	cmd := srv.Command()
+	if fields := strings.Fields(cmd); len(fields) == 0 || decodePowerShell(t, fields[len(fields)-1]) != oneShotBootstrap {
+		t.Errorf("markers-disabled exec command does not decode to the const oneShotBootstrap")
+	}
+}
+
+// Marker-variant twin of TestOneShotLargePayloadStdinIntegrity (F06
+// attempt 3): with WINDOWS_BOOTSTRAP_MARKERS enabled, runOneShot must
+// select the marker bootstrap (oneShotCommandFor with this call's
+// correlation id) instead of the const one, and the framed delivery must
+// still be byte-exact end to end through sshtest — the marker variant
+// carries the same short-line ReadLine loop, so its framing protocol is
+// pinned behaviourally here, not only at source level
+// (TestOneShotBootstrapMarkers_EnvGateAndShape /
+// TestOneShotBootstrapEOFBeforeTerminatorThrows pin the script text).
+// The correlation id is generated inside runOneShot, so it is recovered
+// from the decoded command's $wcCorr assignment and the whole decoded
+// bootstrap is then compared byte-for-byte against
+// oneShotBootstrapWithMarkers(corr). Same honest limit as the const
+// twin: framing integrity only, never the Windows stall itself.
+func TestOneShotLargePayloadStdinIntegrityWithMarkers(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "1")
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-markers-variant" // gitleaks:allow -- deliberate fake fixture, not a real credential
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (above the largest IIS envelope)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	if err != nil {
+		t.Fatalf("RunPowerShell5WithInput (large payload, markers enabled): %v", err)
+	}
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
+	}
+	if strings.Contains(srv.Command(), secret) {
+		t.Error("secret leaked onto the command line")
+	}
+	reqs := srv.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	if strings.Contains(reqs[0].scriptB64, "\n") {
+		t.Error("server script payload still contains a newline: the framing loop must have concatenated the split lines")
+	}
+	if got := decodePowerShell(t, reqs[0].scriptB64); got != script {
+		t.Errorf("server concatenated script decodes to %d bytes, want the exact %d-byte script", len(got), len(script))
+	}
+	if reqs[0].secretB64 != secret {
+		t.Errorf("secret remainder = %q, want %q", reqs[0].secretB64, secret)
+	}
+	// Markers enabled: the exec command must decode to the marker
+	// variant for this call's correlation id — byte-for-byte.
+	fields := strings.Fields(srv.Command())
+	if len(fields) == 0 {
+		t.Fatal("server recorded no exec command")
+	}
+	decoded := decodePowerShell(t, fields[len(fields)-1])
+	if decoded == oneShotBootstrap {
+		t.Fatal("markers-enabled exec command decoded to the const bootstrap, want the marker variant")
+	}
+	const corrAnchor = "$wcCorr = '"
+	i := strings.Index(decoded, corrAnchor)
+	if i < 0 {
+		t.Fatalf("decoded marker bootstrap carries no $wcCorr assignment:\n%s", decoded)
+	}
+	rest := decoded[i+len(corrAnchor):]
+	end := strings.Index(rest, "'")
+	if end <= 0 {
+		t.Fatalf("decoded marker bootstrap $wcCorr value is unterminated:\n%s", decoded)
+	}
+	corr := rest[:end]
+	if want := oneShotBootstrapWithMarkers(corr); decoded != want {
+		t.Errorf("decoded exec bootstrap = marker variant for a different correlation id or shape (recovered corr %q):\n got:\n%s\nwant:\n%s", corr, decoded, want)
+	}
+}
+
+// Truncated one-shot framing at the sshtest tier (F06 attempt 3): a raw
+// SSH peer sends script lines and then EOF (half-close) WITHOUT the
+// empty-line terminator. The real PowerShell bootstrap throws on the
+// null ReadLine there (source-pinned in
+// TestOneShotBootstrapEOFBeforeTerminatorThrows — Windows behaviour
+// itself is NOT proven here); this test pins the honest behavioural
+// half available in-process: the sshtest mirror (serveOneShot) must
+// record no request and serve no canned stdout for a truncated frame,
+// so a truncated script can never silently "execute" in the fake tier
+// and make the integrity tests above vacuous on that shape. Two
+// truncated shapes reach the same mirror branch: complete lines then
+// EOF, and a final partial line with no newline then EOF.
+func TestOneShotTruncatedFramingServesNothing(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	signer, err := ssh.ParsePrivateKey(keyPEM)
+	if err != nil {
+		t.Fatalf("ParsePrivateKey: %v", err)
+	}
+	conn, err := ssh.Dial("tcp", srv.Addr, &ssh.ClientConfig{
+		User:            "tester",
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: ssh.FixedHostKey(srv.HostKey),
+		Timeout:         testTimeout,
+	})
+	if err != nil {
+		t.Fatalf("ssh.Dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	truncated := []struct {
+		name string
+		data string
+	}{
+		{"lines then EOF, no terminator", "QUJD\nREVG\n"},
+		{"partial final line then EOF", "QUJD\nRE"},
+	}
+	for _, tc := range truncated {
+		session, err := conn.NewSession()
+		if err != nil {
+			t.Fatalf("%s: NewSession: %v", tc.name, err)
+		}
+		stdin, err := session.StdinPipe()
+		if err != nil {
+			t.Fatalf("%s: StdinPipe: %v", tc.name, err)
+		}
+		var out bytes.Buffer
+		session.Stdout = &out
+		if err := session.Start(oneShotCommand()); err != nil {
+			t.Fatalf("%s: Start: %v", tc.name, err)
+		}
+		if _, err := io.WriteString(stdin, tc.data); err != nil {
+			t.Fatalf("%s: writing truncated frame: %v", tc.name, err)
+		}
+		if err := stdin.Close(); err != nil {
+			t.Fatalf("%s: closing stdin (EOF before terminator): %v", tc.name, err)
+		}
+		waitErr := make(chan error, 1)
+		go func() { waitErr <- session.Wait() }()
+		select {
+		case werr := <-waitErr:
+			if werr == nil {
+				t.Errorf("%s: session.Wait = nil, want an error (the mirror serves nothing and sends no exit-status for a truncated frame)", tc.name)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: session did not end within 5s of EOF before the terminator", tc.name)
+		}
+		if strings.Contains(out.String(), "ok") {
+			t.Errorf("%s: stdout = %q, want no canned response for a truncated frame", tc.name, out.String())
+		}
+	}
+	if reqs := srv.Requests(); len(reqs) != 0 {
+		t.Errorf("server recorded %d requests for truncated frames, want 0 (a truncated script must never execute, in the fake tier either)", len(reqs))
+	} else {
+		t.Logf("truncated framing recorded 0 requests and served no stdout, as required")
+	}
+}
+
+// stableGoroutineBaseline samples runtime.NumGoroutine until the count
+// is unchanged across three consecutive samples (all goroutines spawned
+// so far have started or exited), so a later comparison can attribute a
+// persistent +1 to a leaked goroutine rather than to startup jitter.
+func stableGoroutineBaseline(t *testing.T) int {
+	t.Helper()
+	prev := runtime.NumGoroutine()
+	stable := 0
+	for i := 0; i < 100 && stable < 3; i++ {
+		time.Sleep(20 * time.Millisecond)
+		cur := runtime.NumGoroutine()
+		if cur == prev {
+			stable++
+		} else {
+			stable = 0
+			prev = cur
+		}
+	}
+	t.Logf("goroutine baseline (stable): %d", prev)
+	return prev
+}
+
+// Start-error path (F06 attempt 2): when the server rejects the exec
+// request, session.Start fails before the started gate ever opens. The
+// writer goroutine parked on that gate must still exit (the Start-error
+// branch fires closeStopStdin) instead of leaking one goroutine per
+// rejected call, and runOneShot must return the Start failure promptly.
+// The goroutine-count poll is the proof of writer exit: runOneShot
+// returning alone would not show it, because the result channel is
+// buffered and the parked writer would simply never send. A parked
+// writer shows up as a persistent baseline+1 (or +2 after two calls)
+// that never settles back.
+func TestOneShotStartRejectedWriterDoesNotPark(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, oneShot: true, rejectExec: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	baseline := stableGoroutineBaseline(t)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("attempt %d: exec-rejected call must return an error, got nil", attempt)
+			}
+			if !strings.Contains(err.Error(), "powershell run") {
+				t.Errorf("attempt %d: err = %v, want the powershell-run wrap of the Start failure", attempt, err)
+			}
+			// Not logging err verbatim: the ssh library's Start error
+			// embeds the whole bootstrap command line.
+		case <-time.After(5 * time.Second):
+			t.Fatalf("attempt %d: call did not return within 5s of the exec rejection", attempt)
+		}
+	}
+
+	// Exactly one dialled connection per rejected call (2 calls):
+	// a Start failure is never a retryable failure kind.
+	if got := srv.Connections(); got != 2 {
+		t.Errorf("server saw %d connections, want 2 (one per start-rejected call, no retry)", got)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		n := runtime.NumGoroutine()
+		if n <= baseline {
+			t.Logf("goroutines settled back to %d (baseline %d): no writer parked on the started gate", n, baseline)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutine count = %d still above baseline %d 3s after two start-rejected calls: the stdin writer goroutine is likely parked on the started gate", n, baseline)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Pure delivery failure at the run level (F06 attempt 2): the remote
+// accepts the exec, then exits 0 WITHOUT consuming stdin (exit-early
+// server shape), so session.Wait reports success while the paced writer
+// still has ~200KB undelivered. runOneShot's done case promises to
+// surface exactly this ("the only surface for a pure delivery
+// failure"): the call must return the stdin-delivery error, never a
+// success with whatever (here: no) stdout the dead remote left behind.
+// Honest limit remains: the in-process server has no Win32-OpenSSH
+// single-long-line ReadLine behaviour; this pins the client's own
+// error propagation, the stall itself stays for the lab harness ladder.
+func TestOneShotEarlyRemoteExitDeliveryFailureSurfaces(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, stdout: "ok", oneShot: true, oneShotExitEarly: true,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'héllo ✓'\n"
+	const secret = "s3cr3t-early-exit"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (delivery must still be in flight when the remote exits)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	if err == nil {
+		t.Fatalf("early remote exit with undelivered stdin must surface a delivery error, got nil (stdout = %q): the script never ran but the call reported success", stdout)
+	}
+	if !strings.Contains(err.Error(), "stdin delivery") {
+		t.Fatalf("err = %v, want the stdin-delivery surface (the writer failure must win over the remote's exit 0)", err)
+	}
+	if !strings.Contains(err.Error(), "stdin delivery (correlation os-") {
+		t.Fatalf("err = %v, want the delivery wrap to name the correlation id (client.go stdin-delivery wrap; orphan-census attribution)", err)
+	}
+	// F13 attempt 1: the early-exit server never emits the EOF sentinel
+	// (it dies before the simulated post-ReadToEnd point), so the
+	// delivery-failure wrap must classify eof-unconfirmed beside the
+	// correlation id.
+	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
+		t.Fatalf("err = %v, want the eof-unconfirmed attribution token (no sentinel was emitted)", err)
+	}
+	// Attempt 2 (#615): a writer failure is never retryable (the
+	// precondition requires a cleanly completed writer) — exactly
+	// one session must have been dialled despite the delivery error.
+	if got := srv.Connections(); got != 1 {
+		t.Fatalf("server saw %d connections, want 1 (no retry on writer error)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Fatalf("backoff seam consulted for nextAttempts %v, want none (writer-error delivery failure must not consult the backoff)", backoffAttempts)
+	}
+	t.Logf("undelivered-payload error: %v", err)
+}
+
+// Concurrent large one-shot payloads through the in-process SSH tier
+// (F06 attempt 2): four workers deliver >206KB stdin payloads over four
+// fresh connections at once, each with its own paced writer goroutine.
+// Every payload must arrive byte-exact at the server paired with its
+// own script (no cross-talk between the concurrent writers), every
+// secret remainder intact, and no secret on a command line (the test
+// server records only the last command, so that check covers the last
+// recorded command line against all four secrets). This exercises the
+// new writer goroutines concurrently — the surface a -race run would
+// also cover, which this ARM64 environment cannot provide (see the
+// attempt-2 test report); the assertions here are behavioural.
+func TestOneShotConcurrentLargePayloadsIntegrity(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{authorizedKey: pub, stdout: "ok", oneShot: true})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 8,
+	})
+
+	const workers = 4
+	scripts := make([]string, workers)
+	secrets := make([]string, workers)
+	for i := range scripts {
+		var sb strings.Builder
+		for sb.Len() < 80*1024 {
+			fmt.Fprintf(&sb, "# large payload padding worker-%d: the quick brown fox 0123456789\n", i)
+		}
+		scripts[i] = sb.String() + fmt.Sprintf("Write-Output 'héllo-%d ✓'\n", i)
+		secrets[i] = fmt.Sprintf("s3cr3t-concurrent-%d", i)
+		if n := len(composeOneShotStdin(scripts[i], secrets[i])); n <= 206_000 {
+			t.Fatalf("worker %d payload stdin = %d bytes, want > 206000", i, n)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range scripts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+			defer cancel()
+			stdout, _, err := c.RunPowerShell5WithInput(ctx, scripts[i], secrets[i])
+			if err != nil {
+				errs <- fmt.Errorf("worker %d: %w", i, err)
+				return
+			}
+			if !strings.Contains(stdout, "ok") {
+				errs <- fmt.Errorf("worker %d: stdout = %q, want the canned response", i, stdout)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	reqs := srv.Requests()
+	if len(reqs) != workers {
+		t.Fatalf("server recorded %d requests, want %d (one payload per worker)", len(reqs), workers)
+	}
+	for i := range scripts {
+		found := false
+		for _, r := range reqs {
+			if decodePowerShell(t, r.scriptB64) == scripts[i] {
+				found = true
+				if r.secretB64 != secrets[i] {
+					t.Errorf("worker %d secret remainder = %q, want %q", i, r.secretB64, secrets[i])
+				}
+			}
+		}
+		if !found {
+			t.Errorf("worker %d payload missing or corrupted at the server (no request decodes to its exact script)", i)
+		}
+	}
+	for _, secret := range secrets {
+		if strings.Contains(srv.Command(), secret) {
+			t.Errorf("secret %q leaked onto the last recorded command line", secret)
+		}
 	}
 }
 
@@ -1974,6 +2744,1064 @@ func TestOneShotCancelServerNeverCloses(t *testing.T) {
 		t.Errorf("wedged one-shot call took %v, want < %v", elapsed, oneShotCancelGrace+5*time.Second)
 	}
 	t.Logf("wedged one-shot call returned after %v", elapsed)
+}
+
+// Idle-byte watchdog (F01/F02, issue #615 acceptance): an IIS one-shot call
+// whose remote emits the 11-byte CLIXML prologue and then goes silent must
+// be aborted by the idle budget carried in ctx — well before the caller's
+// deadline — with a DeadlineExceeded-derived cause that runEnvelope still
+// maps to EnvelopeStageTimeout and the timing-probe context
+// (bytes_before_stall/time_to_first_byte_ms) preserved. The production IIS
+// envelope runners arm this budget with the fixed iisOneShotIdleTimeout
+// (60s); this test injects a short budget through the exact same ctx seam
+// (withOneShotIdleTimeout) so the abort is observed in milliseconds, and
+// the wiring of the fixed value into the IIS runners is pinned separately
+// (TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog). The runner below is
+// the IIS seam itself: runEnvelope over RunPowerShell5WithInput.
+func TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline(t *testing.T) {
+	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	const idleBudget = 300 * time.Millisecond
+	const callerTimeout = 20 * time.Second
+	callerCtx, cancel := context.WithTimeout(context.Background(), callerTimeout)
+	defer cancel()
+	ctx := withOneShotIdleTimeout(callerCtx, idleBudget)
+
+	start := time.Now()
+	resp, eerr := runEnvelope(ctx, func(ctx context.Context, script, stdin string) (string, string, error) {
+		return c.RunPowerShell5WithInput(ctx, script, stdin)
+	}, "update", "Get-Thing", "", map[string]string{"host": "127.0.0.1"})
+	elapsed := time.Since(start)
+
+	if resp != nil {
+		t.Fatalf("silent-server call must not produce an envelope response, got %+v", resp)
+	}
+	if eerr == nil {
+		t.Fatal("silent-server call must fail via the idle watchdog, got nil error")
+	}
+	if eerr.Stage != EnvelopeStageTimeout {
+		t.Errorf("stage = %q, want %q (watchdog abort must map like a ctx deadline)", eerr.Stage, EnvelopeStageTimeout)
+	}
+	if !errors.Is(eerr, context.DeadlineExceeded) {
+		t.Errorf("watchdog error must wrap context.DeadlineExceeded, got %v (cause %v)", eerr, eerr.Cause)
+	}
+	if elapsed < idleBudget-50*time.Millisecond {
+		t.Errorf("call returned after %v, before the %v silence window elapsed: watchdog did not actually wait out the idle budget", elapsed, idleBudget)
+	}
+	if elapsed >= callerTimeout/2 {
+		t.Errorf("watchdog abort took %v, want well before the %v caller deadline", elapsed, callerTimeout)
+	}
+	// Attempt 2 (#615): the idle abort is retryable (writer complete,
+	// no sentinel/stdout latched), so the silent server is attempted
+	// oneShotMaxAttempts times — each attempt's 11-byte CLIXML
+	// prologue lands in the shared timing probe (11 x
+	// oneShotMaxAttempts = 55). The probe-total-across-attempts
+	// semantics is the honest one: it counts every remote byte
+	// observed during the call.
+	if got, want := eerr.Context["bytes_before_stall"], strconv.Itoa(11*oneShotMaxAttempts); got != want {
+		t.Errorf("bytes_before_stall = %q, want %s (11-byte CLIXML prologue per attempt x %d attempts, surviving in the probe)", got, want, oneShotMaxAttempts)
+	}
+	ttfb, err := strconv.Atoi(eerr.Context["time_to_first_byte_ms"])
+	if err != nil {
+		t.Errorf("time_to_first_byte_ms = %q, want a numeric value preserved across the abort", eerr.Context["time_to_first_byte_ms"])
+	} else if ttfb < 0 || time.Duration(ttfb)*time.Millisecond >= elapsed {
+		t.Errorf("time_to_first_byte_ms = %d, want 0 <= ttfb < elapsed %v (first byte arrived early, then silence)", ttfb, elapsed)
+	}
+	t.Logf("watchdog aborted silent one-shot after %v (idle budget %v, caller deadline %v)", elapsed, idleBudget, callerTimeout)
+}
+
+// Idle-byte watchdog activity reset (F01/F02): remote bytes arriving
+// slower than the total call duration but faster than the idle window
+// must keep resetting the timer — a total-duration interpretation of the
+// budget would abort this call, the idle watchdog must let it finish.
+// Bytes are paced at 200ms against a 500ms idle budget, so the call spans
+// ~1.2s (> 2 windows) yet no silence ever reaches the budget.
+func TestOneShotIdleWatchdogActivityResetsTimer(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	lines := []string{"progress-1", "progress-2", "progress-3", "progress-4", "progress-5", `{"ok":true,"data":{"x":1}}`}
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout: strings.Join(lines, "\n"), oneShotStreamDelay: 200 * time.Millisecond,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	const idleBudget = 500 * time.Millisecond
+	callerCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx := withOneShotIdleTimeout(callerCtx, idleBudget)
+
+	start := time.Now()
+	resp, eerr := runEnvelope(ctx, func(ctx context.Context, script, stdin string) (string, string, error) {
+		return c.RunPowerShell5WithInput(ctx, script, stdin)
+	}, "update", "Get-Thing", "", map[string]string{"host": "127.0.0.1"})
+	elapsed := time.Since(start)
+
+	if eerr != nil {
+		t.Fatalf("paced call must succeed under the idle watchdog, got stage %q: %v", eerr.Stage, eerr)
+	}
+	if resp == nil || !resp.OK {
+		t.Fatalf("paced call must return the ok envelope, got %+v", resp)
+	}
+	if elapsed <= idleBudget {
+		t.Errorf("elapsed %v <= idle budget %v: the call never spanned more than one silence window, so the reset is unproven", elapsed, idleBudget)
+	}
+	t.Logf("paced one-shot call completed after %v with a %v idle budget (bytes every 200ms reset the timer)", elapsed, idleBudget)
+}
+
+// No-budget one-shot calls are unaffected by the idle watchdog (F01/F02
+// scoping): the pinOneShot fallback serving every non-IIS resource carries
+// no idle budget in ctx, so silent gaps longer than the budgets armed in
+// the tests above must not cut the call. This closes the gap left by
+// TestOneShotCancelServerNeverCloses, which pins a no-budget silent call
+// governed by the caller ctx (deadline + grace) but would also pass with a
+// hypothetical unconditional watchdog longer than its 500ms ctx: here the
+// gaps (700ms) exceed the armed-budget tests' windows and the call must
+// still complete, on top of the structural pin that the ctx carries no
+// budget at all.
+func TestOneShotNoIdleBudgetSilentGapsUnaffected(t *testing.T) {
+	if got := oneShotIdleTimeoutFromContext(context.Background()); got != 0 {
+		t.Fatalf("plain background ctx must carry no idle budget, got %v", got)
+	}
+	if got := oneShotIdleTimeoutFromContext(withOneShotIdleTimeout(context.Background(), 0)); got != 0 {
+		t.Fatalf("a zero idle budget must disable the watchdog, got %v", got)
+	}
+
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout: "line-1\nline-2\nline-3", oneShotStreamDelay: 700 * time.Millisecond,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+	c.oneShot = true // pinOneShot fallback shape (no pwsh.exe on host)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if got := oneShotIdleTimeoutFromContext(ctx); got != 0 {
+		t.Fatalf("pinOneShot-shape ctx must carry no idle budget, got %v", got)
+	}
+
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell(ctx, "Get-Thing")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("no-budget one-shot call with 700ms silent gaps must succeed, got: %v", err)
+	}
+	for _, want := range []string{"line-1", "line-2", "line-3"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want it to contain %q (full paced output)", stdout, want)
+		}
+	}
+	if elapsed < 1200*time.Millisecond {
+		t.Errorf("elapsed %v: the two 700ms silent gaps did not actually elapse, so the no-watchdog claim is unproven", elapsed)
+	}
+	t.Logf("no-budget one-shot call completed after %v across two 700ms silent gaps", elapsed)
+}
+
+// Bootstrap sub-phase markers (F06, #615 deep-dive): env-gated
+// (WINDOWS_BOOTSTRAP_MARKERS=1/true). Disabled must keep the const
+// bootstrap byte-identical (zero marker writes, unchanged behaviour);
+// enabled renders the marker variant with all six sub-phase sites in
+// protocol order and the per-call correlation id psQuote'd in.
+func TestOneShotBootstrapMarkers_EnvGateAndShape(t *testing.T) {
+	t.Setenv(oneShotBootstrapMarkersEnv, "")
+	if oneShotBootstrapMarkersEnabled() {
+		t.Fatal("markers must be disabled when WINDOWS_BOOTSTRAP_MARKERS is unset/empty")
+	}
+	if got, want := oneShotCommandFor("os-abc123-1", false), oneShotCommand(); got != want {
+		t.Errorf("disabled markers must reuse the const bootstrap command byte-identically\n got: %s\nwant: %s", got, want)
+	}
+
+	for _, v := range []string{"1", "true", "TRUE", " true "} {
+		t.Setenv(oneShotBootstrapMarkersEnv, v)
+		if !oneShotBootstrapMarkersEnabled() {
+			t.Errorf("markers must be enabled for WINDOWS_BOOTSTRAP_MARKERS=%q", v)
+		}
+	}
+	t.Setenv(oneShotBootstrapMarkersEnv, "0")
+	if oneShotBootstrapMarkersEnabled() {
+		t.Error("markers must stay disabled for WINDOWS_BOOTSTRAP_MARKERS=0")
+	}
+
+	script := oneShotBootstrapWithMarkers("os-abc123-1")
+	if !strings.Contains(script, psQuote("os-abc123-1")) {
+		t.Errorf("marker bootstrap must carry the correlation id via psQuote, got:\n%s", script)
+	}
+	phases := []string{"'entry'", "'after-readline'", "'after-decode'", "'after-readtoend'", "'before-create'", "'after-create'"}
+	prev := -1
+	for _, p := range phases {
+		idx := strings.Index(script, "Write-BootstrapMarker "+p)
+		if idx < 0 {
+			t.Errorf("marker bootstrap missing phase %s:\n%s", p, script)
+			continue
+		}
+		if idx <= prev {
+			t.Errorf("phase %s out of order (idx %d <= prev %d):\n%s", p, idx, prev, script)
+		}
+		prev = idx
+	}
+	// Protocol anchors of the attempt-3 framing loop (F12), mirroring
+	// the const bootstrap.
+	for _, anchor := range []string{
+		"$ln=[Console]::In.ReadLine()",
+		"if ($null -eq $ln) { throw 'winclient one-shot bootstrap: EOF before base64 terminator' }",
+		"if ($ln -eq '') { break }",
+		"$b64+=$ln",
+		"$__wcSecret=[Console]::In.ReadToEnd()",
+		"[ScriptBlock]::Create($code)",
+		"[Console]::SetIn($__wcPrevIn)",
+		"Join-Path $env:TEMP",
+	} {
+		if !strings.Contains(script, anchor) {
+			t.Errorf("marker bootstrap must keep protocol anchor %q:\n%s", anchor, script)
+		}
+	}
+	if strings.Contains(script, "$b64=[Console]::In.ReadLine()") {
+		t.Errorf("marker bootstrap regained the single-line ReadLine form (the F12 stall locus):\n%s", script)
+	}
+	// Marker sites sit at the right protocol points: entry before the
+	// framing loop, after-readline after the loop (terminator consumed,
+	// full script accumulated), after-decode after the base64 decode
+	// and before ReadToEnd (F13 option-2 granularity: a last phase of
+	// after-decode parks in ReadToEnd, never in decode), after-readtoend
+	// before the stdin rebind, create markers straddling
+	// ScriptBlock::Create.
+	readLine := strings.Index(script, "$ln=[Console]::In.ReadLine()")
+	entry := strings.Index(script, "Write-BootstrapMarker 'entry'")
+	if entry > readLine {
+		t.Errorf("'entry' marker must precede the first ReadLine (entry=%d readline=%d)", entry, readLine)
+	}
+	accum := strings.Index(script, "$b64+=$ln")
+	afterReadline := strings.Index(script, "Write-BootstrapMarker 'after-readline'")
+	if afterReadline < accum {
+		t.Errorf("'after-readline' marker must follow the framing loop accumulation (after=%d accum=%d)", afterReadline, accum)
+	}
+	decode := strings.Index(script, "[Convert]::FromBase64String($b64)")
+	afterDecode := strings.Index(script, "Write-BootstrapMarker 'after-decode'")
+	readToEnd := strings.Index(script, "$__wcSecret=[Console]::In.ReadToEnd()")
+	if decode >= afterDecode || afterDecode >= readToEnd {
+		t.Errorf("'after-decode' marker must sit between decode (%d) and ReadToEnd (%d), got idx %d", decode, readToEnd, afterDecode)
+	}
+	create := strings.Index(script, "[ScriptBlock]::Create($code)")
+	before := strings.Index(script, "Write-BootstrapMarker 'before-create'")
+	after := strings.Index(script, "Write-BootstrapMarker 'after-create'")
+	if before >= create || create >= after {
+		t.Errorf("create markers must straddle ScriptBlock::Create (before=%d create=%d after=%d)", before, create, after)
+	}
+	if got := oneShotCommandFor("os-abc123-1", true); got == oneShotCommand() {
+		t.Error("enabled markers must change the bootstrap command (marker variant)")
+	}
+	if a, b := newOneShotCorrelationID(), newOneShotCorrelationID(); a == b {
+		t.Errorf("correlation ids must be unique per call, got %q twice", a)
+	}
+}
+
+// Watchdog abort attribution (F06, #615): an idle-watchdog abort error
+// must name the per-call correlation id so the lab orphan census can
+// match the aborted call to leftover marker files / powershell.exe
+// processes. The silent-server shape mirrors
+// TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline with a
+// short injected budget.
+func TestOneShotWatchdogAbortCarriesCorrelation(t *testing.T) {
+	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("silent one-shot call must abort via the idle watchdog, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("watchdog abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("watchdog abort error must carry the correlation id for the orphan census, got %q", err.Error())
+	}
+	t.Logf("watchdog abort attribution: %v", err)
+}
+
+// Watchdog abort must not leak the pool slot (F01/F02 + #615): with
+// MaxSessions=1, a first one-shot call aborted by the idle watchdog
+// (silent server) must release its semaphore slot (deferred release in
+// RunPowerShell5WithInput) so the NEXT call on the same client can
+// acquire and run. Attempt-2 semantics (#615): the first call's idle
+// abort is retryable (writer complete, no sentinel/stdout latched),
+// so the server hangs the first oneShotMaxAttempts sessions — the
+// first call exhausts its bounded retry and surfaces the last
+// attempt's abort — and serves the canned response afterwards, so a
+// leaked slot shows up as the second call blocking in acquire until
+// its own ctx expires instead of succeeding promptly. The slot is
+// held across all attempts of the first call and released exactly
+// once, at its final exit.
+func TestOneShotWatchdogAbortReleasesPoolSlot(t *testing.T) {
+	noAgent(t)
+	pinOneShotRetryBackoffZero(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		stdout:                   "second-call-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: oneShotMaxAttempts,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-First", "")
+	if err == nil {
+		t.Fatal("first (silent) one-shot call must abort via the idle watchdog, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("first call must abort as DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("first call abort must carry the correlation id, got %q", err.Error())
+	}
+
+	// Second call on the SAME MaxSessions=1 client: it can only reach
+	// the server if the aborted first call released its pool slot. The
+	// server answers this session normally, so success + canned stdout
+	// is the proof; a leaked slot would park in acquire until ctx.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	ctx2 = withOneShotIdleTimeout(ctx2, 5*time.Second)
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx2, "Get-Second", "")
+	if err != nil {
+		t.Fatalf("second call after watchdog abort must proceed (pool slot leaked otherwise): %v", err)
+	}
+	if !strings.Contains(stdout, "second-call-ok") {
+		t.Errorf("second call stdout = %q, want the canned response", stdout)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("second call took %v, want prompt completion (slot released by the abort)", elapsed)
+	}
+	// oneShotMaxAttempts retry-exhausted attempts of the first call + the second call.
+	if got := len(srv.Requests()); got != oneShotMaxAttempts+1 {
+		t.Errorf("server recorded %d one-shot requests, want %d (%d exhausted attempts + second call)", got, oneShotMaxAttempts+1, oneShotMaxAttempts)
+	}
+	t.Logf("second call after watchdog abort completed in %v", time.Since(start))
+}
+
+// Context-cancel abort attribution (F06, #615): the abort path is shared
+// between idle-watchdog expiry and ctx expiry — both must name the
+// per-call correlation id. TestOneShotWatchdogAbortCarriesCorrelation
+// covers the watchdog arm; this covers the ctx.Done arm with an explicit
+// cancel against the same silent-server shape.
+func TestOneShotContextCancelAbortCarriesCorrelation(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+		done <- err
+	}()
+	// Let the call reach the silent server, then cancel explicitly.
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled one-shot call did not return within 10s")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("cancelled call took %v to return after cancel, want prompt", elapsed)
+	}
+	if err == nil {
+		t.Fatal("cancelled one-shot call must return an error, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx-cancel abort must wrap context.Canceled, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "correlation os-") {
+		t.Errorf("ctx-cancel abort error must carry the correlation id, got %q", err.Error())
+	}
+	// The silent server never emits the EOF sentinel, so the shared
+	// abort() attribution must classify eof-unconfirmed beside the
+	// correlation id here too (text only; the Canceled wrap above is
+	// the errors.Is contract).
+	if !strings.Contains(err.Error(), "eof-unconfirmed") || strings.Contains(err.Error(), "eof-confirmed") {
+		t.Errorf("ctx-cancel abort error must report eof-unconfirmed, got %q", err.Error())
+	}
+	// Attempt 2 (#615): a dead ctx blocks the retry precondition
+	// outright — exactly one session must have been dialled.
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want 1 (no retry on ctx cancel)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (ctx-cancel abort must not consult the backoff)", backoffAttempts)
+	}
+	t.Logf("ctx-cancel abort attribution: %v", err)
+}
+
+// EOF-confirmation attribution on abort (F13 option 1, #615 resume
+// attempt 1): the idle watchdog aborts a silent one-shot call, and the
+// abort error must say whether the remote bootstrap got past ReadToEnd.
+// The sshtest mirror models the two F13 shapes at its simulated
+// post-ReadToEnd point: hang-before-sentinel = the mirror never emits
+// the sentinel (the real bootstrap parked in ReadToEnd) →
+// eof-unconfirmed; hang-after-sentinel = the mirror emits the sentinel
+// at that point, then hangs (the real bootstrap past ReadToEnd,
+// legitimately executing or parked in the script) → eof-confirmed.
+// Honest limit: the mirror writes the sentinel itself instead of
+// executing the real [Console]::Error.WriteLine bootstrap — that
+// surfacing on a real Win32-OpenSSH stderr channel is pinned at
+// source-shape level (TestOneShotBootstrapEOFSentinelShape + psparse
+// corpus) and validated by the lab ladder, never by this tier.
+func TestOneShotWatchdogAbortReportsEOFAttribution(t *testing.T) {
+	cases := []struct {
+		name         string
+		emitSentinel bool
+		hangPrefix   string
+		wantToken    string
+		otherToken   string
+	}{
+		{
+			name:         "hang before sentinel reports eof-unconfirmed",
+			emitSentinel: false,
+			hangPrefix:   "#< CLIXML\r\n",
+			wantToken:    "eof-unconfirmed",
+			otherToken:   "eof-confirmed",
+		},
+		{
+			name:         "hang after sentinel reports eof-confirmed",
+			emitSentinel: true,
+			hangPrefix:   "",
+			wantToken:    "eof-confirmed",
+			otherToken:   "eof-unconfirmed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			noAgent(t)
+			pinOneShotRetryBackoffZero(t)
+			keyPEM, pub, _ := newClientKeypair(t)
+			srv := startTestServer(t, testServerOptions{
+				authorizedKey: pub, oneShot: true,
+				oneShotHangUntilClose:  true,
+				oneShotHangPrefix:      tc.hangPrefix,
+				oneShotEmitEOFSentinel: tc.emitSentinel,
+			})
+
+			c := newTransportTestClient(t, Config{
+				Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+				PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			ctx = withOneShotIdleTimeout(ctx, 300*time.Millisecond)
+
+			_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+			if err == nil {
+				t.Fatal("silent one-shot call must abort via the idle watchdog, got nil error")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("watchdog abort must still wrap context.DeadlineExceeded (token is attribution only), got %v", err)
+			}
+			if !strings.Contains(err.Error(), "one-shot aborted (correlation os-") {
+				t.Errorf("watchdog abort error must carry the correlation id, got %q", err.Error())
+			}
+			if !strings.Contains(err.Error(), tc.wantToken) {
+				t.Errorf("watchdog abort error must report %q, got %q", tc.wantToken, err.Error())
+			}
+			if strings.Contains(err.Error(), tc.otherToken) {
+				t.Errorf("watchdog abort error must not report %q, got %q", tc.otherToken, err.Error())
+			}
+			t.Logf("watchdog abort EOF attribution: %v", err)
+		})
+	}
+}
+
+// Success path with the EOF sentinel present (F13 attempt 1): when the
+// mirror emits the sentinel at the simulated post-ReadToEnd point and
+// then serves normally, the call must still succeed — the sentinel
+// neither gates finish(nil) nor pollutes stdout (the envelope stream);
+// it is carried on the returned stderr only. This pins the attempt-1
+// contract that sentinel presence/absence never changes the success
+// decision (success is proven by the envelope/exit, not the sentinel).
+func TestOneShotSuccessCarriesEOFSentinelOnStderrOnly(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, stdout: "ok", oneShot: true,
+		oneShotEmitEOFSentinel: true,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	stdout, stderr, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err != nil {
+		t.Fatalf("one-shot call with EOF sentinel must succeed, got: %v", err)
+	}
+	if !strings.Contains(stdout, "ok") {
+		t.Errorf("stdout = %q, want the canned response", stdout)
+	}
+	if strings.Contains(stdout, oneShotEOFSentinel) {
+		t.Errorf("stdout = %q polluted by the EOF sentinel; it belongs on stderr only", stdout)
+	}
+	if !strings.Contains(stderr, oneShotEOFSentinel) {
+		t.Errorf("stderr = %q, want the EOF sentinel carried on stderr", stderr)
+	}
+	if got := len(srv.Requests()); got != 1 {
+		t.Errorf("server recorded %d one-shot requests, want 1 (the call ran end to end)", got)
+	}
+}
+
+// shortenOneShotDeliveryTimeout shrinks the per-attempt post-writer
+// delivery watchdog for one test (the var seam mirroring
+// replMaxRetainedBytes) and restores the production 15s afterwards.
+func shortenOneShotDeliveryTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := oneShotDeliveryTimeout
+	oneShotDeliveryTimeout = d
+	t.Cleanup(func() { oneShotDeliveryTimeout = old })
+}
+
+// pinOneShotRetryBackoff replaces the inter-attempt full-jitter
+// backoff seam (F15) for one test and restores the production
+// crypto/rand draw afterwards. Retry-exercising tests pin it
+// (usually to zero, or to a recording stub) so the suite never
+// sleeps through production-scale jitter (worst 55s per exhausted
+// call) and stays deterministic.
+func pinOneShotRetryBackoff(t *testing.T, fn func(nextAttempt int) time.Duration) {
+	t.Helper()
+	old := oneShotRetryBackoff
+	oneShotRetryBackoff = fn
+	t.Cleanup(func() { oneShotRetryBackoff = old })
+}
+
+// pinOneShotRetryBackoffZero makes retries immediate for one test.
+func pinOneShotRetryBackoffZero(t *testing.T) {
+	t.Helper()
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration { return 0 })
+}
+
+// Sentinel-gated bounded retry (F13 attempt 2, ADR-0016): the first
+// session accepts every stdin byte + EOF, emits only the CLIXML
+// prologue, and never produces the EOF sentinel (the pre-sentinel
+// park mirror). With no idle budget armed, the post-writer delivery
+// watchdog (shortened via the var seam) must fire, the precondition
+// (writerOK && !sentinel && !stdout && ctx alive) must pass after
+// teardown, and the retry on a fresh connection must succeed —
+// exactly 2 dialled sessions, indistinguishable from a one-shot
+// success to the caller. MaxSessions=1 also proves the semaphore
+// slot is held across attempts (a re-acquire would deadlock).
+func TestOneShotDeliveryWatchdogRetriesPreSentinelStallAndSucceeds(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		// Positive delay: exercises the timer-fire + post-timer ctx
+		// recheck proceed path (the other retry stubs return 0, and
+		// the ctx-cancel-in-backoff test parks on an hour).
+		return 30 * time.Millisecond
+	})
+	shortenOneShotDeliveryTimeout(t, 300*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+		MaxSessions: 1,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	stdout, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("pre-sentinel stall must be transparently retried to success, got: %v", err)
+	}
+	if !strings.Contains(stdout, "retry-ok") {
+		t.Errorf("stdout = %q, want the successful retry's canned response", stdout)
+	}
+	if got := srv.Connections(); got != 2 {
+		t.Errorf("server saw %d connections, want exactly 2 (stalled attempt + one retry)", got)
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("elapsed %v: the shortened 300ms delivery watchdog did not actually wait out its window on the stalled attempt", elapsed)
+	}
+	t.Logf("pre-sentinel stall retried to success after %v", elapsed)
+
+	// Slot released exactly once on the success-after-retry exit: a
+	// follow-up call on the same MaxSessions=1 client must acquire
+	// the slot and run (the server now serves normally). A leaked
+	// slot would park this call in acquire until its ctx expires.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel2()
+	start = time.Now()
+	stdout, _, err = c.RunPowerShell5WithInput(ctx2, "Get-Second", "")
+	if err != nil {
+		t.Fatalf("follow-up call after retry-success must proceed (pool slot leaked otherwise): %v", err)
+	}
+	if !strings.Contains(stdout, "retry-ok") {
+		t.Errorf("follow-up stdout = %q, want the canned response", stdout)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("follow-up call took %v, want prompt completion (slot released on retry-success exit)", elapsed)
+	}
+	if got := srv.Connections(); got != 3 {
+		t.Errorf("server saw %d connections, want 3 (stalled attempt + retry + follow-up call)", got)
+	}
+	// The backoff seam is consulted exactly once for this call shape:
+	// before attempt 2 after the retryable stall — never on the
+	// initial attempt and never after the successful retry (the
+	// follow-up call also succeeds first-try, adding none).
+	if got := fmt.Sprint(backoffAttempts); got != "[2]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2] (one consultation before the single retry)", got)
+	}
+}
+
+// Retry exhaustion (F13 attempt 2): every session parks
+// pre-sentinel, so the call must dial exactly oneShotMaxAttempts
+// sessions and surface the LAST attempt's delivery-watchdog abort —
+// DeadlineExceeded-wrapping, carrying that attempt's correlation id,
+// the latch-derived eof-unconfirmed token, and the attempt count —
+// each attempt bounded by the shortened delivery watchdog (no idle
+// budget armed: delivery is the only stall detector here).
+func TestOneShotDeliveryWatchdogExhaustsAttempts(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose: true,
+		oneShotHangPrefix:     "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("hang-on-every-session call must exhaust the bounded retry and fail, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exhausted abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "correlation os-", "eof-unconfirmed", "attempt 5/5"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("exhausted abort error %q must contain %q (last attempt's corr/token/attempt attribution)", err.Error(), want)
+		}
+	}
+	if got := srv.Connections(); got != oneShotMaxAttempts {
+		t.Errorf("server saw %d connections, want exactly %d (maxAttempts, no more)", got, oneShotMaxAttempts)
+	}
+	if got := fmt.Sprint(backoffAttempts); got != "[2 3 4 5]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2 3 4 5] (full-jitter delay before attempts 2..5, in order)", got)
+	}
+	if elapsed < time.Second {
+		t.Errorf("elapsed %v: 5 attempts x 250ms delivery watchdog did not elapse", elapsed)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("elapsed %v: exhausted call must stay bounded near 5 x (delivery + teardown)", elapsed)
+	}
+	t.Logf("exhausted delivery abort: %v (elapsed %v)", err, elapsed)
+}
+
+// Ctx cancel during the inter-attempt backoff (F15): the first
+// session parks pre-sentinel (retryable), the seam signals entry
+// and returns an hour, and the caller cancels while the loop is
+// parked in the delay. The call must return PROMPTLY with the
+// PREVIOUS attempt's error (attempt 1/5, delivery unconfirmed,
+// DeadlineExceeded — not the ctx's Canceled) and must not dial
+// again: the server would have served the retry successfully, so
+// exactly 1 connection proves no new dial started.
+func TestOneShotRetryBackoffCtxCancelReturnsPreviousError(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	entered := make(chan int, 1)
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		select {
+		case entered <- nextAttempt:
+		default:
+		}
+		return time.Hour
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+		done <- err
+	}()
+
+	select {
+	case nextAttempt := <-entered:
+		if nextAttempt != 2 {
+			t.Fatalf("backoff seam consulted for nextAttempt %d, want 2 (delay before the first retry)", nextAttempt)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("call never entered the retry backoff after the stalled first attempt")
+	}
+
+	start := time.Now()
+	cancel()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("call cancelled during backoff did not return within 5s")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("cancel-during-backoff return took %v, want prompt", elapsed)
+	}
+	if err == nil {
+		t.Fatal("cancel during backoff must return the previous attempt's error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("previous-attempt error must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("cancel during backoff must preserve the previous attempt's error, not surface ctx Canceled, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "eof-unconfirmed", "attempt 1/5"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("previous-attempt error %q must contain %q", err.Error(), want)
+		}
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (no new dial after cancel during backoff)", got)
+	}
+	t.Logf("cancel during backoff returned previous error promptly (no new dial): %v", err)
+}
+
+// Ctx cancel on the zero-delay backoff path (reviewer LOW, attempt
+// 3): the seam cancels ctx synchronously and then returns 0, so no
+// timer ever runs and only the unconditional post-delay ctx.Err()
+// recheck can stop the loop. The cancellation is therefore fully
+// synchronised with the seam return — the recheck deterministically
+// observes a cancelled ctx before the next attempt starts, with no
+// real sleep and no check-to-dial race in play. The call must return
+// the PREVIOUS attempt's error (attempt 1/5, delivery unconfirmed,
+// DeadlineExceeded — not the ctx's Canceled and not a fresh dial
+// error) after exactly one seam consultation, and the server must
+// have seen exactly 1 connection (it would have served the retry
+// successfully had the loop proceeded).
+func TestOneShotRetryBackoffZeroDelayCtxCancelReturnsPreviousError(t *testing.T) {
+	noAgent(t)
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	var backoffAttempts []int
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		cancel()
+		return 0
+	})
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "retry-ok",
+		oneShotHangUntilClose:    true,
+		oneShotHangFirstSessions: 1,
+		oneShotHangPrefix:        "#< CLIXML\r\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("cancel at a zero backoff delay must return the previous attempt's error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("previous-attempt error must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if errors.Is(err, context.Canceled) {
+		t.Errorf("zero-delay cancel must preserve the previous attempt's error, not surface ctx Canceled or a fresh dial error, got %v", err)
+	}
+	for _, want := range []string{"delivery unconfirmed", "eof-unconfirmed", "attempt 1/5"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("previous-attempt error %q must contain %q", err.Error(), want)
+		}
+	}
+	if got := fmt.Sprint(backoffAttempts); got != "[2]" {
+		t.Errorf("backoff seam consulted for nextAttempts %s, want [2] (consulted once, before the ctx state left by the seam is rechecked)", got)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (no next attempt after a cancelled zero-delay recheck)", got)
+	}
+	t.Logf("cancel at zero backoff delay returned previous error (no next attempt): %v", err)
+}
+
+// Dial-path attempt label (ADR-0016 review): a one-shot dial failure
+// never reaches the writer, so it is not retried, but its surfaced
+// error must still carry the attempt label (attempt 1/5 here, the
+// first and final attempt) instead of a raw dial error — an
+// exhaustion whose last attempt failed at dial would otherwise lose
+// the attempt context the abort paths carry. errors.Is chains are
+// preserved by the %w wrap (connection-refused carries no sentinel,
+// so the pin is the label text plus the underlying dial cause).
+func TestOneShotDialFailureCarriesAttemptLabel(t *testing.T) {
+	noAgent(t)
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: closedPort(t), Username: "tester",
+		Password: "secret", InsecureIgnoreHostKey: BoolPtr(true), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("dialling a closed port must fail, got nil")
+	}
+	for _, want := range []string{"one-shot dial", "attempt 1/5", "dial"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("dial failure error %q must contain %q (attempt label over the raw dial cause)", err.Error(), want)
+		}
+	}
+	t.Logf("one-shot dial failure (attempt-labelled, not retried): %v", err)
+}
+
+// No retry after the sentinel (F13 attempt 2 precondition): the
+// mirror emits the EOF sentinel at its simulated post-ReadToEnd
+// point and then hangs — ScriptBlock::Create may have been reached,
+// so the failure is unknown-outcome and must NEVER be replayed. The
+// shortened delivery watchdog fires first but disarms on the latched
+// sentinel; the idle budget then aborts, and the latched sentinel
+// blocks the retry: exactly 1 dialled session, token eof-confirmed
+// from the latch.
+func TestOneShotNoRetryAfterSentinelHang(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose:    true,
+		oneShotEmitEOFSentinel:   true,
+		oneShotHangFirstSessions: 0,
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 600*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("hang-after-sentinel call must abort, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("hang-after-sentinel abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "eof-confirmed") || strings.Contains(err.Error(), "eof-unconfirmed") {
+		t.Errorf("hang-after-sentinel abort must report eof-confirmed (latched sentinel), got %q", err.Error())
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (sentinel latched: script may have executed, no retry)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (non-retryable sentinel-seen abort must not consult the backoff)", backoffAttempts)
+	}
+	t.Logf("hang-after-sentinel abort (no retry): %v", err)
+}
+
+// No retry when stdout was seen (F13 attempt 2 precondition): the
+// mirror emits progress on stdout (which only a running script —
+// past ScriptBlock::Create — can produce) and then hangs, never
+// emitting the sentinel. The delivery watchdog disarms on the
+// stdout latch; the idle abort that follows must not retry:
+// exactly 1 dialled session.
+func TestOneShotNoRetryWhenStdoutSeenHang(t *testing.T) {
+	noAgent(t)
+	var backoffAttempts []int
+	pinOneShotRetryBackoff(t, func(nextAttempt int) time.Duration {
+		backoffAttempts = append(backoffAttempts, nextAttempt)
+		return 0
+	})
+	shortenOneShotDeliveryTimeout(t, 250*time.Millisecond)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true,
+		oneShotHangUntilClose:   true,
+		oneShotHangPrefix:       "#< CLIXML\r\n",
+		oneShotHangStdoutPrefix: "progress-before-hang\n",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 600*time.Millisecond)
+	_, _, err := c.RunPowerShell5WithInput(ctx, "Get-Thing", "")
+	if err == nil {
+		t.Fatal("stdout-seen hang must abort, got nil error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("stdout-seen abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (stdout seen: script may have executed, no retry)", got)
+	}
+	if len(backoffAttempts) != 0 {
+		t.Errorf("backoff seam consulted for nextAttempts %v, want none (non-retryable stdout-seen abort must not consult the backoff)", backoffAttempts)
+	}
+	t.Logf("stdout-seen hang abort (no retry): %v", err)
+}
+
+// No retry when the idle watchdog fires mid-write (F13 attempt 2
+// precondition, writer leg): a >206KB payload needs ~27 paced
+// 8KB/2ms chunks (>=52ms of pace sleeps alone), so a 20ms idle
+// budget deterministically aborts while the writer is still running
+// — the writer then reports the abort (never a clean completion),
+// so canRetryAttempt must refuse and exactly 1 session is dialled.
+// The server emits no bytes before the writer completes stdin (it
+// reads the framed script + remainder first), so no activity byte
+// can reset the 20ms window before the abort.
+func TestOneShotIdleAbortDuringWriteDoesNotRetry(t *testing.T) {
+	noAgent(t)
+	keyPEM, pub, _ := newClientKeypair(t)
+	srv := startTestServer(t, testServerOptions{
+		authorizedKey: pub, oneShot: true, stdout: "ok",
+	})
+
+	c := newTransportTestClient(t, Config{
+		Host: "127.0.0.1", Port: srv.Port, Username: "tester",
+		PrivateKey: string(keyPEM), HostKey: srv.AuthorizedKeyLine(), Timeout: testTimeout,
+	})
+
+	var sb strings.Builder
+	for sb.Len() < 80*1024 {
+		sb.WriteString("# large payload padding line: the quick brown fox 0123456789\n")
+	}
+	script := sb.String() + "Write-Output 'idle-during-write'\n"
+	const secret = "s3cr3t-idle-during-write"
+	if n := len(composeOneShotStdin(script, secret)); n <= 206_000 {
+		t.Fatalf("test payload stdin = %d bytes, want > 206000 (paced writer must still be running at 20ms)", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = withOneShotIdleTimeout(ctx, 20*time.Millisecond)
+
+	start := time.Now()
+	_, _, err := c.RunPowerShell5WithInput(ctx, script, secret)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("idle abort during write must return an error, got nil")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("idle abort during write must wrap context.DeadlineExceeded, got %v", err)
+	}
+	if got := srv.Connections(); got != 1 {
+		t.Errorf("server saw %d connections, want exactly 1 (writer not cleanly reported: no retry)", got)
+	}
+	if elapsed > 5*time.Second {
+		t.Errorf("call took %v, want prompt abort well before the caller deadline", elapsed)
+	}
+	t.Logf("idle-during-write abort (no retry): %v (elapsed %v)", err, elapsed)
 }
 
 // A multi-key server (ECDSA+ed25519+RSA, as Windows OpenSSH presents) must

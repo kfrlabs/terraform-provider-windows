@@ -650,6 +650,37 @@ All notable changes to this project will be documented in this file.
   `config_locked`. The lock is in-process only — external writers
   (appcmd, IIS Manager, other provider processes) can still race, and the
   existing flake retry is retained for that case.
+- `windows_iis_app_pool`, `windows_iis_site` and `windows_iis_binding`
+  (#615, F01/F02 follow-up): IIS operations now abort with a timeout
+  diagnostic (including `bytes_before_stall` / time-to-first-byte
+  context) after 60 seconds without a single byte of output on stdout
+  or stderr, so a stalled PowerShell call no longer parks until the
+  `timeouts {}` deadline while holding the global IIS write lock — a
+  legitimate operation silent longer than 60 seconds now fails instead
+  of running to the configured timeout. The `timeouts {}` value now
+  budgets lock wait and execution separately, so worst-case wall time
+  queued behind other IIS writers can reach about 2x the configured
+  value (the lock-wait timeout error still suggests retrying with
+  `-parallelism=1`); app-pool/site/binding writes can additionally spend
+  up to the existing <=30s in-lock heartbeat probe. After lock
+  acquisition, execution runs on a fresh budget of the configured value
+  rather than the time remaining on the original deadline (the original
+  deadline no longer bounds execution); cancelling the Terraform
+  operation explicitly still aborts execution promptly — execution
+  remains bounded by that fresh budget and, for IIS envelope calls, by
+  the 60-second no-output watchdog. One-shot stdin delivery frames the
+  script as short lines below the size that stalls a single PowerShell
+  `ReadLine`, and is paced in small chunks on the wire. One-shot calls
+  also retry a bounded number of times (at most 5 attempts, with
+  full-jitter exponential backoff between attempts) when — and
+  only when — the stdin writer completed yet no EOF-confirmation
+  sentinel or stdout byte latched, proving the remote script never
+  started; blind retry remains prohibited (see ADR-0016). Lab
+  validation found the gate-shape deployments and the full ladder
+  final-error clean, while internal pre-sentinel attempts on
+  kb32-remainder shapes can still stall and are recovered by the
+  preconditioned jittered retry — no claim is made that the
+  underlying Win32-OpenSSH stdin-forwarding stall is eliminated.
 - `windows_smb_share` (#614): `Sync-SmbShareAccess` now tracks Allow
   and Deny ACEs independently per trustee. Windows allows both for the
   same account at once; the old SID → single-level observed map kept

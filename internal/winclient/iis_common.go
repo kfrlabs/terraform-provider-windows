@@ -21,6 +21,7 @@ package winclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -266,39 +267,251 @@ const iisWriteMaxAttempts = 3
 // call only the lock-free runSiteEnvelope/runBindingEnvelope/
 // runAppPoolEnvelope/runAppPoolEnvelopeWithInput), so the order is a strict
 // partial order with no cycle.
-var iisGlobalWriteLocks sync.Map // normalised host -> *sync.Mutex
+//
+// Lock-wait budgeting (F01/F02, #615 acceptance): providers create the
+// operation ctx (WithTimeout, 10m default) BEFORE the client call, so one
+// budget used to pay for queue time AND execution — a queued writer whose
+// holder parked ran its envelope on the seconds left after acquiring, and
+// timed out mid-write. iisLockGlobalWrite therefore captures the remaining
+// budget at runner entry, bounds only the wait by it, then hands the caller
+// a fresh execution context carrying the same budget (see that func). The
+// timeouts{} value becomes an execution budget with queue time extra;
+// worst-case wall time is ~wait(budget)+exec(budget), i.e. ~2x the
+// configured value. An explicit context.Canceled always aborts the wait
+// promptly regardless of the captured budget, and — via an AfterFunc
+// bridge on the execution context — also aborts EXECUTION promptly after
+// acquisition (a bare WithoutCancel would strip it); the parent DEADLINE
+// is deliberately not bridged, because the fresh per-acquisition budget
+// supersedes it (execution is still bounded, by that fresh timer).
+//
+// Fairness (#615 amplification fix): waiting is FIFO per host — waiters
+// are served in arrival order instead of racing on TryLock polls, which
+// under parallel load could starve a writer indefinitely while later
+// arrivals re-polled first. A cancelled/expired waiter leaves the queue
+// promptly (same typed error as before) and never blocks its neighbours.
+// Different hosts keep fully independent queues (parallelism unchanged).
+var iisGlobalWriteLocks sync.Map // normalised host -> *iisFairMutex
+
+// iisFairWaiter is one queued lock waiter. ch is closed exactly once when
+// ownership is granted to this waiter; granted is set under the owning
+// mutex's guard before the close, so an abandoning waiter can tell
+// whether it already owns the lock (and must hand it on) or is still a
+// passive queue entry (and must simply unlink itself).
+type iisFairWaiter struct {
+	ch      chan struct{}
+	granted bool
+}
+
+// iisFairMutex is a strictly FIFO mutex: holders release to the
+// longest-waiting queued waiter, never to a fresh arrival. It replaces
+// the previous TryLock-poll loop on a plain sync.Mutex (unfair under
+// contention: a lucky re-poll could repeatedly beat a waiter that had
+// been queued for most of its budget). No goroutine or timer is spawned
+// per acquisition: waiters block on their own channel plus the caller's
+// contexts in iisLockGlobalWrite.
+type iisFairMutex struct {
+	mu     sync.Mutex
+	locked bool
+	queue  []*iisFairWaiter
+}
+
+// grantNextLocked hands ownership to the head waiter, or marks the mutex
+// free when the queue is empty. Caller must hold m.mu and the mutex must
+// currently be owned (locked == true, or being released by an abandoning
+// grantee).
+func (m *iisFairMutex) grantNextLocked() {
+	if len(m.queue) == 0 {
+		m.locked = false
+		return
+	}
+	w := m.queue[0]
+	m.queue[0] = nil
+	if len(m.queue) == 1 {
+		m.queue = nil
+	} else {
+		m.queue = m.queue[1:]
+	}
+	w.granted = true
+	close(w.ch)
+	// locked stays true: ownership transferred to w.
+}
+
+// unlock releases the mutex to the next FIFO waiter (or frees it).
+func (m *iisFairMutex) unlock() {
+	m.mu.Lock()
+	m.grantNextLocked()
+	m.mu.Unlock()
+}
 
 // iisGlobalWriteMutex returns the canonical global write mutex for host
 // (case-insensitive: DNS names compare case-insensitively; IPs are
 // unaffected by lower-casing).
-func iisGlobalWriteMutex(host string) *sync.Mutex {
+func iisGlobalWriteMutex(host string) *iisFairMutex {
 	key := strings.ToLower(strings.TrimSpace(host))
-	m := &sync.Mutex{}
+	m := &iisFairMutex{}
 	actual, _ := iisGlobalWriteLocks.LoadOrStore(key, m)
-	if mu, ok := actual.(*sync.Mutex); ok {
+	if mu, ok := actual.(*iisFairMutex); ok {
 		return mu
 	}
 	return m
 }
 
 // iisLockGlobalWrite acquires the host's global IIS write mutex with
-// bounded, ctx-aware waiting: TryLock polling so a cancelled Terraform
-// operation never blocks past its deadline (mirror of iisBindingLockSite,
-// same 20 ms poll). The caller must call the returned unlock func (defer
-// unlock()). On ctx expiry returns ctx.Err() so the caller can wrap it in
-// its typed error kind.
-func iisLockGlobalWrite(ctx context.Context, host string) (func(), error) {
+// bounded, ctx-aware FIFO waiting: waiters queue per host and are granted
+// ownership strictly in arrival order; a cancelled/expired wait unlinks
+// the waiter promptly and ownership passes to the next in line. The
+// caller must call the returned unlock func (defer unlock()); unlock also
+// cancels the returned execution context and stops its cancel bridge.
+//
+// Budgeting (F01/F02): the caller's remaining budget (time until the ctx
+// deadline, present in production because providers build the timeout ctx
+// before the client call) is captured HERE, at write-runner entry — the
+// runners call this first. The wait runs on a WithoutCancel-derived context
+// bounded by that captured budget. An explicit parent context.Canceled is
+// distinguished from DeadlineExceeded and aborts the wait promptly even
+// with budget to spare; parent deadline expiry coincides with wait-budget
+// expiry and ends the wait as DeadlineExceeded. On acquisition the caller
+// gets a FRESH execCtx = WithTimeout(WithoutCancel(ctx), capturedBudget),
+// so queue time already spent waiting does not consume the execution
+// budget (envelope + retries run on execCtx), bridged back to an explicit
+// parent cancel by context.AfterFunc so a Terraform cancellation during
+// execution still aborts promptly instead of being stripped by the bare
+// WithoutCancel (the parent DEADLINE is not bridged: the fresh budget
+// supersedes it, and the execCtx timer still bounds execution). Worst-case
+// wall: wait(budget) + exec(budget) ≈ 2x the timeouts{} value. With no
+// deadline on ctx (unit tests, Background) there is no budget to capture:
+// the wait is unbounded except for explicit cancellation, and execCtx is
+// ctx itself (cancellation preserved as before).
+//
+// On wait failure returns ctx.Err() (or the wait budget's
+// DeadlineExceeded) so the caller can wrap it in its typed error kind —
+// unchanged from the pre-FIFO polling implementation.
+func iisLockGlobalWrite(ctx context.Context, host string) (func(), context.Context, error) {
 	mu := iisGlobalWriteMutex(host)
-	for {
-		if mu.TryLock() {
-			return mu.Unlock, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Millisecond):
-		}
+
+	// Capture the remaining budget at runner entry. Providers create the
+	// WithTimeout ctx before the client call, so this is the operation
+	// budget minus any pre-runner time (e.g. the binding ManagementPath
+	// probe, which runs before runBindingWrite by design).
+	budget, hasBudget := time.Duration(0), false
+	if deadline, ok := ctx.Deadline(); ok {
+		budget, hasBudget = time.Until(deadline), true
 	}
+
+	// Fast path: free mutex with nobody queued (invariant: an unowned
+	// mutex never has a queue, because unlock grants the head waiter
+	// synchronously). The queue check is belt-and-braces fairness.
+	mu.mu.Lock()
+	if !mu.locked && len(mu.queue) == 0 {
+		mu.locked = true
+		mu.mu.Unlock()
+		execCtx, unlock := iisGlobalWriteAcquired(ctx, mu, budget, hasBudget)
+		return unlock, execCtx, nil
+	}
+	waiter := &iisFairWaiter{ch: make(chan struct{})}
+	mu.queue = append(mu.queue, waiter)
+	mu.mu.Unlock()
+
+	// Wait context: WithoutCancel strips the parent deadline/cancel, then
+	// the captured budget bounds the queue wait alone. Without a budget
+	// the wait context never fires and only explicit parent cancellation
+	// (selected on ctx below) ends the wait.
+	waitBase := context.WithoutCancel(ctx)
+	var waitCtx context.Context
+	var waitCancel context.CancelFunc
+	if hasBudget {
+		waitCtx, waitCancel = context.WithTimeout(waitBase, budget)
+	} else {
+		waitCtx, waitCancel = context.WithCancel(waitBase)
+	}
+	defer waitCancel()
+
+	// abandon unlinks a failed waiter from the queue. If the grant raced
+	// with the failure (the previous holder already transferred ownership
+	// to this waiter), the waiter owns the lock and must hand it straight
+	// to the next in line — ownership is never dropped on the floor.
+	abandon := func() {
+		mu.mu.Lock()
+		if waiter.granted {
+			mu.grantNextLocked()
+		} else {
+			for i, w := range mu.queue {
+				if w == waiter {
+					mu.queue = append(mu.queue[:i], mu.queue[i+1:]...)
+					break
+				}
+			}
+		}
+		mu.mu.Unlock()
+	}
+
+	select {
+	case <-waiter.ch:
+		// Granted in FIFO order (ownership already transferred under mu).
+	case <-ctx.Done():
+		abandon()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// Explicit cancellation aborts promptly, budget or not.
+			return nil, nil, context.Canceled
+		}
+		return nil, nil, ctx.Err()
+	case <-waitCtx.Done():
+		abandon()
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, waitCtx.Err()
+	}
+
+	execCtx, unlock := iisGlobalWriteAcquired(ctx, mu, budget, hasBudget)
+	return unlock, execCtx, nil
+}
+
+// iisGlobalWriteAcquired builds the (execCtx, unlock) pair handed to a
+// lock holder; both acquisition sites (fast path and FIFO grant) build it
+// here so the cancellation bridge and its teardown exist in exactly one
+// place:
+//
+//   - With a captured budget: execCtx is a fresh
+//     WithTimeout(WithoutCancel(parent), budget) — queue time is excluded
+//     — with an AfterFunc bridge that cancels it ONLY on an explicit
+//     parent context.Canceled (parent deadline expiry is the old,
+//     superseded budget and must not cut the fresh one; the execCtx timer
+//     itself still bounds execution). unlock stops the bridge (no
+//     goroutine retained past the critical section), cancels execCtx, and
+//     releases the mutex to the next FIFO waiter. The bridge is what the
+//     previous bare-WithoutCancel execCtx lacked: an explicit Terraform
+//     cancellation during EXECUTION (after the wait) now aborts promptly
+//     instead of running to the fresh budget's end.
+//   - Without a budget: execCtx is the parent ctx itself (cancellation
+//     and values preserved verbatim, as before this budgeting existed);
+//     unlock only releases the mutex.
+//
+// unlock is idempotent (sync.Once): a double release on a FIFO mutex
+// would silently grant ownership twice, where the old sync.Mutex panicked
+// loudly — the guard keeps the failure mode safe without changing the
+// defer-unlock() contract.
+func iisGlobalWriteAcquired(ctx context.Context, mu *iisFairMutex, budget time.Duration, hasBudget bool) (context.Context, func()) {
+	execCtx := ctx
+	execCancel := context.CancelFunc(func() {})
+	stopBridge := func() bool { return true }
+	if hasBudget {
+		execCtx, execCancel = context.WithTimeout(context.WithoutCancel(ctx), budget)
+		stopBridge = context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				execCancel()
+			}
+		})
+	}
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			stopBridge()
+			execCancel()
+			mu.unlock()
+		})
+	}
+	return execCtx, unlock
 }
 
 // iisRetryBackoff is the pause before retry attempt n (1-based). A variable

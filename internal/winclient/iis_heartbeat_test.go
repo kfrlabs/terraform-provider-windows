@@ -426,6 +426,55 @@ func TestIISHeartbeat_ProbeTimeout_Unreadable(t *testing.T) {
 	}
 }
 
+// App-pool heartbeat parity (#615 amplification fix): runAppPoolEnvelope
+// and its stdin variant must carry the same prelude/trailer and
+// timeout-only probe as site/binding, so app-pool stalls are
+// attributable (last_phase) instead of absent.
+func TestIISHeartbeat_AppPoolTimeout_AttachesLastPhase(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(c *IISAppPoolClient) error
+	}{
+		{"envelope", func(c *IISAppPoolClient) error {
+			_, err := c.runAppPoolEnvelope(context.Background(), "update", "api", "$x = 1")
+			return err
+		}},
+		{"envelope with input", func(c *IISAppPoolClient) error {
+			_, err := c.runAppPoolEnvelopeWithInput(context.Background(), "update", "api", "$x = 1", "s3cret\n")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotScript string
+			restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+				if strings.Contains(script, "$hbProbePath") {
+					return "phase=header ts=2026-12-12T00:00:02Z\n", "", nil
+				}
+				gotScript = script
+				return "", "", context.DeadlineExceeded
+			})
+			defer restore()
+
+			c := iis615NewAppPoolClient(t, "winiis-hb-pool")
+			err := tc.run(c)
+			var ape *IISAppPoolError
+			if !errors.As(err, &ape) {
+				t.Fatalf("expected *IISAppPoolError, got %T (%v)", err, err)
+			}
+			if ape.Context["last_phase"] != "header" {
+				t.Errorf("last_phase = %q, want header (ctx %v)", ape.Context["last_phase"], ape.Context)
+			}
+			// Prelude/trailer present and ordered around the user script.
+			hbIdx := strings.Index(gotScript, "$HeartbeatFile")
+			scriptIdx := strings.Index(gotScript, "$x = 1")
+			trailerIdx := strings.Index(gotScript, "Remove-Item -Path $HeartbeatFile")
+			if hbIdx < 0 || scriptIdx < 0 || trailerIdx < 0 || hbIdx >= scriptIdx || scriptIdx >= trailerIdx {
+				t.Errorf("app-pool script must order heartbeat prelude < script < trailer (hb=%d script=%d trailer=%d):\n%s", hbIdx, scriptIdx, trailerIdx, gotScript)
+			}
+		})
+	}
+}
+
 func TestIISHeartbeat_RemoteErrorCarriesNoLastPhase(t *testing.T) {
 	defer stubIISBindingManagementPath(22)()
 	var probeCalls int

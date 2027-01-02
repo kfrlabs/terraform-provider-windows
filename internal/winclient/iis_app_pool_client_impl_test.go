@@ -17,7 +17,13 @@
 //   - #615: global IIS write lock — behavioural concurrency tests against a
 //     fake transport (same-host app-pool/site writes never overlap inside
 //     the transport, different hosts overlap, cancelled lock-wait returns
-//     typed config_locked, reads complete while a write holds the lock)
+//     typed config_locked, reads complete while a write holds the lock, the
+//     lock is held across flake retries on the stdin variant, and the
+//     public Update path takes the lock)
+//   - F01/F02 (#615 acceptance): lock-wait budgeting (waiter exec budget is
+//     not consumed by queue time, cancelled-vs-deadline waiter distinction)
+//     and the idle-watchdog ctx wiring of the IIS envelope runners (the
+//     transport-level watchdog behaviour itself is in transport_test.go)
 //   - parseIISAppPoolState: null, happy path, bad JSON, schedule quirks
 //   - CRUD happy paths + validation short-circuit
 package winclient
@@ -974,11 +980,17 @@ type iis615Transport struct {
 	release     chan struct{}
 	releaseOnce sync.Once
 	entered     chan string // normalised host of every transport entry
+	// decide, when set, overrides the response/parking for one transport
+	// call (call is the 1-based global entry sequence). handled=false
+	// keeps the default behaviour (okResponse, park on marker scripts).
+	decide func(call int, script, stdin string) (resp string, park bool, handled bool)
 
 	mu            sync.Mutex
+	calls         int
 	activeByHost  map[string]int
 	maxByHost     map[string]int
 	entriesByHost map[string]int
+	stdins        []string // stdin payload of every call, in entry order
 	activeGlobal  int
 	maxGlobal     int
 }
@@ -1003,12 +1015,15 @@ func (f *iis615Transport) releaseWrites() {
 }
 
 // run implements the stubIISRun signature.
-func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (string, string, error) {
+func (f *iis615Transport) run(_ context.Context, c *Client, script, stdin string) (string, string, error) {
 	host := ""
 	if c != nil {
 		host = strings.ToLower(strings.TrimSpace(c.cfg.Host))
 	}
 	f.mu.Lock()
+	f.calls++
+	call := f.calls
+	f.stdins = append(f.stdins, stdin)
 	f.activeByHost[host]++
 	if f.activeByHost[host] > f.maxByHost[host] {
 		f.maxByHost[host] = f.activeByHost[host]
@@ -1021,7 +1036,14 @@ func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (s
 	f.mu.Unlock()
 
 	f.entered <- host
-	if f.release != nil && strings.Contains(script, iis615WriteMarker) {
+	resp := f.okResponse
+	park := f.release != nil && strings.Contains(script, iis615WriteMarker)
+	if f.decide != nil {
+		if r, p, handled := f.decide(call, script, stdin); handled {
+			resp, park = r, p
+		}
+	}
+	if park && f.release != nil {
 		<-f.release
 	}
 
@@ -1029,7 +1051,7 @@ func (f *iis615Transport) run(_ context.Context, c *Client, script, _ string) (s
 	f.activeByHost[host]--
 	f.activeGlobal--
 	f.mu.Unlock()
-	return f.okResponse, "", nil
+	return resp, "", nil
 }
 
 // snapshot returns (entries, maxConcurrentForHost, maxConcurrentGlobal).
@@ -1037,6 +1059,16 @@ func (f *iis615Transport) snapshot(host string) (int, int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.entriesByHost[host], f.maxByHost[host], f.maxGlobal
+}
+
+// stdinSnapshot returns the stdin payload of every transport call so far,
+// in entry order (empty string for calls on the non-stdin transport).
+func (f *iis615Transport) stdinSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, len(f.stdins))
+	copy(out, f.stdins)
+	return out
 }
 
 func iis615NewAppPoolClient(t *testing.T, host string) *IISAppPoolClient {
@@ -1105,9 +1137,20 @@ func iis615WaitErr(t *testing.T, what string, ch <-chan error) error {
 // per-host (and global) transport concurrency must stay at 1.
 func iis615AssertWritesSerialised(t *testing.T, host, firstName string, first func(context.Context) error, secondName string, second func(context.Context) error) {
 	t.Helper()
+	iis615AssertWritesSerialisedOpts(t, host, nil, firstName, first, secondName, second)
+}
+
+// iis615AssertWritesSerialisedOpts is iis615AssertWritesSerialised with an
+// optional transport hook (configure runs before the fake is installed and
+// before either job starts), for jobs whose scripts carry no write marker.
+func iis615AssertWritesSerialisedOpts(t *testing.T, host string, configure func(*iis615Transport), firstName string, first func(context.Context) error, secondName string, second func(context.Context) error) {
+	t.Helper()
 	hostKey := strings.ToLower(strings.TrimSpace(host))
 	release := make(chan struct{})
 	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	if configure != nil {
+		configure(fake)
+	}
 	restore := stubIISRun(fake.run)
 	defer restore()
 	defer fake.releaseWrites()
@@ -1381,5 +1424,900 @@ func TestIISAppPoolRead_DoesNotTakeGlobalWriteLock(t *testing.T) {
 	fake.releaseWrites()
 	if err := iis615WaitErr(t, "writer runAppPoolWrite", writerDone); err != nil {
 		t.Errorf("writer: unexpected error: %v", err)
+	}
+}
+
+func TestIISAppPoolUpdate_GlobalLockSerialisesAgainstSiteWrite(t *testing.T) {
+	// C1 (public entry point): IISAppPoolClient.Update must take the same
+	// global write lock as runAppPoolWrite — the direct-runner tests alone
+	// would keep passing if Update ever bypassed the runner (e.g. called
+	// the envelope helper directly). The generated Update script carries
+	// no write marker, so the transport parks the first call via decide:
+	// the Update is launched first and observed inside the transport
+	// before the site write starts, so call 1 is unambiguously the Update.
+	host := "iis615-host-update-path"
+	pool := iis615NewAppPoolClient(t, host)
+	site := iis615NewSiteClient(t, host)
+	mode := "Classic"
+	update := func(ctx context.Context) error {
+		_, err := pool.Update(ctx, IISAppPoolInput{
+			Name: "api", Settings: IISAppPoolSettings{ManagedPipelineMode: &mode},
+		})
+		return err
+	}
+	iis615AssertWritesSerialisedOpts(t, host, func(f *iis615Transport) {
+		ok := f.okResponse
+		f.decide = func(call int, _, _ string) (string, bool, bool) {
+			if call == 1 {
+				return ok, true, true
+			}
+			return "", false, false
+		}
+	},
+		"IISAppPoolClient.Update", update,
+		"runSiteWrite", iis615SiteWriteJob(site, "site-after-update"))
+}
+
+func TestIISAppPoolWrite_GlobalLockHeldAcrossRetriesWithStdin(t *testing.T) {
+	// C1 (retry loop + stdin variant): the global lock must be held for
+	// the WHOLE runAppPoolWrite operation — across the flake-retry backoff
+	// and every attempt — on the stdin transport too, not re-acquired per
+	// attempt. Attempt 1 returns the file-has-changed-on-disk flake; the
+	// writer then parks inside its backoff wait (stubbed backoff func) and
+	// attempt 2 parks inside the transport (marker script). A same-host
+	// site write launched during the backoff must not enter the transport
+	// at either point, and both attempts must carry the stdin payload.
+	// Releasing the lock between attempts (or skipping it on the stdin
+	// branch) lets the competitor in during the backoff and fails here.
+	host := "iis615-host-retry-lock"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	flake := iisErr(t, "unknown", "Cannot commit configuration changes because the file has changed on disk.")
+	fake.decide = func(call int, _, _ string) (string, bool, bool) {
+		if call == 1 {
+			return flake, false, true
+		}
+		return "", false, false
+	}
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	// Park the retrying writer inside its backoff wait (still holding the
+	// lock) until the test releases it, so the competitor launch below is
+	// deterministic rather than racing the production 200ms sleep.
+	backoffEntered := make(chan struct{})
+	allowRetryCh := make(chan struct{})
+	var allowRetryOnce, backoffEnteredOnce sync.Once
+	allowRetry := func() { allowRetryOnce.Do(func() { close(allowRetryCh) }) }
+	defer allowRetry()
+	oldBackoff := iisRetryBackoff
+	iisRetryBackoff = func(int) time.Duration {
+		backoffEnteredOnce.Do(func() { close(backoffEntered) })
+		<-allowRetryCh
+		return 0
+	}
+	defer func() { iisRetryBackoff = oldBackoff }()
+
+	pool := iis615NewAppPoolClient(t, host)
+	site := iis615NewSiteClient(t, host)
+
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := pool.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-retry", "s3cret\n")
+		writerDone <- err
+	}()
+	iis615WaitEntered(t, fake, host, "retrying runAppPoolWrite attempt 1")
+
+	select {
+	case <-backoffEntered:
+	case <-time.After(5 * time.Second):
+		allowRetry()
+		fake.releaseWrites()
+		<-writerDone
+		t.Fatal("retrying writer never reached its backoff wait after the flake")
+	}
+
+	competitorDone := make(chan error, 1)
+	go func() { competitorDone <- iis615SiteWriteJob(site, "site-during-retry")(context.Background()) }()
+
+	select {
+	case h := <-fake.entered:
+		allowRetry()
+		fake.releaseWrites()
+		<-writerDone
+		<-competitorDone
+		t.Fatalf("runSiteWrite entered the fake transport (host %q) while the retrying stdin writer was parked in its backoff wait: the lock must be held across retries, not released between attempts", h)
+	case <-time.After(400 * time.Millisecond):
+		// Expected: competitor blocked acquiring the global lock while
+		// the writer sits in its retry backoff.
+	}
+
+	allowRetry()
+	iis615WaitEntered(t, fake, host, "retrying runAppPoolWrite attempt 2")
+
+	// Both attempts have run on the stdin transport and the competitor is
+	// still locked out: 2 entries, observed per-host concurrency 1.
+	if entries, maxHost, _ := fake.snapshot(host); entries != 2 || maxHost != 1 {
+		t.Errorf("during retry: transport entries=%d maxHost=%d, want 2/1 (competitor still locked out)", entries, maxHost)
+	}
+	if stdins := fake.stdinSnapshot(); len(stdins) != 2 || stdins[0] != "s3cret\n" || stdins[1] != "s3cret\n" {
+		t.Errorf("both retry attempts must use the stdin transport, got stdins %q", stdins)
+	}
+
+	fake.releaseWrites()
+	iis615WaitEntered(t, fake, host, "runSiteWrite after retrying writer released the lock")
+	if err := iis615WaitErr(t, "retrying runAppPoolWrite", writerDone); err != nil {
+		t.Errorf("retrying writer: unexpected error: %v", err)
+	}
+	if err := iis615WaitErr(t, "runSiteWrite competitor", competitorDone); err != nil {
+		t.Errorf("competitor: unexpected error: %v", err)
+	}
+	if entries, maxHost, maxGlobal := fake.snapshot(host); entries != 3 || maxHost != 1 || maxGlobal != 1 {
+		t.Errorf("final: transport entries=%d maxHost=%d maxGlobal=%d, want 3/1/1 (no same-host overlap at any point of the retry loop)", entries, maxHost, maxGlobal)
+	}
+	if stdins := fake.stdinSnapshot(); len(stdins) != 3 || stdins[2] != "" {
+		t.Errorf("competitor site write must not use the stdin transport, got stdins %q", stdins)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// F01/F02 idle-watchdog wiring + lock-wait budgeting (#615 acceptance)
+// ---------------------------------------------------------------------------
+
+// TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog pins the production wiring
+// the short-budget transport tests cannot wait out (the IIS runners pin the
+// fixed budget): every IIS envelope runner must arm the idle watchdog by
+// putting iisOneShotIdleTimeout into the ctx it hands to runIISPowerShell —
+// app-pool (plain + stdin variant), site and binding. The transport abort
+// itself is proven behaviourally in transport_test.go
+// (TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline) with a
+// short injected budget through the same ctx seam.
+func TestIISAppPoolEnvelope_ArmsOneShotIdleWatchdog(t *testing.T) {
+	base, err := New(Config{Host: "winiis01", Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	okResp := iisOK(t, map[string]any{})
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		{"app-pool envelope", func() error {
+			_, err := NewIISAppPoolClient(base).runAppPoolEnvelope(context.Background(), "update", "api", "$x = 1")
+			return err
+		}},
+		{"app-pool envelope with input", func() error {
+			_, err := NewIISAppPoolClient(base).runAppPoolEnvelopeWithInput(context.Background(), "update", "api", "$x = 1", "s3cret\n")
+			return err
+		}},
+		{"site envelope", func() error {
+			_, err := NewIISSiteClient(base).runSiteEnvelope(context.Background(), "update", "web", "$x = 1")
+			return err
+		}},
+		{"binding envelope", func() error {
+			_, err := NewIISBindingClient(base).runBindingEnvelope(context.Background(), "update", "web", "$x = 1")
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var budgets []time.Duration
+			restore := stubIISRun(func(ctx context.Context, _ *Client, _, _ string) (string, string, error) {
+				budgets = append(budgets, oneShotIdleTimeoutFromContext(ctx))
+				return okResp, "", nil
+			})
+			defer restore()
+			if err := tc.run(); err != nil {
+				t.Fatalf("envelope run: %v", err)
+			}
+			if len(budgets) != 1 {
+				t.Fatalf("transport calls = %d, want 1", len(budgets))
+			}
+			if budgets[0] != iisOneShotIdleTimeout {
+				t.Errorf("ctx idle budget = %v, want iisOneShotIdleTimeout (%v)", budgets[0], iisOneShotIdleTimeout)
+			}
+			if budgets[0] != 60*time.Second {
+				t.Errorf("ctx idle budget = %v, want the justified 60s F01/F02 budget", budgets[0])
+			}
+		})
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockWaiterBudgetNotConsumedByQueue proves the
+// F01/F02 lock budgeting: a waiter that acquires the global lock after
+// queueing behind a parked holder gets a FRESH execCtx carrying the full
+// captured budget, not the caller's original ctx with queue time already
+// charged against it. The fake transport honours ctx the way the real
+// one-shot transport does (returns ctx.Err() on expiry), so under the
+// pre-fix threading the waiter's 600ms execution would die at its original
+// deadline (~300ms after acquisition); with budgeting it completes, at an
+// elapsed time past the waiter's original 1s deadline. The remaining
+// exec budget observed at transport entry is asserted directly as well.
+func TestIISAppPoolWrite_GlobalLockWaiterBudgetNotConsumedByQueue(t *testing.T) {
+	host := "iis615-host-budget-queue"
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHolder := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseHolder()
+	okResp := iisOK(t, testIISAppPoolState())
+
+	var mu sync.Mutex
+	calls := 0
+	var waiterExecRemaining time.Duration
+	entered := make(chan int, 4)
+	restore := stubIISRun(func(ctx context.Context, _ *Client, _, _ string) (string, string, error) {
+		mu.Lock()
+		calls++
+		call := calls
+		mu.Unlock()
+		if call == 2 {
+			if deadline, ok := ctx.Deadline(); ok {
+				mu.Lock()
+				waiterExecRemaining = time.Until(deadline)
+				mu.Unlock()
+			}
+		}
+		entered <- call
+		if call == 1 {
+			select {
+			case <-release:
+				return okResp, "", nil
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(600 * time.Millisecond):
+			return okResp, "", nil
+		}
+	})
+	defer restore()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "budget-holder")(context.Background()) }()
+	select {
+	case call := <-entered:
+		if call != 1 {
+			releaseHolder()
+			t.Fatalf("first transport entry = call %d, want holder call 1", call)
+		}
+	case <-time.After(5 * time.Second):
+		releaseHolder()
+		<-holderDone
+		t.Fatal("holder never entered the fake transport")
+	}
+
+	const waiterBudget = time.Second
+	waiterCtx, cancel := context.WithTimeout(context.Background(), waiterBudget)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := waiter.runAppPoolWrite(waiterCtx, "update", "api", iis615WriteMarker+"-budget-waiter", "")
+		waiterDone <- err
+	}()
+
+	// Park the holder for most of the waiter's budget, then release it:
+	// the waiter acquires with only ~300ms of its original ctx left, but
+	// its 600ms execution must still fit the fresh execCtx budget.
+	time.Sleep(700 * time.Millisecond)
+	select {
+	case call := <-entered:
+		releaseHolder()
+		<-holderDone
+		<-waiterDone
+		t.Fatalf("waiter entered the transport (call %d) while the holder was still parked", call)
+	default:
+	}
+	releaseHolder()
+
+	if err := iis615WaitErr(t, "budget holder", holderDone); err != nil {
+		t.Errorf("budget holder: unexpected error: %v", err)
+	}
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("budget waiter did not return within 5s")
+	}
+	elapsed := time.Since(start)
+	if werr != nil {
+		t.Fatalf("waiter must complete on its fresh exec budget after queueing, got: %v", werr)
+	}
+	if elapsed <= waiterBudget {
+		t.Errorf("waiter elapsed %v <= its %v budget: completion never spanned past the original deadline, so the fresh-budget claim is unproven", elapsed, waiterBudget)
+	}
+	select {
+	case call := <-entered:
+		if call != 2 {
+			t.Errorf("second transport entry = call %d, want waiter call 2", call)
+		}
+	default:
+		t.Error("waiter transport entry was never signalled")
+	}
+	mu.Lock()
+	remaining := waiterExecRemaining
+	mu.Unlock()
+	if remaining <= 0 {
+		t.Errorf("waiter exec ctx carried no deadline at transport entry (remaining %v): execCtx must be the fresh budgeted ctx", remaining)
+	} else if remaining < 700*time.Millisecond {
+		t.Errorf("waiter exec ctx had only %v left at transport entry, want >= 700ms of its %v budget (queue time must not consume it; the pre-fix ctx would show ~300ms)", remaining, waiterBudget)
+	}
+	t.Logf("budget waiter queued ~700ms then executed 600ms, completing after %v on a %v original budget (exec ctx remaining at entry %v)", elapsed, waiterBudget, remaining)
+}
+
+// TestIISAppPoolWrite_GlobalLockCancelledWaiterWithBudget is the budgeted
+// sibling of TestIISAppPoolWrite_GlobalLockCancelledContextWhileWaiting
+// (which uses a deadline-free WithCancel ctx): with a deadline present the
+// wait runs on a WithoutCancel-derived ctx bounded by the captured budget,
+// and an explicit cancel must still abort promptly — distinguishable from
+// DeadlineExceeded in the typed config_locked error.
+func TestIISAppPoolWrite_GlobalLockCancelledWaiterWithBudget(t *testing.T) {
+	host := "iis615-host-cancel-budget"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "cancel-budget-holder")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "cancel-budget holder runAppPoolWrite")
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := waiter.runAppPoolWrite(waitCtx, "update", "api", iis615WriteMarker+"-cancel-budget-waiter", "")
+		waiterDone <- err
+	}()
+	// Let the waiter reach the lock wait (several 20 ms polls), then cancel
+	// long before its 30s budget expires.
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		fake.releaseWrites()
+		<-holderDone
+		<-waiterDone
+		t.Fatal("cancelled budgeted lock waiter did not return within 5s")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cancelled budgeted waiter took %v to return after cancel, want prompt (<2s)", elapsed)
+	}
+	if werr == nil {
+		t.Fatal("cancelled budgeted waiter must return an error, got nil")
+	}
+	if !IsIISAppPoolError(werr, IISAppPoolErrorConfigLocked) {
+		t.Errorf("cancelled budgeted waiter kind must be config_locked, got %T: %v", werr, werr)
+	}
+	if !errors.Is(werr, ErrIISAppPoolConfigLocked) {
+		t.Errorf("errors.Is(err, ErrIISAppPoolConfigLocked) = false for %v", werr)
+	}
+	if !errors.Is(werr, context.Canceled) {
+		t.Errorf("explicit cancel with budget present must wrap context.Canceled, got %v", werr)
+	}
+	if errors.Is(werr, context.DeadlineExceeded) {
+		t.Errorf("explicit cancel must not surface as context.DeadlineExceeded, got %v", werr)
+	}
+	if entries, _, _ := fake.snapshot(host); entries != 1 {
+		t.Errorf("transport entries = %d, want 1 (holder only; cancelled waiter never ran)", entries)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "cancel-budget holder", holderDone); err != nil {
+		t.Errorf("cancel-budget holder: unexpected error: %v", err)
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockDeadlineWaiterAbortsAtCapturedBudget proves
+// the other half of the budgeting distinction: a waiter whose budget
+// expires while it is still queued aborts as typed config_locked at the
+// captured budget (not after acquiring with no time left, and not
+// instantly), wrapping context.DeadlineExceeded — never Canceled.
+func TestIISAppPoolWrite_GlobalLockDeadlineWaiterAbortsAtCapturedBudget(t *testing.T) {
+	host := "iis615-host-deadline-wait"
+	release := make(chan struct{})
+	fake := newIIS615Transport(iisOK(t, testIISAppPoolState()), release)
+	restore := stubIISRun(fake.run)
+	defer restore()
+	defer fake.releaseWrites()
+
+	holder := iis615NewAppPoolClient(t, host)
+	waiter := iis615NewAppPoolClient(t, host)
+	holderDone := make(chan error, 1)
+	go func() { holderDone <- iis615AppPoolWriteJob(holder, "deadline-holder")(context.Background()) }()
+	iis615WaitEntered(t, fake, host, "deadline holder runAppPoolWrite")
+
+	const waiterBudget = 300 * time.Millisecond
+	waitCtx, cancel := context.WithTimeout(context.Background(), waiterBudget)
+	defer cancel()
+	waiterDone := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := waiter.runAppPoolWrite(waitCtx, "update", "api", iis615WriteMarker+"-deadline-waiter", "")
+		waiterDone <- err
+	}()
+
+	var werr error
+	select {
+	case werr = <-waiterDone:
+	case <-time.After(5 * time.Second):
+		fake.releaseWrites()
+		<-holderDone
+		<-waiterDone
+		t.Fatal("deadline waiter did not return within 5s")
+	}
+	elapsed := time.Since(start)
+	if werr == nil {
+		t.Fatal("deadline waiter must return an error when its captured budget expires in the queue, got nil")
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("deadline waiter returned after %v, before its %v captured budget expired: the wait must run for the budget, not fail instantly", elapsed, waiterBudget)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("deadline waiter took %v, want abort at the ~%v captured budget", elapsed, waiterBudget)
+	}
+	if !IsIISAppPoolError(werr, IISAppPoolErrorConfigLocked) {
+		t.Errorf("deadline waiter kind must be config_locked, got %T: %v", werr, werr)
+	}
+	if !errors.Is(werr, ErrIISAppPoolConfigLocked) {
+		t.Errorf("errors.Is(err, ErrIISAppPoolConfigLocked) = false for %v", werr)
+	}
+	if !errors.Is(werr, context.DeadlineExceeded) {
+		t.Errorf("budget expiry in the queue must wrap context.DeadlineExceeded, got %v", werr)
+	}
+	if errors.Is(werr, context.Canceled) {
+		t.Errorf("budget expiry must not surface as context.Canceled, got %v", werr)
+	}
+	if entries, _, _ := fake.snapshot(host); entries != 1 {
+		t.Errorf("transport entries = %d, want 1 (holder only; deadline waiter never ran)", entries)
+	}
+
+	fake.releaseWrites()
+	if err := iis615WaitErr(t, "deadline holder", holderDone); err != nil {
+		t.Errorf("deadline holder: unexpected error: %v", err)
+	}
+	// Lock is reusable after the deadline-aborted wait (transport release
+	// already closed, so the fresh write passes straight through).
+	if _, err := waiter.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-deadline", ""); err != nil {
+		t.Errorf("write after deadline-aborted waiter must succeed (no leaked lock): %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #615 amplification fixes: FIFO-fair waiting + cancellation bridge
+// ---------------------------------------------------------------------------
+
+// iis615WaitQueueLen polls until host's fair-mutex queue reaches want
+// entries (or fails the test), so waiter arrival order is established
+// deterministically instead of by sleeps.
+func iis615WaitQueueLen(t *testing.T, host string, want int) {
+	t.Helper()
+	mu := iisGlobalWriteMutex(host)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.mu.Lock()
+		n := len(mu.queue)
+		mu.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue for host %q never reached %d waiters (last %d)", host, want, n)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// TestIISGlobalWriteLock_FIFOGrantOrder proves strict FIFO serving: with
+// the holder parked, three waiters queue in a known arrival order; each
+// unlock grants exactly the longest-waiting waiter. A TryLock race could
+// not guarantee this order.
+func TestIISGlobalWriteLock_FIFOGrantOrder(t *testing.T) {
+	host := "iis615-host-fifo-order"
+	unlockHolder, _, err := iisLockGlobalWrite(context.Background(), host)
+	if err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+
+	granted := make(chan int, 3)
+	release := make([]chan struct{}, 4)
+	for i := range release {
+		release[i] = make(chan struct{})
+	}
+	var wg sync.WaitGroup
+	for id := 1; id <= 3; id++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock, _, err := iisLockGlobalWrite(context.Background(), host)
+			if err != nil {
+				t.Errorf("waiter %d acquire: %v", id, err)
+				return
+			}
+			granted <- id
+			<-release[id]
+			unlock()
+		}()
+		// Establish arrival order deterministically: waiter id must be
+		// queued before the next waiter starts.
+		iis615WaitQueueLen(t, host, id)
+	}
+
+	unlockHolder()
+	for want := 1; want <= 3; want++ {
+		select {
+		case got := <-granted:
+			if got != want {
+				t.Fatalf("grant order violated: got waiter %d, want %d (FIFO broken)", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("waiter %d was never granted the lock", want)
+		}
+		close(release[want])
+	}
+	wg.Wait()
+}
+
+// TestIISGlobalWriteLock_CancelledWaiterLeavesQueue proves a cancelled
+// waiter unlinks promptly with the context.Canceled error, never blocks
+// or reorders its neighbours, and never acquires the lock afterwards.
+func TestIISGlobalWriteLock_CancelledWaiterLeavesQueue(t *testing.T) {
+	host := "iis615-host-fifo-cancel"
+	unlockHolder, _, err := iisLockGlobalWrite(context.Background(), host)
+	if err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+	defer unlockHolder()
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	type result struct {
+		id  int
+		err error
+	}
+	results := make(chan result, 2)
+	grants := make(chan int, 2)
+	startWaiter := func(id int, ctx context.Context) {
+		go func() {
+			unlock, _, err := iisLockGlobalWrite(ctx, host)
+			results <- result{id, err}
+			if err == nil {
+				grants <- id
+				unlock()
+			}
+		}()
+	}
+	startWaiter(1, ctx1)
+	iis615WaitQueueLen(t, host, 1)
+	startWaiter(2, ctx2)
+	iis615WaitQueueLen(t, host, 2)
+
+	start := time.Now()
+	cancel1()
+	select {
+	case r := <-results:
+		if r.id != 1 || !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("cancelled waiter result = %+v, want waiter 1 with context.Canceled", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled FIFO waiter did not return promptly")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("cancelled waiter took %v to leave the queue, want prompt (<2s)", elapsed)
+	}
+	// Only waiter 2 remains queued; the cancelled slot must be gone.
+	iis615WaitQueueLen(t, host, 1)
+
+	unlockHolder()
+	select {
+	case id := <-grants:
+		if id != 2 {
+			t.Fatalf("grant after cancel went to waiter %d, want 2 (cancelled waiter must never be granted)", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter was never granted after holder release")
+	}
+	select {
+	case r := <-results:
+		if r.id != 2 || r.err != nil {
+			t.Fatalf("surviving waiter result = %+v, want waiter 2 nil error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter never returned")
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockParentCancelDuringExecutionAborts proves
+// the cancellation bridge (B1): with a budget present, the execCtx is a
+// fresh WithTimeout(WithoutCancel(ctx)) — an explicit parent cancel AFTER
+// acquisition must still abort execution promptly instead of being
+// stripped until the fresh budget expires.
+func TestIISAppPoolWrite_GlobalLockParentCancelDuringExecutionAborts(t *testing.T) {
+	host := "iis615-host-exec-cancel"
+	entered := make(chan struct{}, 1)
+	restore := stubIISRun(func(ctx context.Context, _ *Client, script, _ string) (string, string, error) {
+		if strings.Contains(script, "$hbProbePath") {
+			// F14 probe after the timeout: answer instantly instead of
+			// parking on the probe ctx (30s bound) like the real one.
+			return "HEARTBEAT:ABSENT\n", "", nil
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return "", "", ctx.Err()
+	})
+	defer restore()
+
+	c := iis615NewAppPoolClient(t, host)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.runAppPoolWrite(ctx, "update", "api", iis615WriteMarker+"-exec-cancel", "")
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write never entered the fake transport")
+	}
+	start := time.Now()
+	cancel()
+
+	var werr error
+	select {
+	case werr = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled-during-execution write did not return within 5s (bridge missing?)")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("write took %v to abort after parent cancel, want prompt (<2s)", elapsed)
+	}
+	if werr == nil {
+		t.Fatal("cancelled-during-execution write must return an error, got nil")
+	}
+	if !errors.Is(werr, context.Canceled) {
+		t.Errorf("parent cancel during execution must surface as context.Canceled via the bridge, got %v", werr)
+	}
+	// Lock released by the aborted write: a fresh write on a fresh
+	// stub succeeds and enters the transport.
+	entered2 := make(chan struct{}, 1)
+	restore2 := stubIISRun(func(_ context.Context, _ *Client, _, _ string) (string, string, error) {
+		select {
+		case entered2 <- struct{}{}:
+		default:
+		}
+		return iisOK(t, testIISAppPoolState()), "", nil
+	})
+	defer restore2()
+	if _, err := c.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-exec-cancel", ""); err != nil {
+		t.Errorf("write after exec-cancelled write must succeed (no leaked lock): %v", err)
+	}
+	select {
+	case <-entered2:
+	default:
+		t.Error("post-cancel write never entered the transport")
+	}
+}
+
+// TestIISAppPoolWrite_GlobalLockSerialisesAgainstBindingWrite completes
+// the C1 matrix (pool<->site and pool<->pool already covered): a binding
+// write and an app-pool write on the same host never overlap inside the
+// transport, in both orders.
+func TestIISAppPoolWrite_GlobalLockSerialisesAgainstBindingWrite(t *testing.T) {
+	bindingJob := func(c *IISBindingClient, label string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			_, err := c.runBindingWrite(ctx, "update", "web", iis615WriteMarker+"-"+label)
+			return err
+		}
+	}
+	newBinding := func(t *testing.T, host string) *IISBindingClient {
+		t.Helper()
+		c, err := New(Config{Host: host, Username: "u", Password: "p", Timeout: 30 * time.Second, InsecureIgnoreHostKey: BoolPtr(true)})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		return NewIISBindingClient(c)
+	}
+
+	t.Run("AppPoolFirstBindingWaits", func(t *testing.T) {
+		host := "iis615-xhost-poolbindingfirst"
+		pool := iis615NewAppPoolClient(t, host)
+		binding := newBinding(t, host)
+		iis615AssertWritesSerialised(t, host,
+			"runAppPoolWrite", iis615AppPoolWriteJob(pool, "pool-first"),
+			"runBindingWrite", bindingJob(binding, "binding-second"))
+	})
+	t.Run("BindingFirstAppPoolWaits", func(t *testing.T) {
+		host := "iis615-xhost-bindingfirst"
+		pool := iis615NewAppPoolClient(t, host)
+		binding := newBinding(t, host)
+		iis615AssertWritesSerialised(t, host,
+			"runBindingWrite", bindingJob(binding, "binding-first"),
+			"runAppPoolWrite", iis615AppPoolWriteJob(pool, "pool-second"))
+	})
+}
+
+// TestIISGlobalWriteLock_ExpiredWaiterLeavesQueue is the deadline twin of
+// TestIISGlobalWriteLock_CancelledWaiterLeavesQueue: a MIDDLE waiter whose
+// captured budget expires while queued must unlink promptly with
+// context.DeadlineExceeded (never Canceled), must never be granted the
+// lock, and must not block or reorder its neighbours — the surviving
+// waiter behind it is granted next, exactly once.
+func TestIISGlobalWriteLock_ExpiredWaiterLeavesQueue(t *testing.T) {
+	host := "iis615-host-fifo-expire"
+	unlockHolder, _, err := iisLockGlobalWrite(context.Background(), host)
+	if err != nil {
+		t.Fatalf("holder acquire: %v", err)
+	}
+
+	ctxExpire, cancelExpire := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancelExpire()
+
+	type result struct {
+		id  int
+		err error
+	}
+	results := make(chan result, 2)
+	grants := make(chan int, 2)
+	startWaiter := func(id int, ctx context.Context) {
+		go func() {
+			unlock, _, err := iisLockGlobalWrite(ctx, host)
+			results <- result{id, err}
+			if err == nil {
+				grants <- id
+				unlock()
+			}
+		}()
+	}
+	startWaiter(1, ctxExpire)
+	iis615WaitQueueLen(t, host, 1)
+	startWaiter(2, context.Background())
+	iis615WaitQueueLen(t, host, 2)
+
+	// Waiter 1's budget expires while the holder still owns the lock.
+	start := time.Now()
+	var expired result
+	select {
+	case expired = <-results:
+	case <-time.After(5 * time.Second):
+		unlockHolder()
+		t.Fatal("expired FIFO waiter did not return promptly")
+	}
+	if expired.id != 1 {
+		unlockHolder()
+		t.Fatalf("first waiter result = %+v, want the expiring waiter 1", expired)
+	}
+	if !errors.Is(expired.err, context.DeadlineExceeded) {
+		t.Errorf("expired waiter must wrap context.DeadlineExceeded, got %v", expired.err)
+	}
+	if errors.Is(expired.err, context.Canceled) {
+		t.Errorf("budget expiry must not surface as context.Canceled, got %v", expired.err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Errorf("waiter returned after %v, before its 250ms budget expired: the wait must run for the budget", elapsed)
+	} else if elapsed > 2*time.Second {
+		t.Errorf("expired waiter took %v to leave the queue, want prompt abort at its budget", elapsed)
+	}
+	// Only waiter 2 remains queued; the expired slot must be gone.
+	iis615WaitQueueLen(t, host, 1)
+	select {
+	case id := <-grants:
+		unlockHolder()
+		t.Fatalf("expired waiter was granted the lock (waiter %d): it must never acquire after expiry", id)
+	default:
+	}
+
+	unlockHolder()
+	select {
+	case id := <-grants:
+		if id != 2 {
+			t.Fatalf("grant after expiry went to waiter %d, want 2 (expired waiter must not block or reorder neighbours)", id)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter was never granted after holder release")
+	}
+	select {
+	case r := <-results:
+		if r.id != 2 || r.err != nil {
+			t.Fatalf("surviving waiter result = %+v, want waiter 2 nil error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("surviving waiter never returned")
+	}
+	// No double grant: nothing further may be granted without a holder.
+	select {
+	case id := <-grants:
+		t.Fatalf("unexpected extra grant to waiter %d (double grant)", id)
+	default:
+	}
+}
+
+// TestIISAppPoolWrite_EnvelopeTimeoutReleasesGlobalLock covers the write
+// runner path of a watchdog-style abort: the transport returns
+// context.DeadlineExceeded (what runOneShot's idle watchdog surfaces —
+// proven for real at the SSH tier in
+// TestOneShotIdleWatchdogSilentServerAbortsBeforeCallerDeadline) while
+// the parent ctx still has budget. runAppPoolWrite must (a) surface the
+// timeout with the heartbeat last_phase attached by the in-lock probe,
+// and (b) release the global lock via its deferred unlock, so a
+// subsequent same-host write proceeds instead of queueing behind a
+// leaked grant until its own budget expires.
+func TestIISAppPoolWrite_EnvelopeTimeoutReleasesGlobalLock(t *testing.T) {
+	host := "iis615-host-watchdog-lock"
+	var mu sync.Mutex
+	writes := 0
+	restore := stubIISRun(func(_ context.Context, _ *Client, script, _ string) (string, string, error) {
+		if strings.Contains(script, "$hbProbePath") {
+			// F14 probe after the envelope timeout: the script had
+			// reached its mutate phase on the host.
+			return "phase=mutate ts=2027-01-01T00:00:00Z\n", "", nil
+		}
+		mu.Lock()
+		writes++
+		n := writes
+		mu.Unlock()
+		if n == 1 {
+			// Simulate the idle-watchdog abort surfacing at the
+			// runner seam: a DeadlineExceeded transport error with
+			// the parent ctx nowhere near done.
+			return "", "", context.DeadlineExceeded
+		}
+		return iisOK(t, testIISAppPoolState()), "", nil
+	})
+	defer restore()
+
+	c := iis615NewAppPoolClient(t, host)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := c.runAppPoolWrite(ctx, "update", "api", iis615WriteMarker+"-watchdog-abort", "")
+	if err == nil {
+		t.Fatal("watchdog-aborted write must return an error, got nil")
+	}
+	var ae *IISAppPoolError
+	if !errors.As(err, &ae) {
+		t.Fatalf("watchdog-aborted write must unwrap to *IISAppPoolError, got %T: %v", err, err)
+	}
+	if ae.Context["last_phase"] != "mutate" {
+		t.Errorf("last_phase = %q, want mutate from the in-lock probe (ctx %v)", ae.Context["last_phase"], ae.Context)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("watchdog-style abort must wrap context.DeadlineExceeded, got %v", err)
+	}
+	// The parent budget is still alive: the abort came from the
+	// transport, not from ctx expiry.
+	if ctx.Err() != nil {
+		t.Fatalf("parent ctx must still be alive after the simulated watchdog abort, got %v", ctx.Err())
+	}
+
+	// No leaked grant: a fresh write on the same host acquires the lock
+	// and runs to completion.
+	if _, err := c.runAppPoolWrite(context.Background(), "update", "api", iis615WriteMarker+"-after-watchdog", ""); err != nil {
+		t.Errorf("write after watchdog-aborted write must succeed (lock leaked otherwise): %v", err)
+	}
+	mu.Lock()
+	gotWrites := writes
+	mu.Unlock()
+	if gotWrites != 2 {
+		t.Errorf("transport write calls = %d, want 2 (aborted write + subsequent write; probe excluded)", gotWrites)
 	}
 }

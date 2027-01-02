@@ -91,6 +91,59 @@ type testServerOptions struct {
 	// oneShotCancelGrace instead of wedging the per-resource timeout.
 	oneShotHang bool
 
+	// oneShotHangPrefix, when non-empty, is written to stderr before the
+	// oneShotHangUntilClose hang below, modelling the 11-byte
+	// "#< CLIXML\r\n" prologue powershell.exe 5.1 emits at startup on a
+	// stalled one-shot call (F01/F02, #615 acceptance).
+	oneShotHangPrefix string
+
+	// oneShotHangStdoutPrefix, when non-empty, is written to STDOUT
+	// before the oneShotHangUntilClose hang below (#615 attempt 2):
+	// models a script that emitted progress on stdout and then hung —
+	// the stdoutSeen latch must block the sentinel-gated retry
+	// exactly like a latched sentinel does.
+	oneShotHangStdoutPrefix string
+
+	// oneShotHangUntilClose, when true in one-shot mode, writes the
+	// optional prefix and then hangs until the client closes the channel
+	// (the channel request stream ends) instead of sleeping a fixed 30s,
+	// so an idle-watchdog abort test can prove session teardown promptly
+	// without the test server cleanup waiting out a sleep.
+	oneShotHangUntilClose bool
+
+	// oneShotEmitEOFSentinel, when true in one-shot mode, writes the
+	// oneShotEOFSentinel line to stderr at the simulated post-ReadToEnd
+	// point (immediately after the mirror's remainder ReadAll returns,
+	// before serving or hanging), modelling the real bootstraps'
+	// [Console]::Error.WriteLine sentinel (F13 option 1 attribution
+	// step, #615 resume attempt 1). Default off preserves the historical
+	// canned stderr shapes (e.g. the 11-byte CLIXML hang-prologue byte
+	// counts some watchdog tests pin).
+	oneShotEmitEOFSentinel bool
+
+	// oneShotHangFirstSessions, when > 0, limits the hang-until-close
+	// behaviour to the first N one-shot sessions; later sessions serve
+	// the canned response normally. Zero keeps the historical
+	// hang-every-session behaviour. Lets a test prove a wedged first
+	// call (watchdog abort) leaves no leaked client-side grant behind:
+	// the next call on the same client must proceed and succeed.
+	oneShotHangFirstSessions int
+
+	// rejectExec, when true, replies failure to the exec channel request
+	// instead of accepting it, so the client's session.Start fails. Lets
+	// a test prove the one-shot stdin writer goroutine (gated on the exec
+	// being accepted) still exits instead of parking forever (issue #615
+	// F06 attempt 2).
+	rejectExec bool
+
+	// oneShotExitEarly, when true in one-shot mode, sends exit-status 0
+	// and closes the channel WITHOUT reading any stdin: the remote
+	// process died before consuming the script payload. Lets a test
+	// prove a pure stdin delivery failure (remote exit 0, payload never
+	// delivered) surfaces as an error instead of success (issue #615
+	// F06 attempt 2).
+	oneShotExitEarly bool
+
 	// refusePwsh, when true, drops any exec channel whose command starts
 	// with pwsh.exe without responding, simulating a host with no
 	// PowerShell 7 (Windows PowerShell 5.1 only). The client's persistent
@@ -156,6 +209,19 @@ type testServer struct {
 	// is the number of pooled sessions in use at that instant.
 	active    int
 	maxActive int
+	// oneShotSessions counts one-shot sessions served so far (guarded by
+	// mu); backs the oneShotHangFirstSessions test option.
+	oneShotSessions int
+}
+
+// oneShotShouldHang reports whether the current one-shot session must
+// hang (see oneShotHangFirstSessions): firstN <= 0 hangs every session,
+// otherwise only the first firstN sessions hang.
+func (s *testServer) oneShotShouldHang(firstN int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.oneShotSessions++
+	return firstN <= 0 || s.oneShotSessions <= firstN
 }
 
 // tcpAddr asserts a listener address is TCP (always true for 127.0.0.1:0
@@ -315,6 +381,13 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 
 		var payload struct{ Command string }
 		_ = ssh.Unmarshal(req.Payload, &payload)
+		if opts.rejectExec {
+			_ = req.Reply(false, nil)
+			s.mu.Lock()
+			s.command = payload.Command
+			s.mu.Unlock()
+			return
+		}
 		_ = req.Reply(true, nil)
 
 		s.mu.Lock()
@@ -326,7 +399,7 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 		}
 
 		if opts.oneShot {
-			s.serveOneShot(ch, opts)
+			s.serveOneShot(ch, reqs, opts)
 			return
 		}
 
@@ -426,20 +499,52 @@ func (s *testServer) handleSession(ch ssh.Channel, reqs <-chan *ssh.Request, opt
 }
 
 // serveOneShot plays the role of the one-shot bootstrap
-// (oneShotBootstrap in client.go): it reads a single base64 script line plus
-// the raw stdin remainder, serves the canned response once, and exits with
-// the canned status.
-func (s *testServer) serveOneShot(ch ssh.Channel, opts testServerOptions) {
-	in := bufio.NewReader(ch)
-	scriptLine, err := in.ReadString('\n')
-	if err != nil {
+// (oneShotBootstrap in client.go): it reads base64 script lines
+// (<= oneShotScriptLineSize chars each) in a loop until the empty-line
+// terminator, then the raw stdin remainder, serves the canned response
+// once, and exits with the canned status. EOF before the terminator
+// records no request and serves nothing, mirroring the bootstrap's
+// throw-on-null guard (a truncated script must never execute). With
+// oneShotEmitEOFSentinel set it also writes the EOF-confirmation
+// sentinel to stderr at the simulated post-ReadToEnd point (right after
+// the remainder ReadAll returns). It simulates no marker files — the
+// marker variant's file writes (including the after-decode phase) have
+// no mirror equivalent and are pinned at source-shape level only.
+func (s *testServer) serveOneShot(ch ssh.Channel, reqs <-chan *ssh.Request, opts testServerOptions) {
+	if opts.oneShotExitEarly {
+		// Remote died before consuming stdin: exit 0 without reading a
+		// byte (handleSession's deferred channel close follows).
+		_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(opts.status)}))
 		return
+	}
+	in := bufio.NewReader(ch)
+	var scriptB64 strings.Builder
+	for {
+		scriptLine, err := in.ReadString('\n')
+		if err != nil {
+			// EOF before the empty-line terminator: the real
+			// bootstrap throws here and never executes, so the
+			// mirror records nothing and serves nothing.
+			return
+		}
+		trimmed := strings.TrimRight(scriptLine, "\r\n")
+		if trimmed == "" {
+			break
+		}
+		scriptB64.WriteString(trimmed)
 	}
 	remainder, _ := io.ReadAll(in)
 
+	if opts.oneShotEmitEOFSentinel {
+		// Simulated post-ReadToEnd point: the real bootstraps emit
+		// the sentinel here (after ReadToEnd returns, before
+		// ScriptBlock::Create) on stderr — never on stdout.
+		_, _ = fmt.Fprintf(ch.Stderr(), "%s\n", oneShotEOFSentinel)
+	}
+
 	s.mu.Lock()
 	s.requests = append(s.requests, testRequest{
-		scriptB64: strings.TrimRight(scriptLine, "\r\n"),
+		scriptB64: scriptB64.String(),
 		secretB64: string(remainder),
 	})
 	s.active++
@@ -455,6 +560,22 @@ func (s *testServer) serveOneShot(ch ssh.Channel, opts testServerOptions) {
 	s.mu.Lock()
 	s.active--
 	s.mu.Unlock()
+
+	if opts.oneShotHangUntilClose && s.oneShotShouldHang(opts.oneShotHangFirstSessions) {
+		// Emit the startup prologue, then stay silent until the client
+		// tears the channel down (request stream ends): the wedged remote
+		// a watchdog abort must cut, without a fixed sleep the test
+		// cleanup would have to wait out.
+		if opts.oneShotHangPrefix != "" {
+			_, _ = fmt.Fprintf(ch.Stderr(), "%s", opts.oneShotHangPrefix)
+		}
+		if opts.oneShotHangStdoutPrefix != "" {
+			_, _ = fmt.Fprintf(ch, "%s", opts.oneShotHangStdoutPrefix)
+		}
+		for range reqs {
+		}
+		return
+	}
 
 	if opts.oneShotHang {
 		// Never answer: the client's session.Close cannot make this

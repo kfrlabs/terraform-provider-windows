@@ -114,6 +114,13 @@ func (e *EnvelopeError) Unwrap() error { return e.Cause }
 //   - small TTFB with bytes_before_stall > 0 then silence => the script
 //     started and hung mid-run (Save loop, IIS writer contention).
 //
+// The probe is shared across the one-shot transport's retry attempts
+// (ADR-0016), so time_to_first_byte_ms and bytes_before_stall are
+// CUMULATIVE across attempts (on exhaustion, e.g., the 11-byte CLIXML
+// prologue of each of the oneShotMaxAttempts (5) attempts sums to 55)
+// and must be read together with the attempt count / eof token in
+// the cause.
+//
 // Honest REPL limit (reviewer reserve, cycle 4) : on cancel the persistent
 // session REPL closes the session and returns "", "" -- the in-flight
 // readReplResponse lines are abandoned, so a first byte that arrived only
@@ -318,7 +325,11 @@ func runEnvelope(
 			// (transport/session); small TTFB with bytes > 0 then silence
 			// => hang mid-script. The REPL reports "unknown (repl-discard)"
 			// when its line-observed output was abandoned on Close instead
-			// of an invented elapsed value.
+			// of an invented elapsed value. The probe is shared across
+			// one-shot retry attempts, so both Context values are
+			// CUMULATIVE across attempts (oneShotMaxAttempts x 11-byte
+			// prologues on exhaustion) and must be read with the attempt
+			// count/eof token in the cause.
 			timeoutNow := time.Now()
 			return nil, &EnvelopeError{
 				Stage:     EnvelopeStageTimeout,
